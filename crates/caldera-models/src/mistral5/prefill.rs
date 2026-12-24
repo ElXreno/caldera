@@ -1992,14 +1992,15 @@ impl<'a> Mistral5Model<'a> {
             let (_, scratch_bytes) = self.build_wide_scratch(0, w);
             let scratch_sbs = scratch_bytes.div_ceil(SUPERBLOCK_BYTES);
             if !self.all_on_card && self.n_moe > 0 && w >= 2048 {
-                let mut b_slots = (0..self.n_moe)
+                let cur_max_cold = (0..self.n_moe)
                     .map(|l| {
-                        self.expert_count
-                            .saturating_sub(self.expert_cache.layer_slots(l).unwrap_or(0))
+                        (0..self.expert_count)
+                            .filter(|&eid| self.expert_cache.vram_slot_ptr(l, eid) == 0)
+                            .count()
                     })
                     .max()
-                    .unwrap_or(0)
-                    .max(16);
+                    .unwrap_or(0);
+                let mut b_slots = cur_max_cold.max(16);
                 for _ in 0..4 {
                     let stg_sbs = (2 * b_slots * self.expert_blob_bytes).div_ceil(SUPERBLOCK_BYTES);
                     let tot_sbs = scratch_sbs + stg_sbs;
@@ -2020,6 +2021,7 @@ impl<'a> Mistral5Model<'a> {
                     let est_cold = self
                         .expert_count
                         .saturating_sub(min_res)
+                        .max(cur_max_cold)
                         .saturating_add(8)
                         .min(self.expert_count);
                     b_slots = est_cold.max(16);
@@ -2119,8 +2121,9 @@ impl<'a> Mistral5Model<'a> {
 
         let actual_max_cold = (0..self.n_moe)
             .map(|l| {
-                self.expert_count
-                    .saturating_sub(self.expert_cache.layer_slots(l).unwrap_or(0))
+                (0..self.expert_count)
+                    .filter(|&eid| self.expert_cache.vram_slot_ptr(l, eid) == 0)
+                    .count()
             })
             .max()
             .unwrap_or(0);
@@ -2784,9 +2787,10 @@ impl<'a> Mistral5Model<'a> {
             vision_splice.is_none(),
         )?;
         let has_wide_loan = wide_loan.is_some();
-        let full_layer_staging = wide_loan.as_ref().is_some_and(|l| l.full_layer_staging);
+        let mut full_layer_staging = wide_loan.as_ref().is_some_and(|l| l.full_layer_staging);
         let shrunk_for_loan = wide_loan.as_ref().is_some_and(|l| l.shrunk_experts);
-        let layer_cold_lists: Vec<Vec<usize>> = if full_layer_staging {
+        let bank_cap = self.staging_slots.len() / 2;
+        let mut layer_cold_lists: Vec<Vec<usize>> = if full_layer_staging {
             (0..self.n_moe)
                 .map(|l| {
                     (0..self.expert_count)
@@ -2797,6 +2801,10 @@ impl<'a> Mistral5Model<'a> {
         } else {
             Vec::new()
         };
+        if full_layer_staging && layer_cold_lists.iter().any(|c| c.len() > bank_cap) {
+            full_layer_staging = false;
+            layer_cold_lists.clear();
+        }
 
         let mut captured_layers = Vec::new();
         let mut all_outputs = if !greedy_only {
