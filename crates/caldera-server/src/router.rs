@@ -1,10 +1,13 @@
 use crate::service::InferenceService;
 use crate::{ServerError, anthropic, aux_api, control, openai};
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
+
+const MAX_REQUEST_BODY_BYTES: usize = 256 * 1024 * 1024;
 
 pub fn build_router<S: InferenceService>(service: Arc<S>) -> Router {
     Router::new()
@@ -23,6 +26,7 @@ pub fn build_router<S: InferenceService>(service: Arc<S>) -> Router {
             get(control::get_debug_taps::<S>).post(control::set_debug_taps::<S>),
         )
         .route("/v1/control/idle-release", post(control::idle_release::<S>))
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(service)
 }
 
