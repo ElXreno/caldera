@@ -48,7 +48,9 @@ const VRAM_SHRINK_COOLDOWN: Duration = Duration::from_secs(5);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const MISTRAL5_CHUNK_TOKENS: usize = 384;
 const MAX_PARKED_PREFIX_BUNDLES: usize = 64;
-const RAM_PARK_CACHE_MAX_BYTES: usize = 2 << 30;
+const RAM_PARK_CACHE_MAX_BYTES: usize = 4 << 30;
+const DISK_PARK_MIN_GAP_TOKENS: usize = 16_384;
+const B2_PREFILL_INTERLEAVE_CHUNK: usize = 2048;
 
 #[derive(Debug, Clone)]
 struct DraftChanceCalib {
@@ -934,6 +936,7 @@ struct Mistral5Runtime {
     ram_parked: HashMap<BlockHash, RamParkedPrefix>,
     ram_parked_bytes: usize,
     park_lru_clock: u64,
+    last_disk_park_len: [usize; 2],
     park_dir: Option<(PathBuf, bool)>,
     park_writer: Option<ParkWriter>,
     ema_decode1_ms: f64,
@@ -1049,6 +1052,7 @@ struct EngineInner {
     vram_shrink_exhausted: bool,
     last_vram_shrink_at: Option<Instant>,
     last_vram_shrink_release_at: Option<Instant>,
+    paired_burst_stop_tokens: Vec<u32>,
 }
 
 unsafe impl Send for EngineInner {}
@@ -1214,7 +1218,7 @@ impl EngineInner {
                             continue;
                         }
                         if m5.model.seq_len(slot) > 0 {
-                            let _ = park_seq_s_state(m5, slot);
+                            let _ = park_seq_s_state(m5, slot, true);
                             m5.model.reset_seq(slot)?;
                             m5.seq_trackers[slot] = Mistral5SeqTracker::default();
                         } else if m5.model.mtp_pos(slot) > 0 {
@@ -1368,7 +1372,7 @@ impl EngineInner {
             if let LoadedModel::Mistral5(m5) = &mut *gpu.loaded {
                 for slot in 0..2 {
                     if m5.model.seq_len(slot) > 0 {
-                        let _ = park_seq_s_state(m5, slot);
+                        let _ = park_seq_s_state(m5, slot, true);
                     }
                 }
             }
@@ -1609,7 +1613,11 @@ fn scan_park_dir(park_dir: &Path) -> (HashMap<BlockHash, ParkedMistral5Entry>, u
     (out, clock)
 }
 
-fn park_seq_s_state(m5: &mut Mistral5Runtime, seq_slot: usize) -> Result<(), EngineError> {
+fn park_seq_s_state(
+    m5: &mut Mistral5Runtime,
+    seq_slot: usize,
+    force_disk: bool,
+) -> Result<(), EngineError> {
     let tracker = &m5.seq_trackers[seq_slot];
     if tracker.tokens.len() < MISTRAL5_SDSA_TOKENS_PER_PAGE {
         return Ok(());
@@ -1618,7 +1626,9 @@ fn park_seq_s_state(m5: &mut Mistral5Runtime, seq_slot: usize) -> Result<(), Eng
         (tracker.tokens.len() / MISTRAL5_SDSA_TOKENS_PER_PAGE) * MISTRAL5_SDSA_TOKENS_PER_PAGE;
     let model_id = m5.model.config().model_id.clone();
     let hash = compute_tracker_block_hash(&model_id, tracker, aligned_len);
-    if m5.ram_parked.contains_key(&hash) || m5.parked_s_states.contains_key(&hash) {
+    let need_disk = force_disk
+        || aligned_len.abs_diff(m5.last_disk_park_len[seq_slot]) >= DISK_PARK_MIN_GAP_TOKENS;
+    if m5.ram_parked.contains_key(&hash) && (!need_disk || m5.parked_s_states.contains_key(&hash)) {
         m5.park_lru_clock += 1;
         let clock = m5.park_lru_clock;
         if let Some(existing) = m5.ram_parked.get_mut(&hash) {
@@ -1629,47 +1639,60 @@ fn park_seq_s_state(m5: &mut Mistral5Runtime, seq_slot: usize) -> Result<(), Eng
         }
         return Ok(());
     }
-    let (kv_buf, gdp_buf) = m5
-        .model
-        .capture_seq_prefix_snapshot(seq_slot, aligned_len)?;
-    let entry_bytes = kv_buf.len() + gdp_buf.len();
-    let kv_arc = Arc::new(kv_buf);
-    let gdp_arc = Arc::new(gdp_buf);
-
-    while m5.ram_parked_bytes.saturating_add(entry_bytes) > RAM_PARK_CACHE_MAX_BYTES
-        && !m5.ram_parked.is_empty()
-    {
-        if let Some(evict_key) = m5
-            .ram_parked
-            .iter()
-            .min_by_key(|(_, e)| e.last_used)
-            .map(|(k, _)| *k)
-            && let Some(old) = m5.ram_parked.remove(&evict_key)
-        {
-            m5.ram_parked_bytes = m5
-                .ram_parked_bytes
-                .saturating_sub(old.kv_buf.len() + old.gdp_buf.len());
-        } else {
-            break;
-        }
-    }
+    let (kv_arc, gdp_arc, already_in_ram) = if let Some(existing) = m5.ram_parked.get(&hash) {
+        (
+            Arc::clone(&existing.kv_buf),
+            Arc::clone(&existing.gdp_buf),
+            true,
+        )
+    } else {
+        let (kv_buf, gdp_buf) = m5
+            .model
+            .capture_seq_prefix_snapshot(seq_slot, aligned_len)?;
+        (Arc::new(kv_buf), Arc::new(gdp_buf), false)
+    };
+    let entry_bytes = kv_arc.len() + gdp_arc.len();
 
     m5.park_lru_clock += 1;
     let clock = m5.park_lru_clock;
-    if entry_bytes <= RAM_PARK_CACHE_MAX_BYTES {
-        m5.ram_parked_bytes += entry_bytes;
-        m5.ram_parked.insert(
-            hash,
-            RamParkedPrefix {
-                token_count: aligned_len,
-                kv_buf: Arc::clone(&kv_arc),
-                gdp_buf: Arc::clone(&gdp_arc),
-                last_used: clock,
-            },
-        );
+    if !already_in_ram {
+        while m5.ram_parked_bytes.saturating_add(entry_bytes) > RAM_PARK_CACHE_MAX_BYTES
+            && !m5.ram_parked.is_empty()
+        {
+            if let Some(evict_key) = m5
+                .ram_parked
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| *k)
+                && let Some(old) = m5.ram_parked.remove(&evict_key)
+            {
+                m5.ram_parked_bytes = m5
+                    .ram_parked_bytes
+                    .saturating_sub(old.kv_buf.len() + old.gdp_buf.len());
+            } else {
+                break;
+            }
+        }
+        if entry_bytes <= RAM_PARK_CACHE_MAX_BYTES {
+            m5.ram_parked_bytes += entry_bytes;
+            m5.ram_parked.insert(
+                hash,
+                RamParkedPrefix {
+                    token_count: aligned_len,
+                    kv_buf: Arc::clone(&kv_arc),
+                    gdp_buf: Arc::clone(&gdp_arc),
+                    last_used: clock,
+                },
+            );
+        }
+    } else if let Some(existing) = m5.ram_parked.get_mut(&hash) {
+        existing.last_used = clock;
     }
 
-    if let Some((ref park_dir, require_xfs)) = m5.park_dir {
+    if need_disk
+        && !m5.parked_s_states.contains_key(&hash)
+        && let Some((ref park_dir, require_xfs)) = m5.park_dir
+    {
         if m5.parked_s_states.len() >= MAX_PARKED_PREFIX_BUNDLES
             && let Some(evict_key) = m5
                 .parked_s_states
@@ -1691,6 +1714,7 @@ fn park_seq_s_state(m5: &mut Mistral5Runtime, seq_slot: usize) -> Result<(), Eng
                 require_xfs,
             });
         }
+        m5.last_disk_park_len[seq_slot] = aligned_len;
         m5.parked_s_states.insert(
             hash,
             ParkedMistral5Entry {
@@ -2125,6 +2149,7 @@ fn load_gpu_context(
                     ram_parked: HashMap::new(),
                     ram_parked_bytes: 0,
                     park_lru_clock,
+                    last_disk_park_len: [0; 2],
                     park_dir,
                     park_writer,
                     ema_decode1_ms: 0.0,
@@ -2279,7 +2304,7 @@ fn handle_prepare_for_sleep_shared(
             if let LoadedModel::Mistral5(m5) = &mut *gpu.loaded {
                 for slot in 0..2 {
                     if m5.model.seq_len(slot) > 0 {
-                        let _ = park_seq_s_state(m5, slot);
+                        let _ = park_seq_s_state(m5, slot, true);
                     }
                 }
             }
@@ -2372,6 +2397,7 @@ impl CalderaEngine {
             vram_shrink_exhausted: false,
             last_vram_shrink_at: None,
             last_vram_shrink_release_at: None,
+            paired_burst_stop_tokens: Vec::new(),
         };
 
         let inner_arc = Arc::new(Mutex::new(inner));
@@ -2714,12 +2740,17 @@ impl CalderaEngine {
         guard.ram_watch_errors.load(Ordering::Acquire)
     }
 
+    pub fn set_paired_burst_stop_tokens(&self, tokens: Vec<u32>) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.paired_burst_stop_tokens = tokens;
+    }
+
     pub fn park_s_state_now(&self, seq_slot: usize) -> Result<usize, EngineError> {
         let _lease = self.gate.acquire(RequestPriority::Interactive);
         let mut guard = self.inner.lock().unwrap();
         let inner = &mut *guard;
         if let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut() {
-            park_seq_s_state(m5, seq_slot)?;
+            park_seq_s_state(m5, seq_slot, true)?;
             return Ok(m5.parked_s_states.len());
         }
         Ok(0)
@@ -3827,7 +3858,7 @@ impl CalderaEngine {
             if let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut()
                 && m5.model.seq_len(old_slot) > 0
             {
-                let _ = park_seq_s_state(m5, old_slot);
+                let _ = park_seq_s_state(m5, old_slot, true);
                 m5.model.reset_seq(old_slot)?;
                 m5.seq_trackers[old_slot] = Mistral5SeqTracker::default();
             }
@@ -3983,6 +4014,7 @@ impl CalderaEngine {
                     let mut tap = inner.build_tap(false);
                     let abl4_h = inner.abl4_hash;
                     let adapter_h = inner.adapter_hash;
+                    let burst_stop = inner.paired_burst_stop_tokens.clone();
                     let use_greedy = greedy_a && greedy_b && !tap.is_enabled();
                     let call_res: Result<(DecodeStepOut, DecodeStepOut), EngineError> = (|| {
                         let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut() else {
@@ -4038,7 +4070,8 @@ impl CalderaEngine {
                             let mut extra_a = Vec::with_capacity(paired_k);
                             for (idx, &dt) in drafts[0].iter().enumerate() {
                                 let (gt, gp) = g_all[0][idx];
-                                if gt == dt && !banned_a.contains(&gt) {
+                                if gt == dt && !banned_a.contains(&gt) && !burst_stop.contains(&gt)
+                                {
                                     extra_a.push((gt, gp));
                                     acc_a += 1;
                                 } else {
@@ -4062,7 +4095,8 @@ impl CalderaEngine {
                             let mut extra_b = Vec::with_capacity(paired_k);
                             for (idx, &dt) in drafts[1].iter().enumerate() {
                                 let (gt, gp) = g_all[1][idx];
-                                if gt == dt && !banned_b.contains(&gt) {
+                                if gt == dt && !banned_b.contains(&gt) && !burst_stop.contains(&gt)
+                                {
                                     extra_b.push((gt, gp));
                                     acc_b += 1;
                                 } else {
@@ -4970,7 +5004,7 @@ impl CalderaEngine {
                 candidate_len
             } else {
                 if m5.model.seq_len(seq_slot) > 0 {
-                    let _ = park_seq_s_state(m5, seq_slot);
+                    let _ = park_seq_s_state(m5, seq_slot, true);
                 }
 
                 let mut restored_len = 0usize;
@@ -5050,12 +5084,7 @@ impl CalderaEngine {
                 }
             }
 
-            let chunk_size = if priority == RequestPriority::Background && !capture_trace {
-                MISTRAL5_CHUNK_TOKENS
-            } else {
-                prompt_tokens.len() - cursor
-            };
-
+            let mut last_outer_prefill_log = Instant::now();
             while cursor < prompt_tokens.len() {
                 self.maybe_preempt_bg_slot(
                     priority,
@@ -5067,140 +5096,166 @@ impl CalderaEngine {
                     &req_image_hashes,
                 )?;
                 seq_slot = slot_lease.as_ref().unwrap().slot;
-                let end = (cursor + chunk_size).min(prompt_tokens.len());
+                let other_busy = self.batch_coord.other_slot_busy(seq_slot);
+                let step_chunk = if priority == RequestPriority::Background && !capture_trace {
+                    MISTRAL5_CHUNK_TOKENS
+                } else if other_busy && !capture_trace && image_slices.is_empty() {
+                    B2_PREFILL_INTERLEAVE_CHUNK
+                } else {
+                    prompt_tokens.len() - cursor
+                };
+                let end = (cursor + step_chunk).min(prompt_tokens.len());
                 let is_last = end == prompt_tokens.len();
                 let slice = &prompt_tokens[cursor..end];
 
-                let _lease = self.gate.acquire(priority);
-                let mut guard = self.inner.lock().unwrap();
-                let inner = &mut *guard;
-                inner.bind_ctx()?;
-                let tap_enabled = inner.debug_taps.enabled;
-                let mut tap = if is_last {
-                    inner.build_tap(capture_trace)
-                } else {
-                    EagerDebugTap::disabled()
-                };
-                let abl4_h = inner.abl4_hash;
-                let adapter_h = inner.adapter_hash;
-                let prefill_gpu_greedy = !is_mask_active()
-                    && active_sampling.temperature <= 0.0
-                    && active_sampling.banned_tokens.is_empty()
-                    && !capture_trace
-                    && !tap_enabled;
-                let populate_mtp = use_mtp && spec_depth > 0 && !capture_trace && !tap_enabled;
-                if prefill_gpu_greedy {
-                    let (greedy_res, fallback_logits) = {
-                        let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut() else {
-                            return Err(EngineError::Invalid(
-                                "unexpected model variant".to_string(),
-                            ));
-                        };
-                        let g = if image_slices.is_empty() {
-                            if populate_mtp {
-                                m5.model.prefill_seq_greedy_with_mtp(seq_slot, slice)?
-                            } else {
-                                m5.model.prefill_seq_greedy(seq_slot, slice)?
-                            }
-                        } else {
-                            let (_, g_opt) = m5.model.prefill_seq_multimodal_window(
-                                seq_slot,
-                                prompt_tokens,
-                                cursor,
-                                end,
-                                &image_slices,
-                                true,
-                                populate_mtp,
-                                &mut tap,
-                            )?;
-                            g_opt.unwrap()
-                        };
-                        m5.seq_trackers[seq_slot].tokens.extend_from_slice(slice);
-                        m5.seq_trackers[seq_slot].abl4_hash = abl4_h;
-                        m5.seq_trackers[seq_slot].adapter_hash = adapter_h;
-                        m5.seq_trackers[seq_slot].image_hashes = req_image_hashes
-                            .iter()
-                            .copied()
-                            .filter(|&(s, _, _)| s < end)
-                            .collect();
-                        let fb = if is_last && persistent_banned_tokens.contains(&g.0) {
-                            Some(m5.model.read_logits_row(0)?)
-                        } else {
-                            None
-                        };
-                        (g, fb)
-                    };
-                    for &tok in slice {
-                        inner.ngram_index.push(tok);
-                    }
-                    if is_last {
-                        if let Some(fb) = fallback_logits {
-                            last_logits = fb;
-                        } else {
-                            pre_sampled = Some(greedy_res);
-                        }
-                    }
-                } else {
-                    let fwd = {
-                        let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut() else {
-                            return Err(EngineError::Invalid(
-                                "unexpected model variant".to_string(),
-                            ));
-                        };
-                        let fwd = if image_slices.is_empty() {
-                            if populate_mtp {
-                                m5.model.prefill_seq_with_mtp(seq_slot, slice, &mut tap)?
-                            } else {
-                                m5.model.prefill_seq(seq_slot, slice, &mut tap)?
-                            }
-                        } else {
-                            let (f_opt, _) = m5.model.prefill_seq_multimodal_window(
-                                seq_slot,
-                                prompt_tokens,
-                                cursor,
-                                end,
-                                &image_slices,
-                                false,
-                                populate_mtp,
-                                &mut tap,
-                            )?;
-                            f_opt.unwrap()
-                        };
-                        m5.seq_trackers[seq_slot].tokens.extend_from_slice(slice);
-                        m5.seq_trackers[seq_slot].abl4_hash = abl4_h;
-                        m5.seq_trackers[seq_slot].adapter_hash = adapter_h;
-                        m5.seq_trackers[seq_slot].image_hashes = req_image_hashes
-                            .iter()
-                            .copied()
-                            .filter(|&(s, _, _)| s < end)
-                            .collect();
-                        fwd
-                    };
-                    for &tok in slice {
-                        inner.ngram_index.push(tok);
-                    }
-                    if is_last {
-                        if capture_trace || tap_enabled {
-                            captured_trace = Some(CapturedTrace {
-                                model_id: self.model_config.model_id.clone(),
-                                prompt_tokens: prompt_tokens.to_vec(),
-                                hidden_size: (self.model_config.hidden_size * 3) as u32,
-                                vocab_size: self.model_config.vocab_size as u32,
-                                layers: fwd.layers,
-                                final_logits: fwd.logits.clone(),
-                            });
-                        }
-                        last_logits = fwd.logits;
-                    }
-                }
-                if inner.last_ram_poll.elapsed() >= RAM_POLL_INTERVAL
-                    && let Err(e) = inner.poll_ram_budget()
                 {
-                    inner.ram_watch_errors.fetch_add(1, Ordering::AcqRel);
-                    log_warn("ram", &format!("ram budget poll error: {e}"));
+                    let _lease = self.gate.acquire(priority);
+                    let mut guard = self.inner.lock().unwrap();
+                    let inner = &mut *guard;
+                    inner.bind_ctx()?;
+                    let tap_enabled = inner.debug_taps.enabled;
+                    let mut tap = if is_last {
+                        inner.build_tap(capture_trace)
+                    } else {
+                        EagerDebugTap::disabled()
+                    };
+                    let abl4_h = inner.abl4_hash;
+                    let adapter_h = inner.adapter_hash;
+                    let prefill_gpu_greedy = !is_mask_active()
+                        && active_sampling.temperature <= 0.0
+                        && active_sampling.banned_tokens.is_empty()
+                        && !capture_trace
+                        && !tap_enabled;
+                    let populate_mtp = use_mtp && spec_depth > 0 && !capture_trace && !tap_enabled;
+                    if prefill_gpu_greedy {
+                        let (greedy_res, fallback_logits) = {
+                            let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut() else {
+                                return Err(EngineError::Invalid(
+                                    "unexpected model variant".to_string(),
+                                ));
+                            };
+                            let g = if image_slices.is_empty() {
+                                if populate_mtp {
+                                    m5.model.prefill_seq_greedy_with_mtp(seq_slot, slice)?
+                                } else {
+                                    m5.model.prefill_seq_greedy(seq_slot, slice)?
+                                }
+                            } else {
+                                let (_, g_opt) = m5.model.prefill_seq_multimodal_window(
+                                    seq_slot,
+                                    prompt_tokens,
+                                    cursor,
+                                    end,
+                                    &image_slices,
+                                    true,
+                                    populate_mtp,
+                                    &mut tap,
+                                )?;
+                                g_opt.unwrap()
+                            };
+                            m5.seq_trackers[seq_slot].tokens.extend_from_slice(slice);
+                            m5.seq_trackers[seq_slot].abl4_hash = abl4_h;
+                            m5.seq_trackers[seq_slot].adapter_hash = adapter_h;
+                            m5.seq_trackers[seq_slot].image_hashes = req_image_hashes
+                                .iter()
+                                .copied()
+                                .filter(|&(s, _, _)| s < end)
+                                .collect();
+                            let fb = if is_last && persistent_banned_tokens.contains(&g.0) {
+                                Some(m5.model.read_logits_row(0)?)
+                            } else {
+                                None
+                            };
+                            (g, fb)
+                        };
+                        for &tok in slice {
+                            inner.ngram_index.push(tok);
+                        }
+                        if is_last {
+                            if let Some(fb) = fallback_logits {
+                                last_logits = fb;
+                            } else {
+                                pre_sampled = Some(greedy_res);
+                            }
+                        }
+                    } else {
+                        let fwd = {
+                            let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut() else {
+                                return Err(EngineError::Invalid(
+                                    "unexpected model variant".to_string(),
+                                ));
+                            };
+                            let fwd = if image_slices.is_empty() {
+                                if populate_mtp {
+                                    m5.model.prefill_seq_with_mtp(seq_slot, slice, &mut tap)?
+                                } else {
+                                    m5.model.prefill_seq(seq_slot, slice, &mut tap)?
+                                }
+                            } else {
+                                let (f_opt, _) = m5.model.prefill_seq_multimodal_window(
+                                    seq_slot,
+                                    prompt_tokens,
+                                    cursor,
+                                    end,
+                                    &image_slices,
+                                    false,
+                                    populate_mtp,
+                                    &mut tap,
+                                )?;
+                                f_opt.unwrap()
+                            };
+                            m5.seq_trackers[seq_slot].tokens.extend_from_slice(slice);
+                            m5.seq_trackers[seq_slot].abl4_hash = abl4_h;
+                            m5.seq_trackers[seq_slot].adapter_hash = adapter_h;
+                            m5.seq_trackers[seq_slot].image_hashes = req_image_hashes
+                                .iter()
+                                .copied()
+                                .filter(|&(s, _, _)| s < end)
+                                .collect();
+                            fwd
+                        };
+                        for &tok in slice {
+                            inner.ngram_index.push(tok);
+                        }
+                        if is_last {
+                            if capture_trace || tap_enabled {
+                                captured_trace = Some(CapturedTrace {
+                                    model_id: self.model_config.model_id.clone(),
+                                    prompt_tokens: prompt_tokens.to_vec(),
+                                    hidden_size: (self.model_config.hidden_size * 3) as u32,
+                                    vocab_size: self.model_config.vocab_size as u32,
+                                    layers: fwd.layers,
+                                    final_logits: fwd.logits.clone(),
+                                });
+                            }
+                            last_logits = fwd.logits;
+                        }
+                    }
+                    if inner.last_ram_poll.elapsed() >= RAM_POLL_INTERVAL
+                        && let Err(e) = inner.poll_ram_budget()
+                    {
+                        inner.ram_watch_errors.fetch_add(1, Ordering::AcqRel);
+                        log_warn("ram", &format!("ram budget poll error: {e}"));
+                    }
+                    inner.update_vram_peak();
                 }
-                inner.update_vram_peak();
                 cursor = end;
+                if cursor < prompt_tokens.len() && other_busy {
+                    let done_new = cursor.saturating_sub(matched_len);
+                    let total_new = prompt_tokens.len().saturating_sub(matched_len);
+                    if last_outer_prefill_log.elapsed() >= Duration::from_millis(1500) {
+                        let secs = t_prefill_start.elapsed().as_secs_f64().max(1e-6);
+                        log_info(
+                            "prefill",
+                            &format!(
+                                "done={done_new}/{total_new} tok_s={:.1} elapsed_s={secs:.2} interleave=1",
+                                done_new as f64 / secs
+                            ),
+                        );
+                        last_outer_prefill_log = Instant::now();
+                    }
+                    thread::sleep(Duration::from_millis(12));
+                }
             }
             if !capture_trace
                 && prompt_tokens.len() >= MISTRAL5_SDSA_TOKENS_PER_PAGE
@@ -5212,7 +5267,7 @@ impl CalderaEngine {
                 if !inner.debug_taps.enabled
                     && let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut()
                 {
-                    let _ = park_seq_s_state(m5, seq_slot);
+                    let _ = park_seq_s_state(m5, seq_slot, false);
                 }
             }
         }
@@ -6930,7 +6985,7 @@ impl CalderaEngine {
                 if !inner.debug_taps.enabled
                     && let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut()
                 {
-                    let _ = park_seq_s_state(m5, seq_slot);
+                    let _ = park_seq_s_state(m5, seq_slot, false);
                 }
             }
         }

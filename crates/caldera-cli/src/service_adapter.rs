@@ -437,6 +437,24 @@ impl EngineService {
         let grammar_engine = GrammarEngine::from_chat_codec(codec.as_ref())
             .ok()
             .map(Arc::new);
+        let tags = codec.dialect().tags();
+        let mut stop_tokens = codec.eos_token_ids().to_vec();
+        for tag in [
+            Some(tags.tool_call_open),
+            Some(tags.think_close),
+            tags.alt_think_close,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Ok(ids) = codec.encode(tag)
+                && ids.len() == 1
+                && !stop_tokens.contains(&ids[0])
+            {
+                stop_tokens.push(ids[0]);
+            }
+        }
+        engine.set_paired_burst_stop_tokens(stop_tokens);
         let created = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -922,7 +940,11 @@ impl InferenceService for EngineService {
                 let mut retry_temp: Option<f32> = None;
                 let mut failed_tool_token: Option<u32> = None;
 
-                let allow_paired_spec = grammar_ctrl.borrow().is_none() && step0_allowed.is_none();
+                let single_tok_triggers = matches!(codec.dialect(), ChatDialect::MistralTekken)
+                    && codec.encode("[TOOL_CALLS]").is_ok_and(|v| v.len() == 1)
+                    && codec.encode("[/THINK]").is_ok_and(|v| v.len() == 1);
+                let allow_paired_spec = step0_allowed.is_none()
+                    && (grammar_ctrl.borrow().is_none() || single_tok_triggers);
                 let res = engine.run_generation_lazy_mask(
                     &prompt_tokens,
                     max_new_tokens,
