@@ -48,7 +48,7 @@ const VRAM_SHRINK_COOLDOWN: Duration = Duration::from_secs(5);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const MISTRAL5_CHUNK_TOKENS: usize = 384;
 const MAX_PARKED_PREFIX_BUNDLES: usize = 64;
-const RAM_PARK_CACHE_MAX_BYTES: usize = 4 << 30;
+const RAM_PARK_CACHE_MAX_BYTES: usize = 6 << 30;
 const DISK_PARK_MIN_GAP_TOKENS: usize = 16_384;
 const B2_PREFILL_INTERLEAVE_CHUNK: usize = 2048;
 
@@ -1517,6 +1517,26 @@ fn image_hashes_match_prefix(
     }
 }
 
+fn image_hashes_match_live_prefix(
+    tracker_imgs: &[(usize, usize, [u8; 32])],
+    req_imgs: &[(usize, usize, [u8; 32])],
+    prefix_len: usize,
+) -> bool {
+    let mut t_it = tracker_imgs.iter().filter(|&&(s, _, _)| s < prefix_len);
+    let mut r_it = req_imgs.iter().filter(|&&(s, _, _)| s < prefix_len);
+    loop {
+        match (t_it.next(), r_it.next()) {
+            (None, None) => return true,
+            (Some(&(ts, te, th)), Some(&(rs, re, rh))) => {
+                if ts != rs || te != re || th != rh {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
 fn compute_tracker_block_hash(
     model_id: &str,
     tracker: &Mistral5SeqTracker,
@@ -1622,8 +1642,14 @@ fn park_seq_s_state(
     if tracker.tokens.len() < MISTRAL5_SDSA_TOKENS_PER_PAGE {
         return Ok(());
     }
-    let aligned_len =
-        (tracker.tokens.len() / MISTRAL5_SDSA_TOKENS_PER_PAGE) * MISTRAL5_SDSA_TOKENS_PER_PAGE;
+    let Some(aligned_len) = m5
+        .model
+        .ckpt_positions_le(seq_slot, tracker.tokens.len())
+        .into_iter()
+        .find(|&p| !tracker.image_hashes.iter().any(|&(s, e, _)| s < p && e > p))
+    else {
+        return Ok(());
+    };
     let model_id = m5.model.config().model_id.clone();
     let hash = compute_tracker_block_hash(&model_id, tracker, aligned_len);
     let need_disk = force_disk
@@ -5089,6 +5115,7 @@ impl CalderaEngine {
             let matched = if can_reuse {
                 candidate_len
             } else {
+                let mut miss_lcp = 0usize;
                 let live_rewind_target = if !capture_trace
                     && !tap_enabled
                     && m5.seq_trackers[seq_slot].abl4_hash == abl4_h
@@ -5102,14 +5129,17 @@ impl CalderaEngine {
                     while lcp < max_cmp && prev_toks[lcp] == prompt_tokens[lcp] {
                         lcp += 1;
                     }
-                    m5.model.best_rewind_ckpt_pos(seq_slot, lcp).filter(|&p| {
-                        !req_imgs.iter().any(|&(s, e, _)| s < p && e > p)
-                            && image_hashes_match_prefix(
+                    miss_lcp = lcp;
+                    m5.model
+                        .ckpt_positions_le(seq_slot, lcp)
+                        .into_iter()
+                        .find(|&p| {
+                            image_hashes_match_live_prefix(
                                 &m5.seq_trackers[seq_slot].image_hashes,
                                 &req_imgs,
                                 p,
                             )
-                    })
+                        })
                 } else {
                     None
                 };
@@ -5143,8 +5173,10 @@ impl CalderaEngine {
                             .get(&hash)
                             .map(|e| (e.token_count, Arc::clone(&e.kv_buf), Arc::clone(&e.gdp_buf)))
                     });
-                    if m5.model.seq_len(seq_slot) > 0 {
-                        let _ = park_seq_s_state(m5, seq_slot, true);
+                    if m5.model.seq_len(seq_slot) > 0
+                        && let Err(e) = park_seq_s_state(m5, seq_slot, true)
+                    {
+                        log_warn("park", &format!("slot={seq_slot} park failed: {e}"));
                     }
                     if let Some((hash, _)) = best_parked
                         && let Some(token_count) =
@@ -5169,6 +5201,16 @@ impl CalderaEngine {
                             image_hashes: Vec::new(),
                         };
                     }
+                }
+                if prompt_tokens.len().saturating_sub(restored_len) >= 4096 {
+                    log_info(
+                        "cache",
+                        &format!(
+                            "slot={seq_slot} in_tok={} prev_len={prev_len} lcp={miss_lcp} matched={restored_len} live_rewind={live_rewind_target:?} imgs={}",
+                            prompt_tokens.len(),
+                            req_imgs.len(),
+                        ),
+                    );
                 }
                 restored_len
             };

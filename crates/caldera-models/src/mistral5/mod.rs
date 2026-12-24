@@ -216,23 +216,24 @@ impl SeqRuntimeState {
             .map(|(_, buf)| Arc::clone(buf))
     }
 
-    pub(super) fn best_ckpt_le(&self, max_pos: usize) -> Option<usize> {
-        let mut best: Option<usize> = None;
-        let mut consider = |p: usize| {
-            if p > 0 && p <= max_pos && best.is_none_or(|b| p > b) {
-                best = Some(p);
+    pub(super) fn ckpt_positions_le(&self, max_pos: usize) -> Vec<usize> {
+        let mut out = Vec::with_capacity(MAX_CKPT_RING_ENTRIES + 2);
+        let mut push_if = |p: usize| {
+            if p > 0 && p <= max_pos && !out.contains(&p) {
+                out.push(p);
             }
         };
         if let Some((p, _)) = self.aligned_ckpt {
-            consider(p);
+            push_if(p);
         }
         if let Some((p, _)) = self.pinned_prefill_ckpt {
-            consider(p);
+            push_if(p);
         }
         for &(p, _) in &self.ckpt_ring {
-            consider(p);
+            push_if(p);
         }
-        best
+        out.sort_unstable_by(|a, b| b.cmp(a));
+        out
     }
 }
 

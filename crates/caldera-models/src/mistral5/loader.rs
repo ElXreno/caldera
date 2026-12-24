@@ -2074,22 +2074,32 @@ impl<'a> Mistral5Model<'a> {
         }
     }
 
-    pub fn best_rewind_ckpt_pos(&self, seq_slot: usize, max_pos: usize) -> Option<usize> {
-        let seq = self.seq_states.get(seq_slot)?;
+    pub fn ckpt_positions_le(&self, seq_slot: usize, max_pos: usize) -> Vec<usize> {
+        let Some(seq) = self.seq_states.get(seq_slot) else {
+            return Vec::new();
+        };
         let cap = max_pos.min(seq.pos);
         let page_toks = self.kv_layout.tokens_per_page;
         if cap < page_toks {
-            return None;
+            return Vec::new();
         }
         if self.ckpt_bytes == 0 {
-            return Some((cap / page_toks) * page_toks);
+            return vec![(cap / page_toks) * page_toks];
         }
-        let pos = seq.best_ckpt_le(cap)?;
-        if pos.is_multiple_of(page_toks) {
-            Some(pos)
-        } else {
-            None
+        let mut out: Vec<usize> = seq
+            .ckpt_positions_le(cap)
+            .into_iter()
+            .filter(|p| p.is_multiple_of(page_toks))
+            .collect();
+        if seq.pos <= cap && seq.pos.is_multiple_of(page_toks) && !out.contains(&seq.pos) {
+            out.push(seq.pos);
+            out.sort_unstable_by(|a, b| b.cmp(a));
         }
+        out
+    }
+
+    pub fn best_rewind_ckpt_pos(&self, seq_slot: usize, max_pos: usize) -> Option<usize> {
+        self.ckpt_positions_le(seq_slot, max_pos).into_iter().next()
     }
 
     pub fn rewind_seq_to_ckpt(
@@ -2114,9 +2124,13 @@ impl<'a> Mistral5Model<'a> {
             }
         }
         let gdp_arc = if self.ckpt_bytes > 0 {
-            match self.seq_states[seq_slot].find_ckpt_exact(target_pos) {
-                Some(buf) if buf.len() == self.ckpt_bytes => Some(buf),
-                _ => return Ok(false),
+            if self.seq_states[seq_slot].pos == target_pos {
+                None
+            } else {
+                match self.seq_states[seq_slot].find_ckpt_exact(target_pos) {
+                    Some(buf) if buf.len() == self.ckpt_bytes => Some(buf),
+                    _ => return Ok(false),
+                }
             }
         } else {
             None

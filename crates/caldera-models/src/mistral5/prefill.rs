@@ -1254,7 +1254,8 @@ impl<'a> Mistral5Model<'a> {
         let work_sbs = work_bytes.div_ceil(SUPERBLOCK_BYTES).max(1);
         let need_sbs = out_sbs + work_sbs;
 
-        let shrink_n = need_sbs.saturating_sub(self.arena.free_blocks());
+        let mapped_free = self.mapped_free_expert_sbs();
+        let shrink_n = need_sbs.saturating_sub(mapped_free);
         let shrunk_n = if shrink_n > 0 {
             let freed = self
                 .expert_cache
@@ -1268,11 +1269,11 @@ impl<'a> Mistral5Model<'a> {
         } else {
             0
         };
-        if self.arena.free_blocks() < need_sbs {
+        let mapped_free_after = self.mapped_free_expert_sbs();
+        if mapped_free_after < need_sbs {
             let _ = self.restore_vision_shrunk_sbs(shrunk_n);
             return Err(ModelError::InvalidConfig(format!(
-                "insufficient VRAM arena for vision encode: need {need_sbs} SBs, free {}",
-                self.arena.free_blocks()
+                "insufficient mapped VRAM arena for vision encode: need {need_sbs} SBs, free {mapped_free_after}"
             )));
         }
 
@@ -1414,6 +1415,16 @@ impl<'a> Mistral5Model<'a> {
             &mut no_tap,
         )?;
         Ok(greedy.unwrap())
+    }
+
+    fn mapped_free_expert_sbs(&self) -> usize {
+        let sbs_per_slab = (self.vram_vmm.slab_bytes() / self.arena.superblock_bytes).max(1);
+        let mut mapped_hi = self.arena.expert_hi;
+        while mapped_hi < self.arena.kv_lo && self.vram_vmm.is_slab_mapped(mapped_hi / sbs_per_slab)
+        {
+            mapped_hi += 1;
+        }
+        mapped_hi.saturating_sub(self.arena.expert_hi)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1575,7 +1586,8 @@ impl<'a> Mistral5Model<'a> {
         };
         let need_sbs = out_sbs + work_sbs;
 
-        let shrink_n = need_sbs.saturating_sub(self.arena.free_blocks());
+        let mapped_free = self.mapped_free_expert_sbs();
+        let shrink_n = need_sbs.saturating_sub(mapped_free);
         let shrunk_n = if shrink_n > 0 {
             let freed = self
                 .expert_cache
@@ -1591,11 +1603,11 @@ impl<'a> Mistral5Model<'a> {
         } else {
             0
         };
-        if self.arena.free_blocks() < need_sbs {
+        let mapped_free_after = self.mapped_free_expert_sbs();
+        if mapped_free_after < need_sbs {
             let _ = self.restore_vision_shrunk_sbs(shrunk_n);
             return Err(ModelError::InvalidConfig(format!(
-                "insufficient VRAM arena for multimodal prefill: need {need_sbs} SBs, free {}",
-                self.arena.free_blocks()
+                "insufficient mapped VRAM arena for multimodal prefill: need {need_sbs} SBs, free {mapped_free_after}"
             )));
         }
 
@@ -4353,7 +4365,13 @@ impl<'a> Mistral5Model<'a> {
                     let mut buf = vec![0u8; self.ckpt_bytes];
                     self.rt.copy_dtoh_sync(&mut buf, ckpt_dev)?;
                     self.seq_states[seq_slot].record_aligned_ckpt(target_pos, buf);
-                } else if inline_aligned_ckpt_pos == Some(new_kv_len) {
+                } else if inline_aligned_ckpt_pos == Some(new_kv_len)
+                    || (new_kv_len.is_multiple_of(self.kv_layout.tokens_per_page)
+                        && self.seq_states[seq_slot]
+                            .aligned_ckpt
+                            .as_ref()
+                            .is_none_or(|(p, _)| new_kv_len.saturating_sub(*p) >= 2048))
+                {
                     self.rt.blocking_sync_compute()?;
                     self.capture_aligned_ckpt_if_boundary(seq_slot)?;
                 }
