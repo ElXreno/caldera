@@ -30,12 +30,36 @@ pub fn build_router<S: InferenceService>(service: Arc<S>) -> Router {
         .with_state(service)
 }
 
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+    caldera_core::log_info("serve", "shutdown signal received, parking state");
+}
+
 pub async fn serve_listener<S: InferenceService>(
     listener: TcpListener,
     service: Arc<S>,
 ) -> Result<(), ServerError> {
     let app = build_router(service);
     axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
         .await
         .map_err(|e| ServerError::Internal(e.to_string()))
 }

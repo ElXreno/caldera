@@ -1391,6 +1391,15 @@ impl GpuContext {
 impl Drop for GpuContext {
     fn drop(&mut self) {
         self.sync_all_streams();
+        if let LoadedModel::Mistral5(m5) = &mut *self.loaded {
+            for slot in 0..m5.seq_trackers.len() {
+                if m5.model.seq_len(slot) > 0
+                    && let Err(e) = park_seq_s_state(m5, slot, true)
+                {
+                    log_warn("park", &format!("shutdown slot={slot} park failed: {e}"));
+                }
+            }
+        }
         let rt = unsafe { &*self.rt_ptr };
         if let LoadedModel::DenseGqa(dg) = &mut *self.loaded {
             dg.free_gpu(rt);
