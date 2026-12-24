@@ -72,6 +72,37 @@ impl BlockHash {
         }
         Self(*hasher.finalize().as_bytes())
     }
+
+    pub fn compute_prefixes(
+        parent: BlockHash,
+        tokens: &[u32],
+        lengths_asc: &[usize],
+        model_id: &str,
+        adapter_hash: &[u8; 32],
+        abl_hash: &[u8; 32],
+    ) -> Vec<(usize, Self)> {
+        let mut out = Vec::with_capacity(lengths_asc.len());
+        if lengths_asc.is_empty() {
+            return out;
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&parent.0);
+        hasher.update(model_id.as_bytes());
+        hasher.update(adapter_hash);
+        hasher.update(abl_hash);
+        let mut prev = 0usize;
+        for &len in lengths_asc {
+            if len > tokens.len() || len < prev {
+                continue;
+            }
+            for &t in &tokens[prev..len] {
+                hasher.update(&t.to_le_bytes());
+            }
+            prev = len;
+            out.push((len, Self(*hasher.clone().finalize().as_bytes())));
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

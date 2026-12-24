@@ -993,6 +993,8 @@ impl<'a> Mistral5Model<'a> {
                     mtp_page_handles: Vec::new(),
                     mtp_block_table: Vec::new(),
                     aligned_ckpt: None,
+                    pinned_prefill_ckpt: None,
+                    ckpt_ring: Vec::new(),
                 },
                 SeqRuntimeState {
                     pos: 0,
@@ -1007,6 +1009,8 @@ impl<'a> Mistral5Model<'a> {
                     mtp_page_handles: Vec::new(),
                     mtp_block_table: Vec::new(),
                     aligned_ckpt: None,
+                    pinned_prefill_ckpt: None,
+                    ckpt_ring: Vec::new(),
                 },
             ];
             let verify_backup_s_state = [
@@ -1591,7 +1595,7 @@ impl<'a> Mistral5Model<'a> {
         seq.pos = 0;
         seq.mtp_pos = 0;
         seq.has_last_h = false;
-        seq.aligned_ckpt = None;
+        seq.reset_ckpts(None);
         let s_state_buf = seq.s_state_buf;
         self.last_bt_state = None;
         self.last_mtp_bt_state = None;
@@ -1657,11 +1661,7 @@ impl<'a> Mistral5Model<'a> {
         }
         let seq = &mut self.seq_states[seq_slot];
         seq.pos = target_pos;
-        if let Some((p, _)) = seq.aligned_ckpt
-            && p > target_pos
-        {
-            seq.aligned_ckpt = None;
-        }
+        seq.truncate_ckpts_above(target_pos);
         let needed_pages = target_pos.div_ceil(self.kv_layout.tokens_per_page);
         for l in 0..self.n_sdsa {
             while seq.page_handles[l].len() > needed_pages {
@@ -1793,10 +1793,8 @@ impl<'a> Mistral5Model<'a> {
                     ))?;
                 }
                 self.rt.blocking_sync_compute()?;
-            } else if let Some((p, ref buf)) = self.seq_states[seq_slot].aligned_ckpt
-                && p == token_count
-            {
-                if let Err(e) = self.rt.copy_htod_sync(dst, buf) {
+            } else if let Some(buf) = self.seq_states[seq_slot].find_ckpt_exact(token_count) {
+                if let Err(e) = self.rt.copy_htod_sync(dst, &buf) {
                     let _ = self.gdp_pool.free_slot(h);
                     return Err(e.into());
                 }
@@ -1878,9 +1876,9 @@ impl<'a> Mistral5Model<'a> {
                 self.rt.blocking_sync_compute()?;
                 let mut gdp_buf = vec![0u8; self.ckpt_bytes];
                 self.rt.copy_dtoh_sync(&mut gdp_buf, dst)?;
-                self.seq_states[seq_slot].aligned_ckpt = Some((token_count, gdp_buf));
+                self.seq_states[seq_slot].reset_ckpts(Some((token_count, gdp_buf)));
             } else {
-                self.seq_states[seq_slot].aligned_ckpt = None;
+                self.seq_states[seq_slot].reset_ckpts(None);
             }
             let _ = self.gdp_pool.free_slot(h);
             if let Some(node) = self.prefix_dag.get_mut(hash)
@@ -1890,7 +1888,7 @@ impl<'a> Mistral5Model<'a> {
             }
             self.ckpt_bytes
         } else {
-            self.seq_states[seq_slot].aligned_ckpt = None;
+            self.seq_states[seq_slot].reset_ckpts(None);
             0
         };
 
@@ -1958,10 +1956,8 @@ impl<'a> Mistral5Model<'a> {
                 let src = self.seq_states[seq_slot].s_state_buf;
                 self.rt.copy_dtoh_sync(&mut buf, src)?;
                 buf
-            } else if let Some((p, ref buf)) = self.seq_states[seq_slot].aligned_ckpt
-                && p == token_count
-            {
-                buf.clone()
+            } else if let Some(buf) = self.seq_states[seq_slot].find_ckpt_exact(token_count) {
+                buf.as_ref().clone()
             } else {
                 return Err(ModelError::InvalidConfig(format!(
                     "no gdp checkpoint available for token_count {token_count} at seq pos {}",
@@ -2032,9 +2028,9 @@ impl<'a> Mistral5Model<'a> {
         if self.ckpt_bytes > 0 {
             let dst = self.seq_states[seq_slot].s_state_buf;
             self.rt.copy_htod_sync(dst, gdp_buf)?;
-            self.seq_states[seq_slot].aligned_ckpt = Some((token_count, gdp_buf.to_vec()));
+            self.seq_states[seq_slot].reset_ckpts(Some((token_count, gdp_buf.to_vec())));
         } else {
-            self.seq_states[seq_slot].aligned_ckpt = None;
+            self.seq_states[seq_slot].reset_ckpts(None);
         }
         self.rt.blocking_sync_compute()?;
 
@@ -2068,6 +2064,97 @@ impl<'a> Mistral5Model<'a> {
         self.verify_gdp_replay_lens = [0; MAX_BATCH];
 
         Ok((kv_buf.len(), gdp_buf.len()))
+    }
+
+    pub fn pin_prefill_aligned_ckpt(&mut self, seq_slot: usize) {
+        if let Some(seq) = self.seq_states.get_mut(seq_slot)
+            && let Some((p, ref buf)) = seq.aligned_ckpt
+        {
+            seq.pinned_prefill_ckpt = Some((p, Arc::clone(buf)));
+        }
+    }
+
+    pub fn best_rewind_ckpt_pos(&self, seq_slot: usize, max_pos: usize) -> Option<usize> {
+        let seq = self.seq_states.get(seq_slot)?;
+        let cap = max_pos.min(seq.pos);
+        let page_toks = self.kv_layout.tokens_per_page;
+        if cap < page_toks {
+            return None;
+        }
+        if self.ckpt_bytes == 0 {
+            return Some((cap / page_toks) * page_toks);
+        }
+        let pos = seq.best_ckpt_le(cap)?;
+        if pos.is_multiple_of(page_toks) {
+            Some(pos)
+        } else {
+            None
+        }
+    }
+
+    pub fn rewind_seq_to_ckpt(
+        &mut self,
+        seq_slot: usize,
+        target_pos: usize,
+    ) -> Result<bool, ModelError> {
+        if seq_slot >= MAX_BATCH {
+            return Err(ModelError::InvalidConfig("invalid seq_slot".into()));
+        }
+        let page_toks = self.kv_layout.tokens_per_page;
+        if target_pos == 0
+            || target_pos > self.seq_states[seq_slot].pos
+            || !target_pos.is_multiple_of(page_toks)
+        {
+            return Ok(false);
+        }
+        let needed_pages = target_pos / page_toks;
+        for l in 0..self.n_sdsa {
+            if self.seq_states[seq_slot].page_handles[l].len() < needed_pages {
+                return Ok(false);
+            }
+        }
+        let gdp_arc = if self.ckpt_bytes > 0 {
+            match self.seq_states[seq_slot].find_ckpt_exact(target_pos) {
+                Some(buf) if buf.len() == self.ckpt_bytes => Some(buf),
+                _ => return Ok(false),
+            }
+        } else {
+            None
+        };
+
+        self.rt.bind_current_thread()?;
+        self.flush_pending_verify_routing()?;
+        self.rt.blocking_sync_compute()?;
+
+        if let Some(ref gdp_buf) = gdp_arc {
+            let dst = self.seq_states[seq_slot].s_state_buf;
+            self.rt.copy_htod_sync(dst, gdp_buf)?;
+        }
+
+        let seq = &mut self.seq_states[seq_slot];
+        for l in 0..self.n_sdsa {
+            for h in seq.page_handles[l].drain(needed_pages..) {
+                let _ = self.kv_allocator.free_page(h);
+            }
+            seq.block_tables[l].truncate(needed_pages);
+        }
+        for h in seq.mtp_page_handles.drain(..) {
+            let _ = self.kv_allocator.free_page(h);
+        }
+        seq.mtp_block_table.clear();
+        seq.pos = target_pos;
+        seq.mtp_pos = 0;
+        seq.has_last_h = false;
+        seq.truncate_ckpts_above(target_pos);
+        if let Some(arc) = gdp_arc {
+            seq.aligned_ckpt = Some((target_pos, arc));
+        }
+        self.kv_allocator.reclaim_empty_superblocks(&mut self.arena);
+        let _ = self.maybe_lend_free_sbs_to_experts();
+        self.last_bt_state = None;
+        self.last_mtp_bt_state = None;
+        self.verify_gdp_replay_lens = [0; MAX_BATCH];
+        Ok(true)
     }
 
     pub fn shrink_vram_vmm(&mut self, target_release_bytes: usize) -> Result<usize, ModelError> {

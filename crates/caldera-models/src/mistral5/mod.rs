@@ -145,6 +145,8 @@ pub(super) struct MtpWeightPtrs {
     pub(super) norm: CuDevicePtr,
 }
 
+pub(super) const MAX_CKPT_RING_ENTRIES: usize = 6;
+
 pub(super) struct SeqRuntimeState {
     pub(super) pos: usize,
     pub(super) page_handles: Vec<Vec<KvPageHandle>>,
@@ -155,7 +157,83 @@ pub(super) struct SeqRuntimeState {
     pub(super) mtp_pos: usize,
     pub(super) mtp_page_handles: Vec<KvPageHandle>,
     pub(super) mtp_block_table: Vec<u32>,
-    pub(super) aligned_ckpt: Option<(usize, Vec<u8>)>,
+    pub(super) aligned_ckpt: Option<(usize, Arc<Vec<u8>>)>,
+    pub(super) pinned_prefill_ckpt: Option<(usize, Arc<Vec<u8>>)>,
+    pub(super) ckpt_ring: Vec<(usize, Arc<Vec<u8>>)>,
+}
+
+impl SeqRuntimeState {
+    pub(super) fn record_aligned_ckpt(&mut self, pos: usize, buf: Vec<u8>) {
+        let arc = Arc::new(buf);
+        if let Some((prev_pos, prev_buf)) = self.aligned_ckpt.take()
+            && prev_pos < pos
+        {
+            self.ckpt_ring.retain(|(p, _)| *p != prev_pos);
+            self.ckpt_ring.push((prev_pos, prev_buf));
+            if self.ckpt_ring.len() > MAX_CKPT_RING_ENTRIES {
+                let excess = self.ckpt_ring.len() - MAX_CKPT_RING_ENTRIES;
+                self.ckpt_ring.drain(..excess);
+            }
+        }
+        self.aligned_ckpt = Some((pos, arc));
+    }
+
+    pub(super) fn reset_ckpts(&mut self, single: Option<(usize, Vec<u8>)>) {
+        self.ckpt_ring.clear();
+        self.pinned_prefill_ckpt = None;
+        self.aligned_ckpt = single.map(|(p, b)| (p, Arc::new(b)));
+    }
+
+    pub(super) fn truncate_ckpts_above(&mut self, max_pos: usize) {
+        self.ckpt_ring.retain(|(p, _)| *p <= max_pos);
+        if let Some((p, _)) = self.pinned_prefill_ckpt
+            && p > max_pos
+        {
+            self.pinned_prefill_ckpt = None;
+        }
+        if let Some((p, _)) = self.aligned_ckpt
+            && p > max_pos
+        {
+            self.aligned_ckpt = self.ckpt_ring.pop();
+        }
+    }
+
+    pub(super) fn find_ckpt_exact(&self, target_pos: usize) -> Option<Arc<Vec<u8>>> {
+        if let Some((p, ref buf)) = self.aligned_ckpt
+            && p == target_pos
+        {
+            return Some(Arc::clone(buf));
+        }
+        if let Some((p, ref buf)) = self.pinned_prefill_ckpt
+            && p == target_pos
+        {
+            return Some(Arc::clone(buf));
+        }
+        self.ckpt_ring
+            .iter()
+            .rev()
+            .find(|(p, _)| *p == target_pos)
+            .map(|(_, buf)| Arc::clone(buf))
+    }
+
+    pub(super) fn best_ckpt_le(&self, max_pos: usize) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        let mut consider = |p: usize| {
+            if p > 0 && p <= max_pos && best.is_none_or(|b| p > b) {
+                best = Some(p);
+            }
+        };
+        if let Some((p, _)) = self.aligned_ckpt {
+            consider(p);
+        }
+        if let Some((p, _)) = self.pinned_prefill_ckpt {
+            consider(p);
+        }
+        for &(p, _) in &self.ckpt_ring {
+            consider(p);
+        }
+        best
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

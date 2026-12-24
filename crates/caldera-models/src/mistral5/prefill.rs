@@ -4352,7 +4352,7 @@ impl<'a> Mistral5Model<'a> {
                     self.rt.blocking_sync_compute()?;
                     let mut buf = vec![0u8; self.ckpt_bytes];
                     self.rt.copy_dtoh_sync(&mut buf, ckpt_dev)?;
-                    self.seq_states[seq_slot].aligned_ckpt = Some((target_pos, buf));
+                    self.seq_states[seq_slot].record_aligned_ckpt(target_pos, buf);
                 } else if inline_aligned_ckpt_pos == Some(new_kv_len) {
                     self.rt.blocking_sync_compute()?;
                     self.capture_aligned_ckpt_if_boundary(seq_slot)?;

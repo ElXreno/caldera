@@ -84,7 +84,7 @@ impl<'a> Mistral5Model<'a> {
             let mut buf = vec![0u8; self.ckpt_bytes];
             self.rt
                 .copy_dtoh_sync(&mut buf, self.seq_states[seq_slot].s_state_buf)?;
-            self.seq_states[seq_slot].aligned_ckpt = Some((pos, buf));
+            self.seq_states[seq_slot].record_aligned_ckpt(pos, buf);
         }
         Ok(())
     }
@@ -1169,11 +1169,7 @@ impl<'a> Mistral5Model<'a> {
         let target_pos = snap_pos + accepted_count;
         let seq = &mut self.seq_states[seq_slot];
         seq.pos = target_pos;
-        if let Some((p, _)) = seq.aligned_ckpt
-            && p > target_pos
-        {
-            seq.aligned_ckpt = None;
-        }
+        seq.truncate_ckpts_above(target_pos);
         let needed_pages = target_pos.div_ceil(self.kv_layout.tokens_per_page);
         let mut freed_any = false;
         for l in 0..self.n_sdsa {

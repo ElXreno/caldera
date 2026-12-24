@@ -1728,6 +1728,107 @@ fn park_seq_s_state(
     Ok(())
 }
 
+fn find_best_parked_mistral5(
+    m5: &Mistral5Runtime,
+    tokens: &[u32],
+    req_imgs: &[(usize, usize, [u8; 32])],
+    adapter_h: &[u8; 32],
+    abl4_h: &[u8; 32],
+    min_len_exclusive: usize,
+) -> Option<(BlockHash, usize)> {
+    if tokens.len() <= MISTRAL5_SDSA_TOKENS_PER_PAGE {
+        return None;
+    }
+    let max_aligned =
+        ((tokens.len() - 1) / MISTRAL5_SDSA_TOKENS_PER_PAGE) * MISTRAL5_SDSA_TOKENS_PER_PAGE;
+    if max_aligned <= min_len_exclusive {
+        return None;
+    }
+    let mut lens: Vec<usize> = m5
+        .ram_parked
+        .values()
+        .map(|e| e.token_count)
+        .chain(m5.parked_s_states.values().map(|e| e.token_count))
+        .filter(|&p| {
+            p >= MISTRAL5_SDSA_TOKENS_PER_PAGE
+                && p <= max_aligned
+                && p > min_len_exclusive
+                && !req_imgs.iter().any(|&(s, e, _)| s < p && e > p)
+        })
+        .collect();
+    if lens.is_empty() {
+        return None;
+    }
+    lens.sort_unstable();
+    lens.dedup();
+    let model_id = m5.model.config().model_id.as_str();
+    let has_entry = |hash: &BlockHash| -> bool {
+        if m5.ram_parked.contains_key(hash) {
+            return true;
+        }
+        m5.parked_s_states
+            .get(hash)
+            .is_some_and(|e| e.bundle_path.exists())
+    };
+    if req_imgs.is_empty() {
+        let hashes = BlockHash::compute_prefixes(
+            BlockHash::ROOT,
+            tokens,
+            &lens,
+            model_id,
+            adapter_h,
+            abl4_h,
+        );
+        for (p, hash) in hashes.into_iter().rev() {
+            if has_entry(&hash) {
+                return Some((hash, p));
+            }
+        }
+    } else {
+        for &p in lens.iter().rev() {
+            let eff_adapter = mix_image_hashes_into_adapter(adapter_h, req_imgs, p);
+            let hash = BlockHash::compute(
+                BlockHash::ROOT,
+                &tokens[..p],
+                model_id,
+                &eff_adapter,
+                abl4_h,
+            );
+            if has_entry(&hash) {
+                return Some((hash, p));
+            }
+        }
+    }
+    None
+}
+
+type PrefetchedParkedPrefix = (usize, Arc<Vec<u8>>, Arc<Vec<u8>>);
+
+fn try_restore_parked_mistral5_with_mem(
+    m5: &mut Mistral5Runtime,
+    seq_slot: usize,
+    hash: BlockHash,
+    prefetched: Option<PrefetchedParkedPrefix>,
+) -> Option<usize> {
+    if let Some((token_count, kv_buf, gdp_buf)) = prefetched
+        && let Ok((kv_bytes, _)) =
+            m5.model
+                .restore_seq_prefix_from_mem(seq_slot, token_count, &kv_buf, &gdp_buf)
+        && kv_bytes > 0
+    {
+        m5.park_lru_clock += 1;
+        let clock = m5.park_lru_clock;
+        if let Some(e) = m5.ram_parked.get_mut(&hash) {
+            e.last_used = clock;
+        }
+        if let Some(e) = m5.parked_s_states.get_mut(&hash) {
+            e.last_used = clock;
+        }
+        return Some(token_count);
+    }
+    try_restore_parked_mistral5(m5, seq_slot, hash)
+}
+
 fn try_restore_parked_mistral5(
     m5: &mut Mistral5Runtime,
     seq_slot: usize,
@@ -3896,39 +3997,24 @@ impl CalderaEngine {
                 let adapter_h = inner.adapter_hash;
                 let mut restored = 0usize;
                 if let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut() {
-                    if synced_tokens.len() > MISTRAL5_SDSA_TOKENS_PER_PAGE {
-                        let model_id = m5.model.config().model_id.clone();
-                        let max_aligned = ((synced_tokens.len() - 1)
-                            / MISTRAL5_SDSA_TOKENS_PER_PAGE)
-                            * MISTRAL5_SDSA_TOKENS_PER_PAGE;
-                        let mut p = max_aligned;
-                        while p >= MISTRAL5_SDSA_TOKENS_PER_PAGE {
-                            let eff_adapter =
-                                mix_image_hashes_into_adapter(&adapter_h, req_image_hashes, p);
-                            let hash = BlockHash::compute(
-                                BlockHash::ROOT,
-                                &synced_tokens[..p],
-                                &model_id,
-                                &eff_adapter,
-                                &abl4_h,
-                            );
-                            if let Some(token_count) =
-                                try_restore_parked_mistral5(m5, new_slot, hash)
-                            {
-                                m5.seq_trackers[new_slot].tokens =
-                                    synced_tokens[..token_count].to_vec();
-                                m5.seq_trackers[new_slot].abl4_hash = abl4_h;
-                                m5.seq_trackers[new_slot].adapter_hash = adapter_h;
-                                m5.seq_trackers[new_slot].image_hashes = req_image_hashes
-                                    .iter()
-                                    .copied()
-                                    .filter(|&(s, _, _)| s < token_count)
-                                    .collect();
-                                restored = token_count;
-                                break;
-                            }
-                            p -= MISTRAL5_SDSA_TOKENS_PER_PAGE;
-                        }
+                    if let Some((hash, _)) = find_best_parked_mistral5(
+                        m5,
+                        synced_tokens,
+                        req_image_hashes,
+                        &adapter_h,
+                        &abl4_h,
+                        0,
+                    ) && let Some(token_count) = try_restore_parked_mistral5(m5, new_slot, hash)
+                    {
+                        m5.seq_trackers[new_slot].tokens = synced_tokens[..token_count].to_vec();
+                        m5.seq_trackers[new_slot].abl4_hash = abl4_h;
+                        m5.seq_trackers[new_slot].adapter_hash = adapter_h;
+                        m5.seq_trackers[new_slot].image_hashes = req_image_hashes
+                            .iter()
+                            .copied()
+                            .filter(|&(s, _, _)| s < token_count)
+                            .collect();
+                        restored = token_count;
                     }
                     if restored == 0 {
                         m5.model.reset_seq(new_slot)?;
@@ -5003,59 +5089,86 @@ impl CalderaEngine {
             let matched = if can_reuse {
                 candidate_len
             } else {
-                if m5.model.seq_len(seq_slot) > 0 {
-                    let _ = park_seq_s_state(m5, seq_slot, true);
-                }
-
-                let mut restored_len = 0usize;
-                if !capture_trace
+                let live_rewind_target = if !capture_trace
                     && !tap_enabled
+                    && m5.seq_trackers[seq_slot].abl4_hash == abl4_h
+                    && m5.seq_trackers[seq_slot].adapter_hash == adapter_h
+                    && prev_len >= MISTRAL5_SDSA_TOKENS_PER_PAGE
                     && prompt_tokens.len() > MISTRAL5_SDSA_TOKENS_PER_PAGE
                 {
-                    let model_id = m5.model.config().model_id.clone();
-                    let max_aligned = ((prompt_tokens.len() - 1) / MISTRAL5_SDSA_TOKENS_PER_PAGE)
-                        * MISTRAL5_SDSA_TOKENS_PER_PAGE;
-                    let mut p = max_aligned;
-                    while p >= MISTRAL5_SDSA_TOKENS_PER_PAGE {
-                        let straddles_img = req_imgs.iter().any(|&(s, e, _)| s < p && e > p);
-                        if !straddles_img {
-                            let eff_adapter =
-                                mix_image_hashes_into_adapter(&adapter_h, &req_imgs, p);
-                            let hash = BlockHash::compute(
-                                BlockHash::ROOT,
-                                &prompt_tokens[..p],
-                                &model_id,
-                                &eff_adapter,
-                                &abl4_h,
-                            );
-                            if let Some(token_count) =
-                                try_restore_parked_mistral5(m5, seq_slot, hash)
-                            {
-                                m5.seq_trackers[seq_slot].tokens =
-                                    prompt_tokens[..token_count].to_vec();
-                                m5.seq_trackers[seq_slot].abl4_hash = abl4_h;
-                                m5.seq_trackers[seq_slot].adapter_hash = adapter_h;
-                                m5.seq_trackers[seq_slot].image_hashes = req_imgs
-                                    .iter()
-                                    .copied()
-                                    .filter(|&(s, _, _)| s < token_count)
-                                    .collect();
-                                restored_len = token_count;
-                                break;
-                            }
-                        }
-                        p -= MISTRAL5_SDSA_TOKENS_PER_PAGE;
+                    let prev_toks = &m5.seq_trackers[seq_slot].tokens;
+                    let max_cmp = prev_toks.len().min(prompt_tokens.len() - 1);
+                    let mut lcp = 0usize;
+                    while lcp < max_cmp && prev_toks[lcp] == prompt_tokens[lcp] {
+                        lcp += 1;
                     }
-                }
+                    m5.model.best_rewind_ckpt_pos(seq_slot, lcp).filter(|&p| {
+                        !req_imgs.iter().any(|&(s, e, _)| s < p && e > p)
+                            && image_hashes_match_prefix(
+                                &m5.seq_trackers[seq_slot].image_hashes,
+                                &req_imgs,
+                                p,
+                            )
+                    })
+                } else {
+                    None
+                };
 
-                if restored_len == 0 {
-                    m5.model.reset_seq(seq_slot)?;
-                    m5.seq_trackers[seq_slot] = Mistral5SeqTracker {
-                        tokens: Vec::new(),
-                        abl4_hash: abl4_h,
-                        adapter_hash: adapter_h,
-                        image_hashes: Vec::new(),
-                    };
+                let best_parked = if !capture_trace && !tap_enabled {
+                    find_best_parked_mistral5(
+                        m5,
+                        prompt_tokens,
+                        &req_imgs,
+                        &adapter_h,
+                        &abl4_h,
+                        live_rewind_target.unwrap_or(0),
+                    )
+                } else {
+                    None
+                };
+
+                let mut restored_len = 0usize;
+                if best_parked.is_none()
+                    && let Some(target_pos) = live_rewind_target
+                    && m5.model.rewind_seq_to_ckpt(seq_slot, target_pos)?
+                {
+                    m5.seq_trackers[seq_slot].tokens.truncate(target_pos);
+                    m5.seq_trackers[seq_slot]
+                        .image_hashes
+                        .retain(|&(s, _, _)| s < target_pos);
+                    restored_len = target_pos;
+                } else {
+                    let prefetched = best_parked.and_then(|(hash, _)| {
+                        m5.ram_parked
+                            .get(&hash)
+                            .map(|e| (e.token_count, Arc::clone(&e.kv_buf), Arc::clone(&e.gdp_buf)))
+                    });
+                    if m5.model.seq_len(seq_slot) > 0 {
+                        let _ = park_seq_s_state(m5, seq_slot, true);
+                    }
+                    if let Some((hash, _)) = best_parked
+                        && let Some(token_count) =
+                            try_restore_parked_mistral5_with_mem(m5, seq_slot, hash, prefetched)
+                    {
+                        m5.seq_trackers[seq_slot].tokens = prompt_tokens[..token_count].to_vec();
+                        m5.seq_trackers[seq_slot].abl4_hash = abl4_h;
+                        m5.seq_trackers[seq_slot].adapter_hash = adapter_h;
+                        m5.seq_trackers[seq_slot].image_hashes = req_imgs
+                            .iter()
+                            .copied()
+                            .filter(|&(s, _, _)| s < token_count)
+                            .collect();
+                        restored_len = token_count;
+                    }
+                    if restored_len == 0 {
+                        m5.model.reset_seq(seq_slot)?;
+                        m5.seq_trackers[seq_slot] = Mistral5SeqTracker {
+                            tokens: Vec::new(),
+                            abl4_hash: abl4_h,
+                            adapter_hash: adapter_h,
+                            image_hashes: Vec::new(),
+                        };
+                    }
                 }
                 restored_len
             };
@@ -5257,17 +5370,14 @@ impl CalderaEngine {
                     thread::sleep(Duration::from_millis(12));
                 }
             }
-            if !capture_trace
-                && prompt_tokens.len() >= MISTRAL5_SDSA_TOKENS_PER_PAGE
-                && prompt_tokens.len().saturating_sub(matched_len) >= MISTRAL5_SDSA_TOKENS_PER_PAGE
-            {
+            if !capture_trace && prompt_tokens.len() >= MISTRAL5_SDSA_TOKENS_PER_PAGE {
                 let _lease = self.gate.acquire(priority);
                 let mut guard = self.inner.lock().unwrap();
                 let inner = &mut *guard;
                 if !inner.debug_taps.enabled
                     && let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut()
                 {
-                    let _ = park_seq_s_state(m5, seq_slot, false);
+                    m5.model.pin_prefill_aligned_ckpt(seq_slot);
                 }
             }
         }
@@ -6975,17 +7085,14 @@ impl CalderaEngine {
                 inner.update_vram_peak();
                 cursor = end;
             }
-            if !capture_trace
-                && prompt_tokens.len() >= MISTRAL5_SDSA_TOKENS_PER_PAGE
-                && prompt_tokens.len().saturating_sub(matched_len) >= MISTRAL5_SDSA_TOKENS_PER_PAGE
-            {
+            if !capture_trace && prompt_tokens.len() >= MISTRAL5_SDSA_TOKENS_PER_PAGE {
                 let _lease = self.gate.acquire(priority);
                 let mut guard = self.inner.lock().unwrap();
                 let inner = &mut *guard;
                 if !inner.debug_taps.enabled
                     && let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut()
                 {
-                    let _ = park_seq_s_state(m5, seq_slot, false);
+                    m5.model.pin_prefill_aligned_ckpt(seq_slot);
                 }
             }
         }
