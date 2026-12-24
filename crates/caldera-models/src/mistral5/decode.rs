@@ -15,6 +15,21 @@ use caldera_kv::{CachePhase, ExpertCacheBank};
 use std::ffi::c_void;
 use std::time::Instant;
 
+pub(super) enum FullLogitsMode<'b> {
+    None,
+    Owned,
+    IntoBufs {
+        logits: &'b mut Vec<f32>,
+        h_finals: Option<&'b mut Vec<f32>>,
+    },
+}
+
+impl FullLogitsMode<'_> {
+    fn wants_full(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 impl<'a> Mistral5Model<'a> {
     pub fn set_seq_last_h_final(
         &mut self,
@@ -96,8 +111,28 @@ impl<'a> Mistral5Model<'a> {
     ) -> Result<Vec<Mistral5ForwardOutput>, ModelError> {
         let slices: Vec<(usize, [u32; 1])> = items.iter().map(|&(s, t)| (s, [t])).collect();
         let refs: Vec<(usize, &[u32])> = slices.iter().map(|(s, t)| (*s, t.as_slice())).collect();
-        let (outs, _) = self.decode_verify_batch_inner(&refs, tap, true, false)?;
+        let (outs, _) = self.decode_verify_batch_inner(&refs, tap, FullLogitsMode::Owned, false)?;
         Ok(outs)
+    }
+
+    pub fn decode_single_into(
+        &mut self,
+        seq_slot: usize,
+        token: u32,
+        logits_out: &mut Vec<f32>,
+    ) -> Result<(), ModelError> {
+        let mut no_tap = EagerDebugTap::disabled();
+        let tok = [token];
+        let _ = self.decode_verify_batch_inner(
+            &[(seq_slot, tok.as_slice())],
+            &mut no_tap,
+            FullLogitsMode::IntoBufs {
+                logits: logits_out,
+                h_finals: None,
+            },
+            false,
+        )?;
+        Ok(())
     }
 
     pub fn decode_batch_greedy(
@@ -107,7 +142,8 @@ impl<'a> Mistral5Model<'a> {
         let mut no_tap = EagerDebugTap::disabled();
         let slices: Vec<(usize, [u32; 1])> = items.iter().map(|&(s, t)| (s, [t])).collect();
         let refs: Vec<(usize, &[u32])> = slices.iter().map(|(s, t)| (*s, t.as_slice())).collect();
-        let (_, greedy) = self.decode_verify_batch_inner(&refs, &mut no_tap, false, false)?;
+        let (_, greedy) =
+            self.decode_verify_batch_inner(&refs, &mut no_tap, FullLogitsMode::None, false)?;
         Ok(greedy)
     }
 
@@ -123,7 +159,8 @@ impl<'a> Mistral5Model<'a> {
         }
         let tokens_per_seq = items[0].1.len();
         let mut no_tap = EagerDebugTap::disabled();
-        let (_, greedy) = self.decode_verify_batch_inner(items, &mut no_tap, false, true)?;
+        let (_, greedy) =
+            self.decode_verify_batch_inner(items, &mut no_tap, FullLogitsMode::None, true)?;
         let mut out = Vec::with_capacity(items.len());
         for bi in 0..items.len() {
             out.push(greedy[bi * tokens_per_seq..(bi + 1) * tokens_per_seq].to_vec());
@@ -135,7 +172,7 @@ impl<'a> Mistral5Model<'a> {
         &mut self,
         items: &[(usize, &[u32])],
         tap: &mut EagerDebugTap,
-        need_full_logits: bool,
+        full_mode: FullLogitsMode<'_>,
         record_gdp_replay: bool,
     ) -> Result<ForwardOutputs, ModelError> {
         if items.is_empty() || items.len() > MAX_BATCH {
@@ -325,6 +362,7 @@ impl<'a> Mistral5Model<'a> {
             && self.bell.is_some();
         let use_hybrid_split =
             !use_single_graph_bell && total_t >= 2 && total_t * top_k <= 80 && use_stream_wait;
+        let need_full_logits = full_mode.wants_full();
         let use_vhead = !need_full_logits && self.head_proxy != 0 && total_t <= MAX_LOGITS_BATCH;
         let ran_eager = tap.is_enabled() || self.profile_gpu_phases;
 
@@ -576,6 +614,30 @@ impl<'a> Mistral5Model<'a> {
                 self.rt.compute_stream,
             )?;
         }
+        let want_h_finals = matches!(
+            full_mode,
+            FullLogitsMode::Owned
+                | FullLogitsMode::IntoBufs {
+                    h_finals: Some(_),
+                    ..
+                }
+        );
+        if need_full_logits {
+            if want_h_finals {
+                self.rt.copy_dtoh_async_raw(
+                    self.h_finals_readback_host.host_ptr() as *mut c_void,
+                    self.scratch.x_attn,
+                    total_t * h * 4,
+                    self.rt.compute_stream,
+                )?;
+            }
+            self.rt.copy_dtoh_async_raw(
+                self.logits_readback_host.host_ptr() as *mut c_void,
+                self.scratch.logits_f32,
+                total_t * vocab * 4,
+                self.rt.compute_stream,
+            )?;
+        }
         self.rt
             .record_event(self.decode_done_ev, self.rt.compute_stream)?;
 
@@ -616,33 +678,56 @@ impl<'a> Mistral5Model<'a> {
         }
 
         let mut outputs = Vec::new();
-        if need_full_logits {
-            let mut h_finals = vec![0.0f32; total_t * h];
-            let mut all_logits = vec![0.0f32; total_t * vocab];
-            unsafe {
-                check_cu((self.rt.api.cu_memcpy_dtoh)(
-                    h_finals.as_mut_ptr() as *mut c_void,
-                    self.scratch.x_attn,
-                    total_t * h * 4,
-                ))?;
-                check_cu((self.rt.api.cu_memcpy_dtoh)(
-                    all_logits.as_mut_ptr() as *mut c_void,
-                    self.scratch.logits_f32,
-                    total_t * vocab * 4,
-                ))?;
-            }
-            outputs.reserve(total_t);
-            for ti in 0..total_t {
-                let layers = if ti + 1 == total_t {
-                    std::mem::take(&mut captured_layers)
-                } else {
-                    Vec::new()
+        match full_mode {
+            FullLogitsMode::None => {}
+            FullLogitsMode::Owned => {
+                let all_logits = unsafe {
+                    std::slice::from_raw_parts(
+                        self.logits_readback_host.host_ptr() as *const f32,
+                        total_t * vocab,
+                    )
                 };
-                outputs.push(Mistral5ForwardOutput {
-                    logits: all_logits[ti * vocab..(ti + 1) * vocab].to_vec(),
-                    h_final: h_finals[ti * h..(ti + 1) * h].to_vec(),
-                    layers,
-                });
+                let h_finals = unsafe {
+                    std::slice::from_raw_parts(
+                        self.h_finals_readback_host.host_ptr() as *const f32,
+                        total_t * h,
+                    )
+                };
+                outputs.reserve(total_t);
+                for ti in 0..total_t {
+                    let layers = if ti + 1 == total_t {
+                        std::mem::take(&mut captured_layers)
+                    } else {
+                        Vec::new()
+                    };
+                    outputs.push(Mistral5ForwardOutput {
+                        logits: all_logits[ti * vocab..(ti + 1) * vocab].to_vec(),
+                        h_final: h_finals[ti * h..(ti + 1) * h].to_vec(),
+                        layers,
+                    });
+                }
+            }
+            FullLogitsMode::IntoBufs { logits, h_finals } => {
+                let total_logits = total_t * vocab;
+                logits.resize(total_logits, 0.0);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        self.logits_readback_host.host_ptr() as *const f32,
+                        logits.as_mut_ptr(),
+                        total_logits,
+                    );
+                }
+                if let Some(hf) = h_finals {
+                    let total_h = total_t * h;
+                    hf.resize(total_h, 0.0);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            self.h_finals_readback_host.host_ptr() as *const f32,
+                            hf.as_mut_ptr(),
+                            total_h,
+                        );
+                    }
+                }
             }
         }
 

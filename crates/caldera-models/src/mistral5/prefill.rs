@@ -1709,12 +1709,53 @@ impl<'a> Mistral5Model<'a> {
             && tokens.len() <= 4
             && self.can_verify_greedy_in_place(seq_slot, tokens.len())
         {
-            let (outs, _) =
-                self.decode_verify_batch_inner(&[(seq_slot, tokens)], tap, true, true)?;
+            let (outs, _) = self.decode_verify_batch_inner(
+                &[(seq_slot, tokens)],
+                tap,
+                super::decode::FullLogitsMode::Owned,
+                true,
+            )?;
             return Ok(outs);
         }
         let (outs, _) = self.run_seq_tokens(seq_slot, tokens, true, false, false, tap)?;
         Ok(outs)
+    }
+
+    pub fn verify_seq_tokens_into(
+        &mut self,
+        seq_slot: usize,
+        tokens: &[u32],
+        logits_out: &mut Vec<f32>,
+        h_finals_out: &mut Vec<f32>,
+    ) -> Result<(), ModelError> {
+        let mut no_tap = EagerDebugTap::disabled();
+        if !self.profile_gpu_phases
+            && tokens.len() <= 4
+            && self.can_verify_greedy_in_place(seq_slot, tokens.len())
+        {
+            let _ = self.decode_verify_batch_inner(
+                &[(seq_slot, tokens)],
+                &mut no_tap,
+                super::decode::FullLogitsMode::IntoBufs {
+                    logits: logits_out,
+                    h_finals: Some(h_finals_out),
+                },
+                true,
+            )?;
+            return Ok(());
+        }
+        let (outs, _) = self.run_seq_tokens(seq_slot, tokens, true, false, false, &mut no_tap)?;
+        let vocab = self.m5_config.vocab_size;
+        let h = self.m5_config.hidden_size;
+        logits_out.clear();
+        logits_out.reserve(outs.len() * vocab);
+        h_finals_out.clear();
+        h_finals_out.reserve(outs.len() * h);
+        for o in &outs {
+            logits_out.extend_from_slice(&o.logits);
+            h_finals_out.extend_from_slice(&o.h_final);
+        }
+        Ok(())
     }
 
     pub fn verify_seq_tokens_greedy(
@@ -1724,8 +1765,12 @@ impl<'a> Mistral5Model<'a> {
     ) -> Result<Vec<(u32, f32)>, ModelError> {
         let mut no_tap = EagerDebugTap::disabled();
         if tokens.len() <= 4 && self.can_verify_greedy_in_place(seq_slot, tokens.len()) {
-            let (_, greedy) =
-                self.decode_verify_batch_inner(&[(seq_slot, tokens)], &mut no_tap, false, true)?;
+            let (_, greedy) = self.decode_verify_batch_inner(
+                &[(seq_slot, tokens)],
+                &mut no_tap,
+                super::decode::FullLogitsMode::None,
+                true,
+            )?;
             return Ok(greedy);
         }
         let (_, greedy) = self.run_seq_tokens(seq_slot, tokens, true, true, false, &mut no_tap)?;
@@ -2751,7 +2796,11 @@ impl<'a> Mistral5Model<'a> {
             return self.decode_verify_batch_inner(
                 &[(seq_slot, &tokens[..1])],
                 tap,
-                !greedy_only,
+                if greedy_only {
+                    super::decode::FullLogitsMode::None
+                } else {
+                    super::decode::FullLogitsMode::Owned
+                },
                 false,
             );
         }

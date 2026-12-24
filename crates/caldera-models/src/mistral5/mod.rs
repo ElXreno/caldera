@@ -601,6 +601,8 @@ pub struct Mistral5Model<'a> {
     pub(super) mtp_draft_scalars_host: MappedBellBuffer<'a>,
     pub(super) draft_vocab_dyn_host: MappedBellBuffer<'a>,
     pub(super) decode_readback_host: MappedBellBuffer<'a>,
+    pub(super) logits_readback_host: MappedBellBuffer<'a>,
+    pub(super) h_finals_readback_host: MappedBellBuffer<'a>,
     pub(super) rt: &'a CudaRuntime,
     pub(super) kernels: &'a KernelLibrary<'a>,
     pub(super) gemm: &'a NvrtcGemmBackend<'a>,

@@ -5133,19 +5133,11 @@ impl CalderaEngine {
         }
     }
 
-    fn qwen4_image_spans(
-        &self,
+    fn qwen4_image_runs(
         prompt_tokens: &[u32],
-        images: &[ImageAttachment],
-    ) -> Result<Vec<Qwen4ImageEmbedSpan>, EngineError> {
-        if images.is_empty() {
-            return Ok(Vec::new());
-        }
-        let guard = self.inner.lock().unwrap();
-        let Some(LoadedModel::Qwen4(q4)) = guard.loaded_ref() else {
-            return Err(EngineError::Invalid("unexpected model variant".to_string()));
-        };
-        let image_tok = q4.model.qwen4_config().ple_image_token_id;
+        image_tok: u32,
+        image_count: usize,
+    ) -> Result<Vec<(usize, usize)>, EngineError> {
         let mut runs = Vec::new();
         let mut t = 0usize;
         while t < prompt_tokens.len() {
@@ -5159,30 +5151,14 @@ impl CalderaEngine {
                 t += 1;
             }
         }
-        if runs.len() != images.len() {
+        if runs.len() != image_count {
             return Err(EngineError::Invalid(format!(
                 "prompt has {} image placeholder runs but {} images",
                 runs.len(),
-                images.len()
+                image_count
             )));
         }
-        let mut spans = Vec::with_capacity(images.len());
-        for (&(start, len), img) in runs.iter().zip(images.iter()) {
-            let (plan, emb) = q4.model.encode_vision_image(&img.bytes)?;
-            if plan.cols * plan.rows != len {
-                return Err(EngineError::Invalid(format!(
-                    "image placeholder run of {len} tokens does not match {}x{} vision grid",
-                    plan.cols, plan.rows
-                )));
-            }
-            spans.push(Qwen4ImageEmbedSpan {
-                token_start: start,
-                cols: plan.cols,
-                rows: plan.rows,
-                embeddings_f32: emb,
-            });
-        }
-        Ok(spans)
+        Ok(runs)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5231,7 +5207,6 @@ impl CalderaEngine {
             .collect();
 
         let t_prefill_start = Instant::now();
-        let mut spans = self.qwen4_image_spans(prompt_tokens, images)?;
         let mut captured_trace: Option<CapturedTrace> = None;
         let (matched_len, mut last_logits) = {
             self.sleep_gate.wait_while_sleeping();
@@ -5243,15 +5218,24 @@ impl CalderaEngine {
             let Some(LoadedModel::Qwen4(q4)) = inner.loaded_mut() else {
                 return Err(EngineError::Invalid("unexpected model variant".to_string()));
             };
+            let image_runs = if images.is_empty() {
+                Vec::new()
+            } else {
+                Self::qwen4_image_runs(
+                    prompt_tokens,
+                    q4.model.qwen4_config().ple_image_token_id,
+                    images.len(),
+                )?
+            };
             let tracker = &q4.seq_trackers[seq_slot];
             let prev_len = tracker.tokens.len();
-            let spans_clean = spans
+            let spans_clean = image_runs
                 .iter()
-                .all(|s| s.token_start >= prev_len || s.token_start + s.cols * s.rows <= prev_len);
-            let imgs_before: Vec<[u8; 32]> = spans
+                .all(|&(start, len)| start >= prev_len || start + len <= prev_len);
+            let imgs_before: Vec<[u8; 32]> = image_runs
                 .iter()
                 .zip(req_image_hashes.iter())
-                .filter(|(s, _)| s.token_start < prev_len)
+                .filter(|&(&(start, _), _)| start < prev_len)
                 .map(|(_, h)| *h)
                 .collect();
             let can_reuse = !capture_trace
@@ -5266,9 +5250,24 @@ impl CalderaEngine {
             if matched == 0 {
                 q4.model.reset_slot(seq_slot)?;
             }
-            spans.retain(|s| s.token_start >= matched);
-            for s in &mut spans {
-                s.token_start -= matched;
+            let mut spans = Vec::new();
+            for (&(start, len), img) in image_runs.iter().zip(images.iter()) {
+                if start < matched {
+                    continue;
+                }
+                let (plan, emb) = q4.model.encode_vision_image(&img.bytes)?;
+                if plan.cols * plan.rows != len {
+                    return Err(EngineError::Invalid(format!(
+                        "image placeholder run of {len} tokens does not match {}x{} vision grid",
+                        plan.cols, plan.rows
+                    )));
+                }
+                spans.push(Qwen4ImageEmbedSpan {
+                    token_start: start - matched,
+                    cols: plan.cols,
+                    rows: plan.rows,
+                    embeddings_f32: emb,
+                });
             }
             let suffix = &prompt_tokens[matched..];
             let mut traced_layers = Vec::new();
@@ -6074,6 +6073,10 @@ impl CalderaEngine {
 
             let mut decode_phase = DecodePhaseGuard::enter(&self.batch_coord, seq_slot);
             let mut ngram_buf = Vec::with_capacity(4);
+            let mut verify_logits_buf: Vec<f32> = Vec::new();
+            let mut verify_h_buf: Vec<f32> = Vec::new();
+            let vocab_size = self.model_config.vocab_size;
+            let hidden_size = self.model_config.hidden_size;
             let mut req_utility_gate = CascadeUtilityGate::default();
             let mut req_ema_d1 = 0.0f64;
             const BASE_VER_MS: [f64; 5] = [0.0, 8.10, 9.48, 11.65, 15.20];
@@ -6424,13 +6427,17 @@ impl CalderaEngine {
                             let mut g = m5.model.decode_batch_greedy(&[(seq_slot, tok_0)])?;
                             let (tok, p_max) = g.remove(0);
                             if persistent_banned_tokens.contains(&tok) {
-                                DecodeStepOut::Full(m5.model.read_logits_row(0)?)
+                                Some(DecodeStepOut::Full(m5.model.read_logits_row(0)?))
                             } else {
-                                DecodeStepOut::Greedy(tok, p_max)
+                                Some(DecodeStepOut::Greedy(tok, p_max))
                             }
+                        } else if !tap.is_enabled() {
+                            m5.model
+                                .decode_single_into(seq_slot, tok_0, &mut last_logits)?;
+                            None
                         } else {
                             let mut outs = m5.model.decode_batch(&[(seq_slot, tok_0)], &mut tap)?;
-                            DecodeStepOut::Full(outs.remove(0).logits)
+                            Some(DecodeStepOut::Full(outs.remove(0).logits))
                         };
                         m5.seq_trackers[seq_slot].tokens.push(tok_0);
                         m5.seq_trackers[seq_slot].abl4_hash = abl4_h;
@@ -6454,14 +6461,15 @@ impl CalderaEngine {
                         (step_out, did_cap)
                     };
                     match step_out {
-                        DecodeStepOut::Greedy(tok, p_max) => {
+                        None => {}
+                        Some(DecodeStepOut::Greedy(tok, p_max)) => {
                             pre_sampled = Some((tok, p_max));
-                            last_logits = Vec::new();
+                            last_logits.clear();
                         }
-                        DecodeStepOut::Full(logits) => {
+                        Some(DecodeStepOut::Full(logits)) => {
                             last_logits = logits;
                         }
-                        DecodeStepOut::GreedyBurst { .. } => {}
+                        Some(DecodeStepOut::GreedyBurst { .. }) => {}
                     }
                     let v1_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
                     let tot_ms = spec_t0.elapsed().as_secs_f64() * 1000.0;
@@ -6519,7 +6527,13 @@ impl CalderaEngine {
                     && verify_tokens.len() <= 4;
 
                 let t_ver = Instant::now();
-                let (snap_pos, use_gpu_greedy_verify, full_outputs, greedy_outputs) = {
+                let (
+                    snap_pos,
+                    use_gpu_greedy_verify,
+                    use_pinned_bufs,
+                    full_outputs,
+                    greedy_outputs,
+                ) = {
                     let _lease = self.gate.acquire(priority);
                     let mut guard = self.inner.lock().unwrap();
                     let inner = &mut *guard;
@@ -6538,12 +6552,20 @@ impl CalderaEngine {
                         let g = m5
                             .model
                             .verify_seq_tokens_greedy(seq_slot, &verify_tokens)?;
-                        (snap_pos, true, Vec::new(), g)
+                        (snap_pos, true, false, Vec::new(), g)
+                    } else if !tap.is_enabled() {
+                        m5.model.verify_seq_tokens_into(
+                            seq_slot,
+                            &verify_tokens,
+                            &mut verify_logits_buf,
+                            &mut verify_h_buf,
+                        )?;
+                        (snap_pos, false, true, Vec::new(), Vec::new())
                     } else {
                         let outputs =
                             m5.model
                                 .verify_seq_tokens(seq_slot, &verify_tokens, &mut tap)?;
-                        (snap_pos, false, outputs, Vec::new())
+                        (snap_pos, false, false, outputs, Vec::new())
                     }
                 };
                 let verify_ns = t_ver.elapsed().as_nanos() as u64;
@@ -6596,6 +6618,20 @@ impl CalderaEngine {
                             active_sampling.banned_tokens.clear();
                             pair
                         }
+                    } else if use_pinned_bufs {
+                        let row = &mut verify_logits_buf[idx * vocab_size..(idx + 1) * vocab_size];
+                        for &bt in persistent_banned_tokens {
+                            let bi = bt as usize;
+                            if bi < row.len() {
+                                row[bi] = f32::NEG_INFINITY;
+                            }
+                        }
+                        if is_mask_active() {
+                            mask_logits(row)?;
+                        }
+                        let pair = sample_next_token(row, &active_sampling, generated.len() as u64);
+                        active_sampling.banned_tokens.clear();
+                        pair
                     } else {
                         let mut logits_i = full_outputs[idx].logits.clone();
                         for &bt in persistent_banned_tokens {
@@ -6648,7 +6684,7 @@ impl CalderaEngine {
                 let sample_ns = t_samp.elapsed().as_nanos() as u64;
 
                 let mut replay_ns = 0u64;
-                let cur_logits = {
+                {
                     let _lease = self.gate.acquire(priority);
                     let mut guard = self.inner.lock().unwrap();
                     let inner = &mut *guard;
@@ -6660,7 +6696,7 @@ impl CalderaEngine {
                         return Err(EngineError::Invalid("unexpected model variant".to_string()));
                     };
                     let accepted_slice = &verify_tokens[..=accepted_drafts];
-                    let next_logits = if accepted_drafts == drafts.len() {
+                    if accepted_drafts == drafts.len() {
                         if use_gpu_greedy_verify {
                             let g_last = greedy_outputs[accepted_drafts];
                             if !is_mask_active()
@@ -6668,20 +6704,27 @@ impl CalderaEngine {
                                 && !persistent_banned_tokens.contains(&g_last.0)
                             {
                                 pre_sampled = Some(g_last);
-                                Vec::new()
+                                last_logits.clear();
                             } else if let Some(row) =
                                 m5.model.try_read_verify_logits_row(accepted_drafts)?
                             {
-                                row
+                                last_logits = row;
                             } else {
                                 let backup = m5.model.verify_backup_ptr();
                                 m5.model.restore_seq_state(seq_slot, backup, snap_pos)?;
                                 let replay_out =
                                     m5.model.prefill_seq(seq_slot, accepted_slice, &mut tap)?;
-                                replay_out.logits
+                                last_logits = replay_out.logits;
                             }
+                        } else if use_pinned_bufs {
+                            last_logits.clear();
+                            last_logits.extend_from_slice(
+                                &verify_logits_buf[accepted_drafts * vocab_size
+                                    ..(accepted_drafts + 1) * vocab_size],
+                            );
                         } else {
-                            full_outputs[accepted_drafts].logits.clone()
+                            last_logits.clear();
+                            last_logits.extend_from_slice(&full_outputs[accepted_drafts].logits);
                         }
                     } else {
                         let t_rep = Instant::now();
@@ -6696,22 +6739,21 @@ impl CalderaEngine {
                                 accepted_slice.len(),
                             )?
                         };
-                        let rep_logits = if fast_ok {
-                            Vec::new()
+                        if fast_ok {
+                            last_logits.clear();
                         } else {
                             m5.model.restore_seq_state(seq_slot, backup, snap_pos)?;
                             if use_gpu_greedy_verify && !need_replay_logits {
                                 let _ = m5.model.prefill_seq_greedy(seq_slot, accepted_slice)?;
-                                Vec::new()
+                                last_logits.clear();
                             } else {
                                 let replay_out =
                                     m5.model.prefill_seq(seq_slot, accepted_slice, &mut tap)?;
-                                replay_out.logits
+                                last_logits = replay_out.logits;
                             }
-                        };
+                        }
                         replay_ns = t_rep.elapsed().as_nanos() as u64;
-                        rep_logits
-                    };
+                    }
                     m5.seq_trackers[seq_slot]
                         .tokens
                         .extend_from_slice(accepted_slice);
@@ -6729,16 +6771,21 @@ impl CalderaEngine {
                         )?;
                         if !gpu_committed {
                             let cur_mtp_pos = m5.model.mtp_pos(seq_slot);
-                            if target_mtp_len > cur_mtp_pos && !full_outputs.is_empty() {
+                            let have_h = (use_pinned_bufs && !verify_h_buf.is_empty())
+                                || !full_outputs.is_empty();
+                            if target_mtp_len > cur_mtp_pos && have_h {
                                 let mut tail_pairs: Vec<(u32, &[f32])> =
                                     Vec::with_capacity(target_mtp_len - cur_mtp_pos);
                                 for p in cur_mtp_pos..target_mtp_len {
                                     let rel = p.saturating_sub(mtp_pos_before);
                                     if rel > 0 && rel < verify_tokens.len() {
-                                        tail_pairs.push((
-                                            verify_tokens[rel],
-                                            full_outputs[rel - 1].h_final.as_slice(),
-                                        ));
+                                        let h_slice = if use_pinned_bufs {
+                                            &verify_h_buf
+                                                [(rel - 1) * hidden_size..rel * hidden_size]
+                                        } else {
+                                            full_outputs[rel - 1].h_final.as_slice()
+                                        };
+                                        tail_pairs.push((verify_tokens[rel], h_slice));
                                     }
                                 }
                                 if tail_pairs.len() == target_mtp_len - cur_mtp_pos {
@@ -6782,7 +6829,6 @@ impl CalderaEngine {
                         }
                         inner.update_vram_peak();
                     }
-                    next_logits
                 };
 
                 let total_step_ms = spec_t0.elapsed().as_secs_f64() * 1000.0;
@@ -6846,7 +6892,6 @@ impl CalderaEngine {
                     }
                 }
 
-                last_logits = cur_logits;
                 if stopped {
                     break;
                 }
@@ -8100,7 +8145,7 @@ impl CalderaEngine {
                     match step_out {
                         DecodeStepOut::Greedy(tok, p_max) => {
                             pre_sampled = Some((tok, p_max));
-                            last_logits = Vec::new();
+                            last_logits.clear();
                         }
                         DecodeStepOut::Full(logits) => {
                             last_logits = logits;

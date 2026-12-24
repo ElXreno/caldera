@@ -1286,6 +1286,14 @@ impl<'a> Mistral5Model<'a> {
                 + align_up(n_moe.max(1) * MAX_GRAPH_TOKENS * top_k * 4, 64)
                 + align_up(MAX_DRAFT_CHAIN_DEPTH * MAX_BATCH * top_k * 4, 64);
             let decode_readback_host = MappedBellBuffer::allocate(rt, readback_bytes.max(256))?;
+            let logits_readback_host = MappedBellBuffer::allocate(
+                rt,
+                (MAX_LOGITS_BATCH * m5_config.vocab_size * 4).max(256),
+            )?;
+            let h_finals_readback_host = MappedBellBuffer::allocate(
+                rt,
+                (MAX_LOGITS_BATCH * m5_config.hidden_size * 4).max(256),
+            )?;
 
             let fallback_dyn: Arc<dyn HostExpertDiskFallback> = disk_fallback.clone();
             let bell = create_moe_bell_for_store(
@@ -1412,6 +1420,8 @@ impl<'a> Mistral5Model<'a> {
                 mtp_draft_scalars_host,
                 draft_vocab_dyn_host,
                 decode_readback_host,
+                logits_readback_host,
+                h_finals_readback_host,
                 rt,
                 kernels,
                 gemm,
