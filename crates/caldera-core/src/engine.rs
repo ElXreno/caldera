@@ -44,6 +44,7 @@ const BG_BATCH_WINDOW: Duration = Duration::from_millis(55);
 const INTERACTIVE_PAIR_WINDOW: Duration = Duration::from_millis(4);
 const RAM_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const VRAM_POLL_INTERVAL: Duration = Duration::from_millis(300);
+const VRAM_SHRINK_COOLDOWN: Duration = Duration::from_secs(5);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const MISTRAL5_CHUNK_TOKENS: usize = 384;
 const MAX_PARKED_PREFIX_BUNDLES: usize = 64;
@@ -1047,6 +1048,7 @@ struct EngineInner {
     loop_breaker_events: u64,
     vram_shrink_exhausted: bool,
     last_vram_shrink_at: Option<Instant>,
+    last_vram_shrink_release_at: Option<Instant>,
 }
 
 unsafe impl Send for EngineInner {}
@@ -1090,6 +1092,7 @@ impl EngineInner {
         self.gpu = Some(gpu);
         self.vram_shrink_exhausted = false;
         self.last_vram_shrink_at = None;
+        self.last_vram_shrink_release_at = None;
         self.update_vram_peak();
         log_info(
             "elastic",
@@ -1287,6 +1290,12 @@ impl EngineInner {
             } => {
                 let target_mib = target_release_bytes / (1 << 20);
                 let now = Instant::now();
+                if self
+                    .last_vram_shrink_release_at
+                    .is_some_and(|t| now.saturating_duration_since(t) < VRAM_SHRINK_COOLDOWN)
+                {
+                    return;
+                }
                 let new_episode = self
                     .last_vram_shrink_at
                     .is_none_or(|t| now.saturating_duration_since(t) > VRAM_POLL_INTERVAL * 4);
@@ -1298,6 +1307,7 @@ impl EngineInner {
                     Ok(released) => {
                         if released > 0 {
                             self.vram_shrink_exhausted = false;
+                            self.last_vram_shrink_release_at = Some(now);
                             let prev = vram_shrunk_bytes.load(Ordering::Acquire);
                             let next = prev.saturating_add(released);
                             vram_shrunk_bytes.store(next, Ordering::Release);
@@ -1326,6 +1336,7 @@ impl EngineInner {
             VramAction::Regrow { target_add_bytes } => {
                 self.vram_shrink_exhausted = false;
                 self.last_vram_shrink_at = None;
+                self.last_vram_shrink_release_at = None;
                 match self.regrow_vram_slabs(target_add_bytes) {
                     Ok(added) => {
                         let prev = vram_shrunk_bytes.load(Ordering::Acquire);
@@ -2360,6 +2371,7 @@ impl CalderaEngine {
             loop_breaker_events: 0,
             vram_shrink_exhausted: false,
             last_vram_shrink_at: None,
+            last_vram_shrink_release_at: None,
         };
 
         let inner_arc = Arc::new(Mutex::new(inner));
@@ -5208,6 +5220,7 @@ impl CalderaEngine {
 
         let t_decode_start = Instant::now();
         let mut last_decode_log = t_decode_start;
+        let mut last_decode_log_tok = 0usize;
         let decode_res: Result<(), EngineError> = (|| {
             if max_new_tokens == 0 {
                 return Ok(());
@@ -5295,12 +5308,19 @@ impl CalderaEngine {
                 generated.push(tok_0);
                 context_tokens.push(tok_0);
                 if generated.len() >= 32 && last_decode_log.elapsed() >= Duration::from_secs(2) {
+                    let now_log = Instant::now();
                     let secs = t_decode_start.elapsed().as_secs_f64().max(1e-6);
+                    let win_secs = now_log
+                        .saturating_duration_since(last_decode_log)
+                        .as_secs_f64()
+                        .max(1e-6);
+                    let win_toks = generated.len().saturating_sub(last_decode_log_tok);
                     log_info(
                         "decode",
                         &format!(
-                            "out_tok={} dec_tok_s={:.1} elapsed_s={secs:.2} batch={}",
+                            "out_tok={} win_tok_s={:.1} avg_tok_s={:.1} elapsed_s={secs:.2} batch={}",
                             generated.len(),
+                            win_toks as f64 / win_secs,
                             generated.len() as f64 / secs,
                             if self.batch_coord.other_slot_busy(seq_slot) {
                                 2
@@ -5309,7 +5329,8 @@ impl CalderaEngine {
                             },
                         ),
                     );
-                    last_decode_log = Instant::now();
+                    last_decode_log = now_log;
+                    last_decode_log_tok = generated.len();
                 }
                 let step_idx = generated.len() - 1;
                 let keep_going = on_token(StepTokenInfo {
@@ -6917,6 +6938,7 @@ impl CalderaEngine {
 
         let t_decode_start = Instant::now();
         let mut last_decode_log = t_decode_start;
+        let mut last_decode_log_tok = 0usize;
         let decode_res: Result<(), EngineError> = (|| {
             if max_new_tokens == 0 {
                 return Ok(());
@@ -7007,12 +7029,19 @@ impl CalderaEngine {
                 generated.push(tok_0);
                 context_tokens.push(tok_0);
                 if generated.len() >= 32 && last_decode_log.elapsed() >= Duration::from_secs(2) {
+                    let now_log = Instant::now();
                     let secs = t_decode_start.elapsed().as_secs_f64().max(1e-6);
+                    let win_secs = now_log
+                        .saturating_duration_since(last_decode_log)
+                        .as_secs_f64()
+                        .max(1e-6);
+                    let win_toks = generated.len().saturating_sub(last_decode_log_tok);
                     log_info(
                         "decode",
                         &format!(
-                            "out_tok={} dec_tok_s={:.1} elapsed_s={secs:.2} batch={}",
+                            "out_tok={} win_tok_s={:.1} avg_tok_s={:.1} elapsed_s={secs:.2} batch={}",
                             generated.len(),
+                            win_toks as f64 / win_secs,
                             generated.len() as f64 / secs,
                             if self.batch_coord.other_slot_busy(seq_slot) {
                                 2
@@ -7021,7 +7050,8 @@ impl CalderaEngine {
                             },
                         ),
                     );
-                    last_decode_log = Instant::now();
+                    last_decode_log = now_log;
+                    last_decode_log_tok = generated.len();
                 }
                 let step_idx = generated.len() - 1;
                 let keep_going = on_token(StepTokenInfo {

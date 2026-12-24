@@ -1907,6 +1907,9 @@ impl<'a> Mistral5Model<'a> {
         if self.m5_config.hidden_size < 1024 {
             return Ok(None);
         }
+        if self.vram_vmm.mapped_bytes() < self.vram_vmm.reserved_bytes() {
+            return Ok(None);
+        }
         let need_wide_scratch = total_tokens > self.scratch.chunk_cap;
         let want_medium_staging =
             !need_wide_scratch && !self.all_on_card && self.n_moe > 0 && total_tokens >= 64;

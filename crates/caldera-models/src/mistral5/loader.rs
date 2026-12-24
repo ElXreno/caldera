@@ -2113,6 +2113,10 @@ impl<'a> Mistral5Model<'a> {
             }
         }
 
+        self.poll_and_sync_promotions(true)?;
+        let _ = self.expert_cache.drain_pending_promotions();
+        self.rt.blocking_sync_compute()?;
+
         let expert_hi = self.arena.expert_hi;
         let kv_lo = self.arena.kv_lo;
         let released = self
@@ -2123,6 +2127,11 @@ impl<'a> Mistral5Model<'a> {
                 sb_lo < expert_hi || sb_hi > kv_lo
             })?;
         if released > 0 {
+            self.graphs.clear();
+            self.draft_chain_graphs.clear();
+            self.replay_graphs.clear();
+            self.last_bt_state = None;
+            self.last_mtp_bt_state = None;
             self.phase_profile.arena_bytes = self.vram_vmm.mapped_bytes();
         }
         Ok(released)
