@@ -2171,6 +2171,143 @@ impl<'a> Mistral5Model<'a> {
         Ok(true)
     }
 
+    pub fn clone_seq_prefix_from_slot(
+        &mut self,
+        dst_slot: usize,
+        src_slot: usize,
+        target_pos: usize,
+    ) -> Result<bool, ModelError> {
+        if src_slot >= MAX_BATCH || dst_slot >= MAX_BATCH || src_slot == dst_slot {
+            return Err(ModelError::InvalidConfig("invalid seq_slot".into()));
+        }
+        let page_toks = self.kv_layout.tokens_per_page;
+        if target_pos == 0
+            || target_pos > self.seq_states[src_slot].pos
+            || !target_pos.is_multiple_of(page_toks)
+        {
+            return Ok(false);
+        }
+        let needed_pages = target_pos / page_toks;
+        let page_bytes = self.kv_layout.page_bytes;
+        let mut src_pages = Vec::with_capacity(self.n_sdsa * needed_pages);
+        for l in 0..self.n_sdsa {
+            let handles = &self.seq_states[src_slot].page_handles[l];
+            if handles.len() < needed_pages {
+                return Ok(false);
+            }
+            src_pages.extend_from_slice(&handles[..needed_pages]);
+        }
+
+        let copy_s_from_gpu = self.ckpt_bytes > 0 && self.seq_states[src_slot].pos == target_pos;
+        let gdp_arc = if self.ckpt_bytes > 0 && !copy_s_from_gpu {
+            match self.seq_states[src_slot].find_ckpt_exact(target_pos) {
+                Some(buf) if buf.len() == self.ckpt_bytes => Some(buf),
+                _ => return Ok(false),
+            }
+        } else {
+            None
+        };
+
+        self.rt.bind_current_thread()?;
+        self.flush_pending_verify_routing()?;
+        self.rt.blocking_sync_compute()?;
+
+        {
+            let dst = &mut self.seq_states[dst_slot];
+            for layer_pages in &mut dst.page_handles {
+                for h in layer_pages.drain(..) {
+                    let _ = self.kv_allocator.free_page(h);
+                }
+            }
+            for bt in &mut dst.block_tables {
+                bt.clear();
+            }
+            for h in dst.mtp_page_handles.drain(..) {
+                let _ = self.kv_allocator.free_page(h);
+            }
+            dst.mtp_block_table.clear();
+            dst.pos = 0;
+            dst.mtp_pos = 0;
+            dst.has_last_h = false;
+            dst.reset_ckpts(None);
+        }
+        self.kv_allocator.reclaim_empty_superblocks(&mut self.arena);
+
+        let expected_pages = src_pages.len();
+        let mut dst_handles = Vec::with_capacity(expected_pages);
+        for _ in 0..expected_pages {
+            match self.alloc_kv_page_with_reclaim() {
+                Ok(h) => dst_handles.push(h),
+                Err(_) => {
+                    for old in dst_handles {
+                        let _ = self.kv_allocator.free_page(old);
+                    }
+                    self.kv_allocator.reclaim_empty_superblocks(&mut self.arena);
+                    let _ = self.maybe_lend_free_sbs_to_experts();
+                    self.last_bt_state = None;
+                    self.last_mtp_bt_state = None;
+                    self.verify_gdp_replay_lens = [0; MAX_BATCH];
+                    return Ok(false);
+                }
+            }
+        }
+
+        for (&src_h, &dst_h) in src_pages.iter().zip(dst_handles.iter()) {
+            let src_ptr = self.kv_allocator.page_ptr(src_h)?;
+            let dst_ptr = self.kv_allocator.page_ptr(dst_h)?;
+            unsafe {
+                check_cu((self.rt.api.cu_memcpy_dtod_async)(
+                    dst_ptr,
+                    src_ptr,
+                    page_bytes,
+                    self.rt.compute_stream,
+                ))?;
+            }
+        }
+
+        if copy_s_from_gpu {
+            let src_s = self.seq_states[src_slot].s_state_buf;
+            let dst_s = self.seq_states[dst_slot].s_state_buf;
+            unsafe {
+                check_cu((self.rt.api.cu_memcpy_dtod_async)(
+                    dst_s,
+                    src_s,
+                    self.ckpt_bytes,
+                    self.rt.compute_stream,
+                ))?;
+            }
+            self.rt.blocking_sync_compute()?;
+            let mut gdp_buf = vec![0u8; self.ckpt_bytes];
+            self.rt.copy_dtoh_sync(&mut gdp_buf, dst_s)?;
+            self.seq_states[dst_slot].reset_ckpts(Some((target_pos, gdp_buf)));
+        } else if let Some(buf) = gdp_arc {
+            let dst_s = self.seq_states[dst_slot].s_state_buf;
+            self.rt.copy_htod_sync(dst_s, &buf)?;
+            self.rt.blocking_sync_compute()?;
+            let dst = &mut self.seq_states[dst_slot];
+            dst.ckpt_ring.clear();
+            dst.pinned_prefill_ckpt = None;
+            dst.aligned_ckpt = Some((target_pos, buf));
+        } else {
+            self.rt.blocking_sync_compute()?;
+        }
+
+        let dst = &mut self.seq_states[dst_slot];
+        if needed_pages > 0 {
+            for (l, chunk) in dst_handles.chunks_exact(needed_pages).enumerate() {
+                dst.page_handles[l].extend_from_slice(chunk);
+                dst.block_tables[l].extend(chunk.iter().map(|h| h.0));
+            }
+        }
+        dst.pos = target_pos;
+        dst.mtp_pos = 0;
+        dst.has_last_h = false;
+        self.last_bt_state = None;
+        self.last_mtp_bt_state = None;
+        self.verify_gdp_replay_lens = [0; MAX_BATCH];
+        Ok(true)
+    }
+
     pub fn shrink_vram_vmm(&mut self, target_release_bytes: usize) -> Result<usize, ModelError> {
         if target_release_bytes == 0 {
             return Ok(0);

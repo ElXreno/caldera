@@ -5144,6 +5144,38 @@ impl CalderaEngine {
                     None
                 };
 
+                let other_slot = 1 - seq_slot;
+                let sibling_clone_target = if !capture_trace
+                    && !tap_enabled
+                    && m5.seq_trackers[other_slot].abl4_hash == abl4_h
+                    && m5.seq_trackers[other_slot].adapter_hash == adapter_h
+                    && m5.seq_trackers[other_slot].tokens.len() >= MISTRAL5_SDSA_TOKENS_PER_PAGE
+                    && prompt_tokens.len() > MISTRAL5_SDSA_TOKENS_PER_PAGE
+                {
+                    let other_toks = &m5.seq_trackers[other_slot].tokens;
+                    let max_cmp = other_toks.len().min(prompt_tokens.len() - 1);
+                    let mut lcp = 0usize;
+                    while lcp < max_cmp && other_toks[lcp] == prompt_tokens[lcp] {
+                        lcp += 1;
+                    }
+                    m5.model
+                        .ckpt_positions_le(other_slot, lcp)
+                        .into_iter()
+                        .find(|&p| {
+                            p > live_rewind_target.unwrap_or(0)
+                                && image_hashes_match_live_prefix(
+                                    &m5.seq_trackers[other_slot].image_hashes,
+                                    &req_imgs,
+                                    p,
+                                )
+                        })
+                } else {
+                    None
+                };
+
+                let best_live_len = live_rewind_target
+                    .unwrap_or(0)
+                    .max(sibling_clone_target.unwrap_or(0));
                 let best_parked = if !capture_trace && !tap_enabled {
                     find_best_parked_mistral5(
                         m5,
@@ -5151,7 +5183,7 @@ impl CalderaEngine {
                         &req_imgs,
                         &adapter_h,
                         &abl4_h,
-                        live_rewind_target.unwrap_or(0),
+                        best_live_len,
                     )
                 } else {
                     None
@@ -5159,6 +5191,37 @@ impl CalderaEngine {
 
                 let mut restored_len = 0usize;
                 if best_parked.is_none()
+                    && let Some(target_pos) = sibling_clone_target
+                {
+                    if m5.model.seq_len(seq_slot) > 0
+                        && let Err(e) = park_seq_s_state(m5, seq_slot, true)
+                    {
+                        log_warn("park", &format!("slot={seq_slot} park failed: {e}"));
+                    }
+                    if m5
+                        .model
+                        .clone_seq_prefix_from_slot(seq_slot, other_slot, target_pos)?
+                    {
+                        m5.seq_trackers[seq_slot].tokens = prompt_tokens[..target_pos].to_vec();
+                        m5.seq_trackers[seq_slot].abl4_hash = abl4_h;
+                        m5.seq_trackers[seq_slot].adapter_hash = adapter_h;
+                        m5.seq_trackers[seq_slot].image_hashes = req_imgs
+                            .iter()
+                            .copied()
+                            .filter(|&(s, _, _)| s < target_pos)
+                            .collect();
+                        restored_len = target_pos;
+                        log_info(
+                            "cache",
+                            &format!(
+                                "slot={seq_slot} cloned_from={other_slot} matched={target_pos} in_tok={}",
+                                prompt_tokens.len(),
+                            ),
+                        );
+                    }
+                }
+                if restored_len == 0
+                    && best_parked.is_none()
                     && let Some(target_pos) = live_rewind_target
                     && m5.model.rewind_seq_to_ckpt(seq_slot, target_pos)?
                 {
@@ -5167,8 +5230,23 @@ impl CalderaEngine {
                         .image_hashes
                         .retain(|&(s, _, _)| s < target_pos);
                     restored_len = target_pos;
-                } else {
-                    let prefetched = best_parked.and_then(|(hash, _)| {
+                }
+                if restored_len == 0 {
+                    let fallback_parked = best_parked.or_else(|| {
+                        if !capture_trace && !tap_enabled {
+                            find_best_parked_mistral5(
+                                m5,
+                                prompt_tokens,
+                                &req_imgs,
+                                &adapter_h,
+                                &abl4_h,
+                                0,
+                            )
+                        } else {
+                            None
+                        }
+                    });
+                    let prefetched = fallback_parked.and_then(|(hash, _)| {
                         m5.ram_parked
                             .get(&hash)
                             .map(|e| (e.token_count, Arc::clone(&e.kv_buf), Arc::clone(&e.gdp_buf)))
@@ -5178,7 +5256,7 @@ impl CalderaEngine {
                     {
                         log_warn("park", &format!("slot={seq_slot} park failed: {e}"));
                     }
-                    if let Some((hash, _)) = best_parked
+                    if let Some((hash, _)) = fallback_parked
                         && let Some(token_count) =
                             try_restore_parked_mistral5_with_mem(m5, seq_slot, hash, prefetched)
                     {
@@ -5206,7 +5284,7 @@ impl CalderaEngine {
                     log_info(
                         "cache",
                         &format!(
-                            "slot={seq_slot} in_tok={} prev_len={prev_len} lcp={miss_lcp} matched={restored_len} live_rewind={live_rewind_target:?} imgs={}",
+                            "slot={seq_slot} in_tok={} prev_len={prev_len} lcp={miss_lcp} matched={restored_len} live_rewind={live_rewind_target:?} sibling={sibling_clone_target:?} imgs={}",
                             prompt_tokens.len(),
                             req_imgs.len(),
                         ),
@@ -5254,12 +5332,19 @@ impl CalderaEngine {
                 let other_busy = self.batch_coord.other_slot_busy(seq_slot);
                 let step_chunk = if priority == RequestPriority::Background && !capture_trace {
                     MISTRAL5_CHUNK_TOKENS
-                } else if other_busy && !capture_trace && image_slices.is_empty() {
+                } else if other_busy && !capture_trace {
                     B2_PREFILL_INTERLEAVE_CHUNK
                 } else {
                     prompt_tokens.len() - cursor
                 };
-                let end = (cursor + step_chunk).min(prompt_tokens.len());
+                let mut end = (cursor + step_chunk).min(prompt_tokens.len());
+                if end < prompt_tokens.len()
+                    && let Some(&(_, img_end, _)) = req_image_hashes
+                        .iter()
+                        .find(|&&(s, e, _)| s < end && e > end)
+                {
+                    end = img_end.min(prompt_tokens.len());
+                }
                 let is_last = end == prompt_tokens.len();
                 let slice = &prompt_tokens[cursor..end];
 
@@ -6216,6 +6301,36 @@ impl CalderaEngine {
         })();
 
         let decode_ns = t_decode_start.elapsed().as_nanos() as u64;
+
+        if decode_res.is_ok() && !capture_trace && !self.batch_coord.other_slot_busy(seq_slot) {
+            let mut guard = self.inner.lock().unwrap();
+            let inner = &mut *guard;
+            if !inner.debug_taps.enabled
+                && let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut()
+            {
+                let tracker_len = m5.seq_trackers[seq_slot].tokens.len();
+                if tracker_len >= MISTRAL5_SDSA_TOKENS_PER_PAGE
+                    && let Some(park_pos) = m5
+                        .model
+                        .ckpt_positions_le(seq_slot, tracker_len)
+                        .into_iter()
+                        .find(|&p| {
+                            !m5.seq_trackers[seq_slot]
+                                .image_hashes
+                                .iter()
+                                .any(|&(s, e, _)| s < p && e > p)
+                        })
+                    && park_pos.abs_diff(m5.last_disk_park_len[seq_slot])
+                        >= DISK_PARK_MIN_GAP_TOKENS
+                    && let Err(e) = park_seq_s_state(m5, seq_slot, false)
+                {
+                    log_warn(
+                        "park",
+                        &format!("post-decode slot={seq_slot} park failed: {e}"),
+                    );
+                }
+            }
+        }
 
         let (expert_hit_pct, mtp_accepted, mtp_drafts, batch_size) = {
             let _lease = self.gate.acquire(RequestPriority::Interactive);
