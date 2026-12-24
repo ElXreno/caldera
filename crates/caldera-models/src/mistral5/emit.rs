@@ -993,6 +993,8 @@ impl<'a> Mistral5Model<'a> {
                     top_k: self.m5_config.idx_top_k as u32,
                     causal: true,
                     enable_pdl,
+                    scratch: self.scratch.sdsa_topk_scratch,
+                    scratch_bytes: self.scratch.sdsa_topk_scratch_bytes,
                 },
             )?;
             if let Some(t0) = t_tk {

@@ -1836,6 +1836,7 @@ impl<'a> Mistral5Model<'a> {
         let off_sdsa_sel_counts = u_res(&mut u_cur, chunk_cap * 4);
         let wide_sdsa_scores_elems = (16 * 1_048_576usize).max(self.scratch.sdsa_scores_cap_elems);
         let off_sdsa_scores = u_res(&mut u_cur, wide_sdsa_scores_elems * 4);
+        let off_sdsa_topk_scratch = u_res(&mut u_cur, self.scratch.sdsa_topk_scratch_bytes);
         union_end = union_end.max(u_cur);
 
         u_cur = union_base;
@@ -1881,6 +1882,7 @@ impl<'a> Mistral5Model<'a> {
         s.sdsa_sel_counts = loan_base + off_sdsa_sel_counts as u64;
         s.sdsa_scores = loan_base + off_sdsa_scores as u64;
         s.sdsa_scores_cap_elems = wide_sdsa_scores_elems;
+        s.sdsa_topk_scratch = loan_base + off_sdsa_topk_scratch as u64;
         s.moe_router_logits = loan_base + off_moe_router_logits as u64;
         s.moe_expert_ids = loan_base + off_moe_expert_ids as u64;
         s.moe_expert_weights = loan_base + off_moe_expert_weights as u64;

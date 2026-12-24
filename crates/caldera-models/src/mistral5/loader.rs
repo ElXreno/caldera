@@ -722,7 +722,9 @@ impl<'a> Mistral5Model<'a> {
                 decode_moe_q_lat + decode_moe_q_exp.max(decode_moe_q8_mask),
                 256,
             );
-            let sdsa_scores_cap_elems = (MAX_BATCH * m5_config.context_length).min(2 * 1_048_576);
+            let sdsa_scores_cap_elems = (4 * m5_config.context_length).min(4 * 1_048_576);
+            let sdsa_topk_scratch_bytes =
+                KernelLibrary::sdsa_idx_topk_scratch_bytes(m5_config.idx_top_k as u32);
 
             let mut s_off = 0usize;
             let mut s_res = |bytes: usize| -> usize {
@@ -850,6 +852,7 @@ impl<'a> Mistral5Model<'a> {
             let off_sdsa_sel_indices =
                 u_res(&mut u_cur, base_scratch_chunk * m5_config.idx_top_k * 4);
             let off_sdsa_sel_counts = u_res(&mut u_cur, base_scratch_chunk * 4);
+            let off_sdsa_topk_scratch = u_res(&mut u_cur, sdsa_topk_scratch_bytes);
             union_end = union_end.max(u_cur);
 
             u_cur = union_base;
@@ -897,6 +900,8 @@ impl<'a> Mistral5Model<'a> {
                 sdsa_sel_counts: scratch_slab + off_sdsa_sel_counts as u64,
                 sdsa_scores: scratch_slab + off_sdsa_scores as u64,
                 sdsa_scores_cap_elems,
+                sdsa_topk_scratch: scratch_slab + off_sdsa_topk_scratch as u64,
+                sdsa_topk_scratch_bytes,
                 moe_router_logits: scratch_slab + off_moe_router_logits as u64,
                 moe_expert_ids: scratch_slab + off_moe_expert_ids as u64,
                 moe_expert_weights: scratch_slab + off_moe_expert_weights as u64,

@@ -613,6 +613,8 @@ pub struct SdsaIdxTopkParams {
     pub top_k: u32,
     pub causal: bool,
     pub enable_pdl: bool,
+    pub scratch: CuDevicePtr,
+    pub scratch_bytes: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2068,6 +2070,10 @@ pub struct KernelLibrary<'a> {
     sdsa_idx_prepare_fn: CuFunction,
     sdsa_idx_scores_fn: CuFunction,
     sdsa_idx_topk_fn: CuFunction,
+    sdsa_idx_topk_chunk_reg8k_fn: CuFunction,
+    sdsa_idx_topk_chunk_fn: CuFunction,
+    sdsa_idx_topk_group_fn: CuFunction,
+    sdsa_idx_topk_merge_fn: CuFunction,
     sdsa_attend_fn: CuFunction,
     sdsa_attend_grouped4_fn: CuFunction,
     moe_router_sigmoid_top10_fn: CuFunction,
@@ -2106,6 +2112,7 @@ pub struct KernelLibrary<'a> {
     mxfp4_moe_prefill_gemm_pq_64x64_fn: Option<CuFunction>,
     mxfp4_moe_prefill_gemm_pq_64x32_fn: Option<CuFunction>,
     sdsa_idx_scores_qmma_fn: Option<CuFunction>,
+    sdsa_idx_scores_decode_qmma_fn: Option<CuFunction>,
     sdsa_attend_flash16_fn: Option<CuFunction>,
     gdp_gram_tf32_fn: Option<CuFunction>,
     gdp_scan_prompt_tf32_fn: Option<CuFunction>,
@@ -2679,6 +2686,14 @@ impl<'a> KernelLibrary<'a> {
             let sdsa_idx_scores_fn =
                 load_module_fn(rt, mistral5_general_module, "sdsa_idx_scores")?;
             let sdsa_idx_topk_fn = load_module_fn(rt, mistral5_general_module, "sdsa_idx_topk")?;
+            let sdsa_idx_topk_chunk_reg8k_fn =
+                load_module_fn(rt, mistral5_general_module, "sdsa_idx_topk_chunk_reg8k")?;
+            let sdsa_idx_topk_chunk_fn =
+                load_module_fn(rt, mistral5_general_module, "sdsa_idx_topk_chunk")?;
+            let sdsa_idx_topk_group_fn =
+                load_module_fn(rt, mistral5_general_module, "sdsa_idx_topk_group")?;
+            let sdsa_idx_topk_merge_fn =
+                load_module_fn(rt, mistral5_general_module, "sdsa_idx_topk_merge")?;
             let sdsa_attend_fn = load_module_fn(rt, mistral5_general_module, "sdsa_attend")?;
             let sdsa_attend_grouped4_fn =
                 load_module_fn(rt, mistral5_general_module, "sdsa_attend_grouped4")?;
@@ -2728,6 +2743,7 @@ impl<'a> KernelLibrary<'a> {
                 mxfp4_moe_prefill_gemm_pq_64x64_fn,
                 mxfp4_moe_prefill_gemm_pq_64x32_fn,
                 sdsa_idx_scores_qmma_fn,
+                sdsa_idx_scores_decode_qmma_fn,
                 sdsa_attend_flash16_fn,
                 gdp_gram_tf32_fn,
                 gdp_scan_prompt_tf32_fn,
@@ -2778,6 +2794,7 @@ impl<'a> KernelLibrary<'a> {
                     Some(load_module_fn(rt, m, "mxfp4_moe_prefill_gemm_pq_64x64")?),
                     Some(load_module_fn(rt, m, "mxfp4_moe_prefill_gemm_pq_64x32")?),
                     Some(load_module_fn(rt, m, "sdsa_idx_scores_qmma")?),
+                    Some(load_module_fn(rt, m, "sdsa_idx_scores_decode_qmma")?),
                     {
                         let f = load_module_fn(rt, m, "sdsa_attend_flash16")?;
                         unsafe {
@@ -2792,7 +2809,7 @@ impl<'a> KernelLibrary<'a> {
                 (
                     None, None, None, None, None, None, None, None, None, None, None, None, None,
                     None, None, None, None, None, None, None, None, None, None, None, None, None,
-                    None,
+                    None, None,
                 )
             };
 
@@ -3200,6 +3217,10 @@ impl<'a> KernelLibrary<'a> {
                 sdsa_idx_prepare_fn,
                 sdsa_idx_scores_fn,
                 sdsa_idx_topk_fn,
+                sdsa_idx_topk_chunk_reg8k_fn,
+                sdsa_idx_topk_chunk_fn,
+                sdsa_idx_topk_group_fn,
+                sdsa_idx_topk_merge_fn,
                 sdsa_attend_fn,
                 sdsa_attend_grouped4_fn,
                 moe_router_sigmoid_top10_fn,
@@ -3238,6 +3259,7 @@ impl<'a> KernelLibrary<'a> {
                 mxfp4_moe_prefill_gemm_pq_64x64_fn,
                 mxfp4_moe_prefill_gemm_pq_64x32_fn,
                 sdsa_idx_scores_qmma_fn,
+                sdsa_idx_scores_decode_qmma_fn,
                 sdsa_attend_flash16_fn,
                 gdp_gram_tf32_fn,
                 gdp_scan_prompt_tf32_fn,
@@ -3414,7 +3436,18 @@ impl<'a> KernelLibrary<'a> {
             ("gdp_scan_prompt_tf32", self.gdp_scan_prompt_tf32_fn),
             ("sdsa_idx_scores", Some(self.sdsa_idx_scores_fn)),
             ("sdsa_idx_scores_qmma", self.sdsa_idx_scores_qmma_fn),
+            (
+                "sdsa_idx_scores_decode_qmma",
+                self.sdsa_idx_scores_decode_qmma_fn,
+            ),
             ("sdsa_idx_topk", Some(self.sdsa_idx_topk_fn)),
+            (
+                "sdsa_idx_topk_chunk_reg8k",
+                Some(self.sdsa_idx_topk_chunk_reg8k_fn),
+            ),
+            ("sdsa_idx_topk_chunk", Some(self.sdsa_idx_topk_chunk_fn)),
+            ("sdsa_idx_topk_group", Some(self.sdsa_idx_topk_group_fn)),
+            ("sdsa_idx_topk_merge", Some(self.sdsa_idx_topk_merge_fn)),
             ("sdsa_attend", Some(self.sdsa_attend_fn)),
             ("sdsa_attend_grouped4", Some(self.sdsa_attend_grouped4_fn)),
             ("sdsa_attend_flash16", self.sdsa_attend_flash16_fn),
@@ -6385,9 +6418,32 @@ impl<'a> KernelLibrary<'a> {
             );
             return unsafe { cfg.launch(self.rt, qmma_fn, stream, &mut args) };
         }
+        if p.num_queries < 16
+            && p.idx_heads == 4
+            && p.idx_dim == 128
+            && let Some(dec_fn) = self.sdsa_idx_scores_decode_qmma_fn
+        {
+            let cfg = PdlLaunchConfig::new(
+                [p.max_kv_len.div_ceil(64), p.num_queries.div_ceil(4), 1],
+                [128, 1, 1],
+                0,
+                p.enable_pdl,
+            );
+            return unsafe { cfg.launch(self.rt, dec_fn, stream, &mut args) };
+        }
         let grid_x = p.max_kv_len.div_ceil(8);
         let cfg = PdlLaunchConfig::new([grid_x, p.num_queries, 1], [256, 1, 1], 0, p.enable_pdl);
         unsafe { cfg.launch(self.rt, self.sdsa_idx_scores_fn, stream, &mut args) }
+    }
+
+    pub fn sdsa_idx_topk_scratch_bytes(top_k: u32) -> usize {
+        let max_blocks = 256usize;
+        let max_groups = max_blocks.div_ceil(8);
+        let cand_bytes = (max_blocks * top_k as usize * 8).next_multiple_of(256)
+            + (max_blocks * 4).next_multiple_of(256);
+        let gcand_bytes = (max_groups * top_k as usize * 8).next_multiple_of(256)
+            + (max_groups * 4).next_multiple_of(256);
+        cand_bytes + gcand_bytes + 512
     }
 
     pub fn sdsa_idx_topk(
@@ -6400,6 +6456,161 @@ impl<'a> KernelLibrary<'a> {
         }
         let mut causal = u32::from(p.causal);
         let mut pdl = u32::from(p.enable_pdl);
+        if p.scores_stride >= 32_768 && p.scratch != 0 && p.top_k <= 8192 {
+            let min_chunk = 8192u32.max(p.top_k);
+            let by_keys = p.scores_stride.div_ceil(min_chunk);
+            let by_budget = 256u32 / p.num_queries.max(1);
+            let raw_chunks = by_keys.min(by_budget).min(64);
+            if raw_chunks >= 2 {
+                let mut chunk = p.scores_stride.div_ceil(raw_chunks).next_multiple_of(1024);
+                let mut chunks = p.scores_stride.div_ceil(chunk);
+                if chunks >= 2 && chunk >= p.top_k {
+                    let cand_bytes =
+                        (p.num_queries as usize * chunks as usize * p.top_k as usize * 8)
+                            .next_multiple_of(256);
+                    let cnt_bytes =
+                        (p.num_queries as usize * chunks as usize * 4).next_multiple_of(256);
+                    let need_group = chunks > 8;
+                    let mut groups = chunks.div_ceil(8);
+                    let gcand_bytes = if need_group {
+                        (p.num_queries as usize * groups as usize * p.top_k as usize * 8)
+                            .next_multiple_of(256)
+                    } else {
+                        0
+                    };
+                    let gcnt_bytes = if need_group {
+                        (p.num_queries as usize * groups as usize * 4).next_multiple_of(256)
+                    } else {
+                        0
+                    };
+                    if p.scratch_bytes >= cand_bytes + cnt_bytes + gcand_bytes + gcnt_bytes {
+                        let mut cand_ptr = p.scratch;
+                        let mut cnt_ptr = cand_ptr + cand_bytes as u64;
+                        let mut c_args: [*mut c_void; 13] = [
+                            &mut p.scores as *mut CuDevicePtr as *mut c_void,
+                            &mut p.kv_lens as *mut CuDevicePtr as *mut c_void,
+                            &mut p.q_positions as *mut CuDevicePtr as *mut c_void,
+                            &mut p.seq_ids as *mut CuDevicePtr as *mut c_void,
+                            &mut cand_ptr as *mut CuDevicePtr as *mut c_void,
+                            &mut cnt_ptr as *mut CuDevicePtr as *mut c_void,
+                            &mut p.num_queries as *mut u32 as *mut c_void,
+                            &mut p.scores_stride as *mut u32 as *mut c_void,
+                            &mut p.top_k as *mut u32 as *mut c_void,
+                            &mut chunk as *mut u32 as *mut c_void,
+                            &mut chunks as *mut u32 as *mut c_void,
+                            &mut causal as *mut u32 as *mut c_void,
+                            &mut pdl as *mut u32 as *mut c_void,
+                        ];
+                        let chunk_fn = if chunk <= 8192 {
+                            self.sdsa_idx_topk_chunk_reg8k_fn
+                        } else {
+                            self.sdsa_idx_topk_chunk_fn
+                        };
+                        let c_cfg = PdlLaunchConfig::new(
+                            [chunks, p.num_queries, 1],
+                            [1024, 1, 1],
+                            0,
+                            p.enable_pdl,
+                        );
+                        unsafe { c_cfg.launch(self.rt, chunk_fn, stream, &mut c_args)? };
+
+                        if need_group {
+                            let mut gcand_ptr = cnt_ptr + cnt_bytes as u64;
+                            let mut gcnt_ptr = gcand_ptr + gcand_bytes as u64;
+                            let mut g_args: [*mut c_void; 15] = [
+                                &mut p.kv_lens as *mut CuDevicePtr as *mut c_void,
+                                &mut p.q_positions as *mut CuDevicePtr as *mut c_void,
+                                &mut p.seq_ids as *mut CuDevicePtr as *mut c_void,
+                                &mut cand_ptr as *mut CuDevicePtr as *mut c_void,
+                                &mut cnt_ptr as *mut CuDevicePtr as *mut c_void,
+                                &mut gcand_ptr as *mut CuDevicePtr as *mut c_void,
+                                &mut gcnt_ptr as *mut CuDevicePtr as *mut c_void,
+                                &mut p.num_queries as *mut u32 as *mut c_void,
+                                &mut p.scores_stride as *mut u32 as *mut c_void,
+                                &mut p.top_k as *mut u32 as *mut c_void,
+                                &mut chunk as *mut u32 as *mut c_void,
+                                &mut chunks as *mut u32 as *mut c_void,
+                                &mut groups as *mut u32 as *mut c_void,
+                                &mut causal as *mut u32 as *mut c_void,
+                                &mut pdl as *mut u32 as *mut c_void,
+                            ];
+                            let g_cfg = PdlLaunchConfig::new(
+                                [groups, p.num_queries, 1],
+                                [1024, 1, 1],
+                                0,
+                                p.enable_pdl,
+                            );
+                            unsafe {
+                                g_cfg.launch(
+                                    self.rt,
+                                    self.sdsa_idx_topk_group_fn,
+                                    stream,
+                                    &mut g_args,
+                                )?;
+                            }
+
+                            let mut eff_chunk = chunk * 8;
+                            let mut m_args: [*mut c_void; 14] = [
+                                &mut p.kv_lens as *mut CuDevicePtr as *mut c_void,
+                                &mut p.q_positions as *mut CuDevicePtr as *mut c_void,
+                                &mut p.seq_ids as *mut CuDevicePtr as *mut c_void,
+                                &mut gcand_ptr as *mut CuDevicePtr as *mut c_void,
+                                &mut gcnt_ptr as *mut CuDevicePtr as *mut c_void,
+                                &mut p.out_indices as *mut CuDevicePtr as *mut c_void,
+                                &mut p.out_counts as *mut CuDevicePtr as *mut c_void,
+                                &mut p.num_queries as *mut u32 as *mut c_void,
+                                &mut p.scores_stride as *mut u32 as *mut c_void,
+                                &mut p.top_k as *mut u32 as *mut c_void,
+                                &mut eff_chunk as *mut u32 as *mut c_void,
+                                &mut groups as *mut u32 as *mut c_void,
+                                &mut causal as *mut u32 as *mut c_void,
+                                &mut pdl as *mut u32 as *mut c_void,
+                            ];
+                            let m_cfg = PdlLaunchConfig::new(
+                                [p.num_queries, 1, 1],
+                                [1024, 1, 1],
+                                0,
+                                p.enable_pdl,
+                            );
+                            return unsafe {
+                                m_cfg.launch(
+                                    self.rt,
+                                    self.sdsa_idx_topk_merge_fn,
+                                    stream,
+                                    &mut m_args,
+                                )
+                            };
+                        }
+
+                        let mut m_args: [*mut c_void; 14] = [
+                            &mut p.kv_lens as *mut CuDevicePtr as *mut c_void,
+                            &mut p.q_positions as *mut CuDevicePtr as *mut c_void,
+                            &mut p.seq_ids as *mut CuDevicePtr as *mut c_void,
+                            &mut cand_ptr as *mut CuDevicePtr as *mut c_void,
+                            &mut cnt_ptr as *mut CuDevicePtr as *mut c_void,
+                            &mut p.out_indices as *mut CuDevicePtr as *mut c_void,
+                            &mut p.out_counts as *mut CuDevicePtr as *mut c_void,
+                            &mut p.num_queries as *mut u32 as *mut c_void,
+                            &mut p.scores_stride as *mut u32 as *mut c_void,
+                            &mut p.top_k as *mut u32 as *mut c_void,
+                            &mut chunk as *mut u32 as *mut c_void,
+                            &mut chunks as *mut u32 as *mut c_void,
+                            &mut causal as *mut u32 as *mut c_void,
+                            &mut pdl as *mut u32 as *mut c_void,
+                        ];
+                        let m_cfg = PdlLaunchConfig::new(
+                            [p.num_queries, 1, 1],
+                            [1024, 1, 1],
+                            0,
+                            p.enable_pdl,
+                        );
+                        return unsafe {
+                            m_cfg.launch(self.rt, self.sdsa_idx_topk_merge_fn, stream, &mut m_args)
+                        };
+                    }
+                }
+            }
+        }
         let mut args: [*mut c_void; 11] = [
             &mut p.scores as *mut CuDevicePtr as *mut c_void,
             &mut p.kv_lens as *mut CuDevicePtr as *mut c_void,

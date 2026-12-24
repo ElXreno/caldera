@@ -879,6 +879,8 @@ fn bench_mistral5_kernels() {
 
         let d_sel_idx = DevBuf::from_slice(&rt, &(0..2048u32).collect::<Vec<u32>>());
         let d_sel_cnt = DevBuf::from_slice(&rt, &[2048u32]);
+        let topk_scratch_bytes = KernelLibrary::sdsa_idx_topk_scratch_bytes(2048);
+        let d_topk_scratch = DevBuf::alloc(&rt, topk_scratch_bytes);
         let us_topk = bench_kernel(&rt, 5, 80, || {
             lib.sdsa_idx_topk(
                 rt.compute_stream,
@@ -894,11 +896,125 @@ fn bench_mistral5_kernels() {
                     top_k: 2048,
                     causal: true,
                     enable_pdl: false,
+                    scratch: d_topk_scratch.ptr,
+                    scratch_bytes: topk_scratch_bytes,
                 },
             )
             .unwrap();
         });
         report("sdsa_idx_topk Q1 KV=32768", us_topk, (kv_len * 4) as u64, 0);
+
+        {
+            let kv_long = 524_288usize;
+            let n_pages_long = kv_long.div_ceil(tokens_per_page);
+            let bt_long: Vec<u32> = (0..n_pages_long as u32).collect();
+            let d_pages_long = DevBuf::alloc_u8_fill(&rt, n_pages_long * page_bytes, 0x3c);
+            let d_bt_long = DevBuf::from_slice(&rt, &bt_long);
+            let d_kv_long = DevBuf::from_slice(&rt, &[kv_long as u32]);
+            let d_qpos4 = DevBuf::from_slice(
+                &rt,
+                &[
+                    (kv_long - 4) as u32,
+                    (kv_long - 3) as u32,
+                    (kv_long - 2) as u32,
+                    (kv_long - 1) as u32,
+                ],
+            );
+            let d_scores_long = DevBuf::alloc_f32_pattern(&rt, 4 * kv_long, 71);
+            let d_sel_idx4 = DevBuf::alloc(&rt, 4 * 2048 * 4);
+            let d_sel_cnt4 = DevBuf::alloc(&rt, 4 * 4);
+            for &nq in &[1usize, 4usize] {
+                let us_sc = bench_kernel(&rt, 5, 40, || {
+                    lib.sdsa_idx_scores(
+                        rt.compute_stream,
+                        SdsaIdxScoresParams {
+                            qf: d_qf.ptr,
+                            qw: d_qw.ptr,
+                            kv_pages: d_pages_long.ptr,
+                            block_tables: d_bt_long.ptr,
+                            kv_lens: d_kv_long.ptr,
+                            q_positions: d_qpos4.ptr,
+                            seq_ids: 0,
+                            scores_out: d_scores_long.ptr,
+                            num_queries: nq as u32,
+                            max_kv_len: kv_long as u32,
+                            scores_stride: kv_long as u32,
+                            idx_heads: idx_heads as u32,
+                            idx_dim: idx_dim as u32,
+                            page_bytes: page_bytes as u32,
+                            tokens_per_page: tokens_per_page as u32,
+                            idx_offset_in_page: idx_off as u32,
+                            block_table_stride: n_pages_long as u32,
+                            causal: true,
+                            enable_pdl: false,
+                        },
+                    )
+                    .unwrap();
+                });
+                report(
+                    &format!("sdsa_idx_scores Q{nq} KV=524288"),
+                    us_sc,
+                    (kv_long * (idx_dim + 4) + nq * kv_long * 4) as u64,
+                    0,
+                );
+
+                let us_tk_1cta = bench_kernel(&rt, 3, 20, || {
+                    lib.sdsa_idx_topk(
+                        rt.compute_stream,
+                        SdsaIdxTopkParams {
+                            scores: d_scores_long.ptr,
+                            kv_lens: d_kv_long.ptr,
+                            q_positions: d_qpos4.ptr,
+                            seq_ids: 0,
+                            out_indices: d_sel_idx4.ptr,
+                            out_counts: d_sel_cnt4.ptr,
+                            num_queries: nq as u32,
+                            scores_stride: kv_long as u32,
+                            top_k: 2048,
+                            causal: true,
+                            enable_pdl: false,
+                            scratch: 0,
+                            scratch_bytes: 0,
+                        },
+                    )
+                    .unwrap();
+                });
+                report(
+                    &format!("sdsa_idx_topk_1cta Q{nq} KV=524288"),
+                    us_tk_1cta,
+                    (nq * kv_long * 4) as u64,
+                    0,
+                );
+
+                let us_tk_split = bench_kernel(&rt, 5, 40, || {
+                    lib.sdsa_idx_topk(
+                        rt.compute_stream,
+                        SdsaIdxTopkParams {
+                            scores: d_scores_long.ptr,
+                            kv_lens: d_kv_long.ptr,
+                            q_positions: d_qpos4.ptr,
+                            seq_ids: 0,
+                            out_indices: d_sel_idx4.ptr,
+                            out_counts: d_sel_cnt4.ptr,
+                            num_queries: nq as u32,
+                            scores_stride: kv_long as u32,
+                            top_k: 2048,
+                            causal: true,
+                            enable_pdl: false,
+                            scratch: d_topk_scratch.ptr,
+                            scratch_bytes: topk_scratch_bytes,
+                        },
+                    )
+                    .unwrap();
+                });
+                report(
+                    &format!("sdsa_idx_topk_split Q{nq} KV=524288"),
+                    us_tk_split,
+                    (nq * kv_long * 4) as u64,
+                    0,
+                );
+            }
+        }
 
         let d_q = DevBuf::alloc_f32_pattern(&rt, 16 * num_q_heads * head_dim, 58);
         let d_ao = DevBuf::alloc(&rt, 16 * num_q_heads * head_dim * 4);

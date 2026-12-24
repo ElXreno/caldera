@@ -374,6 +374,8 @@ pub(super) struct ActivationScratch {
     pub(super) sdsa_sel_counts: CuDevicePtr,
     pub(super) sdsa_scores: CuDevicePtr,
     pub(super) sdsa_scores_cap_elems: usize,
+    pub(super) sdsa_topk_scratch: CuDevicePtr,
+    pub(super) sdsa_topk_scratch_bytes: usize,
     pub(super) moe_router_logits: CuDevicePtr,
     pub(super) moe_expert_ids: CuDevicePtr,
     pub(super) moe_expert_weights: CuDevicePtr,
