@@ -1907,9 +1907,6 @@ impl<'a> Mistral5Model<'a> {
         if self.m5_config.hidden_size < 1024 {
             return Ok(None);
         }
-        if self.vram_vmm.mapped_bytes() < self.vram_vmm.reserved_bytes() {
-            return Ok(None);
-        }
         let need_wide_scratch = total_tokens > self.scratch.chunk_cap;
         let want_medium_staging =
             !need_wide_scratch && !self.all_on_card && self.n_moe > 0 && total_tokens >= 64;
@@ -1923,6 +1920,14 @@ impl<'a> Mistral5Model<'a> {
             self.ensure_mtp_pages(seq_slot, mtp_start + total_tokens)?;
         }
 
+        let sbs_per_slab = (self.vram_vmm.slab_bytes() / self.arena.superblock_bytes).max(1);
+        let mut mapped_hi = self.arena.expert_hi;
+        while mapped_hi < self.arena.kv_lo && self.vram_vmm.is_slab_mapped(mapped_hi / sbs_per_slab)
+        {
+            mapped_hi += 1;
+        }
+        let mapped_free_sbs = mapped_hi.saturating_sub(self.arena.expert_hi);
+
         let can_shrink = allow_shrink && !self.all_on_card && self.allow_dynamic_lending;
         let slots_per_sb = (SUPERBLOCK_BYTES / self.expert_blob_bytes.max(1)).max(1);
 
@@ -1931,7 +1936,7 @@ impl<'a> Mistral5Model<'a> {
             let desired_bank = (total_tokens / 4).clamp(48, 96).min(self.expert_count);
             let desired_extra_slots = (2 * desired_bank).saturating_sub(base_slots);
             let needed_sbs = desired_extra_slots.div_ceil(slots_per_sb);
-            let free_sbs = self.arena.free_blocks();
+            let free_sbs = mapped_free_sbs;
             let loan_sbs = needed_sbs.min(free_sbs);
             if loan_sbs == 0 {
                 return Ok(None);
@@ -1965,8 +1970,7 @@ impl<'a> Mistral5Model<'a> {
         let _ = self.expert_cache.drain_pending_promotions();
         self.rt.blocking_sync_compute()?;
 
-        let avail_sbs =
-            self.arena.free_blocks() + if can_shrink { self.arena.expert_hi } else { 0 };
+        let avail_sbs = mapped_free_sbs + if can_shrink { self.arena.expert_hi } else { 0 };
 
         let mut chosen: Option<(usize, usize, usize, bool)> = None;
         let mut w = total_tokens.min(MAX_PROMPT_CHUNK);
@@ -1985,7 +1989,7 @@ impl<'a> Mistral5Model<'a> {
                 for _ in 0..4 {
                     let stg_sbs = (2 * b_slots * self.expert_blob_bytes).div_ceil(SUPERBLOCK_BYTES);
                     let tot_sbs = scratch_sbs + stg_sbs;
-                    let shrink = tot_sbs.saturating_sub(self.arena.free_blocks());
+                    let shrink = tot_sbs.saturating_sub(mapped_free_sbs);
                     let rem_hi = self.arena.expert_hi.saturating_sub(shrink);
                     let rem_slots = rem_hi * slots_per_sb;
                     let alloc_after = caldera_kv::allocate_weighted_slots(
@@ -2044,7 +2048,7 @@ impl<'a> Mistral5Model<'a> {
             return Ok(None);
         };
 
-        let shrink_n = loan_sbs.saturating_sub(self.arena.free_blocks());
+        let shrink_n = loan_sbs.saturating_sub(mapped_free_sbs);
         let shrunk_experts = if shrink_n > 0 {
             let freed = self
                 .expert_cache
@@ -2062,7 +2066,8 @@ impl<'a> Mistral5Model<'a> {
         } else {
             false
         };
-        if self.arena.free_blocks() < loan_sbs {
+        let mapped_free_after = mapped_hi.saturating_sub(self.arena.expert_hi);
+        if mapped_free_after < loan_sbs {
             if shrunk_experts {
                 let _ = self.maybe_lend_free_sbs_to_experts()?;
                 self.all_on_card = (0..self._n_expert_layers)

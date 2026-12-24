@@ -1136,7 +1136,7 @@ pub fn init_vram_arena<'a>(
         COARSE_VRAM_SLAB_BYTES
     } else {
         let headroom = if free_vram > (4 << 30) {
-            1280 << 20
+            1536 << 20
         } else {
             256 << 20
         };

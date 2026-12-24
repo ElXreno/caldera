@@ -2176,13 +2176,18 @@ impl<'a> Mistral5Model<'a> {
     }
 
     pub(super) fn maybe_lend_free_sbs_to_experts(&mut self) -> Result<usize, ModelError> {
-        if self.vram_vmm.mapped_bytes() < self.vram_vmm.reserved_bytes() {
-            return Ok(0);
+        let sbs_per_slab = (self.vram_vmm.slab_bytes() / self.arena.superblock_bytes).max(1);
+        let mut mapped_hi = self.arena.expert_hi;
+        while mapped_hi < self.arena.kv_lo && self.vram_vmm.is_slab_mapped(mapped_hi / sbs_per_slab)
+        {
+            mapped_hi += 1;
         }
+        let unmapped_gap = self.arena.kv_lo.saturating_sub(mapped_hi);
+        let eff_headroom = self.kv_headroom_sbs.saturating_add(unmapped_gap);
         let added = lend_free_sbs_to_experts(
             &mut self.arena,
             &mut self.expert_cache,
-            self.kv_headroom_sbs,
+            eff_headroom,
             self.allow_dynamic_lending,
             &self.expert_slot_weights,
         )?;
