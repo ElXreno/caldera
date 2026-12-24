@@ -1,0 +1,3007 @@
+use crate::ModelError;
+use crate::common::arena_host::{
+    VramShortLease, borrow_arena_short_lease, lend_free_sbs_to_experts, release_arena_short_lease,
+};
+use crate::common::{SUPERBLOCK_BYTES, TENSOR_ALIGN, align_up, check_cu};
+use caldera_cpu::{bf16_to_f32, f16_to_f32};
+use caldera_cuda::{
+    CuDevicePtr, CuEvent, CuFunction, CuModule, CuStream, CudaError, CudaRuntime, GemmOp,
+    HostMmapBuffer, NvrtcApi, NvrtcGemmBackend, PinnedHostMmap, TwoSidedSuperblockArena,
+};
+use caldera_formats::{GgufFile, GgufValue};
+use caldera_hal::DType;
+use caldera_kv::ExpertCacheBank;
+use std::collections::HashMap;
+use std::ffi::{CString, c_void};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::thread;
+use std::time::Instant;
+
+const MAX_AUX_MICROBATCH_TOKENS: usize = 8192;
+const AUX_STAGING_HOST_BYTES: usize = 16 << 20;
+
+const AUX_QWEN3_KERNELS_SRC: &str = r#"
+typedef unsigned char u8;
+typedef unsigned short u16;
+typedef unsigned int u32;
+typedef int i32;
+typedef unsigned long long u64;
+
+__device__ __forceinline__ float bf16_to_f32(u16 x) {
+    return __uint_as_float(((u32)x) << 16);
+}
+
+__device__ __forceinline__ u16 f32_to_bf16(float x) {
+    u16 out;
+    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(out) : "f"(x));
+    return out;
+}
+
+__device__ __forceinline__ float f16_to_f32(u16 x) {
+    float out;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(out) : "h"(x));
+    return out;
+}
+
+__device__ __forceinline__ u16 f32_to_f16(float x) {
+    u16 out;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(out) : "f"(x));
+    return out;
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ float load_half(u16 v) {
+    return IS_BF16 ? bf16_to_f32(v) : f16_to_f32(v);
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ u16 store_half(float v) {
+    return IS_BF16 ? f32_to_bf16(v) : f32_to_f16(v);
+}
+
+__device__ __forceinline__ float warp_reduce_sum(float v) {
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, off);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float block_reduce_sum(float v, float* s_warp, u32 num_warps) {
+    u32 tid = threadIdx.x;
+    u32 warp = tid >> 5;
+    u32 lane = tid & 31u;
+    v = warp_reduce_sum(v);
+    if (lane == 0u) {
+        s_warp[warp] = v;
+    }
+    __syncthreads();
+    float acc = (tid < num_warps) ? s_warp[tid] : 0.0f;
+    if (warp == 0u) {
+        acc = warp_reduce_sum(acc);
+        if (lane == 0u) {
+            s_warp[0] = acc;
+        }
+    }
+    __syncthreads();
+    float res = s_warp[0];
+    __syncthreads();
+    return res;
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ void rmsnorm_impl(
+    const u16* __restrict__ x,
+    const float* __restrict__ weight,
+    u16* __restrict__ out,
+    const u16* __restrict__ res_in,
+    u16* __restrict__ res_out,
+    u32 rows,
+    u32 hidden_size,
+    float eps
+) {
+    u32 row = blockIdx.x;
+    if (row >= rows) return;
+    u32 tid = threadIdx.x;
+    __shared__ float s_warp[8];
+    const u16* x_row = x + (u64)row * hidden_size;
+    u16* out_row = out + (u64)row * hidden_size;
+    const u16* r_in = res_in ? (res_in + (u64)row * hidden_size) : 0;
+    u16* r_out = res_out ? (res_out + (u64)row * hidden_size) : 0;
+
+    if (hidden_size == 1024u) {
+        u32 base = tid << 3;
+        u32 i0 = base + 0u, i1 = base + 1u, i2 = base + 2u, i3 = base + 3u;
+        u32 i4 = base + 4u, i5 = base + 5u, i6 = base + 6u, i7 = base + 7u;
+        float h0 = load_half<IS_BF16>(x_row[i0]) + (r_in ? load_half<IS_BF16>(r_in[i0]) : 0.0f);
+        float h1 = load_half<IS_BF16>(x_row[i1]) + (r_in ? load_half<IS_BF16>(r_in[i1]) : 0.0f);
+        float h2 = load_half<IS_BF16>(x_row[i2]) + (r_in ? load_half<IS_BF16>(r_in[i2]) : 0.0f);
+        float h3 = load_half<IS_BF16>(x_row[i3]) + (r_in ? load_half<IS_BF16>(r_in[i3]) : 0.0f);
+        float h4 = load_half<IS_BF16>(x_row[i4]) + (r_in ? load_half<IS_BF16>(r_in[i4]) : 0.0f);
+        float h5 = load_half<IS_BF16>(x_row[i5]) + (r_in ? load_half<IS_BF16>(r_in[i5]) : 0.0f);
+        float h6 = load_half<IS_BF16>(x_row[i6]) + (r_in ? load_half<IS_BF16>(r_in[i6]) : 0.0f);
+        float h7 = load_half<IS_BF16>(x_row[i7]) + (r_in ? load_half<IS_BF16>(r_in[i7]) : 0.0f);
+        float sq = h0 * h0 + h1 * h1 + h2 * h2 + h3 * h3 + h4 * h4 + h5 * h5 + h6 * h6 + h7 * h7;
+        sq = block_reduce_sum(sq, s_warp, 4u);
+        float inv = rsqrtf(sq * (1.0f / 1024.0f) + eps);
+        if (r_out) {
+            r_out[i0] = store_half<IS_BF16>(h0);
+            r_out[i1] = store_half<IS_BF16>(h1);
+            r_out[i2] = store_half<IS_BF16>(h2);
+            r_out[i3] = store_half<IS_BF16>(h3);
+            r_out[i4] = store_half<IS_BF16>(h4);
+            r_out[i5] = store_half<IS_BF16>(h5);
+            r_out[i6] = store_half<IS_BF16>(h6);
+            r_out[i7] = store_half<IS_BF16>(h7);
+        }
+        out_row[i0] = store_half<IS_BF16>(h0 * inv * weight[i0]);
+        out_row[i1] = store_half<IS_BF16>(h1 * inv * weight[i1]);
+        out_row[i2] = store_half<IS_BF16>(h2 * inv * weight[i2]);
+        out_row[i3] = store_half<IS_BF16>(h3 * inv * weight[i3]);
+        out_row[i4] = store_half<IS_BF16>(h4 * inv * weight[i4]);
+        out_row[i5] = store_half<IS_BF16>(h5 * inv * weight[i5]);
+        out_row[i6] = store_half<IS_BF16>(h6 * inv * weight[i6]);
+        out_row[i7] = store_half<IS_BF16>(h7 * inv * weight[i7]);
+        return;
+    }
+
+    float sq = 0.0f;
+    for (u32 i = tid; i < hidden_size; i += blockDim.x) {
+        float h = load_half<IS_BF16>(x_row[i]) + (r_in ? load_half<IS_BF16>(r_in[i]) : 0.0f);
+        sq += h * h;
+    }
+    sq = block_reduce_sum(sq, s_warp, blockDim.x >> 5);
+    float inv = rsqrtf(sq / (float)hidden_size + eps);
+    for (u32 i = tid; i < hidden_size; i += blockDim.x) {
+        float h = load_half<IS_BF16>(x_row[i]) + (r_in ? load_half<IS_BF16>(r_in[i]) : 0.0f);
+        if (r_out) r_out[i] = store_half<IS_BF16>(h);
+        out_row[i] = store_half<IS_BF16>(h * inv * weight[i]);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void aux_qwen3_rmsnorm_f16(
+    const u16* x, const float* weight, u16* out, const u16* res_in, u16* res_out,
+    u32 rows, u32 hidden_size, float eps
+) {
+    rmsnorm_impl<false>(x, weight, out, res_in, res_out, rows, hidden_size, eps);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void aux_qwen3_rmsnorm_bf16(
+    const u16* x, const float* weight, u16* out, const u16* res_in, u16* res_out,
+    u32 rows, u32 hidden_size, float eps
+) {
+    rmsnorm_impl<true>(x, weight, out, res_in, res_out, rows, hidden_size, eps);
+}
+
+__device__ __forceinline__ void fast_sincos(float angle, float& s, float& c) {
+    const float inv_2pi = 0.15915494309189534f;
+    const float two_pi_hi = 6.2831854820251465f;
+    const float two_pi_lo = -1.7484555314695172e-7f;
+    float k = rintf(angle * inv_2pi);
+    float r = fmaf(-k, two_pi_lo, fmaf(-k, two_pi_hi, angle));
+    asm("sin.approx.f32 %0, %1;" : "=f"(s) : "f"(r));
+    asm("cos.approx.f32 %0, %1;" : "=f"(c) : "f"(r));
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ void qknorm_rope_impl(
+    u16* __restrict__ qkv,
+    const float* __restrict__ q_norm,
+    const float* __restrict__ k_norm,
+    const float* __restrict__ inv_freq,
+    const u32* __restrict__ token_pos,
+    u32 total_tokens,
+    u32 num_q_heads,
+    u32 num_kv_heads,
+    u32 head_dim,
+    u32 qkv_stride,
+    float eps
+) {
+    u32 tok = blockIdx.x;
+    u32 warp = threadIdx.x >> 5;
+    u32 lane = threadIdx.x & 31u;
+    u32 head_global = blockIdx.y * 4u + warp;
+    u32 total_heads = num_q_heads + num_kv_heads;
+    if (tok >= total_tokens || head_global >= total_heads) return;
+
+    u32 is_k = (head_global >= num_q_heads) ? 1u : 0u;
+    u32 local_head = is_k ? (head_global - num_q_heads) : head_global;
+    u32 col_base = (is_k ? (num_q_heads * head_dim) : 0u) + local_head * head_dim;
+    u16* vec = qkv + (u64)tok * qkv_stride + col_base;
+    const float* norm_w = is_k ? k_norm : q_norm;
+    float pos = (float)token_pos[tok];
+
+    if (head_dim == 128u) {
+        u32 i0 = lane;
+        u32 i1 = lane + 64u;
+        u32 j0 = lane + 32u;
+        u32 j1 = lane + 96u;
+        float x_i0 = load_half<IS_BF16>(vec[i0]);
+        float x_i1 = load_half<IS_BF16>(vec[i1]);
+        float x_j0 = load_half<IS_BF16>(vec[j0]);
+        float x_j1 = load_half<IS_BF16>(vec[j1]);
+        if (norm_w) {
+            float sq = x_i0 * x_i0 + x_i1 * x_i1 + x_j0 * x_j0 + x_j1 * x_j1;
+            sq = warp_reduce_sum(sq);
+            float inv = rsqrtf(sq * (1.0f / 128.0f) + eps);
+            x_i0 = x_i0 * inv * norm_w[i0];
+            x_i1 = x_i1 * inv * norm_w[i1];
+            x_j0 = x_j0 * inv * norm_w[j0];
+            x_j1 = x_j1 * inv * norm_w[j1];
+        }
+        float s0, c0;
+        fast_sincos(pos * inv_freq[i0], s0, c0);
+        float s1, c1;
+        fast_sincos(pos * inv_freq[j0], s1, c1);
+        vec[i0] = store_half<IS_BF16>(x_i0 * c0 - x_i1 * s0);
+        vec[i1] = store_half<IS_BF16>(x_i0 * s0 + x_i1 * c0);
+        vec[j0] = store_half<IS_BF16>(x_j0 * c1 - x_j1 * s1);
+        vec[j1] = store_half<IS_BF16>(x_j0 * s1 + x_j1 * c1);
+        return;
+    }
+
+    u32 half = head_dim >> 1;
+    float inv = 1.0f;
+    if (norm_w) {
+        float sq = 0.0f;
+        for (u32 d = lane; d < head_dim; d += 32u) {
+            float v = load_half<IS_BF16>(vec[d]);
+            sq += v * v;
+        }
+        sq = warp_reduce_sum(sq);
+        inv = rsqrtf(sq / (float)head_dim + eps);
+    }
+    for (u32 i = lane; i < half; i += 32u) {
+        float x0 = load_half<IS_BF16>(vec[i]);
+        float x1 = load_half<IS_BF16>(vec[i + half]);
+        if (norm_w) {
+            x0 = x0 * inv * norm_w[i];
+            x1 = x1 * inv * norm_w[i + half];
+        }
+        float s, c;
+        fast_sincos(pos * inv_freq[i], s, c);
+        vec[i] = store_half<IS_BF16>(x0 * c - x1 * s);
+        vec[i + half] = store_half<IS_BF16>(x0 * s + x1 * c);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void aux_qwen3_qknorm_rope_f16(
+    u16* qkv, const float* q_norm, const float* k_norm, const float* inv_freq, const u32* token_pos,
+    u32 total_tokens, u32 num_q_heads, u32 num_kv_heads, u32 head_dim, u32 qkv_stride, float eps
+) {
+    qknorm_rope_impl<false>(
+        qkv, q_norm, k_norm, inv_freq, token_pos, total_tokens, num_q_heads, num_kv_heads, head_dim, qkv_stride, eps
+    );
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void aux_qwen3_qknorm_rope_bf16(
+    u16* qkv, const float* q_norm, const float* k_norm, const float* inv_freq, const u32* token_pos,
+    u32 total_tokens, u32 num_q_heads, u32 num_kv_heads, u32 head_dim, u32 qkv_stride, float eps
+) {
+    qknorm_rope_impl<true>(
+        qkv, q_norm, k_norm, inv_freq, token_pos, total_tokens, num_q_heads, num_kv_heads, head_dim, qkv_stride, eps
+    );
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ void flash_attn_impl(
+    const u16* __restrict__ qkv,
+    u16* __restrict__ out,
+    const u32* __restrict__ seq_offsets,
+    u32 num_seqs,
+    u32 num_q_heads,
+    u32 num_kv_heads,
+    u32 head_dim,
+    u32 qkv_stride,
+    float scale,
+    u32 causal
+) {
+    u32 seq_idx = blockIdx.z;
+    u32 q_head = blockIdx.y;
+    if (seq_idx >= num_seqs || q_head >= num_q_heads) return;
+
+    u32 s_start = seq_offsets[seq_idx];
+    u32 s_end = seq_offsets[seq_idx + 1u];
+    u32 s_len = s_end - s_start;
+    u32 q_tile_base = blockIdx.x * 4u;
+    if (q_tile_base >= s_len) return;
+
+    u32 tid = threadIdx.x;
+    u32 warp = tid >> 5;
+    u32 lane = tid & 31u;
+    u32 gqa = num_q_heads / num_kv_heads;
+    u32 kv_head = q_head / gqa;
+    u32 q_dim = num_q_heads * head_dim;
+    u32 kv_dim = num_kv_heads * head_dim;
+    u32 q_col_off = q_head * head_dim;
+    u32 k_col_off = q_dim + kv_head * head_dim;
+    u32 v_col_off = q_dim + kv_dim + kv_head * head_dim;
+
+    u32 q_pos = q_tile_base + warp;
+    bool q_valid = (q_pos < s_len);
+    u32 d0 = lane;
+    u32 d1 = lane + 32u;
+    u32 d2 = lane + 64u;
+    u32 d3 = lane + 96u;
+
+    float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+    if (q_valid) {
+        const u16* q_ptr = qkv + (u64)(s_start + q_pos) * qkv_stride + q_col_off;
+        if (d0 < head_dim) q0 = load_half<IS_BF16>(q_ptr[d0]);
+        if (d1 < head_dim) q1 = load_half<IS_BF16>(q_ptr[d1]);
+        if (d2 < head_dim) q2 = load_half<IS_BF16>(q_ptr[d2]);
+        if (d3 < head_dim) q3 = load_half<IS_BF16>(q_ptr[d3]);
+    }
+
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    float m_i = -3.402823466e+38f;
+    float l_i = 0.0f;
+
+    __shared__ float sK[16u * 128u];
+    __shared__ float sV[16u * 128u];
+
+    u32 kv_limit = causal ? ((q_tile_base + 4u < s_len) ? (q_tile_base + 4u) : s_len) : s_len;
+    for (u32 kv_base = 0u; kv_base < kv_limit; kv_base += 16u) {
+        u32 tile_len = (kv_limit - kv_base < 16u) ? (kv_limit - kv_base) : 16u;
+        u32 total_elems = tile_len * head_dim;
+        for (u32 idx = tid; idx < total_elems; idx += 128u) {
+            u32 j = idx / head_dim;
+            u32 d = idx - j * head_dim;
+            u64 row_off = (u64)(s_start + kv_base + j) * qkv_stride;
+            sK[j * 128u + d] = load_half<IS_BF16>(qkv[row_off + k_col_off + d]);
+            sV[j * 128u + d] = load_half<IS_BF16>(qkv[row_off + v_col_off + d]);
+        }
+        __syncthreads();
+
+        if (q_valid) {
+            u32 j_end = tile_len;
+            if (causal) {
+                if (q_pos < kv_base) {
+                    j_end = 0u;
+                } else {
+                    u32 max_j = q_pos - kv_base + 1u;
+                    if (max_j < j_end) j_end = max_j;
+                }
+            }
+            for (u32 j = 0u; j < j_end; ++j) {
+                const float* k_row = sK + j * 128u;
+                const float* v_row = sV + j * 128u;
+                float dot = 0.0f;
+                if (d0 < head_dim) dot = fmaf(q0, k_row[d0], dot);
+                if (d1 < head_dim) dot = fmaf(q1, k_row[d1], dot);
+                if (d2 < head_dim) dot = fmaf(q2, k_row[d2], dot);
+                if (d3 < head_dim) dot = fmaf(q3, k_row[d3], dot);
+                dot = warp_reduce_sum(dot) * scale;
+                float m_new = fmaxf(m_i, dot);
+                float alpha = (l_i > 0.0f) ? expf(m_i - m_new) : 0.0f;
+                float p = expf(dot - m_new);
+                l_i = l_i * alpha + p;
+                if (d0 < head_dim) o0 = fmaf(p, v_row[d0], o0 * alpha);
+                if (d1 < head_dim) o1 = fmaf(p, v_row[d1], o1 * alpha);
+                if (d2 < head_dim) o2 = fmaf(p, v_row[d2], o2 * alpha);
+                if (d3 < head_dim) o3 = fmaf(p, v_row[d3], o3 * alpha);
+                m_i = m_new;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (q_valid) {
+        float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+        u16* out_ptr = out + (u64)(s_start + q_pos) * q_dim + q_col_off;
+        if (d0 < head_dim) out_ptr[d0] = store_half<IS_BF16>(o0 * inv_l);
+        if (d1 < head_dim) out_ptr[d1] = store_half<IS_BF16>(o1 * inv_l);
+        if (d2 < head_dim) out_ptr[d2] = store_half<IS_BF16>(o2 * inv_l);
+        if (d3 < head_dim) out_ptr[d3] = store_half<IS_BF16>(o3 * inv_l);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128, 2) void aux_qwen3_flash_attn_f16(
+    const u16* qkv, u16* out, const u32* seq_offsets,
+    u32 num_seqs, u32 num_q_heads, u32 num_kv_heads, u32 head_dim, u32 qkv_stride,
+    float scale, u32 causal
+) {
+    flash_attn_impl<false>(
+        qkv, out, seq_offsets, num_seqs, num_q_heads, num_kv_heads, head_dim, qkv_stride, scale, causal
+    );
+}
+
+extern "C" __global__ __launch_bounds__(128, 2) void aux_qwen3_flash_attn_bf16(
+    const u16* qkv, u16* out, const u32* seq_offsets,
+    u32 num_seqs, u32 num_q_heads, u32 num_kv_heads, u32 head_dim, u32 qkv_stride,
+    float scale, u32 causal
+) {
+    flash_attn_impl<true>(
+        qkv, out, seq_offsets, num_seqs, num_q_heads, num_kv_heads, head_dim, qkv_stride, scale, causal
+    );
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ void swiglu_impl(
+    const u16* __restrict__ gate_up,
+    u16* __restrict__ out,
+    u32 total_tokens,
+    u32 inter
+) {
+    u32 tok = blockIdx.x;
+    u32 col = blockIdx.y * blockDim.x + threadIdx.x;
+    if (tok >= total_tokens || col >= inter) return;
+    u64 gu_base = (u64)tok * (2ull * (u64)inter);
+    float g = load_half<IS_BF16>(gate_up[gu_base + col]);
+    float u = load_half<IS_BF16>(gate_up[gu_base + inter + col]);
+    float s = g / (1.0f + expf(-g));
+    out[(u64)tok * inter + col] = store_half<IS_BF16>(s * u);
+}
+
+extern "C" __global__ __launch_bounds__(256, 4) void aux_qwen3_swiglu_f16(
+    const u16* gate_up, u16* out, u32 total_tokens, u32 inter
+) {
+    swiglu_impl<false>(gate_up, out, total_tokens, inter);
+}
+
+extern "C" __global__ __launch_bounds__(256, 4) void aux_qwen3_swiglu_bf16(
+    const u16* gate_up, u16* out, u32 total_tokens, u32 inter
+) {
+    swiglu_impl<true>(gate_up, out, total_tokens, inter);
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ void last_token_l2norm_impl(
+    const u16* __restrict__ hidden,
+    const u16* __restrict__ res_in,
+    const float* __restrict__ output_norm,
+    const u32* __restrict__ seq_offsets,
+    float* __restrict__ out_embd,
+    u32 num_seqs,
+    u32 hidden_size,
+    float eps,
+    u32 do_l2_norm
+) {
+    u32 seq = blockIdx.x;
+    if (seq >= num_seqs) return;
+    u32 tid = threadIdx.x;
+    __shared__ float s_warp[8];
+    u32 s_end = seq_offsets[seq + 1u];
+    u32 s_start = seq_offsets[seq];
+    if (s_end <= s_start) return;
+    u32 tok = s_end - 1u;
+
+    const u16* h_row = hidden + (u64)tok * hidden_size;
+    const u16* r_row = res_in ? (res_in + (u64)tok * hidden_size) : 0;
+    float* dst = out_embd + (u64)seq * hidden_size;
+
+    float sq = 0.0f;
+    for (u32 i = tid; i < hidden_size; i += blockDim.x) {
+        float v = load_half<IS_BF16>(h_row[i]) + (r_row ? load_half<IS_BF16>(r_row[i]) : 0.0f);
+        sq += v * v;
+    }
+    sq = block_reduce_sum(sq, s_warp, blockDim.x >> 5);
+    float inv_rms = rsqrtf(sq / (float)hidden_size + eps);
+
+    float l2_sq = 0.0f;
+    for (u32 i = tid; i < hidden_size; i += blockDim.x) {
+        float v = load_half<IS_BF16>(h_row[i]) + (r_row ? load_half<IS_BF16>(r_row[i]) : 0.0f);
+        float y = v * inv_rms * output_norm[i];
+        dst[i] = y;
+        l2_sq += y * y;
+    }
+    if (do_l2_norm) {
+        l2_sq = block_reduce_sum(l2_sq, s_warp, blockDim.x >> 5);
+        float inv_l2 = (l2_sq > 0.0f) ? rsqrtf(l2_sq) : 0.0f;
+        for (u32 i = tid; i < hidden_size; i += blockDim.x) {
+            dst[i] *= inv_l2;
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4) void aux_qwen3_last_token_l2norm_f16(
+    const u16* hidden, const u16* res_in, const float* output_norm, const u32* seq_offsets,
+    float* out_embd, u32 num_seqs, u32 hidden_size, float eps, u32 do_l2_norm
+) {
+    last_token_l2norm_impl<false>(
+        hidden, res_in, output_norm, seq_offsets, out_embd, num_seqs, hidden_size, eps, do_l2_norm
+    );
+}
+
+extern "C" __global__ __launch_bounds__(256, 4) void aux_qwen3_last_token_l2norm_bf16(
+    const u16* hidden, const u16* res_in, const float* output_norm, const u32* seq_offsets,
+    float* out_embd, u32 num_seqs, u32 hidden_size, float eps, u32 do_l2_norm
+) {
+    last_token_l2norm_impl<true>(
+        hidden, res_in, output_norm, seq_offsets, out_embd, num_seqs, hidden_size, eps, do_l2_norm
+    );
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ void last_token_rerank_impl(
+    const u16* __restrict__ hidden,
+    const u16* __restrict__ res_in,
+    const float* __restrict__ output_norm,
+    const u16* __restrict__ cls_weight,
+    const u32* __restrict__ seq_offsets,
+    float* __restrict__ out_scores,
+    u32 num_seqs,
+    u32 hidden_size,
+    float eps
+) {
+    u32 seq = blockIdx.x;
+    if (seq >= num_seqs) return;
+    u32 tid = threadIdx.x;
+    __shared__ float s_warp[8];
+    u32 s_end = seq_offsets[seq + 1u];
+    u32 s_start = seq_offsets[seq];
+    if (s_end <= s_start) {
+        if (tid == 0u) out_scores[seq] = 0.0f;
+        return;
+    }
+    u32 tok = s_end - 1u;
+
+    const u16* h_row = hidden + (u64)tok * hidden_size;
+    const u16* r_row = res_in ? (res_in + (u64)tok * hidden_size) : 0;
+
+    float sq = 0.0f;
+    for (u32 i = tid; i < hidden_size; i += blockDim.x) {
+        float v = load_half<IS_BF16>(h_row[i]) + (r_row ? load_half<IS_BF16>(r_row[i]) : 0.0f);
+        sq += v * v;
+    }
+    sq = block_reduce_sum(sq, s_warp, blockDim.x >> 5);
+    float inv_rms = rsqrtf(sq / (float)hidden_size + eps);
+
+    float dot_yes = 0.0f;
+    float dot_no = 0.0f;
+    for (u32 i = tid; i < hidden_size; i += blockDim.x) {
+        float v = load_half<IS_BF16>(h_row[i]) + (r_row ? load_half<IS_BF16>(r_row[i]) : 0.0f);
+        float y = v * inv_rms * output_norm[i];
+        dot_yes = fmaf(y, load_half<IS_BF16>(cls_weight[i]), dot_yes);
+        dot_no = fmaf(y, load_half<IS_BF16>(cls_weight[(u64)hidden_size + i]), dot_no);
+    }
+    dot_yes = block_reduce_sum(dot_yes, s_warp, blockDim.x >> 5);
+    dot_no = block_reduce_sum(dot_no, s_warp, blockDim.x >> 5);
+    if (tid == 0u) {
+        float diff = dot_yes - dot_no;
+        float score = (diff >= 0.0f) ? (1.0f / (1.0f + expf(-diff))) : (expf(diff) / (1.0f + expf(diff)));
+        out_scores[seq] = score;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4) void aux_qwen3_last_token_rerank_f16(
+    const u16* hidden, const u16* res_in, const float* output_norm, const u16* cls_weight,
+    const u32* seq_offsets, float* out_scores, u32 num_seqs, u32 hidden_size, float eps
+) {
+    last_token_rerank_impl<false>(
+        hidden, res_in, output_norm, cls_weight, seq_offsets, out_scores, num_seqs, hidden_size, eps
+    );
+}
+
+extern "C" __global__ __launch_bounds__(256, 4) void aux_qwen3_last_token_rerank_bf16(
+    const u16* hidden, const u16* res_in, const float* output_norm, const u16* cls_weight,
+    const u32* seq_offsets, float* out_scores, u32 num_seqs, u32 hidden_size, float eps
+) {
+    last_token_rerank_impl<true>(
+        hidden, res_in, output_norm, cls_weight, seq_offsets, out_scores, num_seqs, hidden_size, eps
+    );
+}
+"#;
+
+fn load_kernel_fn(rt: &CudaRuntime, module: CuModule, name: &str) -> Result<CuFunction, CudaError> {
+    let cname = CString::new(name).unwrap();
+    let mut f: CuFunction = std::ptr::null_mut();
+    unsafe {
+        check_cu((rt.api.cu_module_get_function)(
+            &mut f,
+            module,
+            cname.as_ptr(),
+        ))?;
+    }
+    Ok(f)
+}
+
+pub(crate) struct AuxQwen3Kernels<'a> {
+    rt: &'a CudaRuntime,
+    module: CuModule,
+    rmsnorm_f16: CuFunction,
+    rmsnorm_bf16: CuFunction,
+    qknorm_rope_f16: CuFunction,
+    qknorm_rope_bf16: CuFunction,
+    flash_attn_f16: CuFunction,
+    flash_attn_bf16: CuFunction,
+    swiglu_f16: CuFunction,
+    swiglu_bf16: CuFunction,
+    last_l2norm_f16: CuFunction,
+    last_l2norm_bf16: CuFunction,
+    last_rerank_f16: CuFunction,
+    last_rerank_bf16: CuFunction,
+}
+
+unsafe impl Send for AuxQwen3Kernels<'_> {}
+unsafe impl Sync for AuxQwen3Kernels<'_> {}
+
+impl<'a> AuxQwen3Kernels<'a> {
+    pub(crate) fn load(rt: &'a CudaRuntime, cache_dir: Option<&Path>) -> Result<Self, CudaError> {
+        rt.bind_current_thread()?;
+        let nvrtc = NvrtcApi::load()?;
+        let default_cache = if cache_dir.is_none() {
+            caldera_cuda::default_nvrtc_cache_dir()
+        } else {
+            None
+        };
+        let eff_cache = cache_dir.or(default_cache.as_deref());
+        let arch = rt.info.arch_accelerated();
+        let prog = nvrtc.compile_cached_with_driver(
+            AUX_QWEN3_KERNELS_SRC,
+            &arch,
+            rt.info.driver_version,
+            eff_cache,
+        )?;
+        let mut module: CuModule = std::ptr::null_mut();
+        unsafe {
+            check_cu((rt.api.cu_module_load_data)(
+                &mut module,
+                prog.image.as_ptr() as *const c_void,
+            ))?;
+        }
+        let res = (|| -> Result<Self, CudaError> {
+            Ok(Self {
+                rt,
+                module,
+                rmsnorm_f16: load_kernel_fn(rt, module, "aux_qwen3_rmsnorm_f16")?,
+                rmsnorm_bf16: load_kernel_fn(rt, module, "aux_qwen3_rmsnorm_bf16")?,
+                qknorm_rope_f16: load_kernel_fn(rt, module, "aux_qwen3_qknorm_rope_f16")?,
+                qknorm_rope_bf16: load_kernel_fn(rt, module, "aux_qwen3_qknorm_rope_bf16")?,
+                flash_attn_f16: load_kernel_fn(rt, module, "aux_qwen3_flash_attn_f16")?,
+                flash_attn_bf16: load_kernel_fn(rt, module, "aux_qwen3_flash_attn_bf16")?,
+                swiglu_f16: load_kernel_fn(rt, module, "aux_qwen3_swiglu_f16")?,
+                swiglu_bf16: load_kernel_fn(rt, module, "aux_qwen3_swiglu_bf16")?,
+                last_l2norm_f16: load_kernel_fn(rt, module, "aux_qwen3_last_token_l2norm_f16")?,
+                last_l2norm_bf16: load_kernel_fn(rt, module, "aux_qwen3_last_token_l2norm_bf16")?,
+                last_rerank_f16: load_kernel_fn(rt, module, "aux_qwen3_last_token_rerank_f16")?,
+                last_rerank_bf16: load_kernel_fn(rt, module, "aux_qwen3_last_token_rerank_bf16")?,
+            })
+        })();
+        if res.is_err() {
+            unsafe {
+                let _ = (rt.api.cu_module_unload)(module);
+            }
+        }
+        res
+    }
+
+    pub(crate) fn verify_zero_local_spills(&self) -> Result<Vec<(&'static str, i32)>, CudaError> {
+        let funcs: [(&'static str, CuFunction); 12] = [
+            ("aux_qwen3_rmsnorm_f16", self.rmsnorm_f16),
+            ("aux_qwen3_rmsnorm_bf16", self.rmsnorm_bf16),
+            ("aux_qwen3_qknorm_rope_f16", self.qknorm_rope_f16),
+            ("aux_qwen3_qknorm_rope_bf16", self.qknorm_rope_bf16),
+            ("aux_qwen3_flash_attn_f16", self.flash_attn_f16),
+            ("aux_qwen3_flash_attn_bf16", self.flash_attn_bf16),
+            ("aux_qwen3_swiglu_f16", self.swiglu_f16),
+            ("aux_qwen3_swiglu_bf16", self.swiglu_bf16),
+            ("aux_qwen3_last_token_l2norm_f16", self.last_l2norm_f16),
+            ("aux_qwen3_last_token_l2norm_bf16", self.last_l2norm_bf16),
+            ("aux_qwen3_last_token_rerank_f16", self.last_rerank_f16),
+            ("aux_qwen3_last_token_rerank_bf16", self.last_rerank_bf16),
+        ];
+        let mut out = Vec::with_capacity(funcs.len());
+        for (name, f) in funcs {
+            let mut local = 0i32;
+            unsafe {
+                check_cu((self.rt.api.cu_func_get_attribute)(&mut local, 3, f))?;
+            }
+            out.push((name, local));
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rmsnorm(
+        &self,
+        stream: CuStream,
+        dtype: DType,
+        mut x: CuDevicePtr,
+        mut weight: CuDevicePtr,
+        mut out: CuDevicePtr,
+        mut res_in: CuDevicePtr,
+        mut res_out: CuDevicePtr,
+        mut rows: u32,
+        mut hidden_size: u32,
+        mut eps: f32,
+    ) -> Result<(), CudaError> {
+        let f = match dtype {
+            DType::F16 => self.rmsnorm_f16,
+            DType::Bf16 => self.rmsnorm_bf16,
+            other => {
+                return Err(CudaError::Unsupported(format!(
+                    "aux rmsnorm unsupported dtype {other:?}"
+                )));
+            }
+        };
+        let mut args: [*mut c_void; 8] = [
+            &mut x as *mut CuDevicePtr as *mut c_void,
+            &mut weight as *mut CuDevicePtr as *mut c_void,
+            &mut out as *mut CuDevicePtr as *mut c_void,
+            &mut res_in as *mut CuDevicePtr as *mut c_void,
+            &mut res_out as *mut CuDevicePtr as *mut c_void,
+            &mut rows as *mut u32 as *mut c_void,
+            &mut hidden_size as *mut u32 as *mut c_void,
+            &mut eps as *mut f32 as *mut c_void,
+        ];
+        unsafe {
+            check_cu((self.rt.api.cu_launch_kernel)(
+                f,
+                rows,
+                1,
+                1,
+                128,
+                1,
+                1,
+                0,
+                stream,
+                args.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qknorm_rope(
+        &self,
+        stream: CuStream,
+        dtype: DType,
+        mut qkv: CuDevicePtr,
+        mut q_norm: CuDevicePtr,
+        mut k_norm: CuDevicePtr,
+        mut inv_freq: CuDevicePtr,
+        mut token_pos: CuDevicePtr,
+        mut total_tokens: u32,
+        mut num_q_heads: u32,
+        mut num_kv_heads: u32,
+        mut head_dim: u32,
+        mut qkv_stride: u32,
+        mut eps: f32,
+    ) -> Result<(), CudaError> {
+        let f = match dtype {
+            DType::F16 => self.qknorm_rope_f16,
+            DType::Bf16 => self.qknorm_rope_bf16,
+            other => {
+                return Err(CudaError::Unsupported(format!(
+                    "aux qknorm_rope unsupported dtype {other:?}"
+                )));
+            }
+        };
+        let grid_y = (num_q_heads + num_kv_heads).div_ceil(4);
+        let mut args: [*mut c_void; 11] = [
+            &mut qkv as *mut CuDevicePtr as *mut c_void,
+            &mut q_norm as *mut CuDevicePtr as *mut c_void,
+            &mut k_norm as *mut CuDevicePtr as *mut c_void,
+            &mut inv_freq as *mut CuDevicePtr as *mut c_void,
+            &mut token_pos as *mut CuDevicePtr as *mut c_void,
+            &mut total_tokens as *mut u32 as *mut c_void,
+            &mut num_q_heads as *mut u32 as *mut c_void,
+            &mut num_kv_heads as *mut u32 as *mut c_void,
+            &mut head_dim as *mut u32 as *mut c_void,
+            &mut qkv_stride as *mut u32 as *mut c_void,
+            &mut eps as *mut f32 as *mut c_void,
+        ];
+        unsafe {
+            check_cu((self.rt.api.cu_launch_kernel)(
+                f,
+                total_tokens,
+                grid_y,
+                1,
+                128,
+                1,
+                1,
+                0,
+                stream,
+                args.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn flash_attn(
+        &self,
+        stream: CuStream,
+        dtype: DType,
+        mut qkv: CuDevicePtr,
+        mut out: CuDevicePtr,
+        mut seq_offsets: CuDevicePtr,
+        mut num_seqs: u32,
+        max_seq_len: u32,
+        mut num_q_heads: u32,
+        mut num_kv_heads: u32,
+        mut head_dim: u32,
+        mut qkv_stride: u32,
+        mut scale: f32,
+        causal: bool,
+    ) -> Result<(), CudaError> {
+        let f = match dtype {
+            DType::F16 => self.flash_attn_f16,
+            DType::Bf16 => self.flash_attn_bf16,
+            other => {
+                return Err(CudaError::Unsupported(format!(
+                    "aux flash_attn unsupported dtype {other:?}"
+                )));
+            }
+        };
+        let mut causal_u32 = u32::from(causal);
+        let grid_x = max_seq_len.div_ceil(4).max(1);
+        let mut args: [*mut c_void; 10] = [
+            &mut qkv as *mut CuDevicePtr as *mut c_void,
+            &mut out as *mut CuDevicePtr as *mut c_void,
+            &mut seq_offsets as *mut CuDevicePtr as *mut c_void,
+            &mut num_seqs as *mut u32 as *mut c_void,
+            &mut num_q_heads as *mut u32 as *mut c_void,
+            &mut num_kv_heads as *mut u32 as *mut c_void,
+            &mut head_dim as *mut u32 as *mut c_void,
+            &mut qkv_stride as *mut u32 as *mut c_void,
+            &mut scale as *mut f32 as *mut c_void,
+            &mut causal_u32 as *mut u32 as *mut c_void,
+        ];
+        unsafe {
+            check_cu((self.rt.api.cu_launch_kernel)(
+                f,
+                grid_x,
+                num_q_heads,
+                num_seqs,
+                128,
+                1,
+                1,
+                0,
+                stream,
+                args.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ))
+        }
+    }
+
+    pub(crate) fn swiglu(
+        &self,
+        stream: CuStream,
+        dtype: DType,
+        mut gate_up: CuDevicePtr,
+        mut out: CuDevicePtr,
+        mut total_tokens: u32,
+        mut inter: u32,
+    ) -> Result<(), CudaError> {
+        let f = match dtype {
+            DType::F16 => self.swiglu_f16,
+            DType::Bf16 => self.swiglu_bf16,
+            other => {
+                return Err(CudaError::Unsupported(format!(
+                    "aux swiglu unsupported dtype {other:?}"
+                )));
+            }
+        };
+        let grid_y = inter.div_ceil(256);
+        let mut args: [*mut c_void; 4] = [
+            &mut gate_up as *mut CuDevicePtr as *mut c_void,
+            &mut out as *mut CuDevicePtr as *mut c_void,
+            &mut total_tokens as *mut u32 as *mut c_void,
+            &mut inter as *mut u32 as *mut c_void,
+        ];
+        unsafe {
+            check_cu((self.rt.api.cu_launch_kernel)(
+                f,
+                total_tokens,
+                grid_y,
+                1,
+                256,
+                1,
+                1,
+                0,
+                stream,
+                args.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn last_token_l2norm(
+        &self,
+        stream: CuStream,
+        dtype: DType,
+        mut hidden: CuDevicePtr,
+        mut res_in: CuDevicePtr,
+        mut output_norm: CuDevicePtr,
+        mut seq_offsets: CuDevicePtr,
+        mut out_embd: CuDevicePtr,
+        mut num_seqs: u32,
+        mut hidden_size: u32,
+        mut eps: f32,
+        do_l2_norm: bool,
+    ) -> Result<(), CudaError> {
+        let f = match dtype {
+            DType::F16 => self.last_l2norm_f16,
+            DType::Bf16 => self.last_l2norm_bf16,
+            other => {
+                return Err(CudaError::Unsupported(format!(
+                    "aux last_token_l2norm unsupported dtype {other:?}"
+                )));
+            }
+        };
+        let mut norm_u32 = u32::from(do_l2_norm);
+        let mut args: [*mut c_void; 9] = [
+            &mut hidden as *mut CuDevicePtr as *mut c_void,
+            &mut res_in as *mut CuDevicePtr as *mut c_void,
+            &mut output_norm as *mut CuDevicePtr as *mut c_void,
+            &mut seq_offsets as *mut CuDevicePtr as *mut c_void,
+            &mut out_embd as *mut CuDevicePtr as *mut c_void,
+            &mut num_seqs as *mut u32 as *mut c_void,
+            &mut hidden_size as *mut u32 as *mut c_void,
+            &mut eps as *mut f32 as *mut c_void,
+            &mut norm_u32 as *mut u32 as *mut c_void,
+        ];
+        unsafe {
+            check_cu((self.rt.api.cu_launch_kernel)(
+                f,
+                num_seqs,
+                1,
+                1,
+                256,
+                1,
+                1,
+                0,
+                stream,
+                args.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn last_token_rerank(
+        &self,
+        stream: CuStream,
+        dtype: DType,
+        mut hidden: CuDevicePtr,
+        mut res_in: CuDevicePtr,
+        mut output_norm: CuDevicePtr,
+        mut cls_weight: CuDevicePtr,
+        mut seq_offsets: CuDevicePtr,
+        mut out_scores: CuDevicePtr,
+        mut num_seqs: u32,
+        mut hidden_size: u32,
+        mut eps: f32,
+    ) -> Result<(), CudaError> {
+        let f = match dtype {
+            DType::F16 => self.last_rerank_f16,
+            DType::Bf16 => self.last_rerank_bf16,
+            other => {
+                return Err(CudaError::Unsupported(format!(
+                    "aux last_token_rerank unsupported dtype {other:?}"
+                )));
+            }
+        };
+        let mut args: [*mut c_void; 9] = [
+            &mut hidden as *mut CuDevicePtr as *mut c_void,
+            &mut res_in as *mut CuDevicePtr as *mut c_void,
+            &mut output_norm as *mut CuDevicePtr as *mut c_void,
+            &mut cls_weight as *mut CuDevicePtr as *mut c_void,
+            &mut seq_offsets as *mut CuDevicePtr as *mut c_void,
+            &mut out_scores as *mut CuDevicePtr as *mut c_void,
+            &mut num_seqs as *mut u32 as *mut c_void,
+            &mut hidden_size as *mut u32 as *mut c_void,
+            &mut eps as *mut f32 as *mut c_void,
+        ];
+        unsafe {
+            check_cu((self.rt.api.cu_launch_kernel)(
+                f,
+                num_seqs,
+                1,
+                1,
+                256,
+                1,
+                1,
+                0,
+                stream,
+                args.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ))
+        }
+    }
+}
+
+impl Drop for AuxQwen3Kernels<'_> {
+    fn drop(&mut self) {
+        if !self.module.is_null() {
+            let _ = self.rt.bind_current_thread();
+            unsafe {
+                let _ = (self.rt.api.cu_module_unload)(self.module);
+            }
+        }
+    }
+}
+
+fn gpt2_byte_to_unicode() -> [char; 256] {
+    let mut bs: Vec<u8> = (b'!'..=b'~')
+        .chain(0xa1u8..=0xacu8)
+        .chain(0xaeu8..=0xffu8)
+        .collect();
+    let mut cs: Vec<u32> = bs.iter().map(|&b| b as u32).collect();
+    let mut n = 0u32;
+    for b in 0u8..=255u8 {
+        if !bs.contains(&b) {
+            bs.push(b);
+            cs.push(256 + n);
+            n += 1;
+        }
+    }
+    let mut table = ['\0'; 256];
+    for (b, c) in bs.into_iter().zip(cs) {
+        table[b as usize] = char::from_u32(c).unwrap();
+    }
+    table
+}
+
+fn is_newline(c: char) -> bool {
+    c == '\r' || c == '\n'
+}
+
+fn match_contraction(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.len() < 2 || b[0] != b'\'' {
+        return None;
+    }
+    let c1 = b[1].to_ascii_lowercase();
+    if b.len() >= 3 {
+        let c2 = b[2].to_ascii_lowercase();
+        if matches!((c1, c2), (b'r', b'e') | (b'v', b'e') | (b'l', b'l')) {
+            return Some(3);
+        }
+    }
+    if matches!(c1, b's' | b't' | b'm' | b'd') {
+        return Some(2);
+    }
+    None
+}
+
+pub fn qwen2_pretokenize(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let len = text.len();
+    while pos < len {
+        let rest = &text[pos..];
+        if let Some(m) = match_contraction(rest) {
+            out.push(&rest[..m]);
+            pos += m;
+            continue;
+        }
+        let mut iter = rest.char_indices();
+        let (_, c0) = iter.next().unwrap();
+        let c0_len = c0.len_utf8();
+
+        if c0.is_alphabetic() {
+            let mut end = c0_len;
+            for (idx, c) in iter {
+                if c.is_alphabetic() {
+                    end = idx + c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            out.push(&rest[..end]);
+            pos += end;
+            continue;
+        }
+
+        if !is_newline(c0) && !c0.is_numeric() {
+            let mut peek = rest[c0_len..].char_indices();
+            if let Some((_, c1)) = peek.next()
+                && c1.is_alphabetic()
+            {
+                let mut end = c0_len + c1.len_utf8();
+                for (idx, c) in peek {
+                    if c.is_alphabetic() {
+                        end = c0_len + idx + c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                out.push(&rest[..end]);
+                pos += end;
+                continue;
+            }
+        }
+
+        if c0.is_numeric() {
+            out.push(&rest[..c0_len]);
+            pos += c0_len;
+            continue;
+        }
+
+        let is_punct = |c: char| !c.is_whitespace() && !c.is_alphabetic() && !c.is_numeric();
+        let punct_start = if c0 == ' ' {
+            let mut peek = rest[c0_len..].chars();
+            if peek.next().is_some_and(is_punct) {
+                Some(c0_len)
+            } else {
+                None
+            }
+        } else if is_punct(c0) {
+            Some(0)
+        } else {
+            None
+        };
+        if let Some(p_start) = punct_start {
+            let mut end = p_start;
+            let mut after_punct = rest[p_start..].char_indices().peekable();
+            while let Some(&(idx, c)) = after_punct.peek() {
+                if is_punct(c) {
+                    end = p_start + idx + c.len_utf8();
+                    after_punct.next();
+                } else {
+                    break;
+                }
+            }
+            while let Some(&(idx, c)) = after_punct.peek() {
+                if is_newline(c) {
+                    end = p_start + idx + c.len_utf8();
+                    after_punct.next();
+                } else {
+                    break;
+                }
+            }
+            out.push(&rest[..end]);
+            pos += end;
+            continue;
+        }
+
+        if c0.is_whitespace() {
+            let mut last_nl_end = if is_newline(c0) { Some(c0_len) } else { None };
+            let mut ws_end = c0_len;
+            let mut ws_count = 1usize;
+            let mut last_ws_start = 0usize;
+            let mut hit_non_ws = false;
+            for (idx, c) in iter {
+                if c.is_whitespace() {
+                    last_ws_start = idx;
+                    ws_end = idx + c.len_utf8();
+                    ws_count += 1;
+                    if is_newline(c) {
+                        last_nl_end = Some(ws_end);
+                    }
+                } else {
+                    hit_non_ws = true;
+                    break;
+                }
+            }
+            if let Some(nl_end) = last_nl_end {
+                out.push(&rest[..nl_end]);
+                pos += nl_end;
+                continue;
+            }
+            if hit_non_ws && ws_count > 1 {
+                out.push(&rest[..last_ws_start]);
+                pos += last_ws_start;
+                continue;
+            }
+            out.push(&rest[..ws_end]);
+            pos += ws_end;
+            continue;
+        }
+
+        out.push(&rest[..c0_len]);
+        pos += c0_len;
+    }
+    out
+}
+
+pub struct GgufBpeTokenizer {
+    vocab_size: usize,
+    byte_to_token: [u32; 256],
+    merges: HashMap<(u32, u32), (u32, u32)>,
+    special_tokens: Vec<(String, u32)>,
+    bos_token_id: Option<u32>,
+    eos_token_id: Option<u32>,
+    add_bos_token: bool,
+    add_eos_token: bool,
+    token_to_id: HashMap<String, u32>,
+}
+
+impl GgufBpeTokenizer {
+    pub fn from_gguf(gguf: &GgufFile) -> Result<Self, ModelError> {
+        let tokens_arr = gguf
+            .meta("tokenizer.ggml.tokens")
+            .and_then(GgufValue::as_array)
+            .ok_or_else(|| {
+                ModelError::InvalidConfig("GGUF missing tokenizer.ggml.tokens".into())
+            })?;
+        let vocab_size = tokens_arr.values.len();
+        let mut token_to_id: HashMap<String, u32> = HashMap::with_capacity(vocab_size);
+        let mut tokens: Vec<String> = Vec::with_capacity(vocab_size);
+        for (idx, v) in tokens_arr.values.iter().enumerate() {
+            let s = v.as_str().ok_or_else(|| {
+                ModelError::InvalidConfig("non-string entry in tokenizer.ggml.tokens".into())
+            })?;
+            token_to_id.insert(s.to_string(), idx as u32);
+            tokens.push(s.to_string());
+        }
+
+        let byte_chars = gpt2_byte_to_unicode();
+        let mut byte_to_token = [0u32; 256];
+        for b in 0..256usize {
+            let mut s = String::with_capacity(4);
+            s.push(byte_chars[b]);
+            if let Some(&id) = token_to_id.get(&s) {
+                byte_to_token[b] = id;
+            }
+        }
+
+        let mut merges: HashMap<(u32, u32), (u32, u32)> = HashMap::new();
+        if let Some(merges_arr) = gguf
+            .meta("tokenizer.ggml.merges")
+            .and_then(GgufValue::as_array)
+        {
+            merges.reserve(merges_arr.values.len());
+            let mut merged_buf = String::with_capacity(64);
+            for (rank, v) in merges_arr.values.iter().enumerate() {
+                let Some(line) = v.as_str() else { continue };
+                let Some((a, b)) = line.split_once(' ') else {
+                    continue;
+                };
+                if let (Some(&id_a), Some(&id_b)) = (token_to_id.get(a), token_to_id.get(b)) {
+                    merged_buf.clear();
+                    merged_buf.push_str(a);
+                    merged_buf.push_str(b);
+                    if let Some(&merged_id) = token_to_id.get(&merged_buf) {
+                        merges
+                            .entry((id_a, id_b))
+                            .or_insert((rank as u32, merged_id));
+                    }
+                }
+            }
+        }
+
+        let mut special_tokens: Vec<(String, u32)> = Vec::new();
+        if let Some(types_arr) = gguf
+            .meta("tokenizer.ggml.token_type")
+            .and_then(GgufValue::as_array)
+        {
+            for (idx, v) in types_arr.values.iter().enumerate() {
+                if let Some(t) = v.as_i32()
+                    && (t == 3 || t == 4)
+                    && idx < tokens.len()
+                    && !tokens[idx].is_empty()
+                {
+                    special_tokens.push((tokens[idx].clone(), idx as u32));
+                }
+            }
+        }
+        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
+
+        let bos_token_id = gguf.meta_u32("tokenizer.ggml.bos_token_id");
+        let eos_token_id = gguf.meta_u32("tokenizer.ggml.eos_token_id");
+        let add_bos_token = gguf
+            .meta_bool("tokenizer.ggml.add_bos_token")
+            .unwrap_or(false);
+        let add_eos_token = gguf
+            .meta_bool("tokenizer.ggml.add_eos_token")
+            .unwrap_or(false);
+
+        Ok(Self {
+            vocab_size,
+            byte_to_token,
+            merges,
+            special_tokens,
+            bos_token_id,
+            eos_token_id,
+            add_bos_token,
+            add_eos_token,
+            token_to_id,
+        })
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        self.vocab_size
+    }
+
+    pub fn token_to_id(&self, token: &str) -> Option<u32> {
+        self.token_to_id.get(token).copied()
+    }
+
+    fn encode_piece(&self, piece: &str, out: &mut Vec<u32>) {
+        if piece.is_empty() {
+            return;
+        }
+        let mut ids: Vec<u32> = piece
+            .as_bytes()
+            .iter()
+            .map(|&b| self.byte_to_token[b as usize])
+            .collect();
+        while ids.len() >= 2 {
+            let mut best_rank = u32::MAX;
+            let mut best_pair = (0u32, 0u32);
+            let mut best_merged = 0u32;
+            for w in ids.windows(2) {
+                if let Some(&(rank, merged)) = self.merges.get(&(w[0], w[1]))
+                    && rank < best_rank
+                {
+                    best_rank = rank;
+                    best_pair = (w[0], w[1]);
+                    best_merged = merged;
+                }
+            }
+            if best_rank == u32::MAX {
+                break;
+            }
+            let mut i = 0usize;
+            let mut write = 0usize;
+            while i < ids.len() {
+                if i + 1 < ids.len() && ids[i] == best_pair.0 && ids[i + 1] == best_pair.1 {
+                    ids[write] = best_merged;
+                    write += 1;
+                    i += 2;
+                } else {
+                    ids[write] = ids[i];
+                    write += 1;
+                    i += 1;
+                }
+            }
+            ids.truncate(write);
+        }
+        out.extend_from_slice(&ids);
+    }
+
+    fn encode_plain(&self, text: &str, out: &mut Vec<u32>) {
+        for piece in qwen2_pretokenize(text) {
+            self.encode_piece(piece, out);
+        }
+    }
+
+    pub fn encode(&self, text: &str, parse_special: bool) -> Vec<u32> {
+        let mut out = Vec::with_capacity(text.len() / 3 + 4);
+        if self.add_bos_token
+            && let Some(bos) = self.bos_token_id
+        {
+            out.push(bos);
+        }
+        if !parse_special || self.special_tokens.is_empty() {
+            self.encode_plain(text, &mut out);
+        } else {
+            let mut pos = 0usize;
+            let mut plain_start = 0usize;
+            while pos < text.len() {
+                let rem = &text[pos..];
+                let mut matched: Option<(usize, u32)> = None;
+                for (tok_str, tok_id) in &self.special_tokens {
+                    if rem.starts_with(tok_str.as_str()) {
+                        matched = Some((tok_str.len(), *tok_id));
+                        break;
+                    }
+                }
+                if let Some((mlen, tid)) = matched {
+                    if plain_start < pos {
+                        self.encode_plain(&text[plain_start..pos], &mut out);
+                    }
+                    out.push(tid);
+                    pos += mlen;
+                    plain_start = pos;
+                } else {
+                    let ch = rem.chars().next().unwrap();
+                    pos += ch.len_utf8();
+                }
+            }
+            if plain_start < text.len() {
+                self.encode_plain(&text[plain_start..], &mut out);
+            }
+        }
+        if self.add_eos_token
+            && let Some(eos) = self.eos_token_id
+        {
+            out.push(eos);
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AuxQwen3Config {
+    pub model_id: String,
+    pub path: PathBuf,
+    pub vocab_size: usize,
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_layers: usize,
+    pub num_q_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    pub rms_norm_eps: f32,
+    pub rope_theta: f32,
+    pub max_context_len: usize,
+    pub weight_dtype: DType,
+    pub qk_norm: bool,
+    pub pooling_type: u32,
+    pub causal: bool,
+}
+
+impl AuxQwen3Config {
+    pub fn from_gguf(gguf: &GgufFile, path: &Path) -> Result<Self, ModelError> {
+        let arch = gguf
+            .architecture()
+            .ok_or_else(|| ModelError::InvalidConfig("GGUF missing general.architecture".into()))?;
+        let hf = gguf.to_hf_config()?;
+        let q0 = gguf
+            .tensor("blk.0.attn_q.weight")
+            .ok_or_else(|| ModelError::MissingTensor("blk.0.attn_q.weight".into()))?;
+        let weight_dtype = match q0.dtype {
+            DType::F16 | DType::Bf16 => q0.dtype,
+            other => {
+                return Err(ModelError::InvalidConfig(format!(
+                    "aux Qwen3 requires F16 or BF16 weights, got {other:?}"
+                )));
+            }
+        };
+        let qk_norm = gguf.tensor("blk.0.attn_q_norm.weight").is_some()
+            && gguf.tensor("blk.0.attn_k_norm.weight").is_some();
+        let pooling_type = gguf.meta_u32(&format!("{arch}.pooling_type")).unwrap_or(3);
+        let model_id = gguf
+            .meta_str("general.name")
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("aux-model")
+                    .to_string()
+            });
+        Ok(Self {
+            model_id,
+            path: path.to_path_buf(),
+            vocab_size: hf.vocab_size,
+            hidden_size: hf.hidden_size,
+            intermediate_size: hf.intermediate_size,
+            num_layers: hf.num_hidden_layers,
+            num_q_heads: hf.num_attention_heads,
+            num_kv_heads: hf.num_key_value_heads,
+            head_dim: hf.head_dim,
+            rms_norm_eps: hf.rms_norm_eps as f32,
+            rope_theta: hf.rope_theta as f32,
+            max_context_len: hf.max_position_embeddings.min(8192),
+            weight_dtype,
+            qk_norm,
+            pooling_type,
+            causal: true,
+        })
+    }
+
+    pub fn q_dim(&self) -> usize {
+        self.num_q_heads * self.head_dim
+    }
+
+    pub fn kv_dim(&self) -> usize {
+        self.num_kv_heads * self.head_dim
+    }
+
+    pub fn qkv_dim(&self) -> usize {
+        self.q_dim() + 2 * self.kv_dim()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct LayerBlobLayout {
+    pub(crate) qkv_off: usize,
+    pub(crate) o_off: usize,
+    pub(crate) gate_up_off: usize,
+    pub(crate) down_off: usize,
+    pub(crate) attn_norm_off: usize,
+    pub(crate) ffn_norm_off: usize,
+    pub(crate) q_norm_off: Option<usize>,
+    pub(crate) k_norm_off: Option<usize>,
+    pub(crate) total_bytes: usize,
+}
+
+impl LayerBlobLayout {
+    pub(crate) fn for_config(cfg: &AuxQwen3Config) -> Self {
+        let h = cfg.hidden_size;
+        let qd = cfg.q_dim();
+        let kvd = cfg.kv_dim();
+        let inter = cfg.intermediate_size;
+        let mut cursor = 0usize;
+        let mut reserve = |bytes: usize| -> usize {
+            let off = align_up(cursor, TENSOR_ALIGN);
+            cursor = off + bytes.max(TENSOR_ALIGN);
+            off
+        };
+        let qkv_off = reserve((qd + 2 * kvd) * h * 2);
+        let o_off = reserve(h * qd * 2);
+        let gate_up_off = reserve(2 * inter * h * 2);
+        let down_off = reserve(h * inter * 2);
+        let attn_norm_off = reserve(h * 4);
+        let ffn_norm_off = reserve(h * 4);
+        let (q_norm_off, k_norm_off) = if cfg.qk_norm {
+            (
+                Some(reserve(cfg.head_dim * 4)),
+                Some(reserve(cfg.head_dim * 4)),
+            )
+        } else {
+            (None, None)
+        };
+        let total_bytes = align_up(cursor, TENSOR_ALIGN);
+        Self {
+            qkv_off,
+            o_off,
+            gate_up_off,
+            down_off,
+            attn_norm_off,
+            ffn_norm_off,
+            q_norm_off,
+            k_norm_off,
+            total_bytes,
+        }
+    }
+}
+
+fn read_tensor_into(
+    file: &mut File,
+    gguf: &GgufFile,
+    name: &str,
+    expected_dtype: DType,
+    dst: &mut [u8],
+) -> Result<(), ModelError> {
+    let desc = gguf
+        .tensor(name)
+        .ok_or_else(|| ModelError::MissingTensor(name.to_string()))?;
+    if desc.dtype != expected_dtype {
+        return Err(ModelError::InvalidConfig(format!(
+            "tensor {name} expected dtype {expected_dtype:?}, got {:?}",
+            desc.dtype
+        )));
+    }
+    if desc.byte_len as usize != dst.len() {
+        return Err(ModelError::ShapeMismatch(format!(
+            "tensor {name} byte_len {} != expected {}",
+            desc.byte_len,
+            dst.len()
+        )));
+    }
+    file.seek(SeekFrom::Start(desc.file_offset))?;
+    file.read_exact(dst)?;
+    Ok(())
+}
+
+fn read_norm_f32_into(
+    file: &mut File,
+    gguf: &GgufFile,
+    name: &str,
+    expected_elems: usize,
+    dst: &mut [u8],
+) -> Result<(), ModelError> {
+    let desc = gguf
+        .tensor(name)
+        .ok_or_else(|| ModelError::MissingTensor(name.to_string()))?;
+    let elems: usize = desc.shape.iter().product();
+    if elems != expected_elems || dst.len() != expected_elems * 4 {
+        return Err(ModelError::ShapeMismatch(format!(
+            "norm {name} elems {elems} != expected {expected_elems}"
+        )));
+    }
+    file.seek(SeekFrom::Start(desc.file_offset))?;
+    match desc.dtype {
+        DType::F32 => {
+            file.read_exact(dst)?;
+        }
+        DType::F16 => {
+            let mut raw = vec![0u8; expected_elems * 2];
+            file.read_exact(&mut raw)?;
+            for (i, &c) in raw.as_chunks::<2>().0.iter().enumerate() {
+                let f = f16_to_f32(u16::from_le_bytes(c));
+                dst[i * 4..(i + 1) * 4].copy_from_slice(&f.to_le_bytes());
+            }
+        }
+        DType::Bf16 => {
+            let mut raw = vec![0u8; expected_elems * 2];
+            file.read_exact(&mut raw)?;
+            for (i, &c) in raw.as_chunks::<2>().0.iter().enumerate() {
+                let f = bf16_to_f32(u16::from_le_bytes(c));
+                dst[i * 4..(i + 1) * 4].copy_from_slice(&f.to_le_bytes());
+            }
+        }
+        other => {
+            return Err(ModelError::InvalidConfig(format!(
+                "unsupported norm dtype {other:?} for {name}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) struct AuxExecState {
+    staging_host: PinnedHostMmap<'static>,
+    copy_done_ev: [CuEvent; 2],
+    comp_done_ev: [CuEvent; 2],
+}
+
+unsafe impl Send for AuxExecState {}
+
+pub(crate) struct AuxQwen3HostWeights<'a> {
+    pub(crate) rt: &'a CudaRuntime,
+    pub(crate) gemm: &'a NvrtcGemmBackend<'a>,
+    pub(crate) kernels: AuxQwen3Kernels<'a>,
+    pub(crate) config: AuxQwen3Config,
+    pub(crate) tokenizer: GgufBpeTokenizer,
+    pub(crate) layout: LayerBlobLayout,
+    pub(crate) token_embd: PinnedHostMmap<'a>,
+    pub(crate) layers_blob: PinnedHostMmap<'a>,
+    pub(crate) output_norm_f32: Vec<f32>,
+    pub(crate) rope_inv_freq_f32: Vec<f32>,
+    pub(crate) cls_output_raw: Option<Vec<u8>>,
+    pub(crate) pinned_host_bytes: usize,
+    pub(crate) exec_state: Mutex<AuxExecState>,
+}
+
+unsafe impl Send for AuxQwen3HostWeights<'_> {}
+unsafe impl Sync for AuxQwen3HostWeights<'_> {}
+
+impl<'a> AuxQwen3HostWeights<'a> {
+    pub(crate) fn load_gguf(
+        rt: &'a CudaRuntime,
+        gemm: &'a NvrtcGemmBackend<'a>,
+        path: &Path,
+        want_cls_head: bool,
+    ) -> Result<(Self, GgufFile), ModelError> {
+        rt.bind_current_thread()?;
+        let gguf = GgufFile::open(path)?;
+        let config = AuxQwen3Config::from_gguf(&gguf, path)?;
+        let tokenizer = GgufBpeTokenizer::from_gguf(&gguf)?;
+        let kernels = AuxQwen3Kernels::load(rt, None)?;
+        let layout = LayerBlobLayout::for_config(&config);
+
+        let h = config.hidden_size;
+        let qd = config.q_dim();
+        let kvd = config.kv_dim();
+        let inter = config.intermediate_size;
+        let wd = config.weight_dtype;
+
+        let embd_bytes = config.vocab_size * h * 2;
+        let layers_bytes = config.num_layers * layout.total_bytes;
+        let total_pin = embd_bytes + layers_bytes + AUX_STAGING_HOST_BYTES;
+
+        let mut embd_buf = HostMmapBuffer::alloc(embd_bytes.max(4096), total_pin)?;
+        let mut layers_buf = HostMmapBuffer::alloc(
+            layers_bytes.max(4096),
+            layers_bytes + AUX_STAGING_HOST_BYTES,
+        )?;
+
+        let mut file = File::open(path)?;
+        read_tensor_into(
+            &mut file,
+            &gguf,
+            "token_embd.weight",
+            wd,
+            &mut embd_buf.as_mut_slice()[..embd_bytes],
+        )?;
+
+        let q_bytes = qd * h * 2;
+        let k_bytes = kvd * h * 2;
+        let v_bytes = kvd * h * 2;
+        let o_bytes = h * qd * 2;
+        let gate_bytes = inter * h * 2;
+        let up_bytes = inter * h * 2;
+        let down_bytes = h * inter * 2;
+
+        {
+            let slice = layers_buf.as_mut_slice();
+            for l in 0..config.num_layers {
+                let base = l * layout.total_bytes;
+                let lb = &mut slice[base..base + layout.total_bytes];
+                read_tensor_into(
+                    &mut file,
+                    &gguf,
+                    &format!("blk.{l}.attn_q.weight"),
+                    wd,
+                    &mut lb[layout.qkv_off..layout.qkv_off + q_bytes],
+                )?;
+                read_tensor_into(
+                    &mut file,
+                    &gguf,
+                    &format!("blk.{l}.attn_k.weight"),
+                    wd,
+                    &mut lb[layout.qkv_off + q_bytes..layout.qkv_off + q_bytes + k_bytes],
+                )?;
+                read_tensor_into(
+                    &mut file,
+                    &gguf,
+                    &format!("blk.{l}.attn_v.weight"),
+                    wd,
+                    &mut lb[layout.qkv_off + q_bytes + k_bytes
+                        ..layout.qkv_off + q_bytes + k_bytes + v_bytes],
+                )?;
+                read_tensor_into(
+                    &mut file,
+                    &gguf,
+                    &format!("blk.{l}.attn_output.weight"),
+                    wd,
+                    &mut lb[layout.o_off..layout.o_off + o_bytes],
+                )?;
+                read_tensor_into(
+                    &mut file,
+                    &gguf,
+                    &format!("blk.{l}.ffn_gate.weight"),
+                    wd,
+                    &mut lb[layout.gate_up_off..layout.gate_up_off + gate_bytes],
+                )?;
+                read_tensor_into(
+                    &mut file,
+                    &gguf,
+                    &format!("blk.{l}.ffn_up.weight"),
+                    wd,
+                    &mut lb[layout.gate_up_off + gate_bytes
+                        ..layout.gate_up_off + gate_bytes + up_bytes],
+                )?;
+                read_tensor_into(
+                    &mut file,
+                    &gguf,
+                    &format!("blk.{l}.ffn_down.weight"),
+                    wd,
+                    &mut lb[layout.down_off..layout.down_off + down_bytes],
+                )?;
+                read_norm_f32_into(
+                    &mut file,
+                    &gguf,
+                    &format!("blk.{l}.attn_norm.weight"),
+                    h,
+                    &mut lb[layout.attn_norm_off..layout.attn_norm_off + h * 4],
+                )?;
+                read_norm_f32_into(
+                    &mut file,
+                    &gguf,
+                    &format!("blk.{l}.ffn_norm.weight"),
+                    h,
+                    &mut lb[layout.ffn_norm_off..layout.ffn_norm_off + h * 4],
+                )?;
+                if let (Some(qno), Some(kno)) = (layout.q_norm_off, layout.k_norm_off) {
+                    let hd_bytes = config.head_dim * 4;
+                    read_norm_f32_into(
+                        &mut file,
+                        &gguf,
+                        &format!("blk.{l}.attn_q_norm.weight"),
+                        config.head_dim,
+                        &mut lb[qno..qno + hd_bytes],
+                    )?;
+                    read_norm_f32_into(
+                        &mut file,
+                        &gguf,
+                        &format!("blk.{l}.attn_k_norm.weight"),
+                        config.head_dim,
+                        &mut lb[kno..kno + hd_bytes],
+                    )?;
+                }
+            }
+        }
+
+        let mut output_norm_bytes = vec![0u8; h * 4];
+        read_norm_f32_into(
+            &mut file,
+            &gguf,
+            "output_norm.weight",
+            h,
+            &mut output_norm_bytes,
+        )?;
+        let output_norm_f32: Vec<f32> = output_norm_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+
+        let cls_output_raw = if want_cls_head {
+            if let Some(desc) = gguf.tensor("cls.output.weight") {
+                if desc.dtype != wd {
+                    return Err(ModelError::InvalidConfig(format!(
+                        "cls.output.weight dtype {:?} != model weight dtype {wd:?}",
+                        desc.dtype
+                    )));
+                }
+                let mut raw = vec![0u8; 2 * h * 2];
+                read_tensor_into(&mut file, &gguf, "cls.output.weight", wd, &mut raw)?;
+                Some(raw)
+            } else {
+                let yes_id = tokenizer.token_to_id("yes").ok_or_else(|| {
+                    ModelError::MissingTensor("cls.output.weight and 'yes' token".into())
+                })? as usize;
+                let no_id = tokenizer.token_to_id("no").ok_or_else(|| {
+                    ModelError::MissingTensor("cls.output.weight and 'no' token".into())
+                })? as usize;
+                let row_bytes = h * 2;
+                let mut raw = vec![0u8; 2 * row_bytes];
+                let emb = embd_buf.as_slice();
+                raw[..row_bytes]
+                    .copy_from_slice(&emb[yes_id * row_bytes..(yes_id + 1) * row_bytes]);
+                raw[row_bytes..].copy_from_slice(&emb[no_id * row_bytes..(no_id + 1) * row_bytes]);
+                Some(raw)
+            }
+        } else {
+            None
+        };
+
+        let token_embd = PinnedHostMmap::register_existing(rt, embd_buf)?;
+        let layers_blob = PinnedHostMmap::register_existing(rt, layers_buf)?;
+        let stage_bytes = if h >= 1024 {
+            AUX_STAGING_HOST_BYTES
+        } else {
+            256 << 10
+        };
+        let rt_static: &'static CudaRuntime = unsafe { &*(rt as *const CudaRuntime) };
+        let staging_host = PinnedHostMmap::alloc_and_register(rt_static, stage_bytes, stage_bytes)?;
+        let copy_done_ev = [rt.create_blocking_event()?, rt.create_blocking_event()?];
+        let comp_done_ev = [rt.create_blocking_event()?, rt.create_blocking_event()?];
+        let pinned_host_bytes = token_embd.len() + layers_blob.len() + staging_host.len();
+
+        let rope_half = config.head_dim / 2;
+        let rope_inv_freq_f32: Vec<f32> = (0..rope_half)
+            .map(|i| {
+                (config.rope_theta as f64).powf(-2.0 * (i as f64) / (config.head_dim as f64)) as f32
+            })
+            .collect();
+
+        let weights = Self {
+            rt,
+            gemm,
+            kernels,
+            config,
+            tokenizer,
+            layout,
+            token_embd,
+            layers_blob,
+            output_norm_f32,
+            rope_inv_freq_f32,
+            cls_output_raw,
+            pinned_host_bytes,
+            exec_state: Mutex::new(AuxExecState {
+                staging_host,
+                copy_done_ev,
+                comp_done_ev,
+            }),
+        };
+        Ok((weights, gguf))
+    }
+
+    pub(crate) fn fixed_vram_bytes(&self) -> usize {
+        let mut cursor = 0usize;
+        cursor = align_up(cursor, TENSOR_ALIGN) + self.layout.total_bytes;
+        cursor = align_up(cursor, TENSOR_ALIGN) + self.layout.total_bytes;
+        cursor = align_up(cursor, TENSOR_ALIGN) + (self.config.hidden_size * 4).max(TENSOR_ALIGN);
+        cursor =
+            align_up(cursor, TENSOR_ALIGN) + ((self.config.head_dim / 2) * 4).max(TENSOR_ALIGN);
+        if self.cls_output_raw.is_some() {
+            cursor = align_up(cursor, TENSOR_ALIGN)
+                + (2 * self.config.hidden_size * 2).max(TENSOR_ALIGN);
+        }
+        align_up(cursor, TENSOR_ALIGN)
+    }
+
+    pub(crate) fn slab_bytes_for_batch(
+        &self,
+        total_tokens: usize,
+        num_seqs: usize,
+        out_floats_per_seq: usize,
+    ) -> usize {
+        let h = self.config.hidden_size;
+        let qd = self.config.q_dim();
+        let qkv_d = self.config.qkv_dim();
+        let inter = self.config.intermediate_size;
+        let mut cursor = self.fixed_vram_bytes();
+        let mut reserve = |bytes: usize| {
+            cursor = align_up(cursor, TENSOR_ALIGN) + bytes.max(TENSOR_ALIGN);
+        };
+        reserve(total_tokens * h * 2);
+        reserve(total_tokens * h * 2);
+        reserve(total_tokens * h * 2);
+        let attn_union = align_up(total_tokens * qkv_d * 2, TENSOR_ALIGN)
+            + align_up(total_tokens * qd * 2, TENSOR_ALIGN);
+        let mlp_union = align_up(total_tokens * 2 * inter * 2, TENSOR_ALIGN)
+            + align_up(total_tokens * inter * 2, TENSOR_ALIGN);
+        reserve(attn_union.max(mlp_union));
+        reserve((num_seqs + 1) * 4);
+        reserve(total_tokens * 4);
+        reserve(num_seqs * out_floats_per_seq * 4);
+        align_up(cursor, TENSOR_ALIGN)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_microbatch_in_slab(
+        &self,
+        slab_ptr: CuDevicePtr,
+        slab_cap: usize,
+        sequences: &[&[u32]],
+        is_rerank: bool,
+        do_l2_norm: bool,
+    ) -> Result<Vec<f32>, ModelError> {
+        self.rt.bind_current_thread()?;
+        let num_seqs = sequences.len();
+        let total_tokens: usize = sequences.iter().map(|s| s.len()).sum();
+        if num_seqs == 0 || total_tokens == 0 {
+            return Ok(Vec::new());
+        }
+        let h = self.config.hidden_size;
+        let qd = self.config.q_dim();
+        let qkv_d = self.config.qkv_dim();
+        let inter = self.config.intermediate_size;
+        let out_floats = if is_rerank { 1 } else { h };
+        let needed = self.slab_bytes_for_batch(total_tokens, num_seqs, out_floats);
+        if needed > slab_cap {
+            return Err(ModelError::InvalidConfig(format!(
+                "aux vram slab {slab_cap} < needed {needed} for {total_tokens} tokens"
+            )));
+        }
+
+        let mut cursor = 0usize;
+        let mut alloc = |bytes: usize| -> CuDevicePtr {
+            let off = align_up(cursor, TENSOR_ALIGN);
+            cursor = off + bytes.max(TENSOR_ALIGN);
+            slab_ptr + off as u64
+        };
+        let w_slots = [
+            alloc(self.layout.total_bytes),
+            alloc(self.layout.total_bytes),
+        ];
+        let d_out_norm = alloc(h * 4);
+        let d_inv_freq = alloc((self.config.head_dim / 2) * 4);
+        let d_cls = if self.cls_output_raw.is_some() {
+            alloc(2 * h * 2)
+        } else {
+            0
+        };
+        let d_hidden = alloc(total_tokens * h * 2);
+        let d_norm_x = alloc(total_tokens * h * 2);
+        let d_proj_out = alloc(total_tokens * h * 2);
+
+        let attn_qkv_bytes = align_up(total_tokens * qkv_d * 2, TENSOR_ALIGN);
+        let attn_out_bytes = align_up(total_tokens * qd * 2, TENSOR_ALIGN);
+        let mlp_gu_bytes = align_up(total_tokens * 2 * inter * 2, TENSOR_ALIGN);
+        let mlp_sw_bytes = align_up(total_tokens * inter * 2, TENSOR_ALIGN);
+        let d_union = alloc((attn_qkv_bytes + attn_out_bytes).max(mlp_gu_bytes + mlp_sw_bytes));
+        let d_qkv = d_union;
+        let d_attn_out = d_union + attn_qkv_bytes as u64;
+        let d_gate_up = d_union;
+        let d_swiglu = d_union + mlp_gu_bytes as u64;
+
+        let d_seq_offsets = alloc((num_seqs + 1) * 4);
+        let d_token_pos = alloc(total_tokens * 4);
+        let d_out = alloc(num_seqs * out_floats * 4);
+
+        let mut seq_offsets = Vec::with_capacity(num_seqs + 1);
+        let mut token_pos = Vec::with_capacity(total_tokens);
+        let mut max_seq_len = 0usize;
+        let mut cur_off = 0u32;
+        seq_offsets.push(0u32);
+        for seq in sequences {
+            max_seq_len = max_seq_len.max(seq.len());
+            for pos in 0..seq.len() {
+                token_pos.push(pos as u32);
+            }
+            cur_off += seq.len() as u32;
+            seq_offsets.push(cur_off);
+        }
+
+        let mut exec = self.exec_state.lock().unwrap();
+        let row_bytes = h * 2;
+        let embd_in_bytes = total_tokens * row_bytes;
+        let embd_src = self.token_embd.as_ptr();
+        let vocab_size = self.config.vocab_size;
+
+        if embd_in_bytes <= exec.staging_host.len() {
+            let dst = exec.staging_host.as_mut_ptr();
+            let mut t_idx = 0usize;
+            for seq in sequences {
+                for &tok in *seq {
+                    let dst_row = unsafe { dst.add(t_idx * row_bytes) };
+                    if (tok as usize) < vocab_size {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                embd_src.add((tok as usize) * row_bytes),
+                                dst_row,
+                                row_bytes,
+                            );
+                        }
+                    } else {
+                        unsafe {
+                            std::ptr::write_bytes(dst_row, 0, row_bytes);
+                        }
+                    }
+                    t_idx += 1;
+                }
+            }
+            self.rt.copy_htod_async_raw(
+                d_hidden,
+                exec.staging_host.as_ptr() as *const c_void,
+                embd_in_bytes,
+                self.rt.compute_stream,
+            )?;
+        } else {
+            let mut tmp = vec![0u8; embd_in_bytes];
+            let mut t_idx = 0usize;
+            for seq in sequences {
+                for &tok in *seq {
+                    let out_slice = &mut tmp[t_idx * row_bytes..(t_idx + 1) * row_bytes];
+                    if (tok as usize) < vocab_size {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                embd_src.add((tok as usize) * row_bytes),
+                                out_slice.as_mut_ptr(),
+                                row_bytes,
+                            );
+                        }
+                    }
+                    t_idx += 1;
+                }
+            }
+            self.rt.copy_htod_sync(d_hidden, &tmp)?;
+        }
+
+        self.rt.copy_htod_sync(d_seq_offsets, &seq_offsets)?;
+        self.rt.copy_htod_sync(d_token_pos, &token_pos)?;
+        self.rt.copy_htod_sync(d_out_norm, &self.output_norm_f32)?;
+        self.rt
+            .copy_htod_sync(d_inv_freq, &self.rope_inv_freq_f32)?;
+        if let Some(ref cls_raw) = self.cls_output_raw {
+            self.rt.copy_htod_sync(d_cls, cls_raw)?;
+        }
+
+        let layers_base = self.layers_blob.as_ptr();
+        let layer_bytes = self.layout.total_bytes;
+        let num_layers = self.config.num_layers;
+        let dtype = self.config.weight_dtype;
+        let eps = self.config.rms_norm_eps;
+        let scale = 1.0f32 / (self.config.head_dim as f32).sqrt();
+
+        if num_layers > 0 {
+            self.rt.copy_htod_async_raw(
+                w_slots[0],
+                layers_base as *const c_void,
+                layer_bytes,
+                self.rt.copy_stream,
+            )?;
+            self.rt
+                .record_event(exec.copy_done_ev[0], self.rt.copy_stream)?;
+        }
+
+        for l in 0..num_layers {
+            let cur = l & 1;
+            let next = cur ^ 1;
+            self.rt
+                .stream_wait_event(self.rt.compute_stream, exec.copy_done_ev[cur])?;
+
+            if l + 1 < num_layers {
+                if l >= 1 {
+                    self.rt
+                        .stream_wait_event(self.rt.copy_stream, exec.comp_done_ev[next])?;
+                }
+                let src_next = unsafe { layers_base.add((l + 1) * layer_bytes) };
+                self.rt.copy_htod_async_raw(
+                    w_slots[next],
+                    src_next as *const c_void,
+                    layer_bytes,
+                    self.rt.copy_stream,
+                )?;
+                self.rt
+                    .record_event(exec.copy_done_ev[next], self.rt.copy_stream)?;
+            }
+
+            let wb = w_slots[cur];
+            let w_qkv = wb + self.layout.qkv_off as u64;
+            let w_o = wb + self.layout.o_off as u64;
+            let w_gu = wb + self.layout.gate_up_off as u64;
+            let w_down = wb + self.layout.down_off as u64;
+            let w_an = wb + self.layout.attn_norm_off as u64;
+            let w_fn = wb + self.layout.ffn_norm_off as u64;
+            let w_qn = self.layout.q_norm_off.map(|o| wb + o as u64).unwrap_or(0);
+            let w_kn = self.layout.k_norm_off.map(|o| wb + o as u64).unwrap_or(0);
+
+            let (res_in, res_out) = if l == 0 {
+                (0u64, 0u64)
+            } else {
+                (d_proj_out, d_hidden)
+            };
+            self.kernels.rmsnorm(
+                self.rt.compute_stream,
+                dtype,
+                d_hidden,
+                w_an,
+                d_norm_x,
+                res_in,
+                res_out,
+                total_tokens as u32,
+                h as u32,
+                eps,
+            )?;
+
+            self.gemm.matmul_nt(
+                self.rt.compute_stream,
+                GemmOp {
+                    m: total_tokens,
+                    n: qkv_d,
+                    k: h,
+                    a: d_norm_x,
+                    b: w_qkv,
+                    c: d_qkv,
+                    dtype,
+                },
+            )?;
+
+            self.kernels.qknorm_rope(
+                self.rt.compute_stream,
+                dtype,
+                d_qkv,
+                w_qn,
+                w_kn,
+                d_inv_freq,
+                d_token_pos,
+                total_tokens as u32,
+                self.config.num_q_heads as u32,
+                self.config.num_kv_heads as u32,
+                self.config.head_dim as u32,
+                qkv_d as u32,
+                eps,
+            )?;
+
+            self.kernels.flash_attn(
+                self.rt.compute_stream,
+                dtype,
+                d_qkv,
+                d_attn_out,
+                d_seq_offsets,
+                num_seqs as u32,
+                max_seq_len as u32,
+                self.config.num_q_heads as u32,
+                self.config.num_kv_heads as u32,
+                self.config.head_dim as u32,
+                qkv_d as u32,
+                scale,
+                self.config.causal,
+            )?;
+
+            self.gemm.matmul_nt(
+                self.rt.compute_stream,
+                GemmOp {
+                    m: total_tokens,
+                    n: h,
+                    k: qd,
+                    a: d_attn_out,
+                    b: w_o,
+                    c: d_proj_out,
+                    dtype,
+                },
+            )?;
+
+            self.kernels.rmsnorm(
+                self.rt.compute_stream,
+                dtype,
+                d_hidden,
+                w_fn,
+                d_norm_x,
+                d_proj_out,
+                d_hidden,
+                total_tokens as u32,
+                h as u32,
+                eps,
+            )?;
+
+            self.gemm.matmul_nt(
+                self.rt.compute_stream,
+                GemmOp {
+                    m: total_tokens,
+                    n: 2 * inter,
+                    k: h,
+                    a: d_norm_x,
+                    b: w_gu,
+                    c: d_gate_up,
+                    dtype,
+                },
+            )?;
+
+            self.kernels.swiglu(
+                self.rt.compute_stream,
+                dtype,
+                d_gate_up,
+                d_swiglu,
+                total_tokens as u32,
+                inter as u32,
+            )?;
+
+            self.gemm.matmul_nt(
+                self.rt.compute_stream,
+                GemmOp {
+                    m: total_tokens,
+                    n: h,
+                    k: inter,
+                    a: d_swiglu,
+                    b: w_down,
+                    c: d_proj_out,
+                    dtype,
+                },
+            )?;
+
+            self.rt
+                .record_event(exec.comp_done_ev[cur], self.rt.compute_stream)?;
+        }
+
+        let final_res = if num_layers > 0 { d_proj_out } else { 0 };
+        if is_rerank {
+            self.kernels.last_token_rerank(
+                self.rt.compute_stream,
+                dtype,
+                d_hidden,
+                final_res,
+                d_out_norm,
+                d_cls,
+                d_seq_offsets,
+                d_out,
+                num_seqs as u32,
+                h as u32,
+                eps,
+            )?;
+        } else {
+            self.kernels.last_token_l2norm(
+                self.rt.compute_stream,
+                dtype,
+                d_hidden,
+                final_res,
+                d_out_norm,
+                d_seq_offsets,
+                d_out,
+                num_seqs as u32,
+                h as u32,
+                eps,
+                do_l2_norm,
+            )?;
+        }
+
+        self.rt.blocking_sync_compute()?;
+        self.rt.blocking_sync_copy()?;
+
+        let mut out_host = vec![0.0f32; num_seqs * out_floats];
+        self.rt.copy_dtoh_sync(&mut out_host, d_out)?;
+        drop(exec);
+        Ok(out_host)
+    }
+
+    pub(crate) fn run_batched_standalone(
+        &self,
+        sequences: &[Vec<u32>],
+        is_rerank: bool,
+        do_l2_norm: bool,
+    ) -> Result<(Vec<f32>, f64, f64, usize), ModelError> {
+        if sequences.is_empty() {
+            return Ok((Vec::new(), 0.0, 0.0, 0));
+        }
+        let max_ctx = self.config.max_context_len.max(1);
+        let clamped: Vec<&[u32]> = sequences
+            .iter()
+            .map(|s| &s[..s.len().min(max_ctx)])
+            .collect();
+        let out_floats = if is_rerank {
+            1
+        } else {
+            self.config.hidden_size
+        };
+        let chunks = partition_microbatches(&clamped, MAX_AUX_MICROBATCH_TOKENS);
+        let peak_tokens = chunks
+            .iter()
+            .map(|c| c.iter().map(|s| s.len()).sum::<usize>())
+            .max()
+            .unwrap_or(1);
+        let peak_seqs = chunks.iter().map(|c| c.len()).max().unwrap_or(1);
+        let slab_bytes = self.slab_bytes_for_batch(peak_tokens, peak_seqs, out_floats);
+
+        let t_borrow = Instant::now();
+        self.rt.bind_current_thread()?;
+        let slab_ptr = self.rt.alloc_bytes(slab_bytes)?;
+        let borrow_ms = t_borrow.elapsed().as_secs_f64() * 1000.0;
+
+        let t_comp = Instant::now();
+        let mut all_out = Vec::with_capacity(sequences.len() * out_floats);
+        let res = (|| -> Result<(), ModelError> {
+            for chunk in &chunks {
+                let part = self
+                    .run_microbatch_in_slab(slab_ptr, slab_bytes, chunk, is_rerank, do_l2_norm)?;
+                all_out.extend_from_slice(&part);
+            }
+            Ok(())
+        })();
+        let comp_ms = t_comp.elapsed().as_secs_f64() * 1000.0;
+        let _ = self.rt.free_bytes(slab_ptr);
+        res?;
+        Ok((all_out, borrow_ms, comp_ms, slab_bytes))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_batched_with_arena(
+        &self,
+        sequences: &[Vec<u32>],
+        is_rerank: bool,
+        do_l2_norm: bool,
+        arena: &mut TwoSidedSuperblockArena,
+        expert_cache: &mut ExpertCacheBank,
+        max_shrink_sbs: usize,
+        allow_relend: bool,
+        slot_weights: &[u32],
+    ) -> Result<(Vec<f32>, f64, f64, usize, bool), ModelError> {
+        if sequences.is_empty() {
+            return Ok((Vec::new(), 0.0, 0.0, 0, false));
+        }
+        let max_ctx = self.config.max_context_len.max(1);
+        let clamped: Vec<&[u32]> = sequences
+            .iter()
+            .map(|s| &s[..s.len().min(max_ctx)])
+            .collect();
+        let out_floats = if is_rerank {
+            1
+        } else {
+            self.config.hidden_size
+        };
+
+        let avail_sbs = arena.free_blocks() + max_shrink_sbs.min(arena.expert_hi);
+        let max_avail_bytes = avail_sbs * SUPERBLOCK_BYTES;
+        let mut token_cap = MAX_AUX_MICROBATCH_TOKENS;
+        while token_cap > 64
+            && self.slab_bytes_for_batch(token_cap, clamped.len().min(token_cap), out_floats)
+                > max_avail_bytes
+        {
+            token_cap /= 2;
+        }
+        let max_single = clamped.iter().map(|s| s.len()).max().unwrap_or(1);
+        token_cap = token_cap.max(max_single);
+
+        let chunks = partition_microbatches(&clamped, token_cap);
+        let peak_tokens = chunks
+            .iter()
+            .map(|c| c.iter().map(|s| s.len()).sum::<usize>())
+            .max()
+            .unwrap_or(1);
+        let peak_seqs = chunks.iter().map(|c| c.len()).max().unwrap_or(1);
+        let needed_bytes = self.slab_bytes_for_batch(peak_tokens, peak_seqs, out_floats);
+        let needed_sbs = needed_bytes.div_ceil(SUPERBLOCK_BYTES).max(1);
+
+        let t_borrow = Instant::now();
+        self.rt.bind_current_thread()?;
+        let lease_opt: Option<VramShortLease> = borrow_arena_short_lease(
+            arena,
+            expert_cache,
+            needed_sbs,
+            max_shrink_sbs > 0,
+            max_shrink_sbs,
+        )?;
+        let borrow_ms = t_borrow.elapsed().as_secs_f64() * 1000.0;
+
+        let Some(lease) = lease_opt else {
+            let (out, b_ms, c_ms, bytes) =
+                self.run_batched_standalone(sequences, is_rerank, do_l2_norm)?;
+            return Ok((out, borrow_ms + b_ms, c_ms, bytes, false));
+        };
+
+        let leased_bytes = lease.block_count * SUPERBLOCK_BYTES;
+        let t_comp = Instant::now();
+        let mut all_out = Vec::with_capacity(sequences.len() * out_floats);
+        let res = (|| -> Result<(), ModelError> {
+            for chunk in &chunks {
+                let part = self.run_microbatch_in_slab(
+                    lease.base_ptr,
+                    leased_bytes,
+                    chunk,
+                    is_rerank,
+                    do_l2_norm,
+                )?;
+                all_out.extend_from_slice(&part);
+            }
+            Ok(())
+        })();
+        let comp_ms = t_comp.elapsed().as_secs_f64() * 1000.0;
+
+        let shrunk = lease.shrunk_experts;
+        release_arena_short_lease(arena, lease);
+        if shrunk && allow_relend && !slot_weights.is_empty() {
+            let _ = lend_free_sbs_to_experts(arena, expert_cache, 0, true, slot_weights);
+        }
+        res?;
+        Ok((all_out, borrow_ms, comp_ms, leased_bytes, shrunk))
+    }
+}
+
+impl Drop for AuxQwen3HostWeights<'_> {
+    fn drop(&mut self) {
+        let _ = self.rt.bind_current_thread();
+        let exec = self.exec_state.get_mut().unwrap();
+        for ev in exec.copy_done_ev {
+            let _ = self.rt.destroy_event(ev);
+        }
+        for ev in exec.comp_done_ev {
+            let _ = self.rt.destroy_event(ev);
+        }
+    }
+}
+
+fn partition_microbatches<'a>(seqs: &[&'a [u32]], token_cap: usize) -> Vec<Vec<&'a [u32]>> {
+    let mut chunks: Vec<Vec<&'a [u32]>> = Vec::new();
+    let mut cur: Vec<&'a [u32]> = Vec::new();
+    let mut cur_tokens = 0usize;
+    for &s in seqs {
+        if !cur.is_empty() && cur_tokens + s.len() > token_cap {
+            chunks.push(cur);
+            cur = Vec::new();
+            cur_tokens = 0;
+        }
+        cur.push(s);
+        cur_tokens += s.len();
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    chunks
+}
+
+#[derive(Debug, Clone)]
+pub struct EmbedBatchResult {
+    pub embeddings: Vec<Vec<f32>>,
+    pub total_tokens: usize,
+    pub borrow_ms: f64,
+    pub h2d_compute_ms: f64,
+    pub total_ms: f64,
+    pub borrowed_bytes: usize,
+}
+
+pub struct EmbedderModel<'a> {
+    backbone: AuxQwen3HostWeights<'a>,
+}
+
+impl<'a> EmbedderModel<'a> {
+    pub fn open(
+        rt: &'a CudaRuntime,
+        gemm: &'a NvrtcGemmBackend<'a>,
+        gguf_path: impl AsRef<Path>,
+    ) -> Result<Self, ModelError> {
+        let (backbone, _) = AuxQwen3HostWeights::load_gguf(rt, gemm, gguf_path.as_ref(), false)?;
+        Ok(Self { backbone })
+    }
+
+    pub fn config(&self) -> &AuxQwen3Config {
+        &self.backbone.config
+    }
+
+    pub fn tokenizer(&self) -> &GgufBpeTokenizer {
+        &self.backbone.tokenizer
+    }
+
+    pub fn pinned_host_bytes(&self) -> usize {
+        self.backbone.pinned_host_bytes
+    }
+
+    pub fn verify_zero_local_spills(&self) -> Result<Vec<(&'static str, i32)>, CudaError> {
+        self.backbone.kernels.verify_zero_local_spills()
+    }
+
+    pub fn tokenize_texts(&self, texts: &[&str]) -> Result<Vec<Vec<u32>>, ModelError> {
+        let mut seqs = Vec::with_capacity(texts.len());
+        let max_ctx = self.backbone.config.max_context_len.max(1);
+        for &text in texts {
+            let mut ids = self.backbone.tokenizer.encode(text, false);
+            if ids.is_empty() {
+                return Err(ModelError::InvalidConfig(
+                    "input text tokenized to 0 tokens".into(),
+                ));
+            }
+            if ids.len() > max_ctx {
+                ids.truncate(max_ctx);
+            }
+            seqs.push(ids);
+        }
+        Ok(seqs)
+    }
+
+    pub fn embed_token_batches(
+        &self,
+        sequences: &[Vec<u32>],
+        normalize: bool,
+    ) -> Result<EmbedBatchResult, ModelError> {
+        let t0 = Instant::now();
+        let total_tokens: usize = sequences.iter().map(Vec::len).sum();
+        let (flat, borrow_ms, h2d_compute_ms, borrowed_bytes) = self
+            .backbone
+            .run_batched_standalone(sequences, false, normalize)?;
+        let h = self.backbone.config.hidden_size;
+        let embeddings = flat.chunks_exact(h).map(|c| c.to_vec()).collect();
+        Ok(EmbedBatchResult {
+            embeddings,
+            total_tokens,
+            borrow_ms,
+            h2d_compute_ms,
+            total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            borrowed_bytes,
+        })
+    }
+
+    pub fn embed_texts(&self, texts: &[&str]) -> Result<EmbedBatchResult, ModelError> {
+        let seqs = self.tokenize_texts(texts)?;
+        self.embed_token_batches(&seqs, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn embed_token_batches_with_arena(
+        &self,
+        sequences: &[Vec<u32>],
+        normalize: bool,
+        arena: &mut TwoSidedSuperblockArena,
+        expert_cache: &mut ExpertCacheBank,
+        max_shrink_sbs: usize,
+        allow_relend: bool,
+        slot_weights: &[u32],
+    ) -> Result<EmbedBatchResult, ModelError> {
+        let t0 = Instant::now();
+        let total_tokens: usize = sequences.iter().map(Vec::len).sum();
+        let (flat, borrow_ms, h2d_compute_ms, borrowed_bytes, _) =
+            self.backbone.run_batched_with_arena(
+                sequences,
+                false,
+                normalize,
+                arena,
+                expert_cache,
+                max_shrink_sbs,
+                allow_relend,
+                slot_weights,
+            )?;
+        let h = self.backbone.config.hidden_size;
+        let embeddings = flat.chunks_exact(h).map(|c| c.to_vec()).collect();
+        Ok(EmbedBatchResult {
+            embeddings,
+            total_tokens,
+            borrow_ms,
+            h2d_compute_ms,
+            total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            borrowed_bytes,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn embed_texts_with_arena(
+        &self,
+        texts: &[&str],
+        arena: &mut TwoSidedSuperblockArena,
+        expert_cache: &mut ExpertCacheBank,
+        max_shrink_sbs: usize,
+        allow_relend: bool,
+        slot_weights: &[u32],
+    ) -> Result<EmbedBatchResult, ModelError> {
+        let seqs = self.tokenize_texts(texts)?;
+        self.embed_token_batches_with_arena(
+            &seqs,
+            true,
+            arena,
+            expert_cache,
+            max_shrink_sbs,
+            allow_relend,
+            slot_weights,
+        )
+    }
+}
+
+fn read_gguf_tensor_f32(gguf: &GgufFile, name: &str) -> Result<Vec<f32>, ModelError> {
+    let desc = gguf
+        .tensor(name)
+        .ok_or_else(|| ModelError::MissingTensor(name.to_string()))?;
+    let raw = gguf.read_tensor_bytes(name)?;
+    match desc.dtype {
+        DType::F32 => Ok(raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect()),
+        DType::F16 => Ok(raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| f16_to_f32(u16::from_le_bytes(c)))
+            .collect()),
+        DType::Bf16 => Ok(raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| bf16_to_f32(u16::from_le_bytes(c)))
+            .collect()),
+        other => Err(ModelError::InvalidConfig(format!(
+            "CPU aux ref unsupported dtype {other:?} for {name}"
+        ))),
+    }
+}
+
+fn matvec_f32_parallel(w: &[f32], x: &[f32], out: &mut [f32], rows: usize, cols: usize) {
+    if rows * cols < 65_536 {
+        for (r, slot) in out.iter_mut().enumerate().take(rows) {
+            let row = &w[r * cols..(r + 1) * cols];
+            let mut acc = 0.0f32;
+            for c in 0..cols {
+                acc += row[c] * x[c];
+            }
+            *slot = acc;
+        }
+        return;
+    }
+    let threads = thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 8))
+        .unwrap_or(4)
+        .min(rows);
+    let chunk_rows = rows.div_ceil(threads);
+    thread::scope(|s| {
+        for (ti, out_chunk) in out.chunks_mut(chunk_rows).enumerate() {
+            let r_start = ti * chunk_rows;
+            let w_slice = &w[r_start * cols..(r_start + out_chunk.len()) * cols];
+            s.spawn(move || {
+                for (r, slot) in out_chunk.iter_mut().enumerate() {
+                    let row = &w_slice[r * cols..(r + 1) * cols];
+                    let mut acc = 0.0f32;
+                    for c in 0..cols {
+                        acc += row[c] * x[c];
+                    }
+                    *slot = acc;
+                }
+            });
+        }
+    });
+}
+
+fn rmsnorm_f32_cpu(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
+    let n = x.len();
+    let mut sq = 0.0f32;
+    for &v in x {
+        sq += v * v;
+    }
+    let inv = 1.0f32 / (sq / n as f32 + eps).sqrt();
+    for i in 0..n {
+        out[i] = (x[i] * inv) * w[i];
+    }
+}
+
+fn rope_neox_f32_cpu(
+    vec: &mut [f32],
+    num_heads: usize,
+    head_dim: usize,
+    pos: usize,
+    rope_theta: f64,
+) {
+    let half = head_dim / 2;
+    for h in 0..num_heads {
+        let base = h * head_dim;
+        for i in 0..half {
+            let freq = rope_theta.powf(-2.0 * (i as f64) / (head_dim as f64));
+            let angle = (pos as f64) * freq;
+            let c = angle.cos() as f32;
+            let s = angle.sin() as f32;
+            let x0 = vec[base + i];
+            let x1 = vec[base + i + half];
+            vec[base + i] = x0 * c - x1 * s;
+            vec[base + i + half] = x0 * s + x1 * c;
+        }
+    }
+}
+
+struct CpuAuxLayer {
+    attn_norm: Vec<f32>,
+    ffn_norm: Vec<f32>,
+    q_norm: Option<Vec<f32>>,
+    k_norm: Option<Vec<f32>>,
+    q_proj: Vec<f32>,
+    k_proj: Vec<f32>,
+    v_proj: Vec<f32>,
+    o_proj: Vec<f32>,
+    gate_proj: Vec<f32>,
+    up_proj: Vec<f32>,
+    down_proj: Vec<f32>,
+}
+
+pub(crate) struct CpuAuxQwen3Ref {
+    pub(crate) config: AuxQwen3Config,
+    pub(crate) tokenizer: GgufBpeTokenizer,
+    token_embd_raw: Vec<u8>,
+    token_embd_dtype: DType,
+    output_norm: Vec<f32>,
+    pub(crate) cls_output: Option<Vec<f32>>,
+    layers: Vec<CpuAuxLayer>,
+}
+
+impl CpuAuxQwen3Ref {
+    pub(crate) fn open(path: &Path, want_cls_head: bool) -> Result<(Self, GgufFile), ModelError> {
+        let gguf = GgufFile::open(path)?;
+        let config = AuxQwen3Config::from_gguf(&gguf, path)?;
+        let tokenizer = GgufBpeTokenizer::from_gguf(&gguf)?;
+        let emb_desc = gguf
+            .tensor("token_embd.weight")
+            .ok_or_else(|| ModelError::MissingTensor("token_embd.weight".into()))?;
+        let token_embd_dtype = emb_desc.dtype;
+        let token_embd_raw = gguf.read_tensor_bytes("token_embd.weight")?;
+        let output_norm = read_gguf_tensor_f32(&gguf, "output_norm.weight")?;
+
+        let mut layers = Vec::with_capacity(config.num_layers);
+        for l in 0..config.num_layers {
+            layers.push(CpuAuxLayer {
+                attn_norm: read_gguf_tensor_f32(&gguf, &format!("blk.{l}.attn_norm.weight"))?,
+                ffn_norm: read_gguf_tensor_f32(&gguf, &format!("blk.{l}.ffn_norm.weight"))?,
+                q_norm: if config.qk_norm {
+                    Some(read_gguf_tensor_f32(
+                        &gguf,
+                        &format!("blk.{l}.attn_q_norm.weight"),
+                    )?)
+                } else {
+                    None
+                },
+                k_norm: if config.qk_norm {
+                    Some(read_gguf_tensor_f32(
+                        &gguf,
+                        &format!("blk.{l}.attn_k_norm.weight"),
+                    )?)
+                } else {
+                    None
+                },
+                q_proj: read_gguf_tensor_f32(&gguf, &format!("blk.{l}.attn_q.weight"))?,
+                k_proj: read_gguf_tensor_f32(&gguf, &format!("blk.{l}.attn_k.weight"))?,
+                v_proj: read_gguf_tensor_f32(&gguf, &format!("blk.{l}.attn_v.weight"))?,
+                o_proj: read_gguf_tensor_f32(&gguf, &format!("blk.{l}.attn_output.weight"))?,
+                gate_proj: read_gguf_tensor_f32(&gguf, &format!("blk.{l}.ffn_gate.weight"))?,
+                up_proj: read_gguf_tensor_f32(&gguf, &format!("blk.{l}.ffn_up.weight"))?,
+                down_proj: read_gguf_tensor_f32(&gguf, &format!("blk.{l}.ffn_down.weight"))?,
+            });
+        }
+
+        let cls_output = if want_cls_head {
+            if gguf.tensor("cls.output.weight").is_some() {
+                Some(read_gguf_tensor_f32(&gguf, "cls.output.weight")?)
+            } else {
+                let yes_id = tokenizer.token_to_id("yes").ok_or_else(|| {
+                    ModelError::MissingTensor("cls.output.weight and 'yes' token".into())
+                })? as usize;
+                let no_id = tokenizer.token_to_id("no").ok_or_else(|| {
+                    ModelError::MissingTensor("cls.output.weight and 'no' token".into())
+                })? as usize;
+                let mut cls = vec![0.0f32; 2 * config.hidden_size];
+                decode_embd_row(
+                    &token_embd_raw,
+                    token_embd_dtype,
+                    yes_id,
+                    config.hidden_size,
+                    &mut cls[..config.hidden_size],
+                );
+                decode_embd_row(
+                    &token_embd_raw,
+                    token_embd_dtype,
+                    no_id,
+                    config.hidden_size,
+                    &mut cls[config.hidden_size..],
+                );
+                Some(cls)
+            }
+        } else {
+            None
+        };
+
+        Ok((
+            Self {
+                config,
+                tokenizer,
+                token_embd_raw,
+                token_embd_dtype,
+                output_norm,
+                cls_output,
+                layers,
+            },
+            gguf,
+        ))
+    }
+
+    pub(crate) fn forward_last_hidden_normed(&self, tokens: &[u32]) -> Vec<f32> {
+        let h = self.config.hidden_size;
+        if tokens.is_empty() {
+            return vec![0.0f32; h];
+        }
+        let qd = self.config.q_dim();
+        let kvd = self.config.kv_dim();
+        let inter = self.config.intermediate_size;
+        let eps = self.config.rms_norm_eps;
+        let hd = self.config.head_dim;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let gqa = self.config.num_q_heads / self.config.num_kv_heads;
+        let rope_theta = self.config.rope_theta as f64;
+        let seq_len = tokens.len();
+
+        let mut hidden = vec![vec![0.0f32; h]; seq_len];
+        for (t, &tok) in tokens.iter().enumerate() {
+            if (tok as usize) < self.config.vocab_size {
+                decode_embd_row(
+                    &self.token_embd_raw,
+                    self.token_embd_dtype,
+                    tok as usize,
+                    h,
+                    &mut hidden[t],
+                );
+            }
+        }
+
+        let mut norm_x = vec![0.0f32; h];
+        let mut qs = vec![vec![0.0f32; qd]; seq_len];
+        let mut ks = vec![vec![0.0f32; kvd]; seq_len];
+        let mut vs = vec![vec![0.0f32; kvd]; seq_len];
+        let mut attn_out = vec![0.0f32; qd];
+        let mut attn_proj = vec![0.0f32; h];
+        let mut gate = vec![0.0f32; inter];
+        let mut up = vec![0.0f32; inter];
+        let mut mlp_out = vec![0.0f32; h];
+        let mut tmp_hd = vec![0.0f32; hd];
+
+        for layer in &self.layers {
+            for t in 0..seq_len {
+                rmsnorm_f32_cpu(&hidden[t], &layer.attn_norm, eps, &mut norm_x);
+                matvec_f32_parallel(&layer.q_proj, &norm_x, &mut qs[t], qd, h);
+                matvec_f32_parallel(&layer.k_proj, &norm_x, &mut ks[t], kvd, h);
+                matvec_f32_parallel(&layer.v_proj, &norm_x, &mut vs[t], kvd, h);
+                if let (Some(qn), Some(kn)) = (&layer.q_norm, &layer.k_norm) {
+                    for head in 0..self.config.num_q_heads {
+                        let s = head * hd;
+                        rmsnorm_f32_cpu(&qs[t][s..s + hd], qn, eps, &mut tmp_hd);
+                        qs[t][s..s + hd].copy_from_slice(&tmp_hd);
+                    }
+                    for head in 0..self.config.num_kv_heads {
+                        let s = head * hd;
+                        rmsnorm_f32_cpu(&ks[t][s..s + hd], kn, eps, &mut tmp_hd);
+                        ks[t][s..s + hd].copy_from_slice(&tmp_hd);
+                    }
+                }
+                rope_neox_f32_cpu(&mut qs[t], self.config.num_q_heads, hd, t, rope_theta);
+                rope_neox_f32_cpu(&mut ks[t], self.config.num_kv_heads, hd, t, rope_theta);
+            }
+
+            for t in 0..seq_len {
+                let kv_end = if self.config.causal { t + 1 } else { seq_len };
+                for qh in 0..self.config.num_q_heads {
+                    let kvh = qh / gqa;
+                    let q_sl = &qs[t][qh * hd..(qh + 1) * hd];
+                    let mut scores = Vec::with_capacity(kv_end);
+                    let mut max_s = f32::NEG_INFINITY;
+                    for k_row in ks.iter().take(kv_end) {
+                        let k_sl = &k_row[kvh * hd..(kvh + 1) * hd];
+                        let mut dot = 0.0f32;
+                        for d in 0..hd {
+                            dot += q_sl[d] * k_sl[d];
+                        }
+                        let s = dot * scale;
+                        if s > max_s {
+                            max_s = s;
+                        }
+                        scores.push(s);
+                    }
+                    let mut sum_p = 0.0f32;
+                    for s in &mut scores {
+                        *s = (*s - max_s).exp();
+                        sum_p += *s;
+                    }
+                    let out_sl = &mut attn_out[qh * hd..(qh + 1) * hd];
+                    out_sl.fill(0.0);
+                    for (kv_t, &p) in scores.iter().enumerate() {
+                        let w = p / sum_p;
+                        let v_sl = &vs[kv_t][kvh * hd..(kvh + 1) * hd];
+                        for d in 0..hd {
+                            out_sl[d] += w * v_sl[d];
+                        }
+                    }
+                }
+                matvec_f32_parallel(&layer.o_proj, &attn_out, &mut attn_proj, h, qd);
+                for i in 0..h {
+                    hidden[t][i] += attn_proj[i];
+                }
+                rmsnorm_f32_cpu(&hidden[t], &layer.ffn_norm, eps, &mut norm_x);
+                matvec_f32_parallel(&layer.gate_proj, &norm_x, &mut gate, inter, h);
+                matvec_f32_parallel(&layer.up_proj, &norm_x, &mut up, inter, h);
+                for i in 0..inter {
+                    let g = gate[i];
+                    gate[i] = (g / (1.0f32 + (-g).exp())) * up[i];
+                }
+                matvec_f32_parallel(&layer.down_proj, &gate, &mut mlp_out, h, inter);
+                for i in 0..h {
+                    hidden[t][i] += mlp_out[i];
+                }
+            }
+        }
+
+        let mut normed = vec![0.0f32; h];
+        rmsnorm_f32_cpu(&hidden[seq_len - 1], &self.output_norm, eps, &mut normed);
+        normed
+    }
+}
+
+fn decode_embd_row(raw: &[u8], dtype: DType, row: usize, cols: usize, out: &mut [f32]) {
+    match dtype {
+        DType::F16 => {
+            let base = row * cols * 2;
+            for c in 0..cols {
+                let u = u16::from_le_bytes([raw[base + c * 2], raw[base + c * 2 + 1]]);
+                out[c] = f16_to_f32(u);
+            }
+        }
+        DType::Bf16 => {
+            let base = row * cols * 2;
+            for c in 0..cols {
+                let u = u16::from_le_bytes([raw[base + c * 2], raw[base + c * 2 + 1]]);
+                out[c] = bf16_to_f32(u);
+            }
+        }
+        DType::F32 => {
+            let base = row * cols * 4;
+            for c in 0..cols {
+                out[c] = f32::from_le_bytes([
+                    raw[base + c * 4],
+                    raw[base + c * 4 + 1],
+                    raw[base + c * 4 + 2],
+                    raw[base + c * 4 + 3],
+                ]);
+            }
+        }
+        _ => out.fill(0.0),
+    }
+}
+
+pub fn l2_normalize_f32(v: &mut [f32]) {
+    let mut sq = 0.0f64;
+    for &x in v.iter() {
+        sq += (x as f64) * (x as f64);
+    }
+    if sq > 0.0 {
+        let inv = (1.0f64 / sq.sqrt()) as f32;
+        for x in v.iter_mut() {
+            *x *= inv;
+        }
+    }
+}
+
+pub fn cosine_similarity_f32(a: &[f32], b: &[f32]) -> f64 {
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        dot += (x as f64) * (y as f64);
+        na += (x as f64) * (x as f64);
+        nb += (y as f64) * (y as f64);
+    }
+    if na == 0.0 || nb == 0.0 {
+        0.0
+    } else {
+        dot / (na.sqrt() * nb.sqrt())
+    }
+}
+
+pub struct CpuEmbedderRef {
+    inner: CpuAuxQwen3Ref,
+}
+
+impl CpuEmbedderRef {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, ModelError> {
+        let (inner, _) = CpuAuxQwen3Ref::open(path.as_ref(), false)?;
+        Ok(Self { inner })
+    }
+
+    pub fn tokenizer(&self) -> &GgufBpeTokenizer {
+        &self.inner.tokenizer
+    }
+
+    pub fn embed_tokens(&self, tokens: &[u32], normalize: bool) -> Vec<f32> {
+        let mut v = self.inner.forward_last_hidden_normed(tokens);
+        if normalize {
+            l2_normalize_f32(&mut v);
+        }
+        v
+    }
+
+    pub fn embed_texts(&self, texts: &[&str]) -> Vec<Vec<f32>> {
+        let max_ctx = self.inner.config.max_context_len.max(1);
+        texts
+            .iter()
+            .map(|t| {
+                let mut ids = self.inner.tokenizer.encode(t, false);
+                if ids.len() > max_ctx {
+                    ids.truncate(max_ctx);
+                }
+                self.embed_tokens(&ids, true)
+            })
+            .collect()
+    }
+}

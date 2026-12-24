@@ -1,0 +1,10 @@
+[package]
+name = "caldera-cpu"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+caldera-hal.workspace = true
+libc.workspace = true
+thiserror.workspace = true

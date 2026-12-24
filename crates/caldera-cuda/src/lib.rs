@@ -1,0 +1,2738 @@
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
+mod cuda_src;
+mod dflash2_src;
+mod farkv_src;
+pub mod graph;
+pub mod kernels;
+mod mistral5_src;
+mod nvfp4_src;
+pub mod nvrtc_gemm;
+mod qwen4_stq_src;
+mod sm120_prefill_src;
+
+pub use graph::{
+    CU_LAUNCH_ATTRIBUTE_IGNORE, CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
+    CU_STREAM_CAPTURE_MODE_GLOBAL, CU_STREAM_CAPTURE_MODE_RELAXED,
+    CU_STREAM_CAPTURE_MODE_THREAD_LOCAL, CapturedGraph, CuGraph, CuGraphExec, CuLaunchAttribute,
+    CuLaunchConfig, EagerDebugTap, PdlLaunchConfig, SegmentedCudaGraph, SideStreamForkJoin,
+    TapRecord, TapRequest,
+};
+pub use kernels::{
+    Abl4FullRxrRowsParams, Abl4VramHeader, AddBiasParams, ArgmaxParams, DFlash2BlockAttnParams,
+    DFlash2DynConv2Params, DFlash2EmbedFormat, DFlash2GatherDraftRowsParams, DFlash2MaskMode,
+    DFlash2PrepareBlockInputsParams, DFlash2QkPrepParams, DFlash2WindowGatherParams,
+    DecodeGemvFp8Params, DecodeGemvMxfp4QuantParams, DecodeGemvParams, EmbedGatherDevParams,
+    EmbedLookupParams, FarKvDoubleBufferDecodeParams, FarKvHostSpan, GdpConvPrepParams,
+    GdpGateNormParams, GdpGramParams, GdpScanParams, GdpScanPromptParams,
+    HYBRID_ATTN_PASS_FINALIZE, HYBRID_ATTN_PASS_INIT, HYBRID_ATTN_PASS_SINGLE,
+    HybridDecodeAttnParams, HybridKvAppendParams, HybridKvFormat, HybridPromptAttnParams,
+    KernelLibrary, KvAppendParams, LatentCombineParams, LayerNormParams, LoraApplyGemvParams,
+    LoraSlotDesc, MXFP4_QUANT3_BLOCK_BYTES, MXFP8_QUANT2_BLOCK_BYTES, MoeGroupHotSmallParams,
+    MoeMergeParams, MoeRingParams, MoeRouterSigmoidTop10Params, MxFp4MoeGroupedGemvParams,
+    MxFp4MoeGroupedGemvPrequantParams, MxFp4MoePrefillGroupedGemmParams,
+    MxFp4MoePrefillGroupedGemmPrequantParams, MxFp4MoeW4A8Params, MxFp4QuantizeXParams,
+    MxFp4W4A8PlanBlocksParams, MxFp8DecodeGemvParams, MxFp8DecodeGemvPrequantParams,
+    MxFp8DensePlanesParams, MxFp8DenseRelu2Params, MxFp8PrefillGemmParams,
+    MxFp8PrefillGemmPrequantParams, MxFp8QuantizePlanesParams, MxFp8QuantizeXParams,
+    MxFp8SubsetLmHeadArgmaxParams, MxHeadProxyPackParams, MxScreenTop1Params, MxVheadParams,
+    NvFp4BlocksToPlanesParams, NvFp4DecodeGemvParams, NvFp4Epilogue, NvFp4PrefillGemmParams,
+    PagedAttentionParams, Qwen4Bf16GemvParams, Qwen4DFlash2CandidatePathParams,
+    Qwen4EmbedQ80Params, Qwen4GdnAlphaBetaParams, Qwen4GdnConvPrepParams, Qwen4GdnScanParams,
+    Qwen4HcReadParams, Qwen4HcWriteAblParams, Qwen4I8DecodeGemvParams, Qwen4I8PrefillGemmParams,
+    Qwen4LogprobTopkParams, Qwen4MoeCombineAblParams, Qwen4MoeRouterTop8Params,
+    Qwen4PleGateConvParams, Qwen4PleNgramGatherParams, Qwen4Q80GemvParams,
+    Qwen4QsaIndexedAttnParams, Qwen4QsaIndexerPrepParams, Qwen4QsaIndexerSelectParams,
+    Qwen4QsaPrepKvAppendParams, Qwen4QuantizeActI8Params, Qwen4StqMoeDecodeParams,
+    Qwen4StqMoePrefillParams, Qwen4SwigluQuantizeI8Params, Relu2Q81Params, RmsNormParams,
+    RopeParams, SdsaAttendParams, SdsaIdxPrepareParams, SdsaIdxScoresParams, SdsaIdxTopkParams,
+    SdsaKvStoreParams, SoftmaxParams, SwigluParams, WideResidualStepAbl4Params,
+    WideResidualStepParams, hybrid_attn_accum_bytes, hybrid_decode_attn_scratch_bytes,
+    hybrid_kv_cell_bytes, hybrid_swa_ring_cells, mx_head_proxy_bytes, mx_head_proxy_offsets,
+    mxfp4_w4a8_block_tokens, mxfp4_w4a8_max_blocks, mxfp8_planes_bytes, mxfp8_planes_scale_offset,
+    nvfp4_decode_scratch_bytes, nvfp4_planes_bytes, nvfp4_planes_scale_offset,
+    nvfp4_prefill_scratch_bytes, qwen4_hc_read_scratch_bytes, qwen4_i8_quant_scratch_bytes,
+    qwen4_stq_moe_decode_scratch_bytes, qwen4_stq_moe_prefill_scratch_bytes,
+};
+pub use nvrtc_gemm::NvrtcGemmBackend;
+
+use caldera_hal::DType;
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use thiserror::Error;
+
+pub type CuResult = c_int;
+pub type CuDevice = c_int;
+pub type CuContext = *mut c_void;
+pub type CuStream = *mut c_void;
+pub type CuEvent = *mut c_void;
+pub type CuModule = *mut c_void;
+pub type CuFunction = *mut c_void;
+pub type CuDevicePtr = u64;
+pub type CuMemHandle = u64;
+pub type NvrtcProgram = *mut c_void;
+pub type NvrtcResult = c_int;
+
+pub const CUDA_SUCCESS: CuResult = 0;
+pub const NVRTC_SUCCESS: NvrtcResult = 0;
+pub const CU_CTX_SCHED_BLOCKING_SYNC: c_uint = 0x04;
+pub const CU_STREAM_NON_BLOCKING: c_uint = 0x01;
+pub const CU_EVENT_BLOCKING_SYNC: c_uint = 0x01;
+pub const CU_EVENT_DISABLE_TIMING: c_uint = 0x02;
+pub const CU_MEMHOSTREGISTER_PORTABLE: c_uint = 0x01;
+pub const CU_MEMHOSTREGISTER_DEVICEMAP: c_uint = 0x02;
+pub const CU_MEMHOSTALLOC_PORTABLE: c_uint = 0x01;
+pub const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 0x02;
+pub const CU_MEMCPY_FLAG_DEFAULT: c_uint = 0x0;
+pub const CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE: c_uint = 0x1;
+pub const CU_MEMCPY_SRC_ACCESS_ORDER_STREAM: c_int = 0x1;
+pub const CU_MEMCPY_SRC_ACCESS_ORDER_ANY: c_int = 0x3;
+
+pub const CU_STREAM_WAIT_VALUE_GEQ: c_uint = 0x0;
+pub const CU_STREAM_WAIT_VALUE_EQ: c_uint = 0x1;
+pub const CU_STREAM_WAIT_VALUE_AND: c_uint = 0x2;
+pub const CU_STREAM_WAIT_VALUE_NOR: c_uint = 0x3;
+pub const CU_STREAM_WAIT_VALUE_FLUSH: c_uint = 1 << 30;
+pub const CU_STREAM_WRITE_VALUE_DEFAULT: c_uint = 0x0;
+pub const CU_STREAM_WRITE_VALUE_NO_MEMORY_BARRIER: c_uint = 0x1;
+
+pub const MISTRAL5_HOST_CHUNK_BYTES: usize = 128 << 20;
+pub const HOST_MMAP_ALIGN_BYTES: usize = 2 << 20;
+pub const MISTRAL5_EXPERT_BLOB_BYTES: usize = 3_342_336;
+pub const MISTRAL5_EXPERTS_PER_CHUNK: usize = 40;
+pub const MISTRAL5_CHUNKS_PER_LAYER: usize = 13;
+pub const MISTRAL5_EXPERT_LAYERS: usize = 29;
+pub const MISTRAL5_TOTAL_CHUNKS: usize = MISTRAL5_EXPERT_LAYERS * MISTRAL5_CHUNKS_PER_LAYER;
+pub const MISTRAL5_EXPERTS_PER_LAYER: usize = 512;
+
+pub const CU_DEV_ATTR_MULTIPROCESSOR_COUNT: c_int = 16;
+pub const CU_DEV_ATTR_L2_CACHE_SIZE: c_int = 38;
+pub const CU_DEV_ATTR_CC_MAJOR: c_int = 75;
+pub const CU_DEV_ATTR_CC_MINOR: c_int = 76;
+pub const CU_DEV_ATTR_MAX_SMEM_PER_MP: c_int = 81;
+pub const CU_DEV_ATTR_MAX_SMEM_PER_BLOCK_OPTIN: c_int = 97;
+pub const CU_DEV_ATTR_CAN_USE_STREAM_MEM_OPS_V1: c_int = 123;
+
+pub const CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES: c_int = 1;
+pub const CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES: c_int = 3;
+pub const CU_FUNC_ATTRIBUTE_NUM_REGS: c_int = 4;
+pub const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
+
+pub const CU_TENSOR_MAP_DATA_TYPE_UINT8: c_int = 0;
+pub const CU_TENSOR_MAP_DATA_TYPE_UINT16: c_int = 1;
+pub const CU_TENSOR_MAP_DATA_TYPE_FLOAT16: c_int = 6;
+pub const CU_TENSOR_MAP_DATA_TYPE_FLOAT32: c_int = 7;
+pub const CU_TENSOR_MAP_DATA_TYPE_BFLOAT16: c_int = 9;
+pub const CU_TENSOR_MAP_INTERLEAVE_NONE: c_int = 0;
+pub const CU_TENSOR_MAP_SWIZZLE_NONE: c_int = 0;
+pub const CU_TENSOR_MAP_SWIZZLE_32B: c_int = 1;
+pub const CU_TENSOR_MAP_SWIZZLE_64B: c_int = 2;
+pub const CU_TENSOR_MAP_SWIZZLE_128B: c_int = 3;
+pub const CU_TENSOR_MAP_L2_PROMOTION_NONE: c_int = 0;
+pub const CU_TENSOR_MAP_L2_PROMOTION_L2_64B: c_int = 1;
+pub const CU_TENSOR_MAP_L2_PROMOTION_L2_128B: c_int = 2;
+pub const CU_TENSOR_MAP_L2_PROMOTION_L2_256B: c_int = 3;
+pub const CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE: c_int = 0;
+
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Default)]
+pub struct CuTensorMap {
+    pub opaque: [u64; 16],
+}
+
+pub type CuTensorMapEncodeTiledFn = unsafe extern "C" fn(
+    *mut CuTensorMap,
+    c_int,
+    u32,
+    *mut c_void,
+    *const u64,
+    *const u64,
+    *const u32,
+    *const u32,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+) -> CuResult;
+
+pub type CuOccupancyMaxActiveBlocksFn =
+    unsafe extern "C" fn(*mut c_int, CuFunction, c_int, usize) -> CuResult;
+
+pub const CU_MEM_ALLOCATION_TYPE_PINNED: c_int = 1;
+pub const CU_MEM_LOCATION_TYPE_DEVICE: c_int = 1;
+pub const CU_MEM_LOCATION_TYPE_HOST: c_int = 2;
+pub const CU_MEM_ACCESS_FLAGS_PROT_READWRITE: c_int = 3;
+pub const CU_MEM_ALLOC_GRANULARITY_MINIMUM: c_int = 0;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CuMemLocation {
+    pub r#type: c_int,
+    pub id: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CuMemAllocationProp {
+    pub r#type: c_int,
+    pub requested_handle_types: c_int,
+    pub location: CuMemLocation,
+    pub win32_handle_meta_data: *mut c_void,
+    pub alloc_flags: CuMemAllocFlags,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CuMemAllocFlags {
+    pub compression_type: u8,
+    pub gpu_direct_rdma_capable: u8,
+    pub usage: u16,
+    pub reserved: [u8; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CuMemAccessDesc {
+    pub location: CuMemLocation,
+    pub flags: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CuMemcpyAttributes {
+    pub src_access_order: c_int,
+    pub src_loc_hint: CuMemLocation,
+    pub dst_loc_hint: CuMemLocation,
+    pub flags: c_uint,
+}
+
+pub type CuMemcpyBatchAsyncV2Fn = unsafe extern "C" fn(
+    *mut CuDevicePtr,
+    *mut CuDevicePtr,
+    *mut usize,
+    usize,
+    *mut CuMemcpyAttributes,
+    *mut usize,
+    usize,
+    CuStream,
+) -> CuResult;
+
+pub type CuMemcpyBatchAsyncV1Fn = unsafe extern "C" fn(
+    *mut CuDevicePtr,
+    *mut CuDevicePtr,
+    *mut usize,
+    usize,
+    *mut CuMemcpyAttributes,
+    *mut usize,
+    usize,
+    *mut usize,
+    CuStream,
+) -> CuResult;
+
+#[derive(Debug, Error)]
+pub enum CudaError {
+    #[error("dlopen failed for {0}")]
+    DlOpen(String),
+    #[error("dlsym failed for {0}")]
+    DlSym(String),
+    #[error("cuda driver error {0}")]
+    Driver(CuResult),
+    #[error("nvrtc error {0}: {1}")]
+    Nvrtc(NvrtcResult, String),
+    #[error("unsupported configuration: {0}")]
+    Unsupported(String),
+    #[error("invalid argument: {0}")]
+    InvalidArg(String),
+    #[error("out of arena capacity")]
+    OutOfArena,
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+pub(crate) fn cu_ok(r: CuResult) -> Result<(), CudaError> {
+    if r == CUDA_SUCCESS {
+        Ok(())
+    } else {
+        Err(CudaError::Driver(r))
+    }
+}
+
+pub(crate) unsafe fn load_lib(candidates: &[String]) -> Result<*mut c_void, CudaError> {
+    for path in candidates {
+        let cstr = CString::new(path.as_str()).unwrap();
+        let h = unsafe { libc::dlopen(cstr.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        if !h.is_null() {
+            return Ok(h);
+        }
+    }
+    Err(CudaError::DlOpen(candidates.join(", ")))
+}
+
+pub(crate) unsafe fn load_sym<T>(handle: *mut c_void, name: &str) -> Result<T, CudaError> {
+    let cstr = CString::new(name).unwrap();
+    let ptr = unsafe { libc::dlsym(handle, cstr.as_ptr()) };
+    if ptr.is_null() {
+        return Err(CudaError::DlSym(name.to_string()));
+    }
+    Ok(unsafe { std::mem::transmute_copy(&ptr) })
+}
+
+pub struct CudaApi {
+    _lib: *mut c_void,
+    pub cu_init: unsafe extern "C" fn(c_uint) -> CuResult,
+    pub cu_driver_get_version: unsafe extern "C" fn(*mut c_int) -> CuResult,
+    pub cu_device_get: unsafe extern "C" fn(*mut CuDevice, c_int) -> CuResult,
+    pub cu_device_get_name: unsafe extern "C" fn(*mut c_char, c_int, CuDevice) -> CuResult,
+    pub cu_device_get_attribute: unsafe extern "C" fn(*mut c_int, c_int, CuDevice) -> CuResult,
+    pub cu_ctx_create_v4:
+        unsafe extern "C" fn(*mut CuContext, *mut c_void, c_uint, CuDevice) -> CuResult,
+    pub cu_ctx_set_current: unsafe extern "C" fn(CuContext) -> CuResult,
+    pub cu_ctx_destroy: unsafe extern "C" fn(CuContext) -> CuResult,
+    pub cu_device_primary_ctx_set_flags: unsafe extern "C" fn(CuDevice, c_uint) -> CuResult,
+    pub cu_device_primary_ctx_retain: unsafe extern "C" fn(*mut CuContext, CuDevice) -> CuResult,
+    pub cu_device_primary_ctx_release: unsafe extern "C" fn(CuDevice) -> CuResult,
+    pub cu_ctx_synchronize: unsafe extern "C" fn() -> CuResult,
+    pub cu_mem_get_info: unsafe extern "C" fn(*mut usize, *mut usize) -> CuResult,
+    pub cu_mem_alloc: unsafe extern "C" fn(*mut CuDevicePtr, usize) -> CuResult,
+    pub cu_mem_free: unsafe extern "C" fn(CuDevicePtr) -> CuResult,
+    pub cu_memcpy_htod_async:
+        unsafe extern "C" fn(CuDevicePtr, *const c_void, usize, CuStream) -> CuResult,
+    pub cu_memcpy_dtoh: unsafe extern "C" fn(*mut c_void, CuDevicePtr, usize) -> CuResult,
+    pub cu_memcpy_dtoh_async:
+        unsafe extern "C" fn(*mut c_void, CuDevicePtr, usize, CuStream) -> CuResult,
+    pub cu_memcpy_dtod_async:
+        unsafe extern "C" fn(CuDevicePtr, CuDevicePtr, usize, CuStream) -> CuResult,
+    pub cu_memcpy_batch_async_v2: Option<CuMemcpyBatchAsyncV2Fn>,
+    pub cu_memcpy_batch_async_v1: Option<CuMemcpyBatchAsyncV1Fn>,
+    pub cu_memset_d8_async: unsafe extern "C" fn(CuDevicePtr, u8, usize, CuStream) -> CuResult,
+    pub cu_mem_host_register: unsafe extern "C" fn(*mut c_void, usize, c_uint) -> CuResult,
+    pub cu_mem_host_unregister: unsafe extern "C" fn(*mut c_void) -> CuResult,
+    pub cu_mem_host_alloc: unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> CuResult,
+    pub cu_mem_free_host: unsafe extern "C" fn(*mut c_void) -> CuResult,
+    pub cu_mem_host_get_device_pointer:
+        unsafe extern "C" fn(*mut CuDevicePtr, *mut c_void, c_uint) -> CuResult,
+    pub cu_mem_address_reserve:
+        unsafe extern "C" fn(*mut CuDevicePtr, usize, usize, CuDevicePtr, u64) -> CuResult,
+    pub cu_mem_address_free: unsafe extern "C" fn(CuDevicePtr, usize) -> CuResult,
+    pub cu_mem_create:
+        unsafe extern "C" fn(*mut CuMemHandle, usize, *const CuMemAllocationProp, u64) -> CuResult,
+    pub cu_mem_release: unsafe extern "C" fn(CuMemHandle) -> CuResult,
+    pub cu_mem_map: unsafe extern "C" fn(CuDevicePtr, usize, usize, CuMemHandle, u64) -> CuResult,
+    pub cu_mem_unmap: unsafe extern "C" fn(CuDevicePtr, usize) -> CuResult,
+    pub cu_mem_set_access:
+        unsafe extern "C" fn(CuDevicePtr, usize, *const CuMemAccessDesc, usize) -> CuResult,
+    pub cu_mem_get_allocation_granularity:
+        unsafe extern "C" fn(*mut usize, *const CuMemAllocationProp, c_int) -> CuResult,
+    pub cu_stream_create: unsafe extern "C" fn(*mut CuStream, c_uint) -> CuResult,
+    pub cu_stream_destroy: unsafe extern "C" fn(CuStream) -> CuResult,
+    pub cu_stream_synchronize: unsafe extern "C" fn(CuStream) -> CuResult,
+    pub cu_stream_begin_capture: unsafe extern "C" fn(CuStream, c_int) -> CuResult,
+    pub cu_stream_end_capture: unsafe extern "C" fn(CuStream, *mut CuGraph) -> CuResult,
+    pub cu_stream_is_capturing: unsafe extern "C" fn(CuStream, *mut c_int) -> CuResult,
+    pub cu_graph_instantiate: unsafe extern "C" fn(*mut CuGraphExec, CuGraph, u64) -> CuResult,
+    pub cu_graph_launch: unsafe extern "C" fn(CuGraphExec, CuStream) -> CuResult,
+    pub cu_graph_destroy: unsafe extern "C" fn(CuGraph) -> CuResult,
+    pub cu_graph_exec_destroy: unsafe extern "C" fn(CuGraphExec) -> CuResult,
+    pub cu_event_create: unsafe extern "C" fn(*mut CuEvent, c_uint) -> CuResult,
+    pub cu_event_destroy: unsafe extern "C" fn(CuEvent) -> CuResult,
+    pub cu_event_record: unsafe extern "C" fn(CuEvent, CuStream) -> CuResult,
+    pub cu_event_synchronize: unsafe extern "C" fn(CuEvent) -> CuResult,
+    pub cu_event_query: unsafe extern "C" fn(CuEvent) -> CuResult,
+    pub cu_event_elapsed_time: unsafe extern "C" fn(*mut f32, CuEvent, CuEvent) -> CuResult,
+    pub cu_stream_wait_event: unsafe extern "C" fn(CuStream, CuEvent, c_uint) -> CuResult,
+    pub cu_stream_write_value32:
+        unsafe extern "C" fn(CuStream, CuDevicePtr, u32, c_uint) -> CuResult,
+    pub cu_stream_wait_value32:
+        unsafe extern "C" fn(CuStream, CuDevicePtr, u32, c_uint) -> CuResult,
+    pub cu_module_load_data: unsafe extern "C" fn(*mut CuModule, *const c_void) -> CuResult,
+    pub cu_module_unload: unsafe extern "C" fn(CuModule) -> CuResult,
+    pub cu_module_get_function:
+        unsafe extern "C" fn(*mut CuFunction, CuModule, *const c_char) -> CuResult,
+    pub cu_func_set_attribute: unsafe extern "C" fn(CuFunction, c_int, c_int) -> CuResult,
+    pub cu_func_get_attribute: unsafe extern "C" fn(*mut c_int, c_int, CuFunction) -> CuResult,
+    pub cu_launch_kernel: unsafe extern "C" fn(
+        CuFunction,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_uint,
+        CuStream,
+        *mut *mut c_void,
+        *mut *mut c_void,
+    ) -> CuResult,
+    pub cu_launch_kernel_ex: unsafe extern "C" fn(
+        *const CuLaunchConfig,
+        CuFunction,
+        *mut *mut c_void,
+        *mut *mut c_void,
+    ) -> CuResult,
+    pub cu_tensor_map_encode_tiled: Option<CuTensorMapEncodeTiledFn>,
+    pub cu_occupancy_max_active_blocks: Option<CuOccupancyMaxActiveBlocksFn>,
+}
+
+unsafe impl Send for CudaApi {}
+unsafe impl Sync for CudaApi {}
+
+impl CudaApi {
+    pub fn load() -> Result<Self, CudaError> {
+        let mut candidates = Vec::new();
+        if let Ok(dir) = std::env::var("CALDERA_CUDA_LIB_DIR") {
+            candidates.push(format!("{dir}/libcuda.so.1"));
+        }
+        candidates.push("/run/opengl-driver/lib/libcuda.so.1".to_string());
+        candidates.push("libcuda.so.1".to_string());
+        let lib = unsafe { load_lib(&candidates)? };
+        unsafe {
+            Ok(Self {
+                _lib: lib,
+                cu_init: load_sym(lib, "cuInit")?,
+                cu_driver_get_version: load_sym(lib, "cuDriverGetVersion")?,
+                cu_device_get: load_sym(lib, "cuDeviceGet")?,
+                cu_device_get_name: load_sym(lib, "cuDeviceGetName")?,
+                cu_device_get_attribute: load_sym(lib, "cuDeviceGetAttribute")?,
+                cu_ctx_create_v4: load_sym(lib, "cuCtxCreate_v4")?,
+                cu_ctx_set_current: load_sym(lib, "cuCtxSetCurrent")?,
+                cu_ctx_destroy: load_sym(lib, "cuCtxDestroy_v2")?,
+                cu_device_primary_ctx_set_flags: load_sym(lib, "cuDevicePrimaryCtxSetFlags_v2")
+                    .or_else(|_| load_sym(lib, "cuDevicePrimaryCtxSetFlags"))?,
+                cu_device_primary_ctx_retain: load_sym(lib, "cuDevicePrimaryCtxRetain")?,
+                cu_device_primary_ctx_release: load_sym(lib, "cuDevicePrimaryCtxRelease_v2")
+                    .or_else(|_| load_sym(lib, "cuDevicePrimaryCtxRelease"))?,
+                cu_ctx_synchronize: load_sym(lib, "cuCtxSynchronize")?,
+                cu_mem_get_info: load_sym(lib, "cuMemGetInfo_v2")?,
+                cu_mem_alloc: load_sym(lib, "cuMemAlloc_v2")?,
+                cu_mem_free: load_sym(lib, "cuMemFree_v2")?,
+                cu_memcpy_htod_async: load_sym(lib, "cuMemcpyHtoDAsync_v2")?,
+                cu_memcpy_dtoh: load_sym(lib, "cuMemcpyDtoH_v2")?,
+                cu_memcpy_dtoh_async: load_sym(lib, "cuMemcpyDtoHAsync_v2")?,
+                cu_memcpy_dtod_async: load_sym(lib, "cuMemcpyDtoDAsync_v2")?,
+                cu_memcpy_batch_async_v2: load_sym(lib, "cuMemcpyBatchAsync_v2").ok(),
+                cu_memcpy_batch_async_v1: load_sym(lib, "cuMemcpyBatchAsync").ok(),
+                cu_memset_d8_async: load_sym(lib, "cuMemsetD8Async")?,
+                cu_mem_host_register: load_sym(lib, "cuMemHostRegister_v2")?,
+                cu_mem_host_unregister: load_sym(lib, "cuMemHostUnregister")?,
+                cu_mem_host_alloc: load_sym(lib, "cuMemHostAlloc")?,
+                cu_mem_free_host: load_sym(lib, "cuMemFreeHost")?,
+                cu_mem_host_get_device_pointer: load_sym(lib, "cuMemHostGetDevicePointer_v2")?,
+                cu_mem_address_reserve: load_sym(lib, "cuMemAddressReserve")?,
+                cu_mem_address_free: load_sym(lib, "cuMemAddressFree")?,
+                cu_mem_create: load_sym(lib, "cuMemCreate")?,
+                cu_mem_release: load_sym(lib, "cuMemRelease")?,
+                cu_mem_map: load_sym(lib, "cuMemMap")?,
+                cu_mem_unmap: load_sym(lib, "cuMemUnmap")?,
+                cu_mem_set_access: load_sym(lib, "cuMemSetAccess")?,
+                cu_mem_get_allocation_granularity: load_sym(lib, "cuMemGetAllocationGranularity")?,
+                cu_stream_create: load_sym(lib, "cuStreamCreate")?,
+                cu_stream_destroy: load_sym(lib, "cuStreamDestroy_v2")?,
+                cu_stream_synchronize: load_sym(lib, "cuStreamSynchronize")?,
+                cu_stream_begin_capture: load_sym(lib, "cuStreamBeginCapture_v2")?,
+                cu_stream_end_capture: load_sym(lib, "cuStreamEndCapture")?,
+                cu_stream_is_capturing: load_sym(lib, "cuStreamIsCapturing")?,
+                cu_graph_instantiate: load_sym(lib, "cuGraphInstantiateWithFlags")?,
+                cu_graph_launch: load_sym(lib, "cuGraphLaunch")?,
+                cu_graph_destroy: load_sym(lib, "cuGraphDestroy")?,
+                cu_graph_exec_destroy: load_sym(lib, "cuGraphExecDestroy")?,
+                cu_event_create: load_sym(lib, "cuEventCreate")?,
+                cu_event_destroy: load_sym(lib, "cuEventDestroy_v2")?,
+                cu_event_record: load_sym(lib, "cuEventRecord")?,
+                cu_event_synchronize: load_sym(lib, "cuEventSynchronize")?,
+                cu_event_query: load_sym(lib, "cuEventQuery")?,
+                cu_event_elapsed_time: load_sym(lib, "cuEventElapsedTime_v2")
+                    .or_else(|_| load_sym(lib, "cuEventElapsedTime"))?,
+                cu_stream_wait_event: load_sym(lib, "cuStreamWaitEvent")?,
+                cu_stream_write_value32: load_sym(lib, "cuStreamWriteValue32_v2")
+                    .or_else(|_| load_sym(lib, "cuStreamWriteValue32"))?,
+                cu_stream_wait_value32: load_sym(lib, "cuStreamWaitValue32_v2")
+                    .or_else(|_| load_sym(lib, "cuStreamWaitValue32"))?,
+                cu_module_load_data: load_sym(lib, "cuModuleLoadData")?,
+                cu_module_unload: load_sym(lib, "cuModuleUnload")?,
+                cu_module_get_function: load_sym(lib, "cuModuleGetFunction")?,
+                cu_func_set_attribute: load_sym(lib, "cuFuncSetAttribute")?,
+                cu_func_get_attribute: load_sym(lib, "cuFuncGetAttribute")?,
+                cu_launch_kernel: load_sym(lib, "cuLaunchKernel")?,
+                cu_launch_kernel_ex: load_sym(lib, "cuLaunchKernelEx")?,
+                cu_tensor_map_encode_tiled: load_sym(lib, "cuTensorMapEncodeTiled").ok(),
+                cu_occupancy_max_active_blocks: load_sym(
+                    lib,
+                    "cuOccupancyMaxActiveBlocksPerMultiprocessor",
+                )
+                .ok(),
+            })
+        }
+    }
+}
+
+static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub fn default_nvrtc_cache_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .map(|p| p.join("caldera").join("ptx"))
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledProgram {
+    pub image: Vec<u8>,
+    pub is_cubin: bool,
+    pub cache_key: String,
+    pub cache_hit: bool,
+}
+
+pub struct NvrtcApi {
+    _lib: *mut c_void,
+    pub version: unsafe extern "C" fn(*mut c_int, *mut c_int) -> NvrtcResult,
+    pub create_program: unsafe extern "C" fn(
+        *mut NvrtcProgram,
+        *const c_char,
+        *const c_char,
+        c_int,
+        *const *const c_char,
+        *const *const c_char,
+    ) -> NvrtcResult,
+    pub destroy_program: unsafe extern "C" fn(*mut NvrtcProgram) -> NvrtcResult,
+    pub compile_program:
+        unsafe extern "C" fn(NvrtcProgram, c_int, *const *const c_char) -> NvrtcResult,
+    pub get_ptx_size: unsafe extern "C" fn(NvrtcProgram, *mut usize) -> NvrtcResult,
+    pub get_ptx: unsafe extern "C" fn(NvrtcProgram, *mut c_char) -> NvrtcResult,
+    pub get_cubin_size: unsafe extern "C" fn(NvrtcProgram, *mut usize) -> NvrtcResult,
+    pub get_cubin: unsafe extern "C" fn(NvrtcProgram, *mut c_char) -> NvrtcResult,
+    pub get_log_size: unsafe extern "C" fn(NvrtcProgram, *mut usize) -> NvrtcResult,
+    pub get_log: unsafe extern "C" fn(NvrtcProgram, *mut c_char) -> NvrtcResult,
+}
+
+unsafe impl Send for NvrtcApi {}
+unsafe impl Sync for NvrtcApi {}
+
+impl NvrtcApi {
+    pub fn load() -> Result<Self, CudaError> {
+        let mut candidates = Vec::new();
+        if let Ok(dir) = std::env::var("CALDERA_NVRTC_LIB_DIR") {
+            candidates.push(format!("{dir}/libnvrtc.so"));
+        }
+        candidates.push("libnvrtc.so".to_string());
+        candidates.push("libnvrtc.so.13".to_string());
+        let lib = unsafe { load_lib(&candidates)? };
+        unsafe {
+            Ok(Self {
+                _lib: lib,
+                version: load_sym(lib, "nvrtcVersion")?,
+                create_program: load_sym(lib, "nvrtcCreateProgram")?,
+                destroy_program: load_sym(lib, "nvrtcDestroyProgram")?,
+                compile_program: load_sym(lib, "nvrtcCompileProgram")?,
+                get_ptx_size: load_sym(lib, "nvrtcGetPTXSize")?,
+                get_ptx: load_sym(lib, "nvrtcGetPTX")?,
+                get_cubin_size: load_sym(lib, "nvrtcGetCUBINSize")?,
+                get_cubin: load_sym(lib, "nvrtcGetCUBIN")?,
+                get_log_size: load_sym(lib, "nvrtcGetProgramLogSize")?,
+                get_log: load_sym(lib, "nvrtcGetProgramLog")?,
+            })
+        }
+    }
+
+    pub fn nvrtc_version(&self) -> (i32, i32) {
+        let mut major = 0i32;
+        let mut minor = 0i32;
+        unsafe {
+            let _ = (self.version)(&mut major, &mut minor);
+        }
+        (major, minor)
+    }
+
+    pub fn compile_cached(
+        &self,
+        src: &str,
+        arch: &str,
+        cache_dir: Option<&Path>,
+    ) -> Result<Vec<u8>, CudaError> {
+        Ok(self
+            .compile_cached_with_driver(src, arch, 0, cache_dir)?
+            .image)
+    }
+
+    pub fn compile_cached_with_driver(
+        &self,
+        src: &str,
+        arch: &str,
+        driver_version: i32,
+        cache_dir: Option<&Path>,
+    ) -> Result<CompiledProgram, CudaError> {
+        let (nvrtc_major, nvrtc_minor) = self.nvrtc_version();
+        let want_cubin = arch.starts_with("sm_");
+        let ext = if want_cubin { "cubin" } else { "ptx" };
+
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(arch.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(&driver_version.to_le_bytes());
+        hasher.update(&nvrtc_major.to_le_bytes());
+        hasher.update(&nvrtc_minor.to_le_bytes());
+        hasher.update(ext.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(src.as_bytes());
+        let hash_hex = hasher.finalize().to_hex().to_string();
+        let cache_key =
+            format!("{arch}_drv{driver_version}_nvrtc{nvrtc_major}_{nvrtc_minor}_{hash_hex}");
+
+        let cache_path: Option<PathBuf> = cache_dir.map(|d| d.join(format!("{cache_key}.{ext}")));
+        if let Some(ref p) = cache_path
+            && let Ok(bytes) = fs::read(p)
+            && !bytes.is_empty()
+        {
+            return Ok(CompiledProgram {
+                image: bytes,
+                is_cubin: want_cubin,
+                cache_key,
+                cache_hit: true,
+            });
+        }
+
+        let c_src = CString::new(src).unwrap();
+        let c_name = CString::new("caldera_jit.cu").unwrap();
+        let c_arch = CString::new(format!("--gpu-architecture={arch}")).unwrap();
+        let mut prog: NvrtcProgram = std::ptr::null_mut();
+        unsafe {
+            let r = (self.create_program)(
+                &mut prog,
+                c_src.as_ptr(),
+                c_name.as_ptr(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+            if r != NVRTC_SUCCESS {
+                return Err(CudaError::Nvrtc(r, String::new()));
+            }
+            let opt_ptr = c_arch.as_ptr();
+            let cr = (self.compile_program)(prog, 1, &opt_ptr);
+            if cr != NVRTC_SUCCESS {
+                let mut lsz = 0usize;
+                (self.get_log_size)(prog, &mut lsz);
+                let mut log = vec![0u8; lsz.max(1)];
+                if lsz > 0 {
+                    (self.get_log)(prog, log.as_mut_ptr() as *mut c_char);
+                }
+                (self.destroy_program)(&mut prog);
+                return Err(CudaError::Nvrtc(
+                    cr,
+                    String::from_utf8_lossy(&log).into_owned(),
+                ));
+            }
+
+            let mut is_cubin = false;
+            let mut image = Vec::new();
+            if want_cubin {
+                let mut cubin_sz = 0usize;
+                if (self.get_cubin_size)(prog, &mut cubin_sz) == NVRTC_SUCCESS && cubin_sz > 0 {
+                    image.resize(cubin_sz, 0);
+                    let gr = (self.get_cubin)(prog, image.as_mut_ptr() as *mut c_char);
+                    if gr == NVRTC_SUCCESS {
+                        is_cubin = true;
+                    } else {
+                        image.clear();
+                    }
+                }
+            }
+            if image.is_empty() {
+                let mut ptx_sz = 0usize;
+                let sr = (self.get_ptx_size)(prog, &mut ptx_sz);
+                if sr != NVRTC_SUCCESS {
+                    (self.destroy_program)(&mut prog);
+                    return Err(CudaError::Nvrtc(sr, "nvrtcGetPTXSize failed".to_string()));
+                }
+                image.resize(ptx_sz, 0);
+                let gr = (self.get_ptx)(prog, image.as_mut_ptr() as *mut c_char);
+                if gr != NVRTC_SUCCESS {
+                    (self.destroy_program)(&mut prog);
+                    return Err(CudaError::Nvrtc(gr, "nvrtcGetPTX failed".to_string()));
+                }
+            }
+            (self.destroy_program)(&mut prog);
+
+            if let Some(ref p) = cache_path {
+                if let Some(parent) = p.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp = p.with_extension(format!("{ext}.tmp.{}.{seq}", std::process::id()));
+                if fs::write(&tmp, &image).is_ok() {
+                    let _ = fs::rename(&tmp, p);
+                }
+            }
+
+            Ok(CompiledProgram {
+                image,
+                is_cubin,
+                cache_key,
+                cache_hit: false,
+            })
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CudaDeviceInfo {
+    pub name: String,
+    pub cc_major: i32,
+    pub cc_minor: i32,
+    pub driver_version: i32,
+    pub sm_count: i32,
+    pub l2_bytes: i32,
+    pub smem_per_sm: i32,
+    pub smem_per_cta: i32,
+    pub vram_free: usize,
+    pub vram_total: usize,
+    pub can_stream_mem_ops: bool,
+}
+
+impl CudaDeviceInfo {
+    pub fn is_sm120(&self) -> bool {
+        self.cc_major == 12 && self.cc_minor == 0
+    }
+
+    pub fn is_sm89(&self) -> bool {
+        self.cc_major == 8 && self.cc_minor == 9
+    }
+
+    pub fn arch_family(&self) -> String {
+        if self.is_sm120() {
+            "sm_120f".to_string()
+        } else {
+            format!("sm_{}{}", self.cc_major, self.cc_minor)
+        }
+    }
+
+    pub fn arch_accelerated(&self) -> String {
+        if self.is_sm120() {
+            "sm_120a".to_string()
+        } else {
+            format!("sm_{}{}", self.cc_major, self.cc_minor)
+        }
+    }
+}
+
+pub struct CudaRuntime {
+    pub api: CudaApi,
+    pub device: CuDevice,
+    pub ctx: CuContext,
+    pub compute_stream: CuStream,
+    pub copy_stream: CuStream,
+    pub side_stream: CuStream,
+    pub info: CudaDeviceInfo,
+}
+
+unsafe impl Send for CudaRuntime {}
+unsafe impl Sync for CudaRuntime {}
+
+impl CudaRuntime {
+    pub fn new(ordinal: i32) -> Result<Self, CudaError> {
+        let api = CudaApi::load()?;
+        unsafe {
+            cu_ok((api.cu_init)(0))?;
+            let mut driver_version = 0i32;
+            cu_ok((api.cu_driver_get_version)(&mut driver_version))?;
+            let mut device: CuDevice = 0;
+            cu_ok((api.cu_device_get)(&mut device, ordinal))?;
+            let mut name_buf = [0i8; 128];
+            cu_ok((api.cu_device_get_name)(name_buf.as_mut_ptr(), 128, device))?;
+            let name = CStr::from_ptr(name_buf.as_ptr())
+                .to_string_lossy()
+                .into_owned();
+            let get_attr = |attr: c_int| -> Result<i32, CudaError> {
+                let mut v = 0i32;
+                cu_ok((api.cu_device_get_attribute)(&mut v, attr, device))?;
+                Ok(v)
+            };
+            let cc_major = get_attr(CU_DEV_ATTR_CC_MAJOR)?;
+            let cc_minor = get_attr(CU_DEV_ATTR_CC_MINOR)?;
+            let sm_count = get_attr(CU_DEV_ATTR_MULTIPROCESSOR_COUNT)?;
+            let l2_bytes = get_attr(CU_DEV_ATTR_L2_CACHE_SIZE)?;
+            let smem_per_sm = get_attr(CU_DEV_ATTR_MAX_SMEM_PER_MP)?;
+            let smem_per_cta = get_attr(CU_DEV_ATTR_MAX_SMEM_PER_BLOCK_OPTIN)?;
+            let can_stream_mem_ops =
+                get_attr(CU_DEV_ATTR_CAN_USE_STREAM_MEM_OPS_V1).unwrap_or(0) != 0;
+
+            let mut ctx: CuContext = std::ptr::null_mut();
+            let _ = (api.cu_device_primary_ctx_set_flags)(device, CU_CTX_SCHED_BLOCKING_SYNC);
+            cu_ok((api.cu_device_primary_ctx_retain)(&mut ctx, device))?;
+            cu_ok((api.cu_ctx_set_current)(ctx))?;
+            let mut vram_free = 0usize;
+            let mut vram_total = 0usize;
+            cu_ok((api.cu_mem_get_info)(&mut vram_free, &mut vram_total))?;
+
+            let mut compute_stream: CuStream = std::ptr::null_mut();
+            let mut copy_stream: CuStream = std::ptr::null_mut();
+            let mut side_stream: CuStream = std::ptr::null_mut();
+            cu_ok((api.cu_stream_create)(
+                &mut compute_stream,
+                CU_STREAM_NON_BLOCKING,
+            ))?;
+            if let Err(e) = cu_ok((api.cu_stream_create)(
+                &mut copy_stream,
+                CU_STREAM_NON_BLOCKING,
+            )) {
+                let _ = (api.cu_stream_destroy)(compute_stream);
+                let _ = (api.cu_device_primary_ctx_release)(device);
+                return Err(e);
+            }
+            if let Err(e) = cu_ok((api.cu_stream_create)(
+                &mut side_stream,
+                CU_STREAM_NON_BLOCKING,
+            )) {
+                let _ = (api.cu_stream_destroy)(copy_stream);
+                let _ = (api.cu_stream_destroy)(compute_stream);
+                let _ = (api.cu_device_primary_ctx_release)(device);
+                return Err(e);
+            }
+
+            Ok(Self {
+                api,
+                device,
+                ctx,
+                compute_stream,
+                copy_stream,
+                side_stream,
+                info: CudaDeviceInfo {
+                    name,
+                    cc_major,
+                    cc_minor,
+                    driver_version,
+                    sm_count,
+                    l2_bytes,
+                    smem_per_sm,
+                    smem_per_cta,
+                    vram_free,
+                    vram_total,
+                    can_stream_mem_ops,
+                },
+            })
+        }
+    }
+
+    pub fn bind_current_thread(&self) -> Result<(), CudaError> {
+        unsafe { cu_ok((self.api.cu_ctx_set_current)(self.ctx)) }
+    }
+
+    pub fn free_vram(&self) -> Result<(usize, usize), CudaError> {
+        let mut free = 0usize;
+        let mut total = 0usize;
+        unsafe { cu_ok((self.api.cu_mem_get_info)(&mut free, &mut total))? };
+        Ok((free, total))
+    }
+
+    pub fn alloc_bytes(&self, bytes: usize) -> Result<CuDevicePtr, CudaError> {
+        let sz = bytes.max(1);
+        let mut ptr: CuDevicePtr = 0;
+        unsafe { cu_ok((self.api.cu_mem_alloc)(&mut ptr, sz))? };
+        Ok(ptr)
+    }
+
+    pub fn free_bytes(&self, ptr: CuDevicePtr) -> Result<(), CudaError> {
+        if ptr == 0 {
+            return Ok(());
+        }
+        unsafe { cu_ok((self.api.cu_mem_free)(ptr)) }
+    }
+
+    pub fn memset_async(
+        &self,
+        dst: CuDevicePtr,
+        val: u8,
+        bytes: usize,
+        stream: CuStream,
+    ) -> Result<(), CudaError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        unsafe { cu_ok((self.api.cu_memset_d8_async)(dst, val, bytes, stream)) }
+    }
+
+    pub fn copy_htod_async<T>(
+        &self,
+        dst: CuDevicePtr,
+        src: &[T],
+        stream: CuStream,
+    ) -> Result<(), CudaError> {
+        let bytes = std::mem::size_of_val(src);
+        if bytes == 0 {
+            return Ok(());
+        }
+        unsafe {
+            cu_ok((self.api.cu_memcpy_htod_async)(
+                dst,
+                src.as_ptr() as *const c_void,
+                bytes,
+                stream,
+            ))
+        }
+    }
+
+    #[allow(clippy::missing_safety_doc)]
+    pub unsafe fn copy_htod_raw_async(
+        &self,
+        dst: CuDevicePtr,
+        src: *const u8,
+        bytes: usize,
+        stream: CuStream,
+    ) -> Result<(), CudaError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        unsafe {
+            cu_ok((self.api.cu_memcpy_htod_async)(
+                dst,
+                src as *const c_void,
+                bytes,
+                stream,
+            ))
+        }
+    }
+
+    pub fn copy_dtoh_async<T>(
+        &self,
+        dst: &mut [T],
+        src: CuDevicePtr,
+        stream: CuStream,
+    ) -> Result<(), CudaError> {
+        let bytes = std::mem::size_of_val(dst);
+        if bytes == 0 {
+            return Ok(());
+        }
+        unsafe {
+            cu_ok((self.api.cu_memcpy_dtoh_async)(
+                dst.as_mut_ptr() as *mut c_void,
+                src,
+                bytes,
+                stream,
+            ))
+        }
+    }
+
+    #[allow(clippy::missing_safety_doc)]
+    pub unsafe fn copy_dtoh_raw_async(
+        &self,
+        dst: *mut u8,
+        src: CuDevicePtr,
+        bytes: usize,
+        stream: CuStream,
+    ) -> Result<(), CudaError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        unsafe {
+            cu_ok((self.api.cu_memcpy_dtoh_async)(
+                dst as *mut c_void,
+                src,
+                bytes,
+                stream,
+            ))
+        }
+    }
+
+    pub fn copy_dtod_async(
+        &self,
+        dst: CuDevicePtr,
+        src: CuDevicePtr,
+        bytes: usize,
+        stream: CuStream,
+    ) -> Result<(), CudaError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        unsafe { cu_ok((self.api.cu_memcpy_dtod_async)(dst, src, bytes, stream)) }
+    }
+
+    pub fn copy_htod_sync<T>(&self, dst: CuDevicePtr, src: &[T]) -> Result<(), CudaError> {
+        self.copy_htod_async(dst, src, self.compute_stream)?;
+        self.blocking_sync_compute()
+    }
+
+    pub fn copy_dtoh_sync<T>(&self, dst: &mut [T], src: CuDevicePtr) -> Result<(), CudaError> {
+        self.blocking_sync_compute()?;
+        let bytes = std::mem::size_of_val(dst);
+        if bytes == 0 {
+            return Ok(());
+        }
+        unsafe {
+            cu_ok((self.api.cu_memcpy_dtoh)(
+                dst.as_mut_ptr() as *mut c_void,
+                src,
+                bytes,
+            ))
+        }
+    }
+
+    pub fn blocking_sync_compute(&self) -> Result<(), CudaError> {
+        self.blocking_sync_stream(self.compute_stream)
+    }
+
+    pub fn blocking_sync_copy(&self) -> Result<(), CudaError> {
+        self.blocking_sync_stream(self.copy_stream)
+    }
+
+    pub fn blocking_sync_side(&self) -> Result<(), CudaError> {
+        self.blocking_sync_stream(self.side_stream)
+    }
+
+    pub fn create_stream(&self) -> Result<CuStream, CudaError> {
+        let mut s: CuStream = std::ptr::null_mut();
+        unsafe { cu_ok((self.api.cu_stream_create)(&mut s, CU_STREAM_NON_BLOCKING))? };
+        Ok(s)
+    }
+
+    pub fn destroy_stream(&self, stream: CuStream) -> Result<(), CudaError> {
+        if stream.is_null() {
+            return Ok(());
+        }
+        unsafe { cu_ok((self.api.cu_stream_destroy)(stream)) }
+    }
+
+    pub fn create_event_disable_timing(&self) -> Result<CuEvent, CudaError> {
+        let mut ev: CuEvent = std::ptr::null_mut();
+        unsafe { cu_ok((self.api.cu_event_create)(&mut ev, CU_EVENT_DISABLE_TIMING))? };
+        Ok(ev)
+    }
+
+    pub fn is_stream_capturing(&self, stream: CuStream) -> Result<bool, CudaError> {
+        let mut status: c_int = 0;
+        unsafe { cu_ok((self.api.cu_stream_is_capturing)(stream, &mut status))? };
+        Ok(status != 0)
+    }
+
+    pub fn fork_stream(
+        &self,
+        main_stream: CuStream,
+        side_stream: CuStream,
+        fork_event: CuEvent,
+    ) -> Result<(), CudaError> {
+        self.record_event(fork_event, main_stream)?;
+        self.stream_wait_event(side_stream, fork_event)
+    }
+
+    pub fn join_stream(
+        &self,
+        main_stream: CuStream,
+        side_stream: CuStream,
+        join_event: CuEvent,
+    ) -> Result<(), CudaError> {
+        self.record_event(join_event, side_stream)?;
+        self.stream_wait_event(main_stream, join_event)
+    }
+
+    pub fn has_memcpy_batch_async(&self) -> bool {
+        self.api.cu_memcpy_batch_async_v2.is_some() || self.api.cu_memcpy_batch_async_v1.is_some()
+    }
+
+    pub fn memcpy_htod_batch_async(
+        &self,
+        dsts: &[CuDevicePtr],
+        srcs: &[*const c_void],
+        sizes: &[usize],
+        stream: CuStream,
+    ) -> Result<(), CudaError> {
+        if dsts.len() != srcs.len() || dsts.len() != sizes.len() {
+            return Err(CudaError::InvalidArg(format!(
+                "memcpy_htod_batch_async length mismatch: dsts={} srcs={} sizes={}",
+                dsts.len(),
+                srcs.len(),
+                sizes.len()
+            )));
+        }
+        if dsts.is_empty() {
+            return Ok(());
+        }
+
+        let mut nz_dsts: Vec<CuDevicePtr> = Vec::with_capacity(dsts.len());
+        let mut nz_srcs: Vec<CuDevicePtr> = Vec::with_capacity(srcs.len());
+        let mut nz_sizes: Vec<usize> = Vec::with_capacity(sizes.len());
+        for i in 0..dsts.len() {
+            if sizes[i] > 0 {
+                nz_dsts.push(dsts[i]);
+                nz_srcs.push(srcs[i] as usize as CuDevicePtr);
+                nz_sizes.push(sizes[i]);
+            }
+        }
+        if nz_dsts.is_empty() {
+            return Ok(());
+        }
+
+        if !stream.is_null() && self.has_memcpy_batch_async() {
+            let mut attr = CuMemcpyAttributes {
+                src_access_order: CU_MEMCPY_SRC_ACCESS_ORDER_STREAM,
+                src_loc_hint: CuMemLocation::default(),
+                dst_loc_hint: CuMemLocation::default(),
+                flags: CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE,
+            };
+            let mut attr_idx = 0usize;
+            let rc = unsafe {
+                if let Some(f2) = self.api.cu_memcpy_batch_async_v2 {
+                    f2(
+                        nz_dsts.as_mut_ptr(),
+                        nz_srcs.as_mut_ptr(),
+                        nz_sizes.as_mut_ptr(),
+                        nz_dsts.len(),
+                        &mut attr,
+                        &mut attr_idx,
+                        1,
+                        stream,
+                    )
+                } else if let Some(f1) = self.api.cu_memcpy_batch_async_v1 {
+                    let mut fail_idx = 0usize;
+                    f1(
+                        nz_dsts.as_mut_ptr(),
+                        nz_srcs.as_mut_ptr(),
+                        nz_sizes.as_mut_ptr(),
+                        nz_dsts.len(),
+                        &mut attr,
+                        &mut attr_idx,
+                        1,
+                        &mut fail_idx,
+                        stream,
+                    )
+                } else {
+                    801
+                }
+            };
+            if rc == CUDA_SUCCESS {
+                return Ok(());
+            }
+            if rc != 801 {
+                return Err(CudaError::Driver(rc));
+            }
+        }
+
+        for i in 0..nz_dsts.len() {
+            unsafe {
+                cu_ok((self.api.cu_memcpy_htod_async)(
+                    nz_dsts[i],
+                    nz_srcs[i] as usize as *const c_void,
+                    nz_sizes[i],
+                    stream,
+                ))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn blocking_sync_stream(&self, stream: CuStream) -> Result<(), CudaError> {
+        unsafe {
+            let mut ev: CuEvent = std::ptr::null_mut();
+            cu_ok((self.api.cu_event_create)(
+                &mut ev,
+                CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING,
+            ))?;
+            let r1 = (self.api.cu_event_record)(ev, stream);
+            let r2 = if r1 == CUDA_SUCCESS {
+                (self.api.cu_event_synchronize)(ev)
+            } else {
+                r1
+            };
+            let _ = (self.api.cu_event_destroy)(ev);
+            cu_ok(r2)
+        }
+    }
+
+    pub fn create_blocking_event(&self) -> Result<CuEvent, CudaError> {
+        let mut ev: CuEvent = std::ptr::null_mut();
+        unsafe {
+            cu_ok((self.api.cu_event_create)(
+                &mut ev,
+                CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING,
+            ))?;
+        }
+        Ok(ev)
+    }
+
+    pub fn create_timing_event(&self) -> Result<CuEvent, CudaError> {
+        let mut ev: CuEvent = std::ptr::null_mut();
+        unsafe {
+            cu_ok((self.api.cu_event_create)(&mut ev, CU_EVENT_BLOCKING_SYNC))?;
+        }
+        Ok(ev)
+    }
+
+    pub fn event_elapsed_ms(&self, start: CuEvent, end: CuEvent) -> Result<f32, CudaError> {
+        let mut ms = 0.0f32;
+        unsafe {
+            cu_ok((self.api.cu_event_elapsed_time)(&mut ms, start, end))?;
+        }
+        Ok(ms)
+    }
+
+    pub fn destroy_event(&self, event: CuEvent) -> Result<(), CudaError> {
+        if event.is_null() {
+            return Ok(());
+        }
+        unsafe { cu_ok((self.api.cu_event_destroy)(event)) }
+    }
+
+    pub fn record_event(&self, event: CuEvent, stream: CuStream) -> Result<(), CudaError> {
+        unsafe { cu_ok((self.api.cu_event_record)(event, stream)) }
+    }
+
+    pub fn synchronize_event(&self, event: CuEvent) -> Result<(), CudaError> {
+        unsafe { cu_ok((self.api.cu_event_synchronize)(event)) }
+    }
+
+    pub fn event_is_ready(&self, event: CuEvent) -> Result<bool, CudaError> {
+        let rc = unsafe { (self.api.cu_event_query)(event) };
+        if rc == CUDA_SUCCESS {
+            Ok(true)
+        } else if rc == 600 {
+            Ok(false)
+        } else {
+            Err(CudaError::Driver(rc))
+        }
+    }
+
+    pub fn stream_wait_event(&self, stream: CuStream, event: CuEvent) -> Result<(), CudaError> {
+        unsafe { cu_ok((self.api.cu_stream_wait_event)(stream, event, 0)) }
+    }
+
+    pub fn can_stream_mem_ops(&self) -> bool {
+        self.info.can_stream_mem_ops
+    }
+
+    pub fn stream_write_value32(
+        &self,
+        stream: CuStream,
+        addr: CuDevicePtr,
+        value: u32,
+        flags: c_uint,
+    ) -> Result<(), CudaError> {
+        if !self.info.can_stream_mem_ops {
+            return Err(CudaError::Unsupported(
+                "stream mem ops not supported on device".to_string(),
+            ));
+        }
+        unsafe {
+            cu_ok((self.api.cu_stream_write_value32)(
+                stream, addr, value, flags,
+            ))
+        }
+    }
+
+    pub fn stream_wait_value32(
+        &self,
+        stream: CuStream,
+        addr: CuDevicePtr,
+        value: u32,
+        flags: c_uint,
+    ) -> Result<(), CudaError> {
+        if !self.info.can_stream_mem_ops {
+            return Err(CudaError::Unsupported(
+                "stream mem ops not supported on device".to_string(),
+            ));
+        }
+        unsafe {
+            cu_ok((self.api.cu_stream_wait_value32)(
+                stream, addr, value, flags,
+            ))
+        }
+    }
+
+    pub fn copy_htod_async_raw(
+        &self,
+        dst: CuDevicePtr,
+        src: *const c_void,
+        bytes: usize,
+        stream: CuStream,
+    ) -> Result<(), CudaError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        unsafe { cu_ok((self.api.cu_memcpy_htod_async)(dst, src, bytes, stream)) }
+    }
+
+    pub fn copy_dtoh_async_raw(
+        &self,
+        dst: *mut c_void,
+        src: CuDevicePtr,
+        bytes: usize,
+        stream: CuStream,
+    ) -> Result<(), CudaError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        unsafe { cu_ok((self.api.cu_memcpy_dtoh_async)(dst, src, bytes, stream)) }
+    }
+
+    pub fn set_func_max_dynamic_smem(
+        &self,
+        func: CuFunction,
+        bytes: usize,
+    ) -> Result<(), CudaError> {
+        unsafe {
+            cu_ok((self.api.cu_func_set_attribute)(
+                func,
+                CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                bytes as c_int,
+            ))
+        }
+    }
+
+    pub fn func_static_smem_bytes(&self, func: CuFunction) -> Result<usize, CudaError> {
+        let mut bytes = 0i32;
+        unsafe {
+            cu_ok((self.api.cu_func_get_attribute)(
+                &mut bytes,
+                CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES,
+                func,
+            ))?;
+        }
+        Ok(bytes.max(0) as usize)
+    }
+
+    pub fn max_active_blocks_per_sm(
+        &self,
+        func: CuFunction,
+        block_size: i32,
+        dynamic_smem: usize,
+    ) -> Result<i32, CudaError> {
+        let Some(f) = self.api.cu_occupancy_max_active_blocks else {
+            return Ok(1);
+        };
+        let mut num_blocks = 0i32;
+        unsafe { cu_ok(f(&mut num_blocks, func, block_size, dynamic_smem))? };
+        Ok(num_blocks.max(1))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_tensor_map_2d(
+        &self,
+        data_type: c_int,
+        base: CuDevicePtr,
+        width: u64,
+        height: u64,
+        row_stride_bytes: u64,
+        box_w: u32,
+        box_h: u32,
+        swizzle: c_int,
+        l2_promotion: c_int,
+    ) -> Result<CuTensorMap, CudaError> {
+        let f = self.api.cu_tensor_map_encode_tiled.ok_or_else(|| {
+            CudaError::Unsupported("cuTensorMapEncodeTiled not available".to_string())
+        })?;
+        let mut tm = CuTensorMap::default();
+        let dim = [width, height];
+        let strides = [row_stride_bytes];
+        let box_dim = [box_w, box_h];
+        let elem_strides = [1u32, 1u32];
+        unsafe {
+            cu_ok(f(
+                &mut tm,
+                data_type,
+                2,
+                base as usize as *mut c_void,
+                dim.as_ptr(),
+                strides.as_ptr(),
+                box_dim.as_ptr(),
+                elem_strides.as_ptr(),
+                CU_TENSOR_MAP_INTERLEAVE_NONE,
+                swizzle,
+                l2_promotion,
+                CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
+            ))?;
+        }
+        Ok(tm)
+    }
+}
+
+impl Drop for CudaRuntime {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = (self.api.cu_ctx_set_current)(self.ctx);
+            let _ = (self.api.cu_stream_destroy)(self.side_stream);
+            let _ = (self.api.cu_stream_destroy)(self.copy_stream);
+            let _ = (self.api.cu_stream_destroy)(self.compute_stream);
+            let _ = (self.api.cu_device_primary_ctx_release)(self.device);
+        }
+    }
+}
+
+pub struct CoarseVmmPool<'a> {
+    rt: &'a CudaRuntime,
+    location_type: c_int,
+    va_base: CuDevicePtr,
+    reserved_bytes: usize,
+    slab_bytes: usize,
+    handles: Vec<Option<CuMemHandle>>,
+}
+
+impl<'a> CoarseVmmPool<'a> {
+    pub fn new_vram(
+        rt: &'a CudaRuntime,
+        max_bytes: usize,
+        slab_bytes: usize,
+    ) -> Result<Self, CudaError> {
+        Self::new_inner(rt, CU_MEM_LOCATION_TYPE_DEVICE, max_bytes, slab_bytes)
+    }
+
+    pub fn new_host(
+        rt: &'a CudaRuntime,
+        max_bytes: usize,
+        slab_bytes: usize,
+    ) -> Result<Self, CudaError> {
+        Self::new_inner(rt, CU_MEM_LOCATION_TYPE_HOST, max_bytes, slab_bytes)
+    }
+
+    fn new_inner(
+        rt: &'a CudaRuntime,
+        location_type: c_int,
+        max_bytes: usize,
+        slab_bytes: usize,
+    ) -> Result<Self, CudaError> {
+        let count = max_bytes / slab_bytes;
+        let reserved = count * slab_bytes;
+        let mut va_base: CuDevicePtr = 0;
+        unsafe {
+            cu_ok((rt.api.cu_mem_address_reserve)(
+                &mut va_base,
+                reserved,
+                slab_bytes,
+                0,
+                0,
+            ))?;
+        }
+        Ok(Self {
+            rt,
+            location_type,
+            va_base,
+            reserved_bytes: reserved,
+            slab_bytes,
+            handles: vec![None; count],
+        })
+    }
+
+    pub fn map_slab(&mut self, idx: usize) -> Result<CuDevicePtr, CudaError> {
+        if idx >= self.handles.len() {
+            return Err(CudaError::OutOfArena);
+        }
+        let addr = self.va_base + (idx * self.slab_bytes) as u64;
+        if self.handles[idx].is_some() {
+            return Ok(addr);
+        }
+        let prop = CuMemAllocationProp {
+            r#type: CU_MEM_ALLOCATION_TYPE_PINNED,
+            location: CuMemLocation {
+                r#type: self.location_type,
+                id: if self.location_type == CU_MEM_LOCATION_TYPE_DEVICE {
+                    self.rt.device
+                } else {
+                    0
+                },
+            },
+            ..Default::default()
+        };
+        let mut h: CuMemHandle = 0;
+        unsafe {
+            cu_ok((self.rt.api.cu_mem_create)(
+                &mut h,
+                self.slab_bytes,
+                &prop,
+                0,
+            ))?;
+            cu_ok((self.rt.api.cu_mem_map)(addr, self.slab_bytes, 0, h, 0))?;
+            if self.location_type == CU_MEM_LOCATION_TYPE_DEVICE {
+                let acc = CuMemAccessDesc {
+                    location: CuMemLocation {
+                        r#type: CU_MEM_LOCATION_TYPE_DEVICE,
+                        id: self.rt.device,
+                    },
+                    flags: CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+                };
+                cu_ok((self.rt.api.cu_mem_set_access)(
+                    addr,
+                    self.slab_bytes,
+                    &acc,
+                    1,
+                ))?;
+            } else {
+                let acc = [
+                    CuMemAccessDesc {
+                        location: CuMemLocation {
+                            r#type: CU_MEM_LOCATION_TYPE_HOST,
+                            id: 0,
+                        },
+                        flags: CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+                    },
+                    CuMemAccessDesc {
+                        location: CuMemLocation {
+                            r#type: CU_MEM_LOCATION_TYPE_DEVICE,
+                            id: self.rt.device,
+                        },
+                        flags: CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+                    },
+                ];
+                cu_ok((self.rt.api.cu_mem_set_access)(
+                    addr,
+                    self.slab_bytes,
+                    acc.as_ptr(),
+                    2,
+                ))?;
+            }
+        }
+        self.handles[idx] = Some(h);
+        Ok(addr)
+    }
+
+    pub fn unmap_and_release_slab(&mut self, idx: usize) -> Result<(), CudaError> {
+        if idx >= self.handles.len() {
+            return Err(CudaError::OutOfArena);
+        }
+        if let Some(h) = self.handles[idx].take() {
+            let addr = self.va_base + (idx * self.slab_bytes) as u64;
+            unsafe {
+                cu_ok((self.rt.api.cu_mem_unmap)(addr, self.slab_bytes))?;
+                cu_ok((self.rt.api.cu_mem_release)(h))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn base_ptr(&self) -> CuDevicePtr {
+        self.va_base
+    }
+
+    pub fn mapped_bytes(&self) -> usize {
+        self.handles.iter().filter(|h| h.is_some()).count() * self.slab_bytes
+    }
+
+    pub fn slab_bytes(&self) -> usize {
+        self.slab_bytes
+    }
+
+    pub fn slab_count(&self) -> usize {
+        self.handles.len()
+    }
+
+    pub fn reserved_bytes(&self) -> usize {
+        self.reserved_bytes
+    }
+
+    pub fn is_slab_mapped(&self, idx: usize) -> bool {
+        self.handles.get(idx).and_then(|h| *h).is_some()
+    }
+
+    pub fn slab_ptr(&self, idx: usize) -> Option<CuDevicePtr> {
+        if self.is_slab_mapped(idx) {
+            Some(self.va_base + (idx * self.slab_bytes) as u64)
+        } else {
+            None
+        }
+    }
+
+    pub fn regrow_slabs(&mut self, target_add_bytes: usize) -> Result<usize, CudaError> {
+        let mut added = 0usize;
+        for idx in 0..self.handles.len() {
+            if added >= target_add_bytes {
+                break;
+            }
+            if self.handles[idx].is_none() {
+                self.map_slab(idx)?;
+                added += self.slab_bytes;
+            }
+        }
+        Ok(added)
+    }
+
+    pub fn shrink_slabs_excluding(
+        &mut self,
+        target_release_bytes: usize,
+        is_pinned: impl Fn(usize) -> bool,
+    ) -> Result<usize, CudaError> {
+        let mut released = 0usize;
+        for idx in (0..self.handles.len()).rev() {
+            if released >= target_release_bytes {
+                break;
+            }
+            if self.handles[idx].is_some() && !is_pinned(idx) {
+                self.unmap_and_release_slab(idx)?;
+                released += self.slab_bytes;
+            }
+        }
+        Ok(released)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ChunkState {
+    Unmapped = 0,
+    Mapped = 1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpertChunkCoord {
+    pub chunk_idx: usize,
+    pub offset_in_chunk: usize,
+}
+
+pub trait HostExpertDiskFallback: Send + Sync {
+    fn read_expert(
+        &self,
+        layer: usize,
+        expert_id: usize,
+        dst: &mut [u8],
+    ) -> Result<usize, CudaError>;
+}
+
+pub struct HostMmapBuffer {
+    ptr: *mut u8,
+    len: usize,
+    hugepage_advised: bool,
+}
+
+unsafe impl Send for HostMmapBuffer {}
+unsafe impl Sync for HostMmapBuffer {}
+
+impl HostMmapBuffer {
+    pub fn alloc(len: usize, remaining_needed_bytes: usize) -> Result<Self, CudaError> {
+        if len == 0 {
+            return Err(CudaError::InvalidArg(
+                "HostMmapBuffer len must be non-zero".to_string(),
+            ));
+        }
+        let page = caldera_hal::system_page_size().max(4096) as usize;
+        let map_len = len
+            .div_ceil(page)
+            .checked_mul(page)
+            .ok_or_else(|| CudaError::InvalidArg("HostMmapBuffer len overflow".to_string()))?;
+        let align = HOST_MMAP_ALIGN_BYTES.max(page);
+        let reserve_len = map_len.checked_add(align).ok_or_else(|| {
+            CudaError::InvalidArg("HostMmapBuffer reserve_len overflow".to_string())
+        })?;
+        let raw_ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                reserve_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if raw_ptr == libc::MAP_FAILED {
+            return Err(CudaError::Io(std::io::Error::last_os_error()));
+        }
+        let raw = raw_ptr as usize;
+        let aligned = (raw + align - 1) & !(align - 1);
+        let prefix = aligned - raw;
+        let suffix = (raw + reserve_len) - (aligned + map_len);
+        unsafe {
+            if prefix > 0 {
+                libc::munmap(raw_ptr, prefix);
+            }
+            if suffix > 0 {
+                libc::munmap((aligned + map_len) as *mut c_void, suffix);
+            }
+        }
+        let ptr = aligned as *mut u8;
+        let hugepage_advised = caldera_hal::should_enable_thp_now(remaining_needed_bytes);
+        unsafe {
+            libc::madvise(ptr as *mut c_void, map_len, libc::MADV_DONTDUMP);
+            libc::madvise(ptr as *mut c_void, map_len, libc::MADV_DONTFORK);
+            if hugepage_advised {
+                libc::madvise(ptr as *mut c_void, map_len, libc::MADV_HUGEPAGE);
+            } else {
+                libc::madvise(ptr as *mut c_void, map_len, libc::MADV_NOHUGEPAGE);
+            }
+        }
+        Ok(Self {
+            ptr,
+            len: map_len,
+            hugepage_advised,
+        })
+    }
+
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn hugepage_advised(&self) -> bool {
+        self.hugepage_advised
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+
+    pub fn prefault_write(&mut self) {
+        let page = caldera_hal::system_page_size().max(4096) as usize;
+        let mut off = 0usize;
+        while off < self.len {
+            unsafe {
+                std::ptr::write_volatile(self.ptr.add(off), 0);
+            }
+            off += page;
+        }
+    }
+
+    pub fn prefault_write_parallel(&mut self, max_threads: usize) {
+        let page = caldera_hal::system_page_size().max(4096) as usize;
+        let n_threads = max_threads.clamp(1, 8);
+        if n_threads <= 1 || self.len < (4 << 20) {
+            self.prefault_write();
+            return;
+        }
+        let pages_total = self.len / page;
+        let pages_per_worker = pages_total.div_ceil(n_threads);
+        let base_addr = self.ptr as usize;
+        let total_len = self.len;
+        std::thread::scope(|scope| {
+            for t in 0..n_threads {
+                let start = t * pages_per_worker * page;
+                if start >= total_len {
+                    break;
+                }
+                let end = ((t + 1) * pages_per_worker * page).min(total_len);
+                scope.spawn(move || {
+                    let mut off = start;
+                    while off < end {
+                        unsafe {
+                            std::ptr::write_volatile((base_addr + off) as *mut u8, 0);
+                        }
+                        off += page;
+                    }
+                });
+            }
+        });
+    }
+
+    pub fn into_raw(mut self) -> (*mut u8, usize, bool) {
+        let ptr = self.ptr;
+        let len = self.len;
+        let thp = self.hugepage_advised;
+        self.ptr = std::ptr::null_mut();
+        self.len = 0;
+        (ptr, len, thp)
+    }
+}
+
+impl Drop for HostMmapBuffer {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                libc::munmap(self.ptr as *mut c_void, self.len);
+            }
+        }
+    }
+}
+
+pub struct PinnedHostMmap<'a> {
+    rt: &'a CudaRuntime,
+    buf: HostMmapBuffer,
+    dev_ptr: Option<CuDevicePtr>,
+}
+
+unsafe impl Send for PinnedHostMmap<'_> {}
+unsafe impl Sync for PinnedHostMmap<'_> {}
+
+impl<'a> PinnedHostMmap<'a> {
+    pub fn alloc_and_register(
+        rt: &'a CudaRuntime,
+        len: usize,
+        remaining_needed_bytes: usize,
+    ) -> Result<Self, CudaError> {
+        let buf = HostMmapBuffer::alloc(len, remaining_needed_bytes)?;
+        Self::register_existing(rt, buf)
+    }
+
+    pub fn register_existing(rt: &'a CudaRuntime, buf: HostMmapBuffer) -> Result<Self, CudaError> {
+        rt.bind_current_thread()?;
+        unsafe {
+            cu_ok((rt.api.cu_mem_host_register)(
+                buf.as_ptr() as *mut c_void,
+                buf.len(),
+                CU_MEMHOSTREGISTER_PORTABLE,
+            ))?;
+        }
+        Ok(Self {
+            rt,
+            buf,
+            dev_ptr: None,
+        })
+    }
+
+    pub fn register_existing_mapped(
+        rt: &'a CudaRuntime,
+        buf: HostMmapBuffer,
+    ) -> Result<Self, CudaError> {
+        rt.bind_current_thread()?;
+        let mut dev_ptr: CuDevicePtr = 0;
+        unsafe {
+            cu_ok((rt.api.cu_mem_host_register)(
+                buf.as_ptr() as *mut c_void,
+                buf.len(),
+                CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP,
+            ))?;
+            if let Err(e) = cu_ok((rt.api.cu_mem_host_get_device_pointer)(
+                &mut dev_ptr,
+                buf.as_ptr() as *mut c_void,
+                0,
+            )) {
+                let _ = (rt.api.cu_mem_host_unregister)(buf.as_ptr() as *mut c_void);
+                return Err(e);
+            }
+        }
+        Ok(Self {
+            rt,
+            buf,
+            dev_ptr: Some(dev_ptr),
+        })
+    }
+
+    pub fn dev_ptr(&self) -> Option<CuDevicePtr> {
+        self.dev_ptr
+    }
+
+    pub fn as_ptr(&self) -> *const u8 {
+        self.buf.as_ptr()
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.buf.as_mut_ptr()
+    }
+
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        self.buf.as_slice()
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.buf.as_mut_slice()
+    }
+}
+
+impl Drop for PinnedHostMmap<'_> {
+    fn drop(&mut self) {
+        if !self.buf.is_empty() {
+            let _ = self.rt.bind_current_thread();
+            unsafe {
+                let _ = (self.rt.api.cu_mem_host_unregister)(self.buf.as_ptr() as *mut c_void);
+            }
+        }
+    }
+}
+
+struct MappedHostChunk {
+    ptr: *mut u8,
+    len: usize,
+    hugepage_advised: bool,
+}
+
+struct HostExpertChunk {
+    pin_count: AtomicU32,
+    state: AtomicU8,
+    mapping: Mutex<Option<MappedHostChunk>>,
+}
+
+pub struct PinnedExpertSlice<'a> {
+    store: &'a HostVmmExpertStore<'a>,
+    chunk_idx: usize,
+    ptr: *const u8,
+    len: usize,
+}
+
+unsafe impl Send for PinnedExpertSlice<'_> {}
+unsafe impl Sync for PinnedExpertSlice<'_> {}
+
+impl<'a> PinnedExpertSlice<'a> {
+    pub fn chunk_idx(&self) -> usize {
+        self.chunk_idx
+    }
+
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl Drop for PinnedExpertSlice<'_> {
+    fn drop(&mut self) {
+        self.store.unpin_chunk(self.chunk_idx);
+    }
+}
+
+pub struct PendingExpertCopy<'a> {
+    rt: &'a CudaRuntime,
+    store: &'a HostVmmExpertStore<'a>,
+    event: CuEvent,
+    pinned_chunk: Option<usize>,
+    used_disk_fallback: bool,
+}
+
+unsafe impl Send for PendingExpertCopy<'_> {}
+unsafe impl Sync for PendingExpertCopy<'_> {}
+
+impl<'a> PendingExpertCopy<'a> {
+    pub fn used_disk_fallback(&self) -> bool {
+        self.used_disk_fallback
+    }
+
+    pub fn is_ready(&self) -> Result<bool, CudaError> {
+        if self.event.is_null() {
+            return Ok(true);
+        }
+        self.rt.event_is_ready(self.event)
+    }
+
+    pub fn sync(mut self) -> Result<(), CudaError> {
+        self.finish()
+    }
+
+    fn finish(&mut self) -> Result<(), CudaError> {
+        let mut res = Ok(());
+        if !self.event.is_null() {
+            res = self.rt.synchronize_event(self.event);
+            let _ = self.rt.destroy_event(self.event);
+            self.event = std::ptr::null_mut();
+        }
+        if let Some(chunk_idx) = self.pinned_chunk.take() {
+            self.store.unpin_chunk(chunk_idx);
+        }
+        res
+    }
+}
+
+impl Drop for PendingExpertCopy<'_> {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
+pub struct HostVmmExpertStore<'a> {
+    rt: &'a CudaRuntime,
+    reserved_bytes: usize,
+    num_layers: usize,
+    experts_per_layer: usize,
+    expert_blob_bytes: usize,
+    chunk_bytes: usize,
+    experts_per_chunk: usize,
+    chunks_per_layer: usize,
+    chunks: Vec<HostExpertChunk>,
+}
+
+unsafe impl Send for HostVmmExpertStore<'_> {}
+unsafe impl Sync for HostVmmExpertStore<'_> {}
+
+impl<'a> HostVmmExpertStore<'a> {
+    pub fn mistral5(rt: &'a CudaRuntime) -> Result<Self, CudaError> {
+        Self::new(
+            rt,
+            MISTRAL5_EXPERT_LAYERS,
+            MISTRAL5_EXPERTS_PER_LAYER,
+            MISTRAL5_EXPERT_BLOB_BYTES,
+            MISTRAL5_HOST_CHUNK_BYTES,
+        )
+    }
+
+    pub fn new(
+        rt: &'a CudaRuntime,
+        num_layers: usize,
+        experts_per_layer: usize,
+        expert_blob_bytes: usize,
+        chunk_bytes: usize,
+    ) -> Result<Self, CudaError> {
+        if num_layers == 0 || experts_per_layer == 0 || expert_blob_bytes == 0 || chunk_bytes == 0 {
+            return Err(CudaError::InvalidArg(
+                "HostVmmExpertStore dimensions must be non-zero".to_string(),
+            ));
+        }
+        let page = caldera_hal::system_page_size().max(4096) as usize;
+        if !chunk_bytes.is_multiple_of(page) {
+            return Err(CudaError::InvalidArg(format!(
+                "chunk_bytes {} must be multiple of page size {}",
+                chunk_bytes, page
+            )));
+        }
+        let experts_per_chunk = chunk_bytes / expert_blob_bytes;
+        if experts_per_chunk == 0 {
+            return Err(CudaError::InvalidArg(format!(
+                "expert_blob_bytes {} exceeds chunk_bytes {}",
+                expert_blob_bytes, chunk_bytes
+            )));
+        }
+        let chunks_per_layer = experts_per_layer.div_ceil(experts_per_chunk);
+        let total_chunks = num_layers.checked_mul(chunks_per_layer).ok_or_else(|| {
+            CudaError::InvalidArg("HostVmmExpertStore chunk count overflow".to_string())
+        })?;
+        let reserved_bytes = total_chunks.checked_mul(chunk_bytes).ok_or_else(|| {
+            CudaError::InvalidArg("HostVmmExpertStore byte reservation overflow".to_string())
+        })?;
+
+        let mut chunks = Vec::with_capacity(total_chunks);
+        for _ in 0..total_chunks {
+            chunks.push(HostExpertChunk {
+                pin_count: AtomicU32::new(0),
+                state: AtomicU8::new(ChunkState::Unmapped as u8),
+                mapping: Mutex::new(None),
+            });
+        }
+
+        Ok(Self {
+            rt,
+            reserved_bytes,
+            num_layers,
+            experts_per_layer,
+            expert_blob_bytes,
+            chunk_bytes,
+            experts_per_chunk,
+            chunks_per_layer,
+            chunks,
+        })
+    }
+
+    pub fn num_layers(&self) -> usize {
+        self.num_layers
+    }
+
+    pub fn experts_per_layer(&self) -> usize {
+        self.experts_per_layer
+    }
+
+    pub fn expert_blob_bytes(&self) -> usize {
+        self.expert_blob_bytes
+    }
+
+    pub fn chunk_bytes(&self) -> usize {
+        self.chunk_bytes
+    }
+
+    pub fn experts_per_chunk(&self) -> usize {
+        self.experts_per_chunk
+    }
+
+    pub fn chunks_per_layer(&self) -> usize {
+        self.chunks_per_layer
+    }
+
+    pub fn total_chunks(&self) -> usize {
+        self.chunks.len()
+    }
+
+    pub fn reserved_bytes(&self) -> usize {
+        self.reserved_bytes
+    }
+
+    pub fn hugepage_advised_chunks(&self) -> usize {
+        self.chunks
+            .iter()
+            .filter(|c| {
+                c.mapping
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|m| m.hugepage_advised)
+            })
+            .count()
+    }
+
+    pub fn locate(&self, layer: usize, expert_id: usize) -> Result<ExpertChunkCoord, CudaError> {
+        if layer >= self.num_layers || expert_id >= self.experts_per_layer {
+            return Err(CudaError::InvalidArg(format!(
+                "expert ({layer}, {expert_id}) out of range ({}, {})",
+                self.num_layers, self.experts_per_layer
+            )));
+        }
+        let chunk_idx = layer * self.chunks_per_layer + (expert_id / self.experts_per_chunk);
+        let offset_in_chunk = (expert_id % self.experts_per_chunk) * self.expert_blob_bytes;
+        Ok(ExpertChunkCoord {
+            chunk_idx,
+            offset_in_chunk,
+        })
+    }
+
+    pub fn chunk_state(&self, chunk_idx: usize) -> ChunkState {
+        match self
+            .chunks
+            .get(chunk_idx)
+            .map(|c| c.state.load(Ordering::Acquire))
+        {
+            Some(1) => ChunkState::Mapped,
+            _ => ChunkState::Unmapped,
+        }
+    }
+
+    pub fn pin_count(&self, chunk_idx: usize) -> u32 {
+        self.chunks
+            .get(chunk_idx)
+            .map(|c| c.pin_count.load(Ordering::Acquire))
+            .unwrap_or(0)
+    }
+
+    pub fn mapped_chunks(&self) -> usize {
+        self.chunks
+            .iter()
+            .filter(|c| c.state.load(Ordering::Acquire) == ChunkState::Mapped as u8)
+            .count()
+    }
+
+    pub fn mapped_bytes(&self) -> usize {
+        self.mapped_chunks() * self.chunk_bytes
+    }
+
+    pub fn ensure_chunk_mapped(&self, chunk_idx: usize) -> Result<CuDevicePtr, CudaError> {
+        self.ensure_chunk_mapped_for_remaining(chunk_idx, self.chunk_bytes)
+    }
+
+    pub fn ensure_chunk_mapped_for_remaining(
+        &self,
+        chunk_idx: usize,
+        remaining_needed_bytes: usize,
+    ) -> Result<CuDevicePtr, CudaError> {
+        let chunk = self.chunks.get(chunk_idx).ok_or(CudaError::OutOfArena)?;
+        {
+            let guard = chunk.mapping.lock().unwrap();
+            if let Some(ref m) = *guard {
+                chunk
+                    .state
+                    .store(ChunkState::Mapped as u8, Ordering::Release);
+                return Ok(m.ptr as CuDevicePtr);
+            }
+        }
+        let buf = HostMmapBuffer::alloc(self.chunk_bytes, remaining_needed_bytes)?;
+        self.register_and_install_chunk(chunk_idx, buf)
+    }
+
+    pub fn register_and_install_chunk(
+        &self,
+        chunk_idx: usize,
+        buf: HostMmapBuffer,
+    ) -> Result<CuDevicePtr, CudaError> {
+        let chunk = self.chunks.get(chunk_idx).ok_or(CudaError::OutOfArena)?;
+        if buf.len() != self.chunk_bytes {
+            return Err(CudaError::InvalidArg(format!(
+                "chunk buffer len {} != expected {}",
+                buf.len(),
+                self.chunk_bytes
+            )));
+        }
+        self.rt.bind_current_thread()?;
+        unsafe {
+            cu_ok((self.rt.api.cu_mem_host_register)(
+                buf.as_ptr() as *mut c_void,
+                buf.len(),
+                CU_MEMHOSTREGISTER_PORTABLE,
+            ))?;
+        }
+        let mut guard = chunk.mapping.lock().unwrap();
+        if let Some(ref existing) = *guard {
+            unsafe {
+                let _ = (self.rt.api.cu_mem_host_unregister)(buf.as_ptr() as *mut c_void);
+            }
+            drop(buf);
+            chunk
+                .state
+                .store(ChunkState::Mapped as u8, Ordering::Release);
+            return Ok(existing.ptr as CuDevicePtr);
+        }
+        let (ptr, len, hugepage_advised) = buf.into_raw();
+        *guard = Some(MappedHostChunk {
+            ptr,
+            len,
+            hugepage_advised,
+        });
+        chunk
+            .state
+            .store(ChunkState::Mapped as u8, Ordering::Release);
+        Ok(ptr as CuDevicePtr)
+    }
+
+    pub fn regrow_chunk(&self, chunk_idx: usize) -> Result<CuDevicePtr, CudaError> {
+        self.ensure_chunk_mapped(chunk_idx)
+    }
+
+    pub fn regrow_chunks(
+        &self,
+        target_add_bytes: usize,
+        mut fill: impl FnMut(usize, &mut [u8]) -> Result<(), CudaError>,
+    ) -> Result<usize, CudaError> {
+        let mut added = 0usize;
+        for chunk_idx in 0..self.chunks.len() {
+            if added >= target_add_bytes {
+                break;
+            }
+            if self.chunk_state(chunk_idx) == ChunkState::Unmapped {
+                let remaining = target_add_bytes.saturating_sub(added);
+                let mut buf = HostMmapBuffer::alloc(self.chunk_bytes, remaining)?;
+                if self.chunk_bytes >= (8 << 20) {
+                    buf.prefault_write_parallel(4);
+                }
+                fill(chunk_idx, buf.as_mut_slice())?;
+                self.register_and_install_chunk(chunk_idx, buf)?;
+                added += self.chunk_bytes;
+            }
+        }
+        Ok(added)
+    }
+
+    pub fn shrink_unpinned(&self, target_release_bytes: usize) -> Result<usize, CudaError> {
+        let mut released = 0usize;
+        let mut drained_dma = false;
+        for chunk_idx in (0..self.chunks.len()).rev() {
+            if released >= target_release_bytes {
+                break;
+            }
+            let chunk = &self.chunks[chunk_idx];
+            let mut guard = chunk.mapping.lock().unwrap();
+            if guard.is_none() || chunk.pin_count.load(Ordering::Acquire) > 0 {
+                continue;
+            }
+            if !drained_dma {
+                drop(guard);
+                self.rt.bind_current_thread()?;
+                self.rt.blocking_sync_copy()?;
+                drained_dma = true;
+                guard = chunk.mapping.lock().unwrap();
+                if guard.is_none() || chunk.pin_count.load(Ordering::Acquire) > 0 {
+                    continue;
+                }
+            }
+            let m = guard.take().unwrap();
+            chunk
+                .state
+                .store(ChunkState::Unmapped as u8, Ordering::Release);
+            drop(guard);
+            let unreg =
+                unsafe { cu_ok((self.rt.api.cu_mem_host_unregister)(m.ptr as *mut c_void)) };
+            unsafe {
+                libc::munmap(m.ptr as *mut c_void, m.len);
+            }
+            unreg?;
+            released += self.chunk_bytes;
+        }
+        Ok(released)
+    }
+
+    pub fn pin_chunk(&self, chunk_idx: usize) -> Option<(CuDevicePtr, usize)> {
+        let chunk = self.chunks.get(chunk_idx)?;
+        let guard = chunk.mapping.lock().unwrap();
+        let m = guard.as_ref()?;
+        if chunk.state.load(Ordering::Acquire) != ChunkState::Mapped as u8 {
+            return None;
+        }
+        chunk.pin_count.fetch_add(1, Ordering::AcqRel);
+        Some((m.ptr as CuDevicePtr, m.len))
+    }
+
+    pub fn unpin_chunk(&self, chunk_idx: usize) {
+        if let Some(chunk) = self.chunks.get(chunk_idx) {
+            let prev = chunk.pin_count.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(prev > 0, "unpin_chunk underflow on chunk {chunk_idx}");
+        }
+    }
+
+    pub fn try_pin_expert(
+        &self,
+        layer: usize,
+        expert_id: usize,
+    ) -> Result<Option<PinnedExpertSlice<'_>>, CudaError> {
+        let coord = self.locate(layer, expert_id)?;
+        let Some((chunk_addr, chunk_len)) = self.pin_chunk(coord.chunk_idx) else {
+            return Ok(None);
+        };
+        debug_assert!(coord.offset_in_chunk + self.expert_blob_bytes <= chunk_len);
+        let ptr = (chunk_addr + coord.offset_in_chunk as u64) as *const u8;
+        Ok(Some(PinnedExpertSlice {
+            store: self,
+            chunk_idx: coord.chunk_idx,
+            ptr,
+            len: self.expert_blob_bytes,
+        }))
+    }
+
+    pub fn write_expert_bytes(
+        &self,
+        layer: usize,
+        expert_id: usize,
+        src: &[u8],
+    ) -> Result<(), CudaError> {
+        if src.len() != self.expert_blob_bytes {
+            return Err(CudaError::InvalidArg(format!(
+                "write_expert_bytes len {} != expected {}",
+                src.len(),
+                self.expert_blob_bytes
+            )));
+        }
+        let coord = self.locate(layer, expert_id)?;
+        self.ensure_chunk_mapped(coord.chunk_idx)?;
+        let (addr, _) = self
+            .pin_chunk(coord.chunk_idx)
+            .ok_or(CudaError::OutOfArena)?;
+        unsafe {
+            let dst_ptr = (addr + coord.offset_in_chunk as u64) as *mut u8;
+            std::ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, self.expert_blob_bytes);
+        }
+        self.unpin_chunk(coord.chunk_idx);
+        Ok(())
+    }
+
+    pub fn read_expert_with_fallback(
+        &self,
+        layer: usize,
+        expert_id: usize,
+        dst: &mut [u8],
+        fallback: Option<&dyn HostExpertDiskFallback>,
+    ) -> Result<bool, CudaError> {
+        if dst.len() < self.expert_blob_bytes {
+            return Err(CudaError::InvalidArg(format!(
+                "dst len {} < expert_blob_bytes {}",
+                dst.len(),
+                self.expert_blob_bytes
+            )));
+        }
+        if let Some(pinned) = self.try_pin_expert(layer, expert_id)? {
+            dst[..self.expert_blob_bytes].copy_from_slice(pinned.as_slice());
+            return Ok(true);
+        }
+        let fb = fallback.ok_or_else(|| {
+            CudaError::Unsupported(format!(
+                "expert ({layer}, {expert_id}) chunk unmapped and no disk fallback provided"
+            ))
+        })?;
+        let n = fb.read_expert(layer, expert_id, &mut dst[..self.expert_blob_bytes])?;
+        if n < self.expert_blob_bytes {
+            return Err(CudaError::InvalidArg(format!(
+                "disk fallback short read {} < {}",
+                n, self.expert_blob_bytes
+            )));
+        }
+        Ok(false)
+    }
+
+    pub fn promote_expert_async(
+        &self,
+        dst_vram: CuDevicePtr,
+        layer: usize,
+        expert_id: usize,
+        fallback: Option<&dyn HostExpertDiskFallback>,
+    ) -> Result<PendingExpertCopy<'_>, CudaError> {
+        if let Some(pinned) = self.try_pin_expert(layer, expert_id)? {
+            let ev = self.rt.create_blocking_event()?;
+            let copy_res = self.rt.copy_htod_async_raw(
+                dst_vram,
+                pinned.as_ptr() as *const c_void,
+                pinned.len(),
+                self.rt.copy_stream,
+            );
+            if let Err(e) = copy_res {
+                let _ = self.rt.destroy_event(ev);
+                return Err(e);
+            }
+            if let Err(e) = self.rt.record_event(ev, self.rt.copy_stream) {
+                let _ = self.rt.destroy_event(ev);
+                return Err(e);
+            }
+            let chunk_idx = pinned.chunk_idx();
+            std::mem::forget(pinned);
+            return Ok(PendingExpertCopy {
+                rt: self.rt,
+                store: self,
+                event: ev,
+                pinned_chunk: Some(chunk_idx),
+                used_disk_fallback: false,
+            });
+        }
+
+        let fb = fallback.ok_or_else(|| {
+            CudaError::Unsupported(format!(
+                "expert ({layer}, {expert_id}) chunk unmapped and no disk fallback provided"
+            ))
+        })?;
+        let mut tmp = vec![0u8; self.expert_blob_bytes];
+        let n = fb.read_expert(layer, expert_id, &mut tmp)?;
+        if n < self.expert_blob_bytes {
+            return Err(CudaError::InvalidArg(format!(
+                "disk fallback short read {} < {}",
+                n, self.expert_blob_bytes
+            )));
+        }
+        let ev = self.rt.create_blocking_event()?;
+        if let Err(e) = self.rt.copy_htod_async_raw(
+            dst_vram,
+            tmp.as_ptr() as *const c_void,
+            self.expert_blob_bytes,
+            self.rt.copy_stream,
+        ) {
+            let _ = self.rt.destroy_event(ev);
+            return Err(e);
+        }
+        if let Err(e) = self.rt.record_event(ev, self.rt.copy_stream) {
+            let _ = self.rt.destroy_event(ev);
+            return Err(e);
+        }
+        let sync_res = self.rt.synchronize_event(ev);
+        let _ = self.rt.destroy_event(ev);
+        sync_res?;
+        Ok(PendingExpertCopy {
+            rt: self.rt,
+            store: self,
+            event: std::ptr::null_mut(),
+            pinned_chunk: None,
+            used_disk_fallback: true,
+        })
+    }
+}
+
+impl Drop for HostVmmExpertStore<'_> {
+    fn drop(&mut self) {
+        let _ = self.rt.bind_current_thread();
+        let _ = self.rt.blocking_sync_copy();
+        let _ = self.rt.blocking_sync_compute();
+        for chunk in &self.chunks {
+            let mut guard = chunk.mapping.lock().unwrap();
+            if let Some(m) = guard.take() {
+                chunk
+                    .state
+                    .store(ChunkState::Unmapped as u8, Ordering::Release);
+                unsafe {
+                    let _ = (self.rt.api.cu_mem_host_unregister)(m.ptr as *mut c_void);
+                    libc::munmap(m.ptr as *mut c_void, m.len);
+                }
+            }
+        }
+    }
+}
+
+pub struct MappedBellBuffer<'a> {
+    rt: &'a CudaRuntime,
+    host_ptr: *mut u8,
+    dev_ptr: CuDevicePtr,
+    bytes: usize,
+}
+
+unsafe impl Send for MappedBellBuffer<'_> {}
+unsafe impl Sync for MappedBellBuffer<'_> {}
+
+impl<'a> MappedBellBuffer<'a> {
+    pub fn allocate(rt: &'a CudaRuntime, bytes: usize) -> Result<Self, CudaError> {
+        let alloc_bytes = bytes.max(64);
+        let mut host_raw: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            cu_ok((rt.api.cu_mem_host_alloc)(
+                &mut host_raw,
+                alloc_bytes,
+                CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP,
+            ))?;
+            std::ptr::write_bytes(host_raw as *mut u8, 0, alloc_bytes);
+            let mut dev_ptr: CuDevicePtr = 0;
+            if let Err(e) = cu_ok((rt.api.cu_mem_host_get_device_pointer)(
+                &mut dev_ptr,
+                host_raw,
+                0,
+            )) {
+                let _ = (rt.api.cu_mem_free_host)(host_raw);
+                return Err(e);
+            }
+            Ok(Self {
+                rt,
+                host_ptr: host_raw as *mut u8,
+                dev_ptr,
+                bytes: alloc_bytes,
+            })
+        }
+    }
+
+    pub fn host_ptr(&self) -> *mut u8 {
+        self.host_ptr
+    }
+
+    pub fn dev_ptr(&self) -> CuDevicePtr {
+        self.dev_ptr
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.host_ptr, self.bytes) }
+    }
+
+    pub fn as_bytes_mut(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.host_ptr, self.bytes) }
+    }
+}
+
+impl Drop for MappedBellBuffer<'_> {
+    fn drop(&mut self) {
+        if !self.host_ptr.is_null() {
+            unsafe {
+                let _ = (self.rt.api.cu_mem_free_host)(self.host_ptr as *mut c_void);
+            }
+        }
+    }
+}
+
+impl Drop for CoarseVmmPool<'_> {
+    fn drop(&mut self) {
+        for idx in 0..self.handles.len() {
+            let _ = self.unmap_and_release_slab(idx);
+        }
+        unsafe {
+            let _ = (self.rt.api.cu_mem_address_free)(self.va_base, self.reserved_bytes);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TwoSidedSuperblockArena {
+    pub base_ptr: CuDevicePtr,
+    pub superblock_bytes: usize,
+    pub total_blocks: usize,
+    pub expert_hi: usize,
+    pub kv_lo: usize,
+}
+
+impl TwoSidedSuperblockArena {
+    pub fn new(base_ptr: CuDevicePtr, total_bytes: usize, superblock_bytes: usize) -> Self {
+        let total_blocks = total_bytes / superblock_bytes;
+        Self {
+            base_ptr,
+            superblock_bytes,
+            total_blocks,
+            expert_hi: 0,
+            kv_lo: total_blocks,
+        }
+    }
+
+    pub fn alloc_expert_block(&mut self) -> Result<(usize, CuDevicePtr), CudaError> {
+        if self.expert_hi >= self.kv_lo {
+            return Err(CudaError::OutOfArena);
+        }
+        let idx = self.expert_hi;
+        self.expert_hi += 1;
+        Ok((idx, self.block_ptr(idx)))
+    }
+
+    pub fn alloc_kv_block(&mut self) -> Result<(usize, CuDevicePtr), CudaError> {
+        if self.kv_lo <= self.expert_hi {
+            return Err(CudaError::OutOfArena);
+        }
+        self.kv_lo -= 1;
+        let idx = self.kv_lo;
+        Ok((idx, self.block_ptr(idx)))
+    }
+
+    pub fn block_ptr(&self, idx: usize) -> CuDevicePtr {
+        self.base_ptr + (idx * self.superblock_bytes) as u64
+    }
+
+    pub fn free_blocks(&self) -> usize {
+        self.kv_lo.saturating_sub(self.expert_hi)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GemmOp {
+    pub m: usize,
+    pub n: usize,
+    pub k: usize,
+    pub a: CuDevicePtr,
+    pub b: CuDevicePtr,
+    pub c: CuDevicePtr,
+    pub dtype: DType,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GemmExOp {
+    pub m: usize,
+    pub n: usize,
+    pub k: usize,
+    pub a: CuDevicePtr,
+    pub b: CuDevicePtr,
+    pub c: CuDevicePtr,
+    pub d: CuDevicePtr,
+    pub a_dtype: DType,
+    pub b_dtype: DType,
+    pub c_dtype: DType,
+    pub d_dtype: DType,
+    pub trans_a: bool,
+    pub trans_b: bool,
+    pub alpha: f32,
+    pub beta: f32,
+    pub a_scale: Option<CuDevicePtr>,
+    pub b_scale: Option<CuDevicePtr>,
+    pub d_scale: Option<CuDevicePtr>,
+}
+
+pub trait GemmBackend: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn matmul(&self, stream: CuStream, op: GemmOp) -> Result<(), CudaError>;
+}
+
+pub const QMMA_SF_SMOKE_SRC: &str = r#"
+extern "C" __global__ void smoke_qmma_sf(float* out) {
+    unsigned int a0 = 0x38383838u;
+    unsigned int a1 = 0x38383838u;
+    unsigned int a2 = 0x38383838u;
+    unsigned int a3 = 0x38383838u;
+    unsigned int b0 = 0x38383838u;
+    unsigned int b1 = 0x38383838u;
+    unsigned int sfa = 0x7f7f7f7fu;
+    unsigned int sfb = 0x7f7f7f7fu;
+    float c0 = 0.f, c1 = 0.f, c2 = 0.f, c3 = 0.f;
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0,0}, %11, {0,0};\n"
+        : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+    if (threadIdx.x == 0 && blockIdx.x == 0) out[0] = c0 + c1 + c2 + c3;
+}
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn superblock_arena_two_sided_bounds() {
+        let mut a = TwoSidedSuperblockArena::new(0x1000_0000, 16 << 20, 4 << 20);
+        assert_eq!(a.free_blocks(), 4);
+        let (e0, _) = a.alloc_expert_block().unwrap();
+        let (k0, _) = a.alloc_kv_block().unwrap();
+        let (e1, _) = a.alloc_expert_block().unwrap();
+        let (k1, _) = a.alloc_kv_block().unwrap();
+        assert_eq!((e0, e1, k0, k1), (0, 1, 3, 2));
+        assert!(a.alloc_expert_block().is_err());
+        assert!(a.alloc_kv_block().is_err());
+    }
+
+    #[test]
+    fn host_mmap_buffer_alignment_and_smaps_flags() {
+        let mut buf = HostMmapBuffer::alloc(4 << 20, 4 << 20).unwrap();
+        let addr = buf.as_ptr() as usize;
+        assert_eq!(addr % HOST_MMAP_ALIGN_BYTES, 0);
+        assert_eq!(buf.len(), 4 << 20);
+        buf.prefault_write();
+        if let Ok(smaps) = fs::read_to_string("/proc/self/smaps") {
+            let needle = format!("{addr:x}-");
+            let mut in_vma = false;
+            let mut found_flags = false;
+            for line in smaps.lines() {
+                if !in_vma {
+                    if line.starts_with(&needle) {
+                        in_vma = true;
+                    }
+                } else if let Some(rest) = line.strip_prefix("VmFlags:") {
+                    let flags: Vec<&str> = rest.split_whitespace().collect();
+                    assert!(flags.contains(&"dd"), "missing MADV_DONTDUMP flag: {rest}");
+                    assert!(flags.contains(&"dc"), "missing MADV_DONTFORK flag: {rest}");
+                    found_flags = true;
+                    break;
+                }
+            }
+            assert!(found_flags, "missing smaps VmFlags for {needle}");
+        }
+    }
+
+    #[test]
+    fn live_sm120_vmm_and_qmma_sf_smoke() {
+        let Ok(rt) = CudaRuntime::new(0) else {
+            return;
+        };
+        let mut vram_pool = CoarseVmmPool::new_vram(&rt, 512 << 20, 256 << 20).unwrap();
+        let p0 = vram_pool.map_slab(0).unwrap();
+        assert_ne!(p0, 0);
+        assert_eq!(vram_pool.mapped_bytes(), 256 << 20);
+        vram_pool.unmap_and_release_slab(0).unwrap();
+        assert_eq!(vram_pool.mapped_bytes(), 0);
+
+        let mut host_pool = CoarseVmmPool::new_host(&rt, 256 << 20, 128 << 20).unwrap();
+        let hp = host_pool.map_slab(0).unwrap();
+        assert_ne!(hp, 0);
+        host_pool.unmap_and_release_slab(0).unwrap();
+
+        if rt.info.is_sm120() {
+            let nvrtc = NvrtcApi::load().unwrap();
+            let ptx = nvrtc
+                .compile_cached(QMMA_SF_SMOKE_SRC, "sm_120a", None)
+                .unwrap();
+            unsafe {
+                let mut module: CuModule = std::ptr::null_mut();
+                cu_ok((rt.api.cu_module_load_data)(
+                    &mut module,
+                    ptx.as_ptr() as *const c_void,
+                ))
+                .unwrap();
+                let mut func: CuFunction = std::ptr::null_mut();
+                let cname = CString::new("smoke_qmma_sf").unwrap();
+                cu_ok((rt.api.cu_module_get_function)(
+                    &mut func,
+                    module,
+                    cname.as_ptr(),
+                ))
+                .unwrap();
+                let mut d_out: CuDevicePtr = 0;
+                cu_ok((rt.api.cu_mem_alloc)(&mut d_out, 4)).unwrap();
+                let mut arg0 = &mut d_out as *mut CuDevicePtr as *mut c_void;
+                cu_ok((rt.api.cu_launch_kernel)(
+                    func,
+                    1,
+                    1,
+                    1,
+                    32,
+                    1,
+                    1,
+                    0,
+                    rt.compute_stream,
+                    &mut arg0,
+                    std::ptr::null_mut(),
+                ))
+                .unwrap();
+                rt.blocking_sync_compute().unwrap();
+                let mut h_out = 0.0f32;
+                cu_ok((rt.api.cu_memcpy_dtoh)(
+                    &mut h_out as *mut f32 as *mut c_void,
+                    d_out,
+                    4,
+                ))
+                .unwrap();
+                cu_ok((rt.api.cu_mem_free)(d_out)).unwrap();
+                cu_ok((rt.api.cu_module_unload)(module)).unwrap();
+                assert!((h_out - 128.0).abs() < 1e-3, "got {}", h_out);
+            }
+        }
+    }
+}

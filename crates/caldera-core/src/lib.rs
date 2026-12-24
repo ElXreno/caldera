@@ -1,0 +1,284 @@
+pub mod engine;
+pub mod sampler;
+
+use caldera_codec::LoopBreakerMode;
+use caldera_hal::{DType, HardwareCaps};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+
+pub use caldera_hal::{LogLevel, log_debug, log_info, log_warn, set_log_level};
+pub use caldera_models::CapturedTrace;
+pub use engine::{
+    Abl4State, CalderaEngine, DebugTapSettings, EngineStartupInfo, EngineTelemetry,
+    IdleReleaseResult, LoraState, Mistral5EngineProfile, MtpBenchStats, RunResult, SleepGate,
+    StepTokenInfo, capture_cpu_golden_trace,
+};
+pub use sampler::{SamplingParams, sample_next_token};
+
+#[derive(Debug, Error)]
+pub enum EngineError {
+    #[error("hal error: {0}")]
+    Hal(#[from] caldera_hal::HalError),
+    #[error("cuda error: {0}")]
+    Cuda(#[from] caldera_cuda::CudaError),
+    #[error("io error: {0}")]
+    Io(#[from] caldera_io::IoError),
+    #[error("format error: {0}")]
+    Format(#[from] caldera_formats::FormatError),
+    #[error("model error: {0}")]
+    Model(#[from] caldera_models::ModelError),
+    #[error("codec error: {0}")]
+    Codec(#[from] caldera_codec::CodecError),
+    #[error("kv error: {0}")]
+    Kv(#[from] caldera_kv::KvError),
+    #[error("cpu error: {0}")]
+    Cpu(#[from] caldera_cpu::CpuError),
+    #[error("invalid engine state: {0}")]
+    Invalid(String),
+}
+
+pub fn is_basalt_path(path: &Path) -> bool {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("basalt"))
+    {
+        return true;
+    }
+    if path.is_file()
+        && let Ok(mut f) = std::fs::File::open(path)
+    {
+        use std::io::Read;
+        let mut magic = [0u8; 8];
+        if f.read_exact(&mut magic).is_ok() && &magic == b"BASALTMF" {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PolicyConfig {
+    pub model_path: PathBuf,
+    pub ctx_size: usize,
+    pub kv_dtype: DType,
+    pub abl_proj: Option<PathBuf>,
+    pub lora: Option<PathBuf>,
+    pub loop_breaker: LoopBreakerMode,
+    pub allow_bg_batch_2: bool,
+    pub spec_depth: usize,
+    pub use_mtp: bool,
+    pub park_dir: Option<PathBuf>,
+    pub max_ram_gib: Option<u64>,
+    pub vram_headroom_mib: usize,
+    #[serde(default)]
+    pub idle_unload_secs: u64,
+}
+
+impl PolicyConfig {
+    pub fn default_for(model_path: PathBuf) -> Self {
+        let is_basalt = is_basalt_path(&model_path);
+        let is_glimmer = is_basalt
+            && caldera_formats::BasaltFile::open(&model_path)
+                .ok()
+                .and_then(|bf| bf.meta)
+                .is_some_and(|m| m.arch == "museglimmer");
+        Self {
+            model_path,
+            ctx_size: if is_glimmer {
+                524_288
+            } else if is_basalt {
+                1_048_576
+            } else {
+                131_072
+            },
+            kv_dtype: if is_glimmer {
+                DType::NvFp4
+            } else {
+                DType::Fp8E4m3
+            },
+            abl_proj: None,
+            lora: None,
+            loop_breaker: if is_basalt {
+                LoopBreakerMode::Nudge
+            } else {
+                LoopBreakerMode::Observe
+            },
+            allow_bg_batch_2: true,
+            spec_depth: if is_glimmer {
+                15
+            } else if is_basalt {
+                3
+            } else {
+                0
+            },
+            use_mtp: is_basalt,
+            park_dir: None,
+            max_ram_gib: None,
+            vram_headroom_mib: 1331,
+            idle_unload_secs: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RequestPriority {
+    Background = 0,
+    Interactive = 1,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CascadeUtilityGate {
+    pub min_utility_ratio: f64,
+    pub ema_accepted: f64,
+    pub ema_verify_cost_ratio: f64,
+    disabled_steps: u64,
+    probe_interval: u64,
+    spec_samples: u64,
+    has_real_d1: bool,
+    consecutive_low: u32,
+}
+
+impl Default for CascadeUtilityGate {
+    fn default() -> Self {
+        Self {
+            min_utility_ratio: 1.0,
+            ema_accepted: 2.2,
+            ema_verify_cost_ratio: 1.5,
+            disabled_steps: 0,
+            probe_interval: 16,
+            spec_samples: 0,
+            has_real_d1: false,
+            consecutive_low: 0,
+        }
+    }
+}
+
+impl CascadeUtilityGate {
+    const WARMUP_SAMPLES: u64 = 4;
+    const HYSTERESIS_STEPS: u32 = 3;
+
+    pub fn reset(&mut self) {
+        let min_utility_ratio = self.min_utility_ratio;
+        let probe_interval = self.probe_interval;
+        *self = Self {
+            min_utility_ratio,
+            probe_interval,
+            ..Self::default()
+        };
+    }
+
+    pub fn reset_for_k2(&mut self) {
+        let min_utility_ratio = self.min_utility_ratio;
+        let probe_interval = self.probe_interval;
+        *self = Self {
+            min_utility_ratio,
+            ema_accepted: 1.70,
+            ema_verify_cost_ratio: 1.35,
+            disabled_steps: 0,
+            probe_interval,
+            spec_samples: 0,
+            has_real_d1: false,
+            consecutive_low: 0,
+        };
+    }
+
+    pub fn reset_for_k1(&mut self) {
+        let min_utility_ratio = self.min_utility_ratio;
+        let probe_interval = self.probe_interval;
+        *self = Self {
+            min_utility_ratio,
+            ema_accepted: 1.40,
+            ema_verify_cost_ratio: 1.12,
+            disabled_steps: 0,
+            probe_interval,
+            spec_samples: 0,
+            has_real_d1: false,
+            consecutive_low: 0,
+        };
+    }
+
+    pub fn probe_interval(&self) -> u64 {
+        self.probe_interval
+    }
+
+    pub fn has_real_decode1_baseline(&self) -> bool {
+        self.has_real_d1
+    }
+
+    pub fn is_disabled(&self) -> bool {
+        self.spec_samples >= Self::WARMUP_SAMPLES
+            && self.consecutive_low >= Self::HYSTERESIS_STEPS
+            && !self.is_utility_met()
+    }
+
+    pub fn record(&mut self, accepted: f64, verify_ms: f64, decode1_ms: f64) {
+        let was_probing = self.is_disabled() && self.disabled_steps > 0;
+        self.spec_samples = self.spec_samples.saturating_add(1);
+        self.ema_accepted = 0.80 * self.ema_accepted + 0.20 * accepted;
+        let step_ratio = if decode1_ms > 0.0 && verify_ms > 0.0 {
+            let ratio = (verify_ms / decode1_ms).clamp(0.5, 4.0);
+            if !self.has_real_d1 {
+                self.ema_verify_cost_ratio = ratio;
+                self.has_real_d1 = true;
+            } else {
+                self.ema_verify_cost_ratio = 0.80 * self.ema_verify_cost_ratio + 0.20 * ratio;
+            }
+            ratio
+        } else {
+            self.ema_verify_cost_ratio
+        };
+
+        if was_probing && (accepted / step_ratio.max(0.1)) >= self.min_utility_ratio {
+            self.ema_accepted = self.ema_accepted.max(accepted);
+            self.ema_verify_cost_ratio = step_ratio;
+            self.disabled_steps = 0;
+            self.consecutive_low = 0;
+            return;
+        }
+
+        if self.is_utility_met() {
+            self.disabled_steps = 0;
+            self.consecutive_low = 0;
+        } else {
+            self.consecutive_low = self.consecutive_low.saturating_add(1);
+            if was_probing {
+                self.disabled_steps = 0;
+            }
+        }
+    }
+
+    pub fn record_k0_step(&mut self) {
+        self.disabled_steps = self.disabled_steps.saturating_add(1);
+    }
+
+    fn is_utility_met(&self) -> bool {
+        (self.ema_accepted / self.ema_verify_cost_ratio.max(0.1)) >= self.min_utility_ratio
+    }
+
+    pub fn should_draft(&self) -> bool {
+        if !self.is_disabled() {
+            return true;
+        }
+        self.probe_interval > 0
+            && self.disabled_steps > 0
+            && self.disabled_steps.is_multiple_of(self.probe_interval)
+    }
+}
+
+pub struct EngineState {
+    pub caps: HardwareCaps,
+    pub policy: PolicyConfig,
+    pub utility_gate: CascadeUtilityGate,
+}
+
+impl EngineState {
+    pub fn init(policy: PolicyConfig) -> Self {
+        Self {
+            caps: HardwareCaps::detect(),
+            policy,
+            utility_gate: CascadeUtilityGate::default(),
+        }
+    }
+}

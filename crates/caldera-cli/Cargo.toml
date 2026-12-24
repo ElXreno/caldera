@@ -1,0 +1,25 @@
+[package]
+name = "caldera-cli"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[[bin]]
+name = "caldera"
+path = "src/main.rs"
+
+[dependencies]
+caldera-codec.workspace = true
+caldera-core.workspace = true
+caldera-cpu.workspace = true
+caldera-cuda.workspace = true
+caldera-formats.workspace = true
+caldera-hal.workspace = true
+caldera-io.workspace = true
+caldera-kv.workspace = true
+caldera-models.workspace = true
+caldera-oracle.workspace = true
+caldera-server.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros", "time", "io-util"] }

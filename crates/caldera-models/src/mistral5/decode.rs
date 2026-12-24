@@ -1,0 +1,1295 @@
+use super::{
+    BlockWeightPtrs, ForwardOutputs, GraphKey, MAX_BATCH, MAX_DRAFT_CHAIN_DEPTH, MAX_GRAPH_TOKENS,
+    MAX_LOGITS_BATCH, MAX_PROMPT_CHUNK, MAX_VERIFY_REPLAY, Mistral5Model, SegmentKind,
+};
+use crate::common::spec::PendingVerifyRouting;
+use crate::common::{align_up, check_cu};
+use crate::{CapturedLayerOutput, Mistral5ForwardOutput, ModelError};
+use caldera_cpu::MAX_BELL_TASKS;
+use caldera_cuda::{
+    CU_STREAM_WAIT_VALUE_EQ, CuDevicePtr, EagerDebugTap, GdpConvPrepParams, GdpScanParams,
+    MoeRingParams, SegmentedCudaGraph, TapRequest,
+};
+use caldera_hal::DType;
+use caldera_kv::{CachePhase, ExpertCacheBank};
+use std::ffi::c_void;
+use std::time::Instant;
+
+impl<'a> Mistral5Model<'a> {
+    pub fn set_seq_last_h_final(
+        &mut self,
+        seq_slot: usize,
+        h_final: &[f32],
+    ) -> Result<(), ModelError> {
+        if seq_slot >= MAX_BATCH {
+            return Err(ModelError::InvalidConfig("invalid seq_slot".into()));
+        }
+        let h = self.m5_config.hidden_size;
+        if h_final.len() != h {
+            return Err(ModelError::ShapeMismatch(format!(
+                "h_final len {} != {h}",
+                h_final.len()
+            )));
+        }
+        self.rt.bind_current_thread()?;
+        self.rt
+            .copy_htod_sync(self.seq_states[seq_slot].last_h_final, h_final)?;
+        self.seq_states[seq_slot].has_last_h = true;
+        Ok(())
+    }
+
+    pub fn save_seq_last_h_for_k0(&self, seq_slot: usize) -> Result<bool, ModelError> {
+        let seq = self
+            .seq_states
+            .get(seq_slot)
+            .ok_or_else(|| ModelError::InvalidConfig("invalid seq_slot".into()))?;
+        if !seq.has_last_h {
+            return Ok(false);
+        }
+        self.rt.bind_current_thread()?;
+        let h = self.m5_config.hidden_size;
+        let dst = self.scratch.verify_h_finals + (seq_slot * MAX_VERIFY_REPLAY * h * 4) as u64;
+        unsafe {
+            check_cu((self.rt.api.cu_memcpy_dtod_async)(
+                dst,
+                seq.last_h_final,
+                h * 4,
+                self.rt.compute_stream,
+            ))?;
+        }
+        Ok(true)
+    }
+
+    pub fn read_seq_last_h_final(&self, seq_slot: usize) -> Result<Option<Vec<f32>>, ModelError> {
+        let seq = self
+            .seq_states
+            .get(seq_slot)
+            .ok_or_else(|| ModelError::InvalidConfig("invalid seq_slot".into()))?;
+        if !seq.has_last_h {
+            return Ok(None);
+        }
+        self.rt.bind_current_thread()?;
+        let mut out = vec![0.0f32; self.m5_config.hidden_size];
+        self.rt.copy_dtoh_sync(&mut out, seq.last_h_final)?;
+        Ok(Some(out))
+    }
+
+    pub(super) fn capture_aligned_ckpt_if_boundary(
+        &mut self,
+        seq_slot: usize,
+    ) -> Result<(), ModelError> {
+        let pos = self.seq_states[seq_slot].pos;
+        let page_toks = self.kv_layout.tokens_per_page;
+        if pos > 0 && pos.is_multiple_of(page_toks) && self.ckpt_bytes > 0 {
+            let mut buf = vec![0u8; self.ckpt_bytes];
+            self.rt
+                .copy_dtoh_sync(&mut buf, self.seq_states[seq_slot].s_state_buf)?;
+            self.seq_states[seq_slot].aligned_ckpt = Some((pos, buf));
+        }
+        Ok(())
+    }
+
+    pub fn decode_batch(
+        &mut self,
+        items: &[(usize, u32)],
+        tap: &mut EagerDebugTap,
+    ) -> Result<Vec<Mistral5ForwardOutput>, ModelError> {
+        let slices: Vec<(usize, [u32; 1])> = items.iter().map(|&(s, t)| (s, [t])).collect();
+        let refs: Vec<(usize, &[u32])> = slices.iter().map(|(s, t)| (*s, t.as_slice())).collect();
+        let (outs, _) = self.decode_verify_batch_inner(&refs, tap, true, false)?;
+        Ok(outs)
+    }
+
+    pub fn decode_batch_greedy(
+        &mut self,
+        items: &[(usize, u32)],
+    ) -> Result<Vec<(u32, f32)>, ModelError> {
+        let mut no_tap = EagerDebugTap::disabled();
+        let slices: Vec<(usize, [u32; 1])> = items.iter().map(|&(s, t)| (s, [t])).collect();
+        let refs: Vec<(usize, &[u32])> = slices.iter().map(|(s, t)| (*s, t.as_slice())).collect();
+        let (_, greedy) = self.decode_verify_batch_inner(&refs, &mut no_tap, false, false)?;
+        Ok(greedy)
+    }
+
+    pub fn verify_batch_greedy(
+        &mut self,
+        items: &[(usize, &[u32])],
+    ) -> Result<Vec<Vec<(u32, f32)>>, ModelError> {
+        if items.is_empty() || items.len() > MAX_BATCH {
+            return Err(ModelError::InvalidConfig(format!(
+                "verify_batch_greedy requires 1..={MAX_BATCH} items, got {}",
+                items.len()
+            )));
+        }
+        let tokens_per_seq = items[0].1.len();
+        let mut no_tap = EagerDebugTap::disabled();
+        let (_, greedy) = self.decode_verify_batch_inner(items, &mut no_tap, false, true)?;
+        let mut out = Vec::with_capacity(items.len());
+        for bi in 0..items.len() {
+            out.push(greedy[bi * tokens_per_seq..(bi + 1) * tokens_per_seq].to_vec());
+        }
+        Ok(out)
+    }
+
+    pub(super) fn decode_verify_batch_inner(
+        &mut self,
+        items: &[(usize, &[u32])],
+        tap: &mut EagerDebugTap,
+        need_full_logits: bool,
+        record_gdp_replay: bool,
+    ) -> Result<ForwardOutputs, ModelError> {
+        if items.is_empty() || items.len() > MAX_BATCH {
+            return Err(ModelError::InvalidConfig(format!(
+                "decode_batch requires 1..={MAX_BATCH} items, got {}",
+                items.len()
+            )));
+        }
+        if items.len() == 2 && items[0].0 == items[1].0 {
+            return Err(ModelError::InvalidConfig(
+                "decode_batch items must reference distinct seq slots".into(),
+            ));
+        }
+        let batch = items.len();
+        let tokens_per_seq = items[0].1.len();
+        if tokens_per_seq == 0
+            || tokens_per_seq > 4
+            || items.iter().any(|(_, t)| t.len() != tokens_per_seq)
+        {
+            return Err(ModelError::InvalidConfig(format!(
+                "decode_verify_batch requires uniform 1..=4 tokens per seq, got {tokens_per_seq}"
+            )));
+        }
+        let total_t = batch * tokens_per_seq;
+        self.rt.bind_current_thread()?;
+        self.verify_gdp_replay_lens = [0; MAX_BATCH];
+        self.phase_profile.decode_calls += 1;
+        let t_setup = Instant::now();
+        self.poll_and_sync_promotions(false)?;
+        self.flush_pending_verify_routing()?;
+        for &(_, toks) in items {
+            self.draft_vocab.observe_tokens(toks);
+        }
+        for b in 0..2 {
+            if self.bell_scatter_in_use[b] {
+                self.rt.synchronize_event(self.bell_scatter_ev[b])?;
+                self.bell_scatter_in_use[b] = false;
+            }
+        }
+
+        let h = self.m5_config.hidden_size;
+        let top_k = self.m5_config.expert_used_count;
+        let vocab = self.m5_config.vocab_size;
+        let enable_pdl = self.rt.info.is_sm120();
+
+        let mut flat_tokens = [0u32; MAX_GRAPH_TOKENS];
+        let mut seq_slots = [0usize; MAX_BATCH];
+        let mut page_counts = [0usize; MAX_BATCH];
+        let mut max_kv_len = 0usize;
+
+        self.verify_logits_rows = 0;
+        if self.host_pinned_in_use {
+            self.wait_host_pinned_idle()?;
+        }
+        let scalars_u32 = self.step_scalars_host.host_ptr() as *mut u32;
+        for (bi, &(seq_slot, toks)) in items.iter().enumerate() {
+            if seq_slot >= MAX_BATCH {
+                return Err(ModelError::InvalidConfig(format!(
+                    "seq_slot {seq_slot} >= {MAX_BATCH}"
+                )));
+            }
+            let pos = self.seq_states[seq_slot].pos;
+            self.ensure_seq_pages(seq_slot, pos + tokens_per_seq)?;
+            seq_slots[bi] = seq_slot;
+            page_counts[bi] = if self.n_sdsa > 0 {
+                self.seq_states[seq_slot].block_tables[0].len()
+            } else {
+                0
+            };
+            unsafe {
+                for (ti, &tok) in toks.iter().enumerate() {
+                    let g_idx = bi * tokens_per_seq + ti;
+                    flat_tokens[g_idx] = tok;
+                    *scalars_u32.add(g_idx) = (pos + ti) as u32;
+                    *scalars_u32.add(24 + g_idx) = bi as u32;
+                }
+                *scalars_u32.add(16 + bi) = (pos + tokens_per_seq) as u32;
+            }
+            max_kv_len = max_kv_len.max(pos + tokens_per_seq);
+        }
+
+        {
+            let gather_slice = &mut self.embd_gather_host.as_bytes_mut()[..total_t * h * 2];
+            self.host_embd
+                .gather_rows_into(&flat_tokens[..total_t], gather_slice);
+        }
+        self.rt.copy_htod_async_raw(
+            self.scratch.embd_bf16,
+            self.embd_gather_host.host_ptr() as *const c_void,
+            total_t * h * 2,
+            self.rt.compute_stream,
+        )?;
+        self.rt.copy_htod_async_raw(
+            self.step_params.pos,
+            scalars_u32 as *const c_void,
+            total_t * 4,
+            self.rt.compute_stream,
+        )?;
+        self.rt.copy_htod_async_raw(
+            self.step_params.kv_lens,
+            unsafe { scalars_u32.add(16) as *const c_void },
+            batch * 4,
+            self.rt.compute_stream,
+        )?;
+        if self.last_seq_ids_shape != Some((batch, tokens_per_seq)) {
+            self.rt.copy_htod_async_raw(
+                self.step_params.seq_ids,
+                unsafe { scalars_u32.add(24) as *const c_void },
+                total_t * 4,
+                self.rt.compute_stream,
+            )?;
+            self.last_seq_ids_shape = Some((batch, tokens_per_seq));
+        }
+
+        let bt_key = (batch, seq_slots, page_counts);
+        if self.last_bt_state != Some(bt_key) {
+            let stride = self.step_params.block_table_stride;
+            for l in 0..self.n_sdsa {
+                for (bi, &(seq_slot, _)) in items.iter().enumerate() {
+                    let bt = &self.seq_states[seq_slot].block_tables[l];
+                    if !bt.is_empty() {
+                        let dst = self.step_params.block_tables
+                            + ((l * MAX_BATCH + bi) * stride * 4) as u64;
+                        self.rt.copy_htod_async(dst, bt, self.rt.compute_stream)?;
+                    }
+                }
+            }
+            self.last_bt_state = Some(bt_key);
+        }
+
+        let s_key = (batch, seq_slots);
+        if self.n_gdp > 0 && self.last_s_ptrs_state != Some(s_key) {
+            let n_u64 = self.n_gdp * MAX_BATCH;
+            let ptrs_base = self.s_ptrs_host.host_ptr() as *mut u64;
+            let layer_stride = self.s_state_layer_bytes + self.conv_state_layer_bytes;
+            unsafe {
+                std::ptr::write_bytes(ptrs_base, 0, n_u64 * 2);
+                for g in 0..self.n_gdp {
+                    for (bi, &(seq_slot, _)) in items.iter().enumerate() {
+                        let base =
+                            self.seq_states[seq_slot].s_state_buf + (g * layer_stride) as u64;
+                        *ptrs_base.add(g * MAX_BATCH + bi) = base;
+                        *ptrs_base.add(n_u64 + g * MAX_BATCH + bi) =
+                            base + self.s_state_layer_bytes as u64;
+                    }
+                }
+            }
+            self.rt.copy_htod_async_raw(
+                self.step_params.s_state_ptrs,
+                ptrs_base as *const c_void,
+                n_u64 * 8,
+                self.rt.compute_stream,
+            )?;
+            self.rt.copy_htod_async_raw(
+                self.step_params.conv_state_ptrs,
+                unsafe { ptrs_base.add(n_u64) as *const c_void },
+                n_u64 * 8,
+                self.rt.compute_stream,
+            )?;
+            self.last_s_ptrs_state = Some(s_key);
+        }
+
+        let max_ctx = self.m5_config.context_length.max(256);
+        let min_kv_bucket = self.m5_config.idx_top_k.min(max_ctx).max(256);
+        let kv_bucket = if max_kv_len <= min_kv_bucket {
+            min_kv_bucket
+        } else if max_kv_len.saturating_add(512) <= 16384 {
+            (max_kv_len.saturating_add(512).div_ceil(2048) * 2048).min(max_ctx)
+        } else {
+            max_kv_len
+                .saturating_add(512)
+                .next_power_of_two()
+                .min(max_ctx)
+        };
+        self.phase_profile.decode_setup_ns += t_setup.elapsed().as_nanos() as u64;
+
+        let mut captured_layers: Vec<CapturedLayerOutput> = Vec::new();
+        let mut used_host_bell = false;
+        let use_single_graph_bell = !self.all_on_card
+            && self.bell.is_some()
+            && total_t <= MAX_GRAPH_TOKENS
+            && total_t * top_k <= MAX_BELL_TASKS
+            && self.rt.info.is_sm120();
+        let use_stream_wait = total_t <= MAX_GRAPH_TOKENS
+            && !self.all_on_card
+            && self.rt.can_stream_mem_ops()
+            && self.bell.is_some();
+        let use_hybrid_split =
+            !use_single_graph_bell && total_t >= 2 && total_t * top_k <= 80 && use_stream_wait;
+        let use_vhead = !need_full_logits && self.head_proxy != 0 && total_t <= MAX_LOGITS_BATCH;
+        let ran_eager = tap.is_enabled() || self.profile_gpu_phases;
+
+        let _bell_active_guard = if use_single_graph_bell && !ran_eager {
+            self.bell.as_ref().map(|b| b.enter_active_window())
+        } else {
+            None
+        };
+        if ran_eager {
+            if tap.is_enabled() {
+                tap.clear();
+            }
+            captured_layers =
+                self.run_decode_eager(batch, tokens_per_seq, kv_bucket, record_gdp_replay, tap)?;
+            self.verify_logits_exact = true;
+        } else {
+            let key = GraphKey {
+                batch_size: batch,
+                tokens_per_seq,
+                kv_bucket,
+                all_on_card: self.all_on_card,
+                record_gdp_replay,
+                hybrid_cold_split: use_hybrid_split,
+                single_graph_bell: use_single_graph_bell,
+                use_vhead,
+            };
+            if !self.graphs.contains_key(&key) {
+                self.capture_decode_graph(key)?;
+            }
+            self.verify_logits_exact = !use_vhead;
+            let num_segs = self.graphs[&key].graph.len();
+            let mut seg_idx = 0usize;
+            let mut moe_i = 0usize;
+            let bell_done_seq_dev = self.bell_ctrl.dev_ptr() + 4;
+            let exp_lat = self.m5_config.expert_latent_length;
+            let num_tasks = total_t * top_k;
+            while seg_idx < num_segs {
+                let kind = self.graphs[&key].seg_kinds[seg_idx];
+                let t_gl = Instant::now();
+                self.graphs[&key]
+                    .graph
+                    .launch_segment(seg_idx, self.rt.compute_stream)?;
+                self.phase_profile.decode_graph_launch_ns += t_gl.elapsed().as_nanos() as u64;
+                match kind {
+                    SegmentKind::Normal => {
+                        seg_idx += 1;
+                    }
+                    SegmentKind::MoEHybridMetaEnd { moe_idx } => {
+                        let t_gl2 = Instant::now();
+                        self.rt.copy_dtoh_async_raw(
+                            self.prefill_eids_host.host_ptr() as *mut c_void,
+                            self.scratch.moe_expert_ids,
+                            num_tasks * 4,
+                            self.rt.compute_stream,
+                        )?;
+                        self.rt.copy_dtoh_async_raw(
+                            self.prefill_lat_host.host_ptr() as *mut c_void,
+                            self.scratch.moe_lat,
+                            total_t * exp_lat * 4,
+                            self.rt.compute_stream,
+                        )?;
+                        self.rt.record_event(self.meta_ev, self.rt.compute_stream)?;
+
+                        seg_idx += 1;
+                        self.graphs[&key]
+                            .graph
+                            .launch_segment(seg_idx, self.rt.compute_stream)?;
+                        self.phase_profile.decode_graph_launch_ns +=
+                            t_gl2.elapsed().as_nanos() as u64;
+
+                        let t_rs = Instant::now();
+                        self.rt.synchronize_event(self.meta_ev)?;
+                        self.phase_profile.decode_ring_sync_ns += t_rs.elapsed().as_nanos() as u64;
+
+                        if self.run_hybrid_verify_cold_after_meta(
+                            self.rt.compute_stream,
+                            moe_idx,
+                            total_t,
+                            enable_pdl,
+                        )? {
+                            used_host_bell = true;
+                        }
+
+                        seg_idx += 1;
+                        let t_gl3 = Instant::now();
+                        self.graphs[&key]
+                            .graph
+                            .launch_segment(seg_idx, self.rt.compute_stream)?;
+                        self.phase_profile.decode_graph_launch_ns +=
+                            t_gl3.elapsed().as_nanos() as u64;
+                        seg_idx += 1;
+                    }
+                    SegmentKind::MoEHybridOverlapEnd => {
+                        seg_idx += 1;
+                    }
+                    SegmentKind::MoERingEnd => {
+                        let t_gl2 = Instant::now();
+                        self.bell_seq = self.bell_seq.wrapping_add(1);
+                        let expected_seq = self.bell_seq;
+                        if use_stream_wait {
+                            let ev_idx = moe_i.min(self.ring_evs.len() - 1);
+                            self.rt
+                                .record_event(self.ring_evs[ev_idx], self.rt.compute_stream)?;
+                            moe_i += 1;
+
+                            seg_idx += 1;
+                            self.graphs[&key]
+                                .graph
+                                .launch_segment(seg_idx, self.rt.compute_stream)?;
+                            self.phase_profile.decode_graph_launch_ns +=
+                                t_gl2.elapsed().as_nanos() as u64;
+
+                            if let Some(ref bell) = self.bell {
+                                let db = bell.doorbell_seq();
+                                if (db.wrapping_sub(expected_seq) as i32) < 0 {
+                                    let t_rs = Instant::now();
+                                    self.rt.synchronize_event(self.ring_evs[ev_idx])?;
+                                    self.phase_profile.decode_ring_sync_ns +=
+                                        t_rs.elapsed().as_nanos() as u64;
+                                }
+                                let dn = bell.done_seq();
+                                if (dn.wrapping_sub(expected_seq) as i32) < 0 {
+                                    bell.wake_if_sleeping();
+                                }
+                            }
+
+                            let t_gl3 = Instant::now();
+                            self.rt.stream_wait_value32(
+                                self.rt.compute_stream,
+                                bell_done_seq_dev,
+                                expected_seq,
+                                CU_STREAM_WAIT_VALUE_EQ,
+                            )?;
+
+                            seg_idx += 1;
+                            self.graphs[&key]
+                                .graph
+                                .launch_segment(seg_idx, self.rt.compute_stream)?;
+                            self.phase_profile.decode_graph_launch_ns +=
+                                t_gl3.elapsed().as_nanos() as u64;
+                            seg_idx += 1;
+                        } else {
+                            self.rt.record_event(self.ring_ev, self.rt.compute_stream)?;
+                            seg_idx += 1;
+                            self.graphs[&key]
+                                .graph
+                                .launch_segment(seg_idx, self.rt.compute_stream)?;
+                            self.phase_profile.decode_graph_launch_ns +=
+                                t_gl2.elapsed().as_nanos() as u64;
+
+                            let t_rs = Instant::now();
+                            self.rt.synchronize_event(self.ring_ev)?;
+                            self.phase_profile.decode_ring_sync_ns +=
+                                t_rs.elapsed().as_nanos() as u64;
+                            let t_bw = Instant::now();
+                            if let Some(ref bell) = self.bell {
+                                bell.wake_if_sleeping();
+                                bell.wait_done(expected_seq);
+                            }
+                            self.phase_profile.decode_bell_wait_ns +=
+                                t_bw.elapsed().as_nanos() as u64;
+
+                            seg_idx += 1;
+                            let t_gl3 = Instant::now();
+                            self.graphs[&key]
+                                .graph
+                                .launch_segment(seg_idx, self.rt.compute_stream)?;
+                            self.phase_profile.decode_graph_launch_ns +=
+                                t_gl3.elapsed().as_nanos() as u64;
+                            seg_idx += 1;
+                        }
+                    }
+                    SegmentKind::MoEOverlapEnd => {
+                        seg_idx += 1;
+                    }
+                }
+            }
+        }
+
+        let t_dtoh = Instant::now();
+        if ran_eager {
+            self.aux.argmax_pmax_f32(
+                self.rt.compute_stream,
+                self.scratch.logits_f32,
+                self.scratch.argmax_idx,
+                self.scratch.argmax_val,
+                total_t as u32,
+                vocab as u32,
+                enable_pdl,
+            )?;
+        }
+        for (bi, &(seq_slot, _)) in items.iter().enumerate() {
+            let last_tok_idx = (bi + 1) * tokens_per_seq - 1;
+            let src_h = self.scratch.x_attn + (last_tok_idx * h * 4) as u64;
+            unsafe {
+                check_cu((self.rt.api.cu_memcpy_dtod_async)(
+                    self.seq_states[seq_slot].last_h_final,
+                    src_h,
+                    h * 4,
+                    self.rt.compute_stream,
+                ))?;
+            }
+            self.seq_states[seq_slot].has_last_h = true;
+            self.seq_states[seq_slot].pos += tokens_per_seq;
+            if record_gdp_replay {
+                self.verify_gdp_replay_slots[bi] = seq_slot;
+                self.verify_gdp_replay_lens[bi] = tokens_per_seq;
+            }
+        }
+        if record_gdp_replay {
+            self.verify_logits_rows = total_t;
+        }
+
+        let rb_base = self.decode_readback_host.host_ptr();
+        let rb_val_off = align_up(
+            MAX_LOGITS_BATCH.max(MAX_DRAFT_CHAIN_DEPTH * MAX_BATCH) * 4,
+            64,
+        );
+        let rb_topk_off = rb_val_off + align_up(MAX_LOGITS_BATCH * 4, 64);
+        self.rt.copy_dtoh_async_raw(
+            rb_base as *mut c_void,
+            self.scratch.argmax_idx,
+            total_t * 4,
+            self.rt.compute_stream,
+        )?;
+        self.rt.copy_dtoh_async_raw(
+            unsafe { rb_base.add(rb_val_off) as *mut c_void },
+            self.scratch.argmax_val,
+            total_t * 4,
+            self.rt.compute_stream,
+        )?;
+        if self.n_moe > 0 {
+            self.rt.copy_dtoh_async_raw(
+                unsafe { rb_base.add(rb_topk_off) as *mut c_void },
+                self.step_params.step_topk_ids,
+                self.n_moe * MAX_GRAPH_TOKENS * top_k * 4,
+                self.rt.compute_stream,
+            )?;
+        }
+        if used_host_bell {
+            let scalars_u32 = self.step_scalars_host.host_ptr() as *mut u32;
+            unsafe {
+                *scalars_u32.add(48) = self.bell_seq;
+            }
+            self.rt.copy_htod_async_raw(
+                self.step_params.seq_counter,
+                unsafe { scalars_u32.add(48) as *const c_void },
+                4,
+                self.rt.compute_stream,
+            )?;
+        }
+        self.rt
+            .record_event(self.decode_done_ev, self.rt.compute_stream)?;
+
+        let t_wait = Instant::now();
+        self.rt.synchronize_event(self.decode_done_ev)?;
+        self.host_pinned_in_use = false;
+        self.mtp_k0_pinned_in_use = false;
+        drop(_bell_active_guard);
+        self.phase_profile.decode_bell_wait_ns += t_wait.elapsed().as_nanos() as u64;
+        if use_single_graph_bell
+            && !ran_eager
+            && let Some(ref bell) = self.bell
+        {
+            self.bell_seq = bell.doorbell_seq();
+        }
+        if use_hybrid_split {
+            for b in 0..2 {
+                if self.prefill_bank_in_use[b] {
+                    for cidx in self.prefill_bank_pins[b].drain(..) {
+                        self.expert_store.unpin_chunk(cidx);
+                    }
+                    self.prefill_bank_in_use[b] = false;
+                }
+                self.prefill_bank_comp_in_use[b] = false;
+                self.bell_scatter_in_use[b] = false;
+            }
+            self.prefill_hot_meta_in_use = false;
+        }
+
+        let mut greedy_out = Vec::with_capacity(total_t);
+        let argmax_idx_ptr = rb_base as *const u32;
+        let argmax_val_ptr = unsafe { rb_base.add(rb_val_off) as *const f32 };
+        for ti in 0..total_t {
+            let tok = unsafe { *argmax_idx_ptr.add(ti) };
+            let val = unsafe { *argmax_val_ptr.add(ti) };
+            self.draft_vocab.observe_token(tok);
+            greedy_out.push((tok, val));
+        }
+
+        let mut outputs = Vec::new();
+        if need_full_logits {
+            let mut h_finals = vec![0.0f32; total_t * h];
+            let mut all_logits = vec![0.0f32; total_t * vocab];
+            unsafe {
+                check_cu((self.rt.api.cu_memcpy_dtoh)(
+                    h_finals.as_mut_ptr() as *mut c_void,
+                    self.scratch.x_attn,
+                    total_t * h * 4,
+                ))?;
+                check_cu((self.rt.api.cu_memcpy_dtoh)(
+                    all_logits.as_mut_ptr() as *mut c_void,
+                    self.scratch.logits_f32,
+                    total_t * vocab * 4,
+                ))?;
+            }
+            outputs.reserve(total_t);
+            for ti in 0..total_t {
+                let layers = if ti + 1 == total_t {
+                    std::mem::take(&mut captured_layers)
+                } else {
+                    Vec::new()
+                };
+                outputs.push(Mistral5ForwardOutput {
+                    logits: all_logits[ti * vocab..(ti + 1) * vocab].to_vec(),
+                    h_final: h_finals[ti * h..(ti + 1) * h].to_vec(),
+                    layers,
+                });
+            }
+        }
+
+        for &(seq_slot, _) in items {
+            self.capture_aligned_ckpt_if_boundary(seq_slot)?;
+        }
+        self.phase_profile.decode_post_dtoh_ns += t_dtoh.elapsed().as_nanos() as u64;
+
+        let t_promo = Instant::now();
+        if self.n_moe > 0 {
+            let raw_topk = unsafe {
+                std::slice::from_raw_parts(
+                    rb_base.add(rb_topk_off) as *const u32,
+                    self.n_moe * MAX_GRAPH_TOKENS * top_k,
+                )
+            };
+            let mut layer_experts = Vec::with_capacity(self.n_moe);
+            for m in 0..self.n_moe {
+                let base = m * MAX_GRAPH_TOKENS * top_k;
+                let mut v = Vec::with_capacity(total_t * top_k);
+                for &id in &raw_topk[base..base + total_t * top_k] {
+                    v.push(id as usize);
+                }
+                layer_experts.push(v);
+            }
+            if record_gdp_replay && tokens_per_seq > 1 {
+                self.pending_verify_routing = Some(PendingVerifyRouting::new(
+                    layer_experts,
+                    batch,
+                    tokens_per_seq,
+                    seq_slots,
+                ));
+            } else {
+                let inflight_ops: usize =
+                    self.in_flight_promotions.iter().map(|b| b.ops.len()).sum();
+                let cap = ExpertCacheBank::default_decode_promo_cap(total_t);
+                let promo_budget = cap.saturating_sub(inflight_ops);
+                let _ = self.expert_cache.record_step_async_tokens_with_phase(
+                    &layer_experts,
+                    total_t,
+                    promo_budget,
+                    CachePhase::Decode,
+                );
+                let queued = self.expert_cache.drain_pending_promotions();
+                self.schedule_async_promotions(queued)?;
+            }
+        }
+        self.phase_profile.decode_promo_ns += t_promo.elapsed().as_nanos() as u64;
+
+        Ok((outputs, greedy_out))
+    }
+
+    pub(super) fn run_decode_eager(
+        &mut self,
+        batch: usize,
+        tokens_per_seq: usize,
+        kv_bucket: usize,
+        record_gdp_replay: bool,
+        tap: &mut EagerDebugTap,
+    ) -> Result<Vec<CapturedLayerOutput>, ModelError> {
+        let total_t = batch * tokens_per_seq;
+        let stream = self.rt.compute_stream;
+        let enable_pdl = self.rt.info.is_sm120();
+        let h = self.m5_config.hidden_size;
+        let s_cnt = self.m5_config.residual_stream_count;
+        let top_k = self.m5_config.expert_used_count;
+        let exp_lat = self.m5_config.expert_latent_length;
+        let exp_ff = self.m5_config.expert_feed_forward_length;
+        let clamp = self.m5_config.activation_clamp as f32;
+
+        self.aux.replicate_embd_to_streams(
+            stream,
+            self.scratch.embd_bf16,
+            self.scratch.streams,
+            total_t as u32,
+            h as u32,
+            enable_pdl,
+        )?;
+
+        let sync_phases = self.profile_gpu_phases;
+        let mut captured_layers = Vec::with_capacity(self.blocks.len());
+        let n_blocks = self.blocks.len();
+        for b_idx in 0..n_blocks {
+            let block = self.blocks[b_idx];
+            self.emit_block_prefix_and_mixer_reads(stream, &block, total_t, enable_pdl)?;
+            let mut tap_rl: Option<Vec<f32>> = None;
+            let mut tap_tk: Option<Vec<u32>> = None;
+
+            match block {
+                BlockWeightPtrs::Gdp { spec, moe, .. }
+                | BlockWeightPtrs::Sdsa { spec, moe, .. } => {
+                    let is_sdsa = matches!(block, BlockWeightPtrs::Sdsa { .. });
+                    if let Some(m) = moe {
+                        let t_r = Instant::now();
+                        self.emit_moe_router_and_lat_down(
+                            stream,
+                            spec.layer_idx,
+                            &m,
+                            total_t,
+                            true,
+                            enable_pdl,
+                        )?;
+                        let dst_tk = self.step_params.step_topk_ids
+                            + (m.moe_idx * MAX_GRAPH_TOKENS * top_k * 4) as u64;
+                        unsafe {
+                            check_cu((self.rt.api.cu_memcpy_dtod_async)(
+                                dst_tk,
+                                self.scratch.moe_expert_ids,
+                                total_t * top_k * 4,
+                                stream,
+                            ))?;
+                        }
+                        if sync_phases {
+                            self.rt.blocking_sync_compute()?;
+                            self.phase_profile.decode_gpu_moe_router_ns +=
+                                t_r.elapsed().as_nanos() as u64;
+                        }
+                        if tap.is_enabled() {
+                            let mut rl = vec![0.0f32; self.expert_count];
+                            self.rt.copy_dtoh_sync(
+                                &mut rl,
+                                self.scratch.moe_router_logits
+                                    + ((total_t - 1) * self.expert_count * 4) as u64,
+                            )?;
+                            let mut tk = vec![0u32; top_k];
+                            self.rt.copy_dtoh_sync(
+                                &mut tk,
+                                self.scratch.moe_expert_ids + ((total_t - 1) * top_k * 4) as u64,
+                            )?;
+                            tap_rl = Some(rl);
+                            tap_tk = Some(tk);
+                        }
+
+                        if self.all_on_card {
+                            let t_mg = Instant::now();
+                            self.emit_moe_vram_grouped_gemv(
+                                stream, m.moe_idx, total_t, enable_pdl,
+                            )?;
+                            if sync_phases {
+                                self.rt.blocking_sync_compute()?;
+                                self.phase_profile.decode_gpu_moe_gpu_ns +=
+                                    t_mg.elapsed().as_nanos() as u64;
+                            }
+                            let t_mx = Instant::now();
+                            self.emit_mixer_and_optional_shexp(
+                                stream,
+                                &block,
+                                batch,
+                                tokens_per_seq,
+                                kv_bucket,
+                                record_gdp_replay,
+                                enable_pdl,
+                            )?;
+                            if sync_phases {
+                                self.rt.blocking_sync_compute()?;
+                                let d = t_mx.elapsed().as_nanos() as u64;
+                                if is_sdsa {
+                                    self.phase_profile.decode_gpu_sdsa_ns += d;
+                                } else {
+                                    self.phase_profile.decode_gpu_gdp_ns += d;
+                                }
+                            }
+                            let t_fin = Instant::now();
+                            self.emit_moe_finish_lat_and_write(
+                                stream, spec, &m, total_t, false, true, false, enable_pdl,
+                            )?;
+                            if sync_phases {
+                                self.rt.blocking_sync_compute()?;
+                                self.phase_profile.decode_gpu_moe_finish_ns +=
+                                    t_fin.elapsed().as_nanos() as u64;
+                            }
+                        } else {
+                            let exp_tab = self.step_params.expert_tables
+                                + (m.moe_idx * self.expert_count * 8) as u64;
+                            self.kernels.moe_ring(
+                                stream,
+                                MoeRingParams {
+                                    lat: self.scratch.moe_lat,
+                                    expert_ids: self.scratch.moe_expert_ids,
+                                    weights: self.scratch.moe_expert_weights,
+                                    expert_table: exp_tab,
+                                    ctrl_dev: self.bell_ctrl.dev_ptr(),
+                                    payload_dev: self.bell_payload.dev_ptr(),
+                                    task_cpu_slot: self.scratch.moe_task_cpu_slot,
+                                    seq_counter_dev: self.step_params.seq_counter,
+                                    batch: total_t as u32,
+                                    top_k: top_k as u32,
+                                    layer: m.moe_idx as u32,
+                                    latent_dim: exp_lat as u32,
+                                    hidden_dim: exp_ff as u32,
+                                    clamp,
+                                    ring_even_if_empty: true,
+                                    allow_multi_batch: total_t > 1,
+                                    dedup_cold: total_t >= 2,
+                                    enable_pdl,
+                                },
+                            )?;
+                            self.rt.record_event(self.ring_ev, stream)?;
+                            self.bell_seq = self.bell_seq.wrapping_add(1);
+                            let expected_seq = self.bell_seq;
+
+                            let t_mg = Instant::now();
+                            self.emit_moe_vram_grouped_gemv(
+                                stream, m.moe_idx, total_t, enable_pdl,
+                            )?;
+                            if sync_phases {
+                                self.rt.blocking_sync_compute()?;
+                                self.phase_profile.decode_gpu_moe_gpu_ns +=
+                                    t_mg.elapsed().as_nanos() as u64;
+                            }
+                            let t_mx = Instant::now();
+                            self.emit_mixer_and_optional_shexp(
+                                stream,
+                                &block,
+                                batch,
+                                tokens_per_seq,
+                                kv_bucket,
+                                record_gdp_replay,
+                                enable_pdl,
+                            )?;
+                            if sync_phases {
+                                self.rt.blocking_sync_compute()?;
+                                let d = t_mx.elapsed().as_nanos() as u64;
+                                if is_sdsa {
+                                    self.phase_profile.decode_gpu_sdsa_ns += d;
+                                } else {
+                                    self.phase_profile.decode_gpu_gdp_ns += d;
+                                }
+                            }
+
+                            let t_rs = Instant::now();
+                            self.rt.synchronize_event(self.ring_ev)?;
+                            self.phase_profile.decode_ring_sync_ns +=
+                                t_rs.elapsed().as_nanos() as u64;
+                            let t_bw = Instant::now();
+                            if let Some(ref bell) = self.bell {
+                                bell.wake_if_sleeping();
+                                bell.wait_done(expected_seq);
+                            }
+                            self.phase_profile.decode_bell_wait_ns +=
+                                t_bw.elapsed().as_nanos() as u64;
+
+                            let t_fin = Instant::now();
+                            self.emit_moe_finish_lat_and_write(
+                                stream, spec, &m, total_t, true, true, false, enable_pdl,
+                            )?;
+                            if sync_phases {
+                                self.rt.blocking_sync_compute()?;
+                                self.phase_profile.decode_gpu_moe_finish_ns +=
+                                    t_fin.elapsed().as_nanos() as u64;
+                            }
+                        }
+                        if tap.is_enabled() {
+                            tap.tap_if_enabled(
+                                self.rt,
+                                stream,
+                                TapRequest {
+                                    layer: b_idx,
+                                    label: "w_upd",
+                                    dtype: DType::F32,
+                                    shape: &[total_t, h],
+                                    ptr: self.scratch.w_upd,
+                                    byte_len: total_t * h * 4,
+                                },
+                            )?;
+                            tap.tap_if_enabled(
+                                self.rt,
+                                stream,
+                                TapRequest {
+                                    layer: b_idx,
+                                    label: "sh_out",
+                                    dtype: DType::F32,
+                                    shape: &[total_t, h],
+                                    ptr: self.scratch.sh_out,
+                                    byte_len: total_t * h * 4,
+                                },
+                            )?;
+                            tap.tap_if_enabled(
+                                self.rt,
+                                stream,
+                                TapRequest {
+                                    layer: b_idx,
+                                    label: "moe_lat_sum",
+                                    dtype: DType::F32,
+                                    shape: &[total_t, exp_lat],
+                                    ptr: self.scratch.moe_lat_sum,
+                                    byte_len: total_t * exp_lat * 4,
+                                },
+                            )?;
+                            tap.tap_if_enabled(
+                                self.rt,
+                                stream,
+                                TapRequest {
+                                    layer: b_idx,
+                                    label: "routed_out",
+                                    dtype: DType::F32,
+                                    shape: &[total_t, h],
+                                    ptr: self.scratch.routed_out,
+                                    byte_len: total_t * h * 4,
+                                },
+                            )?;
+                        }
+                    } else {
+                        let t_mx = Instant::now();
+                        self.emit_mixer_and_optional_shexp(
+                            stream,
+                            &block,
+                            batch,
+                            tokens_per_seq,
+                            kv_bucket,
+                            record_gdp_replay,
+                            enable_pdl,
+                        )?;
+                        if sync_phases {
+                            self.rt.blocking_sync_compute()?;
+                            let d = t_mx.elapsed().as_nanos() as u64;
+                            if is_sdsa {
+                                self.phase_profile.decode_gpu_sdsa_ns += d;
+                            } else {
+                                self.phase_profile.decode_gpu_gdp_ns += d;
+                            }
+                        }
+                    }
+                }
+                BlockWeightPtrs::Mlp { .. } => {
+                    let t_mlp = Instant::now();
+                    self.emit_mixer_and_optional_shexp(
+                        stream,
+                        &block,
+                        batch,
+                        tokens_per_seq,
+                        kv_bucket,
+                        record_gdp_replay,
+                        enable_pdl,
+                    )?;
+                    if sync_phases {
+                        self.rt.blocking_sync_compute()?;
+                        self.phase_profile.decode_gpu_mlp_ns += t_mlp.elapsed().as_nanos() as u64;
+                    }
+                }
+            }
+
+            if tap.is_enabled() {
+                let last_stream_ptr = self.scratch.streams + ((total_t - 1) * s_cnt * h * 4) as u64;
+                tap.tap_if_enabled(
+                    self.rt,
+                    stream,
+                    TapRequest {
+                        layer: b_idx,
+                        label: "streams",
+                        dtype: DType::F32,
+                        shape: &[s_cnt, h],
+                        ptr: last_stream_ptr,
+                        byte_len: s_cnt * h * 4,
+                    },
+                )?;
+                let mut hs = vec![0.0f32; s_cnt * h];
+                self.rt.copy_dtoh_sync(&mut hs, last_stream_ptr)?;
+                captured_layers.push(CapturedLayerOutput {
+                    layer_idx: b_idx as u32,
+                    hidden_state: hs,
+                    router_logits: tap_rl,
+                    topk_ids: tap_tk,
+                });
+            }
+        }
+
+        let t_lm = Instant::now();
+        self.emit_readout_and_logits(
+            stream,
+            total_t,
+            self.scratch.x_attn,
+            self.scratch.logits_f32,
+            enable_pdl,
+        )?;
+        if record_gdp_replay {
+            for bi in 0..batch {
+                let dst_h = self.scratch.verify_h_finals + (bi * MAX_VERIFY_REPLAY * h * 4) as u64;
+                let src_h = self.scratch.x_attn + (bi * tokens_per_seq * h * 4) as u64;
+                unsafe {
+                    check_cu((self.rt.api.cu_memcpy_dtod_async)(
+                        dst_h,
+                        src_h,
+                        tokens_per_seq * h * 4,
+                        stream,
+                    ))?;
+                }
+            }
+        }
+        if sync_phases {
+            self.rt.blocking_sync_compute()?;
+            self.phase_profile.decode_gpu_lm_head_ns += t_lm.elapsed().as_nanos() as u64;
+        }
+        Ok(captured_layers)
+    }
+
+    pub fn can_verify_greedy_in_place(&self, seq_slot: usize, token_count: usize) -> bool {
+        if seq_slot >= MAX_BATCH || token_count == 0 || token_count > MAX_LOGITS_BATCH {
+            return false;
+        }
+        let max_chunk = if self.m5_config.hidden_size >= 1024 {
+            MAX_PROMPT_CHUNK
+        } else {
+            16
+        };
+        if token_count > max_chunk {
+            return false;
+        }
+        let start_pos = self.seq_states[seq_slot].pos;
+        let end_pos = start_pos + token_count;
+        let page_toks = self.kv_layout.tokens_per_page;
+        let last_boundary = (end_pos / page_toks) * page_toks;
+        !(last_boundary > start_pos && last_boundary < end_pos)
+    }
+
+    pub fn read_logits_row(&self, row: usize) -> Result<Vec<f32>, ModelError> {
+        if row >= MAX_LOGITS_BATCH {
+            return Err(ModelError::InvalidConfig(format!(
+                "logits row {row} exceeds max batch {MAX_LOGITS_BATCH}"
+            )));
+        }
+        self.rt.bind_current_thread()?;
+        let vocab = self.m5_config.vocab_size;
+        let h = self.m5_config.hidden_size;
+        let src = self.scratch.logits_f32 + (row * vocab * 4) as u64;
+        if !self.verify_logits_exact {
+            self.linear_mxfp8(
+                self.rt.compute_stream,
+                self.scratch.x_attn + (row * h * 4) as u64,
+                self.output_weight,
+                src,
+                1,
+                self.rt.info.is_sm120(),
+            )?;
+        }
+        let mut out = vec![0.0f32; vocab];
+        self.rt.copy_dtoh_sync(&mut out, src)?;
+        Ok(out)
+    }
+
+    pub fn try_read_verify_logits_row(&self, row: usize) -> Result<Option<Vec<f32>>, ModelError> {
+        if row >= self.verify_logits_rows || row >= MAX_LOGITS_BATCH {
+            return Ok(None);
+        }
+        self.read_logits_row(row).map(Some)
+    }
+
+    pub fn read_verify_logits_row(&self, row: usize) -> Result<Vec<f32>, ModelError> {
+        if row >= self.verify_logits_rows || row >= MAX_LOGITS_BATCH {
+            return Err(ModelError::InvalidConfig(format!(
+                "verify logits row {row} out of valid range {}",
+                self.verify_logits_rows
+            )));
+        }
+        self.read_logits_row(row)
+    }
+
+    pub(super) fn verify_replay_bi(&self, seq_slot: usize) -> Option<(usize, usize)> {
+        if seq_slot >= MAX_BATCH {
+            return None;
+        }
+        for bi in 0..MAX_BATCH {
+            if self.verify_gdp_replay_lens[bi] > 0 && self.verify_gdp_replay_slots[bi] == seq_slot {
+                return Some((bi, self.verify_gdp_replay_lens[bi]));
+            }
+        }
+        None
+    }
+
+    pub fn set_seq_last_h_from_verify(
+        &mut self,
+        seq_slot: usize,
+        idx: usize,
+    ) -> Result<bool, ModelError> {
+        let Some((bi, replay_len)) = self.verify_replay_bi(seq_slot) else {
+            return Ok(false);
+        };
+        if idx >= replay_len {
+            return Ok(false);
+        }
+        self.rt.bind_current_thread()?;
+        let h = self.m5_config.hidden_size;
+        let src = self.scratch.verify_h_finals + ((bi * MAX_VERIFY_REPLAY + idx) * h * 4) as u64;
+        unsafe {
+            check_cu((self.rt.api.cu_memcpy_dtod_async)(
+                self.seq_states[seq_slot].last_h_final,
+                src,
+                h * 4,
+                self.rt.compute_stream,
+            ))?;
+        }
+        self.seq_states[seq_slot].has_last_h = true;
+        Ok(true)
+    }
+
+    pub fn replay_gdp_only(
+        &mut self,
+        seq_slot: usize,
+        src_gdp_buf: CuDevicePtr,
+        snap_pos: usize,
+        accepted_count: usize,
+    ) -> Result<bool, ModelError> {
+        let Some((bi, replay_len)) = self.verify_replay_bi(seq_slot) else {
+            return Ok(false);
+        };
+        if accepted_count == 0 || accepted_count > replay_len || accepted_count > 4 {
+            return Ok(false);
+        }
+        self.rt.bind_current_thread()?;
+        let stream = self.rt.compute_stream;
+        let enable_pdl = self.rt.info.is_sm120();
+
+        if self.ckpt_bytes > 0 {
+            unsafe {
+                check_cu((self.rt.api.cu_memcpy_dtod_async)(
+                    self.seq_states[seq_slot].s_state_buf,
+                    src_gdp_buf,
+                    self.ckpt_bytes,
+                    stream,
+                ))?;
+            }
+        }
+
+        let target_pos = snap_pos + accepted_count;
+        let seq = &mut self.seq_states[seq_slot];
+        seq.pos = target_pos;
+        if let Some((p, _)) = seq.aligned_ckpt
+            && p > target_pos
+        {
+            seq.aligned_ckpt = None;
+        }
+        let needed_pages = target_pos.div_ceil(self.kv_layout.tokens_per_page);
+        let mut freed_any = false;
+        for l in 0..self.n_sdsa {
+            while seq.page_handles[l].len() > needed_pages {
+                if let Some(h) = seq.page_handles[l].pop() {
+                    let _ = self.kv_allocator.free_page(h);
+                    freed_any = true;
+                }
+                seq.block_tables[l].pop();
+            }
+        }
+        if freed_any {
+            self.kv_allocator.reclaim_empty_superblocks(&mut self.arena);
+            let _ = self.maybe_lend_free_sbs_to_experts();
+            self.last_bt_state = None;
+        }
+
+        if self.n_gdp > 0 {
+            let rkey = (seq_slot, bi, replay_len, accepted_count);
+            if !self.replay_graphs.contains_key(&rkey) {
+                self.rt.blocking_sync_compute()?;
+                let layer_stride = self.s_state_layer_bytes + self.conv_state_layer_bytes;
+                let s_base = self.seq_states[seq_slot].s_state_buf;
+                let conv_cols = self.m5_config.gdp_conv_cols();
+                let z_dim = self.m5_config.gdp_z_dim();
+                let proj_stride = conv_cols + z_dim;
+                let ab_stride =
+                    self.m5_config.gdp_head_count * (1 + self.m5_config.gdp_householder_count);
+                let mut seg_graph = SegmentedCudaGraph::new();
+                seg_graph.capture_segment(self.rt, stream, |cap_stream| {
+                    for block in &self.blocks {
+                        if let BlockWeightPtrs::Gdp {
+                            gdp_idx,
+                            gdp_conv,
+                            gdp_a_log,
+                            gdp_dt_bias,
+                            ..
+                        } = *block
+                        {
+                            let s_ptr = s_base + (gdp_idx * layer_stride) as u64;
+                            let conv_ptr = s_ptr + self.s_state_layer_bytes as u64;
+                            let saved_proj = self.scratch.verify_gdp_proj
+                                + ((gdp_idx * MAX_BATCH * MAX_VERIFY_REPLAY + bi * replay_len)
+                                    * proj_stride
+                                    * 4) as u64;
+                            let saved_ab = self.scratch.verify_gdp_ab
+                                + ((gdp_idx * MAX_BATCH * MAX_VERIFY_REPLAY + bi * replay_len)
+                                    * ab_stride
+                                    * 4) as u64;
+                            self.kernels.gdp_conv_prep(
+                                cap_stream,
+                                GdpConvPrepParams {
+                                    proj: saved_proj,
+                                    conv_w: gdp_conv,
+                                    conv_state: conv_ptr,
+                                    conv_state_ptrs: 0,
+                                    y_out: self.scratch.gdp_conv_y,
+                                    batch: 1,
+                                    tokens_per_seq: accepted_count as u32,
+                                    conv_cols: conv_cols as u32,
+                                    proj_stride: proj_stride as u32,
+                                    enable_pdl,
+                                },
+                            )?;
+                            self.kernels.gdp_scan(
+                                cap_stream,
+                                GdpScanParams {
+                                    conv_y: self.scratch.gdp_conv_y,
+                                    ab: saved_ab,
+                                    a_log: gdp_a_log,
+                                    dt_bias: gdp_dt_bias,
+                                    s_state: s_ptr,
+                                    s_state_ptrs: 0,
+                                    out: self.scratch.gdp_o,
+                                    batch: 1,
+                                    tokens_per_seq: accepted_count as u32,
+                                    n_heads: self.m5_config.gdp_head_count as u32,
+                                    qk_dim: self.m5_config.gdp_key_dim as u32,
+                                    v_dim: self.m5_config.gdp_value_dim as u32,
+                                    num_householder: self.m5_config.gdp_householder_count as u32,
+                                    conv_cols: conv_cols as u32,
+                                    ab_stride: ab_stride as u32,
+                                    enable_pdl,
+                                },
+                            )?;
+                        }
+                    }
+                    Ok(())
+                })?;
+                self.replay_graphs.insert(rkey, seg_graph);
+            }
+            self.replay_graphs[&rkey].launch_segment(0, stream)?;
+        }
+
+        let h = self.m5_config.hidden_size;
+        let src_h = self.scratch.verify_h_finals
+            + ((bi * MAX_VERIFY_REPLAY + (accepted_count - 1)) * h * 4) as u64;
+        unsafe {
+            check_cu((self.rt.api.cu_memcpy_dtod_async)(
+                self.seq_states[seq_slot].last_h_final,
+                src_h,
+                h * 4,
+                stream,
+            ))?;
+        }
+        self.seq_states[seq_slot].has_last_h = true;
+        self.capture_aligned_ckpt_if_boundary(seq_slot)?;
+        self.resolve_pending_verify_slot(seq_slot, accepted_count)?;
+        Ok(true)
+    }
+
+    pub fn verify_backup_ptr(&self) -> CuDevicePtr {
+        self.verify_backup_s_state[0]
+    }
+
+    pub fn verify_backup_ptr_for(&self, seq_slot: usize) -> CuDevicePtr {
+        self.verify_backup_s_state[seq_slot.min(MAX_BATCH - 1)]
+    }
+}

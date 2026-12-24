@@ -1,0 +1,17 @@
+[package]
+name = "caldera-core"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+caldera-codec.workspace = true
+caldera-cpu.workspace = true
+caldera-cuda.workspace = true
+caldera-formats.workspace = true
+caldera-hal.workspace = true
+caldera-io.workspace = true
+caldera-kv.workspace = true
+caldera-models.workspace = true
+serde.workspace = true
+thiserror.workspace = true

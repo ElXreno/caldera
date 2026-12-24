@@ -1,0 +1,2711 @@
+pub mod bell;
+mod kernels;
+mod wait;
+
+use caldera_hal::{CpuTopology, DType, futex_wake_all, pin_current_thread};
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use thiserror::Error;
+
+pub use bell::{
+    BELL_FLAG_ALLOW_MULTI_BATCH, BELL_FLAG_DOWN_COLMAJOR, BELL_FLAG_SHARED_EXPERT,
+    BELL_STATUS_BYPASSED_GPU, BELL_STATUS_ERROR, BELL_STATUS_EXECUTED_CPU, BELL_STATUS_PENDING,
+    BellControlBlock, BellDispatchSummary, BellExpertTask, BellStats, BellTimingStats,
+    CallbackExpertSource, ExpertWeightSource, ExpertWeights, MAX_BELL_TASKS, MappedBellRegion,
+    MoeBell, OwnedBellRegion, PinnedChunkPtr,
+};
+pub use kernels::{
+    MISTRAL5_EXPERT_BLOB_BYTES, MISTRAL5_EXPERT_DOWN_BYTES, MISTRAL5_EXPERT_UP_BYTES,
+    MISTRAL5_MOE_CLAMP, MISTRAL5_MOE_HIDDEN_DIM, MISTRAL5_MOE_LATENT_DIM, MXFP4_BLOCK_BYTES,
+    MXFP4_BLOCK_ELEMS, MXFP4_SPARSE_DOWN_MAX_DIM, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMS, bf16_dot,
+    bf16_dot_scalar, bf16_to_f32, e8m0_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, has_avxvnni,
+    matvec_bf16_scalar, matvec_mxfp4_scalar, matvec_q8_0_scalar, mxfp4_dot, mxfp4_dot_avx2,
+    mxfp4_dot_avxvnni, mxfp4_dot_scalar, mxfp4_moe_expert_blob_colmajor_f32,
+    mxfp4_moe_expert_blob_f32, mxfp4_moe_expert_colmajor_batch_f32, mxfp4_moe_expert_colmajor_f32,
+    mxfp4_moe_expert_f32, mxfp4_moe_expert_f32_scalar, mxfp4_permute_down_colmajor,
+    mxfp4_permute_down_colmajor_into, mxfp4_sparse_down_fits, mxfp4_unpermute_down_rowmajor,
+    q8_0_dot, q8_0_dot_avx2, q8_0_dot_avxvnni, q8_0_dot_scalar, relu2_clamped,
+};
+pub use wait::{
+    MAX_UMWAIT_US, UMWAIT_CTRL_C02, WaitOutcome, has_waitpkg, rdtsc, tsc_ticks_per_us,
+    wait_until_ne_umwait_futex,
+};
+
+#[derive(Debug, Error)]
+pub enum CpuError {
+    #[error("invalid matvec dimensions: {0}")]
+    InvalidDimensions(String),
+}
+
+pub struct MatvecJob<'a> {
+    pub weights: &'a [u8],
+    pub x: &'a [f32],
+    pub out: &'a mut [f32],
+    pub rows: usize,
+    pub cols: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolStats {
+    pub dispatches: u64,
+    pub umwait_wakes: u64,
+    pub futex_sleeps: u64,
+    pub sleeping_workers: usize,
+}
+
+#[derive(Clone, Copy)]
+enum KernelKind {
+    MxFp4,
+    Q8_0,
+    Bf16,
+}
+
+#[derive(Clone, Copy)]
+struct RawJob {
+    weights_ptr: *const u8,
+    x_ptr: *const f32,
+    out_ptr: *mut f32,
+    row_bytes: usize,
+    rows: usize,
+    cols: usize,
+    row_offset: usize,
+}
+
+unsafe impl Send for RawJob {}
+unsafe impl Sync for RawJob {}
+
+struct ActiveBatch {
+    kind: KernelKind,
+    jobs: Vec<RawJob>,
+    total_rows: usize,
+    chunk_rows: usize,
+}
+
+unsafe impl Send for ActiveBatch {}
+unsafe impl Sync for ActiveBatch {}
+
+struct SharedPoolState {
+    epoch: AtomicU32,
+    done_epoch: AtomicU32,
+    ready_workers: AtomicU32,
+    pending_workers: AtomicU32,
+    sleeping_workers: AtomicU32,
+    caller_sleeping: AtomicU32,
+    stop: AtomicBool,
+    next_row: AtomicUsize,
+    dispatches: AtomicU64,
+    umwait_wakes: AtomicU64,
+    futex_sleeps: AtomicU64,
+    umwait_budget_us: u64,
+    umwait_max_tsc: Option<u32>,
+    worker_tids: Vec<AtomicI32>,
+    task: UnsafeCell<Option<ActiveBatch>>,
+}
+
+unsafe impl Send for SharedPoolState {}
+unsafe impl Sync for SharedPoolState {}
+
+pub const fn should_run_on_cpu(batch_per_expert: usize, dtype: DType) -> bool {
+    batch_per_expert == 1 && matches!(dtype, DType::MxFp4 | DType::Q8_0 | DType::Bf16)
+}
+
+fn current_tid() -> i32 {
+    unsafe { libc::syscall(libc::SYS_gettid) as i32 }
+}
+
+fn run_batch_worker(st: &SharedPoolState) {
+    let task_opt = unsafe { &*st.task.get() };
+    let Some(batch) = task_opt.as_ref() else {
+        return;
+    };
+    let total = batch.total_rows;
+    let chunk = batch.chunk_rows;
+    loop {
+        let start = st.next_row.fetch_add(chunk, Ordering::Relaxed);
+        if start >= total {
+            break;
+        }
+        let end = (start + chunk).min(total);
+        let mut job_idx = batch
+            .jobs
+            .partition_point(|j| j.row_offset + j.rows <= start);
+        let mut g = start;
+        while g < end && job_idx < batch.jobs.len() {
+            let job = &batch.jobs[job_idx];
+            let local_start = g - job.row_offset;
+            let local_end = (end - job.row_offset).min(job.rows);
+            let x = unsafe { std::slice::from_raw_parts(job.x_ptr, job.cols) };
+            for r in local_start..local_end {
+                let w = unsafe {
+                    std::slice::from_raw_parts(
+                        job.weights_ptr.add(r * job.row_bytes),
+                        job.row_bytes,
+                    )
+                };
+                let val = match batch.kind {
+                    KernelKind::MxFp4 => mxfp4_dot(w, x),
+                    KernelKind::Q8_0 => q8_0_dot(w, x),
+                    KernelKind::Bf16 => bf16_dot(w, x),
+                };
+                unsafe {
+                    *job.out_ptr.add(r) = val;
+                }
+            }
+            g = job.row_offset + local_end;
+            job_idx += 1;
+        }
+    }
+}
+
+pub struct CpuExpertPool {
+    cores: Vec<usize>,
+    state: Arc<SharedPoolState>,
+    dispatch_lock: Mutex<()>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl CpuExpertPool {
+    pub fn from_topology(topo: &CpuTopology) -> Self {
+        let cores = topo.moe_worker_cores();
+        Self::with_cores(cores, MAX_UMWAIT_US, topo.umwait_max_time)
+    }
+
+    pub fn with_cores(
+        cores: Vec<usize>,
+        umwait_budget_us: u64,
+        umwait_max_tsc: Option<u32>,
+    ) -> Self {
+        let n = cores.len();
+        let mut worker_tids = Vec::with_capacity(n);
+        for _ in 0..n {
+            worker_tids.push(AtomicI32::new(0));
+        }
+        let state = Arc::new(SharedPoolState {
+            epoch: AtomicU32::new(0),
+            done_epoch: AtomicU32::new(0),
+            ready_workers: AtomicU32::new(0),
+            pending_workers: AtomicU32::new(0),
+            sleeping_workers: AtomicU32::new(0),
+            caller_sleeping: AtomicU32::new(0),
+            stop: AtomicBool::new(false),
+            next_row: AtomicUsize::new(0),
+            dispatches: AtomicU64::new(0),
+            umwait_wakes: AtomicU64::new(0),
+            futex_sleeps: AtomicU64::new(0),
+            umwait_budget_us: umwait_budget_us.min(MAX_UMWAIT_US),
+            umwait_max_tsc,
+            worker_tids,
+            task: UnsafeCell::new(None),
+        });
+        let mut workers = Vec::with_capacity(n);
+        for (idx, &core_id) in cores.iter().enumerate() {
+            let st = Arc::clone(&state);
+            workers.push(thread::spawn(move || {
+                let _ = pin_current_thread(&[core_id]);
+                st.worker_tids[idx].store(current_tid(), Ordering::Release);
+                if st.ready_workers.fetch_add(1, Ordering::AcqRel) + 1 == n as u32 {
+                    futex_wake_all(&st.ready_workers);
+                }
+                let mut seen = 0u32;
+                loop {
+                    let outcome = wait_until_ne_umwait_futex(
+                        &st.epoch,
+                        seen,
+                        Some(&st.sleeping_workers),
+                        st.umwait_budget_us,
+                        st.umwait_max_tsc,
+                    );
+                    match outcome {
+                        WaitOutcome::Umwait => {
+                            st.umwait_wakes.fetch_add(1, Ordering::Relaxed);
+                        }
+                        WaitOutcome::Futex => {
+                            st.futex_sleeps.fetch_add(1, Ordering::Relaxed);
+                        }
+                        WaitOutcome::Immediate => {}
+                    }
+                    if st.stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    seen = st.epoch.load(Ordering::Acquire);
+                    run_batch_worker(&st);
+                    if st.pending_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        st.done_epoch.store(seen, Ordering::SeqCst);
+                        if st.caller_sleeping.load(Ordering::SeqCst) > 0 {
+                            futex_wake_all(&st.done_epoch);
+                        }
+                    }
+                }
+            }));
+        }
+        loop {
+            let ready = state.ready_workers.load(Ordering::Acquire);
+            if ready >= n as u32 {
+                break;
+            }
+            caldera_hal::futex_wait(&state.ready_workers, ready);
+        }
+        Self {
+            cores,
+            state,
+            dispatch_lock: Mutex::new(()),
+            workers,
+        }
+    }
+
+    pub fn worker_count(&self) -> usize {
+        self.cores.len()
+    }
+
+    pub fn cores(&self) -> &[usize] {
+        &self.cores
+    }
+
+    pub fn worker_tids(&self) -> Vec<i32> {
+        self.state
+            .worker_tids
+            .iter()
+            .map(|t| t.load(Ordering::Acquire))
+            .collect()
+    }
+
+    pub fn sleeping_workers(&self) -> usize {
+        self.state.sleeping_workers.load(Ordering::Acquire) as usize
+    }
+
+    pub fn stats(&self) -> PoolStats {
+        PoolStats {
+            dispatches: self.state.dispatches.load(Ordering::Relaxed),
+            umwait_wakes: self.state.umwait_wakes.load(Ordering::Relaxed),
+            futex_sleeps: self.state.futex_sleeps.load(Ordering::Relaxed),
+            sleeping_workers: self.sleeping_workers(),
+        }
+    }
+
+    pub fn matvec_mxfp4(
+        &self,
+        weights: &[u8],
+        x: &[f32],
+        out: &mut [f32],
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), CpuError> {
+        let mut jobs = [MatvecJob {
+            weights,
+            x,
+            out,
+            rows,
+            cols,
+        }];
+        self.matvec_mxfp4_batch(&mut jobs)
+    }
+
+    pub fn matvec_q8_0(
+        &self,
+        weights: &[u8],
+        x: &[f32],
+        out: &mut [f32],
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), CpuError> {
+        let mut jobs = [MatvecJob {
+            weights,
+            x,
+            out,
+            rows,
+            cols,
+        }];
+        self.matvec_q8_0_batch(&mut jobs)
+    }
+
+    pub fn matvec_bf16(
+        &self,
+        weights: &[u8],
+        x: &[f32],
+        out: &mut [f32],
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), CpuError> {
+        let mut jobs = [MatvecJob {
+            weights,
+            x,
+            out,
+            rows,
+            cols,
+        }];
+        self.matvec_bf16_batch(&mut jobs)
+    }
+
+    pub fn matvec_mxfp4_batch(&self, jobs: &mut [MatvecJob<'_>]) -> Result<(), CpuError> {
+        self.dispatch_batch(KernelKind::MxFp4, jobs)
+    }
+
+    pub fn matvec_q8_0_batch(&self, jobs: &mut [MatvecJob<'_>]) -> Result<(), CpuError> {
+        self.dispatch_batch(KernelKind::Q8_0, jobs)
+    }
+
+    pub fn matvec_bf16_batch(&self, jobs: &mut [MatvecJob<'_>]) -> Result<(), CpuError> {
+        self.dispatch_batch(KernelKind::Bf16, jobs)
+    }
+
+    fn dispatch_batch(&self, kind: KernelKind, jobs: &mut [MatvecJob<'_>]) -> Result<(), CpuError> {
+        let mut raw_jobs = Vec::with_capacity(jobs.len());
+        let mut total_rows = 0usize;
+        for job in jobs.iter_mut() {
+            let row_bytes = match kind {
+                KernelKind::MxFp4 => {
+                    if !job.cols.is_multiple_of(MXFP4_BLOCK_ELEMS) {
+                        return Err(CpuError::InvalidDimensions(format!(
+                            "mxfp4 cols {} must be a multiple of {}",
+                            job.cols, MXFP4_BLOCK_ELEMS
+                        )));
+                    }
+                    (job.cols / MXFP4_BLOCK_ELEMS) * MXFP4_BLOCK_BYTES
+                }
+                KernelKind::Q8_0 => {
+                    if !job.cols.is_multiple_of(Q8_0_BLOCK_ELEMS) {
+                        return Err(CpuError::InvalidDimensions(format!(
+                            "q8_0 cols {} must be a multiple of {}",
+                            job.cols, Q8_0_BLOCK_ELEMS
+                        )));
+                    }
+                    (job.cols / Q8_0_BLOCK_ELEMS) * Q8_0_BLOCK_BYTES
+                }
+                KernelKind::Bf16 => job.cols.checked_mul(2).ok_or_else(|| {
+                    CpuError::InvalidDimensions("bf16 row bytes overflow".to_string())
+                })?,
+            };
+            let expected_weights = job.rows.checked_mul(row_bytes).ok_or_else(|| {
+                CpuError::InvalidDimensions("weight matrix size overflow".to_string())
+            })?;
+            if job.x.len() != job.cols
+                || job.out.len() != job.rows
+                || job.weights.len() != expected_weights
+            {
+                return Err(CpuError::InvalidDimensions(format!(
+                    "shape mismatch: rows={} cols={} weights={} (expected {}) x={} out={}",
+                    job.rows,
+                    job.cols,
+                    job.weights.len(),
+                    expected_weights,
+                    job.x.len(),
+                    job.out.len()
+                )));
+            }
+            if job.rows > 0 {
+                raw_jobs.push(RawJob {
+                    weights_ptr: job.weights.as_ptr(),
+                    x_ptr: job.x.as_ptr(),
+                    out_ptr: job.out.as_mut_ptr(),
+                    row_bytes,
+                    rows: job.rows,
+                    cols: job.cols,
+                    row_offset: total_rows,
+                });
+                total_rows += job.rows;
+            }
+        }
+        if total_rows == 0 {
+            return Ok(());
+        }
+
+        let _guard = self.dispatch_lock.lock().unwrap();
+        let n_workers = self.workers.len();
+        if n_workers == 0 {
+            let batch = ActiveBatch {
+                kind,
+                jobs: raw_jobs,
+                total_rows,
+                chunk_rows: total_rows,
+            };
+            unsafe {
+                *self.state.task.get() = Some(batch);
+            }
+            self.state.next_row.store(0, Ordering::Relaxed);
+            run_batch_worker(&self.state);
+            unsafe {
+                *self.state.task.get() = None;
+            }
+            self.state.dispatches.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+
+        let chunk_rows = (total_rows / (n_workers * 4)).clamp(1, 32);
+        let batch = ActiveBatch {
+            kind,
+            jobs: raw_jobs,
+            total_rows,
+            chunk_rows,
+        };
+        unsafe {
+            *self.state.task.get() = Some(batch);
+        }
+        self.state.next_row.store(0, Ordering::Relaxed);
+        self.state
+            .pending_workers
+            .store(n_workers as u32, Ordering::Release);
+        let prev_epoch = self.state.epoch.load(Ordering::Relaxed);
+        let target_epoch = prev_epoch.wrapping_add(1);
+        self.state.epoch.store(target_epoch, Ordering::SeqCst);
+        if self.state.sleeping_workers.load(Ordering::SeqCst) > 0 {
+            futex_wake_all(&self.state.epoch);
+        }
+
+        while self.state.done_epoch.load(Ordering::Acquire) != target_epoch {
+            wait_until_ne_umwait_futex(
+                &self.state.done_epoch,
+                prev_epoch,
+                Some(&self.state.caller_sleeping),
+                self.state.umwait_budget_us,
+                self.state.umwait_max_tsc,
+            );
+        }
+
+        unsafe {
+            *self.state.task.get() = None;
+        }
+        self.state.dispatches.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+impl Drop for CpuExpertPool {
+    fn drop(&mut self) {
+        self.state.stop.store(true, Ordering::SeqCst);
+        self.state.epoch.fetch_add(1, Ordering::SeqCst);
+        futex_wake_all(&self.state.epoch);
+        for w in self.workers.drain(..) {
+            let _ = w.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use caldera_hal::HardwareCaps;
+    use std::fs;
+    use std::time::Duration;
+
+    fn make_mxfp4_matrix(rows: usize, cols: usize, seed: usize) -> Vec<u8> {
+        let blocks_per_row = cols / MXFP4_BLOCK_ELEMS;
+        let row_bytes = blocks_per_row * MXFP4_BLOCK_BYTES;
+        let mut weights = vec![0u8; rows * row_bytes];
+        for r in 0..rows {
+            for b in 0..blocks_per_row {
+                let base = r * row_bytes + b * MXFP4_BLOCK_BYTES;
+                weights[base] = 123 + ((r * 3 + b + seed) % 7) as u8;
+                for i in 0..16 {
+                    let lo = ((r * 11 + b * 13 + i * 7 + seed) & 0x0f) as u8;
+                    let hi = ((r * 5 + b * 17 + i * 3 + seed) & 0x0f) as u8;
+                    weights[base + 1 + i] = lo | (hi << 4);
+                }
+            }
+        }
+        weights
+    }
+
+    fn make_q8_0_matrix(rows: usize, cols: usize, seed: usize) -> Vec<u8> {
+        let blocks_per_row = cols / Q8_0_BLOCK_ELEMS;
+        let row_bytes = blocks_per_row * Q8_0_BLOCK_BYTES;
+        let mut weights = vec![0u8; rows * row_bytes];
+        for r in 0..rows {
+            for b in 0..blocks_per_row {
+                let base = r * row_bytes + b * Q8_0_BLOCK_BYTES;
+                let scale = 0.015 * (1.0 + ((r + b + seed) % 9) as f32 * 0.25);
+                let d_bits = f32_to_f16(scale).to_le_bytes();
+                weights[base] = d_bits[0];
+                weights[base + 1] = d_bits[1];
+                for i in 0..Q8_0_BLOCK_ELEMS {
+                    let v = (((r * 19 + b * 29 + i * 13 + seed) % 251) as i32) - 125;
+                    weights[base + 2 + i] = (v as i8) as u8;
+                }
+            }
+        }
+        weights
+    }
+
+    fn make_bf16_matrix(rows: usize, cols: usize, seed: usize) -> Vec<u8> {
+        let mut weights = vec![0u8; rows * cols * 2];
+        for r in 0..rows {
+            for c in 0..cols {
+                let v = (((r * 7 + c * 11 + seed) % 41) as f32 - 20.0) * 0.03125;
+                let b = f32_to_bf16(v).to_le_bytes();
+                let idx = (r * cols + c) * 2;
+                weights[idx] = b[0];
+                weights[idx + 1] = b[1];
+            }
+        }
+        weights
+    }
+
+    fn make_input(cols: usize, seed: usize) -> Vec<f32> {
+        (0..cols)
+            .map(|i| (((i * 17 + seed) % 23) as f32 - 11.0) * 0.0625)
+            .collect()
+    }
+
+    #[test]
+    fn avx2_mxfp4_matches_scalar_reference() {
+        let cols = 2048usize;
+        let blocks = make_mxfp4_matrix(1, cols, 0);
+        let x = make_input(cols, 1);
+        let ref_val = mxfp4_dot_scalar(&blocks, &x);
+        let fast_val = mxfp4_dot(&blocks, &x);
+        assert!(
+            (ref_val - fast_val).abs() < 1e-4,
+            "mxfp4 ref={} fast={}",
+            ref_val,
+            fast_val
+        );
+    }
+
+    #[test]
+    fn avx2_q8_0_matches_scalar_reference() {
+        let cols = 2048usize;
+        let blocks = make_q8_0_matrix(1, cols, 3);
+        let x = make_input(cols, 5);
+        let ref_val = q8_0_dot_scalar(&blocks, &x);
+        let fast_val = q8_0_dot(&blocks, &x);
+        assert!(
+            (ref_val - fast_val).abs() < 1e-4,
+            "q8_0 ref={} fast={}",
+            ref_val,
+            fast_val
+        );
+    }
+
+    #[test]
+    fn avx2_bf16_matches_scalar_reference_including_tail() {
+        for cols in [7usize, 15, 16, 31, 32, 1024, 1037] {
+            let weights = make_bf16_matrix(1, cols, cols);
+            let x = make_input(cols, cols + 1);
+            let ref_val = bf16_dot_scalar(&weights, &x);
+            let fast_val = bf16_dot(&weights, &x);
+            assert!(
+                (ref_val - fast_val).abs() < 1e-4,
+                "bf16 cols={} ref={} fast={}",
+                cols,
+                ref_val,
+                fast_val
+            );
+        }
+    }
+
+    #[test]
+    fn f16_and_bf16_edge_values() {
+        assert_eq!(f16_to_f32(0x0000), 0.0);
+        assert!(f16_to_f32(0x8000).is_sign_negative());
+        assert_eq!(f16_to_f32(0x3c00), 1.0);
+        assert_eq!(f16_to_f32(0xbc00), -1.0);
+        assert!((f16_to_f32(0x0001) - 2.0f32.powi(-24)).abs() < 1e-12);
+        assert!(f16_to_f32(0x7c00).is_infinite());
+        assert!(f16_to_f32(0x7e00).is_nan());
+        assert_eq!(bf16_to_f32(f32_to_bf16(1.5)), 1.5);
+        assert_eq!(bf16_to_f32(f32_to_bf16(-3.25)), -3.25);
+    }
+
+    #[test]
+    fn pool_multithreaded_matvec_parity_and_futex_idle_sleep() {
+        let caps = HardwareCaps::detect();
+        let pool = CpuExpertPool::from_topology(&caps.cpu);
+        assert_eq!(pool.cores(), caps.cpu.moe_worker_cores().as_slice());
+        assert_eq!(pool.worker_count(), caps.cpu.moe_worker_cores().len());
+
+        let rows_a = 128usize;
+        let rows_b = 96usize;
+        let cols = 512usize;
+        let x_a = make_input(cols, 11);
+        let x_b = make_input(cols, 23);
+
+        let w_mx_a = make_mxfp4_matrix(rows_a, cols, 1);
+        let w_mx_b = make_mxfp4_matrix(rows_b, cols, 2);
+        let mut ref_mx_a = vec![0.0f32; rows_a];
+        let mut ref_mx_b = vec![0.0f32; rows_b];
+        matvec_mxfp4_scalar(&w_mx_a, &x_a, &mut ref_mx_a, rows_a, cols).unwrap();
+        matvec_mxfp4_scalar(&w_mx_b, &x_b, &mut ref_mx_b, rows_b, cols).unwrap();
+        let mut out_mx_a = vec![0.0f32; rows_a];
+        let mut out_mx_b = vec![0.0f32; rows_b];
+        pool.matvec_mxfp4_batch(&mut [
+            MatvecJob {
+                weights: &w_mx_a,
+                x: &x_a,
+                out: &mut out_mx_a,
+                rows: rows_a,
+                cols,
+            },
+            MatvecJob {
+                weights: &w_mx_b,
+                x: &x_b,
+                out: &mut out_mx_b,
+                rows: rows_b,
+                cols,
+            },
+        ])
+        .unwrap();
+        for (a, b) in ref_mx_a.iter().zip(out_mx_a.iter()) {
+            assert!((a - b).abs() < 1e-4, "mxfp4 batch A ref={a} got={b}");
+        }
+        for (a, b) in ref_mx_b.iter().zip(out_mx_b.iter()) {
+            assert!((a - b).abs() < 1e-4, "mxfp4 batch B ref={a} got={b}");
+        }
+
+        let w_q8_a = make_q8_0_matrix(rows_a, cols, 5);
+        let w_q8_b = make_q8_0_matrix(rows_b, cols, 6);
+        let mut ref_q8_a = vec![0.0f32; rows_a];
+        let mut ref_q8_b = vec![0.0f32; rows_b];
+        matvec_q8_0_scalar(&w_q8_a, &x_a, &mut ref_q8_a, rows_a, cols).unwrap();
+        matvec_q8_0_scalar(&w_q8_b, &x_b, &mut ref_q8_b, rows_b, cols).unwrap();
+        let mut out_q8_a = vec![0.0f32; rows_a];
+        let mut out_q8_b = vec![0.0f32; rows_b];
+        pool.matvec_q8_0_batch(&mut [
+            MatvecJob {
+                weights: &w_q8_a,
+                x: &x_a,
+                out: &mut out_q8_a,
+                rows: rows_a,
+                cols,
+            },
+            MatvecJob {
+                weights: &w_q8_b,
+                x: &x_b,
+                out: &mut out_q8_b,
+                rows: rows_b,
+                cols,
+            },
+        ])
+        .unwrap();
+        for (a, b) in ref_q8_a.iter().zip(out_q8_a.iter()) {
+            assert!((a - b).abs() < 1e-4, "q8_0 batch A ref={a} got={b}");
+        }
+        for (a, b) in ref_q8_b.iter().zip(out_q8_b.iter()) {
+            assert!((a - b).abs() < 1e-4, "q8_0 batch B ref={a} got={b}");
+        }
+
+        let bf_cols = 519usize;
+        let x_bf_a = make_input(bf_cols, 31);
+        let x_bf_b = make_input(bf_cols, 37);
+        let w_bf_a = make_bf16_matrix(rows_a, bf_cols, 9);
+        let w_bf_b = make_bf16_matrix(rows_b, bf_cols, 10);
+        let mut ref_bf_a = vec![0.0f32; rows_a];
+        let mut ref_bf_b = vec![0.0f32; rows_b];
+        matvec_bf16_scalar(&w_bf_a, &x_bf_a, &mut ref_bf_a, rows_a, bf_cols).unwrap();
+        matvec_bf16_scalar(&w_bf_b, &x_bf_b, &mut ref_bf_b, rows_b, bf_cols).unwrap();
+        let mut out_bf_a = vec![0.0f32; rows_a];
+        let mut out_bf_b = vec![0.0f32; rows_b];
+        pool.matvec_bf16_batch(&mut [
+            MatvecJob {
+                weights: &w_bf_a,
+                x: &x_bf_a,
+                out: &mut out_bf_a,
+                rows: rows_a,
+                cols: bf_cols,
+            },
+            MatvecJob {
+                weights: &w_bf_b,
+                x: &x_bf_b,
+                out: &mut out_bf_b,
+                rows: rows_b,
+                cols: bf_cols,
+            },
+        ])
+        .unwrap();
+        for (a, b) in ref_bf_a.iter().zip(out_bf_a.iter()) {
+            assert!((a - b).abs() < 1e-4, "bf16 batch A ref={a} got={b}");
+        }
+        for (a, b) in ref_bf_b.iter().zip(out_bf_b.iter()) {
+            assert!((a - b).abs() < 1e-4, "bf16 batch B ref={a} got={b}");
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_millis(250);
+        while pool.sleeping_workers() < pool.worker_count() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "workers failed to escalate to futex sleep: {}/{}",
+                pool.sleeping_workers(),
+                pool.worker_count()
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        thread::sleep(Duration::from_millis(10));
+        assert_eq!(pool.sleeping_workers(), pool.worker_count());
+
+        for tid in pool.worker_tids() {
+            assert!(tid > 0);
+            let stat = fs::read_to_string(format!("/proc/self/task/{tid}/stat")).unwrap();
+            let after = stat.rsplit_once(')').unwrap().1;
+            let state = after.split_whitespace().next().unwrap();
+            assert_eq!(state, "S", "worker tid {tid} expected sleeping state S");
+            if let Ok(wchan) = fs::read_to_string(format!("/proc/self/task/{tid}/wchan")) {
+                let w = wchan.trim();
+                if !w.is_empty() && w != "0" {
+                    assert!(
+                        w.contains("futex"),
+                        "worker tid {tid} expected futex wchan, got {w}"
+                    );
+                }
+            }
+        }
+
+        let mut out_after_sleep = vec![0.0f32; rows_a];
+        pool.matvec_mxfp4(&w_mx_a, &x_a, &mut out_after_sleep, rows_a, cols)
+            .unwrap();
+        for (a, b) in ref_mx_a.iter().zip(out_after_sleep.iter()) {
+            assert!((a - b).abs() < 1e-4);
+        }
+        let stats = pool.stats();
+        assert_eq!(stats.dispatches, 4);
+        assert!(stats.futex_sleeps >= pool.worker_count() as u64);
+    }
+
+    #[test]
+    fn umwait_fast_wake_and_futex_escalation() {
+        assert!(tsc_ticks_per_us() >= 100);
+        let atom = Arc::new(AtomicU32::new(0));
+        let sleeping = Arc::new(AtomicU32::new(0));
+        let a2 = Arc::clone(&atom);
+        let s2 = Arc::clone(&sleeping);
+        let waiter = thread::spawn(move || {
+            wait_until_ne_umwait_futex(&a2, 0, Some(&s2), MAX_UMWAIT_US, None)
+        });
+        thread::sleep(Duration::from_millis(15));
+        assert_eq!(sleeping.load(Ordering::Acquire), 1);
+        atom.store(1, Ordering::SeqCst);
+        futex_wake_all(&atom);
+        assert_eq!(waiter.join().unwrap(), WaitOutcome::Futex);
+
+        if has_waitpkg() {
+            let fast_pool = CpuExpertPool::with_cores(vec![0, 1], MAX_UMWAIT_US, None);
+            let cols = 64usize;
+            let rows = 8usize;
+            let w = make_mxfp4_matrix(rows, cols, 4);
+            let x = make_input(cols, 4);
+            let mut out = vec![0.0f32; rows];
+            for _ in 0..32 {
+                fast_pool
+                    .matvec_mxfp4(&w, &x, &mut out, rows, cols)
+                    .unwrap();
+            }
+            let st = fast_pool.stats();
+            assert_eq!(st.dispatches, 32);
+            assert!(st.umwait_wakes > 0 || st.futex_sleeps > 0);
+        }
+    }
+
+    #[test]
+    fn invalid_dimensions_empty_jobs_and_zero_worker_fallback() {
+        let pool = CpuExpertPool::with_cores(vec![], MAX_UMWAIT_US, None);
+        assert_eq!(pool.worker_count(), 0);
+
+        let mut empty_out = Vec::new();
+        assert!(pool.matvec_mxfp4(&[], &[], &mut empty_out, 0, 0).is_ok());
+        assert!(pool.matvec_mxfp4_batch(&mut []).is_ok());
+
+        let bad_x = vec![0.0f32; 30];
+        let mut out = vec![0.0f32; 1];
+        assert!(matches!(
+            pool.matvec_mxfp4(&[0u8; 17], &bad_x, &mut out, 1, 30),
+            Err(CpuError::InvalidDimensions(_))
+        ));
+        assert!(matches!(
+            pool.matvec_q8_0(&[0u8; 34], &bad_x, &mut out, 1, 30),
+            Err(CpuError::InvalidDimensions(_))
+        ));
+        assert!(matches!(
+            pool.matvec_bf16(&[0u8; 4], &bad_x, &mut out, 1, 30),
+            Err(CpuError::InvalidDimensions(_))
+        ));
+
+        let cols = 64usize;
+        let rows = 16usize;
+        let x = make_input(cols, 7);
+        let w = make_q8_0_matrix(rows, cols, 9);
+        let mut ref_out = vec![0.0f32; rows];
+        let mut got_out = vec![0.0f32; rows];
+        matvec_q8_0_scalar(&w, &x, &mut ref_out, rows, cols).unwrap();
+        pool.matvec_q8_0(&w, &x, &mut got_out, rows, cols).unwrap();
+        for (a, b) in ref_out.iter().zip(got_out.iter()) {
+            assert!((a - b).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn e8m0_edges_and_should_run_on_cpu_policy() {
+        assert_eq!(e8m0_to_f32(0), 2.0f32.powi(-127));
+        assert_eq!(e8m0_to_f32(127), 1.0);
+        assert!(e8m0_to_f32(255).is_nan());
+        assert!(should_run_on_cpu(1, DType::MxFp4));
+        assert!(should_run_on_cpu(1, DType::Q8_0));
+        assert!(should_run_on_cpu(1, DType::Bf16));
+        assert!(!should_run_on_cpu(2, DType::MxFp4));
+        assert!(!should_run_on_cpu(1, DType::Fp8E4m3));
+    }
+
+    #[test]
+    fn avx2_and_avxvnni_dot_and_fused_moe_match_scalar_under_1e4() {
+        let cols = 2048usize;
+        let mx = make_mxfp4_matrix(1, cols, 13);
+        let q8 = make_q8_0_matrix(1, cols, 17);
+        let x = make_input(cols, 19);
+
+        let mx_ref = mxfp4_dot_scalar(&mx, &x);
+        if let Some(v) = mxfp4_dot_avx2(&mx, &x) {
+            assert!((mx_ref - v).abs() < 1e-4, "avx2 mx ref={mx_ref} got={v}");
+        }
+        if let Some(v) = mxfp4_dot_avxvnni(&mx, &x) {
+            assert!((mx_ref - v).abs() < 1e-4, "avxvnni mx ref={mx_ref} got={v}");
+        }
+
+        let q8_ref = q8_0_dot_scalar(&q8, &x);
+        if let Some(v) = q8_0_dot_avx2(&q8, &x) {
+            assert!((q8_ref - v).abs() < 1e-4, "avx2 q8 ref={q8_ref} got={v}");
+        }
+        if let Some(v) = q8_0_dot_avxvnni(&q8, &x) {
+            assert!((q8_ref - v).abs() < 1e-4, "avxvnni q8 ref={q8_ref} got={v}");
+        }
+
+        let lat = make_input(MISTRAL5_MOE_LATENT_DIM, 29);
+        let up = make_mxfp4_matrix(MISTRAL5_MOE_HIDDEN_DIM, MISTRAL5_MOE_LATENT_DIM, 3);
+        let down = make_mxfp4_matrix(MISTRAL5_MOE_LATENT_DIM, MISTRAL5_MOE_HIDDEN_DIM, 7);
+        let mut blob = Vec::with_capacity(MISTRAL5_EXPERT_BLOB_BYTES);
+        blob.extend_from_slice(&up);
+        blob.extend_from_slice(&down);
+        assert_eq!(blob.len(), MISTRAL5_EXPERT_BLOB_BYTES);
+
+        let mut ref_out = vec![0.0f32; MISTRAL5_MOE_LATENT_DIM];
+        let mut fast_out = vec![0.0f32; MISTRAL5_MOE_LATENT_DIM];
+        mxfp4_moe_expert_f32_scalar(
+            &up,
+            &down,
+            &lat,
+            &mut ref_out,
+            MISTRAL5_MOE_LATENT_DIM,
+            MISTRAL5_MOE_HIDDEN_DIM,
+            MISTRAL5_MOE_CLAMP,
+        )
+        .unwrap();
+        mxfp4_moe_expert_blob_f32(&blob, &lat, &mut fast_out).unwrap();
+        for (i, (a, b)) in ref_out.iter().zip(fast_out.iter()).enumerate() {
+            let tol = 1e-4 * (1.0 + a.abs());
+            assert!(
+                (a - b).abs() < tol,
+                "fused moe expert idx={i} ref={a} fast={b} tol={tol}"
+            );
+        }
+
+        let mut unit_up = up;
+        for b in 0..(MISTRAL5_MOE_HIDDEN_DIM * (MISTRAL5_MOE_LATENT_DIM / MXFP4_BLOCK_ELEMS)) {
+            unit_up[b * MXFP4_BLOCK_BYTES] = 121 + (b % 4) as u8;
+        }
+        let mut unit_down = down;
+        for b in 0..(MISTRAL5_MOE_LATENT_DIM * (MISTRAL5_MOE_HIDDEN_DIM / MXFP4_BLOCK_ELEMS)) {
+            unit_down[b * MXFP4_BLOCK_BYTES] = 120 + (b % 4) as u8;
+        }
+        let mut unit_blob = Vec::with_capacity(MISTRAL5_EXPERT_BLOB_BYTES);
+        unit_blob.extend_from_slice(&unit_up);
+        unit_blob.extend_from_slice(&unit_down);
+        let mut unit_ref = vec![0.0f32; MISTRAL5_MOE_LATENT_DIM];
+        let mut unit_fast = vec![0.0f32; MISTRAL5_MOE_LATENT_DIM];
+        mxfp4_moe_expert_f32_scalar(
+            &unit_up,
+            &unit_down,
+            &lat,
+            &mut unit_ref,
+            MISTRAL5_MOE_LATENT_DIM,
+            MISTRAL5_MOE_HIDDEN_DIM,
+            MISTRAL5_MOE_CLAMP,
+        )
+        .unwrap();
+        mxfp4_moe_expert_blob_f32(&unit_blob, &lat, &mut unit_fast).unwrap();
+        for (i, (a, b)) in unit_ref.iter().zip(unit_fast.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "unit fused moe expert idx={i} ref={a} fast={b}"
+            );
+        }
+    }
+
+    #[test]
+    fn moebell_zero_copy_pin_disk_fallback_and_be_ge_2_bypass() {
+        let caps = HardwareCaps::detect();
+        let latent_dim = 128usize;
+        let hidden_dim = 256usize;
+        let up_bytes = hidden_dim * (latent_dim / MXFP4_BLOCK_ELEMS) * MXFP4_BLOCK_BYTES;
+        let down_bytes = latent_dim * (hidden_dim / MXFP4_BLOCK_ELEMS) * MXFP4_BLOCK_BYTES;
+
+        let make_blob = |seed: usize| -> Vec<u8> {
+            let mut b = make_mxfp4_matrix(hidden_dim, latent_dim, seed);
+            b.extend_from_slice(&make_mxfp4_matrix(latent_dim, hidden_dim, seed + 1));
+            b
+        };
+
+        let blob0 = Arc::new(make_blob(10));
+        let blob1_disk = Arc::new(make_blob(20));
+        let blob2_unused = Arc::new(make_blob(30));
+
+        let pin_count_chunk0 = Arc::new(AtomicU32::new(0));
+        let max_pin_seen = Arc::new(AtomicU32::new(0));
+        let disk_reads = Arc::new(AtomicU32::new(0));
+
+        let b0 = Arc::clone(&blob0);
+        let b1 = Arc::clone(&blob1_disk);
+        let b2 = Arc::clone(&blob2_unused);
+        let pc_pin = Arc::clone(&pin_count_chunk0);
+        let pc_max = Arc::clone(&max_pin_seen);
+        let pc_unpin = Arc::clone(&pin_count_chunk0);
+        let dr = Arc::clone(&disk_reads);
+
+        let source = Arc::new(CallbackExpertSource::new(
+            move |layer, expert_id| {
+                assert_eq!(layer, 3);
+                if expert_id == 0 {
+                    let prev = pc_pin.fetch_add(1, Ordering::AcqRel);
+                    pc_max.fetch_max(prev + 1, Ordering::AcqRel);
+                    Some(PinnedChunkPtr {
+                        ptr: b0.as_ptr(),
+                        len: b0.len(),
+                        chunk_id: 7,
+                    })
+                } else if expert_id == 2 {
+                    Some(PinnedChunkPtr {
+                        ptr: b2.as_ptr(),
+                        len: b2.len(),
+                        chunk_id: 8,
+                    })
+                } else {
+                    None
+                }
+            },
+            move |chunk_id| {
+                if chunk_id == 7 {
+                    pc_unpin.fetch_sub(1, Ordering::AcqRel);
+                }
+            },
+            move |layer, expert_id, buf: &mut Vec<u8>| {
+                assert_eq!(layer, 3);
+                assert_eq!(expert_id, 1);
+                dr.fetch_add(1, Ordering::Relaxed);
+                buf.clear();
+                buf.extend_from_slice(&b1);
+                Ok(b1.len())
+            },
+        ));
+
+        let owned = OwnedBellRegion::allocate(8 * latent_dim).unwrap();
+        let region = owned.as_mapped();
+
+        let bad_region = MappedBellRegion {
+            ctrl_ptr: std::ptr::null_mut(),
+            ctrl_bytes: region.ctrl_bytes,
+            payload_ptr: region.payload_ptr,
+            payload_bytes: region.payload_bytes,
+        };
+        assert!(bad_region.validate().is_err());
+
+        let bell = MoeBell::from_topology(&caps.cpu, region, source).unwrap();
+        assert_eq!(bell.cores(), caps.cpu.moe_worker_cores().as_slice());
+
+        let lat0 = make_input(latent_dim, 41);
+        let lat1 = make_input(latent_dim, 43);
+        unsafe {
+            let p = std::slice::from_raw_parts_mut(
+                region.payload_ptr as *mut f32,
+                region.payload_elems(),
+            );
+            p[0..latent_dim].copy_from_slice(&lat0);
+            p[latent_dim..2 * latent_dim].copy_from_slice(&lat1);
+            p[2 * latent_dim..8 * latent_dim].fill(999.0);
+        }
+
+        let tasks = [
+            BellExpertTask {
+                expert_id: 0,
+                batch_count: 1,
+                lat_offset_elems: 0,
+                out_offset_elems: (2 * latent_dim) as u32,
+                weight: 0.75,
+                flags: 0,
+                status: BELL_STATUS_PENDING,
+                reserved: 0,
+            },
+            BellExpertTask {
+                expert_id: 1,
+                batch_count: 1,
+                lat_offset_elems: latent_dim as u32,
+                out_offset_elems: (3 * latent_dim) as u32,
+                weight: 1.25,
+                flags: 0,
+                status: BELL_STATUS_PENDING,
+                reserved: 0,
+            },
+            BellExpertTask {
+                expert_id: 2,
+                batch_count: 2,
+                lat_offset_elems: 0,
+                out_offset_elems: (4 * latent_dim) as u32,
+                weight: 1.0,
+                flags: 0,
+                status: BELL_STATUS_PENDING,
+                reserved: 0,
+            },
+            BellExpertTask {
+                expert_id: 5,
+                batch_count: 1,
+                lat_offset_elems: 0,
+                out_offset_elems: (5 * latent_dim) as u32,
+                weight: 1.0,
+                flags: 0,
+                status: BELL_STATUS_PENDING,
+                reserved: 0,
+            },
+            BellExpertTask {
+                expert_id: 5,
+                batch_count: 1,
+                lat_offset_elems: latent_dim as u32,
+                out_offset_elems: (6 * latent_dim) as u32,
+                weight: 1.0,
+                flags: 0,
+                status: BELL_STATUS_PENDING,
+                reserved: 0,
+            },
+            BellExpertTask {
+                expert_id: 9,
+                batch_count: 1,
+                lat_offset_elems: 0,
+                out_offset_elems: (7 * latent_dim) as u32,
+                weight: 1.0,
+                flags: BELL_FLAG_SHARED_EXPERT,
+                status: BELL_STATUS_PENDING,
+                reserved: 0,
+            },
+        ];
+
+        let summary = bell
+            .dispatch_and_wait(3, latent_dim as u32, hidden_dim as u32, 16.0, &tasks, 1)
+            .unwrap();
+        assert_eq!(summary.seq, 1);
+        assert_eq!(summary.status, 0);
+        assert_eq!(summary.executed_cpu, 2);
+        assert_eq!(summary.bypassed_gpu, 4);
+        assert_eq!(summary.disk_fallbacks, 1);
+        assert_eq!(pin_count_chunk0.load(Ordering::Acquire), 0);
+        assert_eq!(max_pin_seen.load(Ordering::Acquire), 1);
+        assert_eq!(disk_reads.load(Ordering::Acquire), 1);
+
+        let mut ref0 = vec![0.0f32; latent_dim];
+        mxfp4_moe_expert_f32_scalar(
+            &blob0[..up_bytes],
+            &blob0[up_bytes..up_bytes + down_bytes],
+            &lat0,
+            &mut ref0,
+            latent_dim,
+            hidden_dim,
+            16.0,
+        )
+        .unwrap();
+        let mut ref1 = vec![0.0f32; latent_dim];
+        mxfp4_moe_expert_f32_scalar(
+            &blob1_disk[..up_bytes],
+            &blob1_disk[up_bytes..up_bytes + down_bytes],
+            &lat1,
+            &mut ref1,
+            latent_dim,
+            hidden_dim,
+            16.0,
+        )
+        .unwrap();
+
+        unsafe {
+            let p = std::slice::from_raw_parts(
+                region.payload_ptr as *const f32,
+                region.payload_elems(),
+            );
+            for i in 0..latent_dim {
+                let exp = ref0[i] * 0.75;
+                let got = p[2 * latent_dim + i];
+                let tol = 1e-4 * (1.0 + exp.abs());
+                assert!(
+                    (exp - got).abs() < tol,
+                    "bell task0 i={i} exp={exp} got={got} tol={tol}"
+                );
+                let exp1 = ref1[i] * 1.25;
+                let got1 = p[3 * latent_dim + i];
+                let tol1 = 1e-4 * (1.0 + exp1.abs());
+                assert!(
+                    (exp1 - got1).abs() < tol1,
+                    "bell task1 i={i} exp={exp1} got={got1} tol={tol1}"
+                );
+                assert_eq!(p[4 * latent_dim + i], 999.0);
+                assert_eq!(p[5 * latent_dim + i], 999.0);
+                assert_eq!(p[6 * latent_dim + i], 999.0);
+                assert_eq!(p[7 * latent_dim + i], 999.0);
+            }
+            let ctrl = region.ctrl();
+            assert_eq!(ctrl.tasks[0].status, BELL_STATUS_EXECUTED_CPU);
+            assert_eq!(ctrl.tasks[1].status, BELL_STATUS_EXECUTED_CPU);
+            assert_eq!(ctrl.tasks[2].status, BELL_STATUS_BYPASSED_GPU);
+            assert_eq!(ctrl.tasks[3].status, BELL_STATUS_BYPASSED_GPU);
+            assert_eq!(ctrl.tasks[4].status, BELL_STATUS_BYPASSED_GPU);
+            assert_eq!(ctrl.tasks[5].status, BELL_STATUS_BYPASSED_GPU);
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_millis(250);
+        while !bell.is_coordinator_sleeping() {
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        let s2 = bell
+            .dispatch_and_wait(
+                3,
+                latent_dim as u32,
+                hidden_dim as u32,
+                16.0,
+                &tasks[..2],
+                2,
+            )
+            .unwrap();
+        assert_eq!(s2.executed_cpu, 2);
+        let st = bell.stats();
+        assert_eq!(st.dispatches, 2);
+        assert!(st.futex_sleeps >= 1);
+        assert_eq!(st.executed_cpu_tasks, 4);
+        assert_eq!(st.bypassed_gpu_tasks, 4);
+        assert_eq!(st.disk_fallbacks, 2);
+    }
+
+    #[test]
+    fn mxfp4_e254_scale_does_not_overflow_to_nan_across_scalar_avx2_avxvnni() {
+        let mut blocks = vec![0u8; 2 * MXFP4_BLOCK_BYTES];
+        blocks[0] = 254;
+        for b in &mut blocks[1..17] {
+            *b = 0x77;
+        }
+        blocks[MXFP4_BLOCK_BYTES] = 254;
+        for (i, b) in blocks[MXFP4_BLOCK_BYTES + 1..2 * MXFP4_BLOCK_BYTES]
+            .iter_mut()
+            .enumerate()
+        {
+            *b = if i % 2 == 0 { 0x7f } else { 0xf7 };
+        }
+
+        let x_zero = vec![0.0f32; 64];
+        let s0 = mxfp4_dot_scalar(&blocks, &x_zero);
+        assert_eq!(s0, 0.0);
+        assert!(!s0.is_nan());
+        if let Some(a0) = mxfp4_dot_avx2(&blocks, &x_zero) {
+            assert_eq!(a0, 0.0);
+            assert!(!a0.is_nan());
+        }
+        if let Some(v0) = mxfp4_dot_avxvnni(&blocks, &x_zero) {
+            assert_eq!(v0, 0.0);
+            assert!(!v0.is_nan());
+        }
+
+        let x_tiny: Vec<f32> = (0..64)
+            .map(|i| if i % 3 == 0 { -1e-30 } else { 1e-30 })
+            .collect();
+        let s_tiny = mxfp4_dot_scalar(&blocks, &x_tiny);
+        assert!(s_tiny.is_finite());
+        if let Some(a_tiny) = mxfp4_dot_avx2(&blocks, &x_tiny) {
+            assert!(a_tiny.is_finite());
+            let tol = 1e-4 * (1.0 + s_tiny.abs());
+            assert!(
+                (s_tiny - a_tiny).abs() <= tol,
+                "e254 avx2 scalar={s_tiny} avx2={a_tiny}"
+            );
+        }
+        if let Some(v_tiny) = mxfp4_dot_avxvnni(&blocks, &x_tiny) {
+            assert!(v_tiny.is_finite());
+            let tol = 1e-4 * (1.0 + s_tiny.abs());
+            assert!(
+                (s_tiny - v_tiny).abs() <= tol,
+                "e254 avxvnni scalar={s_tiny} avxvnni={v_tiny}"
+            );
+        }
+    }
+
+    #[test]
+    fn moebell_shared_expert_same_id_as_routed_does_not_collide() {
+        let caps = HardwareCaps::detect();
+        let latent_dim = 64usize;
+        let hidden_dim = 128usize;
+        let up_bytes = hidden_dim * (latent_dim / MXFP4_BLOCK_ELEMS) * MXFP4_BLOCK_BYTES;
+        let down_bytes = latent_dim * (hidden_dim / MXFP4_BLOCK_ELEMS) * MXFP4_BLOCK_BYTES;
+
+        let mut blob0 = make_mxfp4_matrix(hidden_dim, latent_dim, 51);
+        blob0.extend_from_slice(&make_mxfp4_matrix(latent_dim, hidden_dim, 52));
+        for b in 0..(hidden_dim * (latent_dim / MXFP4_BLOCK_ELEMS)) {
+            blob0[b * MXFP4_BLOCK_BYTES] = 121;
+        }
+        for b in 0..(latent_dim * (hidden_dim / MXFP4_BLOCK_ELEMS)) {
+            blob0[up_bytes + b * MXFP4_BLOCK_BYTES] = 121;
+        }
+        let blob0 = Arc::new(blob0);
+        let b0 = Arc::clone(&blob0);
+
+        let source = Arc::new(CallbackExpertSource::new(
+            move |_layer, expert_id| {
+                assert_eq!(expert_id, 0);
+                Some(PinnedChunkPtr {
+                    ptr: b0.as_ptr(),
+                    len: b0.len(),
+                    chunk_id: 0,
+                })
+            },
+            |_chunk_id| {},
+            |_layer, _expert_id, _buf: &mut Vec<u8>| {
+                Err(CpuError::InvalidDimensions(
+                    "unexpected disk fallback".into(),
+                ))
+            },
+        ));
+
+        let owned = OwnedBellRegion::allocate(4 * latent_dim).unwrap();
+        let region = owned.as_mapped();
+        let bell = MoeBell::from_topology(&caps.cpu, region, source).unwrap();
+
+        let lat0 = make_input(latent_dim, 61);
+        unsafe {
+            let p = std::slice::from_raw_parts_mut(
+                region.payload_ptr as *mut f32,
+                region.payload_elems(),
+            );
+            p[0..latent_dim].copy_from_slice(&lat0);
+            p[latent_dim..4 * latent_dim].fill(777.0);
+        }
+
+        let tasks = [
+            BellExpertTask {
+                expert_id: 0,
+                batch_count: 1,
+                lat_offset_elems: 0,
+                out_offset_elems: latent_dim as u32,
+                weight: 1.0,
+                flags: 0,
+                status: BELL_STATUS_PENDING,
+                reserved: 0,
+            },
+            BellExpertTask {
+                expert_id: 0,
+                batch_count: 1,
+                lat_offset_elems: 0,
+                out_offset_elems: (2 * latent_dim) as u32,
+                weight: 1.0,
+                flags: BELL_FLAG_SHARED_EXPERT,
+                status: BELL_STATUS_PENDING,
+                reserved: 0,
+            },
+        ];
+
+        let summary = bell
+            .dispatch_and_wait(0, latent_dim as u32, hidden_dim as u32, 16.0, &tasks, 1)
+            .unwrap();
+        assert_eq!(summary.executed_cpu, 1);
+        assert_eq!(summary.bypassed_gpu, 1);
+
+        let mut ref0 = vec![0.0f32; latent_dim];
+        mxfp4_moe_expert_f32_scalar(
+            &blob0[..up_bytes],
+            &blob0[up_bytes..up_bytes + down_bytes],
+            &lat0,
+            &mut ref0,
+            latent_dim,
+            hidden_dim,
+            16.0,
+        )
+        .unwrap();
+
+        unsafe {
+            let ctrl = region.ctrl();
+            assert_eq!(ctrl.tasks[0].status, BELL_STATUS_EXECUTED_CPU);
+            assert_eq!(ctrl.tasks[1].status, BELL_STATUS_BYPASSED_GPU);
+            let p = std::slice::from_raw_parts(
+                region.payload_ptr as *const f32,
+                region.payload_elems(),
+            );
+            for i in 0..latent_dim {
+                assert!((ref0[i] - p[latent_dim + i]).abs() < 1e-4);
+                assert_eq!(p[2 * latent_dim + i], 777.0);
+            }
+        }
+    }
+
+    #[test]
+    fn moebell_multi_batch_parity() {
+        let latent_dim = 64usize;
+        let hidden_dim = 128usize;
+        let up_bytes = hidden_dim * (latent_dim / 32) * 17;
+        let down_bytes = latent_dim * (hidden_dim / 32) * 17;
+        let mut b0_vec = make_mxfp4_matrix(hidden_dim, latent_dim, 71);
+        b0_vec.extend_from_slice(&make_mxfp4_matrix(latent_dim, hidden_dim, 72));
+        let blob0 = Arc::new(b0_vec);
+        let mut b1_vec = make_mxfp4_matrix(hidden_dim, latent_dim, 73);
+        b1_vec.extend_from_slice(&make_mxfp4_matrix(latent_dim, hidden_dim, 74));
+        let blob1 = Arc::new(b1_vec);
+        let b0 = Arc::clone(&blob0);
+        let b1 = Arc::clone(&blob1);
+        let src = Arc::new(CallbackExpertSource::new(
+            move |_layer, eid| {
+                let s = if eid == 0 { &b0 } else { &b1 };
+                Some(PinnedChunkPtr {
+                    ptr: s.as_ptr(),
+                    len: s.len(),
+                    chunk_id: eid,
+                })
+            },
+            |_cid| {},
+            |_l: u32, _e: u32, _buf: &mut Vec<u8>| {
+                Err(CpuError::InvalidDimensions("unexpected fallback".into()))
+            },
+        ));
+
+        let owned = OwnedBellRegion::allocate(32 * latent_dim).unwrap();
+        let region = owned.as_mapped();
+        let bell = MoeBell::with_cores(region, vec![0, 1], MAX_UMWAIT_US, None, src).unwrap();
+
+        let batches = [1usize, 2, 3, 4, 5, 7];
+        let mut lats = Vec::new();
+        for (i, &bc) in batches.iter().enumerate() {
+            for j in 0..bc {
+                lats.push(make_input(latent_dim, 100 + i * 17 + j));
+            }
+        }
+        let mut seq = 0u32;
+        for (bi, &bc) in batches.iter().enumerate() {
+            let mut base_lat_idx = 0usize;
+            for &prev_bc in &batches[..bi] {
+                base_lat_idx += prev_bc;
+            }
+            unsafe {
+                let p = std::slice::from_raw_parts_mut(
+                    region.payload_ptr as *mut f32,
+                    region.payload_elems(),
+                );
+                for j in 0..bc {
+                    p[j * latent_dim..(j + 1) * latent_dim]
+                        .copy_from_slice(&lats[base_lat_idx + j]);
+                }
+                p[16 * latent_dim..(16 + bc) * latent_dim].fill(0.0);
+            }
+            seq += 1;
+            let eid = (bi % 2) as u32;
+            let tasks = [BellExpertTask {
+                expert_id: eid,
+                batch_count: bc as u32,
+                lat_offset_elems: 0,
+                out_offset_elems: (16 * latent_dim) as u32,
+                weight: 1.0,
+                flags: BELL_FLAG_ALLOW_MULTI_BATCH,
+                status: BELL_STATUS_PENDING,
+                reserved: 0,
+            }];
+            let summary = bell
+                .dispatch_and_wait(0, latent_dim as u32, hidden_dim as u32, 16.0, &tasks, seq)
+                .unwrap();
+            assert_eq!(summary.executed_cpu, 1);
+            assert_eq!(summary.bypassed_gpu, 0);
+            let blob = if eid == 0 { &blob0 } else { &blob1 };
+            for j in 0..bc {
+                let mut ref_out = vec![0.0f32; latent_dim];
+                mxfp4_moe_expert_f32_scalar(
+                    &blob[..up_bytes],
+                    &blob[up_bytes..up_bytes + down_bytes],
+                    &lats[base_lat_idx + j],
+                    &mut ref_out,
+                    latent_dim,
+                    hidden_dim,
+                    16.0,
+                )
+                .unwrap();
+                unsafe {
+                    let p = std::slice::from_raw_parts(
+                        region.payload_ptr as *const f32,
+                        region.payload_elems(),
+                    );
+                    let got = &p[(16 + j) * latent_dim..(17 + j) * latent_dim];
+                    let mut dot = 0.0f64;
+                    let mut n_ref = 0.0f64;
+                    let mut n_got = 0.0f64;
+                    for c in 0..latent_dim {
+                        let r = ref_out[c] as f64;
+                        let g = got[c] as f64;
+                        dot += r * g;
+                        n_ref += r * r;
+                        n_got += g * g;
+                        let tol = ref_out[c].abs() * 1e-4 + 2e-3;
+                        assert!(
+                            (ref_out[c] - got[c]).abs() <= tol,
+                            "bc={bc} j={j} c={c} ref={} got={}",
+                            ref_out[c],
+                            got[c]
+                        );
+                    }
+                    let cos = dot / (n_ref.sqrt() * n_got.sqrt()).max(1e-12);
+                    assert!(cos > 0.9999999, "bc={bc} j={j} cos={cos}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn moebell_dispatch_host_async_multi_wave_parity() {
+        let latent_dim = 64usize;
+        let hidden_dim = 128usize;
+        let up_bytes = hidden_dim * (latent_dim / 32) * 17;
+        let down_bytes = latent_dim * (hidden_dim / 32) * 17;
+        let mut b0_vec = make_mxfp4_matrix(hidden_dim, latent_dim, 81);
+        b0_vec.extend_from_slice(&make_mxfp4_matrix(latent_dim, hidden_dim, 82));
+        let blob0 = Arc::new(b0_vec);
+        let b0 = Arc::clone(&blob0);
+        let src = Arc::new(CallbackExpertSource::new(
+            move |_layer, eid| {
+                Some(PinnedChunkPtr {
+                    ptr: b0.as_ptr(),
+                    len: b0.len(),
+                    chunk_id: eid,
+                })
+            },
+            |_cid| {},
+            |_l: u32, _e: u32, _buf: &mut Vec<u8>| {
+                Err(CpuError::InvalidDimensions("unexpected fallback".into()))
+            },
+        ));
+
+        let n_experts = 40usize;
+        let total_slots = n_experts * 2;
+        let owned = OwnedBellRegion::allocate(2 * total_slots * latent_dim).unwrap();
+        let region = owned.as_mapped();
+        let bell = MoeBell::with_cores(region, vec![0, 1], MAX_UMWAIT_US, None, src).unwrap();
+
+        let mut lats = Vec::with_capacity(total_slots);
+        for s in 0..total_slots {
+            lats.push(make_input(latent_dim, 200 + s));
+        }
+        unsafe {
+            let p = std::slice::from_raw_parts_mut(
+                region.payload_ptr as *mut f32,
+                region.payload_elems(),
+            );
+            for (s, lat) in lats.iter().enumerate() {
+                p[s * latent_dim..(s + 1) * latent_dim].copy_from_slice(lat);
+            }
+        }
+        let mut tasks = Vec::with_capacity(n_experts);
+        for e in 0..n_experts {
+            let start = e * 2;
+            tasks.push(BellExpertTask {
+                expert_id: e as u32,
+                batch_count: 2,
+                lat_offset_elems: (start * latent_dim) as u32,
+                out_offset_elems: ((total_slots + start) * latent_dim) as u32,
+                weight: 1.0,
+                flags: BELL_FLAG_ALLOW_MULTI_BATCH,
+                status: BELL_STATUS_PENDING,
+                reserved: 0,
+            });
+        }
+        bell.dispatch_host_async(0, latent_dim as u32, hidden_dim as u32, 16.0, tasks, 1)
+            .unwrap();
+        bell.wait_done(1);
+        for (s, lat) in lats.iter().enumerate() {
+            let mut ref_out = vec![0.0f32; latent_dim];
+            mxfp4_moe_expert_f32_scalar(
+                &blob0[..up_bytes],
+                &blob0[up_bytes..up_bytes + down_bytes],
+                lat,
+                &mut ref_out,
+                latent_dim,
+                hidden_dim,
+                16.0,
+            )
+            .unwrap();
+            unsafe {
+                let p = std::slice::from_raw_parts(
+                    region.payload_ptr as *const f32,
+                    region.payload_elems(),
+                );
+                let got = &p[(total_slots + s) * latent_dim..(total_slots + s + 1) * latent_dim];
+                let mut dot = 0.0f64;
+                let mut n_ref = 0.0f64;
+                let mut n_got = 0.0f64;
+                for c in 0..latent_dim {
+                    dot += (ref_out[c] as f64) * (got[c] as f64);
+                    n_ref += (ref_out[c] as f64).powi(2);
+                    n_got += (got[c] as f64).powi(2);
+                }
+                let cos = dot / (n_ref.sqrt() * n_got.sqrt()).max(1e-12);
+                assert!(cos > 0.9999999, "slot={s} cos={cos}");
+            }
+        }
+    }
+
+    #[test]
+    fn moebell_ecore_bandwidth_mistral5_shape() {
+        let caps = caldera_hal::HardwareCaps::detect();
+        let n_experts = 64usize;
+        let blob_bytes = MISTRAL5_EXPERT_BLOB_BYTES;
+        let mut blobs = vec![0u8; n_experts * blob_bytes];
+        for (i, b) in blobs.iter_mut().enumerate() {
+            *b = if i % MXFP4_BLOCK_BYTES == 0 {
+                124
+            } else {
+                ((i.wrapping_mul(37) ^ (i >> 3)) & 0xff) as u8
+            };
+        }
+        let blobs = Arc::new(blobs);
+        let b_ref = Arc::clone(&blobs);
+        let source = Arc::new(CallbackExpertSource::new(
+            move |_layer, expert_id| {
+                let off = (expert_id as usize % n_experts) * blob_bytes;
+                Some(PinnedChunkPtr {
+                    ptr: unsafe { b_ref.as_ptr().add(off) },
+                    len: blob_bytes,
+                    chunk_id: expert_id,
+                })
+            },
+            |_cid| {},
+            |_l: u32, _e: u32, _buf: &mut Vec<u8>| {
+                Err(CpuError::InvalidDimensions("unexpected fallback".into()))
+            },
+        ));
+        let owned = OwnedBellRegion::allocate(64 * MISTRAL5_MOE_LATENT_DIM).unwrap();
+        let region = owned.as_mapped();
+        let bell = MoeBell::from_topology(&caps.cpu, region, source).unwrap();
+        let lat = make_input(MISTRAL5_MOE_LATENT_DIM, 13);
+        unsafe {
+            let p = std::slice::from_raw_parts_mut(
+                region.payload_ptr as *mut f32,
+                region.payload_elems(),
+            );
+            for slot in 0..8 {
+                p[slot * MISTRAL5_MOE_LATENT_DIM..(slot + 1) * MISTRAL5_MOE_LATENT_DIM]
+                    .copy_from_slice(&lat);
+            }
+        }
+        let mut seq = 0u32;
+        for round in 0..24usize {
+            let mut tasks = [BellExpertTask::default(); 3];
+            for (s, task) in tasks.iter_mut().enumerate() {
+                let eid = ((round * 3 + s) % n_experts) as u32;
+                *task = BellExpertTask {
+                    expert_id: eid,
+                    batch_count: 1,
+                    lat_offset_elems: (s * MISTRAL5_MOE_LATENT_DIM) as u32,
+                    out_offset_elems: ((32 + s) * MISTRAL5_MOE_LATENT_DIM) as u32,
+                    weight: 0.25,
+                    flags: 0,
+                    status: BELL_STATUS_PENDING,
+                    reserved: 0,
+                };
+            }
+            seq += 1;
+            let sum = bell
+                .dispatch_and_wait(
+                    0,
+                    MISTRAL5_MOE_LATENT_DIM as u32,
+                    MISTRAL5_MOE_HIDDEN_DIM as u32,
+                    MISTRAL5_MOE_CLAMP,
+                    &tasks,
+                    seq,
+                )
+                .unwrap();
+            assert_eq!(sum.executed_cpu, 3);
+            if round == 3 {
+                bell.reset_timing_stats();
+            }
+        }
+        let ts = bell.timing_stats();
+        let secs = ts.total_busy_ns as f64 / 1e9;
+        let gbps = (ts.total_bytes_processed as f64 / 1e9) / secs;
+        let us_per_exp = (ts.total_busy_ns as f64 / 1e3) / (ts.executed_cpu_tasks.max(1) as f64);
+        eprintln!(
+            "MoeBell E-core BW (3 cold/layer): {:.2} GB/s ({:.1} us/exp), p1={:.2}ms p2={:.2}ms acq={:.2}ms tasks={}",
+            gbps,
+            us_per_exp,
+            ts.phase1_ns as f64 / 1e6,
+            ts.phase2_ns as f64 / 1e6,
+            ts.acquire_ns as f64 / 1e6,
+            ts.executed_cpu_tasks
+        );
+        assert!(ts.executed_cpu_tasks == 60);
+    }
+
+    #[test]
+    fn moebell_immediate_ring_and_drop_no_deadlock() {
+        let lat_dim = 64usize;
+        let hid_dim = 64usize;
+        let up = make_mxfp4_matrix(hid_dim, lat_dim, 3);
+        let down = make_mxfp4_matrix(lat_dim, hid_dim, 5);
+        let mut blob = Vec::with_capacity(up.len() + down.len());
+        blob.extend_from_slice(&up);
+        blob.extend_from_slice(&down);
+        let blob = Arc::new(blob);
+        let lat = make_input(lat_dim, 11);
+
+        for iter in 0..40usize {
+            let b_ref = Arc::clone(&blob);
+            let source = Arc::new(CallbackExpertSource::new(
+                move |_l, _e| {
+                    Some(PinnedChunkPtr {
+                        ptr: b_ref.as_ptr(),
+                        len: b_ref.len(),
+                        chunk_id: 0,
+                    })
+                },
+                |_c| {},
+                |_l: u32, _e: u32, _buf: &mut Vec<u8>| {
+                    Err(CpuError::InvalidDimensions("unexpected fallback".into()))
+                },
+            ));
+            let owned = OwnedBellRegion::allocate(8 * lat_dim).unwrap();
+            let region = owned.as_mapped();
+            unsafe {
+                let p = std::slice::from_raw_parts_mut(region.payload_ptr as *mut f32, 8 * lat_dim);
+                p[..lat_dim].copy_from_slice(&lat);
+            }
+            let bell = MoeBell::with_cores(region, vec![0, 1], 5, None, source).unwrap();
+            if iter % 2 == 0 {
+                let task = BellExpertTask {
+                    expert_id: 0,
+                    batch_count: 1,
+                    lat_offset_elems: 0,
+                    out_offset_elems: lat_dim as u32,
+                    weight: 1.0,
+                    flags: 0,
+                    status: BELL_STATUS_PENDING,
+                    reserved: 0,
+                };
+                let sum = bell
+                    .dispatch_and_wait(0, lat_dim as u32, hid_dim as u32, 16.0, &[task], 1)
+                    .unwrap();
+                assert_eq!(sum.executed_cpu, 1);
+            }
+            drop(bell);
+        }
+    }
+
+    fn cos_sim(a: &[f32], b: &[f32]) -> f64 {
+        assert_eq!(a.len(), b.len());
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let xf = x as f64;
+            let yf = y as f64;
+            dot += xf * yf;
+            na += xf * xf;
+            nb += yf * yf;
+        }
+        if na == 0.0 && nb == 0.0 {
+            return 1.0;
+        }
+        dot / (na.sqrt() * nb.sqrt()).max(1e-12)
+    }
+
+    fn make_sparse_up_matrix(
+        hidden_dim: usize,
+        latent_dim: usize,
+        seed: usize,
+        active_mod: usize,
+    ) -> Vec<u8> {
+        let blocks_per_row = latent_dim / MXFP4_BLOCK_ELEMS;
+        let row_bytes = blocks_per_row * MXFP4_BLOCK_BYTES;
+        let mut w = vec![0u8; hidden_dim * row_bytes];
+        let mut state = (seed as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xd1b5_4a32_d192_ed03;
+        let next_u64 = |s: &mut u64| -> u64 {
+            *s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *s ^ (*s >> 29)
+        };
+        for r in 0..hidden_dim {
+            let want_pos = (r + seed).is_multiple_of(active_mod);
+            for b in 0..blocks_per_row {
+                let base = r * row_bytes + b * MXFP4_BLOCK_BYTES;
+                w[base] = 123 + (next_u64(&mut state) % 5) as u8;
+                for i in 0..16 {
+                    let v = next_u64(&mut state);
+                    let m_lo = ((v & 7) as u8).max(1);
+                    let m_hi = (((v >> 4) & 7) as u8).max(1);
+                    let s_lo = if want_pos {
+                        if (v >> 8) & 3 == 0 { 8 } else { 0 }
+                    } else if (v >> 8) & 3 == 0 {
+                        0
+                    } else {
+                        8
+                    };
+                    let s_hi = if want_pos {
+                        if (v >> 10) & 3 == 0 { 8 } else { 0 }
+                    } else if (v >> 10) & 3 == 0 {
+                        0
+                    } else {
+                        8
+                    };
+                    w[base + 1 + i] = (m_lo | s_lo) | ((m_hi | s_hi) << 4);
+                }
+            }
+        }
+        w
+    }
+
+    fn make_positive_biased_input(cols: usize, seed: usize) -> Vec<f32> {
+        let mut state = (seed as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ 0x94d0_49bb_1331_11eb;
+        (0..cols)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = ((state >> 32) as u32 as f32) * (1.0 / (u32::MAX as f32));
+                0.25 + (u - 0.5) * 0.4
+            })
+            .collect()
+    }
+
+    #[test]
+    fn permute_down_colmajor_exact_reference_and_roundtrip() {
+        assert!(mxfp4_sparse_down_fits(
+            MISTRAL5_MOE_LATENT_DIM,
+            MISTRAL5_MOE_HIDDEN_DIM
+        ));
+        assert!(mxfp4_sparse_down_fits(64, 32));
+        assert!(!mxfp4_sparse_down_fits(32, 64));
+        assert!(!mxfp4_sparse_down_fits(64, 16));
+        assert!(!mxfp4_sparse_down_fits(0, 64));
+
+        for &(n_embd, n_ff) in &[(64usize, 64usize), (128, 256), (768, 512)] {
+            let orig = make_mxfp4_matrix(n_embd, n_ff, 31 + n_embd);
+            let n_groups = n_ff / 32;
+            let n_chunks = n_embd / 64;
+            let group_bytes = n_embd * MXFP4_BLOCK_BYTES;
+            let col_stride = n_embd >> 1;
+            let row_bytes = n_groups * MXFP4_BLOCK_BYTES;
+            let mut expected = vec![0u8; orig.len()];
+            for cg in 0..n_groups {
+                let g_dst = &mut expected[cg * group_bytes..(cg + 1) * group_bytes];
+                for r in 0..n_embd {
+                    g_dst[r] = orig[r * row_bytes + cg * MXFP4_BLOCK_BYTES];
+                }
+                let cols = &mut g_dst[n_embd..];
+                for ch in 0..n_chunks {
+                    let r_lo_base = ch * 64;
+                    let r_hi_base = r_lo_base + 32;
+                    let ch_off = ch * 32;
+                    for k in 0..32 {
+                        let b_lo =
+                            &orig[(r_lo_base + k) * row_bytes + cg * MXFP4_BLOCK_BYTES + 1..];
+                        let b_hi =
+                            &orig[(r_hi_base + k) * row_bytes + cg * MXFP4_BLOCK_BYTES + 1..];
+                        for m in 0..16 {
+                            let vlo = b_lo[m];
+                            let vhi = b_hi[m];
+                            cols[m * col_stride + ch_off + k] = (vlo & 0x0f) | ((vhi & 0x0f) << 4);
+                            cols[(m + 16) * col_stride + ch_off + k] =
+                                ((vlo >> 4) & 0x0f) | (vhi & 0xf0);
+                        }
+                    }
+                }
+            }
+
+            let mut permuted = orig.clone();
+            mxfp4_permute_down_colmajor(&mut permuted, n_embd, n_ff);
+            assert_eq!(permuted, expected, "colmajor mismatch for {n_embd}x{n_ff}");
+
+            let mut into_dst = vec![0u8; orig.len()];
+            mxfp4_permute_down_colmajor_into(&orig, &mut into_dst, n_embd, n_ff).unwrap();
+            assert_eq!(into_dst, expected);
+
+            mxfp4_unpermute_down_rowmajor(&mut permuted, n_embd, n_ff);
+            assert_eq!(permuted, orig, "roundtrip mismatch for {n_embd}x{n_ff}");
+        }
+    }
+
+    #[test]
+    fn sparse_colmajor_standalone_and_bell_parity_m1_to_m8() {
+        let latent_dim = MISTRAL5_MOE_LATENT_DIM;
+        let hidden_dim = 512usize;
+        let up = make_sparse_up_matrix(hidden_dim, latent_dim, 11, 10);
+        let down_rm = make_mxfp4_matrix(latent_dim, hidden_dim, 23);
+        let mut down_cm = down_rm.clone();
+        mxfp4_permute_down_colmajor(&mut down_cm, latent_dim, hidden_dim);
+
+        let mut blob_cm = Vec::with_capacity(up.len() + down_cm.len());
+        blob_cm.extend_from_slice(&up);
+        blob_cm.extend_from_slice(&down_cm);
+        let blob_cm = Arc::new(blob_cm);
+
+        for &batch in &[1usize, 2, 3, 4, 5, 7, 8] {
+            let mut lats = Vec::with_capacity(batch * latent_dim);
+            let mut refs = Vec::with_capacity(batch * latent_dim);
+            for t in 0..batch {
+                let x = make_positive_biased_input(latent_dim, 100 + batch * 13 + t);
+                let mut r_out = vec![0.0f32; latent_dim];
+                mxfp4_moe_expert_f32_scalar(
+                    &up,
+                    &down_rm,
+                    &x,
+                    &mut r_out,
+                    latent_dim,
+                    hidden_dim,
+                    MISTRAL5_MOE_CLAMP,
+                )
+                .unwrap();
+                lats.extend_from_slice(&x);
+                refs.extend_from_slice(&r_out);
+            }
+            let mut got = vec![0.0f32; batch * latent_dim];
+            mxfp4_moe_expert_colmajor_batch_f32(
+                &up,
+                &down_cm,
+                &lats,
+                &mut got,
+                batch,
+                latent_dim,
+                hidden_dim,
+                MISTRAL5_MOE_CLAMP,
+                0.75,
+            )
+            .unwrap();
+            for t in 0..batch {
+                let exp: Vec<f32> = refs[t * latent_dim..(t + 1) * latent_dim]
+                    .iter()
+                    .map(|v| v * 0.75)
+                    .collect();
+                let act = &got[t * latent_dim..(t + 1) * latent_dim];
+                let c = cos_sim(&exp, act);
+                assert!(c >= 0.9999, "standalone batch={batch} t={t} cos={c}");
+            }
+        }
+
+        let b_ref = Arc::clone(&blob_cm);
+        let src = Arc::new(CallbackExpertSource::new(
+            move |_layer, _eid| {
+                Some(PinnedChunkPtr {
+                    ptr: b_ref.as_ptr(),
+                    len: b_ref.len(),
+                    chunk_id: 0,
+                })
+            },
+            |_cid| {},
+            |_l: u32, _e: u32, _buf: &mut Vec<u8>| {
+                Err(CpuError::InvalidDimensions("unexpected fallback".into()))
+            },
+        ));
+        let owned = OwnedBellRegion::allocate(32 * latent_dim).unwrap();
+        let region = owned.as_mapped();
+        let bell = MoeBell::with_cores(region, vec![0, 1, 2, 3], MAX_UMWAIT_US, None, src).unwrap();
+        bell.set_down_colmajor(true);
+        assert!(bell.is_down_colmajor());
+
+        let mut seq = 0u32;
+        for &batch in &[1usize, 2, 3, 4, 6] {
+            let mut lats = Vec::with_capacity(batch);
+            for t in 0..batch {
+                lats.push(make_positive_biased_input(latent_dim, 300 + batch * 19 + t));
+            }
+            unsafe {
+                let p = std::slice::from_raw_parts_mut(
+                    region.payload_ptr as *mut f32,
+                    region.payload_elems(),
+                );
+                for (t, x) in lats.iter().enumerate() {
+                    p[t * latent_dim..(t + 1) * latent_dim].copy_from_slice(x);
+                }
+                p[16 * latent_dim..(16 + batch) * latent_dim].fill(-999.0);
+            }
+            seq += 1;
+            let tasks = [BellExpertTask {
+                expert_id: 0,
+                batch_count: batch as u32,
+                lat_offset_elems: 0,
+                out_offset_elems: (16 * latent_dim) as u32,
+                weight: 0.5,
+                flags: BELL_FLAG_ALLOW_MULTI_BATCH,
+                status: BELL_STATUS_PENDING,
+                reserved: 0,
+            }];
+            let sum = bell
+                .dispatch_and_wait(
+                    0,
+                    latent_dim as u32,
+                    hidden_dim as u32,
+                    MISTRAL5_MOE_CLAMP,
+                    &tasks,
+                    seq,
+                )
+                .unwrap();
+            assert_eq!(sum.executed_cpu, 1);
+            assert_eq!(sum.status, 0);
+            unsafe {
+                let p = std::slice::from_raw_parts(
+                    region.payload_ptr as *const f32,
+                    region.payload_elems(),
+                );
+                for (t, x) in lats.iter().enumerate() {
+                    let mut ref_out = vec![0.0f32; latent_dim];
+                    mxfp4_moe_expert_f32_scalar(
+                        &up,
+                        &down_rm,
+                        x,
+                        &mut ref_out,
+                        latent_dim,
+                        hidden_dim,
+                        MISTRAL5_MOE_CLAMP,
+                    )
+                    .unwrap();
+                    let exp: Vec<f32> = ref_out.iter().map(|v| v * 0.5).collect();
+                    let act = &p[(16 + t) * latent_dim..(17 + t) * latent_dim];
+                    let c = cos_sim(&exp, act);
+                    assert!(c >= 0.9999, "bell colmajor batch={batch} t={t} cos={c}");
+                }
+            }
+        }
+
+        let multi_owned = OwnedBellRegion::allocate(64 * latent_dim).unwrap();
+        let multi_region = multi_owned.as_mapped();
+        let b_ref2 = Arc::clone(&blob_cm);
+        let src2 = Arc::new(CallbackExpertSource::new(
+            move |_layer, eid| {
+                Some(PinnedChunkPtr {
+                    ptr: b_ref2.as_ptr(),
+                    len: b_ref2.len(),
+                    chunk_id: eid,
+                })
+            },
+            |_cid| {},
+            |_l: u32, _e: u32, _buf: &mut Vec<u8>| {
+                Err(CpuError::InvalidDimensions("unexpected fallback".into()))
+            },
+        ));
+        let multi_bell =
+            MoeBell::with_cores(multi_region, vec![0, 1, 2, 3], MAX_UMWAIT_US, None, src2).unwrap();
+        multi_bell.set_down_colmajor(true);
+        let multi_lats: Vec<Vec<f32>> = (0..12)
+            .map(|t| make_positive_biased_input(latent_dim, 600 + t * 7))
+            .collect();
+        unsafe {
+            let p = std::slice::from_raw_parts_mut(
+                multi_region.payload_ptr as *mut f32,
+                multi_region.payload_elems(),
+            );
+            for (t, x) in multi_lats.iter().enumerate() {
+                p[t * latent_dim..(t + 1) * latent_dim].copy_from_slice(x);
+            }
+        }
+        let multi_tasks: Vec<BellExpertTask> = (0..3usize)
+            .map(|e| BellExpertTask {
+                expert_id: e as u32,
+                batch_count: 4,
+                lat_offset_elems: (e * 4 * latent_dim) as u32,
+                out_offset_elems: ((32 + e * 4) * latent_dim) as u32,
+                weight: 0.75,
+                flags: BELL_FLAG_ALLOW_MULTI_BATCH,
+                status: BELL_STATUS_PENDING,
+                reserved: 0,
+            })
+            .collect();
+        let msum = multi_bell
+            .dispatch_and_wait(
+                0,
+                latent_dim as u32,
+                hidden_dim as u32,
+                MISTRAL5_MOE_CLAMP,
+                &multi_tasks,
+                1,
+            )
+            .unwrap();
+        assert_eq!(msum.executed_cpu, 3);
+        unsafe {
+            let p = std::slice::from_raw_parts(
+                multi_region.payload_ptr as *const f32,
+                multi_region.payload_elems(),
+            );
+            for (t, x) in multi_lats.iter().enumerate() {
+                let mut ref_out = vec![0.0f32; latent_dim];
+                mxfp4_moe_expert_f32_scalar(
+                    &up,
+                    &down_rm,
+                    x,
+                    &mut ref_out,
+                    latent_dim,
+                    hidden_dim,
+                    MISTRAL5_MOE_CLAMP,
+                )
+                .unwrap();
+                let exp: Vec<f32> = ref_out.iter().map(|v| v * 0.75).collect();
+                let act = &p[(32 + t) * latent_dim..(33 + t) * latent_dim];
+                let c = cos_sim(&exp, act);
+                assert!(c >= 0.9999, "bell parallel q8 m4 t={t} cos={c}");
+            }
+        }
+
+        let full_up =
+            make_realistic_sparse_up_matrix(MISTRAL5_MOE_HIDDEN_DIM, MISTRAL5_MOE_LATENT_DIM, 404);
+        let full_down_rm = make_mxfp4_matrix(MISTRAL5_MOE_LATENT_DIM, MISTRAL5_MOE_HIDDEN_DIM, 405);
+        let mut full_down_cm = full_down_rm.clone();
+        mxfp4_permute_down_colmajor(
+            &mut full_down_cm,
+            MISTRAL5_MOE_LATENT_DIM,
+            MISTRAL5_MOE_HIDDEN_DIM,
+        );
+        let mut full_blob = Vec::with_capacity(MISTRAL5_EXPERT_BLOB_BYTES);
+        full_blob.extend_from_slice(&full_up);
+        full_blob.extend_from_slice(&full_down_cm);
+        let full_x = make_positive_biased_input(MISTRAL5_MOE_LATENT_DIM, 406);
+        let mut full_ref = vec![0.0f32; MISTRAL5_MOE_LATENT_DIM];
+        let mut full_got = vec![0.0f32; MISTRAL5_MOE_LATENT_DIM];
+        mxfp4_moe_expert_f32_scalar(
+            &full_up,
+            &full_down_rm,
+            &full_x,
+            &mut full_ref,
+            MISTRAL5_MOE_LATENT_DIM,
+            MISTRAL5_MOE_HIDDEN_DIM,
+            MISTRAL5_MOE_CLAMP,
+        )
+        .unwrap();
+        mxfp4_moe_expert_blob_colmajor_f32(&full_blob, &full_x, &mut full_got).unwrap();
+        let c_full = cos_sim(&full_ref, &full_got);
+        assert!(c_full >= 0.9999, "mistral5 full shape blob cos={c_full}");
+
+        let zero_x = vec![0.0f32; latent_dim];
+        let mut zero_out = vec![123.0f32; latent_dim];
+        mxfp4_moe_expert_colmajor_f32(
+            &up,
+            &down_cm,
+            &zero_x,
+            &mut zero_out,
+            latent_dim,
+            hidden_dim,
+            MISTRAL5_MOE_CLAMP,
+        )
+        .unwrap();
+        assert!(zero_out.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn sparse_colmajor_e8m0_subnormal_and_flag_mode() {
+        let latent_dim = 128usize;
+        let hidden_dim = 128usize;
+        let mut up = make_sparse_up_matrix(hidden_dim, latent_dim, 77, 5);
+        let mut down_rm = make_mxfp4_matrix(latent_dim, hidden_dim, 88);
+        for b in 0..(latent_dim * (hidden_dim / 32)) {
+            down_rm[b * MXFP4_BLOCK_BYTES] = match b % 6 {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                3 => 127,
+                4 => 130,
+                _ => 125,
+            };
+        }
+        for b in 0..(hidden_dim * (latent_dim / 32)) {
+            up[b * MXFP4_BLOCK_BYTES] = 124 + (b % 3) as u8;
+        }
+        let mut down_cm = down_rm.clone();
+        mxfp4_permute_down_colmajor(&mut down_cm, latent_dim, hidden_dim);
+        let x = make_positive_biased_input(latent_dim, 99);
+        let mut ref_out = vec![0.0f32; latent_dim];
+        let mut got_out = vec![0.0f32; latent_dim];
+        mxfp4_moe_expert_f32_scalar(
+            &up,
+            &down_rm,
+            &x,
+            &mut ref_out,
+            latent_dim,
+            hidden_dim,
+            16.0,
+        )
+        .unwrap();
+        mxfp4_moe_expert_colmajor_f32(
+            &up,
+            &down_cm,
+            &x,
+            &mut got_out,
+            latent_dim,
+            hidden_dim,
+            16.0,
+        )
+        .unwrap();
+        let c = cos_sim(&ref_out, &got_out);
+        assert!(c >= 0.9999, "e8m0 subnormal cos={c}");
+
+        let mut blob_cm = Vec::with_capacity(up.len() + down_cm.len());
+        blob_cm.extend_from_slice(&up);
+        blob_cm.extend_from_slice(&down_cm);
+        let blob_cm = Arc::new(blob_cm);
+        let b_ref = Arc::clone(&blob_cm);
+        let src = Arc::new(CallbackExpertSource::new(
+            move |_layer, _eid| {
+                Some(PinnedChunkPtr {
+                    ptr: b_ref.as_ptr(),
+                    len: b_ref.len(),
+                    chunk_id: 0,
+                })
+            },
+            |_cid| {},
+            |_l: u32, _e: u32, _buf: &mut Vec<u8>| {
+                Err(CpuError::InvalidDimensions("unexpected fallback".into()))
+            },
+        ));
+        let owned = OwnedBellRegion::allocate(8 * latent_dim).unwrap();
+        let region = owned.as_mapped();
+        let bell = MoeBell::with_cores(region, vec![0, 1], MAX_UMWAIT_US, None, src).unwrap();
+        assert!(!bell.is_down_colmajor());
+        unsafe {
+            let p = std::slice::from_raw_parts_mut(
+                region.payload_ptr as *mut f32,
+                region.payload_elems(),
+            );
+            p[..latent_dim].copy_from_slice(&x);
+        }
+        let task = BellExpertTask {
+            expert_id: 0,
+            batch_count: 1,
+            lat_offset_elems: 0,
+            out_offset_elems: latent_dim as u32,
+            weight: 1.0,
+            flags: BELL_FLAG_DOWN_COLMAJOR,
+            status: BELL_STATUS_PENDING,
+            reserved: 0,
+        };
+        let sum = bell
+            .dispatch_and_wait(0, latent_dim as u32, hidden_dim as u32, 16.0, &[task], 1)
+            .unwrap();
+        assert_eq!(sum.executed_cpu, 1);
+        unsafe {
+            let p = std::slice::from_raw_parts(
+                region.payload_ptr as *const f32,
+                region.payload_elems(),
+            );
+            let c_flag = cos_sim(&ref_out, &p[latent_dim..2 * latent_dim]);
+            assert!(c_flag >= 0.9999, "flag colmajor cos={c_flag}");
+        }
+
+        let small_lat = 32usize;
+        let small_hid = 64usize;
+        let small_up = make_mxfp4_matrix(small_hid, small_lat, 121);
+        let small_down = make_mxfp4_matrix(small_lat, small_hid, 122);
+        let mut small_blob = Vec::with_capacity(small_up.len() + small_down.len());
+        small_blob.extend_from_slice(&small_up);
+        small_blob.extend_from_slice(&small_down);
+        let small_blob = Arc::new(small_blob);
+        let sb_ref = Arc::clone(&small_blob);
+        let small_src = Arc::new(CallbackExpertSource::new(
+            move |_layer, _eid| {
+                Some(PinnedChunkPtr {
+                    ptr: sb_ref.as_ptr(),
+                    len: sb_ref.len(),
+                    chunk_id: 0,
+                })
+            },
+            |_cid| {},
+            |_l: u32, _e: u32, _buf: &mut Vec<u8>| {
+                Err(CpuError::InvalidDimensions("unexpected fallback".into()))
+            },
+        ));
+        let small_owned = OwnedBellRegion::allocate(8 * small_lat).unwrap();
+        let small_region = small_owned.as_mapped();
+        let small_bell =
+            MoeBell::with_cores(small_region, vec![0, 1], MAX_UMWAIT_US, None, small_src).unwrap();
+        small_bell.set_down_colmajor(true);
+        let sx = make_input(small_lat, 123);
+        unsafe {
+            let p = std::slice::from_raw_parts_mut(
+                small_region.payload_ptr as *mut f32,
+                small_region.payload_elems(),
+            );
+            p[..small_lat].copy_from_slice(&sx);
+        }
+        let stask = BellExpertTask {
+            expert_id: 0,
+            batch_count: 1,
+            lat_offset_elems: 0,
+            out_offset_elems: small_lat as u32,
+            weight: 1.0,
+            flags: BELL_FLAG_DOWN_COLMAJOR,
+            status: BELL_STATUS_PENDING,
+            reserved: 0,
+        };
+        let ssum = small_bell
+            .dispatch_and_wait(0, small_lat as u32, small_hid as u32, 16.0, &[stask], 1)
+            .unwrap();
+        assert_eq!(ssum.executed_cpu, 1);
+        let mut sref = vec![0.0f32; small_lat];
+        mxfp4_moe_expert_f32_scalar(
+            &small_up,
+            &small_down,
+            &sx,
+            &mut sref,
+            small_lat,
+            small_hid,
+            16.0,
+        )
+        .unwrap();
+        unsafe {
+            let p = std::slice::from_raw_parts(
+                small_region.payload_ptr as *const f32,
+                small_region.payload_elems(),
+            );
+            let c_small = cos_sim(&sref, &p[small_lat..2 * small_lat]);
+            assert!(
+                c_small >= 0.99999,
+                "small dim rowmajor fallback cos={c_small}"
+            );
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            let up_rb = (latent_dim / MXFP4_BLOCK_ELEMS) * MXFP4_BLOCK_BYTES;
+            for &m in &[1usize, 2, 3, 4] {
+                let mut lats = Vec::with_capacity(m * latent_dim);
+                let mut q8s = vec![kernels::Q8TokenBuf::default(); m];
+                for (t, q8) in q8s.iter_mut().enumerate().take(m) {
+                    let xt = make_positive_biased_input(latent_dim, 900 + m * 17 + t);
+                    q8.quantize_from(&xt);
+                    lats.extend_from_slice(&xt);
+                }
+                let q8_blks: Vec<*const kernels::Q8Block> =
+                    q8s.iter().map(|b| b.blks.as_ptr()).collect();
+                let mut m4_buf = kernels::Q8Batch4Buf::default();
+                let q8_m4_ptr = if m == 4 {
+                    m4_buf.quantize_from_ptrs(
+                        [
+                            lats.as_ptr(),
+                            unsafe { lats.as_ptr().add(latent_dim) },
+                            unsafe { lats.as_ptr().add(latent_dim * 2) },
+                            unsafe { lats.as_ptr().add(latent_dim * 3) },
+                        ],
+                        latent_dim / MXFP4_BLOCK_ELEMS,
+                    );
+                    m4_buf.blks.as_ptr()
+                } else {
+                    std::ptr::null()
+                };
+                let mut hid = vec![0.0f32; hidden_dim * m];
+                let mut gmasks = vec![0u32; hidden_dim / 32];
+                unsafe {
+                    kernels::mxfp4_up_q8_rows_avx2(
+                        up.as_ptr(),
+                        up_rb,
+                        &q8_blks,
+                        q8_m4_ptr,
+                        hid.as_mut_ptr(),
+                        gmasks.as_mut_ptr(),
+                        0,
+                        hidden_dim,
+                        16.0,
+                    );
+                }
+                let mut acgs = Vec::new();
+                let mut amasks = Vec::new();
+                kernels::compact_group_masks(&gmasks, &mut acgs, &mut amasks);
+                let mut out_avx2 = vec![0.0f32; latent_dim * m];
+                kernels::mxfp4_sparse_down_colmajor_rows(
+                    down_cm.as_ptr(),
+                    latent_dim,
+                    &acgs,
+                    &amasks,
+                    hid.as_ptr(),
+                    m,
+                    out_avx2.as_mut_ptr(),
+                    latent_dim,
+                    0,
+                    latent_dim,
+                    1.0,
+                );
+                for t in 0..m {
+                    let mut r_t = vec![0.0f32; latent_dim];
+                    mxfp4_moe_expert_f32_scalar(
+                        &up,
+                        &down_rm,
+                        &lats[t * latent_dim..(t + 1) * latent_dim],
+                        &mut r_t,
+                        latent_dim,
+                        hidden_dim,
+                        16.0,
+                    )
+                    .unwrap();
+                    let c_fb = cos_sim(&r_t, &out_avx2[t * latent_dim..(t + 1) * latent_dim]);
+                    assert!(c_fb >= 0.9999, "avx2 fallback m={m} t={t} cos={c_fb}");
+                }
+            }
+        }
+    }
+
+    fn make_realistic_sparse_up_matrix(
+        hidden_dim: usize,
+        latent_dim: usize,
+        seed: usize,
+    ) -> Vec<u8> {
+        let blocks_per_row = latent_dim / MXFP4_BLOCK_ELEMS;
+        let row_bytes = blocks_per_row * MXFP4_BLOCK_BYTES;
+        let mut w = vec![0u8; hidden_dim * row_bytes];
+        let mut state = (seed as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xd1b5_4a32_d192_ed03;
+        let next_u64 = |s: &mut u64| -> u64 {
+            *s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *s ^ (*s >> 29)
+        };
+        for r in 0..hidden_dim {
+            let bucket = (r + seed) % 50;
+            let mode = if bucket < 2 {
+                2u8
+            } else if bucket < 8 {
+                1u8
+            } else {
+                0u8
+            };
+            for b in 0..blocks_per_row {
+                let base = r * row_bytes + b * MXFP4_BLOCK_BYTES;
+                w[base] = 123 + (next_u64(&mut state) % 5) as u8;
+                for i in 0..16 {
+                    let v = next_u64(&mut state);
+                    let m_lo = ((v & 7) as u8).max(1);
+                    let m_hi = (((v >> 4) & 7) as u8).max(1);
+                    let s_lo = match mode {
+                        2 => {
+                            if (v >> 8) & 3 == 0 {
+                                8
+                            } else {
+                                0
+                            }
+                        }
+                        1 => {
+                            if (v >> 8) & 1 == 0 {
+                                0
+                            } else {
+                                8
+                            }
+                        }
+                        _ => {
+                            if (v >> 8) & 3 == 0 {
+                                0
+                            } else {
+                                8
+                            }
+                        }
+                    };
+                    let s_hi = match mode {
+                        2 => {
+                            if (v >> 10) & 3 == 0 {
+                                8
+                            } else {
+                                0
+                            }
+                        }
+                        1 => {
+                            if (v >> 10) & 1 == 0 {
+                                0
+                            } else {
+                                8
+                            }
+                        }
+                        _ => {
+                            if (v >> 10) & 3 == 0 {
+                                0
+                            } else {
+                                8
+                            }
+                        }
+                    };
+                    w[base + 1 + i] = (m_lo | s_lo) | ((m_hi | s_hi) << 4);
+                }
+            }
+        }
+        w
+    }
+
+    #[test]
+    #[ignore]
+    fn moebell_ecore_sparse_microbench() {
+        let caps = HardwareCaps::detect();
+        let cores = caps.cpu.moe_worker_cores();
+        let n_experts_pool = 128usize;
+        let blob_bytes = MISTRAL5_EXPERT_BLOB_BYTES;
+        let mut blobs = vec![0u8; n_experts_pool * blob_bytes];
+
+        let mut perm_ns = 0u64;
+        for e in 0..n_experts_pool {
+            let up = make_realistic_sparse_up_matrix(
+                MISTRAL5_MOE_HIDDEN_DIM,
+                MISTRAL5_MOE_LATENT_DIM,
+                e * 17 + 3,
+            );
+            let mut down =
+                make_mxfp4_matrix(MISTRAL5_MOE_LATENT_DIM, MISTRAL5_MOE_HIDDEN_DIM, e * 31 + 7);
+            let tp = std::time::Instant::now();
+            mxfp4_permute_down_colmajor(
+                &mut down,
+                MISTRAL5_MOE_LATENT_DIM,
+                MISTRAL5_MOE_HIDDEN_DIM,
+            );
+            perm_ns += tp.elapsed().as_nanos() as u64;
+            let dst = &mut blobs[e * blob_bytes..(e + 1) * blob_bytes];
+            dst[..MISTRAL5_EXPERT_UP_BYTES].copy_from_slice(&up);
+            dst[MISTRAL5_EXPERT_UP_BYTES..].copy_from_slice(&down);
+        }
+
+        let make_m4_lat_with_sparsity = |seed: usize| -> Vec<f32> {
+            let mut state =
+                (seed as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ 0x94d0_49bb_1331_11eb;
+            (0..MISTRAL5_MOE_LATENT_DIM)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let u = ((state >> 32) as u32 as f32) * (1.0 / (u32::MAX as f32));
+                    0.25 + (u - 0.5) * 0.6
+                })
+                .collect()
+        };
+
+        let lat0 = make_m4_lat_with_sparsity(42);
+        let mut nnz_t0 = 0usize;
+        let mut nnz_union4 = 0usize;
+        let lats_check: Vec<Vec<f32>> = (0..4).map(|t| make_m4_lat_with_sparsity(42 + t)).collect();
+        let up_row_bytes = (MISTRAL5_MOE_LATENT_DIM / 32) * 17;
+        for r in 0..MISTRAL5_MOE_HIDDEN_DIM {
+            let row = &blobs[r * up_row_bytes..(r + 1) * up_row_bytes];
+            let p0 = relu2_clamped(mxfp4_dot_scalar(row, &lat0), MISTRAL5_MOE_CLAMP) > 0.0;
+            if p0 {
+                nnz_t0 += 1;
+            }
+            if lats_check
+                .iter()
+                .any(|x| relu2_clamped(mxfp4_dot_scalar(row, x), MISTRAL5_MOE_CLAMP) > 0.0)
+            {
+                nnz_union4 += 1;
+            }
+        }
+        let sparsity_t0 = 100.0 * (1.0 - (nnz_t0 as f64) / (MISTRAL5_MOE_HIDDEN_DIM as f64));
+        let sparsity_u4 = 100.0 * (1.0 - (nnz_union4 as f64) / (MISTRAL5_MOE_HIDDEN_DIM as f64));
+        eprintln!(
+            "Setup: pool={} ({:.0} MB) cores={:?} ({} E-cores) avxvnni={} sparsity_m1={:.1}% ({}/{}) union_m4={:.1}% ({}/{}) permute={:.1} us/exp",
+            n_experts_pool,
+            (n_experts_pool * blob_bytes) as f64 / (1024.0 * 1024.0),
+            cores,
+            cores.len(),
+            has_avxvnni(),
+            sparsity_t0,
+            nnz_t0,
+            MISTRAL5_MOE_HIDDEN_DIM,
+            sparsity_u4,
+            nnz_union4,
+            MISTRAL5_MOE_HIDDEN_DIM,
+            (perm_ns as f64 / 1e3) / (n_experts_pool as f64)
+        );
+
+        let blobs = Arc::new(blobs);
+        let b_ref = Arc::clone(&blobs);
+        let source = Arc::new(CallbackExpertSource::new(
+            move |_layer, expert_id| {
+                let off = (expert_id as usize % n_experts_pool) * blob_bytes;
+                Some(PinnedChunkPtr {
+                    ptr: unsafe { b_ref.as_ptr().add(off) },
+                    len: blob_bytes,
+                    chunk_id: expert_id,
+                })
+            },
+            |_cid| {},
+            |_l: u32, _e: u32, _buf: &mut Vec<u8>| {
+                Err(CpuError::InvalidDimensions("unexpected fallback".into()))
+            },
+        ));
+        let owned = OwnedBellRegion::allocate(128 * MISTRAL5_MOE_LATENT_DIM).unwrap();
+        let region = owned.as_mapped();
+        let bell = MoeBell::from_topology(&caps.cpu, region, source).unwrap();
+        bell.set_down_colmajor(true);
+
+        unsafe {
+            let p = std::slice::from_raw_parts_mut(
+                region.payload_ptr as *mut f32,
+                region.payload_elems(),
+            );
+            for slot in 0..32 {
+                let lat = make_m4_lat_with_sparsity(42 + slot);
+                p[slot * MISTRAL5_MOE_LATENT_DIM..(slot + 1) * MISTRAL5_MOE_LATENT_DIM]
+                    .copy_from_slice(&lat);
+            }
+        }
+
+        let mut seq = 0u32;
+        for r in 0..30usize {
+            let mut tasks = Vec::with_capacity(6);
+            for s in 0..6 {
+                tasks.push(BellExpertTask {
+                    expert_id: ((r * 6 + s) % n_experts_pool) as u32,
+                    batch_count: 1,
+                    lat_offset_elems: 0,
+                    out_offset_elems: ((64 + s) * MISTRAL5_MOE_LATENT_DIM) as u32,
+                    weight: 0.25,
+                    flags: BELL_FLAG_ALLOW_MULTI_BATCH,
+                    status: BELL_STATUS_PENDING,
+                    reserved: 0,
+                });
+            }
+            seq += 1;
+            let _ = bell
+                .dispatch_and_wait(
+                    0,
+                    MISTRAL5_MOE_LATENT_DIM as u32,
+                    MISTRAL5_MOE_HIDDEN_DIM as u32,
+                    MISTRAL5_MOE_CLAMP,
+                    &tasks,
+                    seq,
+                )
+                .unwrap();
+        }
+
+        for &m in &[1usize, 4usize] {
+            for &n_cold in &[1usize, 3usize, 6usize] {
+                let warmup = 12usize;
+                let rounds = 80usize;
+                let mut tasks = Vec::with_capacity(n_cold);
+                let mut round_us: Vec<f64> = Vec::with_capacity(rounds);
+                for r in 0..(warmup + rounds) {
+                    if r == warmup {
+                        bell.reset_timing_stats();
+                    }
+                    tasks.clear();
+                    for s in 0..n_cold {
+                        let eid = ((r * n_cold + s) % n_experts_pool) as u32;
+                        let lat_off = if m == 1 {
+                            0
+                        } else {
+                            (s * m) * MISTRAL5_MOE_LATENT_DIM
+                        };
+                        tasks.push(BellExpertTask {
+                            expert_id: eid,
+                            batch_count: m as u32,
+                            lat_offset_elems: lat_off as u32,
+                            out_offset_elems: ((64 + s * m) * MISTRAL5_MOE_LATENT_DIM) as u32,
+                            weight: 0.25,
+                            flags: BELL_FLAG_ALLOW_MULTI_BATCH,
+                            status: BELL_STATUS_PENDING,
+                            reserved: 0,
+                        });
+                    }
+                    seq += 1;
+                    let prev_ns = bell.timing_stats().total_busy_ns;
+                    let sum = bell
+                        .dispatch_and_wait(
+                            0,
+                            MISTRAL5_MOE_LATENT_DIM as u32,
+                            MISTRAL5_MOE_HIDDEN_DIM as u32,
+                            MISTRAL5_MOE_CLAMP,
+                            &tasks,
+                            seq,
+                        )
+                        .unwrap();
+                    assert_eq!(sum.executed_cpu as usize, n_cold);
+                    if r >= warmup {
+                        let dt_ns = bell.timing_stats().total_busy_ns - prev_ns;
+                        round_us.push((dt_ns as f64 / 1e3) / (n_cold as f64));
+                    }
+                }
+                round_us.sort_by(|a, b| a.total_cmp(b));
+                let p50 = round_us[round_us.len() / 2];
+                let p95 = round_us[(round_us.len() * 95) / 100];
+                let ts = bell.timing_stats();
+                let total_us = ts.total_busy_ns as f64 / 1e3;
+                let us_per_exp = total_us / (ts.executed_cpu_tasks.max(1) as f64);
+                let us_per_tok_exp = us_per_exp / (m as f64);
+                let pack_us = (ts.pack_ns as f64 / 1e3) / (ts.executed_cpu_tasks.max(1) as f64);
+                let layer_us = total_us / (ts.dispatches.max(1) as f64);
+                let active_cols = if m == 1 { nnz_t0 } else { nnz_union4 };
+                let eff_bytes = (MISTRAL5_EXPERT_UP_BYTES
+                    + (MISTRAL5_MOE_HIDDEN_DIM / 32) * MISTRAL5_MOE_LATENT_DIM
+                    + active_cols * (MISTRAL5_MOE_LATENT_DIM / 2))
+                    as f64;
+                let eff_gbs = (eff_bytes / 1e9) / (p50 / 1e6);
+                eprintln!(
+                    "M={m} cold={n_cold}: mean={us_per_exp:.2} p50={p50:.2} p95={p95:.2} us/exp ({us_per_tok_exp:.2} us/tok-exp, layer={layer_us:.1} us, eff_bw={eff_gbs:.1} GB/s, pack={pack_us:.2} us/exp)"
+                );
+            }
+        }
+
+        for &m in &[1usize, 4usize] {
+            let mut up_ns_sum = 0u64;
+            let mut down_ns_sum = 0u64;
+            let mut q8s = vec![kernels::Q8TokenBuf::default(); m];
+            let mut lats = Vec::with_capacity(m * MISTRAL5_MOE_LATENT_DIM);
+            for (t, q8) in q8s.iter_mut().enumerate().take(m) {
+                let x = make_m4_lat_with_sparsity(42 + t);
+                q8.quantize_from(&x);
+                lats.extend_from_slice(&x);
+            }
+            let q8_blks: Vec<*const kernels::Q8Block> =
+                q8s.iter().map(|b| b.blks.as_ptr()).collect();
+            let x_ptrs: Vec<*const f32> = (0..m)
+                .map(|t| unsafe { lats.as_ptr().add(t * MISTRAL5_MOE_LATENT_DIM) })
+                .collect();
+            let mut m4_buf = kernels::Q8Batch4Buf::default();
+            let q8_m4_ptr = if m == 4 {
+                m4_buf.quantize_from_ptrs(
+                    [x_ptrs[0], x_ptrs[1], x_ptrs[2], x_ptrs[3]],
+                    MISTRAL5_MOE_LATENT_DIM / 32,
+                );
+                m4_buf.blks.as_ptr()
+            } else {
+                std::ptr::null()
+            };
+            let mut hidden = vec![0.0f32; MISTRAL5_MOE_HIDDEN_DIM * m];
+            let mut gmasks = vec![0u32; MISTRAL5_MOE_HIDDEN_DIM / 32];
+            let mut acgs = Vec::with_capacity(128);
+            let mut amasks = Vec::with_capacity(128);
+            let mut out = vec![0.0f32; MISTRAL5_MOE_LATENT_DIM * m];
+            let n_it = 32usize;
+            for i in 0..n_it {
+                let off = (i % n_experts_pool) * blob_bytes;
+                let up_ptr = unsafe { blobs.as_ptr().add(off) };
+                let down_ptr = unsafe { blobs.as_ptr().add(off + MISTRAL5_EXPERT_UP_BYTES) };
+                let t0 = std::time::Instant::now();
+                kernels::mxfp4_up_q8_rows_relu2_masks(
+                    up_ptr,
+                    (MISTRAL5_MOE_LATENT_DIM / 32) * 17,
+                    &q8_blks,
+                    q8_m4_ptr,
+                    &x_ptrs,
+                    true,
+                    hidden.as_mut_ptr(),
+                    gmasks.as_mut_ptr(),
+                    0,
+                    MISTRAL5_MOE_HIDDEN_DIM,
+                    MISTRAL5_MOE_CLAMP,
+                );
+                let t1 = std::time::Instant::now();
+                kernels::compact_group_masks(&gmasks, &mut acgs, &mut amasks);
+                kernels::mxfp4_sparse_down_colmajor_rows(
+                    down_ptr,
+                    MISTRAL5_MOE_LATENT_DIM,
+                    &acgs,
+                    &amasks,
+                    hidden.as_ptr(),
+                    m,
+                    out.as_mut_ptr(),
+                    MISTRAL5_MOE_LATENT_DIM,
+                    0,
+                    MISTRAL5_MOE_LATENT_DIM,
+                    0.25,
+                );
+                let t2 = std::time::Instant::now();
+                if i >= 4 {
+                    up_ns_sum += (t1 - t0).as_nanos() as u64;
+                    down_ns_sum += (t2 - t1).as_nanos() as u64;
+                }
+            }
+            let cnt = (n_it - 4) as f64;
+            eprintln!(
+                "1-Ecore M={m}: W_up={:.1} us/exp ({:.1} us/16), W_down={:.1} us/exp ({:.1} us/16)",
+                (up_ns_sum as f64 / 1e3) / cnt,
+                (up_ns_sum as f64 / 1e3) / cnt / 16.0,
+                (down_ns_sum as f64 / 1e3) / cnt,
+                (down_ns_sum as f64 / 1e3) / cnt / 16.0,
+            );
+        }
+    }
+}

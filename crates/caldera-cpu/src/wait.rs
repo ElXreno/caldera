@@ -1,0 +1,276 @@
+use caldera_hal::{futex_wait, futex_wait_timeout};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+pub const MAX_UMWAIT_US: u64 = 20;
+pub const UMWAIT_CTRL_C02: u32 = 0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitOutcome {
+    Immediate,
+    Umwait,
+    Futex,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub fn rdtsc() -> u64 {
+    unsafe { std::arch::x86_64::_rdtsc() }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+pub fn rdtsc() -> u64 {
+    0
+}
+
+pub fn has_waitpkg() -> bool {
+    static WAITPKG: OnceLock<bool> = OnceLock::new();
+    *WAITPKG.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let max_leaf = std::arch::x86_64::__cpuid(0).eax;
+            if max_leaf < 7 {
+                return false;
+            }
+            let leaf7 = std::arch::x86_64::__cpuid_count(7, 0);
+            (leaf7.ecx & (1 << 5)) != 0
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    })
+}
+
+pub fn tsc_ticks_per_us() -> u64 {
+    static TICKS_PER_US: OnceLock<u64> = OnceLock::new();
+    *TICKS_PER_US.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let max_leaf = std::arch::x86_64::__cpuid(0).eax;
+            if max_leaf >= 0x15 {
+                let leaf15 = std::arch::x86_64::__cpuid(0x15);
+                if leaf15.eax != 0 && leaf15.ebx != 0 && leaf15.ecx != 0 {
+                    let hz = (leaf15.ecx as u64)
+                        .saturating_mul(leaf15.ebx as u64)
+                        .checked_div(leaf15.eax as u64)
+                        .unwrap_or(0);
+                    let per_us = hz / 1_000_000;
+                    if per_us > 0 {
+                        return per_us;
+                    }
+                }
+            }
+            if max_leaf >= 0x16 {
+                let leaf16 = std::arch::x86_64::__cpuid(0x16);
+                let base_mhz = (leaf16.eax & 0xffff) as u64;
+                if base_mhz > 0 {
+                    return base_mhz;
+                }
+            }
+            let t0 = Instant::now();
+            let c0 = rdtsc();
+            std::thread::sleep(Duration::from_millis(2));
+            let c1 = rdtsc();
+            let elapsed_us = t0.elapsed().as_micros() as u64;
+            if let Some(rate) = c1.wrapping_sub(c0).checked_div(elapsed_us)
+                && rate > 0
+            {
+                return rate;
+            }
+            3_000
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            1
+        }
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn umonitor_ptr(addr: *const u8) {
+    unsafe {
+        std::arch::asm!(
+            ".byte 0xf3, 0x0f, 0xae, 0xf0",
+            in("rax") addr,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn umwait_c02_deadline(deadline: u64) -> bool {
+    let lo = deadline as u32;
+    let hi = (deadline >> 32) as u32;
+    let timed_out: u8;
+    unsafe {
+        std::arch::asm!(
+            ".byte 0xf2, 0x0f, 0xae, 0xf1",
+            "setc {out}",
+            in("ecx") UMWAIT_CTRL_C02,
+            in("eax") lo,
+            in("edx") hi,
+            out = out(reg_byte) timed_out,
+            options(nostack),
+        );
+    }
+    timed_out != 0
+}
+
+struct SleepCounterGuard<'a>(&'a AtomicU32);
+
+impl Drop for SleepCounterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+#[inline]
+fn try_umwait_c02(
+    atom: &AtomicU32,
+    expected: u32,
+    max_umwait_us: u64,
+    umwait_max_tsc: Option<u32>,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let clamped_us = max_umwait_us.min(MAX_UMWAIT_US);
+        if clamped_us > 0 && has_waitpkg() {
+            let budget_tsc = clamped_us.saturating_mul(tsc_ticks_per_us());
+            let step_cap = umwait_max_tsc
+                .map(|v| v as u64)
+                .filter(|&v| v > 0)
+                .unwrap_or(budget_tsc)
+                .min(budget_tsc);
+            let end_tsc = rdtsc().wrapping_add(budget_tsc);
+            loop {
+                let now = rdtsc();
+                let remaining = end_tsc.wrapping_sub(now) as i64;
+                if remaining <= 0 {
+                    break;
+                }
+                unsafe {
+                    umonitor_ptr(atom as *const AtomicU32 as *const u8);
+                }
+                if atom.load(Ordering::Acquire) != expected {
+                    return true;
+                }
+                let step = (remaining as u64).min(step_cap);
+                let deadline = now.wrapping_add(step);
+                let _ = unsafe { umwait_c02_deadline(deadline) };
+                if atom.load(Ordering::Acquire) != expected {
+                    return true;
+                }
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (atom, expected, max_umwait_us, umwait_max_tsc);
+    false
+}
+
+pub fn wait_until_ne_umwait_futex(
+    atom: &AtomicU32,
+    expected: u32,
+    sleeping_counter: Option<&AtomicU32>,
+    max_umwait_us: u64,
+    umwait_max_tsc: Option<u32>,
+) -> WaitOutcome {
+    if atom.load(Ordering::Acquire) != expected {
+        return WaitOutcome::Immediate;
+    }
+
+    if try_umwait_c02(atom, expected, max_umwait_us, umwait_max_tsc) {
+        return WaitOutcome::Umwait;
+    }
+
+    if let Some(counter) = sleeping_counter {
+        counter.fetch_add(1, Ordering::SeqCst);
+        let _guard = SleepCounterGuard(counter);
+        while atom.load(Ordering::SeqCst) == expected {
+            futex_wait(atom, expected);
+            if atom.load(Ordering::Acquire) != expected {
+                return WaitOutcome::Futex;
+            }
+            if try_umwait_c02(atom, expected, max_umwait_us, umwait_max_tsc) {
+                return WaitOutcome::Umwait;
+            }
+        }
+    } else {
+        while atom.load(Ordering::Acquire) == expected {
+            futex_wait(atom, expected);
+            if atom.load(Ordering::Acquire) != expected {
+                return WaitOutcome::Futex;
+            }
+            if try_umwait_c02(atom, expected, max_umwait_us, umwait_max_tsc) {
+                return WaitOutcome::Umwait;
+            }
+        }
+    }
+    WaitOutcome::Futex
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn wait_until_ne_umwait_futex_active(
+    atom: &AtomicU32,
+    stop: &AtomicU32,
+    expected: u32,
+    sleeping_counter: Option<&AtomicU32>,
+    max_umwait_us: u64,
+    umwait_max_tsc: Option<u32>,
+    wake_state: &AtomicU32,
+    active_futex_timeout_ns: u64,
+) -> WaitOutcome {
+    if atom.load(Ordering::Acquire) != expected || stop.load(Ordering::Acquire) != 0 {
+        return WaitOutcome::Immediate;
+    }
+
+    if try_umwait_c02(atom, expected, max_umwait_us, umwait_max_tsc) {
+        return WaitOutcome::Umwait;
+    }
+
+    if let Some(counter) = sleeping_counter {
+        counter.fetch_add(1, Ordering::SeqCst);
+        let _guard = SleepCounterGuard(counter);
+        while atom.load(Ordering::SeqCst) == expected && stop.load(Ordering::SeqCst) == 0 {
+            let ws = wake_state.load(Ordering::SeqCst);
+            if (ws & 1) != 0 {
+                futex_wait_timeout(atom, expected, active_futex_timeout_ns);
+            } else {
+                if atom.load(Ordering::SeqCst) != expected || stop.load(Ordering::SeqCst) != 0 {
+                    return WaitOutcome::Futex;
+                }
+                futex_wait(wake_state, ws);
+            }
+            if atom.load(Ordering::Acquire) != expected || stop.load(Ordering::Acquire) != 0 {
+                return WaitOutcome::Futex;
+            }
+            if try_umwait_c02(atom, expected, max_umwait_us, umwait_max_tsc) {
+                return WaitOutcome::Umwait;
+            }
+        }
+    } else {
+        while atom.load(Ordering::Acquire) == expected && stop.load(Ordering::Acquire) == 0 {
+            let ws = wake_state.load(Ordering::SeqCst);
+            if (ws & 1) != 0 {
+                futex_wait_timeout(atom, expected, active_futex_timeout_ns);
+            } else {
+                if atom.load(Ordering::SeqCst) != expected || stop.load(Ordering::SeqCst) != 0 {
+                    return WaitOutcome::Futex;
+                }
+                futex_wait(wake_state, ws);
+            }
+            if atom.load(Ordering::Acquire) != expected || stop.load(Ordering::Acquire) != 0 {
+                return WaitOutcome::Futex;
+            }
+            if try_umwait_c02(atom, expected, max_umwait_us, umwait_max_tsc) {
+                return WaitOutcome::Umwait;
+            }
+        }
+    }
+    WaitOutcome::Futex
+}

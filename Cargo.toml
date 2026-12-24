@@ -1,0 +1,53 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/caldera-hal",
+    "crates/caldera-io",
+    "crates/caldera-cuda",
+    "crates/caldera-cpu",
+    "crates/caldera-formats",
+    "crates/caldera-kv",
+    "crates/caldera-models",
+    "crates/caldera-codec",
+    "crates/caldera-core",
+    "crates/caldera-server",
+    "crates/caldera-oracle",
+    "crates/caldera-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license-file = "LICENSE"
+
+[workspace.dependencies]
+blake3 = "1"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+caldera-hal = { path = "crates/caldera-hal" }
+caldera-io = { path = "crates/caldera-io" }
+caldera-cuda = { path = "crates/caldera-cuda" }
+caldera-cpu = { path = "crates/caldera-cpu" }
+caldera-formats = { path = "crates/caldera-formats" }
+caldera-kv = { path = "crates/caldera-kv" }
+caldera-models = { path = "crates/caldera-models" }
+caldera-codec = { path = "crates/caldera-codec" }
+caldera-core = { path = "crates/caldera-core" }
+caldera-server = { path = "crates/caldera-server" }
+caldera-oracle = { path = "crates/caldera-oracle" }
+
+[profile.dev]
+opt-level = 2
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3

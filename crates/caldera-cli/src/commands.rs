@@ -1,0 +1,1416 @@
+use crate::{
+    AuxModelsHost, AuxOnlyService, DeferredEngineService, EngineService, ModelRegistryService,
+    ServeConfig,
+};
+use caldera_codec::{ChatCodec, HfChatCodec, LoopBreakerMode, MistralTekkenCodec};
+use caldera_core::{
+    CalderaEngine, CapturedTrace, PolicyConfig, RequestPriority, SamplingParams,
+    capture_cpu_golden_trace, is_basalt_path,
+};
+use caldera_cuda::CudaRuntime;
+use caldera_formats::BasaltFile;
+use caldera_hal::{DType, HardwareCaps, LogLevel, log_info, set_log_level};
+use caldera_oracle::{
+    BenchConfig, BenchReport, BenchRunner, GoldenParityReport, GoldenTrace, ParityThresholds,
+    captured_trace_to_golden, run_mistral5_sequential_oracle, verify_golden_trace,
+};
+use serde_json::{Value, json};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Instant;
+
+pub fn version_string() -> String {
+    let ver = env!("CARGO_PKG_VERSION");
+    let hash = option_env!("CALDERA_GIT_HASH").unwrap_or("");
+    if hash.is_empty() {
+        format!("caldera {ver}")
+    } else {
+        format!("caldera {ver} ({hash})")
+    }
+}
+
+pub fn top_level_help() -> String {
+    format!(
+        "{}\nPure-Rust CUDA inference engine for hybrid MoE and dense GQA models.\n\n\
+Usage:\n  caldera <SUBCOMMAND> [OPTIONS]\n  caldera [--help | -h | --version | -V]\n\n\
+Subcommands:\n  \
+serve     Start the OpenAI and Anthropic compatible HTTP inference server\n  \
+bench     Run prefill/decode throughput and memory benchmark\n  \
+oracle    Capture or verify layer-by-layer parity against a golden trace\n  \
+inspect   Print detected CPU, RAM, GPU, and optional .basalt metadata as JSON\n  \
+help      Show help for caldera or a specific subcommand\n\n\
+Options:\n  \
+-h, --help      Print help information and exit\n  \
+-V, --version   Print version and git revision and exit\n\n\
+Examples:\n  \
+caldera inspect\n  \
+caldera serve --model /mnt/models/model.basalt --port 8100\n  \
+caldera bench --model /mnt/models/model.basalt --prompt-len 128 --gen-len 64 --json",
+        version_string()
+    )
+}
+
+pub fn help_text_for(subcommand: &str) -> Option<&'static str> {
+    match subcommand {
+        "serve" => Some(SERVE_HELP),
+        "bench" => Some(BENCH_HELP),
+        "oracle" => Some(ORACLE_HELP),
+        "inspect" => Some(INSPECT_HELP),
+        _ => None,
+    }
+}
+
+const SERVE_HELP: &str = "\
+Start the Caldera HTTP inference server (OpenAI /v1/chat/completions, /v1/embeddings, Anthropic /v1/messages, /v1/rerank, /rerank, and /v1/control endpoints).
+
+Usage:
+  caldera serve (--config <PATH> | --model <PATH> | --embed-model <PATH> | --rerank-model <PATH>) [OPTIONS]
+
+Options:
+  --config <PATH>              Path to JSON multi-model registry configuration
+  --model <PATH>               Path to .basalt file or safetensors directory
+  --embed-model <PATH>         Path to GGUF embedding model kept in pinned host RAM (0 MiB idle VRAM)
+  --rerank-model <PATH>        Path to GGUF reranker model kept in pinned host RAM (0 MiB idle VRAM)
+  --tokenizer <PATH>           Override tokenizer directory or .basalt path
+  --host <ADDR>                Bind address (default: 127.0.0.1)
+  --port <PORT>                Bind port (default: 8100)
+  --served-model-name <NAME>   Public model identifier advertised on API endpoints
+  --ctx-size <TOKENS>          Context window size (default: 1048576 for .basalt, 32768 otherwise)
+  --kv-dtype <fp8|nvfp4|int8|bf16> KV cache element dtype (default: model native for .basalt, bf16 otherwise)
+  --abl-proj <PATH>            Runtime refusal projection sidecar (.abl4)
+  --lora <PATH>                Dense LoRA adapter merged at load time (.lora)
+  --loop-breaker <MODE>        Loop breaker mode: off|observe|nudge|full (default: nudge for .basalt, observe otherwise)
+  --spec <0..=4>               Speculative decode depth (default: 3 for .basalt, 0 otherwise)
+  --no-mtp                     Disable multi-token prediction drafting
+  --allow-bg-batch-2           Allow concurrent background batch-2 decoding (default)
+  --no-bg-batch-2              Disable concurrent background batch-2 decoding
+  --max-ram-gib <GIB>          Override maximum host RAM pool size in GiB
+  --vram-headroom-mib <MIB>    Free VRAM headroom guarded by NVML watcher in MiB (default: 1331)
+  --park-dir <PATH>            Directory for persistent FlatCake prefix parking bundles
+  --idle-unload-secs <SECS>    Release GPU context after idle seconds for D3cold (default: 0 = off)
+  --log-level <warn|info|debug> Metadata-only log verbosity (default: info)
+  -h, --help                   Print this help message and exit
+
+Examples:
+  caldera serve --model /mnt/models/Mistral-5-Nano-Preview-MXFP4.basalt --port 8100
+  caldera serve --model /mnt/models/model.basalt --embed-model /mnt/models/aux/v5-small-retrieval-F16.gguf --rerank-model /mnt/models/aux/Qwen3-Reranker-0.6B-BF16.gguf
+  caldera serve --embed-model /mnt/models/aux/v5-small-retrieval-F16.gguf --rerank-model /mnt/models/aux/Qwen3-Reranker-0.6B-BF16.gguf --port 8096";
+
+const BENCH_HELP: &str = "\
+Run synthetic prefill and decode throughput benchmarks on the active GPU.
+
+Usage:
+  caldera bench --model <PATH> [OPTIONS]
+
+Options:
+  --model <PATH>               Path to .basalt file or safetensors directory (required)
+  --prompt-len <TOKENS>        Prompt length in tokens (default: 16)
+  --gen-len <TOKENS>           Generated tokens per run (default: 16)
+  --ctx-size <TOKENS>          Context window size (default: 4096)
+  --kv-dtype <fp8|nvfp4|int8|bf16> KV cache element dtype (default: model native for .basalt, bf16 otherwise)
+  --abl-proj <PATH>            Runtime refusal projection sidecar (.abl4)
+  --lora <PATH>                Dense LoRA adapter (.lora)
+  --loop-breaker <MODE>        Loop breaker mode: off|observe|nudge|full
+  --spec <0..=4>               Speculative decode depth (default: 3 for .basalt, 0 otherwise)
+  --no-mtp                     Disable multi-token prediction drafting
+  --allow-bg-batch-2           Enable concurrent background batch-2 decoding
+  --no-bg-batch-2              Disable concurrent background batch-2 decoding
+  --max-ram-gib <GIB>          Override maximum host RAM pool size in GiB
+  --log-level <warn|info|debug> Log verbosity (default: info)
+  --json                       Emit BenchReport as pretty JSON
+  --profile                    Print detailed Mistral-5 phase and GPU-synced profiles to stderr
+  -h, --help                   Print this help message and exit
+
+Examples:
+  caldera bench --model /mnt/models/model.basalt --prompt-len 128 --gen-len 64 --json";
+
+const ORACLE_HELP: &str = "\
+Capture or verify numerical parity against a CPU or GPU golden trace.
+
+Usage:
+  caldera oracle --model <PATH> (--dump <FILE> | --verify <FILE> | --sequential) [OPTIONS]
+
+Options:
+  --model <PATH>               Path to .basalt file or safetensors directory (required)
+  --dump <FILE>                Capture and write golden trace binary
+  --verify <FILE>              Verify GPU prefill against existing golden trace binary
+  --sequential                 Run sequential CPU reference then GPU verification (for .basalt)
+  --cpu-ref                    Capture golden trace using CPU reference implementation
+  --tokens <CSV>               Comma-separated token IDs (default: 1,2,3,4,5,6,7,8)
+  --kv-dtype <fp8|nvfp4|int8|bf16> KV cache element dtype (default: model native for .basalt, bf16 otherwise)
+  --thresholds <PROFILE>       Parity thresholds: bf16|quantized|mistral5|strict
+  --abl-proj <PATH>            Runtime refusal projection sidecar (.abl4)
+  --lora <PATH>                Dense LoRA adapter (.lora)
+  --log-level <warn|info|debug> Log verbosity (default: info)
+  -h, --help                   Print this help message and exit
+
+Examples:
+  caldera oracle --model /mnt/models/model.basalt --tokens 1,1468,1504 --dump golden.bin --sequential";
+
+const INSPECT_HELP: &str = "\
+Inspect detected host CPU topology, RAM, CUDA GPU capabilities, and optional .basalt file metadata.
+
+Usage:
+  caldera inspect [--model <PATH> | <PATH>] [OPTIONS]
+
+Options:
+  --model <PATH>               Optional .basalt model file to inspect
+  --log-level <warn|info|debug> Log verbosity (default: info)
+  -h, --help                   Print this help message and exit
+
+Examples:
+  caldera inspect
+  caldera inspect --model /mnt/models/Mistral-5-Nano-Preview-MXFP4.basalt";
+
+fn has_help_flag(args: &[String]) -> bool {
+    args.iter().any(|a| a == "-h" || a == "--help")
+}
+
+pub fn captured_to_golden(trace: CapturedTrace) -> GoldenTrace {
+    captured_trace_to_golden(trace)
+}
+
+pub fn parse_kv_dtype(s: &str) -> Result<DType, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "bf16" => Ok(DType::Bf16),
+        "f16" | "fp16" => Ok(DType::F16),
+        "fp8" | "fp8_e4m3" | "e4m3" => Ok(DType::Fp8E4m3),
+        "nvfp4" | "fp4" => Ok(DType::NvFp4),
+        "int8" | "q8_0" => Ok(DType::Q8_0),
+        other => Err(format!(
+            "unsupported --kv-dtype '{other}' (use bf16, fp16, fp8, nvfp4, or int8)"
+        )),
+    }
+}
+
+pub fn parse_loop_breaker(s: &str) -> Result<LoopBreakerMode, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "off" => Ok(LoopBreakerMode::Off),
+        "observe" => Ok(LoopBreakerMode::Observe),
+        "nudge" => Ok(LoopBreakerMode::Nudge),
+        "full" => Ok(LoopBreakerMode::Full),
+        other => Err(format!(
+            "unsupported --loop-breaker '{other}' (use off|observe|nudge|full)"
+        )),
+    }
+}
+
+pub fn parse_thresholds(s: &str) -> Result<ParityThresholds, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "bf16" => Ok(ParityThresholds::bf16()),
+        "quantized" | "fp8" | "mxfp4" => Ok(ParityThresholds::quantized()),
+        "mistral5" | "basalt" => Ok(ParityThresholds::mistral5()),
+        "strict" | "f32" => Ok(ParityThresholds::strict()),
+        other => Err(format!(
+            "unsupported --thresholds '{other}' (use bf16|quantized|mistral5|strict)"
+        )),
+    }
+}
+
+pub fn parse_spec_depth(s: &str) -> Result<usize, String> {
+    let v = s.parse::<usize>().map_err(|e| format!("bad --spec: {e}"))?;
+    if v > 15 {
+        return Err(format!("unsupported --spec '{v}' (expected 0..=15)"));
+    }
+    Ok(v)
+}
+
+fn next_flag_val(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
+    if *idx + 1 >= args.len() {
+        return Err(format!("missing value for {flag}"));
+    }
+    *idx += 1;
+    Ok(args[*idx].clone())
+}
+
+pub fn inspect_basalt(path: &Path) -> Result<Value, String> {
+    let bf = BasaltFile::open(path).map_err(|e| e.to_string())?;
+    let sections: Vec<Value> = bf
+        .sections()
+        .iter()
+        .map(|s| {
+            json!({
+                "name": s.name,
+                "offset": s.offset,
+                "bytes": s.bytes,
+                "part": s.part,
+            })
+        })
+        .collect();
+    let experts_layout = bf.experts_layout.as_ref().map(|el| {
+        json!({
+            "n_expert": el.n_expert,
+            "layers": el.entries.len(),
+            "total_bytes": el.total_bytes,
+            "blob_bytes": el.entries.first().map(|e| e.blob_bytes).unwrap_or(0),
+        })
+    });
+    let meta = bf.meta.as_ref().map(|m| {
+        let m5 = m.mistral5_config().ok();
+        let mg = m.muse_glimmer_config().ok();
+        json!({
+            "format": m.format,
+            "version": m.version,
+            "name": m.name,
+            "arch": m.arch,
+            "tensors_count": m.tensors.len(),
+            "mistral5": m5.map(|c| json!({
+                "block_count": c.block_count,
+                "context_length": c.context_length,
+                "embedding_length": c.embedding_length,
+                "vocab_size": c.vocab_size,
+                "expert_count": c.expert_count,
+                "expert_used_count": c.expert_used_count,
+                "expert_layer_count": c.expert_layer_count,
+                "nextn_depth": c.nextn_depth,
+            })),
+            "muse_glimmer": mg.map(|c| json!({
+                "block_count": c.block_count,
+                "context_length": c.context_length,
+                "embedding_length": c.embedding_length,
+                "feed_forward_length": c.feed_forward_length,
+                "vocab_size": c.vocab_size,
+                "sliding_window": c.sliding_window,
+                "has_dflash": c.dflash.is_some(),
+                "has_vision": c.vision.is_some(),
+            })),
+        })
+    });
+    Ok(json!({
+        "path": path.display().to_string(),
+        "version": bf.header.version,
+        "file_bytes": bf.header.file_bytes,
+        "sections": sections,
+        "experts_layout": experts_layout,
+        "meta": meta,
+    }))
+}
+
+fn load_basalt_chat_codec(path: &Path) -> Result<Arc<dyn ChatCodec>, String> {
+    if let Ok(bf) = BasaltFile::open(path)
+        && bf.meta.as_ref().is_some_and(|m| m.arch == "museglimmer")
+    {
+        let c =
+            caldera_codec::MuseGlimmerCodec::from_basalt_file(path).map_err(|e| e.to_string())?;
+        return Ok(Arc::new(c));
+    }
+    let c = MistralTekkenCodec::from_basalt_file(path).map_err(|e| e.to_string())?;
+    Ok(Arc::new(c))
+}
+
+pub fn load_chat_codec(
+    model_path: &Path,
+    tokenizer_dir: Option<&Path>,
+) -> Result<Arc<dyn ChatCodec>, String> {
+    if let Some(dir) = tokenizer_dir {
+        if is_basalt_path(dir) {
+            return load_basalt_chat_codec(dir);
+        }
+        let c = HfChatCodec::from_dir(dir).map_err(|e| e.to_string())?;
+        return Ok(Arc::new(c));
+    }
+    if is_basalt_path(model_path) {
+        return load_basalt_chat_codec(model_path);
+    }
+    let tok_dir = if model_path.is_dir() {
+        model_path.to_path_buf()
+    } else {
+        model_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    };
+    let c = HfChatCodec::from_dir(&tok_dir)
+        .map_err(|e| format!("failed to load tokenizer from {}: {e}", tok_dir.display()))?;
+    Ok(Arc::new(c))
+}
+
+pub fn cmd_inspect() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let tail = if args.first().map(String::as_str) == Some("inspect") {
+        &args[1..]
+    } else {
+        &args[..]
+    };
+    cmd_inspect_args(tail)
+}
+
+pub fn cmd_inspect_args(tail: &[String]) -> ExitCode {
+    if has_help_flag(tail) {
+        println!("{INSPECT_HELP}");
+        return ExitCode::SUCCESS;
+    }
+    let mut basalt_path: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < tail.len() {
+        let arg = tail[i].as_str();
+        if arg == "--model" {
+            match next_flag_val(tail, &mut i, arg) {
+                Ok(v) => basalt_path = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("caldera inspect: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+        } else if arg == "--log-level" {
+            match next_flag_val(tail, &mut i, arg).and_then(|v| LogLevel::parse(&v)) {
+                Ok(lvl) => set_log_level(lvl),
+                Err(e) => {
+                    eprintln!("caldera inspect: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+        } else if !arg.starts_with('-') && basalt_path.is_none() {
+            basalt_path = Some(PathBuf::from(arg));
+        } else {
+            eprintln!("caldera inspect: unknown flag {arg}");
+            return ExitCode::from(2);
+        }
+        i += 1;
+    }
+
+    let caps = HardwareCaps::detect();
+    let gpu = match CudaRuntime::new(0) {
+        Ok(rt) => json!({
+            "name": rt.info.name,
+            "cc": format!("{}.{}", rt.info.cc_major, rt.info.cc_minor),
+            "sm_count": rt.info.sm_count,
+            "l2_mib": rt.info.l2_bytes as f64 / 1_048_576.0,
+            "smem_per_sm_kb": rt.info.smem_per_sm / 1024,
+            "smem_per_cta_kb": rt.info.smem_per_cta / 1024,
+            "vram_free_gib": rt.info.vram_free as f64 / 1_073_741_824.0,
+            "vram_total_gib": rt.info.vram_total as f64 / 1_073_741_824.0,
+            "stream_mem_ops": rt.info.can_stream_mem_ops,
+        }),
+        Err(e) => json!({ "error": e.to_string() }),
+    };
+
+    let basalt = match basalt_path {
+        Some(ref p) if is_basalt_path(p) => match inspect_basalt(p) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                eprintln!("caldera inspect: failed to inspect {}: {e}", p.display());
+                return ExitCode::from(1);
+            }
+        },
+        Some(ref p) => {
+            eprintln!("caldera inspect: unsupported model file {}", p.display());
+            return ExitCode::from(2);
+        }
+        None => None,
+    };
+
+    let mut report = json!({
+        "hardware": caps,
+        "recommended_host_core": caps.cpu.host_core(),
+        "recommended_moe_workers": caps.cpu.moe_worker_cores(),
+        "recommended_grammar_cores": caps.cpu.grammar_cores(),
+        "gpu": gpu,
+    });
+    if let Some(b) = basalt {
+        report["basalt"] = b;
+    }
+    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    ExitCode::SUCCESS
+}
+
+pub fn run_bench_engine(
+    engine: &CalderaEngine,
+    prompt_len: usize,
+    gen_len: usize,
+) -> Result<(BenchReport, Vec<u32>), String> {
+    run_bench_engine_seeded(engine, prompt_len, gen_len, 1)
+}
+
+fn run_bench_engine_seeded(
+    engine: &CalderaEngine,
+    prompt_len: usize,
+    gen_len: usize,
+    seed: usize,
+) -> Result<(BenchReport, Vec<u32>), String> {
+    let vocab = engine.config().vocab_size.max(2);
+    let prompt_tokens: Vec<u32> = (0..prompt_len.max(1))
+        .map(|i| ((i * 7 + seed) % vocab) as u32)
+        .collect();
+    let warmup_tokens: Vec<u32> = (0..prompt_len.clamp(1, 256))
+        .map(|i| ((i * 11 + 3) % vocab) as u32)
+        .collect();
+
+    let _ = engine
+        .run_generation_unmasked(
+            &warmup_tokens,
+            2,
+            SamplingParams::greedy(),
+            RequestPriority::Interactive,
+            false,
+            |_| Ok(true),
+        )
+        .map_err(|e| e.to_string())?;
+
+    engine.reset_profile();
+    let mut runner = BenchRunner::start(BenchConfig {
+        device: engine.device_name().to_string(),
+        cc: engine.device_cc().to_string(),
+        prefill_tokens: prompt_tokens.len(),
+    });
+    let mut first = true;
+    let run = engine
+        .run_generation_unmasked(
+            &prompt_tokens,
+            gen_len,
+            SamplingParams::greedy(),
+            RequestPriority::Interactive,
+            false,
+            |_| {
+                if first {
+                    runner.mark_first_token();
+                    first = false;
+                } else {
+                    runner.record_decode_token();
+                }
+                Ok(true)
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    if first {
+        runner.mark_first_token();
+    }
+    let tel = engine.telemetry();
+    runner.record_vram_peak_mib(tel.vram_peak_mib);
+    runner.set_expert_vram_hit_pct(tel.expert_hit_pct as f64);
+    let report = runner.finish();
+    Ok((report, run.generated_tokens))
+}
+
+pub fn run_oracle_verify_engine(
+    engine: &CalderaEngine,
+    reference: &GoldenTrace,
+    thresholds: &ParityThresholds,
+) -> Result<GoldenParityReport, String> {
+    let captured = engine
+        .capture_prefill_trace(&reference.prompt_tokens)
+        .map_err(|e| e.to_string())?;
+    let candidate = captured_to_golden(captured);
+    Ok(verify_golden_trace(reference, &candidate, thresholds))
+}
+
+pub fn cmd_serve(args: &[String]) -> ExitCode {
+    if has_help_flag(args) {
+        println!("{SERVE_HELP}");
+        return ExitCode::SUCCESS;
+    }
+    let mut config_path: Option<PathBuf> = None;
+    let mut model_path: Option<PathBuf> = None;
+    let mut embed_model_path: Option<PathBuf> = None;
+    let mut rerank_model_path: Option<PathBuf> = None;
+    let mut tokenizer_dir: Option<PathBuf> = None;
+    let mut host: Option<String> = None;
+    let mut port: Option<u16> = None;
+    let mut ctx_size: Option<usize> = None;
+    let mut kv_dtype: Option<DType> = None;
+    let mut abl_proj: Option<PathBuf> = None;
+    let mut lora: Option<PathBuf> = None;
+    let mut loop_breaker: Option<LoopBreakerMode> = None;
+    let mut spec_depth: Option<usize> = None;
+    let mut no_mtp = false;
+    let mut allow_bg_batch_2: Option<bool> = None;
+    let mut max_ram_gib: Option<u64> = None;
+    let mut vram_headroom_mib: Option<usize> = None;
+    let mut park_dir: Option<PathBuf> = None;
+    let mut idle_unload_secs: u64 = 0;
+    let mut log_level: Option<LogLevel> = None;
+    let mut served_model_name: Option<String> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let res =
+            match arg {
+                "--config" => {
+                    next_flag_val(args, &mut i, arg).map(|v| config_path = Some(PathBuf::from(v)))
+                }
+                "--model" => {
+                    next_flag_val(args, &mut i, arg).map(|v| model_path = Some(PathBuf::from(v)))
+                }
+                "--embed-model" => next_flag_val(args, &mut i, arg)
+                    .map(|v| embed_model_path = Some(PathBuf::from(v))),
+                "--rerank-model" => next_flag_val(args, &mut i, arg)
+                    .map(|v| rerank_model_path = Some(PathBuf::from(v))),
+                "--tokenizer" => {
+                    next_flag_val(args, &mut i, arg).map(|v| tokenizer_dir = Some(PathBuf::from(v)))
+                }
+                "--host" => next_flag_val(args, &mut i, arg).map(|v| host = Some(v)),
+                "--port" => next_flag_val(args, &mut i, arg)
+                    .and_then(|v| v.parse::<u16>().map_err(|e| format!("bad --port: {e}")))
+                    .map(|v| port = Some(v)),
+                "--ctx-size" => next_flag_val(args, &mut i, arg)
+                    .and_then(|v| {
+                        v.parse::<usize>()
+                            .map_err(|e| format!("bad --ctx-size: {e}"))
+                    })
+                    .map(|v| ctx_size = Some(v)),
+                "--kv-dtype" => next_flag_val(args, &mut i, arg)
+                    .and_then(|v| parse_kv_dtype(&v))
+                    .map(|v| kv_dtype = Some(v)),
+                "--abl-proj" => {
+                    next_flag_val(args, &mut i, arg).map(|v| abl_proj = Some(PathBuf::from(v)))
+                }
+                "--lora" => next_flag_val(args, &mut i, arg).map(|v| lora = Some(PathBuf::from(v))),
+                "--loop-breaker" => next_flag_val(args, &mut i, arg)
+                    .and_then(|v| parse_loop_breaker(&v))
+                    .map(|v| loop_breaker = Some(v)),
+                "--spec" => next_flag_val(args, &mut i, arg)
+                    .and_then(|v| parse_spec_depth(&v))
+                    .map(|v| spec_depth = Some(v)),
+                "--no-mtp" => {
+                    no_mtp = true;
+                    Ok(())
+                }
+                "--allow-bg-batch-2" => {
+                    allow_bg_batch_2 = Some(true);
+                    Ok(())
+                }
+                "--no-bg-batch-2" => {
+                    allow_bg_batch_2 = Some(false);
+                    Ok(())
+                }
+                "--max-ram-gib" => next_flag_val(args, &mut i, arg)
+                    .and_then(|v| {
+                        v.parse::<u64>()
+                            .map_err(|e| format!("bad --max-ram-gib: {e}"))
+                    })
+                    .map(|v| max_ram_gib = Some(v)),
+                "--vram-headroom-mib" => next_flag_val(args, &mut i, arg)
+                    .and_then(|v| {
+                        v.parse::<usize>()
+                            .map_err(|e| format!("bad --vram-headroom-mib: {e}"))
+                    })
+                    .map(|v| vram_headroom_mib = Some(v)),
+                "--park-dir" => {
+                    next_flag_val(args, &mut i, arg).map(|v| park_dir = Some(PathBuf::from(v)))
+                }
+                "--idle-unload-secs" => next_flag_val(args, &mut i, arg)
+                    .and_then(|v| {
+                        v.parse::<u64>()
+                            .map_err(|e| format!("bad --idle-unload-secs: {e}"))
+                    })
+                    .map(|v| idle_unload_secs = v),
+                "--log-level" => next_flag_val(args, &mut i, arg)
+                    .and_then(|v| LogLevel::parse(&v))
+                    .map(|v| log_level = Some(v)),
+                "--served-model-name" => {
+                    next_flag_val(args, &mut i, arg).map(|v| served_model_name = Some(v))
+                }
+                other => Err(format!("unknown flag for serve: {other}")),
+            };
+        if let Err(e) = res {
+            eprintln!("caldera serve: {e}");
+            return ExitCode::from(2);
+        }
+        i += 1;
+    }
+
+    if let Some(cfg_path) = config_path {
+        let serve_cfg = match ServeConfig::from_file(&cfg_path) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("caldera serve: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        let resolved_log = match log_level {
+            Some(l) => l,
+            None => match serve_cfg.log_level.as_deref() {
+                Some(s) => match LogLevel::parse(s) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        eprintln!("caldera serve: {e}");
+                        return ExitCode::from(2);
+                    }
+                },
+                None => LogLevel::Info,
+            },
+        };
+        set_log_level(resolved_log);
+
+        let bind_host = host
+            .or_else(|| serve_cfg.host.clone())
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+        let bind_port = port.or(serve_cfg.port).unwrap_or(8090);
+        let addr: SocketAddr = match format!("{bind_host}:{bind_port}").parse() {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("caldera serve: invalid listen address {bind_host}:{bind_port}: {e}");
+                return ExitCode::from(2);
+            }
+        };
+
+        let rt = match tokio::runtime::Runtime::new() {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("caldera serve: failed to start tokio runtime: {e}");
+                return ExitCode::from(1);
+            }
+        };
+
+        let deferred_svc = Arc::new(DeferredEngineService::new(None));
+        let run_res: Result<(), String> = rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind(addr)
+                .await
+                .map_err(|e| format!("failed to bind {addr}: {e}"))?;
+            let bound_addr = listener.local_addr().unwrap_or(addr);
+            let serve_svc = Arc::clone(&deferred_svc);
+            let mut server_task = tokio::spawn(async move {
+                caldera_server::serve_listener(listener, serve_svc).await
+            });
+
+            let load_svc = Arc::clone(&deferred_svc);
+            let load_handle = tokio::task::spawn_blocking(move || {
+                let load_t0 = Instant::now();
+                let eff_embed = embed_model_path.or_else(|| serve_cfg.embed_model.clone());
+                let eff_rerank = rerank_model_path.or_else(|| serve_cfg.rerank_model.clone());
+                let aux = if eff_embed.is_some() || eff_rerank.is_some() {
+                    Some(Arc::new(AuxModelsHost::load(
+                        eff_embed.as_deref(),
+                        eff_rerank.as_deref(),
+                    )?))
+                } else {
+                    None
+                };
+                let registry = Arc::new(ModelRegistryService::from_config(&serve_cfg, aux.clone())?);
+                let wall_load_s = load_t0.elapsed().as_secs_f64();
+                let models_csv = registry.model_ids().join(",");
+                let embed_label = aux
+                    .as_ref()
+                    .and_then(|a| a.embed_model_id())
+                    .unwrap_or("none");
+                let rerank_label = aux
+                    .as_ref()
+                    .and_then(|a| a.rerank_model_id())
+                    .unwrap_or("none");
+                let aux_ram_mib = aux
+                    .as_ref()
+                    .map(|a| (a.pinned_host_bytes() as u64) / (1 << 20))
+                    .unwrap_or(0);
+                log_info(
+                    "serve",
+                    &format!(
+                        "{} mode=registry models=\"{}\" preload=\"{}\" embed_model=\"{}\" rerank_model=\"{}\" aux_ram_mib={} load_s={:.3} listen={bound_addr}",
+                        version_string(),
+                        models_csv,
+                        serve_cfg.preload.as_deref().unwrap_or("none"),
+                        embed_label,
+                        rerank_label,
+                        aux_ram_mib,
+                        wall_load_s,
+                    ),
+                );
+                load_svc.set_ready_registry(registry);
+                Ok::<(), String>(())
+            });
+
+            let load_res = load_handle
+                .await
+                .map_err(|e| format!("registry init task failed: {e}"))?;
+            if let Err(e) = load_res {
+                server_task.abort();
+                return Err(e);
+            }
+
+            match (&mut server_task).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(format!("server error: {e}")),
+                Err(e) => Err(format!("server task panicked: {e}")),
+            }
+        });
+        if let Err(e) = run_res {
+            eprintln!("caldera serve: {e}");
+            return ExitCode::from(1);
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    set_log_level(log_level.unwrap_or(LogLevel::Info));
+    let host = host.unwrap_or_else(|| "127.0.0.1".to_string());
+    let port = port.unwrap_or(8100);
+
+    if model_path.is_none() && embed_model_path.is_none() && rerank_model_path.is_none() {
+        eprintln!(
+            "caldera serve: at least one of --model, --embed-model, or --rerank-model is required"
+        );
+        return ExitCode::from(2);
+    }
+
+    let llm_setup = if let Some(model_path) = model_path {
+        let is_basalt = is_basalt_path(&model_path);
+        let codec = match load_chat_codec(&model_path, tokenizer_dir.as_deref()) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("caldera serve: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let mut policy = PolicyConfig::default_for(model_path);
+        policy.ctx_size = ctx_size.unwrap_or(if is_basalt { policy.ctx_size } else { 32_768 });
+        policy.kv_dtype = kv_dtype.unwrap_or(if is_basalt {
+            policy.kv_dtype
+        } else {
+            DType::Bf16
+        });
+        policy.abl_proj = abl_proj;
+        policy.lora = lora;
+        let resolved_lb = loop_breaker.unwrap_or(if is_basalt {
+            LoopBreakerMode::Nudge
+        } else {
+            LoopBreakerMode::Observe
+        });
+        policy.loop_breaker = resolved_lb;
+        if let Some(depth) = spec_depth {
+            policy.spec_depth = depth;
+        }
+        if no_mtp {
+            policy.use_mtp = false;
+        }
+        if let Some(bg) = allow_bg_batch_2 {
+            policy.allow_bg_batch_2 = bg;
+        }
+        policy.max_ram_gib = max_ram_gib;
+        if let Some(headroom) = vram_headroom_mib {
+            policy.vram_headroom_mib = headroom;
+        }
+        policy.park_dir = park_dir;
+        policy.idle_unload_secs = idle_unload_secs;
+        Some((policy, codec, resolved_lb))
+    } else {
+        None
+    };
+
+    let addr: SocketAddr = match format!("{host}:{port}").parse() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("caldera serve: invalid listen address {host}:{port}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("caldera serve: failed to start tokio runtime: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let deferred_svc = Arc::new(DeferredEngineService::new(served_model_name.clone()));
+    let run_res: Result<(), String> = rt.block_on(async move {
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|e| format!("failed to bind {addr}: {e}"))?;
+        let bound_addr = listener.local_addr().unwrap_or(addr);
+        let serve_svc = Arc::clone(&deferred_svc);
+        let mut server_task =
+            tokio::spawn(async move { caldera_server::serve_listener(listener, serve_svc).await });
+
+        let load_svc = Arc::clone(&deferred_svc);
+        let load_handle = tokio::task::spawn_blocking(move || {
+            let load_t0 = Instant::now();
+            if let Some((policy, codec, resolved_lb)) = llm_setup {
+                let engine = Arc::new(
+                    CalderaEngine::load(policy)
+                        .map_err(|e| format!("failed to load model: {e}"))?,
+                );
+                let aux = if embed_model_path.is_some() || rerank_model_path.is_some() {
+                    Some(Arc::new(AuxModelsHost::load(
+                        embed_model_path.as_deref(),
+                        rerank_model_path.as_deref(),
+                    )?))
+                } else {
+                    None
+                };
+                let wall_load_s = load_t0.elapsed().as_secs_f64();
+                let info = engine.startup_info();
+                let load_gb = info.load_bytes as f64 / 1e9;
+                let load_s = wall_load_s;
+                let load_gb_s = if load_s > 0.0 && info.load_bytes > 0 {
+                    load_gb / load_s
+                } else {
+                    0.0
+                };
+                let kv_label = match info.kv_dtype {
+                    DType::NvFp4 => "nvfp4",
+                    DType::Q8_0 => "int8",
+                    DType::F16 => "fp16",
+                    DType::Fp8E4m3 => "fp8",
+                    DType::Bf16 => "bf16",
+                    other => {
+                        let _ = other;
+                        "other"
+                    }
+                };
+                let served_label = served_model_name
+                    .as_deref()
+                    .unwrap_or(info.model_id.as_str());
+                let embed_label = aux
+                    .as_ref()
+                    .and_then(|a| a.embed_model_id())
+                    .unwrap_or("none");
+                let rerank_label = aux
+                    .as_ref()
+                    .and_then(|a| a.rerank_model_id())
+                    .unwrap_or("none");
+                let aux_ram_mib = aux
+                    .as_ref()
+                    .map(|a| (a.pinned_host_bytes() as u64) / (1 << 20))
+                    .unwrap_or(0);
+                log_info(
+                    "serve",
+                    &format!(
+                        "{} gpu=\"{}\" cc={} vram_total_mib={} model=\"{}\" path=\"{}\" embed_model=\"{}\" rerank_model=\"{}\" aux_ram_mib={} abl4={} lora={} ctx_size={} kv_dtype={} bg_batch_2={} load_gb={:.2} load_s={:.3} load_gb_s={:.2} vram_split_mib=weights:{}/experts:{}/kv:{}/free:{} listen={bound_addr}",
+                        version_string(),
+                        info.device_name,
+                        info.device_cc,
+                        info.vram_total_mib,
+                        served_label,
+                        info.model_path.display(),
+                        embed_label,
+                        rerank_label,
+                        aux_ram_mib,
+                        info.abl4.as_deref().unwrap_or("none"),
+                        info.lora.as_deref().unwrap_or("none"),
+                        info.ctx_size,
+                        kv_label,
+                        if info.allow_bg_batch_2 { "on" } else { "off" },
+                        load_gb,
+                        load_s,
+                        load_gb_s,
+                        info.vram_weights_mib,
+                        info.vram_experts_mib,
+                        info.vram_kv_mib,
+                        info.vram_free_mib,
+                    ),
+                );
+                load_svc.set_ready(Arc::new(
+                    EngineService::new_with_served_name(
+                        engine,
+                        codec,
+                        resolved_lb,
+                        served_model_name,
+                    )
+                    .with_aux(aux),
+                ));
+            } else {
+                let aux = Arc::new(AuxModelsHost::load(
+                    embed_model_path.as_deref(),
+                    rerank_model_path.as_deref(),
+                )?);
+                let wall_load_s = load_t0.elapsed().as_secs_f64();
+                let (vram_used_mib, vram_free_mib) = aux.vram_used_free_mib();
+                let aux_ram_mib = (aux.pinned_host_bytes() as u64) / (1 << 20);
+                log_info(
+                    "serve",
+                    &format!(
+                        "{} gpu=\"{}\" cc={} vram_total_mib={} mode=aux_only embed_model=\"{}\" rerank_model=\"{}\" aux_ram_mib={} vram_used_mib={} vram_free_mib={} load_s={:.2} listen={bound_addr}",
+                        version_string(),
+                        aux.device_name(),
+                        aux.device_cc(),
+                        aux.vram_total_mib(),
+                        aux.embed_model_id().unwrap_or("none"),
+                        aux.rerank_model_id().unwrap_or("none"),
+                        aux_ram_mib,
+                        vram_used_mib,
+                        vram_free_mib,
+                        wall_load_s,
+                    ),
+                );
+                load_svc.set_ready_aux_only(Arc::new(AuxOnlyService::new(
+                    aux,
+                    served_model_name,
+                )));
+            }
+            Ok::<(), String>(())
+        });
+
+        let load_res = load_handle
+            .await
+            .map_err(|e| format!("model load task failed: {e}"))?;
+        if let Err(e) = load_res {
+            server_task.abort();
+            return Err(e);
+        }
+
+        match (&mut server_task).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(format!("server error: {e}")),
+            Err(e) => Err(format!("server task panicked: {e}")),
+        }
+    });
+    if let Err(e) = run_res {
+        eprintln!("caldera serve: {e}");
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
+}
+
+pub fn cmd_bench(args: &[String]) -> ExitCode {
+    if has_help_flag(args) {
+        println!("{BENCH_HELP}");
+        return ExitCode::SUCCESS;
+    }
+    let mut model_path: Option<PathBuf> = None;
+    let mut prompt_len: usize = 16;
+    let mut gen_len: usize = 16;
+    let mut ctx_size: usize = 4096;
+    let mut kv_dtype: Option<DType> = None;
+    let mut abl_proj: Option<PathBuf> = None;
+    let mut lora: Option<PathBuf> = None;
+    let mut loop_breaker: Option<LoopBreakerMode> = None;
+    let mut spec_depth: Option<usize> = None;
+    let mut no_mtp = false;
+    let mut allow_bg_batch_2: Option<bool> = None;
+    let mut max_ram_gib: Option<u64> = None;
+    let mut json_out = false;
+    let mut profile = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let res = match arg {
+            "--model" => {
+                next_flag_val(args, &mut i, arg).map(|v| model_path = Some(PathBuf::from(v)))
+            }
+            "--prompt-len" => next_flag_val(args, &mut i, arg)
+                .and_then(|v| {
+                    v.parse::<usize>()
+                        .map_err(|e| format!("bad --prompt-len: {e}"))
+                })
+                .map(|v| prompt_len = v),
+            "--gen-len" => next_flag_val(args, &mut i, arg)
+                .and_then(|v| {
+                    v.parse::<usize>()
+                        .map_err(|e| format!("bad --gen-len: {e}"))
+                })
+                .map(|v| gen_len = v),
+            "--ctx-size" => next_flag_val(args, &mut i, arg)
+                .and_then(|v| {
+                    v.parse::<usize>()
+                        .map_err(|e| format!("bad --ctx-size: {e}"))
+                })
+                .map(|v| ctx_size = v),
+            "--kv-dtype" => next_flag_val(args, &mut i, arg)
+                .and_then(|v| parse_kv_dtype(&v))
+                .map(|v| kv_dtype = Some(v)),
+            "--abl-proj" => {
+                next_flag_val(args, &mut i, arg).map(|v| abl_proj = Some(PathBuf::from(v)))
+            }
+            "--lora" => next_flag_val(args, &mut i, arg).map(|v| lora = Some(PathBuf::from(v))),
+            "--loop-breaker" => next_flag_val(args, &mut i, arg)
+                .and_then(|v| parse_loop_breaker(&v))
+                .map(|v| loop_breaker = Some(v)),
+            "--spec" => next_flag_val(args, &mut i, arg)
+                .and_then(|v| parse_spec_depth(&v))
+                .map(|v| spec_depth = Some(v)),
+            "--no-mtp" => {
+                no_mtp = true;
+                Ok(())
+            }
+            "--allow-bg-batch-2" => {
+                allow_bg_batch_2 = Some(true);
+                Ok(())
+            }
+            "--no-bg-batch-2" => {
+                allow_bg_batch_2 = Some(false);
+                Ok(())
+            }
+            "--max-ram-gib" => next_flag_val(args, &mut i, arg)
+                .and_then(|v| {
+                    v.parse::<u64>()
+                        .map_err(|e| format!("bad --max-ram-gib: {e}"))
+                })
+                .map(|v| max_ram_gib = Some(v)),
+            "--log-level" => next_flag_val(args, &mut i, arg)
+                .and_then(|v| LogLevel::parse(&v))
+                .map(set_log_level),
+            "--json" => {
+                json_out = true;
+                Ok(())
+            }
+            "--profile" => {
+                profile = true;
+                Ok(())
+            }
+            other => Err(format!("unknown flag for bench: {other}")),
+        };
+        if let Err(e) = res {
+            eprintln!("caldera bench: {e}");
+            return ExitCode::from(2);
+        }
+        i += 1;
+    }
+
+    let Some(model_path) = model_path else {
+        eprintln!("caldera bench: --model <path> is required");
+        return ExitCode::from(2);
+    };
+    let is_basalt = is_basalt_path(&model_path);
+
+    let mut policy = PolicyConfig::default_for(model_path);
+    policy.ctx_size = ctx_size.max(prompt_len + gen_len + 64);
+    policy.kv_dtype = kv_dtype.unwrap_or(if is_basalt {
+        policy.kv_dtype
+    } else {
+        DType::Bf16
+    });
+    policy.abl_proj = abl_proj;
+    policy.lora = lora;
+    policy.loop_breaker = loop_breaker.unwrap_or(if is_basalt {
+        LoopBreakerMode::Nudge
+    } else {
+        LoopBreakerMode::Observe
+    });
+    if let Some(depth) = spec_depth {
+        policy.spec_depth = depth;
+    }
+    if no_mtp {
+        policy.use_mtp = false;
+    }
+    if let Some(bg) = allow_bg_batch_2 {
+        policy.allow_bg_batch_2 = bg;
+    }
+    policy.max_ram_gib = max_ram_gib;
+
+    let load_t0 = Instant::now();
+    let engine = match CalderaEngine::load(policy) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("caldera bench: failed to load model: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let load_ms = load_t0.elapsed().as_secs_f64() * 1000.0;
+    let load_gb_s = engine
+        .mistral5_profile()
+        .map(|p| {
+            if load_ms > 0.0 {
+                (p.phase.load_bytes as f64 / 1e9) / (load_ms / 1000.0)
+            } else {
+                0.0
+            }
+        })
+        .unwrap_or(0.0);
+    let (report, _) = match run_bench_engine(&engine, prompt_len, gen_len) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("caldera bench: execution failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if profile && let Some(live_prof) = engine.mistral5_profile() {
+        eprintln!(
+            "=== LIVE PROFILE ===\n{}",
+            serde_json::to_string_pretty(&live_prof).unwrap()
+        );
+        engine.set_profile_gpu_phases(true);
+        let _ = run_bench_engine_seeded(&engine, prompt_len, gen_len.min(16), 13);
+        engine.set_profile_gpu_phases(false);
+        if let Some(gpu_prof) = engine.mistral5_profile() {
+            eprintln!(
+                "=== GPU-SYNCED PHASE PROFILE ===\n{}",
+                serde_json::to_string_pretty(&gpu_prof).unwrap()
+            );
+        }
+    }
+    if json_out {
+        let mut val = serde_json::to_value(&report).unwrap();
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("load_ms".to_string(), json!(load_ms));
+            obj.insert("load_s".to_string(), json!(load_ms / 1000.0));
+            obj.insert("load_gb_s".to_string(), json!(load_gb_s));
+        }
+        println!("{}", serde_json::to_string_pretty(&val).unwrap());
+    } else {
+        println!(
+            "device={} cc={} load_ms={:.1} load_gb_s={:.2} ttft_ms={:.2} tpot_ms={:.2} decode_tok_s={:.2} vram_peak_mib={} host_cpu_pct={:.2} zswap_delta_pages={}",
+            report.device,
+            report.cc,
+            load_ms,
+            load_gb_s,
+            report.ttft_ms,
+            report.tpot_ms,
+            report.decode_tok_s,
+            report.vram_peak_mib,
+            report.host_cpu_pct,
+            report.zswap_delta_pages
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+pub fn cmd_oracle(args: &[String]) -> ExitCode {
+    if has_help_flag(args) {
+        println!("{ORACLE_HELP}");
+        return ExitCode::SUCCESS;
+    }
+    let mut model_path: Option<PathBuf> = None;
+    let mut dump_path: Option<PathBuf> = None;
+    let mut verify_path: Option<PathBuf> = None;
+    let mut abl_proj: Option<PathBuf> = None;
+    let mut lora: Option<PathBuf> = None;
+    let mut tokens: Vec<u32> = vec![1, 2, 3, 4, 5, 6, 7, 8];
+    let mut kv_dtype: Option<DType> = None;
+    let mut thresholds: Option<ParityThresholds> = None;
+    let mut cpu_ref = false;
+    let mut sequential = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let res = match arg {
+            "--model" => {
+                next_flag_val(args, &mut i, arg).map(|v| model_path = Some(PathBuf::from(v)))
+            }
+            "--dump" => {
+                next_flag_val(args, &mut i, arg).map(|v| dump_path = Some(PathBuf::from(v)))
+            }
+            "--verify" => {
+                next_flag_val(args, &mut i, arg).map(|v| verify_path = Some(PathBuf::from(v)))
+            }
+            "--abl-proj" => {
+                next_flag_val(args, &mut i, arg).map(|v| abl_proj = Some(PathBuf::from(v)))
+            }
+            "--lora" => next_flag_val(args, &mut i, arg).map(|v| lora = Some(PathBuf::from(v))),
+            "--tokens" => next_flag_val(args, &mut i, arg).and_then(|v| {
+                let parsed: Result<Vec<u32>, _> = v
+                    .split(',')
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.trim().parse::<u32>())
+                    .collect();
+                parsed
+                    .map_err(|e| format!("bad --tokens: {e}"))
+                    .map(|t| tokens = t)
+            }),
+            "--kv-dtype" => next_flag_val(args, &mut i, arg)
+                .and_then(|v| parse_kv_dtype(&v))
+                .map(|v| kv_dtype = Some(v)),
+            "--thresholds" => next_flag_val(args, &mut i, arg)
+                .and_then(|v| parse_thresholds(&v))
+                .map(|v| thresholds = Some(v)),
+            "--cpu-ref" => {
+                cpu_ref = true;
+                Ok(())
+            }
+            "--sequential" => {
+                sequential = true;
+                Ok(())
+            }
+            "--log-level" => next_flag_val(args, &mut i, arg)
+                .and_then(|v| LogLevel::parse(&v))
+                .map(set_log_level),
+            other => Err(format!("unknown flag for oracle: {other}")),
+        };
+        if let Err(e) = res {
+            eprintln!("caldera oracle: {e}");
+            return ExitCode::from(2);
+        }
+        i += 1;
+    }
+
+    let Some(model_path) = model_path else {
+        eprintln!("caldera oracle: --model <path> is required");
+        return ExitCode::from(2);
+    };
+    if dump_path.is_none() && verify_path.is_none() && !sequential {
+        eprintln!(
+            "caldera oracle: either --dump <golden.bin> or --verify <golden.bin> is required"
+        );
+        return ExitCode::from(2);
+    }
+
+    let is_basalt = is_basalt_path(&model_path);
+    let default_basalt_kv = PolicyConfig::default_for(model_path.clone()).kv_dtype;
+    let resolved_kv = kv_dtype.unwrap_or(if is_basalt {
+        default_basalt_kv
+    } else {
+        DType::Bf16
+    });
+    let resolved_thresholds = thresholds.unwrap_or_else(|| {
+        if is_basalt {
+            ParityThresholds::mistral5()
+        } else {
+            ParityThresholds::bf16()
+        }
+    });
+
+    if sequential || (is_basalt && dump_path.is_some() && verify_path.is_some()) {
+        let golden_path = dump_path
+            .as_deref()
+            .or(verify_path.as_deref())
+            .unwrap_or_else(|| Path::new("golden.bin"));
+        let report = match run_mistral5_sequential_oracle(
+            &model_path,
+            golden_path,
+            &tokens,
+            abl_proj.as_deref(),
+            lora.as_deref(),
+            resolved_kv,
+            &resolved_thresholds,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("caldera oracle: sequential verification failed: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        println!("{}", report.to_json_pretty().unwrap());
+        return if report.passed {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        };
+    }
+
+    if cpu_ref && let Some(ref path) = dump_path {
+        let captured = match capture_cpu_golden_trace(
+            &model_path,
+            &tokens,
+            abl_proj.as_deref(),
+            lora.as_deref(),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("caldera oracle: cpu reference failed: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let golden = captured_to_golden(captured);
+        if let Err(e) = golden.save(path) {
+            eprintln!("caldera oracle: failed to save {}: {e}", path.display());
+            return ExitCode::from(1);
+        }
+        let summary = json!({
+            "saved": path.display().to_string(),
+            "model_id": golden.model_id,
+            "prompt_tokens": golden.prompt_tokens.len(),
+            "layers": golden.layers.len(),
+            "hidden_size": golden.hidden_size,
+            "vocab_size": golden.vocab_size,
+        });
+        println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+        if verify_path.is_none() {
+            return ExitCode::SUCCESS;
+        }
+    }
+
+    let mut policy = PolicyConfig::default_for(model_path);
+    policy.ctx_size = 4096.max(tokens.len() + 64);
+    policy.kv_dtype = resolved_kv;
+    policy.abl_proj = abl_proj;
+    policy.lora = lora;
+    let engine = match CalderaEngine::load(policy) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("caldera oracle: failed to load model: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    if !cpu_ref && let Some(ref path) = dump_path {
+        let captured = match engine.capture_prefill_trace(&tokens) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("caldera oracle: prefill failed: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let golden = captured_to_golden(captured);
+        if let Err(e) = golden.save(path) {
+            eprintln!("caldera oracle: failed to save {}: {e}", path.display());
+            return ExitCode::from(1);
+        }
+        let summary = json!({
+            "saved": path.display().to_string(),
+            "model_id": golden.model_id,
+            "prompt_tokens": golden.prompt_tokens.len(),
+            "layers": golden.layers.len(),
+            "hidden_size": golden.hidden_size,
+            "vocab_size": golden.vocab_size,
+        });
+        println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+    }
+
+    if let Some(ref path) = verify_path {
+        let reference = match GoldenTrace::load(path) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("caldera oracle: failed to load {}: {e}", path.display());
+                return ExitCode::from(1);
+            }
+        };
+        let report = match run_oracle_verify_engine(&engine, &reference, &resolved_thresholds) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("caldera oracle: verification failed: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        println!("{}", report.to_json_pretty().unwrap());
+        if !report.passed {
+            return ExitCode::from(1);
+        }
+    }
+
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parsers_and_basalt_inspect_live() {
+        assert_eq!(parse_spec_depth("0").unwrap(), 0);
+        assert_eq!(parse_spec_depth("3").unwrap(), 3);
+        assert_eq!(parse_spec_depth("4").unwrap(), 4);
+        assert_eq!(parse_spec_depth("15").unwrap(), 15);
+        assert!(parse_spec_depth("16").is_err());
+        assert_eq!(parse_loop_breaker("nudge").unwrap(), LoopBreakerMode::Nudge);
+        assert_eq!(parse_kv_dtype("fp8").unwrap(), DType::Fp8E4m3);
+        assert_eq!(parse_kv_dtype("nvfp4").unwrap(), DType::NvFp4);
+        assert_eq!(parse_kv_dtype("int8").unwrap(), DType::Q8_0);
+        assert_eq!(
+            parse_thresholds("mistral5").unwrap().max_abs_err,
+            ParityThresholds::mistral5().max_abs_err
+        );
+
+        let real_basalt =
+            Path::new("/mnt/models/mistral-5-nano-basalt/Mistral-5-Nano-Preview-MXFP4.basalt");
+        if real_basalt.is_file() {
+            assert!(is_basalt_path(real_basalt));
+            let val = inspect_basalt(real_basalt).unwrap();
+            assert_eq!(val["meta"]["arch"], "mistral5");
+            assert_eq!(val["experts_layout"]["n_expert"], 512);
+            let codec = load_chat_codec(real_basalt, None).unwrap();
+            assert_eq!(codec.dialect(), caldera_codec::ChatDialect::MistralTekken);
+        }
+
+        assert!(version_string().starts_with("caldera "));
+        assert!(top_level_help().contains("serve"));
+        assert!(help_text_for("serve").unwrap().contains("--log-level"));
+        assert!(help_text_for("serve").unwrap().contains("--embed-model"));
+        assert!(help_text_for("serve").unwrap().contains("--rerank-model"));
+        assert!(help_text_for("serve").unwrap().contains("--park-dir"));
+        assert!(
+            help_text_for("serve")
+                .unwrap()
+                .contains("--idle-unload-secs")
+        );
+        assert!(help_text_for("bench").unwrap().contains("--prompt-len"));
+        assert!(help_text_for("oracle").unwrap().contains("--sequential"));
+        assert!(help_text_for("inspect").unwrap().contains("--model"));
+        assert_eq!(cmd_serve(&["--help".to_string()]), ExitCode::SUCCESS);
+        assert_eq!(cmd_bench(&["-h".to_string()]), ExitCode::SUCCESS);
+        assert_eq!(cmd_oracle(&["--help".to_string()]), ExitCode::SUCCESS);
+        assert_eq!(cmd_inspect_args(&["-h".to_string()]), ExitCode::SUCCESS);
+    }
+}
