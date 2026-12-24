@@ -110,7 +110,7 @@ pub struct ParkedKvBlockMeta {
 
 struct KvSuperblockState {
     free_subpages: Vec<u32>,
-    allocated_mask: Vec<bool>,
+    refcounts: Vec<u32>,
     allocated_count: usize,
 }
 
@@ -122,7 +122,7 @@ impl KvSuperblockState {
         }
         Self {
             free_subpages,
-            allocated_mask: vec![false; pages_per_superblock],
+            refcounts: vec![0; pages_per_superblock],
             allocated_count: 0,
         }
     }
@@ -201,7 +201,7 @@ impl PagedKvAllocator {
         self.validate_arena(arena)?;
         for (&sb_idx, state) in self.superblocks.iter_mut().rev() {
             if let Some(sub) = state.free_subpages.pop() {
-                state.allocated_mask[sub as usize] = true;
+                state.refcounts[sub as usize] = 1;
                 state.allocated_count += 1;
                 self.allocated_pages += 1;
                 let page_id = self.encode_page_id(sb_idx, sub)?;
@@ -214,12 +214,33 @@ impl PagedKvAllocator {
             page_bytes: self.page_bytes,
             superblock_bytes: self.superblock_bytes,
         })?;
-        state.allocated_mask[sub as usize] = true;
+        state.refcounts[sub as usize] = 1;
         state.allocated_count = 1;
         let page_id = self.encode_page_id(sb_idx, sub)?;
         self.superblocks.insert(sb_idx, state);
         self.allocated_pages += 1;
         Ok(KvPageHandle(page_id))
+    }
+
+    pub fn retain_page(&mut self, handle: KvPageHandle) -> Result<(), KvError> {
+        let (sb_idx, sub) = self.decode_page_id(handle.0);
+        let state = self
+            .superblocks
+            .get_mut(&sb_idx)
+            .ok_or(KvError::InvalidPageHandle(handle.0))?;
+        if sub >= self.pages_per_superblock || state.refcounts[sub] == 0 {
+            return Err(KvError::InvalidPageHandle(handle.0));
+        }
+        state.refcounts[sub] = state.refcounts[sub].saturating_add(1);
+        Ok(())
+    }
+
+    pub fn page_refcount(&self, handle: KvPageHandle) -> u32 {
+        let (sb_idx, sub) = self.decode_page_id(handle.0);
+        self.superblocks
+            .get(&sb_idx)
+            .and_then(|s| s.refcounts.get(sub).copied())
+            .unwrap_or(0)
     }
 
     pub fn alloc_pages(
@@ -252,13 +273,15 @@ impl PagedKvAllocator {
         if sub >= self.pages_per_superblock {
             return Err(KvError::InvalidPageHandle(handle.0));
         }
-        if !state.allocated_mask[sub] {
+        if state.refcounts[sub] == 0 {
             return Err(KvError::DoubleFreePage(handle.0));
         }
-        state.allocated_mask[sub] = false;
-        state.allocated_count -= 1;
-        state.free_subpages.push(sub as u32);
-        self.allocated_pages -= 1;
+        state.refcounts[sub] -= 1;
+        if state.refcounts[sub] == 0 {
+            state.allocated_count -= 1;
+            state.free_subpages.push(sub as u32);
+            self.allocated_pages -= 1;
+        }
         Ok(())
     }
 
@@ -389,12 +412,7 @@ impl PagedKvAllocator {
     }
 
     pub fn is_allocated(&self, handle: KvPageHandle) -> bool {
-        let (sb_idx, sub) = self.decode_page_id(handle.0);
-        self.superblocks
-            .get(&sb_idx)
-            .and_then(|s| s.allocated_mask.get(sub))
-            .copied()
-            .unwrap_or(false)
+        self.page_refcount(handle) > 0
     }
 
     pub fn page_ptr(&self, handle: KvPageHandle) -> Result<CuDevicePtr, KvError> {

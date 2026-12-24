@@ -2188,7 +2188,6 @@ impl<'a> Mistral5Model<'a> {
             return Ok(false);
         }
         let needed_pages = target_pos / page_toks;
-        let page_bytes = self.kv_layout.page_bytes;
         let mut src_pages = Vec::with_capacity(self.n_sdsa * needed_pages);
         for l in 0..self.n_sdsa {
             let handles = &self.seq_states[src_slot].page_handles[l];
@@ -2212,6 +2211,15 @@ impl<'a> Mistral5Model<'a> {
         self.flush_pending_verify_routing()?;
         self.rt.blocking_sync_compute()?;
 
+        for (i, &h) in src_pages.iter().enumerate() {
+            if let Err(e) = self.kv_allocator.retain_page(h) {
+                for &prev_h in &src_pages[..i] {
+                    let _ = self.kv_allocator.free_page(prev_h);
+                }
+                return Err(e.into());
+            }
+        }
+
         {
             let dst = &mut self.seq_states[dst_slot];
             for layer_pages in &mut dst.page_handles {
@@ -2232,38 +2240,7 @@ impl<'a> Mistral5Model<'a> {
             dst.reset_ckpts(None);
         }
         self.kv_allocator.reclaim_empty_superblocks(&mut self.arena);
-
-        let expected_pages = src_pages.len();
-        let mut dst_handles = Vec::with_capacity(expected_pages);
-        for _ in 0..expected_pages {
-            match self.alloc_kv_page_with_reclaim() {
-                Ok(h) => dst_handles.push(h),
-                Err(_) => {
-                    for old in dst_handles {
-                        let _ = self.kv_allocator.free_page(old);
-                    }
-                    self.kv_allocator.reclaim_empty_superblocks(&mut self.arena);
-                    let _ = self.maybe_lend_free_sbs_to_experts();
-                    self.last_bt_state = None;
-                    self.last_mtp_bt_state = None;
-                    self.verify_gdp_replay_lens = [0; MAX_BATCH];
-                    return Ok(false);
-                }
-            }
-        }
-
-        for (&src_h, &dst_h) in src_pages.iter().zip(dst_handles.iter()) {
-            let src_ptr = self.kv_allocator.page_ptr(src_h)?;
-            let dst_ptr = self.kv_allocator.page_ptr(dst_h)?;
-            unsafe {
-                check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                    dst_ptr,
-                    src_ptr,
-                    page_bytes,
-                    self.rt.compute_stream,
-                ))?;
-            }
-        }
+        let _ = self.maybe_lend_free_sbs_to_experts();
 
         if copy_s_from_gpu {
             let src_s = self.seq_states[src_slot].s_state_buf;
@@ -2283,18 +2260,15 @@ impl<'a> Mistral5Model<'a> {
         } else if let Some(buf) = gdp_arc {
             let dst_s = self.seq_states[dst_slot].s_state_buf;
             self.rt.copy_htod_sync(dst_s, &buf)?;
-            self.rt.blocking_sync_compute()?;
             let dst = &mut self.seq_states[dst_slot];
             dst.ckpt_ring.clear();
             dst.pinned_prefill_ckpt = None;
             dst.aligned_ckpt = Some((target_pos, buf));
-        } else {
-            self.rt.blocking_sync_compute()?;
         }
 
         let dst = &mut self.seq_states[dst_slot];
         if needed_pages > 0 {
-            for (l, chunk) in dst_handles.chunks_exact(needed_pages).enumerate() {
+            for (l, chunk) in src_pages.chunks_exact(needed_pages).enumerate() {
                 dst.page_handles[l].extend_from_slice(chunk);
                 dst.block_tables[l].extend(chunk.iter().map(|h| h.0));
             }
@@ -2306,6 +2280,189 @@ impl<'a> Mistral5Model<'a> {
         self.last_mtp_bt_state = None;
         self.verify_gdp_replay_lens = [0; MAX_BATCH];
         Ok(true)
+    }
+
+    pub fn sdsa_page_bundle_bytes(&self) -> usize {
+        self.n_sdsa * self.kv_layout.page_bytes
+    }
+
+    pub fn capture_seq_pages(
+        &mut self,
+        seq_slot: usize,
+        page_indices: &[usize],
+    ) -> Result<Vec<(usize, Vec<u8>)>, ModelError> {
+        if seq_slot >= MAX_BATCH {
+            return Err(ModelError::InvalidConfig("invalid seq_slot".into()));
+        }
+        if page_indices.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.rt.bind_current_thread()?;
+        self.rt.blocking_sync_compute()?;
+        let page_bytes = self.kv_layout.page_bytes;
+        let bundle_bytes = self.n_sdsa * page_bytes;
+        let mut out = Vec::with_capacity(page_indices.len());
+        for &p_idx in page_indices {
+            let mut buf = vec![0u8; bundle_bytes];
+            for l in 0..self.n_sdsa {
+                let h = *self.seq_states[seq_slot].page_handles[l]
+                    .get(p_idx)
+                    .ok_or_else(|| {
+                        ModelError::InvalidConfig(format!(
+                            "seq_slot {seq_slot} layer {l} missing page {p_idx}"
+                        ))
+                    })?;
+                let ptr = self.kv_allocator.page_ptr(h)?;
+                let dst = &mut buf[l * page_bytes..(l + 1) * page_bytes];
+                self.rt.copy_dtoh_sync(dst, ptr)?;
+            }
+            out.push((p_idx, buf));
+        }
+        Ok(out)
+    }
+
+    pub fn capture_seq_gdp_ckpt(
+        &mut self,
+        seq_slot: usize,
+        token_count: usize,
+    ) -> Result<Arc<Vec<u8>>, ModelError> {
+        if seq_slot >= MAX_BATCH {
+            return Err(ModelError::InvalidConfig("invalid seq_slot".into()));
+        }
+        if self.ckpt_bytes == 0 {
+            return Ok(Arc::new(Vec::new()));
+        }
+        if self.seq_states[seq_slot].pos == token_count {
+            self.rt.bind_current_thread()?;
+            self.rt.blocking_sync_compute()?;
+            let mut buf = vec![0u8; self.ckpt_bytes];
+            let src = self.seq_states[seq_slot].s_state_buf;
+            self.rt.copy_dtoh_sync(&mut buf, src)?;
+            return Ok(Arc::new(buf));
+        }
+        self.seq_states[seq_slot]
+            .find_ckpt_exact(token_count)
+            .ok_or_else(|| {
+                ModelError::InvalidConfig(format!(
+                    "no gdp checkpoint available for token_count {token_count} at seq pos {}",
+                    self.seq_states[seq_slot].pos
+                ))
+            })
+    }
+
+    pub fn restore_seq_paged_from_slices(
+        &mut self,
+        seq_slot: usize,
+        keep_pages: usize,
+        new_pages: &[&[u8]],
+        gdp_buf: &[u8],
+    ) -> Result<usize, ModelError> {
+        if seq_slot >= MAX_BATCH {
+            return Err(ModelError::InvalidConfig("invalid seq_slot".into()));
+        }
+        let page_bytes = self.kv_layout.page_bytes;
+        let bundle_bytes = self.n_sdsa * page_bytes;
+        let total_pages = keep_pages + new_pages.len();
+        let token_count = total_pages * self.kv_layout.tokens_per_page;
+        if self.ckpt_bytes > 0 && gdp_buf.len() != self.ckpt_bytes {
+            return Err(ModelError::ShapeMismatch(format!(
+                "paged gdp snapshot bytes {} != expected {}",
+                gdp_buf.len(),
+                self.ckpt_bytes
+            )));
+        }
+        for (i, p) in new_pages.iter().enumerate() {
+            if p.len() != bundle_bytes {
+                return Err(ModelError::ShapeMismatch(format!(
+                    "paged kv block {i} bytes {} != expected {bundle_bytes}",
+                    p.len()
+                )));
+            }
+        }
+        for l in 0..self.n_sdsa {
+            if self.seq_states[seq_slot].page_handles[l].len() < keep_pages {
+                return Err(ModelError::InvalidConfig(format!(
+                    "seq_slot {seq_slot} layer {l} has {} pages < keep_pages {keep_pages}",
+                    self.seq_states[seq_slot].page_handles[l].len()
+                )));
+            }
+        }
+
+        self.rt.bind_current_thread()?;
+        self.flush_pending_verify_routing()?;
+        self.rt.blocking_sync_compute()?;
+
+        {
+            let seq = &mut self.seq_states[seq_slot];
+            for l in 0..self.n_sdsa {
+                for h in seq.page_handles[l].drain(keep_pages..) {
+                    let _ = self.kv_allocator.free_page(h);
+                }
+                seq.block_tables[l].truncate(keep_pages);
+            }
+            for h in seq.mtp_page_handles.drain(..) {
+                let _ = self.kv_allocator.free_page(h);
+            }
+            seq.mtp_block_table.clear();
+            seq.pos = keep_pages * self.kv_layout.tokens_per_page;
+            seq.mtp_pos = 0;
+            seq.has_last_h = false;
+            seq.truncate_ckpts_above(seq.pos);
+        }
+        self.kv_allocator.reclaim_empty_superblocks(&mut self.arena);
+
+        let mut layer_new: Vec<Vec<KvPageHandle>> = (0..self.n_sdsa)
+            .map(|_| Vec::with_capacity(new_pages.len()))
+            .collect();
+        for &page_blob in new_pages {
+            for (l, dst_vec) in layer_new.iter_mut().enumerate() {
+                let h = match self.alloc_kv_page_with_reclaim() {
+                    Ok(h) => h,
+                    Err(e) => {
+                        for v in &layer_new {
+                            for &old in v {
+                                let _ = self.kv_allocator.free_page(old);
+                            }
+                        }
+                        self.kv_allocator.reclaim_empty_superblocks(&mut self.arena);
+                        let _ = self.maybe_lend_free_sbs_to_experts();
+                        self.last_bt_state = None;
+                        self.last_mtp_bt_state = None;
+                        self.verify_gdp_replay_lens = [0; MAX_BATCH];
+                        return Err(e);
+                    }
+                };
+                let ptr = self.kv_allocator.page_ptr(h)?;
+                let slice = &page_blob[l * page_bytes..(l + 1) * page_bytes];
+                self.rt
+                    .copy_htod_async(ptr, slice, self.rt.compute_stream)?;
+                dst_vec.push(h);
+            }
+        }
+
+        if self.ckpt_bytes > 0 {
+            let dst = self.seq_states[seq_slot].s_state_buf;
+            self.rt.copy_htod_sync(dst, gdp_buf)?;
+            self.seq_states[seq_slot].reset_ckpts(Some((token_count, gdp_buf.to_vec())));
+        } else {
+            self.seq_states[seq_slot].reset_ckpts(None);
+        }
+        self.rt.blocking_sync_compute()?;
+
+        let seq = &mut self.seq_states[seq_slot];
+        for (l, handles) in layer_new.into_iter().enumerate() {
+            seq.block_tables[l].extend(handles.iter().map(|h| h.0));
+            seq.page_handles[l].extend(handles);
+        }
+        seq.pos = token_count;
+        seq.mtp_pos = 0;
+        seq.has_last_h = false;
+        self.kv_allocator.reclaim_empty_superblocks(&mut self.arena);
+        let _ = self.maybe_lend_free_sbs_to_experts();
+        self.last_bt_state = None;
+        self.last_mtp_bt_state = None;
+        self.verify_gdp_replay_lens = [0; MAX_BATCH];
+        Ok(token_count)
     }
 
     pub fn shrink_vram_vmm(&mut self, target_release_bytes: usize) -> Result<usize, ModelError> {

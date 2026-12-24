@@ -55,6 +55,10 @@ pub struct BlockHash(pub [u8; 32]);
 impl BlockHash {
     pub const ROOT: BlockHash = BlockHash([0u8; 32]);
 
+    pub fn hash_bytes(data: &[u8]) -> [u8; 32] {
+        *blake3::hash(data).as_bytes()
+    }
+
     pub fn compute(
         parent: BlockHash,
         tokens: &[u32],
@@ -100,6 +104,45 @@ impl BlockHash {
             }
             prev = len;
             out.push((len, Self(*hasher.clone().finalize().as_bytes())));
+        }
+        out
+    }
+
+    pub fn compute_page_chain(
+        tokens: &[u32],
+        page_tokens: usize,
+        img_spans: &[(usize, usize, [u8; 32])],
+        model_id: &str,
+        adapter_hash: &[u8; 32],
+        abl_hash: &[u8; 32],
+    ) -> Vec<Self> {
+        if page_tokens == 0 || tokens.len() < page_tokens {
+            return Vec::new();
+        }
+        let n_pages = tokens.len() / page_tokens;
+        let mut out = Vec::with_capacity(n_pages);
+        let mut parent = Self::ROOT;
+        for p in 0..n_pages {
+            let start = p * page_tokens;
+            let end = start + page_tokens;
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"CALDERA_PAGE_V2");
+            hasher.update(&parent.0);
+            hasher.update(model_id.as_bytes());
+            hasher.update(adapter_hash);
+            hasher.update(abl_hash);
+            for &t in &tokens[start..end] {
+                hasher.update(&t.to_le_bytes());
+            }
+            for &(s, e, ref ih) in img_spans {
+                if s < end && e > start {
+                    hasher.update(&(s as u64).to_le_bytes());
+                    hasher.update(&(e as u64).to_le_bytes());
+                    hasher.update(ih);
+                }
+            }
+            parent = Self(*hasher.finalize().as_bytes());
+            out.push(parent);
         }
         out
     }

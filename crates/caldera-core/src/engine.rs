@@ -14,8 +14,8 @@ use caldera_hal::{
     VramAction, VramSnapshot, detect_fs_kind, log_debug, log_info, log_warn, read_mem_snapshot,
 };
 use caldera_io::{
-    DEFAULT_PARKING_DIR, DirectUringReader, MISTRAL5_GDP_CHECKPOINT_BYTES, PrefixParkPolicy,
-    PrefixParkReader, PrefixParkWriter, park_bundle_path,
+    DEFAULT_PARKING_DIR, DirectUringReader, MISTRAL5_GDP_CHECKPOINT_BYTES, PrefixParkReader,
+    park_bundle_path,
 };
 use caldera_kv::{
     BlockHash, KvPageHandle, MAX_KV_PAGE_BYTES, MIN_KV_PAGE_BYTES, MISTRAL5_SDSA_TOKENS_PER_PAGE,
@@ -48,8 +48,10 @@ const VRAM_SHRINK_COOLDOWN: Duration = Duration::from_secs(5);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const MISTRAL5_CHUNK_TOKENS: usize = 384;
 const MAX_PARKED_PREFIX_BUNDLES: usize = 64;
-const RAM_PARK_CACHE_MAX_BYTES: usize = 6 << 30;
-const DISK_PARK_MIN_GAP_TOKENS: usize = 16_384;
+const V2_RAM_PAGES_MAX_BYTES: usize = 6 << 30;
+const V2_RAM_CKPTS_MAX: usize = 32;
+const V2_DISK_CKPT_GAP_TOKENS: usize = 8_192;
+const V2_CKPT_MAGIC: &[u8; 8] = b"CLDGDP01";
 const B2_PREFILL_INTERLEAVE_CHUNK: usize = 2048;
 
 #[derive(Debug, Clone)]
@@ -833,68 +835,212 @@ struct ParkedMistral5Entry {
     last_used: u64,
 }
 
-struct RamParkedPrefix {
-    token_count: usize,
-    kv_buf: Arc<Vec<u8>>,
+struct V2RamPage {
+    bytes: Arc<Vec<u8>>,
+    last_used: u64,
+}
+
+struct V2RamCkpt {
+    page_hashes: Vec<BlockHash>,
     gdp_buf: Arc<Vec<u8>>,
     last_used: u64,
 }
 
-struct ParkWriteJob {
-    hash: BlockHash,
-    token_count: usize,
-    kv_buf: Arc<Vec<u8>>,
-    gdp_buf: Arc<Vec<u8>>,
-    park_dir: PathBuf,
-    require_xfs: bool,
+#[derive(Clone)]
+struct V2DiskCkpt {
+    path: PathBuf,
+    page_hashes: Vec<BlockHash>,
+    last_used: u64,
 }
 
-struct ParkWriter {
-    tx: Option<mpsc::Sender<ParkWriteJob>>,
+enum V2ParkWriteOp {
+    WritePage {
+        park_dir: PathBuf,
+        hash: BlockHash,
+        bytes: Arc<Vec<u8>>,
+    },
+    WriteCkpt {
+        park_dir: PathBuf,
+        tip_hash: BlockHash,
+        token_count: u32,
+        page_bundle_bytes: u32,
+        page_hashes: Vec<BlockHash>,
+        gdp_buf: Arc<Vec<u8>>,
+    },
+    RemoveFile(PathBuf),
+}
+
+fn hex_hash(h: &[u8; 32]) -> String {
+    let mut s = String::with_capacity(64);
+    for &b in h {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+fn v2_page_path(park_dir: &Path, hash: &BlockHash) -> PathBuf {
+    let hex = hex_hash(&hash.0);
+    park_dir
+        .join("v2")
+        .join("pages")
+        .join(&hex[..2])
+        .join(format!("{hex}.kvp"))
+}
+
+fn v2_ckpt_path(park_dir: &Path, tip_hash: &BlockHash) -> PathBuf {
+    let hex = hex_hash(&tip_hash.0);
+    park_dir.join("v2").join("ckpts").join(format!("{hex}.gdp"))
+}
+
+fn encode_v2_ckpt_bytes(
+    token_count: u32,
+    page_bundle_bytes: u32,
+    page_hashes: &[BlockHash],
+    gdp_buf: &[u8],
+) -> Vec<u8> {
+    let num_pages = page_hashes.len() as u32;
+    let total = 24 + page_hashes.len() * 32 + gdp_buf.len() + 32;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(V2_CKPT_MAGIC);
+    out.extend_from_slice(&token_count.to_le_bytes());
+    out.extend_from_slice(&num_pages.to_le_bytes());
+    out.extend_from_slice(&(gdp_buf.len() as u32).to_le_bytes());
+    out.extend_from_slice(&page_bundle_bytes.to_le_bytes());
+    for h in page_hashes {
+        out.extend_from_slice(&h.0);
+    }
+    out.extend_from_slice(gdp_buf);
+    let checksum = BlockHash::hash_bytes(&out);
+    out.extend_from_slice(&checksum);
+    out
+}
+
+fn read_v2_ckpt_header(path: &Path) -> Option<(usize, usize, Vec<BlockHash>)> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let file_len = f.metadata().ok()?.len() as usize;
+    if file_len < 56 {
+        return None;
+    }
+    let mut hdr = [0u8; 24];
+    f.read_exact(&mut hdr).ok()?;
+    if &hdr[0..8] != V2_CKPT_MAGIC {
+        return None;
+    }
+    let token_count = u32::from_le_bytes(hdr[8..12].try_into().ok()?) as usize;
+    let num_pages = u32::from_le_bytes(hdr[12..16].try_into().ok()?) as usize;
+    let gdp_bytes = u32::from_le_bytes(hdr[16..20].try_into().ok()?) as usize;
+    let expected_len = 24usize
+        .checked_add(num_pages.checked_mul(32)?)?
+        .checked_add(gdp_bytes)?
+        .checked_add(32)?;
+    if file_len != expected_len
+        || num_pages == 0
+        || token_count != num_pages * MISTRAL5_SDSA_TOKENS_PER_PAGE
+    {
+        return None;
+    }
+    let mut raw_hashes = vec![0u8; num_pages * 32];
+    f.read_exact(&mut raw_hashes).ok()?;
+    let mut hashes = Vec::with_capacity(num_pages);
+    for &arr in raw_hashes.as_chunks::<32>().0 {
+        hashes.push(BlockHash(arr));
+    }
+    Some((token_count, gdp_bytes, hashes))
+}
+
+fn read_v2_ckpt_gdp(path: &Path) -> Option<(usize, Vec<BlockHash>, Vec<u8>)> {
+    let data = std::fs::read(path).ok()?;
+    if data.len() < 56 || &data[0..8] != V2_CKPT_MAGIC {
+        return None;
+    }
+    let payload_end = data.len() - 32;
+    let expected = BlockHash::hash_bytes(&data[..payload_end]);
+    if expected.as_slice() != &data[payload_end..] {
+        return None;
+    }
+    let token_count = u32::from_le_bytes(data[8..12].try_into().ok()?) as usize;
+    let num_pages = u32::from_le_bytes(data[12..16].try_into().ok()?) as usize;
+    let gdp_bytes = u32::from_le_bytes(data[16..20].try_into().ok()?) as usize;
+    let hashes_end = 24 + num_pages * 32;
+    if hashes_end + gdp_bytes != payload_end || num_pages == 0 {
+        return None;
+    }
+    let mut hashes = Vec::with_capacity(num_pages);
+    for &arr in data[24..hashes_end].as_chunks::<32>().0 {
+        hashes.push(BlockHash(arr));
+    }
+    let gdp = data[hashes_end..payload_end].to_vec();
+    Some((token_count, hashes, gdp))
+}
+
+struct V2ParkWriter {
+    tx: Option<mpsc::Sender<V2ParkWriteOp>>,
     thread: Option<JoinHandle<()>>,
 }
 
-impl ParkWriter {
+impl V2ParkWriter {
     fn start() -> Self {
-        let (tx, rx) = mpsc::channel::<ParkWriteJob>();
+        let (tx, rx) = mpsc::channel::<V2ParkWriteOp>();
         let thread = thread::spawn(move || {
-            let Ok(mut ring) = DirectUringReader::new(32, 8 << 20) else {
-                return;
-            };
-            while let Ok(job) = rx.recv() {
-                if std::fs::create_dir_all(&job.park_dir).is_err() {
-                    continue;
-                }
-                let final_path = park_bundle_path(&job.park_dir, &job.hash.0);
-                let tmp_path = final_path.with_extension("fc.tmp");
-                let _ = std::fs::remove_file(&tmp_path);
-                let mut policy = PrefixParkPolicy::mistral5(job.require_xfs);
-                policy.expected_kv_extent_bytes = Some(job.kv_buf.len().max(1));
-                policy.expected_gdp_checkpoint_bytes = job.gdp_buf.len().max(1);
-                let write_ok = PrefixParkWriter::create(&tmp_path, policy)
-                    .and_then(|mut w| {
-                        let gdp_opt = if job.gdp_buf.is_empty() {
-                            None
+            while let Ok(op) = rx.recv() {
+                match op {
+                    V2ParkWriteOp::WritePage {
+                        park_dir,
+                        hash,
+                        bytes,
+                    } => {
+                        let path = v2_page_path(&park_dir, &hash);
+                        if path.is_file() {
+                            continue;
+                        }
+                        if let Some(parent) = path.parent()
+                            && std::fs::create_dir_all(parent).is_err()
+                        {
+                            continue;
+                        }
+                        let tmp = path.with_extension("kvp.tmp");
+                        if std::fs::write(&tmp, bytes.as_slice()).is_ok() {
+                            if std::fs::rename(&tmp, &path).is_err() {
+                                let _ = std::fs::remove_file(&tmp);
+                            }
                         } else {
-                            Some(job.gdp_buf.as_slice())
-                        };
-                        w.park_block(
-                            &mut ring,
-                            job.hash.0,
-                            BlockHash::ROOT.0,
-                            job.token_count as u32,
-                            Some(job.kv_buf.as_slice()),
-                            gdp_opt,
-                        )?;
-                        w.finish_nosync(&mut ring)
-                    })
-                    .is_ok();
-                if write_ok {
-                    if std::fs::rename(&tmp_path, &final_path).is_err() {
-                        let _ = std::fs::remove_file(&tmp_path);
+                            let _ = std::fs::remove_file(&tmp);
+                        }
                     }
-                } else {
-                    let _ = std::fs::remove_file(&tmp_path);
+                    V2ParkWriteOp::WriteCkpt {
+                        park_dir,
+                        tip_hash,
+                        token_count,
+                        page_bundle_bytes,
+                        page_hashes,
+                        gdp_buf,
+                    } => {
+                        let path = v2_ckpt_path(&park_dir, &tip_hash);
+                        if let Some(parent) = path.parent()
+                            && std::fs::create_dir_all(parent).is_err()
+                        {
+                            continue;
+                        }
+                        let payload = encode_v2_ckpt_bytes(
+                            token_count,
+                            page_bundle_bytes,
+                            &page_hashes,
+                            &gdp_buf,
+                        );
+                        let tmp = path.with_extension("gdp.tmp");
+                        if std::fs::write(&tmp, &payload).is_ok() {
+                            if std::fs::rename(&tmp, &path).is_err() {
+                                let _ = std::fs::remove_file(&tmp);
+                            }
+                        } else {
+                            let _ = std::fs::remove_file(&tmp);
+                        }
+                    }
+                    V2ParkWriteOp::RemoveFile(path) => {
+                        let _ = std::fs::remove_file(&path);
+                    }
                 }
             }
         });
@@ -904,20 +1050,247 @@ impl ParkWriter {
         }
     }
 
-    fn enqueue(&self, job: ParkWriteJob) {
+    fn enqueue(&self, op: V2ParkWriteOp) {
         if let Some(ref tx) = self.tx {
-            let _ = tx.send(job);
+            let _ = tx.send(op);
         }
     }
 }
 
-impl Drop for ParkWriter {
+impl Drop for V2ParkWriter {
     fn drop(&mut self) {
         self.tx.take();
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
     }
+}
+
+struct V2PagedPrefixStore {
+    ram_pages: HashMap<BlockHash, V2RamPage>,
+    ram_pages_bytes: usize,
+    ram_ckpts: HashMap<BlockHash, V2RamCkpt>,
+    disk_ckpts: HashMap<BlockHash, V2DiskCkpt>,
+    disk_page_refs: HashMap<BlockHash, usize>,
+    lru_clock: u64,
+}
+
+impl V2PagedPrefixStore {
+    fn empty() -> Self {
+        Self {
+            ram_pages: HashMap::new(),
+            ram_pages_bytes: 0,
+            ram_ckpts: HashMap::new(),
+            disk_ckpts: HashMap::new(),
+            disk_page_refs: HashMap::new(),
+            lru_clock: 0,
+        }
+    }
+
+    fn scan_dir(park_dir: &Path) -> Self {
+        let mut store = Self::empty();
+        let ckpts_dir = park_dir.join("v2").join("ckpts");
+        let Ok(rd) = std::fs::read_dir(&ckpts_dir) else {
+            return store;
+        };
+        let mut candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("tmp") {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("gdp") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            candidates.push((mtime, path));
+        }
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+        let mut valid: Vec<(BlockHash, PathBuf, Vec<BlockHash>)> = Vec::new();
+        for (_, path) in candidates {
+            if valid.len() >= MAX_PARKED_PREFIX_BUNDLES {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            let Some((_token_count, _gdp_bytes, page_hashes)) = read_v2_ckpt_header(&path) else {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            };
+            let Some(&tip_hash) = page_hashes.last() else {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            };
+            if v2_ckpt_path(park_dir, &tip_hash) != path {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            let all_pages_exist = page_hashes
+                .iter()
+                .all(|ph| v2_page_path(park_dir, ph).is_file());
+            if !all_pages_exist {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            valid.push((tip_hash, path, page_hashes));
+        }
+
+        for (tip_hash, path, page_hashes) in valid.into_iter().rev() {
+            store.lru_clock += 1;
+            for &ph in &page_hashes {
+                *store.disk_page_refs.entry(ph).or_insert(0) += 1;
+            }
+            store.disk_ckpts.insert(
+                tip_hash,
+                V2DiskCkpt {
+                    path,
+                    page_hashes,
+                    last_used: store.lru_clock,
+                },
+            );
+        }
+
+        let pages_root = park_dir.join("v2").join("pages");
+        if let Ok(buckets) = std::fs::read_dir(&pages_root) {
+            for b in buckets.flatten() {
+                let bpath = b.path();
+                if !bpath.is_dir() {
+                    continue;
+                }
+                if let Ok(files) = std::fs::read_dir(&bpath) {
+                    for f in files.flatten() {
+                        let fpath = f.path();
+                        let ext = fpath.extension().and_then(|e| e.to_str());
+                        if ext == Some("tmp") {
+                            let _ = std::fs::remove_file(&fpath);
+                            continue;
+                        }
+                        if ext != Some("kvp") {
+                            continue;
+                        }
+                        let keep = fpath
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .and_then(parse_hex_hash)
+                            .is_some_and(|h| store.disk_page_refs.contains_key(&h));
+                        if !keep {
+                            let _ = std::fs::remove_file(&fpath);
+                        }
+                    }
+                }
+            }
+        }
+        store
+    }
+
+    fn insert_ram_page(&mut self, hash: BlockHash, bytes: Arc<Vec<u8>>, clock: u64) {
+        if let Some(existing) = self.ram_pages.get_mut(&hash) {
+            existing.last_used = clock;
+            return;
+        }
+        let sz = bytes.len();
+        while self.ram_pages_bytes.saturating_add(sz) > V2_RAM_PAGES_MAX_BYTES
+            && !self.ram_pages.is_empty()
+        {
+            if let Some(evict_key) = self
+                .ram_pages
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| *k)
+                && let Some(old) = self.ram_pages.remove(&evict_key)
+            {
+                self.ram_pages_bytes = self.ram_pages_bytes.saturating_sub(old.bytes.len());
+            } else {
+                break;
+            }
+        }
+        if sz <= V2_RAM_PAGES_MAX_BYTES {
+            self.ram_pages_bytes += sz;
+            self.ram_pages.insert(
+                hash,
+                V2RamPage {
+                    bytes,
+                    last_used: clock,
+                },
+            );
+        }
+    }
+
+    fn insert_ram_ckpt(
+        &mut self,
+        tip_hash: BlockHash,
+        page_hashes: Vec<BlockHash>,
+        gdp_buf: Arc<Vec<u8>>,
+        clock: u64,
+    ) {
+        if let Some(existing) = self.ram_ckpts.get_mut(&tip_hash) {
+            existing.last_used = clock;
+            return;
+        }
+        while self.ram_ckpts.len() >= V2_RAM_CKPTS_MAX {
+            if let Some(evict_key) = self
+                .ram_ckpts
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| *k)
+            {
+                self.ram_ckpts.remove(&evict_key);
+            } else {
+                break;
+            }
+        }
+        self.ram_ckpts.insert(
+            tip_hash,
+            V2RamCkpt {
+                page_hashes,
+                gdp_buf,
+                last_used: clock,
+            },
+        );
+    }
+
+    fn has_page_available(&self, hash: &BlockHash, park_dir: Option<&Path>) -> bool {
+        if self.ram_pages.contains_key(hash) {
+            return true;
+        }
+        self.disk_page_refs.contains_key(hash)
+            && park_dir.is_some_and(|dir| v2_page_path(dir, hash).is_file())
+    }
+
+    fn has_ckpt_available(&self, tip_hash: &BlockHash, park_dir: Option<&Path>) -> bool {
+        if let Some(rc) = self.ram_ckpts.get(tip_hash) {
+            return rc
+                .page_hashes
+                .iter()
+                .all(|ph| self.has_page_available(ph, park_dir));
+        }
+        if let Some(dc) = self.disk_ckpts.get(tip_hash) {
+            return dc.path.is_file()
+                && dc
+                    .page_hashes
+                    .iter()
+                    .all(|ph| self.has_page_available(ph, park_dir));
+        }
+        false
+    }
+}
+
+fn parse_hex_hash(hex: &str) -> Option<BlockHash> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(BlockHash(out))
 }
 
 #[derive(Clone, Default)]
@@ -933,12 +1306,11 @@ struct Mistral5Runtime {
     desired_host_bytes: u64,
     seq_trackers: [Mistral5SeqTracker; 2],
     parked_s_states: HashMap<BlockHash, ParkedMistral5Entry>,
-    ram_parked: HashMap<BlockHash, RamParkedPrefix>,
-    ram_parked_bytes: usize,
+    v2_store: V2PagedPrefixStore,
     park_lru_clock: u64,
     last_disk_park_len: [usize; 2],
     park_dir: Option<(PathBuf, bool)>,
-    park_writer: Option<ParkWriter>,
+    park_writer: Option<V2ParkWriter>,
     ema_decode1_ms: f64,
     paired_ema_p: f64,
     b2_batches_executed: u64,
@@ -1537,6 +1909,7 @@ fn image_hashes_match_live_prefix(
     }
 }
 
+#[cfg(test)]
 fn compute_tracker_block_hash(
     model_id: &str,
     tracker: &Mistral5SeqTracker,
@@ -1651,107 +2024,169 @@ fn park_seq_s_state(
         return Ok(());
     };
     let model_id = m5.model.config().model_id.clone();
-    let hash = compute_tracker_block_hash(&model_id, tracker, aligned_len);
+    let page_hashes = BlockHash::compute_page_chain(
+        &tracker.tokens[..aligned_len],
+        MISTRAL5_SDSA_TOKENS_PER_PAGE,
+        &tracker.image_hashes,
+        &model_id,
+        &tracker.adapter_hash,
+        &tracker.abl4_hash,
+    );
+    let Some(&tip_hash) = page_hashes.last() else {
+        return Ok(());
+    };
     let need_disk = force_disk
-        || aligned_len.abs_diff(m5.last_disk_park_len[seq_slot]) >= DISK_PARK_MIN_GAP_TOKENS;
-    if m5.ram_parked.contains_key(&hash) && (!need_disk || m5.parked_s_states.contains_key(&hash)) {
-        m5.park_lru_clock += 1;
-        let clock = m5.park_lru_clock;
-        if let Some(existing) = m5.ram_parked.get_mut(&hash) {
-            existing.last_used = clock;
+        || aligned_len.abs_diff(m5.last_disk_park_len[seq_slot]) >= V2_DISK_CKPT_GAP_TOKENS;
+    let park_dir_ref = m5.park_dir.as_ref().map(|(d, _)| d.as_path());
+    let has_ram_ckpt = m5.v2_store.ram_ckpts.contains_key(&tip_hash);
+    let has_disk_ckpt = m5.v2_store.disk_ckpts.contains_key(&tip_hash);
+    if has_ram_ckpt
+        && (!need_disk || has_disk_ckpt)
+        && page_hashes
+            .iter()
+            .all(|ph| m5.v2_store.has_page_available(ph, park_dir_ref))
+    {
+        m5.v2_store.lru_clock += 1;
+        let clock = m5.v2_store.lru_clock;
+        for &ph in &page_hashes {
+            if let Some(p) = m5.v2_store.ram_pages.get_mut(&ph) {
+                p.last_used = clock;
+            }
         }
-        if let Some(existing) = m5.parked_s_states.get_mut(&hash) {
-            existing.last_used = clock;
+        if let Some(rc) = m5.v2_store.ram_ckpts.get_mut(&tip_hash) {
+            rc.last_used = clock;
+        }
+        if let Some(dc) = m5.v2_store.disk_ckpts.get_mut(&tip_hash) {
+            dc.last_used = clock;
         }
         return Ok(());
     }
-    let (kv_arc, gdp_arc, already_in_ram) = if let Some(existing) = m5.ram_parked.get(&hash) {
-        (
-            Arc::clone(&existing.kv_buf),
-            Arc::clone(&existing.gdp_buf),
-            true,
-        )
-    } else {
-        let (kv_buf, gdp_buf) = m5
-            .model
-            .capture_seq_prefix_snapshot(seq_slot, aligned_len)?;
-        (Arc::new(kv_buf), Arc::new(gdp_buf), false)
-    };
-    let entry_bytes = kv_arc.len() + gdp_arc.len();
 
-    m5.park_lru_clock += 1;
-    let clock = m5.park_lru_clock;
-    if !already_in_ram {
-        while m5.ram_parked_bytes.saturating_add(entry_bytes) > RAM_PARK_CACHE_MAX_BYTES
-            && !m5.ram_parked.is_empty()
-        {
-            if let Some(evict_key) = m5
-                .ram_parked
-                .iter()
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(k, _)| *k)
-                && let Some(old) = m5.ram_parked.remove(&evict_key)
-            {
-                m5.ram_parked_bytes = m5
-                    .ram_parked_bytes
-                    .saturating_sub(old.kv_buf.len() + old.gdp_buf.len());
+    let missing_indices: Vec<usize> = page_hashes
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, ph)| {
+            let in_ram = m5.v2_store.ram_pages.contains_key(ph);
+            let on_disk = m5.v2_store.disk_page_refs.contains_key(ph);
+            if !in_ram && (!on_disk || !need_disk) {
+                Some(idx)
             } else {
-                break;
+                None
             }
-        }
-        if entry_bytes <= RAM_PARK_CACHE_MAX_BYTES {
-            m5.ram_parked_bytes += entry_bytes;
-            m5.ram_parked.insert(
-                hash,
-                RamParkedPrefix {
-                    token_count: aligned_len,
-                    kv_buf: Arc::clone(&kv_arc),
-                    gdp_buf: Arc::clone(&gdp_arc),
-                    last_used: clock,
-                },
-            );
-        }
-    } else if let Some(existing) = m5.ram_parked.get_mut(&hash) {
-        existing.last_used = clock;
+        })
+        .collect();
+    let captured_pages = m5.model.capture_seq_pages(seq_slot, &missing_indices)?;
+    let gdp_arc = if let Some(existing) = m5.v2_store.ram_ckpts.get(&tip_hash) {
+        Arc::clone(&existing.gdp_buf)
+    } else {
+        m5.model.capture_seq_gdp_ckpt(seq_slot, aligned_len)?
+    };
+    let page_bundle_bytes = m5.model.sdsa_page_bundle_bytes() as u32;
+
+    m5.v2_store.lru_clock += 1;
+    let clock = m5.v2_store.lru_clock;
+    let mut newly_captured: HashMap<BlockHash, Arc<Vec<u8>>> =
+        HashMap::with_capacity(captured_pages.len());
+    for (p_idx, buf) in captured_pages {
+        let ph = page_hashes[p_idx];
+        let arc = Arc::new(buf);
+        newly_captured.insert(ph, Arc::clone(&arc));
+        m5.v2_store.insert_ram_page(ph, arc, clock);
     }
+    for &ph in &page_hashes {
+        if let Some(p) = m5.v2_store.ram_pages.get_mut(&ph) {
+            p.last_used = clock;
+        }
+    }
+    m5.v2_store
+        .insert_ram_ckpt(tip_hash, page_hashes.clone(), Arc::clone(&gdp_arc), clock);
 
     if need_disk
-        && !m5.parked_s_states.contains_key(&hash)
-        && let Some((ref park_dir, require_xfs)) = m5.park_dir
+        && !has_disk_ckpt
+        && let Some((ref park_dir, _)) = m5.park_dir
+        && let Some(ref writer) = m5.park_writer
     {
-        if m5.parked_s_states.len() >= MAX_PARKED_PREFIX_BUNDLES
-            && let Some(evict_key) = m5
-                .parked_s_states
-                .iter()
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(k, _)| *k)
-            && let Some(old) = m5.parked_s_states.remove(&evict_key)
-        {
-            let _ = std::fs::remove_file(&old.bundle_path);
+        for &ph in &page_hashes {
+            if !m5.v2_store.disk_page_refs.contains_key(&ph)
+                && let Some(page_arc) = newly_captured
+                    .get(&ph)
+                    .or_else(|| m5.v2_store.ram_pages.get(&ph).map(|p| &p.bytes))
+            {
+                writer.enqueue(V2ParkWriteOp::WritePage {
+                    park_dir: park_dir.clone(),
+                    hash: ph,
+                    bytes: Arc::clone(page_arc),
+                });
+            }
+            *m5.v2_store.disk_page_refs.entry(ph).or_insert(0) += 1;
         }
-        let bundle_path = park_bundle_path(park_dir, &hash.0);
-        if let Some(ref writer) = m5.park_writer {
-            writer.enqueue(ParkWriteJob {
-                hash,
-                token_count: aligned_len,
-                kv_buf: kv_arc,
-                gdp_buf: gdp_arc,
-                park_dir: park_dir.clone(),
-                require_xfs,
-            });
-        }
-        m5.last_disk_park_len[seq_slot] = aligned_len;
-        m5.parked_s_states.insert(
-            hash,
-            ParkedMistral5Entry {
-                bundle_path,
-                hash,
-                token_count: aligned_len,
+        writer.enqueue(V2ParkWriteOp::WriteCkpt {
+            park_dir: park_dir.clone(),
+            tip_hash,
+            token_count: aligned_len as u32,
+            page_bundle_bytes,
+            page_hashes: page_hashes.clone(),
+            gdp_buf: gdp_arc,
+        });
+        let ckpt_path = v2_ckpt_path(park_dir, &tip_hash);
+        m5.v2_store.disk_ckpts.insert(
+            tip_hash,
+            V2DiskCkpt {
+                path: ckpt_path,
+                page_hashes,
                 last_used: clock,
             },
         );
+        while m5.v2_store.disk_ckpts.len() > MAX_PARKED_PREFIX_BUNDLES {
+            let Some(evict_tip) = m5
+                .v2_store
+                .disk_ckpts
+                .iter()
+                .filter(|(k, _)| **k != tip_hash)
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            if let Some(old) = m5.v2_store.disk_ckpts.remove(&evict_tip) {
+                writer.enqueue(V2ParkWriteOp::RemoveFile(old.path));
+                for ph in old.page_hashes {
+                    let drop_page = if let Some(rc) = m5.v2_store.disk_page_refs.get_mut(&ph) {
+                        *rc = rc.saturating_sub(1);
+                        *rc == 0
+                    } else {
+                        false
+                    };
+                    if drop_page {
+                        m5.v2_store.disk_page_refs.remove(&ph);
+                        writer.enqueue(V2ParkWriteOp::RemoveFile(v2_page_path(park_dir, &ph)));
+                    }
+                }
+            }
+        }
+        m5.last_disk_park_len[seq_slot] = aligned_len;
     }
     Ok(())
+}
+
+enum ParkedMistral5Hit {
+    V2 {
+        tip_hash: BlockHash,
+        token_count: usize,
+        page_hashes: Vec<BlockHash>,
+    },
+    Legacy {
+        hash: BlockHash,
+        token_count: usize,
+    },
+}
+
+impl ParkedMistral5Hit {
+    fn token_count(&self) -> usize {
+        match self {
+            Self::V2 { token_count, .. } | Self::Legacy { token_count, .. } => *token_count,
+        }
+    }
 }
 
 fn find_best_parked_mistral5(
@@ -1761,7 +2196,7 @@ fn find_best_parked_mistral5(
     adapter_h: &[u8; 32],
     abl4_h: &[u8; 32],
     min_len_exclusive: usize,
-) -> Option<(BlockHash, usize)> {
+) -> Option<ParkedMistral5Hit> {
     if tokens.len() <= MISTRAL5_SDSA_TOKENS_PER_PAGE {
         return None;
     }
@@ -1770,135 +2205,239 @@ fn find_best_parked_mistral5(
     if max_aligned <= min_len_exclusive {
         return None;
     }
-    let mut lens: Vec<usize> = m5
-        .ram_parked
-        .values()
-        .map(|e| e.token_count)
-        .chain(m5.parked_s_states.values().map(|e| e.token_count))
-        .filter(|&p| {
-            p >= MISTRAL5_SDSA_TOKENS_PER_PAGE
-                && p <= max_aligned
-                && p > min_len_exclusive
-                && !req_imgs.iter().any(|&(s, e, _)| s < p && e > p)
-        })
-        .collect();
-    if lens.is_empty() {
-        return None;
-    }
-    lens.sort_unstable();
-    lens.dedup();
     let model_id = m5.model.config().model_id.as_str();
-    let has_entry = |hash: &BlockHash| -> bool {
-        if m5.ram_parked.contains_key(hash) {
-            return true;
-        }
-        m5.parked_s_states
-            .get(hash)
-            .is_some_and(|e| e.bundle_path.exists())
-    };
-    if req_imgs.is_empty() {
-        let hashes = BlockHash::compute_prefixes(
-            BlockHash::ROOT,
-            tokens,
-            &lens,
+    let park_dir_ref = m5.park_dir.as_ref().map(|(d, _)| d.as_path());
+
+    let mut best_v2: Option<ParkedMistral5Hit> = None;
+    if !m5.v2_store.ram_ckpts.is_empty() || !m5.v2_store.disk_ckpts.is_empty() {
+        let page_hashes = BlockHash::compute_page_chain(
+            &tokens[..max_aligned],
+            MISTRAL5_SDSA_TOKENS_PER_PAGE,
+            req_imgs,
             model_id,
             adapter_h,
             abl4_h,
         );
-        for (p, hash) in hashes.into_iter().rev() {
-            if has_entry(&hash) {
-                return Some((hash, p));
+        for p in (1..=page_hashes.len()).rev() {
+            let tok_len = p * MISTRAL5_SDSA_TOKENS_PER_PAGE;
+            if tok_len <= min_len_exclusive {
+                break;
+            }
+            if req_imgs.iter().any(|&(s, e, _)| s < tok_len && e > tok_len) {
+                continue;
+            }
+            let tip = page_hashes[p - 1];
+            if m5.v2_store.has_ckpt_available(&tip, park_dir_ref) {
+                best_v2 = Some(ParkedMistral5Hit::V2 {
+                    tip_hash: tip,
+                    token_count: tok_len,
+                    page_hashes: page_hashes[..p].to_vec(),
+                });
+                break;
             }
         }
-    } else {
-        for &p in lens.iter().rev() {
-            let eff_adapter = mix_image_hashes_into_adapter(adapter_h, req_imgs, p);
-            let hash = BlockHash::compute(
+    }
+
+    let legacy_min = best_v2
+        .as_ref()
+        .map_or(min_len_exclusive, ParkedMistral5Hit::token_count);
+    let mut lens: Vec<usize> = m5
+        .parked_s_states
+        .values()
+        .map(|e| e.token_count)
+        .filter(|&p| {
+            p >= MISTRAL5_SDSA_TOKENS_PER_PAGE
+                && p <= max_aligned
+                && p > legacy_min
+                && !req_imgs.iter().any(|&(s, e, _)| s < p && e > p)
+        })
+        .collect();
+    if !lens.is_empty() {
+        lens.sort_unstable();
+        lens.dedup();
+        let has_legacy = |hash: &BlockHash| -> bool {
+            m5.parked_s_states
+                .get(hash)
+                .is_some_and(|e| e.bundle_path.exists())
+        };
+        if req_imgs.is_empty() {
+            let hashes = BlockHash::compute_prefixes(
                 BlockHash::ROOT,
-                &tokens[..p],
+                tokens,
+                &lens,
                 model_id,
-                &eff_adapter,
+                adapter_h,
                 abl4_h,
             );
-            if has_entry(&hash) {
-                return Some((hash, p));
+            for (p, hash) in hashes.into_iter().rev() {
+                if has_legacy(&hash) {
+                    return Some(ParkedMistral5Hit::Legacy {
+                        hash,
+                        token_count: p,
+                    });
+                }
+            }
+        } else {
+            for &p in lens.iter().rev() {
+                let eff_adapter = mix_image_hashes_into_adapter(adapter_h, req_imgs, p);
+                let hash = BlockHash::compute(
+                    BlockHash::ROOT,
+                    &tokens[..p],
+                    model_id,
+                    &eff_adapter,
+                    abl4_h,
+                );
+                if has_legacy(&hash) {
+                    return Some(ParkedMistral5Hit::Legacy {
+                        hash,
+                        token_count: p,
+                    });
+                }
             }
         }
     }
-    None
+    best_v2
 }
 
-type PrefetchedParkedPrefix = (usize, Arc<Vec<u8>>, Arc<Vec<u8>>);
-
-fn try_restore_parked_mistral5_with_mem(
-    m5: &mut Mistral5Runtime,
-    seq_slot: usize,
-    hash: BlockHash,
-    prefetched: Option<PrefetchedParkedPrefix>,
-) -> Option<usize> {
-    if let Some((token_count, kv_buf, gdp_buf)) = prefetched
-        && let Ok((kv_bytes, _)) =
-            m5.model
-                .restore_seq_prefix_from_mem(seq_slot, token_count, &kv_buf, &gdp_buf)
-        && kv_bytes > 0
-    {
-        m5.park_lru_clock += 1;
-        let clock = m5.park_lru_clock;
-        if let Some(e) = m5.ram_parked.get_mut(&hash) {
-            e.last_used = clock;
-        }
-        if let Some(e) = m5.parked_s_states.get_mut(&hash) {
-            e.last_used = clock;
-        }
-        return Some(token_count);
-    }
-    try_restore_parked_mistral5(m5, seq_slot, hash)
+struct PrefetchedV2Data {
+    gdp_buf: Option<Arc<Vec<u8>>>,
+    pages: HashMap<BlockHash, Arc<Vec<u8>>>,
 }
 
-fn try_restore_parked_mistral5(
+fn prefetch_v2_hit(m5: &Mistral5Runtime, hit: &ParkedMistral5Hit) -> Option<PrefetchedV2Data> {
+    let ParkedMistral5Hit::V2 {
+        tip_hash,
+        page_hashes,
+        ..
+    } = hit
+    else {
+        return None;
+    };
+    let gdp_buf = m5
+        .v2_store
+        .ram_ckpts
+        .get(tip_hash)
+        .map(|c| Arc::clone(&c.gdp_buf));
+    let mut pages = HashMap::new();
+    for &ph in page_hashes {
+        if let Some(p) = m5.v2_store.ram_pages.get(&ph) {
+            pages.insert(ph, Arc::clone(&p.bytes));
+        }
+    }
+    Some(PrefetchedV2Data { gdp_buf, pages })
+}
+
+fn try_restore_parked_mistral5_hit(
     m5: &mut Mistral5Runtime,
     seq_slot: usize,
-    hash: BlockHash,
+    hit: &ParkedMistral5Hit,
+    prefetched: Option<PrefetchedV2Data>,
 ) -> Option<usize> {
-    if let Some((token_count, kv_buf, gdp_buf)) = m5
-        .ram_parked
-        .get(&hash)
-        .map(|e| (e.token_count, Arc::clone(&e.kv_buf), Arc::clone(&e.gdp_buf)))
-        && let Ok((kv_bytes, _)) =
-            m5.model
-                .restore_seq_prefix_from_mem(seq_slot, token_count, &kv_buf, &gdp_buf)
-        && kv_bytes > 0
-    {
-        m5.park_lru_clock += 1;
-        let clock = m5.park_lru_clock;
-        if let Some(e) = m5.ram_parked.get_mut(&hash) {
-            e.last_used = clock;
-        }
-        if let Some(e) = m5.parked_s_states.get_mut(&hash) {
-            e.last_used = clock;
-        }
-        return Some(token_count);
-    }
+    match hit {
+        ParkedMistral5Hit::V2 {
+            tip_hash,
+            token_count,
+            page_hashes,
+        } => {
+            let park_dir_opt = m5.park_dir.as_ref().map(|(d, _)| d.clone());
+            let tracker = &m5.seq_trackers[seq_slot];
+            let live_full_pages =
+                (m5.model.seq_len(seq_slot) / MISTRAL5_SDSA_TOKENS_PER_PAGE).min(page_hashes.len());
+            let keep_pages = if live_full_pages > 0
+                && tracker.tokens.len() >= live_full_pages * MISTRAL5_SDSA_TOKENS_PER_PAGE
+            {
+                let model_id = m5.model.config().model_id.as_str();
+                let live_hashes = BlockHash::compute_page_chain(
+                    &tracker.tokens[..live_full_pages * MISTRAL5_SDSA_TOKENS_PER_PAGE],
+                    MISTRAL5_SDSA_TOKENS_PER_PAGE,
+                    &tracker.image_hashes,
+                    model_id,
+                    &tracker.adapter_hash,
+                    &tracker.abl4_hash,
+                );
+                live_hashes
+                    .iter()
+                    .zip(page_hashes.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            } else {
+                0
+            };
 
-    if let Some(entry) = m5.parked_s_states.get(&hash).cloned()
-        && entry.bundle_path.exists()
-        && let Ok((kv_bytes, gdp_bytes)) = m5.model.restore_seq_prefix_bundle(
-            seq_slot,
-            &entry.bundle_path,
-            entry.hash,
-            entry.token_count,
-        )
-        && kv_bytes > 0
-        && gdp_bytes > 0
-    {
-        m5.park_lru_clock += 1;
-        if let Some(slot_entry) = m5.parked_s_states.get_mut(&hash) {
-            slot_entry.last_used = m5.park_lru_clock;
-        }
-        return Some(entry.token_count);
-    }
+            let gdp_arc = prefetched
+                .as_ref()
+                .and_then(|pf| pf.gdp_buf.clone())
+                .or_else(|| {
+                    m5.v2_store
+                        .ram_ckpts
+                        .get(tip_hash)
+                        .map(|c| Arc::clone(&c.gdp_buf))
+                })
+                .or_else(|| {
+                    let path = m5.v2_store.disk_ckpts.get(tip_hash)?.path.clone();
+                    let (_tc, _hashes, gdp) = read_v2_ckpt_gdp(&path)?;
+                    Some(Arc::new(gdp))
+                })?;
 
-    None
+            m5.v2_store.lru_clock += 1;
+            let clock = m5.v2_store.lru_clock;
+            let mut loaded_pages: Vec<Arc<Vec<u8>>> =
+                Vec::with_capacity(page_hashes.len() - keep_pages);
+            for &ph in &page_hashes[keep_pages..] {
+                let page_arc = prefetched
+                    .as_ref()
+                    .and_then(|pf| pf.pages.get(&ph).cloned())
+                    .or_else(|| {
+                        m5.v2_store.ram_pages.get_mut(&ph).map(|p| {
+                            p.last_used = clock;
+                            Arc::clone(&p.bytes)
+                        })
+                    })
+                    .or_else(|| {
+                        let dir = park_dir_opt.as_ref()?;
+                        let bytes = std::fs::read(v2_page_path(dir, &ph)).ok()?;
+                        let arc = Arc::new(bytes);
+                        m5.v2_store.insert_ram_page(ph, Arc::clone(&arc), clock);
+                        Some(arc)
+                    })?;
+                loaded_pages.push(page_arc);
+            }
+            let slice_refs: Vec<&[u8]> = loaded_pages.iter().map(|b| b.as_slice()).collect();
+            let restored = m5
+                .model
+                .restore_seq_paged_from_slices(seq_slot, keep_pages, &slice_refs, &gdp_arc)
+                .ok()?;
+            if restored != *token_count {
+                return None;
+            }
+            m5.v2_store
+                .insert_ram_ckpt(*tip_hash, page_hashes.clone(), gdp_arc, clock);
+            if let Some(dc) = m5.v2_store.disk_ckpts.get_mut(tip_hash) {
+                dc.last_used = clock;
+            }
+            Some(restored)
+        }
+        ParkedMistral5Hit::Legacy { hash, .. } => {
+            if let Some(entry) = m5.parked_s_states.get(hash).cloned()
+                && entry.bundle_path.exists()
+                && let Ok((kv_bytes, gdp_bytes)) = m5.model.restore_seq_prefix_bundle(
+                    seq_slot,
+                    &entry.bundle_path,
+                    entry.hash,
+                    entry.token_count,
+                )
+                && kv_bytes > 0
+                && gdp_bytes > 0
+            {
+                m5.park_lru_clock += 1;
+                if let Some(slot_entry) = m5.parked_s_states.get_mut(hash) {
+                    slot_entry.last_used = m5.park_lru_clock;
+                }
+                return Some(entry.token_count);
+            }
+            None
+        }
+    }
 }
 
 fn alloc_dense_layer_pages(
@@ -2255,26 +2794,31 @@ fn load_gpu_context(
                     .as_ref()
                     .map(|(dir, _)| scan_park_dir(dir))
                     .unwrap_or_else(|| (HashMap::new(), 0));
-                if !parked_s_states.is_empty()
+                let v2_store = park_dir
+                    .as_ref()
+                    .map(|(dir, _)| V2PagedPrefixStore::scan_dir(dir))
+                    .unwrap_or_else(V2PagedPrefixStore::empty);
+                if (!v2_store.disk_ckpts.is_empty() || !parked_s_states.is_empty())
                     && let Some((ref dir, _)) = park_dir
                 {
                     log_info(
                         "park",
                         &format!(
-                            "indexed {} parked prefix bundles from {}",
+                            "indexed {} v2 paged checkpoints ({} unique pages) + {} legacy bundles from {}",
+                            v2_store.disk_ckpts.len(),
+                            v2_store.disk_page_refs.len(),
                             parked_s_states.len(),
                             dir.display()
                         ),
                     );
                 }
-                let park_writer = park_dir.as_ref().map(|_| ParkWriter::start());
+                let park_writer = park_dir.as_ref().map(|_| V2ParkWriter::start());
                 let m5_rt = Mistral5Runtime {
                     model,
                     desired_host_bytes,
                     seq_trackers: [Mistral5SeqTracker::default(), Mistral5SeqTracker::default()],
                     parked_s_states,
-                    ram_parked: HashMap::new(),
-                    ram_parked_bytes: 0,
+                    v2_store,
                     park_lru_clock,
                     last_disk_park_len: [0; 2],
                     park_dir,
@@ -2770,7 +3314,9 @@ impl CalderaEngine {
         let guard = self.inner.lock().unwrap();
         match guard.loaded_ref() {
             Some(LoadedModel::DenseGqa(dg)) => dg.prefix_cache.eligible_len(),
-            Some(LoadedModel::Mistral5(m5)) => m5.parked_s_states.len(),
+            Some(LoadedModel::Mistral5(m5)) => {
+                m5.v2_store.disk_ckpts.len() + m5.parked_s_states.len()
+            }
             Some(LoadedModel::MuseGlimmer(mg)) => mg
                 .seq_trackers
                 .iter()
@@ -2878,7 +3424,7 @@ impl CalderaEngine {
         let inner = &mut *guard;
         if let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut() {
             park_seq_s_state(m5, seq_slot, true)?;
-            return Ok(m5.parked_s_states.len());
+            return Ok(m5.v2_store.disk_ckpts.len() + m5.parked_s_states.len());
         }
         Ok(0)
     }
@@ -4023,14 +4569,15 @@ impl CalderaEngine {
                 let adapter_h = inner.adapter_hash;
                 let mut restored = 0usize;
                 if let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut() {
-                    if let Some((hash, _)) = find_best_parked_mistral5(
+                    if let Some(hit) = find_best_parked_mistral5(
                         m5,
                         synced_tokens,
                         req_image_hashes,
                         &adapter_h,
                         &abl4_h,
                         0,
-                    ) && let Some(token_count) = try_restore_parked_mistral5(m5, new_slot, hash)
+                    ) && let Some(token_count) =
+                        try_restore_parked_mistral5_hit(m5, new_slot, &hit, None)
                     {
                         m5.seq_trackers[new_slot].tokens = synced_tokens[..token_count].to_vec();
                         m5.seq_trackers[new_slot].abl4_hash = abl4_h;
@@ -5246,19 +5793,17 @@ impl CalderaEngine {
                             None
                         }
                     });
-                    let prefetched = fallback_parked.and_then(|(hash, _)| {
-                        m5.ram_parked
-                            .get(&hash)
-                            .map(|e| (e.token_count, Arc::clone(&e.kv_buf), Arc::clone(&e.gdp_buf)))
-                    });
+                    let prefetched = fallback_parked
+                        .as_ref()
+                        .and_then(|h| prefetch_v2_hit(m5, h));
                     if m5.model.seq_len(seq_slot) > 0
                         && let Err(e) = park_seq_s_state(m5, seq_slot, true)
                     {
                         log_warn("park", &format!("slot={seq_slot} park failed: {e}"));
                     }
-                    if let Some((hash, _)) = fallback_parked
+                    if let Some(ref hit) = fallback_parked
                         && let Some(token_count) =
-                            try_restore_parked_mistral5_with_mem(m5, seq_slot, hash, prefetched)
+                            try_restore_parked_mistral5_hit(m5, seq_slot, hit, prefetched)
                     {
                         m5.seq_trackers[seq_slot].tokens = prompt_tokens[..token_count].to_vec();
                         m5.seq_trackers[seq_slot].abl4_hash = abl4_h;
@@ -6320,8 +6865,7 @@ impl CalderaEngine {
                                 .iter()
                                 .any(|&(s, e, _)| s < p && e > p)
                         })
-                    && park_pos.abs_diff(m5.last_disk_park_len[seq_slot])
-                        >= DISK_PARK_MIN_GAP_TOKENS
+                    && park_pos.abs_diff(m5.last_disk_park_len[seq_slot]) >= V2_DISK_CKPT_GAP_TOKENS
                     && let Err(e) = park_seq_s_state(m5, seq_slot, false)
                 {
                     log_warn(
@@ -8310,5 +8854,65 @@ mod tests {
             recovered.get(&hash_b).unwrap().token_count,
             MISTRAL5_SDSA_TOKENS_PER_PAGE * 2
         );
+    }
+
+    #[test]
+    fn v2_paged_prefix_store_recovers_valid_ckpts_and_sweeps_orphans() {
+        let dir = std::env::temp_dir().join(format!(
+            "caldera-v2-park-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tokens: Vec<u32> = (0..(MISTRAL5_SDSA_TOKENS_PER_PAGE * 2) as u32).collect();
+        let page_hashes = BlockHash::compute_page_chain(
+            &tokens,
+            MISTRAL5_SDSA_TOKENS_PER_PAGE,
+            &[],
+            "mistral-5-nano",
+            &[0u8; 32],
+            &[1u8; 32],
+        );
+        assert_eq!(page_hashes.len(), 2);
+
+        {
+            let writer = V2ParkWriter::start();
+            for &ph in &page_hashes {
+                writer.enqueue(V2ParkWriteOp::WritePage {
+                    park_dir: dir.clone(),
+                    hash: ph,
+                    bytes: Arc::new(vec![0x33u8; 64]),
+                });
+            }
+            writer.enqueue(V2ParkWriteOp::WriteCkpt {
+                park_dir: dir.clone(),
+                tip_hash: page_hashes[1],
+                token_count: (MISTRAL5_SDSA_TOKENS_PER_PAGE * 2) as u32,
+                page_bundle_bytes: 64,
+                page_hashes: page_hashes.clone(),
+                gdp_buf: Arc::new(vec![0x77u8; 128]),
+            });
+            let orphan = BlockHash([0xeeu8; 32]);
+            writer.enqueue(V2ParkWriteOp::WritePage {
+                park_dir: dir.clone(),
+                hash: orphan,
+                bytes: Arc::new(vec![0x99u8; 64]),
+            });
+        }
+        std::fs::write(dir.join("v2").join("ckpts").join("bad.gdp"), b"corrupt").unwrap();
+
+        let store = V2PagedPrefixStore::scan_dir(&dir);
+        assert_eq!(store.disk_ckpts.len(), 1);
+        assert_eq!(store.disk_page_refs.len(), 2);
+        assert!(store.has_ckpt_available(&page_hashes[1], Some(&dir)));
+        let (tc, hashes, gdp) = read_v2_ckpt_gdp(&v2_ckpt_path(&dir, &page_hashes[1])).unwrap();
+        assert_eq!(tc, MISTRAL5_SDSA_TOKENS_PER_PAGE * 2);
+        assert_eq!(hashes, page_hashes);
+        assert_eq!(gdp, vec![0x77u8; 128]);
+        assert!(!v2_page_path(&dir, &BlockHash([0xeeu8; 32])).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
