@@ -4,13 +4,14 @@ use crate::{AuxModelsHost, EngineService};
 use caldera_codec::LoopBreakerMode;
 use caldera_core::{
     BackendMode, CalderaEngine, DaemonRuntime, DaemonRuntimeConfig, EngineError, PolicyConfig,
-    is_basalt_path,
+    is_basalt_path, is_gguf_path,
 };
 use caldera_cuda::{VRAM_BROKER_SLAB_BYTES, VramBrokerConfig};
-use caldera_formats::BasaltFile;
+use caldera_formats::{BasaltFile, GgufFile};
 use caldera_hal::{
     DType, HostMemoryBrokerConfig, HostMemoryBrokerSnapshot, log_info, log_warn, read_mem_snapshot,
 };
+use caldera_models::HybridMoeGgufModel;
 use caldera_server::{
     ControlAck, ControlTelemetryResponse, DebugTapConfig, DebugTapStatus, EmbeddingsRequest,
     EmbeddingsResponse, GenerationRequest, GenerationStream, HardwareMemoryState, IdleReleaseAck,
@@ -393,6 +394,29 @@ fn estimate_model_min_vram_bytes(entry: &ResolvedModelEntry) -> usize {
             256u64 << 20
         };
         return usize::try_from(gpu_bytes.saturating_add(overhead)).unwrap_or(usize::MAX);
+    }
+    if is_gguf_path(path)
+        && let Ok(gguf) = GgufFile::open(path)
+    {
+        if HybridMoeGgufModel::is_hybrid_moe_gguf(&gguf) {
+            let mut dense_bytes = 0u64;
+            for (name, meta) in &gguf.tensor_meta {
+                let is_expert = name.contains("_exps.");
+                let is_ple = name == "per_layer_token_embd.weight";
+                if !is_expert && !is_ple {
+                    dense_bytes = dense_bytes.saturating_add(meta.byte_len);
+                }
+            }
+            let overhead = 512u64 << 20;
+            return usize::try_from(dense_bytes.saturating_add(overhead)).unwrap_or(usize::MAX);
+        }
+        let total = gguf.total_tensor_bytes();
+        let overhead = if total > (1u64 << 30) {
+            512u64 << 20
+        } else {
+            256u64 << 20
+        };
+        return usize::try_from(total.saturating_add(overhead)).unwrap_or(usize::MAX);
     }
     if path.is_file()
         && let Ok(meta) = std::fs::metadata(path)

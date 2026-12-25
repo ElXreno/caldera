@@ -284,8 +284,11 @@ fn ggml_type_name(id: u32) -> &'static str {
         35 => "TQ2_0",
         39 => "MXFP4",
         40 => "NVFP4",
+        41 => "Q1_0",
         42 => "Q2_0",
+        43 => "F8_E4M3",
         46 => "MXFP8",
+        143 => "PTQ1_0",
         _ => "UNKNOWN",
     }
 }
@@ -298,6 +301,7 @@ pub fn parse_ggml_dtype(raw: u32) -> Result<DType, FormatError> {
         30 => Ok(DType::Bf16),
         39 => Ok(DType::MxFp4),
         40 => Ok(DType::NvFp4),
+        43 => Ok(DType::Fp8E4m3),
         46 => Ok(DType::MxFp8),
         other => Err(FormatError::UnsupportedDType(format!(
             "GGML {} (type_id={other}) is not supported in v0",
@@ -326,6 +330,7 @@ fn parse_gguf_tensor_format(raw: u32) -> Result<(WeightFormat, DType), FormatErr
         30 => Ok((WeightFormat::Bf16, DType::Bf16)),
         39 => Ok((WeightFormat::MxFp4, DType::MxFp4)),
         40 => Ok((WeightFormat::NvFp4, DType::NvFp4)),
+        43 => Ok((WeightFormat::Fp8E4m3, DType::Fp8E4m3)),
         46 => Ok((WeightFormat::MxFp8, DType::MxFp8)),
         other => Err(FormatError::UnsupportedDType(format!(
             "GGML {} (type_id={other}) is not supported",
@@ -513,6 +518,81 @@ pub struct GgufTensorMeta {
     pub shape: Vec<usize>,
     pub file_offset: u64,
     pub byte_len: u64,
+    #[serde(default)]
+    pub shard_index: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GgufQwen4ExpPleMeta {
+    pub layers: Vec<usize>,
+    pub ngram_size: usize,
+    pub heads_per_ngram: usize,
+    pub conv_kernel: usize,
+    pub embedding_length_per_layer_input: usize,
+    pub layer_multipliers: Vec<u64>,
+    pub head_offsets: Vec<u64>,
+    pub head_vocab_sizes: Vec<u64>,
+    pub eos_token_id: u32,
+    pub image_token_id: Option<u32>,
+}
+
+impl GgufQwen4ExpPleMeta {
+    pub fn total_heads(&self) -> usize {
+        self.ngram_size.saturating_sub(1) * self.heads_per_ngram
+    }
+
+    pub fn min_table_rows(&self) -> u64 {
+        self.head_offsets
+            .iter()
+            .zip(self.head_vocab_sizes.iter())
+            .map(|(&off, &sz)| off.saturating_add(sz))
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn embd_token_id(&self) -> u32 {
+        self.image_token_id
+            .filter(|&id| id != 0)
+            .unwrap_or(self.eos_token_id)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GgufQwen4ExpMeta {
+    pub architecture: String,
+    pub embedding_length: usize,
+    pub block_count: usize,
+    pub nextn_predict_layers: usize,
+    pub vocab_size: usize,
+    pub context_length: usize,
+    pub rms_norm_eps: f64,
+    pub rope_freq_base: f64,
+    pub rope_dimension_count: usize,
+    pub rope_dimension_sections: [usize; 4],
+    pub hyper_connection_count: usize,
+    pub hyper_connection_low_rank: usize,
+    pub expert_count: usize,
+    pub expert_used_count: usize,
+    pub expert_feed_forward_length: usize,
+    pub expert_shared_feed_forward_length: usize,
+    pub feed_forward_length: Option<usize>,
+    pub ssm_conv_kernel: usize,
+    pub ssm_inner_size: usize,
+    pub ssm_state_size: usize,
+    pub ssm_time_step_rank: usize,
+    pub ssm_group_count: usize,
+    pub attention_head_count: usize,
+    pub attention_head_count_kv: usize,
+    pub attention_key_length: usize,
+    pub attention_value_length: usize,
+    pub attention_compress_ratios: Vec<usize>,
+    pub full_attention_interval: usize,
+    pub recurrent_layers: Vec<bool>,
+    pub indexer_head_count: usize,
+    pub indexer_key_length: usize,
+    pub indexer_top_k: usize,
+    pub indexer_kpool: usize,
+    pub ple: Option<GgufQwen4ExpPleMeta>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -535,9 +615,48 @@ pub struct GgufTokenizerMeta {
     pub name: Option<String>,
 }
 
+fn value_as_nonneg_u64(v: &GgufValue) -> Option<u64> {
+    v.as_u64()
+        .or_else(|| v.as_i64().and_then(|i| u64::try_from(i).ok()))
+}
+
+fn value_as_nonneg_usize(v: &GgufValue) -> Option<usize> {
+    value_as_nonneg_u64(v).and_then(|u| usize::try_from(u).ok())
+}
+
+fn parse_gguf_shard_filename(path: &Path) -> Option<(PathBuf, String, usize, usize, usize)> {
+    let fname = path.file_name()?.to_str()?;
+    let stem = fname.strip_suffix(".gguf")?;
+    let (left, count_str) = stem.rsplit_once("-of-")?;
+    let (prefix, idx_str) = left.rsplit_once('-')?;
+    if prefix.is_empty()
+        || idx_str.is_empty()
+        || count_str.is_empty()
+        || !idx_str.bytes().all(|b| b.is_ascii_digit())
+        || !count_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    const MAX_GGUF_SHARDS: usize = 4096;
+    let idx = idx_str.parse::<usize>().ok()?;
+    let count = count_str.parse::<usize>().ok()?;
+    if !(2..=MAX_GGUF_SHARDS).contains(&count) || idx == 0 || idx > count {
+        return None;
+    }
+    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    Some((dir, prefix.to_string(), idx, count, count_str.len()))
+}
+
+fn build_shard_paths(dir: &Path, prefix: &str, count: usize, width: usize) -> Vec<PathBuf> {
+    (1..=count)
+        .map(|i| dir.join(format!("{prefix}-{i:0width$}-of-{count:0width$}.gguf")))
+        .collect()
+}
+
 #[derive(Debug, Clone)]
 pub struct GgufFile {
     pub path: Option<PathBuf>,
+    pub shard_paths: Vec<PathBuf>,
     pub header: GgufHeader,
     pub alignment: u64,
     pub data_offset: u64,
@@ -548,12 +667,183 @@ pub struct GgufFile {
 }
 
 impl GgufFile {
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, FormatError> {
-        let f = File::open(path.as_ref())?;
+    pub fn open_single(path: impl AsRef<Path>) -> Result<Self, FormatError> {
+        let p = path.as_ref().to_path_buf();
+        let f = File::open(&p)?;
         let mut r = BufReader::with_capacity(1 << 20, f);
         let mut parsed = Self::read_from(&mut r)?;
-        parsed.path = Some(path.as_ref().to_path_buf());
+        parsed.path = Some(p.clone());
+        parsed.shard_paths = vec![p];
         Ok(parsed)
+    }
+
+    pub fn open_shards(paths: &[PathBuf]) -> Result<Self, FormatError> {
+        if paths.is_empty() {
+            return Err(FormatError::Invalid("no GGUF shard paths provided".into()));
+        }
+        let shard_count = paths.len();
+        for (idx, shard_path) in paths.iter().enumerate() {
+            if !shard_path.is_file() {
+                return Err(FormatError::Invalid(format!(
+                    "missing GGUF shard {}/{}: {}",
+                    idx + 1,
+                    shard_count,
+                    shard_path.display()
+                )));
+            }
+        }
+        let mut merged = Self::open_single(&paths[0])?;
+        if let Some(split_no) = merged.meta("split.no").and_then(value_as_nonneg_usize)
+            && split_no != 0
+        {
+            return Err(FormatError::Invalid(format!(
+                "GGUF shard 0 reports split.no={split_no}, expected 0"
+            )));
+        }
+        if let Some(split_cnt) = merged.meta("split.count").and_then(value_as_nonneg_usize)
+            && split_cnt != shard_count
+        {
+            return Err(FormatError::Invalid(format!(
+                "GGUF shard 0 reports split.count={split_cnt}, expected {shard_count}"
+            )));
+        }
+        let mut expected_total_tensors = merged
+            .meta("split.tensors.count")
+            .and_then(value_as_nonneg_u64);
+
+        for (shard_idx, shard_path) in paths.iter().enumerate().skip(1) {
+            let shard = Self::open_single(shard_path)?;
+            if let Some(split_no) = shard.meta("split.no").and_then(value_as_nonneg_usize)
+                && split_no != shard_idx
+            {
+                return Err(FormatError::Invalid(format!(
+                    "GGUF shard {shard_idx} reports split.no={split_no}, expected {shard_idx}"
+                )));
+            }
+            if let Some(split_cnt) = shard.meta("split.count").and_then(value_as_nonneg_usize)
+                && split_cnt != shard_count
+            {
+                return Err(FormatError::Invalid(format!(
+                    "GGUF shard {shard_idx} reports split.count={split_cnt}, expected {shard_count}"
+                )));
+            }
+            if let Some(sc) = shard
+                .meta("split.tensors.count")
+                .and_then(value_as_nonneg_u64)
+            {
+                if let Some(prev) = expected_total_tensors {
+                    if prev != sc {
+                        return Err(FormatError::Invalid(format!(
+                            "GGUF shard {shard_idx} split.tensors.count={sc} disagrees with shard 0 ({prev})"
+                        )));
+                    }
+                } else {
+                    expected_total_tensors = Some(sc);
+                }
+            }
+            for name in shard.tensor_order {
+                let desc =
+                    shard.tensors.get(&name).cloned().ok_or_else(|| {
+                        FormatError::Invalid(format!("missing tensor desc {name}"))
+                    })?;
+                let mut meta =
+                    shard.tensor_meta.get(&name).cloned().ok_or_else(|| {
+                        FormatError::Invalid(format!("missing tensor meta {name}"))
+                    })?;
+                meta.shard_index = shard_idx;
+                if merged.tensors.insert(name.clone(), desc).is_some() {
+                    return Err(FormatError::Invalid(format!(
+                        "duplicate GGUF tensor name across shards: {name}"
+                    )));
+                }
+                merged.tensor_meta.insert(name.clone(), meta);
+                merged.tensor_order.push(name);
+            }
+        }
+
+        let total_tensors = merged.tensors.len() as u64;
+        if let Some(expected) = expected_total_tensors
+            && total_tensors != expected
+        {
+            return Err(FormatError::Invalid(format!(
+                "GGUF sharded tensor count mismatch: loaded {total_tensors}, split.tensors.count={expected}"
+            )));
+        }
+        merged.header.tensor_count = total_tensors;
+        merged.path = Some(paths[0].clone());
+        merged.shard_paths = paths.to_vec();
+        Ok(merged)
+    }
+
+    pub fn open_sharded(path: impl AsRef<Path>) -> Result<Self, FormatError> {
+        let p = path.as_ref();
+        if let Some((dir, prefix, idx, count, width)) = parse_gguf_shard_filename(p) {
+            if p.is_file() {
+                let single = Self::open_single(p)?;
+                if let Some(sc) = single.meta("split.count").and_then(value_as_nonneg_usize)
+                    && sc != count
+                {
+                    return Err(FormatError::Invalid(format!(
+                        "GGUF split.count={sc} does not match filename shard count {count}"
+                    )));
+                }
+                if let Some(sn) = single.meta("split.no").and_then(value_as_nonneg_usize)
+                    && sn.checked_add(1) != Some(idx)
+                {
+                    return Err(FormatError::Invalid(format!(
+                        "GGUF split.no={sn} does not match filename shard index {idx}"
+                    )));
+                }
+            }
+            let shard_paths = build_shard_paths(&dir, &prefix, count, width);
+            return Self::open_shards(&shard_paths);
+        }
+        let single = Self::open_single(p)?;
+        if let Some(sc) = single.meta("split.count").and_then(value_as_nonneg_usize)
+            && sc > 1
+        {
+            return Err(FormatError::Invalid(format!(
+                "GGUF split.count={sc} requires *-XXXXX-of-YYYYY.gguf shard naming"
+            )));
+        }
+        Ok(single)
+    }
+
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, FormatError> {
+        let p = path.as_ref();
+        let single = Self::open_single(p)?;
+        let split_count = single.meta("split.count").and_then(value_as_nonneg_usize);
+        let fname_split = parse_gguf_shard_filename(p);
+        if let Some(sc) = split_count
+            && sc > 1
+        {
+            let Some((dir, prefix, idx, count, width)) = fname_split else {
+                return Err(FormatError::Invalid(format!(
+                    "GGUF split.count={sc} requires *-XXXXX-of-YYYYY.gguf shard naming"
+                )));
+            };
+            if sc != count {
+                return Err(FormatError::Invalid(format!(
+                    "GGUF split.count={sc} does not match filename shard count {count}"
+                )));
+            }
+            if let Some(sn) = single.meta("split.no").and_then(value_as_nonneg_usize)
+                && sn.checked_add(1) != Some(idx)
+            {
+                return Err(FormatError::Invalid(format!(
+                    "GGUF split.no={sn} does not match filename shard index {idx}"
+                )));
+            }
+            let shard_paths = build_shard_paths(&dir, &prefix, count, width);
+            return Self::open_shards(&shard_paths);
+        }
+        if let Some((dir, prefix, _idx, count, width)) = fname_split {
+            let shard_paths = build_shard_paths(&dir, &prefix, count, width);
+            if shard_paths.iter().any(|sp| sp != p && sp.is_file()) {
+                return Self::open_shards(&shard_paths);
+            }
+        }
+        Ok(single)
     }
 
     pub fn read_from<R: Read + Seek>(r: &mut R) -> Result<Self, FormatError> {
@@ -696,6 +986,7 @@ impl GgufFile {
                     shape: t.shape,
                     file_offset,
                     byte_len: t.byte_len,
+                    shard_index: 0,
                 },
             );
             tensor_order.push(t.name);
@@ -703,6 +994,7 @@ impl GgufFile {
 
         Ok(Self {
             path: None,
+            shard_paths: Vec::new(),
             header,
             alignment,
             data_offset,
@@ -761,26 +1053,91 @@ impl GgufFile {
         self.tensors.values().map(|t| t.byte_len).sum()
     }
 
-    pub fn read_tensor_bytes(&self, name: &str) -> Result<Vec<u8>, FormatError> {
-        let path = self
-            .path
-            .as_ref()
-            .ok_or_else(|| FormatError::Invalid("GGUF was not opened from a file path".into()))?;
+    pub fn shard_count(&self) -> usize {
+        self.shard_paths.len().max(usize::from(self.path.is_some()))
+    }
+
+    pub fn tensor_file_location(&self, name: &str) -> Result<(&Path, u64, u64), FormatError> {
         let meta = self
             .tensor_meta
             .get(name)
             .ok_or_else(|| FormatError::Invalid(format!("tensor not found: {name}")))?;
-        let expected_len = ggml_weight_format_byte_len(meta.weight_format, &meta.shape)?;
-        if expected_len != meta.byte_len {
+        let shard_path = self
+            .shard_paths
+            .get(meta.shard_index)
+            .map(PathBuf::as_path)
+            .or(if meta.shard_index == 0 {
+                self.path.as_deref()
+            } else {
+                None
+            })
+            .ok_or_else(|| {
+                FormatError::Invalid(format!(
+                    "GGUF shard {} path unavailable for tensor {name}",
+                    meta.shard_index
+                ))
+            })?;
+        Ok((shard_path, meta.file_offset, meta.byte_len))
+    }
+
+    pub fn tensor_expert_slice_location(
+        &self,
+        name: &str,
+        expert_idx: usize,
+    ) -> Result<(&Path, u64, u64), FormatError> {
+        let meta = self
+            .tensor_meta
+            .get(name)
+            .ok_or_else(|| FormatError::Invalid(format!("tensor not found: {name}")))?;
+        if meta.shape.len() != 3 {
             return Err(FormatError::Invalid(format!(
-                "GGUF tensor {name} byte_len {} does not match format {:?} expectation {expected_len}",
-                meta.byte_len, meta.weight_format
+                "GGUF expert tensor {name} expected rank 3, got {:?}",
+                meta.shape
+            )));
+        }
+        let n_experts = meta.shape[2];
+        if expert_idx >= n_experts {
+            return Err(FormatError::Invalid(format!(
+                "expert_idx {expert_idx} out of bounds for {name} (experts={n_experts})"
+            )));
+        }
+        let (path, base_offset, total_len) = self.tensor_file_location(name)?;
+        let expert_bytes =
+            ggml_weight_format_byte_len(meta.weight_format, &[meta.shape[0], meta.shape[1]])?;
+        let rel = (expert_idx as u64)
+            .checked_mul(expert_bytes)
+            .ok_or_else(|| FormatError::Invalid("expert slice offset overflow".into()))?;
+        let end = rel
+            .checked_add(expert_bytes)
+            .ok_or_else(|| FormatError::Invalid("expert slice end overflow".into()))?;
+        if end > total_len {
+            return Err(FormatError::Invalid(format!(
+                "expert slice [{rel}..{end}] exceeds tensor {name} byte_len {total_len}"
+            )));
+        }
+        let abs_offset = base_offset
+            .checked_add(rel)
+            .ok_or_else(|| FormatError::Invalid("expert slice file offset overflow".into()))?;
+        Ok((path, abs_offset, expert_bytes))
+    }
+
+    pub fn read_tensor_bytes(&self, name: &str) -> Result<Vec<u8>, FormatError> {
+        let meta = self
+            .tensor_meta
+            .get(name)
+            .ok_or_else(|| FormatError::Invalid(format!("tensor not found: {name}")))?;
+        let (path, file_offset, byte_len) = self.tensor_file_location(name)?;
+        let expected_len = ggml_weight_format_byte_len(meta.weight_format, &meta.shape)?;
+        if expected_len != byte_len {
+            return Err(FormatError::Invalid(format!(
+                "GGUF tensor {name} byte_len {byte_len} does not match format {:?} expectation {expected_len}",
+                meta.weight_format
             )));
         }
         let alloc_len = usize::try_from(expected_len)
             .map_err(|_| FormatError::Invalid(format!("tensor {name} byte_len overflows usize")))?;
         let mut f = File::open(path)?;
-        f.seek(SeekFrom::Start(meta.file_offset))?;
+        f.seek(SeekFrom::Start(file_offset))?;
         let mut out = vec![0u8; alloc_len];
         f.read_exact(&mut out)?;
         Ok(out)
@@ -885,7 +1242,7 @@ impl GgufFile {
         let family = match arch.to_ascii_lowercase().as_str() {
             "llama" => HfModelFamily::Llama,
             "qwen2" | "qwen2moe" => HfModelFamily::Qwen2,
-            "qwen3" | "qwen3moe" => HfModelFamily::Qwen3,
+            "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "qwen3next" => HfModelFamily::Qwen3,
             "mistral" | "mixtral" | "mistral3" => HfModelFamily::Mistral,
             other => {
                 return Err(FormatError::Invalid(format!(
@@ -896,12 +1253,17 @@ impl GgufFile {
         let req_usize = |suffix: &str| -> Result<usize, FormatError> {
             let key = format!("{arch}.{suffix}");
             self.meta(&key)
-                .and_then(GgufValue::as_usize)
+                .and_then(value_as_nonneg_usize)
                 .ok_or_else(|| FormatError::Invalid(format!("missing GGUF key {key}")))
         };
         let opt_usize = |suffix: &str| -> Option<usize> {
             let key = format!("{arch}.{suffix}");
-            self.meta(&key).and_then(GgufValue::as_usize)
+            self.meta(&key).and_then(|v| {
+                value_as_nonneg_usize(v).or_else(|| {
+                    v.as_array()
+                        .and_then(|a| a.values.iter().find_map(value_as_nonneg_usize))
+                })
+            })
         };
 
         let hidden_size = req_usize("embedding_length")?;
@@ -979,6 +1341,495 @@ impl GgufFile {
             sliding_window: opt_usize("attention.sliding_window"),
             attention_bias,
             qk_norm,
+        })
+    }
+
+    pub fn parse_qwen4exp_meta(&self) -> Result<GgufQwen4ExpMeta, FormatError> {
+        let arch = self
+            .architecture()
+            .ok_or_else(|| FormatError::Invalid("missing general.architecture in GGUF".into()))?;
+        if !arch.eq_ignore_ascii_case("qwen4exp") {
+            return Err(FormatError::Invalid(format!(
+                "expected qwen4exp architecture, got {arch}"
+            )));
+        }
+
+        let req_usize = |suffix: &str| -> Result<usize, FormatError> {
+            let key = format!("{arch}.{suffix}");
+            self.meta(&key)
+                .and_then(value_as_nonneg_usize)
+                .ok_or_else(|| FormatError::Invalid(format!("missing GGUF key {key}")))
+        };
+        let opt_usize = |suffix: &str| -> Option<usize> {
+            let key = format!("{arch}.{suffix}");
+            self.meta(&key).and_then(value_as_nonneg_usize)
+        };
+        let opt_usize_or_arr = |suffix: &str| -> Result<Option<usize>, FormatError> {
+            let key = format!("{arch}.{suffix}");
+            let Some(val) = self.meta(&key) else {
+                return Ok(None);
+            };
+            if let Some(u) = value_as_nonneg_usize(val) {
+                return Ok(Some(u));
+            }
+            if let Some(arr) = val.as_array() {
+                let mut found = None;
+                for item in &arr.values {
+                    let u = value_as_nonneg_usize(item).ok_or_else(|| {
+                        FormatError::Invalid(format!("non-integer entry in {key}"))
+                    })?;
+                    if found.is_none() && u > 0 {
+                        found = Some(u);
+                    }
+                }
+                return Ok(found.or(Some(0)));
+            }
+            Err(FormatError::Invalid(format!(
+                "invalid integer/array value for {key}"
+            )))
+        };
+        let req_u64_vec = |suffix: &str| -> Result<Vec<u64>, FormatError> {
+            let key = format!("{arch}.{suffix}");
+            let arr = self
+                .meta(&key)
+                .and_then(GgufValue::as_array)
+                .ok_or_else(|| FormatError::Invalid(format!("missing GGUF array {key}")))?;
+            let mut out = Vec::with_capacity(arr.values.len());
+            for item in &arr.values {
+                out.push(
+                    value_as_nonneg_u64(item)
+                        .ok_or_else(|| FormatError::Invalid(format!("non-u64 entry in {key}")))?,
+                );
+            }
+            Ok(out)
+        };
+
+        let embedding_length = req_usize("embedding_length")?;
+        let block_count = req_usize("block_count")?;
+        if embedding_length == 0 || block_count == 0 {
+            return Err(FormatError::Invalid(
+                "qwen4exp embedding_length and block_count must be > 0".into(),
+            ));
+        }
+        let nextn_predict_layers = opt_usize("nextn_predict_layers").unwrap_or(0);
+        let total_layers = block_count
+            .checked_add(nextn_predict_layers)
+            .ok_or_else(|| FormatError::Invalid("qwen4exp layer count overflow".into()))?;
+
+        let vocab_size = opt_usize("vocab_size")
+            .or_else(|| {
+                self.tensors
+                    .get("token_embd.weight")
+                    .and_then(|t| t.shape.get(1).copied())
+            })
+            .or_else(|| {
+                self.meta("tokenizer.ggml.tokens")
+                    .and_then(GgufValue::as_array)
+                    .map(|a| a.values.len())
+            })
+            .ok_or_else(|| FormatError::Invalid("missing vocab_size in qwen4exp GGUF".into()))?;
+        if vocab_size == 0 {
+            return Err(FormatError::Invalid(
+                "qwen4exp vocab_size must be > 0".into(),
+            ));
+        }
+        let context_length = opt_usize("context_length").unwrap_or(4096);
+        if context_length == 0 {
+            return Err(FormatError::Invalid(
+                "qwen4exp context_length must be > 0".into(),
+            ));
+        }
+
+        let rms_norm_eps = self
+            .meta(&format!("{arch}.attention.layer_norm_rms_epsilon"))
+            .and_then(GgufValue::as_f64)
+            .ok_or_else(|| {
+                FormatError::Invalid(format!(
+                    "missing GGUF key {arch}.attention.layer_norm_rms_epsilon"
+                ))
+            })?;
+        if !rms_norm_eps.is_finite() || rms_norm_eps <= 0.0 {
+            return Err(FormatError::Invalid(
+                "qwen4exp rms_norm_eps must be finite and > 0".into(),
+            ));
+        }
+
+        let rope_freq_base = self
+            .meta(&format!("{arch}.rope.freq_base"))
+            .and_then(GgufValue::as_f64)
+            .unwrap_or(1_000_000.0);
+        if !rope_freq_base.is_finite() || rope_freq_base <= 0.0 {
+            return Err(FormatError::Invalid(
+                "qwen4exp rope.freq_base must be finite and > 0".into(),
+            ));
+        }
+
+        let attention_head_count = req_usize("attention.head_count")?;
+        let attention_head_count_kv =
+            opt_usize("attention.head_count_kv").unwrap_or(attention_head_count);
+        if attention_head_count == 0
+            || attention_head_count_kv == 0
+            || !attention_head_count.is_multiple_of(attention_head_count_kv)
+        {
+            return Err(FormatError::Invalid(
+                "invalid qwen4exp attention head counts".into(),
+            ));
+        }
+        let attention_key_length =
+            opt_usize("attention.key_length").unwrap_or(embedding_length / attention_head_count);
+        let attention_value_length =
+            opt_usize("attention.value_length").unwrap_or(attention_key_length);
+        if attention_key_length == 0 || attention_value_length == 0 {
+            return Err(FormatError::Invalid(
+                "qwen4exp attention key/value length must be > 0".into(),
+            ));
+        }
+        let rope_dimension_count =
+            opt_usize("rope.dimension_count").unwrap_or(attention_key_length);
+
+        let mut rope_dimension_sections = [0usize; 4];
+        if let Some(val) = self.meta(&format!("{arch}.rope.dimension_sections")) {
+            if let Some(arr) = val.as_array() {
+                if arr.values.len() > 4 {
+                    return Err(FormatError::Invalid(format!(
+                        "qwen4exp rope.dimension_sections has {} entries, max 4",
+                        arr.values.len()
+                    )));
+                }
+                for (i, item) in arr.values.iter().enumerate() {
+                    rope_dimension_sections[i] = value_as_nonneg_usize(item).ok_or_else(|| {
+                        FormatError::Invalid(
+                            "non-integer in qwen4exp.rope.dimension_sections".into(),
+                        )
+                    })?;
+                }
+            } else if let Some(v) = value_as_nonneg_usize(val) {
+                rope_dimension_sections.fill(v);
+            } else {
+                return Err(FormatError::Invalid(
+                    "invalid qwen4exp.rope.dimension_sections value".into(),
+                ));
+            }
+        }
+
+        let hyper_connection_count = req_usize("hyper_connection.count")?;
+        if hyper_connection_count <= 1 {
+            return Err(FormatError::Invalid(format!(
+                "{arch}.hyper_connection.count must be > 1, got {hyper_connection_count}"
+            )));
+        }
+        let hyper_connection_low_rank = req_usize("hyper_connection.low_rank")?;
+        if hyper_connection_low_rank == 0 {
+            return Err(FormatError::Invalid(format!(
+                "{arch}.hyper_connection.low_rank must be > 0"
+            )));
+        }
+
+        let expert_count = opt_usize("expert_count").unwrap_or(0);
+        let expert_used_count = opt_usize("expert_used_count").unwrap_or(0);
+        if expert_count > 0 && (expert_used_count == 0 || expert_used_count > expert_count) {
+            return Err(FormatError::Invalid(format!(
+                "invalid qwen4exp MoE routing: expert_count={expert_count}, expert_used_count={expert_used_count}"
+            )));
+        }
+        if expert_count == 0 && expert_used_count > 0 {
+            return Err(FormatError::Invalid(
+                "qwen4exp expert_used_count > 0 with expert_count == 0".into(),
+            ));
+        }
+        let feed_forward_length = opt_usize_or_arr("feed_forward_length")?;
+        let expert_feed_forward_length = match opt_usize_or_arr("expert_feed_forward_length")? {
+            Some(v) => v,
+            None if expert_count > 0 => feed_forward_length
+                .map(|ff| ff / expert_used_count.max(1))
+                .unwrap_or(0),
+            None => 0,
+        };
+        if expert_count > 0 && expert_feed_forward_length == 0 {
+            return Err(FormatError::Invalid(
+                "qwen4exp expert_feed_forward_length must be > 0 for MoE model".into(),
+            ));
+        }
+        let expert_shared_feed_forward_length = opt_usize("expert_shared_feed_forward_length")
+            .unwrap_or_else(|| feed_forward_length.unwrap_or(0));
+
+        let ssm_conv_kernel = req_usize("ssm.conv_kernel")?;
+        let ssm_inner_size = req_usize("ssm.inner_size")?;
+        let ssm_state_size = req_usize("ssm.state_size")?;
+        let ssm_time_step_rank = req_usize("ssm.time_step_rank")?;
+        let ssm_group_count = req_usize("ssm.group_count")?;
+        if ssm_conv_kernel == 0
+            || ssm_inner_size == 0
+            || ssm_state_size == 0
+            || ssm_time_step_rank == 0
+            || ssm_group_count == 0
+        {
+            return Err(FormatError::Invalid(
+                "qwen4exp ssm parameters must all be > 0".into(),
+            ));
+        }
+
+        let indexer_head_count = req_usize("attention.indexer.head_count")?;
+        let indexer_key_length = req_usize("attention.indexer.key_length")?;
+        let indexer_top_k = req_usize("attention.indexer.top_k")?;
+        if indexer_head_count == 0 || indexer_key_length == 0 || indexer_top_k == 0 {
+            return Err(FormatError::Invalid(
+                "qwen4exp attention.indexer parameters must all be > 0".into(),
+            ));
+        }
+
+        let full_attention_interval = opt_usize("full_attention_interval").unwrap_or(4);
+        if full_attention_interval == 0 {
+            return Err(FormatError::Invalid(
+                "qwen4exp full_attention_interval must be > 0".into(),
+            ));
+        }
+        let recurrent_layers =
+            if let Some(val) = self.meta(&format!("{arch}.attention.recurrent_layers")) {
+                if let Some(arr) = val.as_array() {
+                    if arr.values.len() < block_count {
+                        return Err(FormatError::Invalid(format!(
+                            "{arch}.attention.recurrent_layers len {} < block_count {block_count}",
+                            arr.values.len()
+                        )));
+                    }
+                    let mut out = Vec::with_capacity(total_layers);
+                    for item in arr.values.iter().take(total_layers) {
+                        let b = item
+                            .as_bool()
+                            .or_else(|| value_as_nonneg_u64(item).map(|u| u != 0))
+                            .ok_or_else(|| {
+                                FormatError::Invalid(
+                                    "invalid entry in qwen4exp.attention.recurrent_layers".into(),
+                                )
+                            })?;
+                        out.push(b);
+                    }
+                    out.resize(total_layers, false);
+                    out
+                } else if let Some(b) = val.as_bool() {
+                    vec![b; total_layers]
+                } else {
+                    return Err(FormatError::Invalid(
+                        "invalid qwen4exp.attention.recurrent_layers value".into(),
+                    ));
+                }
+            } else {
+                (0..total_layers)
+                    .map(|i| i < block_count && (i + 1) % full_attention_interval != 0)
+                    .collect()
+            };
+
+        let attention_compress_ratios =
+            if let Some(val) = self.meta(&format!("{arch}.attention.compress_ratios")) {
+                if let Some(arr) = val.as_array() {
+                    if arr.values.len() < block_count {
+                        return Err(FormatError::Invalid(format!(
+                            "{arch}.attention.compress_ratios len {} < block_count {block_count}",
+                            arr.values.len()
+                        )));
+                    }
+                    let mut out = Vec::with_capacity(total_layers);
+                    for item in arr.values.iter().take(total_layers) {
+                        out.push(value_as_nonneg_usize(item).ok_or_else(|| {
+                            FormatError::Invalid(
+                                "non-integer in qwen4exp.attention.compress_ratios".into(),
+                            )
+                        })?);
+                    }
+                    out.resize(total_layers, 0);
+                    out
+                } else if let Some(r) = value_as_nonneg_usize(val) {
+                    vec![r; total_layers]
+                } else {
+                    return Err(FormatError::Invalid(
+                        "invalid qwen4exp.attention.compress_ratios value".into(),
+                    ));
+                }
+            } else {
+                vec![0usize; total_layers]
+            };
+
+        let mut indexer_kpool = 0usize;
+        for &r in &attention_compress_ratios {
+            if r == 0 {
+                continue;
+            }
+            if indexer_kpool != 0 && r != indexer_kpool {
+                return Err(FormatError::Invalid(format!(
+                    "QSA layers must share one compress ratio, got {indexer_kpool} and {r}"
+                )));
+            }
+            indexer_kpool = r;
+        }
+        if indexer_kpool == 1 || (indexer_kpool > 0 && !indexer_top_k.is_multiple_of(indexer_kpool))
+        {
+            return Err(FormatError::Invalid(format!(
+                "invalid QSA compress_ratio {indexer_kpool} for indexer.top_k {indexer_top_k}"
+            )));
+        }
+
+        let ple = if let Some(layers_val) = self.meta(&format!("{arch}.ple.layers")) {
+            let layers_arr = layers_val.as_array().ok_or_else(|| {
+                FormatError::Invalid(format!("{arch}.ple.layers must be an array"))
+            })?;
+            if layers_arr.values.is_empty() {
+                None
+            } else {
+                if layers_arr.values.len() != 1 {
+                    return Err(FormatError::Invalid(format!(
+                        "{arch}.ple.layers lists {} layers, only one PLE layer is supported",
+                        layers_arr.values.len()
+                    )));
+                }
+                let mut layers = Vec::with_capacity(layers_arr.values.len());
+                for item in &layers_arr.values {
+                    let il = value_as_nonneg_usize(item).ok_or_else(|| {
+                        FormatError::Invalid(format!("non-integer in {arch}.ple.layers"))
+                    })?;
+                    if il >= total_layers {
+                        return Err(FormatError::Invalid(format!(
+                            "PLE layer {il} out of range (total_layers={total_layers})"
+                        )));
+                    }
+                    if !recurrent_layers[il] {
+                        return Err(FormatError::Invalid(format!(
+                            "PLE layer {il} is not a linear attention layer"
+                        )));
+                    }
+                    layers.push(il);
+                }
+                let ngram_size = req_usize("ple.ngram_size")?;
+                let heads_per_ngram = req_usize("ple.heads_per_ngram")?;
+                let conv_kernel = req_usize("ple.conv_kernel")?;
+                let embedding_length_per_layer_input =
+                    req_usize("embedding_length_per_layer_input")?;
+                if ngram_size < 2
+                    || heads_per_ngram == 0
+                    || conv_kernel == 0
+                    || embedding_length_per_layer_input == 0
+                {
+                    return Err(FormatError::Invalid(
+                        "invalid qwen4exp PLE dimensions".into(),
+                    ));
+                }
+                let ple_n_heads = (ngram_size - 1)
+                    .checked_mul(heads_per_ngram)
+                    .ok_or_else(|| FormatError::Invalid("PLE head count overflow".into()))?;
+                let eos_token_id = self
+                    .meta(&format!("{arch}.ple.eos_token_id"))
+                    .and_then(value_as_nonneg_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| {
+                        FormatError::Invalid(format!("missing GGUF key {arch}.ple.eos_token_id"))
+                    })?;
+                let image_token_id = self
+                    .meta(&format!("{arch}.ple.image_token_id"))
+                    .and_then(value_as_nonneg_u64)
+                    .and_then(|v| u32::try_from(v).ok());
+                let layer_multipliers = req_u64_vec("ple.layer_multipliers")?;
+                let head_offsets = req_u64_vec("ple.head_offsets")?;
+                let head_vocab_sizes = req_u64_vec("ple.head_vocab_sizes")?;
+                if layer_multipliers.len() < ngram_size
+                    || head_offsets.len() < ple_n_heads
+                    || head_vocab_sizes.len() < ple_n_heads
+                {
+                    return Err(FormatError::Invalid(
+                        "qwen4exp PLE hash arrays shorter than required".into(),
+                    ));
+                }
+                for h in 0..ple_n_heads {
+                    if head_vocab_sizes[h] == 0
+                        || head_offsets[h] > i32::MAX as u64
+                        || head_vocab_sizes[h] > i32::MAX as u64
+                        || head_offsets[h].saturating_add(head_vocab_sizes[h]) > i32::MAX as u64
+                    {
+                        return Err(FormatError::Invalid(format!(
+                            "PLE head {h} range does not fit int32 row index"
+                        )));
+                    }
+                }
+                for a in 0..ple_n_heads {
+                    for b in (a + 1)..ple_n_heads {
+                        let a_end = head_offsets[a] + head_vocab_sizes[a];
+                        let b_end = head_offsets[b] + head_vocab_sizes[b];
+                        if head_offsets[a] < b_end && head_offsets[b] < a_end {
+                            return Err(FormatError::Invalid(format!(
+                                "PLE heads {a} and {b} have overlapping row ranges"
+                            )));
+                        }
+                    }
+                }
+                let ple_meta = GgufQwen4ExpPleMeta {
+                    layers,
+                    ngram_size,
+                    heads_per_ngram,
+                    conv_kernel,
+                    embedding_length_per_layer_input,
+                    layer_multipliers,
+                    head_offsets,
+                    head_vocab_sizes,
+                    eos_token_id,
+                    image_token_id,
+                };
+                if let Some(ple_t) = self.tensors.get("per_layer_token_embd.weight")
+                    && (ple_t.shape.len() < 2
+                        || ple_t.shape[0] != embedding_length_per_layer_input
+                        || (ple_t.shape[1] as u64) < ple_meta.min_table_rows())
+                {
+                    return Err(FormatError::Invalid(format!(
+                        "per_layer_token_embd.weight shape {:?} incompatible with PLE metadata",
+                        ple_t.shape
+                    )));
+                }
+                if let Some(scale_t) = self.tensors.get("per_layer_token_embd.scale")
+                    && scale_t.dtype != DType::F32
+                {
+                    return Err(FormatError::Invalid(
+                        "per_layer_token_embd.scale must be F32".into(),
+                    ));
+                }
+                Some(ple_meta)
+            }
+        } else {
+            None
+        };
+
+        Ok(GgufQwen4ExpMeta {
+            architecture: arch.to_string(),
+            embedding_length,
+            block_count,
+            nextn_predict_layers,
+            vocab_size,
+            context_length,
+            rms_norm_eps,
+            rope_freq_base,
+            rope_dimension_count,
+            rope_dimension_sections,
+            hyper_connection_count,
+            hyper_connection_low_rank,
+            expert_count,
+            expert_used_count,
+            expert_feed_forward_length,
+            expert_shared_feed_forward_length,
+            feed_forward_length,
+            ssm_conv_kernel,
+            ssm_inner_size,
+            ssm_state_size,
+            ssm_time_step_rank,
+            ssm_group_count,
+            attention_head_count,
+            attention_head_count_kv,
+            attention_key_length,
+            attention_value_length,
+            attention_compress_ratios,
+            full_attention_interval,
+            recurrent_layers,
+            indexer_head_count,
+            indexer_key_length,
+            indexer_top_k,
+            indexer_kpool,
+            ple,
         })
     }
 }
@@ -1579,5 +2430,659 @@ mod tests {
         bad_arr.extend_from_slice(&(GgufValueType::U64 as u32).to_le_bytes());
         bad_arr.extend_from_slice(&1_000_000u64.to_le_bytes());
         assert!(GgufFile::read_from(&mut Cursor::new(&bad_arr)).is_err());
+    }
+
+    fn build_synthetic_gguf(
+        kvs: &[(&str, GgufValueType, Vec<u8>)],
+        tensors: &[(&str, &[u64], u32, &[u8])],
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+        for (k, vt, payload) in kvs {
+            push_kv_raw(&mut buf, k, *vt, payload);
+        }
+        let mut rel = 0u64;
+        let mut offsets = Vec::with_capacity(tensors.len());
+        for (name, dims, gtype, payload) in tensors {
+            push_tensor_info(&mut buf, name, dims, *gtype, rel);
+            offsets.push(rel);
+            rel = align_up(rel + payload.len() as u64, 32).unwrap();
+        }
+        let pad = (32 - (buf.len() % 32)) % 32;
+        buf.resize(buf.len() + pad, 0);
+        let data_start = buf.len();
+        buf.resize(data_start + rel as usize, 0);
+        for (idx, (_, _, _, payload)) in tensors.iter().enumerate() {
+            let start = data_start + offsets[idx] as usize;
+            buf[start..start + payload.len()].copy_from_slice(payload);
+        }
+        buf
+    }
+
+    fn kv_str(s: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_str(&mut out, s);
+        out
+    }
+
+    fn kv_u32_arr(vals: &[u32]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(GgufValueType::U32 as u32).to_le_bytes());
+        out.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    fn kv_u64_arr(vals: &[u64]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(GgufValueType::U64 as u32).to_le_bytes());
+        out.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn multi_shard_gguf_open_cross_shard_reads_and_error_cases() {
+        let dir =
+            std::env::temp_dir().join(format!("caldera_gguf_sharded_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p1 = dir.join("qwen4-test-00001-of-00003.gguf");
+        let p2 = dir.join("qwen4-test-00002-of-00003.gguf");
+        let p3 = dir.join("qwen4-test-00003-of-00003.gguf");
+
+        let d0: Vec<u8> = (0..64u8).map(|i| i.wrapping_add(0x10)).collect();
+        let d1: Vec<u8> = (0..68u8).map(|i| i.wrapping_add(0x40)).collect();
+        let d2: Vec<u8> = (0..144u8).map(|i| i.wrapping_add(0x80)).collect();
+        let d3: Vec<u8> = (0..32u8).map(|i| i.wrapping_add(0xc0)).collect();
+
+        let s1 = build_synthetic_gguf(
+            &[
+                (
+                    "general.architecture",
+                    GgufValueType::String,
+                    kv_str("qwen3moe"),
+                ),
+                ("split.no", GgufValueType::U16, 0u16.to_le_bytes().to_vec()),
+                (
+                    "split.count",
+                    GgufValueType::U16,
+                    3u16.to_le_bytes().to_vec(),
+                ),
+                (
+                    "split.tensors.count",
+                    GgufValueType::I32,
+                    4i32.to_le_bytes().to_vec(),
+                ),
+            ],
+            &[("token_embd.weight", &[16, 2], 30, &d0)],
+        );
+        let s2 = build_synthetic_gguf(
+            &[
+                ("split.no", GgufValueType::U16, 1u16.to_le_bytes().to_vec()),
+                (
+                    "split.count",
+                    GgufValueType::U16,
+                    3u16.to_le_bytes().to_vec(),
+                ),
+                (
+                    "split.tensors.count",
+                    GgufValueType::I32,
+                    4i32.to_le_bytes().to_vec(),
+                ),
+            ],
+            &[("blk.0.attn_q.weight", &[32, 2], 8, &d1)],
+        );
+        let s3 = build_synthetic_gguf(
+            &[
+                ("split.no", GgufValueType::U16, 2u16.to_le_bytes().to_vec()),
+                (
+                    "split.count",
+                    GgufValueType::U16,
+                    3u16.to_le_bytes().to_vec(),
+                ),
+                (
+                    "split.tensors.count",
+                    GgufValueType::I32,
+                    4i32.to_le_bytes().to_vec(),
+                ),
+            ],
+            &[
+                ("blk.0.ffn_gate_exps.weight", &[256, 1, 1], 12, &d2),
+                ("per_layer_token_embd.weight", &[8, 4], 43, &d3),
+            ],
+        );
+
+        std::fs::write(&p1, &s1).unwrap();
+        std::fs::write(&p2, &s2).unwrap();
+        std::fs::write(&p3, &s3).unwrap();
+
+        let single = GgufFile::open_single(&p1).unwrap();
+        assert_eq!(single.shard_count(), 1);
+        assert_eq!(single.tensors.len(), 1);
+        assert!(single.tensor("blk.0.attn_q.weight").is_none());
+
+        for entry_path in [&p1, &p2] {
+            let sharded = GgufFile::open(entry_path).unwrap();
+            assert_eq!(sharded.shard_count(), 3);
+            assert_eq!(
+                sharded.shard_paths,
+                vec![p1.clone(), p2.clone(), p3.clone()]
+            );
+            assert_eq!(sharded.header.tensor_count, 4);
+            assert_eq!(sharded.architecture(), Some("qwen3moe"));
+            assert_eq!(
+                sharded
+                    .tensor_meta("token_embd.weight")
+                    .unwrap()
+                    .shard_index,
+                0
+            );
+            assert_eq!(
+                sharded
+                    .tensor_meta("blk.0.attn_q.weight")
+                    .unwrap()
+                    .shard_index,
+                1
+            );
+            assert_eq!(
+                sharded
+                    .tensor_meta("blk.0.ffn_gate_exps.weight")
+                    .unwrap()
+                    .shard_index,
+                2
+            );
+            assert_eq!(
+                sharded
+                    .tensor_meta("per_layer_token_embd.weight")
+                    .unwrap()
+                    .shard_index,
+                2
+            );
+            assert_eq!(
+                sharded.tensor_weight_format("per_layer_token_embd.weight"),
+                Some(WeightFormat::Fp8E4m3)
+            );
+
+            let (lp0, _, ll0) = sharded.tensor_file_location("token_embd.weight").unwrap();
+            let (lp1, _, ll1) = sharded.tensor_file_location("blk.0.attn_q.weight").unwrap();
+            let (lp2, _, ll2) = sharded
+                .tensor_file_location("blk.0.ffn_gate_exps.weight")
+                .unwrap();
+            assert_eq!(lp0, p1.as_path());
+            assert_eq!(lp1, p2.as_path());
+            assert_eq!(lp2, p3.as_path());
+            assert_eq!((ll0, ll1, ll2), (64, 68, 144));
+
+            assert_eq!(sharded.read_tensor_bytes("token_embd.weight").unwrap(), d0);
+            assert_eq!(
+                sharded.read_tensor_bytes("blk.0.attn_q.weight").unwrap(),
+                d1
+            );
+            assert_eq!(
+                sharded
+                    .read_tensor_bytes("blk.0.ffn_gate_exps.weight")
+                    .unwrap(),
+                d2
+            );
+            assert_eq!(
+                sharded
+                    .read_tensor_bytes("per_layer_token_embd.weight")
+                    .unwrap(),
+                d3
+            );
+        }
+
+        let s2_dup = build_synthetic_gguf(
+            &[
+                ("split.no", GgufValueType::U16, 1u16.to_le_bytes().to_vec()),
+                (
+                    "split.count",
+                    GgufValueType::U16,
+                    3u16.to_le_bytes().to_vec(),
+                ),
+                (
+                    "split.tensors.count",
+                    GgufValueType::I32,
+                    4i32.to_le_bytes().to_vec(),
+                ),
+            ],
+            &[("token_embd.weight", &[16, 2], 30, &d0)],
+        );
+        std::fs::write(&p2, &s2_dup).unwrap();
+        let dup_err = GgufFile::open(&p1).unwrap_err();
+        assert!(dup_err.to_string().contains("duplicate"));
+
+        std::fs::remove_file(&p2).unwrap();
+        let miss_err = GgufFile::open(&p1).unwrap_err();
+        assert!(miss_err.to_string().contains("missing GGUF shard"));
+        let miss_sharded_err = GgufFile::open_sharded(&p1).unwrap_err();
+        assert!(miss_sharded_err.to_string().contains("missing GGUF shard"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qwen4exp_full_metadata_ple_3d_exps_and_qwen35moe_hf_config() {
+        let dir =
+            std::env::temp_dir().join(format!("caldera_gguf_qwen4exp_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("qwen3_8_flash_next.gguf");
+
+        let gate_exps_len = ggml_weight_format_byte_len(WeightFormat::Q4K, &[256, 16, 4]).unwrap();
+        let up_exps_len = ggml_weight_format_byte_len(WeightFormat::Q4K, &[256, 16, 4]).unwrap();
+        let down_exps_len = ggml_weight_format_byte_len(WeightFormat::Q6K, &[256, 256, 4]).unwrap();
+        let gate_up_len = ggml_weight_format_byte_len(WeightFormat::Q5K, &[256, 32, 4]).unwrap();
+        let ple_len = ggml_weight_format_byte_len(WeightFormat::Fp8E4m3, &[64, 512]).unwrap();
+        assert_eq!(gate_exps_len, 144 * 16 * 4);
+        assert_eq!(up_exps_len, 144 * 16 * 4);
+        assert_eq!(down_exps_len, 210 * 256 * 4);
+        assert_eq!(gate_up_len, 176 * 32 * 4);
+        assert_eq!(ple_len, 64 * 512);
+
+        let gate_data: Vec<u8> = (0..gate_exps_len as usize)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let up_data = vec![0x22u8; up_exps_len as usize];
+        let down_data = vec![0x33u8; down_exps_len as usize];
+        let gate_up_data = vec![0x44u8; gate_up_len as usize];
+        let ple_data = vec![0x55u8; ple_len as usize];
+        let ple_scale_data = 0.25f32.to_le_bytes().to_vec();
+
+        let base_kvs = vec![
+            (
+                "general.architecture",
+                GgufValueType::String,
+                kv_str("qwen4exp"),
+            ),
+            (
+                "qwen4exp.embedding_length",
+                GgufValueType::U32,
+                2048u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "qwen4exp.block_count",
+                GgufValueType::U32,
+                8u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "qwen4exp.nextn_predict_layers",
+                GgufValueType::U32,
+                1u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "qwen4exp.vocab_size",
+                GgufValueType::U32,
+                151_936u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "qwen4exp.context_length",
+                GgufValueType::U32,
+                262_144u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "qwen4exp.attention.layer_norm_rms_epsilon",
+                GgufValueType::F32,
+                1e-6f32.to_le_bytes().to_vec(),
+            ),
+            (
+                "qwen4exp.rope.freq_base",
+                GgufValueType::F32,
+                10_000_000.0f32.to_le_bytes().to_vec(),
+            ),
+            (
+                "qwen4exp.rope.dimension_count",
+                GgufValueType::U32,
+                64u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "qwen4exp.rope.dimension_sections",
+                GgufValueType::Array,
+                kv_u32_arr(&[11, 11, 10, 0]),
+            ),
+            (
+                "qwen4exp.hyper_connection.count",
+                GgufValueType::U32,
+                4u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "qwen4exp.hyper_connection.low_rank",
+                GgufValueType::U32,
+                64u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "qwen4exp.expert_count",
+                GgufValueType::U32,
+                128u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "qwen4exp.expert_used_count",
+                GgufValueType::U32,
+                8u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "qwen4exp.expert_feed_forward_length",
+                GgufValueType::U32,
+                512u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "qwen4exp.expert_shared_feed_forward_length",
+                GgufValueType::U32,
+                1024u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "qwen4exp.ssm.conv_kernel",
+                GgufValueType::U32,
+                4u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "qwen4exp.ssm.inner_size",
+                GgufValueType::U32,
+                4096u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "qwen4exp.ssm.state_size",
+                GgufValueType::U32,
+                128u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "qwen4exp.ssm.time_step_rank",
+                GgufValueType::U32,
+                32u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "qwen4exp.ssm.group_count",
+                GgufValueType::U32,
+                16u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "qwen4exp.attention.head_count",
+                GgufValueType::U32,
+                32u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "qwen4exp.attention.head_count_kv",
+                GgufValueType::U32,
+                4u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "qwen4exp.attention.key_length",
+                GgufValueType::U32,
+                128u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "qwen4exp.attention.value_length",
+                GgufValueType::U32,
+                128u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "qwen4exp.attention.compress_ratios",
+                GgufValueType::Array,
+                kv_u32_arr(&[0, 0, 0, 4, 0, 0, 0, 4, 4]),
+            ),
+            (
+                "qwen4exp.attention.indexer.head_count",
+                GgufValueType::U32,
+                4u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "qwen4exp.attention.indexer.key_length",
+                GgufValueType::U32,
+                128u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "qwen4exp.attention.indexer.top_k",
+                GgufValueType::U32,
+                1024u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "qwen4exp.ple.layers",
+                GgufValueType::Array,
+                kv_u32_arr(&[1]),
+            ),
+            (
+                "qwen4exp.ple.ngram_size",
+                GgufValueType::U32,
+                3u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "qwen4exp.ple.heads_per_ngram",
+                GgufValueType::U32,
+                2u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "qwen4exp.ple.conv_kernel",
+                GgufValueType::U32,
+                4u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "qwen4exp.ple.layer_multipliers",
+                GgufValueType::Array,
+                kv_u64_arr(&[10007, 20011, 30013]),
+            ),
+            (
+                "qwen4exp.ple.head_offsets",
+                GgufValueType::Array,
+                kv_u64_arr(&[0, 100, 200, 350]),
+            ),
+            (
+                "qwen4exp.ple.head_vocab_sizes",
+                GgufValueType::Array,
+                kv_u64_arr(&[100, 100, 150, 120]),
+            ),
+            (
+                "qwen4exp.ple.eos_token_id",
+                GgufValueType::U32,
+                151_645u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "qwen4exp.ple.image_token_id",
+                GgufValueType::U32,
+                151_655u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "qwen4exp.embedding_length_per_layer_input",
+                GgufValueType::U32,
+                64u32.to_le_bytes().to_vec(),
+            ),
+        ];
+
+        let raw = build_synthetic_gguf(
+            &base_kvs,
+            &[
+                ("blk.0.ffn_gate_exps.weight", &[256, 16, 4], 12, &gate_data),
+                ("blk.0.ffn_up_exps.weight", &[256, 16, 4], 12, &up_data),
+                ("blk.0.ffn_down_exps.weight", &[256, 256, 4], 14, &down_data),
+                (
+                    "blk.0.ffn_gate_up_exps.weight",
+                    &[256, 32, 4],
+                    13,
+                    &gate_up_data,
+                ),
+                ("per_layer_token_embd.weight", &[64, 512], 43, &ple_data),
+                ("per_layer_token_embd.scale", &[1], 0, &ple_scale_data),
+            ],
+        );
+        std::fs::write(&path, &raw).unwrap();
+
+        let gguf = GgufFile::open(&path).unwrap();
+        assert_eq!(parse_ggml_dtype(43).unwrap(), DType::Fp8E4m3);
+        assert_eq!(parse_ggml_weight_format(43).unwrap(), WeightFormat::Fp8E4m3);
+
+        let q4 = gguf.parse_qwen4exp_meta().unwrap();
+        assert_eq!(q4.architecture, "qwen4exp");
+        assert_eq!(q4.embedding_length, 2048);
+        assert_eq!(q4.block_count, 8);
+        assert_eq!(q4.nextn_predict_layers, 1);
+        assert_eq!(q4.vocab_size, 151_936);
+        assert_eq!(q4.context_length, 262_144);
+        assert!((q4.rms_norm_eps - 1e-6).abs() < 1e-12);
+        assert!((q4.rope_freq_base - 10_000_000.0).abs() < 1.0);
+        assert_eq!(q4.rope_dimension_count, 64);
+        assert_eq!(q4.rope_dimension_sections, [11, 11, 10, 0]);
+        assert_eq!(q4.hyper_connection_count, 4);
+        assert_eq!(q4.hyper_connection_low_rank, 64);
+        assert_eq!(q4.expert_count, 128);
+        assert_eq!(q4.expert_used_count, 8);
+        assert_eq!(q4.expert_feed_forward_length, 512);
+        assert_eq!(q4.expert_shared_feed_forward_length, 1024);
+        assert_eq!(q4.ssm_conv_kernel, 4);
+        assert_eq!(q4.ssm_inner_size, 4096);
+        assert_eq!(q4.ssm_state_size, 128);
+        assert_eq!(q4.ssm_time_step_rank, 32);
+        assert_eq!(q4.ssm_group_count, 16);
+        assert_eq!(q4.attention_head_count, 32);
+        assert_eq!(q4.attention_head_count_kv, 4);
+        assert_eq!(q4.attention_key_length, 128);
+        assert_eq!(q4.attention_value_length, 128);
+        assert_eq!(
+            q4.attention_compress_ratios,
+            vec![0, 0, 0, 4, 0, 0, 0, 4, 4]
+        );
+        assert_eq!(q4.indexer_head_count, 4);
+        assert_eq!(q4.indexer_key_length, 128);
+        assert_eq!(q4.indexer_top_k, 1024);
+        assert_eq!(q4.indexer_kpool, 4);
+        assert_eq!(
+            q4.recurrent_layers,
+            vec![true, true, true, false, true, true, true, false, false]
+        );
+
+        let ple = q4.ple.as_ref().unwrap();
+        assert_eq!(ple.layers, vec![1]);
+        assert_eq!(ple.ngram_size, 3);
+        assert_eq!(ple.heads_per_ngram, 2);
+        assert_eq!(ple.total_heads(), 4);
+        assert_eq!(ple.conv_kernel, 4);
+        assert_eq!(ple.embedding_length_per_layer_input, 64);
+        assert_eq!(ple.layer_multipliers, vec![10007, 20011, 30013]);
+        assert_eq!(ple.head_offsets, vec![0, 100, 200, 350]);
+        assert_eq!(ple.head_vocab_sizes, vec![100, 100, 150, 120]);
+        assert_eq!(ple.min_table_rows(), 470);
+        assert_eq!(ple.eos_token_id, 151_645);
+        assert_eq!(ple.image_token_id, Some(151_655));
+        assert_eq!(ple.embd_token_id(), 151_655);
+
+        let (gp, g_base, g_len) = gguf
+            .tensor_file_location("blk.0.ffn_gate_exps.weight")
+            .unwrap();
+        assert_eq!(gp, path.as_path());
+        assert_eq!(g_len, gate_exps_len);
+        let (ep, e2_off, e2_len) = gguf
+            .tensor_expert_slice_location("blk.0.ffn_gate_exps.weight", 2)
+            .unwrap();
+        assert_eq!(ep, path.as_path());
+        assert_eq!(e2_len, 144 * 16);
+        assert_eq!(e2_off, g_base + 2 * 144 * 16);
+        assert!(
+            gguf.tensor_expert_slice_location("blk.0.ffn_gate_exps.weight", 4)
+                .is_err()
+        );
+
+        let mut bad_overlap = gguf.clone();
+        bad_overlap.metadata.insert(
+            "qwen4exp.ple.head_offsets".into(),
+            GgufValue::Array(GgufArray {
+                elem_type: GgufValueType::U64,
+                values: vec![
+                    GgufValue::U64(0),
+                    GgufValue::U64(50),
+                    GgufValue::U64(200),
+                    GgufValue::U64(350),
+                ],
+            }),
+        );
+        assert!(bad_overlap.parse_qwen4exp_meta().is_err());
+
+        let reg = crate::BasaltArchRegistry::builtin();
+        assert_eq!(
+            reg.lookup("qwen4exp").unwrap().family,
+            crate::ArchFamily::Qwen4
+        );
+        assert_eq!(
+            reg.lookup("qwen3_8_flash_next").unwrap().family,
+            crate::ArchFamily::Qwen4
+        );
+        assert_eq!(
+            reg.lookup("qwen35moe").unwrap().family,
+            crate::ArchFamily::HybridRecurrent
+        );
+
+        for arch_name in ["qwen3moe", "qwen35moe", "qwen3next"] {
+            let raw_q3 = build_synthetic_gguf(
+                &[
+                    (
+                        "general.architecture",
+                        GgufValueType::String,
+                        kv_str(arch_name),
+                    ),
+                    (
+                        &format!("{arch_name}.embedding_length"),
+                        GgufValueType::U32,
+                        2048u32.to_le_bytes().to_vec(),
+                    ),
+                    (
+                        &format!("{arch_name}.block_count"),
+                        GgufValueType::U32,
+                        48u32.to_le_bytes().to_vec(),
+                    ),
+                    (
+                        &format!("{arch_name}.attention.head_count"),
+                        GgufValueType::U32,
+                        32u32.to_le_bytes().to_vec(),
+                    ),
+                    (
+                        &format!("{arch_name}.attention.head_count_kv"),
+                        GgufValueType::U32,
+                        4u32.to_le_bytes().to_vec(),
+                    ),
+                    (
+                        &format!("{arch_name}.attention.key_length"),
+                        GgufValueType::U32,
+                        128u32.to_le_bytes().to_vec(),
+                    ),
+                    (
+                        &format!("{arch_name}.expert_count"),
+                        GgufValueType::U32,
+                        128u32.to_le_bytes().to_vec(),
+                    ),
+                    (
+                        &format!("{arch_name}.expert_used_count"),
+                        GgufValueType::U32,
+                        8u32.to_le_bytes().to_vec(),
+                    ),
+                    (
+                        &format!("{arch_name}.expert_feed_forward_length"),
+                        GgufValueType::U32,
+                        768u32.to_le_bytes().to_vec(),
+                    ),
+                    (
+                        &format!("{arch_name}.vocab_size"),
+                        GgufValueType::U32,
+                        151_936u32.to_le_bytes().to_vec(),
+                    ),
+                ],
+                &[],
+            );
+            let parsed = GgufFile::read_from(&mut Cursor::new(&raw_q3)).unwrap();
+            let hf = parsed.to_hf_config().unwrap();
+            assert_eq!(hf.model_family, HfModelFamily::Qwen3);
+            assert_eq!(hf.model_type, arch_name);
+            assert_eq!(hf.num_local_experts, 128);
+            assert_eq!(hf.num_experts_per_tok, 8);
+            assert_eq!(hf.moe_intermediate_size, Some(768));
+            assert!(hf.qk_norm);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

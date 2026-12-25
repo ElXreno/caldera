@@ -1,7 +1,7 @@
 use crate::CpuError;
 use crate::kernels::{
-    MXFP4_BLOCK_BYTES, MXFP4_BLOCK_ELEMS, Q8Batch4Buf, Q8Block, Q8Block4, Q8TokenBuf,
-    mxfp4_matmul_rows_fast, mxfp4_matvec_rows_fast, mxfp4_sparse_down_colmajor_rows,
+    CpuExpertFormat, MXFP4_BLOCK_BYTES, MXFP4_BLOCK_ELEMS, Q8Batch4Buf, Q8Block, Q8Block4,
+    Q8TokenBuf, mxfp4_matmul_rows_fast, mxfp4_matvec_rows_fast, mxfp4_sparse_down_colmajor_rows,
     mxfp4_sparse_down_fits, mxfp4_up_q8_rows_relu2_masks, quantize_q8_4_ptrs,
 };
 use crate::wait::{
@@ -487,9 +487,59 @@ pub(crate) struct Q8PackJob {
 unsafe impl Send for Q8PackJob {}
 unsafe impl Sync for Q8PackJob {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BellExpertKind {
+    #[default]
+    MxFp4Relu2,
+    SwigluQuant {
+        gate_up_format: CpuExpertFormat,
+        down_format: CpuExpertFormat,
+        up_offset: usize,
+        down_offset: usize,
+    },
+}
+
+impl BellExpertKind {
+    pub const fn swiglu(format: CpuExpertFormat) -> Self {
+        Self::SwigluQuant {
+            gate_up_format: format,
+            down_format: format,
+            up_offset: 0,
+            down_offset: 0,
+        }
+    }
+
+    pub const fn swiglu_mixed(
+        gate_up_format: CpuExpertFormat,
+        down_format: CpuExpertFormat,
+    ) -> Self {
+        Self::SwigluQuant {
+            gate_up_format,
+            down_format,
+            up_offset: 0,
+            down_offset: 0,
+        }
+    }
+
+    pub const fn swiglu_with_offsets(
+        gate_up_format: CpuExpertFormat,
+        down_format: CpuExpertFormat,
+        up_offset: usize,
+        down_offset: usize,
+    ) -> Self {
+        Self::SwigluQuant {
+            gate_up_format,
+            down_format,
+            up_offset,
+            down_offset,
+        }
+    }
+}
+
 pub(crate) struct ActiveBellTask {
     pub(crate) task_idx: usize,
     pub(crate) batch_count: usize,
+    pub(crate) gate_ptr: *const u8,
     pub(crate) up_ptr: *const u8,
     pub(crate) down_ptr: *const u8,
     pub(crate) lat_ptr: *const f32,
@@ -510,6 +560,7 @@ unsafe impl Send for ActiveBellTask {}
 unsafe impl Sync for ActiveBellTask {}
 
 pub(crate) struct ActiveBellWork {
+    pub(crate) expert_kind: BellExpertKind,
     pub(crate) latent_dim: usize,
     pub(crate) hidden_dim: usize,
     pub(crate) up_row_bytes: usize,
@@ -518,6 +569,7 @@ pub(crate) struct ActiveBellWork {
     pub(crate) clamp: f32,
     pub(crate) q8_job_total: usize,
     pub(crate) up_parts: usize,
+    pub(crate) up_gran: usize,
     pub(crate) down_parts: usize,
     pub(crate) down_gran: usize,
     pub(crate) total_tasks: usize,
@@ -1208,6 +1260,7 @@ fn execute_wave(
     let x_fb_moved = std::mem::take(&mut scratch.x_fallback_ptrs);
     unsafe {
         *st.work.get() = Some(ActiveBellWork {
+            expert_kind: BellExpertKind::MxFp4Relu2,
             latent_dim,
             hidden_dim,
             up_row_bytes,
@@ -1216,6 +1269,7 @@ fn execute_wave(
             clamp,
             q8_job_total,
             up_parts,
+            up_gran: 32,
             down_parts,
             down_gran,
             total_tasks,
@@ -1455,6 +1509,7 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
                         scratch.active_tasks.push(ActiveBellTask {
                             task_idx: idx,
                             batch_count: bc,
+                            gate_ptr: std::ptr::null(),
                             up_ptr: blob_ptr,
                             down_ptr: unsafe { blob_ptr.add(up_bytes) },
                             lat_ptr,
@@ -1636,6 +1691,7 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
                     scratch.active_tasks.push(ActiveBellTask {
                         task_idx: idx,
                         batch_count: bc,
+                        gate_ptr: std::ptr::null(),
                         up_ptr: blob_ptr,
                         down_ptr: unsafe { blob_ptr.add(up_bytes) },
                         lat_ptr,

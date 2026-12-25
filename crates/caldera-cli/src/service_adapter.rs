@@ -3290,4 +3290,84 @@ mod tests {
 
         server.abort();
     }
+
+    #[tokio::test]
+    async fn multishard_qwen4exp_gguf_chat_completions_and_inspect_e2e() {
+        let Ok(probe_rt) = CudaRuntime::new(0) else {
+            return;
+        };
+        drop(probe_rt);
+
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "caldera-cli-qwen4exp-e2e-{}-{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let shard0 =
+            caldera_models::write_synthetic_qwen4exp_sharded_gguf(&dir, 0x2026_c101).unwrap();
+
+        let insp = crate::commands::inspect_gguf(&shard0).unwrap();
+        assert_eq!(insp["architecture"], "qwen4exp");
+        assert_eq!(insp["shard_count"], 2);
+        assert_eq!(insp["qwen4exp"]["hyper_connection_count"], 4);
+        assert_eq!(insp["qwen4exp"]["ple_layers"], 1);
+
+        let codec = crate::commands::load_chat_codec(&shard0, None).unwrap();
+        assert_eq!(codec.dialect(), ChatDialect::Qwen);
+
+        let daemon_cfg = caldera_core::DaemonRuntimeConfig {
+            vram_broker: caldera_cuda::VramBrokerConfig {
+                budget_bytes: Some(64 << 20),
+                headroom_bytes: 0,
+                slab_bytes: 2 << 20,
+                enforce_live_headroom: false,
+            },
+            host_memory_broker: caldera_hal::HostMemoryBrokerConfig::manual(),
+            spawn_nvml_watcher: false,
+            spawn_sleep_monitor: false,
+            ..caldera_core::DaemonRuntimeConfig::default()
+        };
+        let daemon = DaemonRuntime::new(daemon_cfg).unwrap();
+        let mut pol = caldera_core::PolicyConfig::default_for(shard0.clone());
+        pol.ctx_size = 128;
+        pol.kv_dtype = DType::Bf16;
+        let engine = Arc::new(CalderaEngine::load_with_daemon(pol, Arc::clone(&daemon)).unwrap());
+        let svc = Arc::new(EngineService::new(
+            Arc::clone(&engine),
+            codec,
+            LoopBreakerMode::Observe,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = caldera_server::serve_listener(listener, svc).await;
+        });
+
+        let (st, models) = http_json(addr, "GET", "/v1/models", None).await;
+        assert_eq!(st, 200);
+        assert_eq!(models["data"].as_array().unwrap().len(), 1);
+
+        let req_body = json!({
+            "model": "synth-qwen4exp",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 6,
+            "temperature": 0.0,
+            "stream": false
+        })
+        .to_string();
+        let (st, resp) = http_json(addr, "POST", "/v1/chat/completions", Some(&req_body)).await;
+        assert_eq!(st, 200, "unexpected chat completions response: {resp}");
+        assert_eq!(resp["object"], "chat.completion");
+        let choices = resp["choices"].as_array().unwrap();
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0]["message"]["role"], "assistant");
+        assert!(resp["usage"]["prompt_tokens"].as_u64().unwrap() >= 1);
+        assert!(resp["usage"]["completion_tokens"].as_u64().unwrap() >= 1);
+
+        server.abort();
+        drop(engine);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

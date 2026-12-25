@@ -5,6 +5,8 @@ use crate::mistral5_src::{MISTRAL5_GENERAL_KERNELS_SRC, MISTRAL5_MMA_KERNELS_SRC
 use crate::nvfp4_src::SM120_NVFP4_KERNELS_SRC;
 use crate::qwen4_stq_src::SM120_QWEN4_STQ_KERNELS_SRC;
 use crate::sm89::Sm89Kernels;
+use crate::sm89_moe::Sm89MoeKernels;
+use crate::sm89_moe_src::SM89_MOE_KERNELS_SRC;
 use crate::sm89_src::SM89_KERNELS_SRC;
 use crate::sm120_prefill_src::SM120_PREFILL_KERNELS_SRC;
 use crate::{
@@ -58,10 +60,11 @@ pub enum KernelPackId {
     Vision = 4,
     Aux = 5,
     Sm89 = 6,
+    Sm89Moe = 7,
 }
 
 impl KernelPackId {
-    pub const ALL: [KernelPackId; 7] = [
+    pub const ALL: [KernelPackId; 8] = [
         KernelPackId::CoreDense,
         KernelPackId::Mistral5,
         KernelPackId::Qwen4,
@@ -69,6 +72,7 @@ impl KernelPackId {
         KernelPackId::Vision,
         KernelPackId::Aux,
         KernelPackId::Sm89,
+        KernelPackId::Sm89Moe,
     ];
 
     pub const fn as_index(self) -> usize {
@@ -84,6 +88,7 @@ impl KernelPackId {
             KernelPackId::Vision => "vision",
             KernelPackId::Aux => "aux",
             KernelPackId::Sm89 => "sm89",
+            KernelPackId::Sm89Moe => "sm89_moe",
         }
     }
 }
@@ -126,8 +131,8 @@ impl KernelPack {
 pub struct KernelPackRegistry {
     rt: Arc<CudaRuntime>,
     cache_dir: Option<PathBuf>,
-    packs: [OnceLock<Arc<KernelPack>>; 7],
-    init_locks: [Mutex<()>; 7],
+    packs: [OnceLock<Arc<KernelPack>>; 8],
+    init_locks: [Mutex<()>; 8],
     custom_modules: Mutex<HashMap<(KernelPackId, String), Arc<OwnedCuModule>>>,
 }
 
@@ -144,8 +149,10 @@ impl KernelPackRegistry {
                 OnceLock::new(),
                 OnceLock::new(),
                 OnceLock::new(),
+                OnceLock::new(),
             ],
             init_locks: [
+                Mutex::new(()),
                 Mutex::new(()),
                 Mutex::new(()),
                 Mutex::new(()),
@@ -363,6 +370,20 @@ impl KernelPackRegistry {
                     cache,
                 )?);
             }
+            KernelPackId::Sm89Moe => {
+                let sm89_opt = if self.rt.info.is_sm89() {
+                    "--gpu-architecture=sm_89"
+                } else {
+                    "--gpu-architecture=compute_89"
+                };
+                modules.push(OwnedCuModule::compile_and_load(
+                    &self.rt,
+                    "caldera_sm89_moe_builtin",
+                    SM89_MOE_KERNELS_SRC,
+                    &[sm89_opt],
+                    cache,
+                )?);
+            }
         }
 
         Ok(KernelPack { id, modules })
@@ -405,6 +426,8 @@ struct ActiveDeviceSession {
     gemm_init_lock: Mutex<()>,
     sm89_kernels: OnceLock<Arc<Sm89Kernels>>,
     sm89_init_lock: Mutex<()>,
+    sm89_moe_kernels: OnceLock<Arc<Sm89MoeKernels>>,
+    sm89_moe_init_lock: Mutex<()>,
     pack_registry: Arc<KernelPackRegistry>,
     vram_broker: Arc<VramBroker>,
     active_clients: AtomicUsize,
@@ -427,6 +450,8 @@ impl ActiveDeviceSession {
             gemm_init_lock: Mutex::new(()),
             sm89_kernels: OnceLock::new(),
             sm89_init_lock: Mutex::new(()),
+            sm89_moe_kernels: OnceLock::new(),
+            sm89_moe_init_lock: Mutex::new(()),
             pack_registry,
             vram_broker,
             active_clients: AtomicUsize::new(0),
@@ -487,6 +512,25 @@ impl ActiveDeviceSession {
         Ok(loaded)
     }
 
+    fn get_or_load_sm89_moe_kernels(
+        &self,
+        cache_dir: Option<&Path>,
+    ) -> Result<Arc<Sm89MoeKernels>, CudaError> {
+        if let Some(k) = self.sm89_moe_kernels.get() {
+            return Ok(Arc::clone(k));
+        }
+        let _guard = self
+            .sm89_moe_init_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(k) = self.sm89_moe_kernels.get() {
+            return Ok(Arc::clone(k));
+        }
+        let loaded = Sm89MoeKernels::load(&self.rt, cache_dir)?;
+        let _ = self.sm89_moe_kernels.set(Arc::clone(&loaded));
+        Ok(loaded)
+    }
+
     fn can_release_for_d3cold(&self) -> bool {
         if self.active_clients.load(Ordering::Acquire) > 0 {
             return false;
@@ -522,6 +566,12 @@ impl ActiveDeviceSession {
                 return false;
             }
             expected_rt_refs += sm89.runtime_ref_count();
+        }
+        if let Some(sm89_moe) = self.sm89_moe_kernels.get() {
+            if Arc::strong_count(sm89_moe) > 1 || sm89_moe.has_external_module_refs() {
+                return false;
+            }
+            expected_rt_refs += sm89_moe.runtime_ref_count();
         }
         Arc::strong_count(&self.rt) == expected_rt_refs
     }
@@ -689,6 +739,18 @@ impl SharedDeviceRuntime {
         guard
             .as_ref()
             .is_some_and(|s| s.sm89_kernels.get().is_some())
+    }
+
+    pub fn sm89_moe_kernels(&self) -> Result<Arc<Sm89MoeKernels>, CudaError> {
+        let session = self.ensure_session()?;
+        session.get_or_load_sm89_moe_kernels(self.cache_dir.as_deref())
+    }
+
+    pub fn is_sm89_moe_kernels_loaded(&self) -> bool {
+        let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .is_some_and(|s| s.sm89_moe_kernels.get().is_some())
     }
 
     pub fn release_if_idle(&self) -> Result<bool, CudaError> {

@@ -50,8 +50,9 @@ pub use basalt::{
 pub use basalt_tok::BasaltTokenizerBundle;
 pub use expert_layout::{ExpertLayoutTable, ExpertSlotSpec, LayerExpertLayout, RateBucket};
 pub use gguf::{
-    GgufArray, GgufFile, GgufHeader, GgufTensorMeta, GgufTokenizerMeta, GgufValue, GgufValueType,
-    ggml_weight_format_byte_len, parse_ggml_dtype, parse_ggml_weight_format,
+    GgufArray, GgufFile, GgufHeader, GgufQwen4ExpMeta, GgufQwen4ExpPleMeta, GgufTensorMeta,
+    GgufTokenizerMeta, GgufValue, GgufValueType, ggml_weight_format_byte_len, parse_ggml_dtype,
+    parse_ggml_weight_format,
 };
 pub use hf_config::{HfModelConfig, HfModelFamily};
 pub use lora::{DenseLoraFile, DenseLoraLayer, DenseLoraTarget};

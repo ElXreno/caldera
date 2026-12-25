@@ -8,7 +8,7 @@ use caldera_core::{
     RequestPriority, SamplingParams, capture_cpu_golden_trace, is_basalt_path, is_gguf_path,
 };
 use caldera_cuda::{CudaRuntime, VRAM_BROKER_SLAB_BYTES, VramBrokerConfig};
-use caldera_formats::BasaltFile;
+use caldera_formats::{BasaltFile, GgufFile};
 use caldera_hal::{DType, HardwareCaps, LogLevel, log_info, set_log_level};
 use caldera_oracle::{
     BenchConfig, BenchReport, BenchRunner, GoldenParityReport, GoldenTrace, ParityThresholds,
@@ -304,6 +304,42 @@ pub fn inspect_basalt(path: &Path) -> Result<Value, String> {
     }))
 }
 
+pub fn inspect_gguf(path: &Path) -> Result<Value, String> {
+    let gguf = GgufFile::open(path).map_err(|e| e.to_string())?;
+    let q4 = gguf.parse_qwen4exp_meta().ok();
+    let hf = gguf.to_hf_config().ok();
+    Ok(json!({
+        "path": path.display().to_string(),
+        "version": gguf.header.version,
+        "shard_count": gguf.shard_count(),
+        "architecture": gguf.architecture(),
+        "name": gguf.meta_str("general.name"),
+        "tensor_count": gguf.tensors.len(),
+        "total_tensor_bytes": gguf.total_tensor_bytes(),
+        "qwen4exp": q4.map(|c| json!({
+            "block_count": c.block_count,
+            "context_length": c.context_length,
+            "embedding_length": c.embedding_length,
+            "vocab_size": c.vocab_size,
+            "expert_count": c.expert_count,
+            "expert_used_count": c.expert_used_count,
+            "hyper_connection_count": c.hyper_connection_count,
+            "hyper_connection_low_rank": c.hyper_connection_low_rank,
+            "indexer_kpool": c.indexer_kpool,
+            "ple_layers": c.ple.as_ref().map_or(0, |p| p.layers.len()),
+        })),
+        "hf": hf.map(|h| json!({
+            "model_type": h.model_type,
+            "block_count": h.num_hidden_layers,
+            "context_length": h.max_position_embeddings,
+            "embedding_length": h.hidden_size,
+            "vocab_size": h.vocab_size,
+            "num_local_experts": h.num_local_experts,
+            "num_experts_per_tok": h.num_experts_per_tok,
+        })),
+    }))
+}
+
 fn load_basalt_chat_codec(path: &Path) -> Result<Arc<dyn ChatCodec>, String> {
     if let Ok(bf) = BasaltFile::open(path)
         && bf.meta.as_ref().is_some_and(|m| m.arch == "museglimmer")
@@ -418,9 +454,16 @@ pub fn cmd_inspect_args(tail: &[String]) -> ExitCode {
         Err(e) => ("cpu", json!({ "error": e.to_string() })),
     };
 
-    let basalt = match basalt_path {
+    let (basalt, gguf_info) = match basalt_path {
         Some(ref p) if is_basalt_path(p) => match inspect_basalt(p) {
-            Ok(v) => Some(v),
+            Ok(v) => (Some(v), None),
+            Err(e) => {
+                eprintln!("caldera inspect: failed to inspect {}: {e}", p.display());
+                return ExitCode::from(1);
+            }
+        },
+        Some(ref p) if is_gguf_path(p) => match inspect_gguf(p) {
+            Ok(v) => (None, Some(v)),
             Err(e) => {
                 eprintln!("caldera inspect: failed to inspect {}: {e}", p.display());
                 return ExitCode::from(1);
@@ -430,7 +473,7 @@ pub fn cmd_inspect_args(tail: &[String]) -> ExitCode {
             eprintln!("caldera inspect: unsupported model file {}", p.display());
             return ExitCode::from(2);
         }
-        None => None,
+        None => (None, None),
     };
 
     let mut report = json!({
@@ -452,6 +495,9 @@ pub fn cmd_inspect_args(tail: &[String]) -> ExitCode {
     });
     if let Some(b) = basalt {
         report["basalt"] = b;
+    }
+    if let Some(g) = gguf_info {
+        report["gguf"] = g;
     }
     println!("{}", serde_json::to_string_pretty(&report).unwrap());
     ExitCode::SUCCESS
@@ -1237,7 +1283,14 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
 
     let mut policy = PolicyConfig::default_for(model_path);
     policy.backend = backend_override.unwrap_or(BackendMode::Auto);
-    policy.ctx_size = ctx_size.max(prompt_len + gen_len + 64);
+    let Some(min_ctx) = prompt_len
+        .checked_add(gen_len)
+        .and_then(|v| v.checked_add(64))
+    else {
+        eprintln!("caldera bench: prompt_len + gen_len + 64 overflow");
+        return ExitCode::from(2);
+    };
+    policy.ctx_size = ctx_size.max(min_ctx);
     policy.kv_dtype = kv_dtype.unwrap_or(if is_basalt {
         policy.kv_dtype
     } else {

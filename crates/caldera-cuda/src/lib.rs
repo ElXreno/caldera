@@ -13,6 +13,8 @@ pub mod raii;
 pub mod shared_runtime;
 mod sm120_prefill_src;
 pub mod sm89;
+pub mod sm89_moe;
+mod sm89_moe_src;
 mod sm89_src;
 pub mod virtual_headers;
 pub mod vram_broker;
@@ -74,6 +76,14 @@ pub use sm89::{
     Sm89NvFp4GemvParams, Sm89PerHeadRmsNormParams, Sm89RmsNormParams, Sm89RopeNeoxParams,
     compile_sm89_ptx_and_cubin, default_vram_headroom_mib_for_total,
     recommended_sm89_vram_budget_bytes,
+};
+pub use sm89_moe::{
+    SM89_MOE_KERNEL_COUNT, Sm89GdnAlphaBetaParams, Sm89GdnConv1dSiluParams,
+    Sm89GdnRecurrentStepParams, Sm89HcReadParams, Sm89HcWriteParams, Sm89MoeCombineParams,
+    Sm89MoeDownAccumParams, Sm89MoeGateUpSwigluParams, Sm89MoeKernels, Sm89MoeNvFp4ScaleParams,
+    Sm89MoeRouterTopkParams, Sm89MoeWeightFormat, Sm89PleGateConvParams, Sm89PleNgramGatherParams,
+    Sm89QsaIndexedAttnParams, Sm89QsaIndexerSelectParams, Sm89QsaKvFormat,
+    Sm89QsaPrepKvAppendParams, Sm89ShexpGateSigmoidParams, compile_sm89_moe_ptx_and_cubin,
 };
 pub use virtual_headers::{
     FP_CVT_CUH, PDL_CUH, PTX_COMMON_CUH, REDUCE_CUH, ROPE_MATH_CUH, TMA_MBAR_CUH, VIRTUAL_HEADERS,

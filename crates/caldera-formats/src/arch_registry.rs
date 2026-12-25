@@ -119,7 +119,13 @@ impl BasaltArchRegistry {
             },
             ArchDescriptor {
                 canonical_name: "qwen4".to_string(),
-                aliases: vec!["qwen4exp".to_string(), "qwen4_moe".to_string()],
+                aliases: vec![
+                    "qwen4exp".to_string(),
+                    "qwen4_moe".to_string(),
+                    "qwen4moe".to_string(),
+                    "qwen3_8_flash_next".to_string(),
+                    "qwen3.8-flash-next".to_string(),
+                ],
                 family: ArchFamily::Qwen4,
                 attention: AttentionKind::CompressedQsa,
                 recurrent: RecurrentKind::GatedDeltaNet,
@@ -132,6 +138,8 @@ impl BasaltArchRegistry {
                 canonical_name: "qwen3_5".to_string(),
                 aliases: vec![
                     "qwen3.5".to_string(),
+                    "qwen35".to_string(),
+                    "qwen35moe".to_string(),
                     "qwen3_5_moe".to_string(),
                     "qwen3_next".to_string(),
                     "qwen3next".to_string(),
@@ -398,7 +406,37 @@ mod tests {
                 "qwen_json",
             ),
             (
+                "qwen3_8_flash_next",
+                ArchFamily::Qwen4,
+                DefaultKvSlotHint::CompressedLatent,
+                "qwen_json",
+            ),
+            (
+                "Qwen3.8-Flash-Next",
+                ArchFamily::Qwen4,
+                DefaultKvSlotHint::CompressedLatent,
+                "qwen_json",
+            ),
+            (
                 "qwen3_5",
+                ArchFamily::HybridRecurrent,
+                DefaultKvSlotHint::SeparateKv,
+                "qwen_xml",
+            ),
+            (
+                "qwen35moe",
+                ArchFamily::HybridRecurrent,
+                DefaultKvSlotHint::SeparateKv,
+                "qwen_xml",
+            ),
+            (
+                "Qwen35MoeForCausalLM",
+                ArchFamily::HybridRecurrent,
+                DefaultKvSlotHint::SeparateKv,
+                "qwen_xml",
+            ),
+            (
+                "qwen3next",
                 ArchFamily::HybridRecurrent,
                 DefaultKvSlotHint::SeparateKv,
                 "qwen_xml",

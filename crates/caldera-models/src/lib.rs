@@ -6,6 +6,7 @@ pub mod cpu_aux;
 pub mod cpu_backend;
 pub mod dense_gqa;
 pub mod embedder;
+pub mod hybrid_moe;
 pub mod mistral5;
 pub mod mistral5_cpu_ref;
 mod mistral5_profile;
@@ -35,6 +36,10 @@ pub use dense_gqa::{DenseGqaModel, DenseGqaScratch};
 pub use embedder::{
     AuxQwen3Config, CpuEmbedderRef, EmbedBatchResult, EmbedderModel, GgufBpeTokenizer,
     NvrtcGemmRef, cosine_similarity_f32, l2_normalize_f32, qwen2_pretokenize,
+};
+pub use hybrid_moe::{
+    HybridMoeGgufModel, HybridMoeLoadOptions, HybridMoePhaseProfile,
+    write_synthetic_qwen4exp_sharded_gguf,
 };
 pub use mistral5::{
     MemAuditSnapshot, Mistral5LoadOptions, Mistral5Model, Mistral5PhaseProfile, capture_mem_audit,

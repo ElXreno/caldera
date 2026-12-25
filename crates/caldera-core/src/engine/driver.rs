@@ -23,8 +23,8 @@ use caldera_hal::{log_info, log_warn};
 use caldera_kv::MISTRAL5_SDSA_TOKENS_PER_PAGE;
 use caldera_models::{
     CapturedTrace, CpuDenseGqaBackend, DenseGqaModel, DenseGqaScratch, DraftProposal,
-    EncodedMediaSpan, ForwardStepOutput, MediaInput, Mistral5Model, Model, ModelBackend,
-    ModelError, MuseGlimmerModel, Qwen4ImageEmbedSpan, Qwen4Model, StepBatchItem,
+    EncodedMediaSpan, ForwardStepOutput, HybridMoeGgufModel, MediaInput, Mistral5Model, Model,
+    ModelBackend, ModelError, MuseGlimmerModel, Qwen4ImageEmbedSpan, Qwen4Model, StepBatchItem,
     compute_argmax_and_pmax, find_media_spans,
 };
 use std::sync::Arc;
@@ -2309,6 +2309,66 @@ impl BackendSlotHost<DenseGqaModel> for DenseGqaHost<'_> {
                 view.trackers[seq_slot].truncate(keep_toks);
                 return;
             }
+        }
+        let _ = view.backend.reset_seq(seq_slot);
+        view.trackers[seq_slot] = SeqSlotTracker::default();
+    }
+}
+
+pub(crate) struct HybridMoeHost<'a>(pub(crate) &'a CalderaEngine);
+
+impl BackendSlotHost<HybridMoeGgufModel> for HybridMoeHost<'_> {
+    impl_engine_host_common!(keep);
+
+    fn with_runtime<R>(
+        &self,
+        f: impl FnOnce(BackendRuntimeView<'_, HybridMoeGgufModel>) -> Result<R, EngineError>,
+    ) -> Result<R, EngineError> {
+        let mut guard = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = &mut *guard;
+        let abl4_hash = inner.abl4_hash;
+        let adapter_hash = inner.adapter_hash;
+        let tap_enabled = inner.debug_taps.enabled;
+        let debug_taps = inner.debug_taps.clone();
+        let burst_stop_tokens = inner.paired_burst_stop_tokens.clone();
+        let Some(crate::engine::ActiveModelContext::Gpu(ref mut gpu)) = inner.active else {
+            return Err(EngineError::Invalid("gpu context is released".to_string()));
+        };
+        let LoadedModel::HybridMoe(ref mut hm) = gpu.loaded else {
+            return Err(EngineError::Invalid("unexpected model variant".to_string()));
+        };
+        let res = f(BackendRuntimeView {
+            backend: &mut hm.model,
+            trackers: &mut hm.seq_trackers,
+            v3_store: None,
+            mtp_stats: &mut hm.mtp_stats,
+            b2_batches_executed: &mut hm.b2_batches_executed,
+            ema_decode1_ms: &mut hm.ema_decode1_ms,
+            abl4_hash,
+            adapter_hash,
+            tap_enabled,
+            debug_taps,
+            burst_stop_tokens,
+            loop_breaker_events: &mut inner.loop_breaker_events,
+            utility_gate: &mut inner.utility_gate,
+        });
+        inner.update_vram_peak();
+        res
+    }
+
+    fn retain_on_complete(
+        &self,
+        view: &mut BackendRuntimeView<'_, HybridMoeGgufModel>,
+        seq_slot: usize,
+        _prompt_len: usize,
+        hashes_unchanged: bool,
+        capture_trace: bool,
+        decode_ok: bool,
+    ) {
+        if decode_ok && hashes_unchanged && !capture_trace && !view.tap_enabled {
+            let cur = view.backend.seq_len(seq_slot);
+            view.trackers[seq_slot].truncate(cur);
+            return;
         }
         let _ = view.backend.reset_seq(seq_slot);
         view.trackers[seq_slot] = SeqSlotTracker::default();

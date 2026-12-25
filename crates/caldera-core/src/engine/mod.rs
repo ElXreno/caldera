@@ -19,7 +19,7 @@ pub use vram_pressure::{VramPressureState, poll_vram_pressure_for_model, vram_ex
 
 use crate::daemon::{DaemonEngineHook, DaemonRuntime, SchedulerClass};
 use crate::engine::driver::{
-    CpuDenseGqaHost, DenseGqaHost, MuseGlimmerHost, Qwen4Host, park_mistral5_slot_v3,
+    CpuDenseGqaHost, DenseGqaHost, HybridMoeHost, MuseGlimmerHost, Qwen4Host, park_mistral5_slot_v3,
 };
 use crate::engine::prefix_store::scan_park_dir;
 use crate::engine::slots::{ActiveRequestGuard, is_cancelled};
@@ -30,7 +30,7 @@ use crate::{
 use caldera_codec::{ImageAttachment, LoopAction, Ngram4Index};
 use caldera_cuda::{
     CudaRuntime, DeviceRuntimeLease, EagerDebugTap, KernelLibrary, NvrtcGemmBackend, Sm89Kernels,
-    TwoSidedSuperblockArena, VramBroker,
+    Sm89MoeKernels, TwoSidedSuperblockArena, VramBroker,
 };
 use caldera_formats::{Abl4File, BasaltFile, DenseLoraFile, GgufFile, SafetensorsModel};
 use caldera_hal::{
@@ -42,10 +42,10 @@ use caldera_kv::{BlockHash, ExpertCacheBank, MISTRAL5_SDSA_TOKENS_PER_PAGE};
 use caldera_models::common::adapters::load_abliteration_adapter;
 use caldera_models::{
     CapturedTrace, CpuDenseGqaBackend, CpuDenseGqaRef, CpuMistral5Ref, CpuMuseGlimmerRef,
-    CpuQwen4Ref, DenseGqaModel, MemAuditSnapshot, Mistral5LoadOptions, Mistral5Model,
-    Mistral5PhaseProfile, Model, ModelArch, ModelBackend, ModelConfig, ModelError, ModelTopology,
-    MuseGlimmerLoadOptions, MuseGlimmerModel, PrefixParkable, Qwen4LoadOptions, Qwen4Model,
-    WarmRamStandby, capture_mem_audit,
+    CpuQwen4Ref, DenseGqaModel, HybridMoeGgufModel, HybridMoeLoadOptions, MemAuditSnapshot,
+    Mistral5LoadOptions, Mistral5Model, Mistral5PhaseProfile, Model, ModelArch, ModelBackend,
+    ModelConfig, ModelError, ModelTopology, MuseGlimmerLoadOptions, MuseGlimmerModel,
+    PrefixParkable, Qwen4LoadOptions, Qwen4Model, WarmRamStandby, capture_mem_audit,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -260,12 +260,21 @@ pub(crate) struct Qwen4Runtime {
     pub(crate) mtp_stats: MtpBenchStats,
 }
 
+pub(crate) struct HybridMoeRuntime {
+    pub(crate) model: HybridMoeGgufModel,
+    pub(crate) seq_trackers: [SeqSlotTracker; 2],
+    pub(crate) ema_decode1_ms: f64,
+    pub(crate) b2_batches_executed: u64,
+    pub(crate) mtp_stats: MtpBenchStats,
+}
+
 pub(crate) enum LoadedModel {
     CpuDenseGqa(Box<CpuDenseGqaRuntime>),
     DenseGqa(Box<DenseGqaRuntime>),
     Mistral5(Box<Mistral5Runtime>),
     MuseGlimmer(Box<MuseGlimmerRuntime>),
     Qwen4(Box<Qwen4Runtime>),
+    HybridMoe(Box<HybridMoeRuntime>),
 }
 
 impl LoadedModel {
@@ -276,6 +285,7 @@ impl LoadedModel {
             Self::Mistral5(m5) => &m5.model,
             Self::MuseGlimmer(mg) => &mg.model,
             Self::Qwen4(q4) => &q4.model,
+            Self::HybridMoe(hm) => &hm.model,
         }
     }
 
@@ -286,12 +296,13 @@ impl LoadedModel {
             Self::Mistral5(m5) => &mut m5.model,
             Self::MuseGlimmer(mg) => &mut mg.model,
             Self::Qwen4(q4) => &mut q4.model,
+            Self::HybridMoe(hm) => &mut hm.model,
         }
     }
 
     fn v3_store(&self) -> Option<&V3PagedPrefixStore> {
         match self {
-            Self::CpuDenseGqa(_) | Self::DenseGqa(_) => None,
+            Self::CpuDenseGqa(_) | Self::DenseGqa(_) | Self::HybridMoe(_) => None,
             Self::Mistral5(m5) => Some(&m5.v3_store),
             Self::MuseGlimmer(mg) => Some(&mg.v3_store),
             Self::Qwen4(q4) => Some(&q4.v3_store),
@@ -300,7 +311,7 @@ impl LoadedModel {
 
     fn park_slot_to_v3(&mut self, slot: usize, force_disk: bool) {
         match self {
-            Self::CpuDenseGqa(_) | Self::DenseGqa(_) => {}
+            Self::CpuDenseGqa(_) | Self::DenseGqa(_) | Self::HybridMoe(_) => {}
             Self::Mistral5(m5) => {
                 if m5.model.seq_len(slot) > 0 {
                     let _ = park_mistral5_slot_v3(m5, slot, force_disk);
@@ -389,6 +400,12 @@ impl LoadedModel {
                         q4.seq_trackers[slot] = SeqSlotTracker::default();
                     }
                 }
+                Self::HybridMoe(hm) => {
+                    if hm.model.seq_len(slot) > 0 {
+                        hm.model.reset_seq(slot)?;
+                    }
+                    hm.seq_trackers[slot] = SeqSlotTracker::default();
+                }
             }
         }
         Ok(())
@@ -403,6 +420,8 @@ pub(crate) struct GpuContext {
     pub(crate) kernels: Option<Arc<KernelLibrary>>,
     #[allow(dead_code)]
     pub(crate) sm89_kernels: Option<Arc<Sm89Kernels>>,
+    #[allow(dead_code)]
+    pub(crate) sm89_moe_kernels: Option<Arc<Sm89MoeKernels>>,
     pub(crate) rt: Arc<CudaRuntime>,
     pub(crate) _device_lease: DeviceRuntimeLease,
 }
@@ -890,20 +909,46 @@ fn load_gpu_context(
     };
     let is_basalt = is_basalt_path(&policy.model_path);
     let is_gguf = is_gguf_path(&policy.model_path);
+    let preloaded_gguf = if is_gguf {
+        Some(GgufFile::open(&policy.model_path)?)
+    } else {
+        None
+    };
+    let is_hybrid_moe_gguf = preloaded_gguf
+        .as_ref()
+        .is_some_and(HybridMoeGgufModel::is_hybrid_moe_gguf);
+    if is_hybrid_moe_gguf {
+        if abl4_state.path.is_some() {
+            return Err(EngineError::Invalid(
+                "runtime abl4 projection sidecar is not supported for HybridMoe GGUF models"
+                    .to_string(),
+            ));
+        }
+        if lora_state.path.is_some() {
+            return Err(EngineError::Invalid(
+                "dense LoRA is not supported for HybridMoe GGUF models".to_string(),
+            ));
+        }
+    }
 
     let device_lease = daemon.acquire_device_lease()?;
     let rt = daemon.device.runtime()?;
     rt.bind_current_thread()?;
     let device_name = rt.info.name.clone();
     let device_cc = format!("{}.{}", rt.info.cc_major, rt.info.cc_minor);
-    let use_sm89_dense = !is_basalt && !is_qwen4 && !rt.info.is_sm120();
-    let kernels = if use_sm89_dense {
+    let use_sm89_dense = !is_basalt && !is_qwen4 && !is_hybrid_moe_gguf && !rt.info.is_sm120();
+    let kernels = if use_sm89_dense || is_hybrid_moe_gguf {
         None
     } else {
         Some(daemon.device.kernel_library()?)
     };
-    let sm89_kernels = if use_sm89_dense {
+    let sm89_kernels = if use_sm89_dense || is_hybrid_moe_gguf {
         Some(daemon.device.sm89_kernels()?)
+    } else {
+        None
+    };
+    let sm89_moe_kernels = if is_hybrid_moe_gguf {
+        Some(daemon.device.sm89_moe_kernels()?)
     } else {
         None
     };
@@ -1163,63 +1208,125 @@ fn load_gpu_context(
             )
         }
     } else if is_gguf {
-        let gguf = GgufFile::open(&policy.model_path)?;
+        let gguf = preloaded_gguf.expect("gguf preloaded");
         let broker = daemon.vram_broker()?;
-        let mut model = if let Some(ref sm89) = sm89_kernels {
-            DenseGqaModel::open_backend_sm89_gguf(
+        if is_hybrid_moe_gguf {
+            if abl_file.is_some() {
+                return Err(EngineError::Invalid(
+                    "runtime abl4 projection sidecar is not supported for HybridMoe GGUF models"
+                        .to_string(),
+                ));
+            }
+            if lora_file.is_some() {
+                return Err(EngineError::Invalid(
+                    "dense LoRA is not supported for HybridMoe GGUF models".to_string(),
+                ));
+            }
+            let moe_kv_dtype = if policy.kv_dtype == DType::Q8_0 {
+                DType::Q8_0
+            } else {
+                DType::Bf16
+            };
+            let opts = HybridMoeLoadOptions {
+                max_ram_bytes: policy.max_ram_gib.map(|g| (g as usize) << 30),
+                max_vram_arena_bytes: None,
+                expert_cache_slots: None,
+                kv_dtype: moe_kv_dtype,
+                max_context_len: policy.ctx_size.max(64),
+                vram_broker: Some(broker),
+                shared_bell: Some(Arc::clone(&daemon.shared_bell)),
+                shared_uring: Some(Arc::clone(&daemon.shared_uring)),
+                host_memory_broker: Some(Arc::clone(&daemon.host_memory_broker)),
+            };
+            let model = HybridMoeGgufModel::open_gguf_file(
                 &rt,
-                Arc::clone(sm89),
+                Arc::clone(sm89_kernels.as_ref().expect("sm89 kernels loaded")),
+                Arc::clone(sm89_moe_kernels.as_ref().expect("sm89 moe kernels loaded")),
                 Arc::clone(&gemm),
-                Some(&broker),
                 &gguf,
-                policy.ctx_size.max(64),
-                2,
-                None,
-            )?
+                opts,
+            )?;
+            let config = model.config().clone();
+            let topology = model.topology().clone();
+            let prof = model.phase_profile();
+            let weights_mib = (prof.dense_vram_bytes as u64) / (1 << 20);
+            let experts_mib = (prof.expert_cache_vram_bytes as u64) / (1 << 20);
+            let kv_mib = ((prof.kv_vram_bytes + prof.scratch_vram_bytes) as u64) / (1 << 20);
+            let hm_rt = HybridMoeRuntime {
+                model,
+                seq_trackers: [SeqSlotTracker::default(), SeqSlotTracker::default()],
+                ema_decode1_ms: 0.0,
+                b2_batches_executed: 0,
+                mtp_stats: MtpBenchStats::default(),
+            };
+            (
+                LoadedModel::HybridMoe(Box::new(hm_rt)),
+                config,
+                topology,
+                weights_mib,
+                experts_mib,
+                kv_mib,
+                prof.load_bytes,
+                prof.load_ms,
+                prof.load_gb_s,
+            )
         } else {
-            DenseGqaModel::open_backend_gguf(
-                &rt,
-                Arc::clone(kernels.as_ref().expect("kernel library loaded")),
-                Arc::clone(&gemm),
-                Some(&broker),
-                &gguf,
-                policy.ctx_size.max(64),
-                2,
-                None,
-            )?
-        };
-        if let Some((ref abl, scale)) = abl_file {
-            model.load_abl4(&rt, abl, scale)?;
+            let mut model = if let Some(ref sm89) = sm89_kernels {
+                DenseGqaModel::open_backend_sm89_gguf(
+                    &rt,
+                    Arc::clone(sm89),
+                    Arc::clone(&gemm),
+                    Some(&broker),
+                    &gguf,
+                    policy.ctx_size.max(64),
+                    2,
+                    None,
+                )?
+            } else {
+                DenseGqaModel::open_backend_gguf(
+                    &rt,
+                    Arc::clone(kernels.as_ref().expect("kernel library loaded")),
+                    Arc::clone(&gemm),
+                    Some(&broker),
+                    &gguf,
+                    policy.ctx_size.max(64),
+                    2,
+                    None,
+                )?
+            };
+            if let Some((ref abl, scale)) = abl_file {
+                model.load_abl4(&rt, abl, scale)?;
+            }
+            let config = model.config().clone();
+            let topology = model.topology().clone();
+            let weights_mib = model.weights_bytes() / (1 << 20);
+            let kv_mib = (model.vram_used_bytes() as u64 / (1 << 20)).saturating_sub(weights_mib);
+            let l_bytes = model.weights_bytes();
+            let l_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+            let l_gbs = if l_ms > 0.0 {
+                (l_bytes as f64) / (l_ms * 1e6)
+            } else {
+                0.0
+            };
+            let dg_rt = DenseGqaRuntime {
+                model,
+                seq_trackers: [SeqSlotTracker::default(), SeqSlotTracker::default()],
+                ema_decode1_ms: 0.0,
+                b2_batches_executed: 0,
+                mtp_stats: MtpBenchStats::default(),
+            };
+            (
+                LoadedModel::DenseGqa(Box::new(dg_rt)),
+                config,
+                topology,
+                weights_mib,
+                0u64,
+                kv_mib,
+                l_bytes,
+                l_ms,
+                l_gbs,
+            )
         }
-        let config = model.config().clone();
-        let topology = model.topology().clone();
-        let weights_mib = model.weights_bytes() / (1 << 20);
-        let kv_mib = (model.vram_used_bytes() as u64 / (1 << 20)).saturating_sub(weights_mib);
-        let l_bytes = model.weights_bytes();
-        let l_ms = t_load.elapsed().as_secs_f64() * 1000.0;
-        let l_gbs = if l_ms > 0.0 {
-            (l_bytes as f64) / (l_ms * 1e6)
-        } else {
-            0.0
-        };
-        let dg_rt = DenseGqaRuntime {
-            model,
-            seq_trackers: [SeqSlotTracker::default(), SeqSlotTracker::default()],
-            ema_decode1_ms: 0.0,
-            b2_batches_executed: 0,
-            mtp_stats: MtpBenchStats::default(),
-        };
-        (
-            LoadedModel::DenseGqa(Box::new(dg_rt)),
-            config,
-            topology,
-            weights_mib,
-            0u64,
-            kv_mib,
-            l_bytes,
-            l_ms,
-            l_gbs,
-        )
     } else {
         let st = SafetensorsModel::open(&policy.model_path)?;
         let mut config = ModelConfig::load_for_path(&policy.model_path, &st, kv_dtype)?;
@@ -1307,6 +1414,7 @@ fn load_gpu_context(
         gemm,
         kernels,
         sm89_kernels,
+        sm89_moe_kernels,
         rt,
         _device_lease: device_lease,
     };
@@ -1430,6 +1538,7 @@ pub struct CalderaEngine {
     is_mistral5: bool,
     is_muse_glimmer: bool,
     is_qwen4: bool,
+    is_hybrid_moe: bool,
 }
 
 impl Drop for CalderaEngine {
@@ -1501,6 +1610,10 @@ impl CalderaEngine {
             .saturating_sub(startup_info.vram_free_mib);
         let idle_unload_secs = policy.idle_unload_secs;
 
+        let is_hybrid_moe = matches!(
+            &active,
+            ActiveModelContext::Gpu(g) if matches!(g.loaded, LoadedModel::HybridMoe(_))
+        );
         let inner = EngineInner {
             daemon: Arc::clone(&daemon),
             policy,
@@ -1628,6 +1741,7 @@ impl CalderaEngine {
             is_mistral5: is_m5_only,
             is_muse_glimmer,
             is_qwen4: !is_cpu_only && is_qwen4,
+            is_hybrid_moe,
         })
     }
 
@@ -1941,6 +2055,10 @@ impl CalderaEngine {
         self.is_qwen4
     }
 
+    pub fn is_hybrid_moe(&self) -> bool {
+        self.is_hybrid_moe
+    }
+
     pub fn kv_allocated_pages(&self) -> usize {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match guard.loaded_ref() {
@@ -1997,6 +2115,9 @@ impl CalderaEngine {
                     .count();
                 q4.v3_store.unique_ckpt_count().max(live)
             }
+            Some(LoadedModel::HybridMoe(hm)) => {
+                hm.seq_trackers.iter().map(|t| t.tokens.len()).sum()
+            }
             None => 0,
         }
     }
@@ -2008,6 +2129,7 @@ impl CalderaEngine {
             Some(LoadedModel::Mistral5(m5)) => m5.model.host_vmm_mapped_bytes(),
             Some(LoadedModel::MuseGlimmer(mg)) => mg.model.pinned_embed_bytes(),
             Some(LoadedModel::Qwen4(q4)) => q4.model.host_pinned_bytes(),
+            Some(LoadedModel::HybridMoe(hm)) => hm.model.host_ram_used_bytes(),
             _ => 0,
         }
     }
@@ -2020,6 +2142,7 @@ impl CalderaEngine {
             Some(LoadedModel::Mistral5(m5)) => m5.b2_batches_executed,
             Some(LoadedModel::MuseGlimmer(mg)) => mg.b2_batches_executed,
             Some(LoadedModel::Qwen4(q4)) => q4.b2_batches_executed,
+            Some(LoadedModel::HybridMoe(hm)) => hm.b2_batches_executed,
             None => 0,
         }
     }
@@ -2050,6 +2173,10 @@ impl CalderaEngine {
             }
             Some(LoadedModel::Qwen4(q4)) => {
                 q4.mtp_stats = MtpBenchStats::default();
+            }
+            Some(LoadedModel::HybridMoe(hm)) => {
+                hm.model.reset_phase_profile();
+                hm.mtp_stats = MtpBenchStats::default();
             }
             None => {}
         }
@@ -2143,7 +2270,9 @@ impl CalderaEngine {
                 q4.v3_store.flush();
                 Ok(q4.v3_store.disk_ckpt_count())
             }
-            LoadedModel::CpuDenseGqa(_) | LoadedModel::DenseGqa(_) => Ok(0),
+            LoadedModel::CpuDenseGqa(_) | LoadedModel::DenseGqa(_) | LoadedModel::HybridMoe(_) => {
+                Ok(0)
+            }
         }
     }
 
@@ -2401,6 +2530,11 @@ impl CalderaEngine {
                     LoadedModel::Qwen4(ref mut q4) => {
                         let _ = q4.model.swap_abl4(Some(&abl), scale)?;
                     }
+                    LoadedModel::HybridMoe(_) => {
+                        return Err(EngineError::Invalid(
+                            "ABL4 hot-swap is not supported on HybridMoe GGUF backend".to_string(),
+                        ));
+                    }
                 }
                 inner.abl4_state = Abl4State {
                     path: Some(p.display().to_string()),
@@ -2410,7 +2544,7 @@ impl CalderaEngine {
             }
             None => {
                 match gpu.loaded {
-                    LoadedModel::CpuDenseGqa(_) => {}
+                    LoadedModel::CpuDenseGqa(_) | LoadedModel::HybridMoe(_) => {}
                     LoadedModel::DenseGqa(ref mut dg) => dg.model.clear_abl4(&rt),
                     LoadedModel::Mistral5(ref mut m5) => m5.model.swap_abl4(None, scale)?,
                     LoadedModel::MuseGlimmer(ref mut mg) => mg.model.swap_abl4(None, scale)?,
@@ -2592,6 +2726,11 @@ impl CalderaEngine {
                 (q4.model.host_pinned_bytes() as u64) / (1 << 20),
                 100.0f32,
             ),
+            Some(LoadedModel::HybridMoe(hm)) => (
+                hm.model.config().model_id.clone(),
+                (hm.model.host_ram_used_bytes() as u64) / (1 << 20),
+                hm.model.expert_hit_pct(),
+            ),
             None => (self.model_config.model_id.clone(), 0, 100.0),
         };
         EngineTelemetry {
@@ -2659,6 +2798,15 @@ impl CalderaEngine {
                     busy: slot_owners[id].is_some(),
                     in_decode: in_decode[id],
                     tokens: dg.seq_trackers[id].tokens.len(),
+                    ctx_size,
+                })
+                .collect(),
+            Some(LoadedModel::HybridMoe(hm)) => (0..2)
+                .map(|id| EngineSlotSnapshot {
+                    id,
+                    busy: slot_owners[id].is_some(),
+                    in_decode: in_decode[id],
+                    tokens: hm.seq_trackers[id].tokens.len(),
                     ctx_size,
                 })
                 .collect(),
@@ -2957,6 +3105,24 @@ impl CalderaEngine {
                 mask_logits,
                 on_token,
             )
+        } else if self.is_hybrid_moe {
+            let host = HybridMoeHost(self);
+            run_generation_generic(
+                &host,
+                prompt_tokens,
+                images,
+                max_new_tokens,
+                sampling,
+                priority,
+                capture_trace,
+                persistent_banned_tokens,
+                allow_paired_spec,
+                cancel.as_ref(),
+                on_prefill_progress,
+                is_mask_active,
+                mask_logits,
+                on_token,
+            )
         } else if self.is_qwen4 {
             let host = Qwen4Host(self);
             run_generation_generic(
@@ -3043,7 +3209,9 @@ mod tests {
     use caldera_models::muse_glimmer::{
         make_synthetic_muse_glimmer, write_synthetic_muse_glimmer_basalt,
     };
-    use caldera_models::{Qwen4Config, write_synthetic_qwen4_basalt};
+    use caldera_models::{
+        Qwen4Config, write_synthetic_qwen4_basalt, write_synthetic_qwen4exp_sharded_gguf,
+    };
     use std::sync::atomic::AtomicUsize;
     use std::time::SystemTime;
 
@@ -3596,6 +3764,114 @@ mod tests {
         assert!(daemon.release_device_if_idle().unwrap());
         assert!(!daemon.snapshot().cuda_context_retained);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn caldera_engine_loads_multishard_qwen4exp_gguf_and_generates() {
+        let Ok(probe_rt) = CudaRuntime::new(0) else {
+            eprintln!("skipping multishard qwen4exp CalderaEngine test: no CUDA runtime");
+            return;
+        };
+        drop(probe_rt);
+
+        let dir = std::env::temp_dir().join(format!(
+            "caldera-qwen4exp-engine-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shard0_path = write_synthetic_qwen4exp_sharded_gguf(&dir, 0x2026_4e01).unwrap();
+
+        let daemon_cfg = DaemonRuntimeConfig {
+            vram_broker: VramBrokerConfig {
+                budget_bytes: Some(64 << 20),
+                headroom_bytes: 0,
+                slab_bytes: 2 << 20,
+                enforce_live_headroom: false,
+            },
+            host_memory_broker: HostMemoryBrokerConfig::manual(),
+            spawn_nvml_watcher: false,
+            spawn_sleep_monitor: false,
+            ..DaemonRuntimeConfig::default()
+        };
+        let daemon = DaemonRuntime::new(daemon_cfg).unwrap();
+
+        {
+            let mut pol_abl = PolicyConfig::default_for(shard0_path.clone());
+            pol_abl.abl_proj = Some(dir.join("dummy.abl4"));
+            let err_abl = match CalderaEngine::load_with_daemon(pol_abl, Arc::clone(&daemon)) {
+                Err(e) => e,
+                Ok(_) => panic!("expected error when abl_proj is set on HybridMoe GGUF"),
+            };
+            assert!(
+                matches!(err_abl, EngineError::Invalid(_)),
+                "expected Invalid error for abl_proj, got {err_abl:?}"
+            );
+
+            let mut pol_lora = PolicyConfig::default_for(shard0_path.clone());
+            pol_lora.lora = Some(dir.join("dummy.lora"));
+            let err_lora = match CalderaEngine::load_with_daemon(pol_lora, Arc::clone(&daemon)) {
+                Err(e) => e,
+                Ok(_) => panic!("expected error when lora is set on HybridMoe GGUF"),
+            };
+            assert!(
+                matches!(err_lora, EngineError::Invalid(_)),
+                "expected Invalid error for lora, got {err_lora:?}"
+            );
+
+            let mut pol = PolicyConfig::default_for(shard0_path);
+            pol.ctx_size = 128;
+            pol.kv_dtype = DType::Bf16;
+            let eng = CalderaEngine::load_with_daemon(pol, Arc::clone(&daemon)).unwrap();
+            let prompt = [12u32, 34, 56, 78, 90, 250, 14, 29];
+            let run1 = eng
+                .run_generation_unmasked(
+                    &prompt,
+                    6,
+                    SamplingParams::greedy(),
+                    RequestPriority::Interactive,
+                    false,
+                    |_| Ok(true),
+                )
+                .unwrap();
+            assert_eq!(run1.generated_tokens.len(), 6);
+            let tel = eng.telemetry();
+            assert_eq!(tel.active_model, "synth-qwen4exp");
+            assert!(tel.expert_hit_pct >= 0.0 && tel.expert_hit_pct <= 100.0);
+
+            let freed = eng.demote_to_warm_ram().unwrap();
+            assert!(freed > 0);
+            assert!(eng.is_demoted());
+            assert_eq!(eng.vram_used_bytes(), 0);
+
+            let restored = eng.promote_from_warm_ram().unwrap();
+            assert!(restored > 0);
+            assert!(!eng.is_demoted());
+
+            let run2 = eng
+                .run_generation_unmasked(
+                    &prompt,
+                    6,
+                    SamplingParams::greedy(),
+                    RequestPriority::Interactive,
+                    false,
+                    |_| Ok(true),
+                )
+                .unwrap();
+            assert_eq!(run1.generated_tokens, run2.generated_tokens);
+        }
+
+        assert_eq!(daemon.active_engine_count(), 0);
+        {
+            let broker = daemon.vram_broker().unwrap();
+            assert_eq!(broker.snapshot().total_leased_slabs(), 0);
+            broker.release_all_free_slabs().unwrap();
+        }
+        assert!(daemon.release_device_if_idle().unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

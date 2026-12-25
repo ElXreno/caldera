@@ -1,8 +1,8 @@
 use crate::ModelError;
 use caldera_cpu::{
-    BellSourceLayout, CallbackExpertSource, CpuError, ExpertHostSource, ExpertWeightSource,
-    FallbackExpertHostSource, MAX_BELL_TASKS, MoeBell, PinnedChunkPtr, SharedBellClient,
-    SharedMoeBell, mxfp4_permute_down_colmajor, mxfp4_sparse_down_fits,
+    BellExpertKind, BellSourceLayout, CallbackExpertSource, CpuError, ExpertHostSource,
+    ExpertWeightSource, FallbackExpertHostSource, MAX_BELL_TASKS, MoeBell, PinnedChunkPtr,
+    SharedBellClient, SharedMoeBell, mxfp4_permute_down_colmajor, mxfp4_sparse_down_fits,
 };
 use caldera_cuda::{
     ChunkPinLease, CuDevicePtr, CuStream, CudaError, CudaRuntime, HostExpertDiskFallback,
@@ -185,6 +185,26 @@ pub fn register_store_on_shared_bell(
     disk_fallback: Arc<dyn HostExpertDiskFallback>,
     down_colmajor: bool,
 ) -> Result<SharedBellRegistration, ModelError> {
+    register_store_on_shared_bell_with_kind(
+        shared_bell,
+        bell_ctrl,
+        bell_payload,
+        expert_store,
+        disk_fallback,
+        down_colmajor,
+        BellExpertKind::MxFp4Relu2,
+    )
+}
+
+pub fn register_store_on_shared_bell_with_kind(
+    shared_bell: &Arc<SharedMoeBell>,
+    bell_ctrl: &MappedBellBuffer,
+    bell_payload: &MappedBellBuffer,
+    expert_store: Arc<HostVmmExpertStore>,
+    disk_fallback: Arc<dyn HostExpertDiskFallback>,
+    down_colmajor: bool,
+    expert_kind: BellExpertKind,
+) -> Result<SharedBellRegistration, ModelError> {
     let region = bell_ctrl.as_bell_region(bell_payload)?;
     let layout = BellSourceLayout::new(
         expert_store.num_layers(),
@@ -193,7 +213,8 @@ pub fn register_store_on_shared_bell(
         expert_store.chunk_bytes(),
     )
     .with_region(region)
-    .with_down_colmajor(down_colmajor);
+    .with_down_colmajor(down_colmajor)
+    .with_expert_kind(expert_kind);
     let primary: Arc<dyn ExpertHostSource> = expert_store;
     let source = Arc::new(FallbackExpertHostSource::new(
         primary,
