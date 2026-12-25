@@ -3,3 +3,5 @@
 /result-*
 /.direnv
 *.cubin
+__pycache__/
+*.pyc
