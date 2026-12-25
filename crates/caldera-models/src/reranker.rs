@@ -408,6 +408,22 @@ impl RerankerModel {
         self.embedder.pinned_host_bytes()
     }
 
+    pub fn evict_vram_cache(&self) -> usize {
+        self.embedder.evict_vram_cache()
+    }
+
+    pub fn is_vram_cached(&self) -> bool {
+        self.embedder.is_vram_cached()
+    }
+
+    pub fn vram_cache_bytes(&self) -> usize {
+        self.embedder.vram_cache_bytes()
+    }
+
+    pub fn layer_h2d_copy_count(&self) -> u64 {
+        self.embedder.layer_h2d_copy_count()
+    }
+
     pub fn verify_zero_local_spills(&self) -> Result<Vec<(&'static str, i32)>, CudaError> {
         self.embedder.verify_zero_local_spills()
     }

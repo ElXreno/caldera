@@ -6414,8 +6414,8 @@ impl KernelLibrary {
     }
 
     pub fn sdsa_idx_topk_scratch_bytes(top_k: u32) -> usize {
-        let max_blocks = 256usize;
-        let max_groups = max_blocks.div_ceil(8);
+        let max_blocks = 512usize;
+        let max_groups = max_blocks / 4;
         let cand_bytes = (max_blocks * top_k as usize * 8).next_multiple_of(256)
             + (max_blocks * 4).next_multiple_of(256);
         let gcand_bytes = (max_groups * top_k as usize * 8).next_multiple_of(256)
@@ -6436,8 +6436,8 @@ impl KernelLibrary {
         if p.scores_stride >= 32_768 && p.scratch != 0 && p.top_k <= 8192 {
             let min_chunk = 8192u32.max(p.top_k);
             let by_keys = p.scores_stride.div_ceil(min_chunk);
-            let by_budget = 256u32 / p.num_queries.max(1);
-            let raw_chunks = by_keys.min(by_budget).min(64);
+            let by_budget = 512u32 / p.num_queries.max(1);
+            let raw_chunks = by_keys.min(by_budget).min(128);
             if raw_chunks >= 2 {
                 let mut chunk = p.scores_stride.div_ceil(raw_chunks).next_multiple_of(1024);
                 let mut chunks = p.scores_stride.div_ceil(chunk);

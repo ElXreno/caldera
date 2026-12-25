@@ -445,6 +445,14 @@ pub(crate) trait DaemonEngineHook: Send + Sync {
     fn try_shrink_for_peer(&self, target_bytes: usize) -> usize;
 }
 
+pub trait DaemonRuntimeHook: Send + Sync {
+    fn on_prepare_for_sleep(&self, _going_to_sleep: bool) {}
+    fn on_nvml_vram_action(&self, _action: VramAction, _snap: VramSnapshot) {}
+    fn try_shrink_for_peer(&self, _target_bytes: usize) -> usize {
+        0
+    }
+}
+
 pub fn default_nvrtc_cache_dir() -> Option<PathBuf> {
     std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
@@ -548,8 +556,25 @@ pub struct DaemonRuntimeSnapshot {
 }
 
 type RegisteredHooks = Vec<(u64, Weak<dyn DaemonEngineHook>)>;
+type RegisteredRuntimeHooks = Vec<(u64, Weak<dyn DaemonRuntimeHook>)>;
 
 fn collect_live_hooks(hooks_lock: &Mutex<RegisteredHooks>) -> Vec<Arc<dyn DaemonEngineHook>> {
+    let mut guard = hooks_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut live = Vec::with_capacity(guard.len());
+    guard.retain(|(_, weak)| {
+        if let Some(arc) = weak.upgrade() {
+            live.push(arc);
+            true
+        } else {
+            false
+        }
+    });
+    live
+}
+
+fn collect_live_runtime_hooks(
+    hooks_lock: &Mutex<RegisteredRuntimeHooks>,
+) -> Vec<Arc<dyn DaemonRuntimeHook>> {
     let mut guard = hooks_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut live = Vec::with_capacity(guard.len());
     guard.retain(|(_, weak)| {
@@ -567,10 +592,15 @@ fn dispatch_daemon_sleep(
     going_to_sleep: bool,
     sleep_gate: &SleepGate,
     hooks_lock: &Mutex<RegisteredHooks>,
+    runtime_hooks_lock: &Mutex<RegisteredRuntimeHooks>,
 ) {
+    let live_runtime = collect_live_runtime_hooks(runtime_hooks_lock);
     let live = collect_live_hooks(hooks_lock);
     if going_to_sleep {
         sleep_gate.set_sleeping(true);
+        for hook in &live_runtime {
+            hook.on_prepare_for_sleep(true);
+        }
         for hook in &live {
             hook.on_prepare_for_sleep(true);
         }
@@ -579,6 +609,9 @@ fn dispatch_daemon_sleep(
             "PrepareForSleep(true): drained active daemon steps and synchronized GPU streams",
         );
     } else {
+        for hook in &live_runtime {
+            hook.on_prepare_for_sleep(false);
+        }
         for hook in &live {
             hook.on_prepare_for_sleep(false);
         }
@@ -603,6 +636,7 @@ pub struct DaemonRuntime {
     nvml_watcher: Option<NvmlVramWatcher>,
     sleep_monitor: Option<SleepMonitor>,
     hooks: Arc<Mutex<RegisteredHooks>>,
+    runtime_hooks: Arc<Mutex<RegisteredRuntimeHooks>>,
     next_hook_id: AtomicU64,
 }
 
@@ -699,6 +733,7 @@ impl DaemonRuntime {
         let nvml_pending_shrink_bytes = Arc::new(AtomicUsize::new(0));
         let nvml_shrunk_bytes = Arc::new(AtomicU64::new(0));
         let hooks: Arc<Mutex<RegisteredHooks>> = Arc::new(Mutex::new(Vec::new()));
+        let runtime_hooks: Arc<Mutex<RegisteredRuntimeHooks>> = Arc::new(Mutex::new(Vec::new()));
 
         let nvml_watcher = if resolved_backend == BackendMode::Cuda
             && config.spawn_nvml_watcher
@@ -706,6 +741,7 @@ impl DaemonRuntime {
         {
             let pending_ref = Arc::clone(&nvml_pending_shrink_bytes);
             let hooks_ref = Arc::clone(&hooks);
+            let runtime_hooks_ref = Arc::clone(&runtime_hooks);
             let dev_idx = u32::try_from(config.device_id.max(0)).unwrap_or(0);
             match NvmlVramWatcher::start_with_shared_shrunk(
                 dev_idx,
@@ -726,8 +762,28 @@ impl DaemonRuntime {
                         }
                         VramAction::Hold => {}
                     }
-                    for hook in collect_live_hooks(&hooks_ref) {
+                    for hook in collect_live_runtime_hooks(&runtime_hooks_ref) {
                         hook.on_nvml_vram_action(action, snap);
+                    }
+                    let engine_action = match action {
+                        VramAction::Shrink {
+                            target_release_bytes,
+                        } => {
+                            let rem = pending_ref.load(Ordering::Acquire) as u64;
+                            if rem == 0 {
+                                None
+                            } else {
+                                Some(VramAction::Shrink {
+                                    target_release_bytes: target_release_bytes.min(rem),
+                                })
+                            }
+                        }
+                        other => Some(other),
+                    };
+                    if let Some(act) = engine_action {
+                        for hook in collect_live_hooks(&hooks_ref) {
+                            hook.on_nvml_vram_action(act, snap);
+                        }
                     }
                 },
             ) {
@@ -744,8 +800,9 @@ impl DaemonRuntime {
         let sleep_monitor = if config.spawn_sleep_monitor {
             let sg = Arc::clone(&sleep_gate);
             let hooks_ref = Arc::clone(&hooks);
+            let runtime_hooks_ref = Arc::clone(&runtime_hooks);
             let mon = SleepMonitor::start_system(move |going_to_sleep| {
-                dispatch_daemon_sleep(going_to_sleep, &sg, &hooks_ref);
+                dispatch_daemon_sleep(going_to_sleep, &sg, &hooks_ref, &runtime_hooks_ref);
             });
             if mon.is_none() {
                 log_debug(
@@ -774,6 +831,7 @@ impl DaemonRuntime {
             nvml_watcher,
             sleep_monitor,
             hooks,
+            runtime_hooks,
             next_hook_id: AtomicU64::new(1),
         }))
     }
@@ -846,6 +904,19 @@ impl DaemonRuntime {
         guard.retain(|(hid, w)| *hid != id && w.strong_count() > 0);
     }
 
+    pub fn register_runtime_hook(&self, hook: Weak<dyn DaemonRuntimeHook>) -> u64 {
+        let id = self.next_hook_id.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self.runtime_hooks.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(_, w)| w.strong_count() > 0);
+        guard.push((id, hook));
+        id
+    }
+
+    pub fn unregister_runtime_hook(&self, id: u64) {
+        let mut guard = self.runtime_hooks.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(hid, w)| *hid != id && w.strong_count() > 0);
+    }
+
     pub fn active_engine_count(&self) -> usize {
         collect_live_hooks(&self.hooks).len()
     }
@@ -865,7 +936,12 @@ impl DaemonRuntime {
     }
 
     pub fn handle_prepare_for_sleep(&self, going_to_sleep: bool) {
-        dispatch_daemon_sleep(going_to_sleep, &self.sleep_gate, &self.hooks);
+        dispatch_daemon_sleep(
+            going_to_sleep,
+            &self.sleep_gate,
+            &self.hooks,
+            &self.runtime_hooks,
+        );
     }
 
     pub fn request_peer_vram_shrink(
@@ -873,8 +949,44 @@ impl DaemonRuntime {
         target_bytes: usize,
         exclude_hook_id: Option<u64>,
     ) -> usize {
+        self.request_peer_vram_shrink_inner(target_bytes, exclude_hook_id, true)
+    }
+
+    fn request_peer_vram_shrink_inner(
+        &self,
+        target_bytes: usize,
+        exclude_hook_id: Option<u64>,
+        include_runtime_hooks: bool,
+    ) -> usize {
         if target_bytes == 0 {
             return 0;
+        }
+        let mut freed = 0usize;
+        if include_runtime_hooks {
+            let runtime_candidates: Vec<Arc<dyn DaemonRuntimeHook>> = {
+                let mut guard = self.runtime_hooks.lock().unwrap_or_else(|e| e.into_inner());
+                let mut out = Vec::new();
+                guard.retain(|(hid, weak)| {
+                    if let Some(arc) = weak.upgrade() {
+                        if exclude_hook_id != Some(*hid) {
+                            out.push(arc);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                });
+                out
+            };
+            for hook in runtime_candidates {
+                if freed >= target_bytes {
+                    break;
+                }
+                freed = freed.saturating_add(hook.try_shrink_for_peer(target_bytes - freed));
+            }
+            if freed >= target_bytes {
+                return freed;
+            }
         }
         let candidates: Vec<Arc<dyn DaemonEngineHook>> = {
             let mut guard = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
@@ -891,7 +1003,6 @@ impl DaemonRuntime {
             });
             out
         };
-        let mut freed = 0usize;
         for hook in candidates {
             if freed >= target_bytes {
                 break;
@@ -922,7 +1033,7 @@ impl DaemonRuntime {
         self.resume_nvml_watcher();
         let snap = broker.snapshot();
         if snap.free_physical_slabs == 0 && snap.total_physical_slabs >= broker.max_slabs() {
-            let _ = self.request_peer_vram_shrink(broker.slab_bytes(), None);
+            let _ = self.request_peer_vram_shrink_inner(broker.slab_bytes(), None, false);
         }
         let rt = self.device.runtime()?;
         rt.bind_current_thread()?;
@@ -1189,5 +1300,56 @@ mod tests {
         assert!(!daemon.is_nvml_watcher_paused());
         drop(lease);
         assert!(daemon.release_device_if_idle().unwrap());
+    }
+
+    #[test]
+    fn daemon_runtime_hook_peer_shrink_does_not_inflate_engine_count() {
+        struct FakeAuxHook {
+            cached: AtomicUsize,
+            sleep_calls: AtomicUsize,
+        }
+
+        impl DaemonRuntimeHook for FakeAuxHook {
+            fn on_prepare_for_sleep(&self, going_to_sleep: bool) {
+                if going_to_sleep {
+                    self.sleep_calls.fetch_add(1, Ordering::AcqRel);
+                    self.cached.store(0, Ordering::Release);
+                }
+            }
+
+            fn try_shrink_for_peer(&self, target_bytes: usize) -> usize {
+                if target_bytes == 0 {
+                    return 0;
+                }
+                self.cached.swap(0, Ordering::AcqRel)
+            }
+        }
+
+        let cfg = DaemonRuntimeConfig {
+            backend: BackendMode::Cpu,
+            spawn_nvml_watcher: false,
+            spawn_sleep_monitor: false,
+            ..DaemonRuntimeConfig::default()
+        };
+        let daemon = DaemonRuntime::new(cfg).unwrap();
+        let hook = Arc::new(FakeAuxHook {
+            cached: AtomicUsize::new(512 << 20),
+            sleep_calls: AtomicUsize::new(0),
+        });
+        let id = daemon.register_runtime_hook(Arc::downgrade(&hook) as Weak<dyn DaemonRuntimeHook>);
+        assert_eq!(daemon.active_engine_count(), 0);
+        let freed = daemon.request_peer_vram_shrink(256 << 20, None);
+        assert_eq!(freed, 512 << 20);
+        assert_eq!(hook.cached.load(Ordering::Acquire), 0);
+
+        hook.cached.store(256 << 20, Ordering::Release);
+        daemon.handle_prepare_for_sleep(true);
+        assert_eq!(hook.sleep_calls.load(Ordering::Acquire), 1);
+        assert_eq!(hook.cached.load(Ordering::Acquire), 0);
+        daemon.handle_prepare_for_sleep(false);
+
+        daemon.unregister_runtime_hook(id);
+        hook.cached.store(256 << 20, Ordering::Release);
+        assert_eq!(daemon.request_peer_vram_shrink(256 << 20, None), 0);
     }
 }

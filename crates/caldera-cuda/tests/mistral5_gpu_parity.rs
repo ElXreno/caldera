@@ -3722,6 +3722,10 @@ fn parity_sdsa_idx_scores_decode_qmma_and_split_topk() {
             524_288usize,
             &[464_000u32, 524_288u32, 9000u32, 1500u32][..],
         ),
+        (
+            1_048_576usize,
+            &[714_882u32, 1_048_576u32, 524_289u32, 9000u32][..],
+        ),
     ] {
         let nq = q_lens.len();
         let mut host_scores = vec![0.0f32; nq * stride];
@@ -3739,9 +3743,10 @@ fn parity_sdsa_idx_scores_decode_qmma_and_split_topk() {
         let d_kv = DevBuf::from_slice(&rt, &[stride as u32]);
         let qpos: Vec<u32> = q_lens.iter().map(|&l| l - 1).collect();
         let d_qpos = DevBuf::from_slice(&rt, &qpos);
-        let d_idx_ref = DevBuf::alloc(&rt, nq * top_k * 4);
+        let zeros = vec![0u32; nq * top_k];
+        let d_idx_ref = DevBuf::from_slice(&rt, &zeros);
         let d_cnt_ref = DevBuf::alloc(&rt, nq * 4);
-        let d_idx_split = DevBuf::alloc(&rt, nq * top_k * 4);
+        let d_idx_split = DevBuf::from_slice(&rt, &zeros);
         let d_cnt_split = DevBuf::alloc(&rt, nq * 4);
 
         lib.sdsa_idx_topk(

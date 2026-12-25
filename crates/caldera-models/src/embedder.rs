@@ -5,9 +5,9 @@ use crate::common::arena_host::{
 use crate::common::{SUPERBLOCK_BYTES, TENSOR_ALIGN, align_up};
 use caldera_cpu::{bf16_to_f32, f16_to_f32};
 use caldera_cuda::{
-    CuDevicePtr, CuStream, CudaError, CudaRuntime, CudaRuntimeRef, GemmOp, GpuBuffer,
-    HostMmapBuffer, KernelArg, NvrtcGemmBackend, OwnedCuEvent, OwnedCuModule, OwnedKernelFn,
-    PinnedHostMmap, TwoSidedSuperblockArena, VramBroker,
+    ArenaOwnerId, BrokeredVmmArena, CuDevicePtr, CuStream, CudaError, CudaRuntime, CudaRuntimeRef,
+    GemmOp, GpuBuffer, HostMmapBuffer, KernelArg, NvrtcGemmBackend, OwnedCuEvent, OwnedCuModule,
+    OwnedKernelFn, PinnedHostMmap, TwoSidedSuperblockArena, VramBroker,
 };
 use caldera_formats::{GgufFile, GgufValue};
 use caldera_hal::DType;
@@ -17,12 +17,14 @@ use std::collections::{BinaryHeap, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
 const MAX_AUX_MICROBATCH_TOKENS: usize = 8192;
-const AUX_STAGING_HOST_BYTES: usize = 16 << 20;
+const AUX_STAGING_HOST_BYTES: usize = (16 << 20) + (256 << 10);
+const AUX_CACHE_EXTRA_HEADROOM_BYTES: usize = 512 << 20;
 
 pub trait NvrtcGemmRef {
     fn into_gemm_arc(self) -> Arc<NvrtcGemmBackend>;
@@ -1874,6 +1876,24 @@ pub(crate) struct AuxExecState {
     comp_done_ev: [OwnedCuEvent; 2],
 }
 
+pub(crate) struct AuxVramWeightCache {
+    arena: Option<BrokeredVmmArena>,
+    broker: VramBroker,
+    owner_id: ArenaOwnerId,
+    mapped_bytes: usize,
+    layers_ptr: CuDevicePtr,
+    out_norm_ptr: CuDevicePtr,
+    inv_freq_ptr: CuDevicePtr,
+    cls_ptr: CuDevicePtr,
+}
+
+impl Drop for AuxVramWeightCache {
+    fn drop(&mut self) {
+        let _ = self.arena.take();
+        self.broker.unregister_owner(self.owner_id);
+    }
+}
+
 pub(crate) struct AuxQwen3HostWeights {
     pub(crate) rt: Arc<CudaRuntime>,
     pub(crate) gemm: Arc<NvrtcGemmBackend>,
@@ -1883,11 +1903,16 @@ pub(crate) struct AuxQwen3HostWeights {
     pub(crate) layout: LayerBlobLayout,
     pub(crate) token_embd: PinnedHostMmap,
     pub(crate) layers_blob: PinnedHostMmap,
-    pub(crate) output_norm_f32: Vec<f32>,
-    pub(crate) rope_inv_freq_f32: Vec<f32>,
-    pub(crate) cls_output_raw: Option<Vec<u8>>,
+    pub(crate) tail_off: usize,
+    pub(crate) out_norm_off: usize,
+    pub(crate) inv_freq_off: usize,
+    pub(crate) cls_off: Option<usize>,
+    pub(crate) tail_bytes: usize,
+    pub(crate) resident_blob_bytes: usize,
     pub(crate) pinned_host_bytes: usize,
     pub(crate) exec_state: Mutex<AuxExecState>,
+    pub(crate) vram_cache: Mutex<Option<AuxVramWeightCache>>,
+    pub(crate) layer_h2d_copies: AtomicU64,
 }
 
 impl AuxQwen3HostWeights {
@@ -1913,13 +1938,36 @@ impl AuxQwen3HostWeights {
 
         let embd_bytes = config.vocab_size * h * 2;
         let layers_bytes = config.num_layers * layout.total_bytes;
-        let total_pin = embd_bytes + layers_bytes + AUX_STAGING_HOST_BYTES;
+        let tail_off = align_up(layers_bytes, TENSOR_ALIGN);
+        let out_norm_off = tail_off;
+        let out_norm_bytes = h * 4;
+        let inv_freq_off = align_up(
+            out_norm_off + out_norm_bytes.max(TENSOR_ALIGN),
+            TENSOR_ALIGN,
+        );
+        let rope_half = config.head_dim / 2;
+        let inv_freq_bytes = rope_half * 4;
+        let mut blob_cursor = align_up(
+            inv_freq_off + inv_freq_bytes.max(TENSOR_ALIGN),
+            TENSOR_ALIGN,
+        );
+        let cls_off = if want_cls_head {
+            let off = blob_cursor;
+            let cls_bytes = 2 * h * 2;
+            blob_cursor = align_up(off + cls_bytes.max(TENSOR_ALIGN), TENSOR_ALIGN);
+            Some(off)
+        } else {
+            None
+        };
+        let resident_blob_bytes = align_up(blob_cursor, TENSOR_ALIGN);
+        let tail_bytes = resident_blob_bytes - tail_off;
+        let total_pin = embd_bytes + resident_blob_bytes + AUX_STAGING_HOST_BYTES;
 
         let mut embd_buf = HostMmapBuffer::alloc(embd_bytes.max(4096), total_pin)
             .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
         let mut layers_buf = HostMmapBuffer::alloc(
-            layers_bytes.max(4096),
-            layers_bytes + AUX_STAGING_HOST_BYTES,
+            resident_blob_bytes.max(4096),
+            resident_blob_bytes + AUX_STAGING_HOST_BYTES,
         )
         .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
 
@@ -2038,12 +2086,6 @@ impl AuxQwen3HostWeights {
             h,
             &mut output_norm_bytes,
         )?;
-        let output_norm_f32: Vec<f32> = output_norm_bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| f32::from_le_bytes(c))
-            .collect();
 
         let cls_output_raw = if want_cls_head {
             if let Some(desc) = gguf.tensor("cls.output.weight") {
@@ -2118,12 +2160,28 @@ impl AuxQwen3HostWeights {
             None
         };
 
+        {
+            let slice = layers_buf.as_mut_slice();
+            slice[out_norm_off..out_norm_off + output_norm_bytes.len()]
+                .copy_from_slice(&output_norm_bytes);
+            for i in 0..rope_half {
+                let freq = (config.rope_theta as f64)
+                    .powf(-2.0 * (i as f64) / (config.head_dim as f64))
+                    as f32;
+                let dst_off = inv_freq_off + i * 4;
+                slice[dst_off..dst_off + 4].copy_from_slice(&freq.to_le_bytes());
+            }
+            if let (Some(co), Some(ref cls_raw)) = (cls_off, cls_output_raw) {
+                slice[co..co + cls_raw.len()].copy_from_slice(cls_raw);
+            }
+        }
+
         let token_embd = PinnedHostMmap::register_existing(&rt, embd_buf)?;
         let layers_blob = PinnedHostMmap::register_existing(&rt, layers_buf)?;
         let stage_bytes = if h >= 1024 {
             AUX_STAGING_HOST_BYTES
         } else {
-            256 << 10
+            512 << 10
         };
         let staging_host = PinnedHostMmap::alloc_and_register(&rt, stage_bytes, stage_bytes)?;
         let copy_done_ev = [
@@ -2136,13 +2194,6 @@ impl AuxQwen3HostWeights {
         ];
         let pinned_host_bytes = token_embd.len() + layers_blob.len() + staging_host.len();
 
-        let rope_half = config.head_dim / 2;
-        let rope_inv_freq_f32: Vec<f32> = (0..rope_half)
-            .map(|i| {
-                (config.rope_theta as f64).powf(-2.0 * (i as f64) / (config.head_dim as f64)) as f32
-            })
-            .collect();
-
         let weights = Self {
             rt,
             gemm,
@@ -2152,30 +2203,141 @@ impl AuxQwen3HostWeights {
             layout,
             token_embd,
             layers_blob,
-            output_norm_f32,
-            rope_inv_freq_f32,
-            cls_output_raw,
+            tail_off,
+            out_norm_off,
+            inv_freq_off,
+            cls_off,
+            tail_bytes,
+            resident_blob_bytes,
             pinned_host_bytes,
             exec_state: Mutex::new(AuxExecState {
                 staging_host,
                 copy_done_ev,
                 comp_done_ev,
             }),
+            vram_cache: Mutex::new(None),
+            layer_h2d_copies: AtomicU64::new(0),
         };
         Ok((weights, gguf))
+    }
+
+    pub(crate) fn evict_vram_cache(&self) -> usize {
+        let taken = self
+            .vram_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(cache) = taken {
+            let freed = cache.mapped_bytes;
+            let _ = self.rt.bind_current_thread();
+            let _ = self.rt.blocking_sync_compute();
+            let _ = self.rt.blocking_sync_copy();
+            drop(cache);
+            freed
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn is_vram_cached(&self) -> bool {
+        self.vram_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    pub(crate) fn vram_cache_bytes(&self) -> usize {
+        self.vram_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, |c| c.mapped_bytes)
+    }
+
+    pub(crate) fn layer_h2d_copy_count(&self) -> u64 {
+        self.layer_h2d_copies.load(Ordering::Acquire)
+    }
+
+    fn try_populate_vram_cache(
+        &self,
+        broker: &VramBroker,
+        cache_slot: &mut Option<AuxVramWeightCache>,
+    ) {
+        if cache_slot.is_some() {
+            return;
+        }
+        let needed_bytes = self.resident_blob_bytes;
+        let slab_bytes = broker.slab_bytes().max(1);
+        let needed_slabs = needed_bytes.div_ceil(slab_bytes).max(1);
+        let snap = broker.snapshot();
+        let used_slabs = snap
+            .total_leased_slabs()
+            .saturating_add(snap.transient_slabs);
+        let avail_slabs = broker.max_slabs().saturating_sub(used_slabs);
+        if needed_slabs.saturating_add(1) > avail_slabs {
+            return;
+        }
+        let Ok((free_driver_bytes, _)) = self.rt.free_vram() else {
+            return;
+        };
+        let min_free = needed_bytes
+            .saturating_add(snap.headroom_bytes)
+            .saturating_add(AUX_CACHE_EXTRA_HEADROOM_BYTES);
+        if free_driver_bytes < min_free {
+            return;
+        }
+        let owner_name = format!("aux-vram-cache:{}", self.config.model_id);
+        let owner_id = broker.register_owner(&owner_name);
+        let arena_bytes = needed_slabs.saturating_mul(slab_bytes);
+        let mut arena = match broker.create_arena(owner_id, arena_bytes) {
+            Ok(a) => a,
+            Err(_) => {
+                broker.unregister_owner(owner_id);
+                return;
+            }
+        };
+        if arena.map_range(0, needed_slabs).is_err() {
+            drop(arena);
+            broker.unregister_owner(owner_id);
+            return;
+        }
+        let base_ptr = arena.base_ptr();
+        let copy_res = self
+            .rt
+            .copy_htod_pinned_async(
+                base_ptr,
+                &self.layers_blob,
+                0,
+                needed_bytes,
+                self.rt.copy_stream,
+            )
+            .and_then(|()| self.rt.blocking_sync_copy());
+        if copy_res.is_err() {
+            let _ = self.rt.blocking_sync_copy();
+            drop(arena);
+            broker.unregister_owner(owner_id);
+            return;
+        }
+        self.layer_h2d_copies
+            .fetch_add(self.config.num_layers as u64, Ordering::Relaxed);
+        let mapped_bytes = arena.mapped_bytes();
+        *cache_slot = Some(AuxVramWeightCache {
+            arena: Some(arena),
+            broker: broker.clone(),
+            owner_id,
+            mapped_bytes,
+            layers_ptr: base_ptr,
+            out_norm_ptr: base_ptr + self.out_norm_off as u64,
+            inv_freq_ptr: base_ptr + self.inv_freq_off as u64,
+            cls_ptr: self.cls_off.map(|o| base_ptr + o as u64).unwrap_or(0),
+        });
     }
 
     pub(crate) fn fixed_vram_bytes(&self) -> usize {
         let mut cursor = 0usize;
         cursor = align_up(cursor, TENSOR_ALIGN) + self.layout.total_bytes;
         cursor = align_up(cursor, TENSOR_ALIGN) + self.layout.total_bytes;
-        cursor = align_up(cursor, TENSOR_ALIGN) + (self.config.hidden_size * 4).max(TENSOR_ALIGN);
-        cursor =
-            align_up(cursor, TENSOR_ALIGN) + ((self.config.head_dim / 2) * 4).max(TENSOR_ALIGN);
-        if self.cls_output_raw.is_some() {
-            cursor = align_up(cursor, TENSOR_ALIGN)
-                + (2 * self.config.hidden_size * 2).max(TENSOR_ALIGN);
-        }
+        cursor = align_up(cursor, TENSOR_ALIGN) + self.tail_bytes.max(TENSOR_ALIGN);
         align_up(cursor, TENSOR_ALIGN)
     }
 
@@ -2184,12 +2346,17 @@ impl AuxQwen3HostWeights {
         total_tokens: usize,
         num_seqs: usize,
         out_floats_per_seq: usize,
+        weights_resident: bool,
     ) -> usize {
         let h = self.config.hidden_size;
         let qd = self.config.q_dim();
         let qkv_d = self.config.qkv_dim();
         let inter = self.config.intermediate_size;
-        let mut cursor = self.fixed_vram_bytes();
+        let mut cursor = if weights_resident {
+            0usize
+        } else {
+            self.fixed_vram_bytes()
+        };
         let mut reserve = |bytes: usize| {
             cursor = align_up(cursor, TENSOR_ALIGN) + bytes.max(TENSOR_ALIGN);
         };
@@ -2215,6 +2382,7 @@ impl AuxQwen3HostWeights {
         sequences: &[&[u32]],
         is_rerank: bool,
         do_l2_norm: bool,
+        resident: Option<&AuxVramWeightCache>,
     ) -> Result<Vec<f32>, ModelError> {
         self.rt.bind_current_thread()?;
         let num_seqs = sequences.len();
@@ -2237,7 +2405,8 @@ impl AuxQwen3HostWeights {
         let qkv_d = self.config.qkv_dim();
         let inter = self.config.intermediate_size;
         let out_floats = if is_rerank { 1 } else { h };
-        let needed = self.slab_bytes_for_batch(total_tokens, num_seqs, out_floats);
+        let needed =
+            self.slab_bytes_for_batch(total_tokens, num_seqs, out_floats, resident.is_some());
         if needed > slab_cap {
             return Err(ModelError::InvalidConfig(format!(
                 "aux vram slab {slab_cap} < needed {needed} for {total_tokens} tokens"
@@ -2250,16 +2419,27 @@ impl AuxQwen3HostWeights {
             cursor = off + bytes.max(TENSOR_ALIGN);
             slab_ptr + off as u64
         };
-        let w_slots = [
-            alloc(self.layout.total_bytes),
-            alloc(self.layout.total_bytes),
-        ];
-        let d_out_norm = alloc(h * 4);
-        let d_inv_freq = alloc((self.config.head_dim / 2) * 4);
-        let d_cls = if self.cls_output_raw.is_some() {
-            alloc(2 * h * 2)
+        let (w_slots, d_tail_opt, d_out_norm, d_inv_freq, d_cls) = if let Some(cache) = resident {
+            (
+                None,
+                None,
+                cache.out_norm_ptr,
+                cache.inv_freq_ptr,
+                cache.cls_ptr,
+            )
         } else {
-            0
+            let ws = [
+                alloc(self.layout.total_bytes),
+                alloc(self.layout.total_bytes),
+            ];
+            let d_tail = alloc(self.tail_bytes);
+            let d_on = d_tail + (self.out_norm_off - self.tail_off) as u64;
+            let d_if = d_tail + (self.inv_freq_off - self.tail_off) as u64;
+            let d_c = self
+                .cls_off
+                .map(|o| d_tail + (o - self.tail_off) as u64)
+                .unwrap_or(0);
+            (Some(ws), Some(d_tail), d_on, d_if, d_c)
         };
         let d_hidden = alloc(total_tokens * h * 2);
         let d_norm_x = alloc(total_tokens * h * 2);
@@ -2279,288 +2459,364 @@ impl AuxQwen3HostWeights {
         let d_token_pos = alloc(total_tokens * 4);
         let d_out = alloc(num_seqs * out_floats * 4);
 
-        let mut seq_offsets = Vec::with_capacity(num_seqs + 1);
-        let mut token_pos = Vec::with_capacity(total_tokens);
-        let mut max_seq_len = 0usize;
-        let mut cur_off = 0u32;
-        seq_offsets.push(0u32);
-        for seq in sequences {
-            max_seq_len = max_seq_len.max(seq.len());
-            for pos in 0..seq.len() {
-                token_pos.push(pos as u32);
-            }
-            cur_off += seq.len() as u32;
-            seq_offsets.push(cur_off);
-        }
-
         let mut exec = self.exec_state.lock().unwrap_or_else(|e| e.into_inner());
         let row_bytes = h * 2;
         let embd_in_bytes = total_tokens * row_bytes;
+        let seq_bytes = (num_seqs + 1) * 4;
+        let pos_bytes = total_tokens * 4;
+        let seq_off = align_up(embd_in_bytes, 16);
+        let pos_off = align_up(seq_off + seq_bytes, 16);
+        let total_stage_bytes = pos_off + pos_bytes;
         let embd_src_bytes = self.token_embd.as_bytes();
         let vocab_size = self.config.vocab_size;
 
-        if embd_in_bytes <= exec.staging_host.len() {
-            {
-                let dst_bytes = exec.staging_host.as_bytes_mut();
+        let run_res = (|| -> Result<Vec<f32>, ModelError> {
+            let mut max_seq_len = 0usize;
+            if total_stage_bytes <= exec.staging_host.len() {
+                {
+                    let dst_bytes = exec.staging_host.as_bytes_mut();
+                    let mut t_idx = 0usize;
+                    let mut cur_off = 0u32;
+                    dst_bytes[seq_off..seq_off + 4].copy_from_slice(&0u32.to_le_bytes());
+                    for (s_idx, seq) in sequences.iter().enumerate() {
+                        max_seq_len = max_seq_len.max(seq.len());
+                        for (pos, &tok) in seq.iter().enumerate() {
+                            let dst_row =
+                                &mut dst_bytes[t_idx * row_bytes..(t_idx + 1) * row_bytes];
+                            let t = tok as usize;
+                            if t < vocab_size {
+                                let src_off = t * row_bytes;
+                                dst_row
+                                    .copy_from_slice(&embd_src_bytes[src_off..src_off + row_bytes]);
+                            } else {
+                                dst_row.fill(0);
+                            }
+                            let p_dst = pos_off + t_idx * 4;
+                            dst_bytes[p_dst..p_dst + 4]
+                                .copy_from_slice(&(pos as u32).to_le_bytes());
+                            t_idx += 1;
+                        }
+                        cur_off += seq.len() as u32;
+                        let s_dst = seq_off + (s_idx + 1) * 4;
+                        dst_bytes[s_dst..s_dst + 4].copy_from_slice(&cur_off.to_le_bytes());
+                    }
+                }
+                self.rt.copy_htod_pinned_async(
+                    d_hidden,
+                    &exec.staging_host,
+                    0,
+                    embd_in_bytes,
+                    self.rt.compute_stream,
+                )?;
+                self.rt.copy_htod_pinned_async(
+                    d_seq_offsets,
+                    &exec.staging_host,
+                    seq_off,
+                    seq_bytes,
+                    self.rt.compute_stream,
+                )?;
+                self.rt.copy_htod_pinned_async(
+                    d_token_pos,
+                    &exec.staging_host,
+                    pos_off,
+                    pos_bytes,
+                    self.rt.compute_stream,
+                )?;
+            } else {
+                let mut tmp = vec![0u8; embd_in_bytes];
+                let mut seq_offsets = Vec::with_capacity(num_seqs + 1);
+                let mut token_pos = Vec::with_capacity(total_tokens);
+                let mut cur_off = 0u32;
+                seq_offsets.push(0u32);
                 let mut t_idx = 0usize;
                 for seq in sequences {
-                    for &tok in *seq {
-                        let dst_row = &mut dst_bytes[t_idx * row_bytes..(t_idx + 1) * row_bytes];
+                    max_seq_len = max_seq_len.max(seq.len());
+                    for (pos, &tok) in seq.iter().enumerate() {
                         let t = tok as usize;
                         if t < vocab_size {
                             let src_off = t * row_bytes;
-                            dst_row.copy_from_slice(&embd_src_bytes[src_off..src_off + row_bytes]);
-                        } else {
-                            dst_row.fill(0);
+                            tmp[t_idx * row_bytes..(t_idx + 1) * row_bytes]
+                                .copy_from_slice(&embd_src_bytes[src_off..src_off + row_bytes]);
                         }
+                        token_pos.push(pos as u32);
                         t_idx += 1;
                     }
+                    cur_off += seq.len() as u32;
+                    seq_offsets.push(cur_off);
                 }
-            }
-            self.rt.copy_htod_pinned_async(
-                d_hidden,
-                &exec.staging_host,
-                0,
-                embd_in_bytes,
-                self.rt.compute_stream,
-            )?;
-        } else {
-            let mut tmp = vec![0u8; embd_in_bytes];
-            let mut t_idx = 0usize;
-            for seq in sequences {
-                for &tok in *seq {
-                    let t = tok as usize;
-                    if t < vocab_size {
-                        let src_off = t * row_bytes;
-                        tmp[t_idx * row_bytes..(t_idx + 1) * row_bytes]
-                            .copy_from_slice(&embd_src_bytes[src_off..src_off + row_bytes]);
+                self.rt.copy_htod_sync(d_hidden, &tmp)?;
+                let meta_pos_off = align_up(seq_bytes, 16);
+                let meta_total = meta_pos_off + pos_bytes;
+                if meta_total <= exec.staging_host.len() {
+                    {
+                        let dst_bytes = exec.staging_host.as_bytes_mut();
+                        for (i, &v) in seq_offsets.iter().enumerate() {
+                            dst_bytes[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+                        }
+                        for (i, &v) in token_pos.iter().enumerate() {
+                            let p = meta_pos_off + i * 4;
+                            dst_bytes[p..p + 4].copy_from_slice(&v.to_le_bytes());
+                        }
                     }
-                    t_idx += 1;
+                    self.rt.copy_htod_pinned_async(
+                        d_seq_offsets,
+                        &exec.staging_host,
+                        0,
+                        seq_bytes,
+                        self.rt.compute_stream,
+                    )?;
+                    self.rt.copy_htod_pinned_async(
+                        d_token_pos,
+                        &exec.staging_host,
+                        meta_pos_off,
+                        pos_bytes,
+                        self.rt.compute_stream,
+                    )?;
+                } else {
+                    self.rt.copy_htod_sync(d_seq_offsets, &seq_offsets)?;
+                    self.rt.copy_htod_sync(d_token_pos, &token_pos)?;
                 }
             }
-            self.rt.copy_htod_sync(d_hidden, &tmp)?;
-        }
 
-        self.rt.copy_htod_sync(d_seq_offsets, &seq_offsets)?;
-        self.rt.copy_htod_sync(d_token_pos, &token_pos)?;
-        self.rt.copy_htod_sync(d_out_norm, &self.output_norm_f32)?;
-        self.rt
-            .copy_htod_sync(d_inv_freq, &self.rope_inv_freq_f32)?;
-        if let Some(ref cls_raw) = self.cls_output_raw {
-            self.rt.copy_htod_sync(d_cls, cls_raw)?;
-        }
-
-        let layer_bytes = self.layout.total_bytes;
-        let num_layers = self.config.num_layers;
-        let dtype = self.config.weight_dtype;
-        let eps = self.config.rms_norm_eps;
-        let scale = 1.0f32 / (self.config.head_dim as f32).sqrt();
-
-        if num_layers > 0 {
-            self.rt.copy_htod_pinned_async(
-                w_slots[0],
-                &self.layers_blob,
-                0,
-                layer_bytes,
-                self.rt.copy_stream,
-            )?;
-            exec.copy_done_ev[0].record(self.rt.copy_stream)?;
-        }
-
-        for l in 0..num_layers {
-            let cur = l & 1;
-            let next = cur ^ 1;
-            exec.copy_done_ev[cur].stream_wait(self.rt.compute_stream)?;
-
-            if l + 1 < num_layers {
-                if l >= 1 {
-                    exec.comp_done_ev[next].stream_wait(self.rt.copy_stream)?;
-                }
+            if let Some(d_tail) = d_tail_opt {
                 self.rt.copy_htod_pinned_async(
-                    w_slots[next],
+                    d_tail,
                     &self.layers_blob,
-                    (l + 1) * layer_bytes,
+                    self.tail_off,
+                    self.tail_bytes,
+                    self.rt.compute_stream,
+                )?;
+            }
+
+            let layer_bytes = self.layout.total_bytes;
+            let num_layers = self.config.num_layers;
+            let dtype = self.config.weight_dtype;
+            let eps = self.config.rms_norm_eps;
+            let scale = 1.0f32 / (self.config.head_dim as f32).sqrt();
+
+            if let Some(w_slots) = w_slots
+                && num_layers > 0
+            {
+                self.rt.copy_htod_pinned_async(
+                    w_slots[0],
+                    &self.layers_blob,
+                    0,
                     layer_bytes,
                     self.rt.copy_stream,
                 )?;
-                exec.copy_done_ev[next].record(self.rt.copy_stream)?;
+                exec.copy_done_ev[0].record(self.rt.copy_stream)?;
+                self.layer_h2d_copies.fetch_add(1, Ordering::Relaxed);
             }
 
-            let wb = w_slots[cur];
-            let w_qkv = wb + self.layout.qkv_off as u64;
-            let w_o = wb + self.layout.o_off as u64;
-            let w_gu = wb + self.layout.gate_up_off as u64;
-            let w_down = wb + self.layout.down_off as u64;
-            let w_an = wb + self.layout.attn_norm_off as u64;
-            let w_fn = wb + self.layout.ffn_norm_off as u64;
-            let w_qn = self.layout.q_norm_off.map(|o| wb + o as u64).unwrap_or(0);
-            let w_kn = self.layout.k_norm_off.map(|o| wb + o as u64).unwrap_or(0);
+            for l in 0..num_layers {
+                let wb = if let Some(cache) = resident {
+                    cache.layers_ptr + (l * layer_bytes) as u64
+                } else {
+                    let w_slots = w_slots.expect("streaming mode allocates w_slots");
+                    let cur = l & 1;
+                    let next = cur ^ 1;
+                    exec.copy_done_ev[cur].stream_wait(self.rt.compute_stream)?;
 
-            let (res_in, res_out) = if l == 0 {
-                (0u64, 0u64)
+                    if l + 1 < num_layers {
+                        if l >= 1 {
+                            exec.comp_done_ev[next].stream_wait(self.rt.copy_stream)?;
+                        }
+                        self.rt.copy_htod_pinned_async(
+                            w_slots[next],
+                            &self.layers_blob,
+                            (l + 1) * layer_bytes,
+                            layer_bytes,
+                            self.rt.copy_stream,
+                        )?;
+                        exec.copy_done_ev[next].record(self.rt.copy_stream)?;
+                        self.layer_h2d_copies.fetch_add(1, Ordering::Relaxed);
+                    }
+                    w_slots[cur]
+                };
+
+                let w_qkv = wb + self.layout.qkv_off as u64;
+                let w_o = wb + self.layout.o_off as u64;
+                let w_gu = wb + self.layout.gate_up_off as u64;
+                let w_down = wb + self.layout.down_off as u64;
+                let w_an = wb + self.layout.attn_norm_off as u64;
+                let w_fn = wb + self.layout.ffn_norm_off as u64;
+                let w_qn = self.layout.q_norm_off.map(|o| wb + o as u64).unwrap_or(0);
+                let w_kn = self.layout.k_norm_off.map(|o| wb + o as u64).unwrap_or(0);
+
+                let (res_in, res_out) = if l == 0 {
+                    (0u64, 0u64)
+                } else {
+                    (d_proj_out, d_hidden)
+                };
+                self.kernels.rmsnorm(
+                    self.rt.compute_stream,
+                    dtype,
+                    d_hidden,
+                    w_an,
+                    d_norm_x,
+                    res_in,
+                    res_out,
+                    total_tokens as u32,
+                    h as u32,
+                    eps,
+                )?;
+
+                self.gemm.matmul_nt(
+                    self.rt.compute_stream,
+                    GemmOp {
+                        m: total_tokens,
+                        n: qkv_d,
+                        k: h,
+                        a: d_norm_x,
+                        b: w_qkv,
+                        c: d_qkv,
+                        dtype,
+                    },
+                )?;
+
+                self.kernels.qknorm_rope(
+                    self.rt.compute_stream,
+                    dtype,
+                    d_qkv,
+                    w_qn,
+                    w_kn,
+                    d_inv_freq,
+                    d_token_pos,
+                    total_tokens as u32,
+                    self.config.num_q_heads as u32,
+                    self.config.num_kv_heads as u32,
+                    self.config.head_dim as u32,
+                    qkv_d as u32,
+                    eps,
+                )?;
+
+                self.kernels.flash_attn(
+                    self.rt.compute_stream,
+                    dtype,
+                    d_qkv,
+                    d_attn_out,
+                    d_seq_offsets,
+                    num_seqs as u32,
+                    max_seq_len as u32,
+                    self.config.num_q_heads as u32,
+                    self.config.num_kv_heads as u32,
+                    self.config.head_dim as u32,
+                    qkv_d as u32,
+                    scale,
+                    self.config.causal,
+                )?;
+
+                self.gemm.matmul_nt(
+                    self.rt.compute_stream,
+                    GemmOp {
+                        m: total_tokens,
+                        n: h,
+                        k: qd,
+                        a: d_attn_out,
+                        b: w_o,
+                        c: d_proj_out,
+                        dtype,
+                    },
+                )?;
+
+                self.kernels.rmsnorm(
+                    self.rt.compute_stream,
+                    dtype,
+                    d_hidden,
+                    w_fn,
+                    d_norm_x,
+                    d_proj_out,
+                    d_hidden,
+                    total_tokens as u32,
+                    h as u32,
+                    eps,
+                )?;
+
+                self.gemm.matmul_nt(
+                    self.rt.compute_stream,
+                    GemmOp {
+                        m: total_tokens,
+                        n: 2 * inter,
+                        k: h,
+                        a: d_norm_x,
+                        b: w_gu,
+                        c: d_gate_up,
+                        dtype,
+                    },
+                )?;
+
+                self.kernels.swiglu(
+                    self.rt.compute_stream,
+                    dtype,
+                    d_gate_up,
+                    d_swiglu,
+                    total_tokens as u32,
+                    inter as u32,
+                )?;
+
+                self.gemm.matmul_nt(
+                    self.rt.compute_stream,
+                    GemmOp {
+                        m: total_tokens,
+                        n: h,
+                        k: inter,
+                        a: d_swiglu,
+                        b: w_down,
+                        c: d_proj_out,
+                        dtype,
+                    },
+                )?;
+
+                if w_slots.is_some() {
+                    let cur = l & 1;
+                    exec.comp_done_ev[cur].record(self.rt.compute_stream)?;
+                }
+            }
+
+            let final_res = if num_layers > 0 { d_proj_out } else { 0 };
+            if is_rerank {
+                self.kernels.last_token_rerank(
+                    self.rt.compute_stream,
+                    dtype,
+                    d_hidden,
+                    final_res,
+                    d_out_norm,
+                    d_cls,
+                    d_seq_offsets,
+                    d_out,
+                    num_seqs as u32,
+                    h as u32,
+                    eps,
+                )?;
             } else {
-                (d_proj_out, d_hidden)
-            };
-            self.kernels.rmsnorm(
-                self.rt.compute_stream,
-                dtype,
-                d_hidden,
-                w_an,
-                d_norm_x,
-                res_in,
-                res_out,
-                total_tokens as u32,
-                h as u32,
-                eps,
-            )?;
-
-            self.gemm.matmul_nt(
-                self.rt.compute_stream,
-                GemmOp {
-                    m: total_tokens,
-                    n: qkv_d,
-                    k: h,
-                    a: d_norm_x,
-                    b: w_qkv,
-                    c: d_qkv,
+                self.kernels.last_token_l2norm(
+                    self.rt.compute_stream,
                     dtype,
-                },
-            )?;
+                    d_hidden,
+                    final_res,
+                    d_out_norm,
+                    d_seq_offsets,
+                    d_out,
+                    num_seqs as u32,
+                    h as u32,
+                    eps,
+                    do_l2_norm,
+                )?;
+            }
 
-            self.kernels.qknorm_rope(
-                self.rt.compute_stream,
-                dtype,
-                d_qkv,
-                w_qn,
-                w_kn,
-                d_inv_freq,
-                d_token_pos,
-                total_tokens as u32,
-                self.config.num_q_heads as u32,
-                self.config.num_kv_heads as u32,
-                self.config.head_dim as u32,
-                qkv_d as u32,
-                eps,
-            )?;
-
-            self.kernels.flash_attn(
-                self.rt.compute_stream,
-                dtype,
-                d_qkv,
-                d_attn_out,
-                d_seq_offsets,
-                num_seqs as u32,
-                max_seq_len as u32,
-                self.config.num_q_heads as u32,
-                self.config.num_kv_heads as u32,
-                self.config.head_dim as u32,
-                qkv_d as u32,
-                scale,
-                self.config.causal,
-            )?;
-
-            self.gemm.matmul_nt(
-                self.rt.compute_stream,
-                GemmOp {
-                    m: total_tokens,
-                    n: h,
-                    k: qd,
-                    a: d_attn_out,
-                    b: w_o,
-                    c: d_proj_out,
-                    dtype,
-                },
-            )?;
-
-            self.kernels.rmsnorm(
-                self.rt.compute_stream,
-                dtype,
-                d_hidden,
-                w_fn,
-                d_norm_x,
-                d_proj_out,
-                d_hidden,
-                total_tokens as u32,
-                h as u32,
-                eps,
-            )?;
-
-            self.gemm.matmul_nt(
-                self.rt.compute_stream,
-                GemmOp {
-                    m: total_tokens,
-                    n: 2 * inter,
-                    k: h,
-                    a: d_norm_x,
-                    b: w_gu,
-                    c: d_gate_up,
-                    dtype,
-                },
-            )?;
-
-            self.kernels.swiglu(
-                self.rt.compute_stream,
-                dtype,
-                d_gate_up,
-                d_swiglu,
-                total_tokens as u32,
-                inter as u32,
-            )?;
-
-            self.gemm.matmul_nt(
-                self.rt.compute_stream,
-                GemmOp {
-                    m: total_tokens,
-                    n: h,
-                    k: inter,
-                    a: d_swiglu,
-                    b: w_down,
-                    c: d_proj_out,
-                    dtype,
-                },
-            )?;
-
-            exec.comp_done_ev[cur].record(self.rt.compute_stream)?;
+            let mut out_host = vec![0.0f32; num_seqs * out_floats];
+            self.rt.copy_dtoh_sync(&mut out_host, d_out)?;
+            if w_slots.is_some() {
+                self.rt.blocking_sync_copy()?;
+            }
+            Ok(out_host)
+        })();
+        if run_res.is_err() {
+            let _ = self.rt.blocking_sync_compute();
+            let _ = self.rt.blocking_sync_copy();
         }
-
-        let final_res = if num_layers > 0 { d_proj_out } else { 0 };
-        if is_rerank {
-            self.kernels.last_token_rerank(
-                self.rt.compute_stream,
-                dtype,
-                d_hidden,
-                final_res,
-                d_out_norm,
-                d_cls,
-                d_seq_offsets,
-                d_out,
-                num_seqs as u32,
-                h as u32,
-                eps,
-            )?;
-        } else {
-            self.kernels.last_token_l2norm(
-                self.rt.compute_stream,
-                dtype,
-                d_hidden,
-                final_res,
-                d_out_norm,
-                d_seq_offsets,
-                d_out,
-                num_seqs as u32,
-                h as u32,
-                eps,
-                do_l2_norm,
-            )?;
-        }
-
-        self.rt.blocking_sync_compute()?;
-        self.rt.blocking_sync_copy()?;
-
-        let mut out_host = vec![0.0f32; num_seqs * out_floats];
-        self.rt.copy_dtoh_sync(&mut out_host, d_out)?;
         drop(exec);
-        Ok(out_host)
+        run_res
     }
 
     pub(crate) fn run_batched_standalone(
@@ -2604,7 +2860,7 @@ impl AuxQwen3HostWeights {
         let max_single = clamped.iter().map(|s| s.len()).max().unwrap_or(1);
         let mut token_cap = MAX_AUX_MICROBATCH_TOKENS;
         while token_cap > 64
-            && self.slab_bytes_for_batch(token_cap, clamped.len().min(token_cap), out_floats)
+            && self.slab_bytes_for_batch(token_cap, clamped.len().min(token_cap), out_floats, false)
                 > usable_vram
         {
             token_cap /= 2;
@@ -2618,7 +2874,7 @@ impl AuxQwen3HostWeights {
             .max()
             .unwrap_or(1);
         let peak_seqs = chunks.iter().map(|c| c.len()).max().unwrap_or(1);
-        let slab_bytes = self.slab_bytes_for_batch(peak_tokens, peak_seqs, out_floats);
+        let slab_bytes = self.slab_bytes_for_batch(peak_tokens, peak_seqs, out_floats, false);
 
         let t_borrow = Instant::now();
         let slab = GpuBuffer::alloc(&self.rt, slab_bytes)?;
@@ -2634,6 +2890,7 @@ impl AuxQwen3HostWeights {
                     chunk,
                     is_rerank,
                     do_l2_norm,
+                    None,
                 )?;
                 all_out.extend_from_slice(&part);
             }
@@ -2683,31 +2940,64 @@ impl AuxQwen3HostWeights {
 
         let slab_bytes = broker.slab_bytes().max(1);
         let max_single = clamped.iter().map(|s| s.len()).max().unwrap_or(1);
-        let mut token_cap = MAX_AUX_MICROBATCH_TOKENS;
-        while token_cap > 64
-            && self.slab_bytes_for_batch(token_cap, clamped.len().min(token_cap), out_floats)
-                > slab_bytes
-        {
-            token_cap /= 2;
-        }
-        token_cap = token_cap.max(max_single);
-
-        let chunks = partition_microbatches(&clamped, token_cap);
-        let peak_tokens = chunks
-            .iter()
-            .map(|c| c.iter().map(|s| s.len()).sum::<usize>())
-            .max()
-            .unwrap_or(1);
-        let peak_seqs = chunks.iter().map(|c| c.len()).max().unwrap_or(1);
-        let needed_bytes = self.slab_bytes_for_batch(peak_tokens, peak_seqs, out_floats);
-        let n_slabs = needed_bytes.div_ceil(slab_bytes).max(1);
 
         let t_borrow = Instant::now();
         self.rt.bind_current_thread()?;
+        let mut cache_guard = self.vram_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache_guard.is_none() {
+            self.try_populate_vram_cache(broker, &mut cache_guard);
+        }
+
+        let plan_chunks = |weights_resident: bool| -> (Vec<Vec<&[u32]>>, usize) {
+            let mut token_cap = MAX_AUX_MICROBATCH_TOKENS;
+            while token_cap > 64
+                && self.slab_bytes_for_batch(
+                    token_cap,
+                    clamped.len().min(token_cap),
+                    out_floats,
+                    weights_resident,
+                ) > slab_bytes
+            {
+                token_cap /= 2;
+            }
+            token_cap = token_cap.max(max_single);
+            let chunks = partition_microbatches(&clamped, token_cap);
+            let peak_tokens = chunks
+                .iter()
+                .map(|c| c.iter().map(|s| s.len()).sum::<usize>())
+                .max()
+                .unwrap_or(1);
+            let peak_seqs = chunks.iter().map(|c| c.len()).max().unwrap_or(1);
+            let needed_bytes =
+                self.slab_bytes_for_batch(peak_tokens, peak_seqs, out_floats, weights_resident);
+            let n_slabs = needed_bytes.div_ceil(slab_bytes).max(1);
+            (chunks, n_slabs)
+        };
+
+        let (mut chunks, mut n_slabs) = plan_chunks(cache_guard.is_some());
         let pre_free = broker.snapshot().free_physical_slabs;
         let lease = match broker.borrow_transient(n_slabs) {
             Ok(l) => l,
+            Err(CudaError::OutOfArena) if cache_guard.is_some() => {
+                let _ = cache_guard.take();
+                let post_evict_free = broker.snapshot().free_physical_slabs;
+                if post_evict_free > pre_free {
+                    let _ = broker.reclaim_free_slabs(post_evict_free - pre_free);
+                }
+                let (next_chunks, next_slabs) = plan_chunks(false);
+                chunks = next_chunks;
+                n_slabs = next_slabs;
+                match broker.borrow_transient(n_slabs) {
+                    Ok(l) => l,
+                    Err(CudaError::OutOfArena) => {
+                        drop(cache_guard);
+                        return self.run_batched_standalone(sequences, is_rerank, do_l2_norm);
+                    }
+                    Err(e) => return Err(ModelError::Cuda(e)),
+                }
+            }
             Err(CudaError::OutOfArena) => {
+                drop(cache_guard);
                 return self.run_batched_standalone(sequences, is_rerank, do_l2_norm);
             }
             Err(e) => return Err(ModelError::Cuda(e)),
@@ -2725,6 +3015,7 @@ impl AuxQwen3HostWeights {
                     chunk,
                     is_rerank,
                     do_l2_norm,
+                    cache_guard.as_ref(),
                 )?;
                 all_out.extend_from_slice(&part);
             }
@@ -2736,6 +3027,7 @@ impl AuxQwen3HostWeights {
             let _ = self.rt.blocking_sync_copy();
         }
         drop(lease);
+        drop(cache_guard);
         let post_free = broker.snapshot().free_physical_slabs;
         if post_free > pre_free {
             let _ = broker.reclaim_free_slabs(post_free - pre_free);
@@ -2785,7 +3077,7 @@ impl AuxQwen3HostWeights {
         let max_avail_bytes = avail_sbs * SUPERBLOCK_BYTES;
         let mut token_cap = MAX_AUX_MICROBATCH_TOKENS;
         while token_cap > 64
-            && self.slab_bytes_for_batch(token_cap, clamped.len().min(token_cap), out_floats)
+            && self.slab_bytes_for_batch(token_cap, clamped.len().min(token_cap), out_floats, false)
                 > max_avail_bytes
         {
             token_cap /= 2;
@@ -2800,7 +3092,7 @@ impl AuxQwen3HostWeights {
             .max()
             .unwrap_or(1);
         let peak_seqs = chunks.iter().map(|c| c.len()).max().unwrap_or(1);
-        let needed_bytes = self.slab_bytes_for_batch(peak_tokens, peak_seqs, out_floats);
+        let needed_bytes = self.slab_bytes_for_batch(peak_tokens, peak_seqs, out_floats, false);
         let needed_sbs = needed_bytes.div_ceil(SUPERBLOCK_BYTES).max(1);
 
         let t_borrow = Instant::now();
@@ -2831,6 +3123,7 @@ impl AuxQwen3HostWeights {
                     chunk,
                     is_rerank,
                     do_l2_norm,
+                    None,
                 )?;
                 all_out.extend_from_slice(&part);
             }
@@ -2924,6 +3217,22 @@ impl EmbedderModel {
 
     pub fn pinned_host_bytes(&self) -> usize {
         self.backbone.pinned_host_bytes
+    }
+
+    pub fn evict_vram_cache(&self) -> usize {
+        self.backbone.evict_vram_cache()
+    }
+
+    pub fn is_vram_cached(&self) -> bool {
+        self.backbone.is_vram_cached()
+    }
+
+    pub fn vram_cache_bytes(&self) -> usize {
+        self.backbone.vram_cache_bytes()
+    }
+
+    pub fn layer_h2d_copy_count(&self) -> u64 {
+        self.backbone.layer_h2d_copy_count()
     }
 
     pub fn verify_zero_local_spills(&self) -> Result<Vec<(&'static str, i32)>, CudaError> {

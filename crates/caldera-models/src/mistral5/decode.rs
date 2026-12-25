@@ -29,6 +29,22 @@ impl FullLogitsMode<'_> {
     }
 }
 
+pub(super) fn sdsa_kv_bucket(kv_len: usize, min_kv_bucket: usize, max_ctx: usize) -> usize {
+    if kv_len <= min_kv_bucket {
+        min_kv_bucket
+    } else {
+        let padded = kv_len.saturating_add(512);
+        if padded <= 16_384 {
+            padded.div_ceil(2048) * 2048
+        } else if padded <= 65_536 {
+            padded.next_power_of_two()
+        } else {
+            padded.div_ceil(65_536) * 65_536
+        }
+        .min(max_ctx)
+    }
+}
+
 impl Mistral5Model {
     pub fn set_seq_last_h_final(
         &mut self,
@@ -353,16 +369,7 @@ impl Mistral5Model {
 
         let max_ctx = self.m5_config.context_length.max(256);
         let min_kv_bucket = self.m5_config.idx_top_k.min(max_ctx).max(256);
-        let kv_bucket = if max_kv_len <= min_kv_bucket {
-            min_kv_bucket
-        } else if max_kv_len.saturating_add(512) <= 16384 {
-            (max_kv_len.saturating_add(512).div_ceil(2048) * 2048).min(max_ctx)
-        } else {
-            max_kv_len
-                .saturating_add(512)
-                .next_power_of_two()
-                .min(max_ctx)
-        };
+        let kv_bucket = sdsa_kv_bucket(max_kv_len, min_kv_bucket, max_ctx);
         self.phase_profile.decode_setup_ns += t_setup.elapsed().as_nanos() as u64;
 
         let mut captured_layers: Vec<CapturedLayerOutput> = Vec::new();

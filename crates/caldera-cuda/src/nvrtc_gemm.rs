@@ -978,6 +978,12 @@ __device__ __forceinline__ u16 f32_to_bf16(float x) {
     return out;
 }
 
+__device__ __forceinline__ u32 f32x2_to_bf16x2(float lo, float hi) {
+    u32 out;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(out) : "f"(hi), "f"(lo));
+    return out;
+}
+
 __device__ __forceinline__ float f16_to_f32(u16 x) {
     float out;
     asm("cvt.f32.f16 %0, %1;" : "=f"(out) : "h"(x));
@@ -987,6 +993,12 @@ __device__ __forceinline__ float f16_to_f32(u16 x) {
 __device__ __forceinline__ u16 f32_to_f16(float x) {
     u16 out;
     asm("cvt.rn.f16.f32 %0, %1;" : "=h"(out) : "f"(x));
+    return out;
+}
+
+__device__ __forceinline__ u32 f32x2_to_f16x2(float lo, float hi) {
+    u32 out;
+    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(out) : "f"(hi), "f"(lo));
     return out;
 }
 
@@ -1009,6 +1021,24 @@ __device__ __forceinline__ u8 f32_to_fp8_e4m3(float x) {
 __device__ __forceinline__ void ldmatrix_x4(u32& r0, u32& r1, u32& r2, u32& r3, u32 addr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+}
+
+__device__ __forceinline__ void cp_async16_cg(void* dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_u32(dst)), "l"(src));
+}
+
+__device__ __forceinline__ void cp_async16_zfill(void* dst, const void* src, i32 src_bytes) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(smem_u32(dst)), "l"(src), "r"(src_bytes));
+}
+
+__device__ __forceinline__ void cp_commit() {
+    asm volatile("cp.async.commit_group;\n" ::);
+}
+
+template <int N>
+__device__ __forceinline__ void cp_wait() {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
 }
 
 __device__ __forceinline__ void mma_bf16_16816(
@@ -1064,6 +1094,22 @@ __device__ __forceinline__ void write_elem_d(void* d_ptr, u64 idx, float val, u3
     }
 }
 
+__device__ __forceinline__ void write_pair_d(
+    void* d_ptr, u64 idx, float v0, float v1, u32 d_dtype, float d_sc
+) {
+    if (d_dtype == 0u) {
+        *(float2*)((float*)d_ptr + idx) = make_float2(v0, v1);
+    } else if (d_dtype == 1u) {
+        *(u32*)((u16*)d_ptr + idx) = f32x2_to_bf16x2(v0, v1);
+    } else if (d_dtype == 2u) {
+        *(u32*)((u16*)d_ptr + idx) = f32x2_to_f16x2(v0, v1);
+    } else {
+        u8* p = (u8*)d_ptr + idx;
+        p[0] = f32_to_fp8_e4m3(v0 * d_sc);
+        p[1] = f32_to_fp8_e4m3(v1 * d_sc);
+    }
+}
+
 __device__ __forceinline__ void tile_swizzle(
     u32 lin, u32 m_tiles, u32 n_tiles, u32& tm, u32& tn
 ) {
@@ -1075,6 +1121,47 @@ __device__ __forceinline__ void tile_swizzle(
     u32 in = lin - grp * grp_span;
     tm = m0 + (in % gm);
     tn = in / gm;
+}
+
+__device__ __forceinline__ void sm89_cp_load_hmma64(
+    u8* sA_base,
+    u8* sB_base,
+    const u16* A,
+    const u16* B,
+    u32 M,
+    u32 N,
+    u32 K,
+    u32 m0,
+    u32 n0,
+    u32 tid,
+    u32 st,
+    u32 kt
+) {
+    u8* sA = sA_base + st * (64u * 32u * 2u);
+    u8* sB = sB_base + st * (64u * 32u * 2u);
+    u32 k0 = kt * 32u;
+#pragma unroll
+    for (u32 step = 0u; step < 2u; ++step) {
+        u32 idx = tid + step * 128u;
+        u32 r = idx >> 2;
+        u32 seg = idx & 3u;
+        u32 gm = m0 + r;
+        u32 gn = n0 + r;
+        u32 gk = k0 + (seg << 3);
+        u8* da = sA + sw64_byte(r, seg << 4);
+        u8* db = sB + sw64_byte(r, seg << 4);
+        if (gm < M && gk < K) {
+            cp_async16_cg(da, A + (u64)gm * K + gk);
+        } else {
+            cp_async16_zfill(da, A, 0);
+        }
+        if (gn < N && gk < K) {
+            cp_async16_cg(db, B + (u64)gn * K + gk);
+        } else {
+            cp_async16_zfill(db, B, 0);
+        }
+    }
+    cp_commit();
 }
 
 template <bool IS_BF16, bool FAST_NT>
@@ -1091,9 +1178,8 @@ __device__ __forceinline__ void sm89_hmma_64_core(
     constexpr u32 BM = 64u;
     constexpr u32 BN = 64u;
     constexpr u32 BK = 32u;
-    __shared__ __align__(128) u8 smem[BM * BK * 2u + BN * BK * 2u];
-    u8* sA = smem;
-    u8* sB = smem + BM * BK * 2u;
+    constexpr u32 NS = FAST_NT ? 3u : 1u;
+    __shared__ __align__(128) u8 smem[NS * (BM * BK * 2u + BN * BK * 2u)];
 
     u32 m_tiles = (M + BM - 1u) / BM;
     u32 n_tiles = (N + BN - 1u) / BN;
@@ -1121,27 +1207,62 @@ __device__ __forceinline__ void sm89_hmma_64_core(
             for (int l = 0; l < 4; ++l) acc[i][j][l] = 0.0f;
 
     u32 nkt = (K + BK - 1u) / BK;
-    for (u32 kt = 0u; kt < nkt; ++kt) {
-        u32 k0 = kt * BK;
-        if constexpr (FAST_NT) {
-#pragma unroll
-            for (u32 step = 0u; step < 2u; ++step) {
-                u32 idx = tid + step * 128u;
-                u32 r = idx >> 2;
-                u32 seg = idx & 3u;
-                u32 gm = m0 + r;
-                u32 gn = n0 + r;
-                u32 gk = k0 + (seg << 3);
-                u8* da = sA + sw64_byte(r, seg << 4);
-                u8* db = sB + sw64_byte(r, seg << 4);
-                *(uint4*)da = (gm < M && gk < K)
-                    ? *(const uint4*)(A + (u64)gm * K + gk)
-                    : make_uint4(0u, 0u, 0u, 0u);
-                *(uint4*)db = (gn < N && gk < K)
-                    ? *(const uint4*)(B + (u64)gn * K + gk)
-                    : make_uint4(0u, 0u, 0u, 0u);
+    if constexpr (FAST_NT) {
+        u8* sA_base = smem;
+        u8* sB_base = smem + NS * BM * BK * 2u;
+        if (nkt > 0u) sm89_cp_load_hmma64(sA_base, sB_base, A, B, M, N, K, m0, n0, tid, 0u, 0u);
+        if (nkt > 1u) sm89_cp_load_hmma64(sA_base, sB_base, A, B, M, N, K, m0, n0, tid, 1u, 1u);
+
+        for (u32 kt = 0u; kt < nkt; ++kt) {
+            u32 st = kt % NS;
+            if (kt + 1u < nkt) {
+                cp_wait<1>();
+            } else {
+                cp_wait<0>();
             }
-        } else {
+            __syncthreads();
+            if (kt + 2u < nkt) {
+                sm89_cp_load_hmma64(sA_base, sB_base, A, B, M, N, K, m0, n0, tid, (kt + 2u) % NS, kt + 2u);
+            }
+
+            const u8* sA = sA_base + st * (BM * BK * 2u);
+            const u8* sB = sB_base + st * (BN * BK * 2u);
+#pragma unroll
+            for (u32 ks = 0u; ks < 2u; ++ks) {
+                u32 kb = ks << 5;
+                u32 af[2][4];
+                u32 bf[4][2];
+#pragma unroll
+                for (u32 mi = 0u; mi < 2u; ++mi) {
+                    u32 rr = wm * 32u + mi * 16u + a_row_off;
+                    ldmatrix_x4(af[mi][0], af[mi][1], af[mi][2], af[mi][3],
+                                smem_u32(sA + sw64_byte(rr, kb + a_col_byte)));
+                }
+#pragma unroll
+                for (u32 ni2 = 0u; ni2 < 2u; ++ni2) {
+                    u32 rr = wn * 32u + ni2 * 16u + a_row_off;
+                    ldmatrix_x4(bf[ni2 * 2u][0], bf[ni2 * 2u + 1u][0],
+                                bf[ni2 * 2u][1], bf[ni2 * 2u + 1u][1],
+                                smem_u32(sB + sw64_byte(rr, kb + a_col_byte)));
+                }
+#pragma unroll
+                for (u32 mi = 0u; mi < 2u; ++mi) {
+#pragma unroll
+                    for (u32 ni = 0u; ni < 4u; ++ni) {
+                        if constexpr (IS_BF16) {
+                            mma_bf16_16816(acc[mi][ni], af[mi], bf[ni][0], bf[ni][1]);
+                        } else {
+                            mma_f16_16816(acc[mi][ni], af[mi], bf[ni][0], bf[ni][1]);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        u8* sA = smem;
+        u8* sB = smem + BM * BK * 2u;
+        for (u32 kt = 0u; kt < nkt; ++kt) {
+            u32 k0 = kt * BK;
 #pragma unroll 4
             for (u32 step = 0u; step < 16u; ++step) {
                 u32 idx = tid + step * 128u;
@@ -1155,40 +1276,40 @@ __device__ __forceinline__ void sm89_hmma_64_core(
                 *(u16*)(sA + sw64_byte(r, kc << 1)) = va;
                 *(u16*)(sB + sw64_byte(r, kc << 1)) = vb;
             }
-        }
-        __syncthreads();
+            __syncthreads();
 
 #pragma unroll
-        for (u32 ks = 0u; ks < 2u; ++ks) {
-            u32 kb = ks << 5;
-            u32 af[2][4];
-            u32 bf[4][2];
+            for (u32 ks = 0u; ks < 2u; ++ks) {
+                u32 kb = ks << 5;
+                u32 af[2][4];
+                u32 bf[4][2];
 #pragma unroll
-            for (u32 mi = 0u; mi < 2u; ++mi) {
-                u32 rr = wm * 32u + mi * 16u + a_row_off;
-                ldmatrix_x4(af[mi][0], af[mi][1], af[mi][2], af[mi][3],
-                            smem_u32(sA + sw64_byte(rr, kb + a_col_byte)));
-            }
+                for (u32 mi = 0u; mi < 2u; ++mi) {
+                    u32 rr = wm * 32u + mi * 16u + a_row_off;
+                    ldmatrix_x4(af[mi][0], af[mi][1], af[mi][2], af[mi][3],
+                                smem_u32(sA + sw64_byte(rr, kb + a_col_byte)));
+                }
 #pragma unroll
-            for (u32 ni2 = 0u; ni2 < 2u; ++ni2) {
-                u32 rr = wn * 32u + ni2 * 16u + a_row_off;
-                ldmatrix_x4(bf[ni2 * 2u][0], bf[ni2 * 2u + 1u][0],
-                            bf[ni2 * 2u][1], bf[ni2 * 2u + 1u][1],
-                            smem_u32(sB + sw64_byte(rr, kb + a_col_byte)));
-            }
+                for (u32 ni2 = 0u; ni2 < 2u; ++ni2) {
+                    u32 rr = wn * 32u + ni2 * 16u + a_row_off;
+                    ldmatrix_x4(bf[ni2 * 2u][0], bf[ni2 * 2u + 1u][0],
+                                bf[ni2 * 2u][1], bf[ni2 * 2u + 1u][1],
+                                smem_u32(sB + sw64_byte(rr, kb + a_col_byte)));
+                }
 #pragma unroll
-            for (u32 mi = 0u; mi < 2u; ++mi) {
+                for (u32 mi = 0u; mi < 2u; ++mi) {
 #pragma unroll
-                for (u32 ni = 0u; ni < 4u; ++ni) {
-                    if constexpr (IS_BF16) {
-                        mma_bf16_16816(acc[mi][ni], af[mi], bf[ni][0], bf[ni][1]);
-                    } else {
-                        mma_f16_16816(acc[mi][ni], af[mi], bf[ni][0], bf[ni][1]);
+                    for (u32 ni = 0u; ni < 4u; ++ni) {
+                        if constexpr (IS_BF16) {
+                            mma_bf16_16816(acc[mi][ni], af[mi], bf[ni][0], bf[ni][1]);
+                        } else {
+                            mma_f16_16816(acc[mi][ni], af[mi], bf[ni][0], bf[ni][1]);
+                        }
                     }
                 }
             }
+            __syncthreads();
         }
-        __syncthreads();
     }
 
     u32 g = lane >> 2;
@@ -1276,6 +1397,47 @@ extern "C" __global__ __launch_bounds__(128, 2) void nvrtc_gemm_f16_gen(
     sm89_hmma_64_core<false, false>(A, B, C, D, M, N, K, c_dtype, d_dtype, trans_a, trans_b, alpha, beta);
 }
 
+__device__ __forceinline__ void sm89_cp_load_fp8_64(
+    u8* sA_base,
+    u8* sB_base,
+    const u8* A,
+    const u8* B,
+    u32 M,
+    u32 N,
+    u32 K,
+    u32 m0,
+    u32 n0,
+    u32 tid,
+    u32 st,
+    u32 kt
+) {
+    u8* sA = sA_base + st * (64u * 64u);
+    u8* sB = sB_base + st * (64u * 64u);
+    u32 k0 = kt * 64u;
+#pragma unroll
+    for (u32 step = 0u; step < 2u; ++step) {
+        u32 idx = tid + step * 128u;
+        u32 r = idx >> 2;
+        u32 seg = idx & 3u;
+        u32 gm = m0 + r;
+        u32 gn = n0 + r;
+        u32 gk = k0 + (seg << 4);
+        u8* da = sA + sw64_byte(r, seg << 4);
+        u8* db = sB + sw64_byte(r, seg << 4);
+        if (gm < M && gk < K) {
+            cp_async16_cg(da, A + (u64)gm * K + gk);
+        } else {
+            cp_async16_zfill(da, A, 0);
+        }
+        if (gn < N && gk < K) {
+            cp_async16_cg(db, B + (u64)gn * K + gk);
+        } else {
+            cp_async16_zfill(db, B, 0);
+        }
+    }
+    cp_commit();
+}
+
 template <bool FAST_NT>
 __device__ __forceinline__ void sm89_fp8_64_core(
     const u8* __restrict__ A,
@@ -1293,9 +1455,8 @@ __device__ __forceinline__ void sm89_fp8_64_core(
     constexpr u32 BM = 64u;
     constexpr u32 BN = 64u;
     constexpr u32 BK = 64u;
-    __shared__ __align__(128) u8 smem[BM * BK + BN * BK];
-    u8* sA = smem;
-    u8* sB = smem + BM * BK;
+    constexpr u32 NS = FAST_NT ? 3u : 1u;
+    __shared__ __align__(128) u8 smem[NS * (BM * BK + BN * BK)];
 
     u32 m_tiles = (M + BM - 1u) / BM;
     u32 n_tiles = (N + BN - 1u) / BN;
@@ -1323,27 +1484,58 @@ __device__ __forceinline__ void sm89_fp8_64_core(
             for (int l = 0; l < 4; ++l) acc[i][j][l] = 0.0f;
 
     u32 nkt = (K + BK - 1u) / BK;
-    for (u32 kt = 0u; kt < nkt; ++kt) {
-        u32 k0 = kt * BK;
-        if constexpr (FAST_NT) {
-#pragma unroll
-            for (u32 step = 0u; step < 2u; ++step) {
-                u32 idx = tid + step * 128u;
-                u32 r = idx >> 2;
-                u32 seg = idx & 3u;
-                u32 gm = m0 + r;
-                u32 gn = n0 + r;
-                u32 gk = k0 + (seg << 4);
-                u8* da = sA + sw64_byte(r, seg << 4);
-                u8* db = sB + sw64_byte(r, seg << 4);
-                *(uint4*)da = (gm < M && gk < K)
-                    ? *(const uint4*)(A + (u64)gm * K + gk)
-                    : make_uint4(0u, 0u, 0u, 0u);
-                *(uint4*)db = (gn < N && gk < K)
-                    ? *(const uint4*)(B + (u64)gn * K + gk)
-                    : make_uint4(0u, 0u, 0u, 0u);
+    if constexpr (FAST_NT) {
+        u8* sA_base = smem;
+        u8* sB_base = smem + NS * BM * BK;
+        if (nkt > 0u) sm89_cp_load_fp8_64(sA_base, sB_base, A, B, M, N, K, m0, n0, tid, 0u, 0u);
+        if (nkt > 1u) sm89_cp_load_fp8_64(sA_base, sB_base, A, B, M, N, K, m0, n0, tid, 1u, 1u);
+
+        for (u32 kt = 0u; kt < nkt; ++kt) {
+            u32 st = kt % NS;
+            if (kt + 1u < nkt) {
+                cp_wait<1>();
+            } else {
+                cp_wait<0>();
             }
-        } else {
+            __syncthreads();
+            if (kt + 2u < nkt) {
+                sm89_cp_load_fp8_64(sA_base, sB_base, A, B, M, N, K, m0, n0, tid, (kt + 2u) % NS, kt + 2u);
+            }
+
+            const u8* sA = sA_base + st * (BM * BK);
+            const u8* sB = sB_base + st * (BN * BK);
+#pragma unroll
+            for (u32 ks = 0u; ks < 2u; ++ks) {
+                u32 kb = ks << 5;
+                u32 af[2][4];
+                u32 bf[4][2];
+#pragma unroll
+                for (u32 mi = 0u; mi < 2u; ++mi) {
+                    u32 rr = wm * 32u + mi * 16u + a_row_off;
+                    ldmatrix_x4(af[mi][0], af[mi][1], af[mi][2], af[mi][3],
+                                smem_u32(sA + sw64_byte(rr, kb + a_col_byte)));
+                }
+#pragma unroll
+                for (u32 ni2 = 0u; ni2 < 2u; ++ni2) {
+                    u32 rr = wn * 32u + ni2 * 16u + a_row_off;
+                    ldmatrix_x4(bf[ni2 * 2u][0], bf[ni2 * 2u + 1u][0],
+                                bf[ni2 * 2u][1], bf[ni2 * 2u + 1u][1],
+                                smem_u32(sB + sw64_byte(rr, kb + a_col_byte)));
+                }
+#pragma unroll
+                for (u32 mi = 0u; mi < 2u; ++mi) {
+#pragma unroll
+                    for (u32 ni = 0u; ni < 4u; ++ni) {
+                        mma_fp8_16832(acc[mi][ni], af[mi], bf[ni][0], bf[ni][1]);
+                    }
+                }
+            }
+        }
+    } else {
+        u8* sA = smem;
+        u8* sB = smem + BM * BK;
+        for (u32 kt = 0u; kt < nkt; ++kt) {
+            u32 k0 = kt * BK;
 #pragma unroll 4
             for (u32 step = 0u; step < 32u; ++step) {
                 u32 idx = tid + step * 128u;
@@ -1357,36 +1549,36 @@ __device__ __forceinline__ void sm89_fp8_64_core(
                 sA[sw64_byte(r, kc)] = va;
                 sB[sw64_byte(r, kc)] = vb;
             }
-        }
-        __syncthreads();
+            __syncthreads();
 
 #pragma unroll
-        for (u32 ks = 0u; ks < 2u; ++ks) {
-            u32 kb = ks << 5;
-            u32 af[2][4];
-            u32 bf[4][2];
+            for (u32 ks = 0u; ks < 2u; ++ks) {
+                u32 kb = ks << 5;
+                u32 af[2][4];
+                u32 bf[4][2];
 #pragma unroll
-            for (u32 mi = 0u; mi < 2u; ++mi) {
-                u32 rr = wm * 32u + mi * 16u + a_row_off;
-                ldmatrix_x4(af[mi][0], af[mi][1], af[mi][2], af[mi][3],
-                            smem_u32(sA + sw64_byte(rr, kb + a_col_byte)));
-            }
+                for (u32 mi = 0u; mi < 2u; ++mi) {
+                    u32 rr = wm * 32u + mi * 16u + a_row_off;
+                    ldmatrix_x4(af[mi][0], af[mi][1], af[mi][2], af[mi][3],
+                                smem_u32(sA + sw64_byte(rr, kb + a_col_byte)));
+                }
 #pragma unroll
-            for (u32 ni2 = 0u; ni2 < 2u; ++ni2) {
-                u32 rr = wn * 32u + ni2 * 16u + a_row_off;
-                ldmatrix_x4(bf[ni2 * 2u][0], bf[ni2 * 2u + 1u][0],
-                            bf[ni2 * 2u][1], bf[ni2 * 2u + 1u][1],
-                            smem_u32(sB + sw64_byte(rr, kb + a_col_byte)));
-            }
+                for (u32 ni2 = 0u; ni2 < 2u; ++ni2) {
+                    u32 rr = wn * 32u + ni2 * 16u + a_row_off;
+                    ldmatrix_x4(bf[ni2 * 2u][0], bf[ni2 * 2u + 1u][0],
+                                bf[ni2 * 2u][1], bf[ni2 * 2u + 1u][1],
+                                smem_u32(sB + sw64_byte(rr, kb + a_col_byte)));
+                }
 #pragma unroll
-            for (u32 mi = 0u; mi < 2u; ++mi) {
+                for (u32 mi = 0u; mi < 2u; ++mi) {
 #pragma unroll
-                for (u32 ni = 0u; ni < 4u; ++ni) {
-                    mma_fp8_16832(acc[mi][ni], af[mi], bf[ni][0], bf[ni][1]);
+                    for (u32 ni = 0u; ni < 4u; ++ni) {
+                        mma_fp8_16832(acc[mi][ni], af[mi], bf[ni][0], bf[ni][1]);
+                    }
                 }
             }
+            __syncthreads();
         }
-        __syncthreads();
     }
 
     float sa = a_scale ? *a_scale : 1.0f;

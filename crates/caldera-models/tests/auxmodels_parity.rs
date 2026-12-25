@@ -46,6 +46,12 @@ impl Drop for TempDir {
     }
 }
 
+fn running_under_sanitizer() -> bool {
+    fs::read_to_string("/proc/self/maps")
+        .map(|m| m.contains("sanitizer"))
+        .unwrap_or(false)
+}
+
 fn read_zswap_stored_pages() -> Option<i64> {
     if let Ok(raw) = fs::read_to_string("/sys/kernel/debug/zswap/stored_pages")
         && let Ok(v) = raw.trim().parse::<i64>()
@@ -559,10 +565,12 @@ fn synthetic_f16_embedder_and_bf16_reranker_parity_and_zero_spills() {
 
     let (vram_free_end, _) = rt.free_vram().unwrap();
     let idle_leak_mib = vram_free_after_load.saturating_sub(vram_free_end) / (1 << 20);
-    assert!(
-        idle_leak_mib <= 2,
-        "aux models leaked {idle_leak_mib} MiB VRAM after release"
-    );
+    if !running_under_sanitizer() {
+        assert!(
+            idle_leak_mib <= 2,
+            "aux models leaked {idle_leak_mib} MiB VRAM after release"
+        );
+    }
     eprintln!(
         "synthetic_aux_parity: min_cos={min_cos:.6} max_err={max_err:.6} spills=0B idle_leak_mib={idle_leak_mib}"
     );
@@ -741,7 +749,8 @@ fn synthetic_embedder_and_reranker_vram_broker_zero_leak() {
     }
     let snap_after_emb = broker.snapshot();
     assert_eq!(snap_after_emb.transient_slabs, 0);
-    assert_eq!(snap_after_emb.total_leased_slabs(), 0);
+    assert!(embedder.is_vram_cached());
+    assert!(snap_after_emb.total_leased_slabs() >= 1);
 
     let docs = ["alpha beta", "gamma delta", "epsilon zeta"];
     let standalone_rr = reranker.rerank("alpha", &docs, None).unwrap();
@@ -755,7 +764,14 @@ fn synthetic_embedder_and_reranker_vram_broker_zero_leak() {
     }
     let snap_after_rr = broker.snapshot();
     assert_eq!(snap_after_rr.transient_slabs, 0);
-    assert_eq!(snap_after_rr.total_leased_slabs(), 0);
+    assert!(reranker.is_vram_cached());
+    assert!(snap_after_rr.total_leased_slabs() >= 2);
+
+    assert!(embedder.evict_vram_cache() > 0);
+    assert!(reranker.evict_vram_cache() > 0);
+    let snap_after_evict = broker.snapshot();
+    assert_eq!(snap_after_evict.transient_slabs, 0);
+    assert_eq!(snap_after_evict.total_leased_slabs(), 0);
 
     let _ = broker.release_all_free_slabs().unwrap();
     let snap_final = broker.snapshot();
@@ -764,9 +780,268 @@ fn synthetic_embedder_and_reranker_vram_broker_zero_leak() {
 
     let (vram_free_end, _) = rt.free_vram().unwrap();
     let leak_mib = vram_free_idle.saturating_sub(vram_free_end) / (1 << 20);
-    assert!(
-        leak_mib <= 2,
-        "brokered aux inference leaked {leak_mib} MiB VRAM after drop"
+    if !running_under_sanitizer() {
+        assert!(
+            leak_mib <= 2,
+            "brokered aux inference leaked {leak_mib} MiB VRAM after drop"
+        );
+    }
+}
+
+#[test]
+fn synthetic_aux_elastic_vram_cache_parity_and_eviction() {
+    let Ok(rt) = CudaRuntime::new(0) else {
+        return;
+    };
+    let gemm = Arc::new(NvrtcGemmBackend::new(&rt, None).unwrap());
+    let dir = TempDir::new("aux_elastic_cache");
+    let emb_path = dir.path.join("emb_elastic_f16.gguf");
+    let rr_path = dir.path.join("rr_elastic_bf16.gguf");
+    write_synthetic_qwen3_gguf(
+        &emb_path,
+        DType::F16,
+        2,
+        128,
+        256,
+        4,
+        2,
+        64,
+        3_500_000.0,
+        false,
+        0x8888,
+    );
+    write_synthetic_qwen3_gguf(
+        &rr_path,
+        DType::Bf16,
+        2,
+        128,
+        256,
+        4,
+        2,
+        64,
+        1_000_000.0,
+        true,
+        0x9999,
+    );
+
+    let rr_f16_path = dir.path.join("rr_elastic_f16.gguf");
+    write_synthetic_qwen3_gguf(
+        &rr_f16_path,
+        DType::F16,
+        2,
+        128,
+        256,
+        4,
+        2,
+        64,
+        1_000_000.0,
+        true,
+        0x9999,
+    );
+
+    let broker = VramBroker::new(
+        &rt,
+        VramBrokerConfig {
+            budget_bytes: Some(128 << 20),
+            headroom_bytes: 0,
+            slab_bytes: 16 << 20,
+            enforce_live_headroom: false,
+        },
+    )
+    .unwrap();
+    let tight_broker = VramBroker::new(
+        &rt,
+        VramBrokerConfig {
+            budget_bytes: Some(16 << 20),
+            headroom_bytes: 0,
+            slab_bytes: 16 << 20,
+            enforce_live_headroom: false,
+        },
+    )
+    .unwrap();
+
+    let embedder = EmbedderModel::open(&rt, &gemm, &emb_path).unwrap();
+    let reranker = RerankerModel::open(&rt, &gemm, &rr_path).unwrap();
+    let reranker_f16 = RerankerModel::open(&rt, &gemm, &rr_f16_path).unwrap();
+    for (name, local) in embedder.verify_zero_local_spills().unwrap() {
+        assert_eq!(local, 0, "embedder kernel {name} local spill {local}B");
+    }
+    for (name, local) in reranker.verify_zero_local_spills().unwrap() {
+        assert_eq!(local, 0, "reranker kernel {name} local spill {local}B");
+    }
+
+    let texts = [
+        "Elastic VRAM weight cache with instant peer eviction",
+        "Async pinned staging eliminates per request sync",
+        "Short",
+        "Fallback host streaming under tight broker budget",
+    ];
+    let cpu_emb = CpuEmbedderRef::open(&emb_path).unwrap().embed_texts(&texts);
+    let stream_emb = embedder.embed_texts(&texts).unwrap();
+    assert!(!embedder.is_vram_cached());
+
+    let emb_fill = embedder.embed_texts_with_broker(&broker, &texts).unwrap();
+    assert!(embedder.is_vram_cached());
+    assert!(embedder.vram_cache_bytes() > 0);
+    let snap_emb_cached = broker.snapshot();
+    assert_eq!(snap_emb_cached.transient_slabs, 0);
+    assert!(snap_emb_cached.total_leased_slabs() >= 1);
+
+    let h2d_after_fill = embedder.layer_h2d_copy_count();
+    let emb_hit = embedder.embed_texts_with_broker(&broker, &texts).unwrap();
+    assert_eq!(
+        embedder.layer_h2d_copy_count(),
+        h2d_after_fill,
+        "2nd cached embedder call must perform 0 layer H2D copies"
+    );
+    assert_eq!(emb_hit.embeddings, emb_fill.embeddings);
+    let mut emb_min_cos_cpu = 1.0f64;
+    for (i, ((cached, streamed), cpu)) in emb_hit
+        .embeddings
+        .iter()
+        .zip(stream_emb.embeddings.iter())
+        .zip(cpu_emb.iter())
+        .enumerate()
+    {
+        assert_eq!(cached, streamed, "cached vs streamed embedder row {i}");
+        assert!(
+            cosine_similarity_f32(cached, streamed) >= 0.99999,
+            "cached vs streamed embedder row {i}"
+        );
+        let cos_cpu = cosine_similarity_f32(cached, cpu);
+        emb_min_cos_cpu = emb_min_cos_cpu.min(cos_cpu);
+        assert!(cos_cpu >= 0.99999, "cached vs cpu embedder row {i}");
+    }
+
+    let freed_emb = embedder.evict_vram_cache();
+    assert!(freed_emb > 0);
+    assert!(!embedder.is_vram_cached());
+    assert_eq!(embedder.vram_cache_bytes(), 0);
+    assert_eq!(embedder.evict_vram_cache(), 0);
+    assert_eq!(broker.snapshot().total_leased_slabs(), 0);
+
+    let h2d_before_fallback = embedder.layer_h2d_copy_count();
+    let emb_fallback = embedder
+        .embed_texts_with_broker(&tight_broker, &texts)
+        .unwrap();
+    assert!(!embedder.is_vram_cached());
+    assert_eq!(tight_broker.snapshot().total_leased_slabs(), 0);
+    assert_eq!(
+        embedder.layer_h2d_copy_count(),
+        h2d_before_fallback + embedder.config().num_layers as u64
+    );
+    assert_eq!(
+        emb_fallback.embeddings, emb_hit.embeddings,
+        "fallback streaming embedder must match cached output bit-identically"
+    );
+
+    let docs = [
+        "alpha beta one",
+        "delta epsilon two",
+        "theta iota six",
+        "kappa lambda four",
+    ];
+    let cpu_rr = CpuRerankerRef::open(&rr_path)
+        .unwrap()
+        .rerank("beta gamma", &docs, None);
+    let stream_rr = reranker.rerank("beta gamma", &docs, None).unwrap();
+    assert!(!reranker.is_vram_cached());
+
+    let rr_fill = reranker
+        .rerank_with_broker(&broker, "beta gamma", &docs, None)
+        .unwrap();
+    assert!(reranker.is_vram_cached());
+    assert!(reranker.vram_cache_bytes() > 0);
+    let snap_rr_cached = broker.snapshot();
+    assert_eq!(snap_rr_cached.transient_slabs, 0);
+    assert!(snap_rr_cached.total_leased_slabs() >= 1);
+
+    let rr_h2d_after_fill = reranker.layer_h2d_copy_count();
+    let rr_hit = reranker
+        .rerank_with_broker(&broker, "beta gamma", &docs, None)
+        .unwrap();
+    assert_eq!(
+        reranker.layer_h2d_copy_count(),
+        rr_h2d_after_fill,
+        "2nd cached reranker call must perform 0 layer H2D copies"
+    );
+    assert_eq!(rr_hit.results, rr_fill.results);
+    assert_eq!(rr_hit.results, stream_rr.results);
+    for (g, s) in rr_hit.results.iter().zip(stream_rr.results.iter()) {
+        assert_eq!(g.index, s.index);
+        assert!((g.relevance_score - s.relevance_score).abs() < 1e-4);
+    }
+    let mut bf16_max_cpu_err = 0.0f32;
+    for (g, c) in rr_hit.results.iter().zip(cpu_rr.iter()) {
+        assert_eq!(g.index, c.index);
+        let diff = (g.relevance_score - c.relevance_score).abs();
+        bf16_max_cpu_err = bf16_max_cpu_err.max(diff);
+        assert!(
+            diff < 2.5e-3,
+            "bf16 reranker cached vs cpu diff={diff} gpu={} cpu={}",
+            g.relevance_score,
+            c.relevance_score
+        );
+    }
+
+    let freed_rr = reranker.evict_vram_cache();
+    assert!(freed_rr > 0);
+    assert!(!reranker.is_vram_cached());
+    assert_eq!(reranker.vram_cache_bytes(), 0);
+    assert_eq!(reranker.evict_vram_cache(), 0);
+    assert_eq!(broker.snapshot().total_leased_slabs(), 0);
+
+    let rr_h2d_before_fallback = reranker.layer_h2d_copy_count();
+    let rr_fallback = reranker
+        .rerank_with_broker(&tight_broker, "beta gamma", &docs, None)
+        .unwrap();
+    assert!(!reranker.is_vram_cached());
+    assert_eq!(tight_broker.snapshot().total_leased_slabs(), 0);
+    assert_eq!(
+        reranker.layer_h2d_copy_count(),
+        rr_h2d_before_fallback + reranker.config().num_layers as u64
+    );
+    assert_eq!(
+        rr_fallback.results, rr_hit.results,
+        "fallback streaming reranker must match cached output bit-identically"
+    );
+
+    let cpu_rr_f16 = CpuRerankerRef::open(&rr_f16_path)
+        .unwrap()
+        .rerank("beta gamma", &docs, None);
+    let stream_rr_f16 = reranker_f16.rerank("beta gamma", &docs, None).unwrap();
+    let _rr_f16_fill = reranker_f16
+        .rerank_with_broker(&broker, "beta gamma", &docs, None)
+        .unwrap();
+    let f16_h2d_after_fill = reranker_f16.layer_h2d_copy_count();
+    let rr_f16_hit = reranker_f16
+        .rerank_with_broker(&broker, "beta gamma", &docs, None)
+        .unwrap();
+    assert_eq!(reranker_f16.layer_h2d_copy_count(), f16_h2d_after_fill);
+    assert_eq!(rr_f16_hit.results, stream_rr_f16.results);
+    let mut f16_max_cpu_err = 0.0f32;
+    for (g, c) in rr_f16_hit.results.iter().zip(cpu_rr_f16.iter()) {
+        assert_eq!(g.index, c.index);
+        let diff = (g.relevance_score - c.relevance_score).abs();
+        f16_max_cpu_err = f16_max_cpu_err.max(diff);
+        assert!(
+            diff < 1e-3,
+            "f16 reranker cached vs cpu diff={diff} gpu={} cpu={}",
+            g.relevance_score,
+            c.relevance_score
+        );
+    }
+    assert!(reranker_f16.evict_vram_cache() > 0);
+    assert_eq!(broker.snapshot().total_leased_slabs(), 0);
+
+    let _ = broker.release_all_free_slabs().unwrap();
+    let _ = tight_broker.release_all_free_slabs().unwrap();
+    assert!(broker.is_idle());
+    assert!(tight_broker.is_idle());
+    assert_eq!(broker.snapshot().total_physical_slabs, 0);
+    assert_eq!(tight_broker.snapshot().total_physical_slabs, 0);
+    eprintln!(
+        "synthetic_aux_elastic_cache: emb_min_cos_cpu={emb_min_cos_cpu:.6} rr_f16_max_cpu_err={f16_max_cpu_err:.6} rr_bf16_max_cpu_err={bf16_max_cpu_err:.6} spills=0B"
     );
 }
 

@@ -5,12 +5,13 @@ use caldera_codec::{
     StreamingToolParser, ToolParserConfig, apply_mask_to_logits, unclosed_think_close_tag,
     validate_image_bytes,
 };
+use caldera_core::daemon::DaemonRuntimeHook;
 use caldera_core::{
     CalderaEngine, DaemonRuntime, DaemonRuntimeSnapshot, DebugTapSettings, EngineError,
     RequestPriority, SamplingParams, TokenStepDecision,
 };
 use caldera_cuda::{CudaRuntime, NvrtcGemmBackend, VramBroker};
-use caldera_hal::{DType, EvictionTier, log_warn, read_mem_snapshot};
+use caldera_hal::{DType, EvictionTier, VramAction, VramSnapshot, log_warn, read_mem_snapshot};
 use caldera_models::{
     AuxQwen3Config, CpuEmbedderModel, CpuRerankerModel, EmbedderModel, ModelError, RerankerModel,
     l2_normalize_f32,
@@ -28,7 +29,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
@@ -70,20 +71,83 @@ fn map_aux_engine_error(e: EngineError) -> ServerError {
     }
 }
 
+fn normalize_model_key(s: &str) -> String {
+    let raw_tail = s.trim().rsplit('/').next().unwrap_or("");
+    let tail = if raw_tail.len() >= 5
+        && raw_tail.as_bytes()[raw_tail.len() - 5..].eq_ignore_ascii_case(b".gguf")
+    {
+        &raw_tail[..raw_tail.len() - 5]
+    } else {
+        raw_tail
+    };
+    let mut out = String::with_capacity(tail.len());
+    let mut prev_dash = true;
+    for ch in tail.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+fn strip_quant_suffix(norm_key: &str) -> &str {
+    for suffix in [
+        "-f16", "-bf16", "-f32", "-q8-0", "-q4-k-m", "-q4-k", "-q5-k", "-q6-k",
+    ] {
+        if let Some(base) = norm_key.strip_suffix(suffix) {
+            return base;
+        }
+    }
+    norm_key
+}
+
+fn strip_duplicated_vendor_prefix(norm_key: &str) -> Option<&str> {
+    let (first, rest) = norm_key.split_once('-')?;
+    if !first.is_empty() && rest.starts_with(first) {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
 fn aux_model_matches(requested: &str, model_id: &str, path: &Path) -> bool {
     let req = requested.trim();
-    if req.is_empty() || req.eq_ignore_ascii_case(model_id) {
+    if req.is_empty() {
         return true;
     }
-    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-        if req.eq_ignore_ascii_case(stem) {
+    let norm_req = normalize_model_key(req);
+    if norm_req.is_empty() {
+        return false;
+    }
+    let base_req = strip_quant_suffix(&norm_req);
+    let matches_key = |cand: &str| !cand.is_empty() && (norm_req == cand || base_req == cand);
+    let norm_id = normalize_model_key(model_id);
+    if !norm_id.is_empty() {
+        let base_id = strip_quant_suffix(&norm_id);
+        if matches_key(&norm_id) || matches_key(base_id) {
             return true;
         }
-        let stem_lc = stem.to_ascii_lowercase();
-        for suffix in ["-f16", "-bf16", "-f32", "-q8_0", "-q4_k_m", "-q4_k"] {
-            if let Some(base) = stem_lc.strip_suffix(suffix)
-                && req.eq_ignore_ascii_case(base)
-            {
+        if let Some(trimmed) = strip_duplicated_vendor_prefix(&norm_id) {
+            let trimmed_base = strip_quant_suffix(trimmed);
+            if matches_key(trimmed) || matches_key(trimmed_base) {
+                return true;
+            }
+        }
+    }
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        let norm_stem = normalize_model_key(stem);
+        if !norm_stem.is_empty() {
+            let base_stem = strip_quant_suffix(&norm_stem);
+            if matches_key(&norm_stem) || matches_key(base_stem) {
                 return true;
             }
         }
@@ -166,6 +230,20 @@ impl AuxEmbedder {
             Self::Cpu(m) => m.host_ram_used_bytes(),
         }
     }
+
+    fn evict_vram_cache(&self) -> usize {
+        match self {
+            Self::Cuda(m) => m.evict_vram_cache(),
+            Self::Cpu(_) => 0,
+        }
+    }
+
+    fn vram_cache_bytes(&self) -> usize {
+        match self {
+            Self::Cuda(m) => m.vram_cache_bytes(),
+            Self::Cpu(_) => 0,
+        }
+    }
 }
 
 enum AuxReranker {
@@ -185,6 +263,20 @@ impl AuxReranker {
         match self {
             Self::Cuda(m) => m.pinned_host_bytes(),
             Self::Cpu(m) => m.host_ram_used_bytes(),
+        }
+    }
+
+    fn evict_vram_cache(&self) -> usize {
+        match self {
+            Self::Cuda(m) => m.evict_vram_cache(),
+            Self::Cpu(_) => 0,
+        }
+    }
+
+    fn vram_cache_bytes(&self) -> usize {
+        match self {
+            Self::Cuda(m) => m.vram_cache_bytes(),
+            Self::Cpu(_) => 0,
         }
     }
 }
@@ -210,15 +302,134 @@ struct AuxLoadedState {
     tracked_host_bytes: usize,
 }
 
+struct AuxDaemonHookImpl {
+    daemon: Arc<DaemonRuntime>,
+    state: Arc<Mutex<AuxLoadedState>>,
+    run_mu: Arc<Mutex<()>>,
+    in_flight: Arc<AtomicUsize>,
+    evict_pending: Arc<AtomicBool>,
+    evict_from_nvml: Arc<AtomicBool>,
+}
+
+fn record_aux_nvml_shrink(daemon: &DaemonRuntime, freed: usize) {
+    if freed == 0 {
+        return;
+    }
+    daemon
+        .nvml_shrunk_bytes()
+        .fetch_add(freed as u64, Ordering::AcqRel);
+    let mut cur = daemon.nvml_pending_shrink_bytes.load(Ordering::Acquire);
+    while let Err(next) = daemon.nvml_pending_shrink_bytes.compare_exchange_weak(
+        cur,
+        cur.saturating_sub(freed),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        cur = next;
+    }
+}
+
+impl AuxDaemonHookImpl {
+    fn evict_now(&self, reclaim_driver: bool) -> usize {
+        if self.in_flight.load(Ordering::Acquire) > 0 {
+            if reclaim_driver {
+                self.evict_from_nvml.store(true, Ordering::Release);
+            }
+            self.evict_pending.store(true, Ordering::Release);
+            return 0;
+        }
+        let Ok(_run) = self.run_mu.try_lock() else {
+            if reclaim_driver {
+                self.evict_from_nvml.store(true, Ordering::Release);
+            }
+            self.evict_pending.store(true, Ordering::Release);
+            return 0;
+        };
+        let Ok(st) = self.state.try_lock() else {
+            if reclaim_driver {
+                self.evict_from_nvml.store(true, Ordering::Release);
+            }
+            self.evict_pending.store(true, Ordering::Release);
+            return 0;
+        };
+        self.evict_pending.store(false, Ordering::Release);
+        self.evict_from_nvml.store(false, Ordering::Release);
+        let freed = st
+            .embedder
+            .as_ref()
+            .map_or(0, AuxEmbedder::evict_vram_cache)
+            .saturating_add(
+                st.reranker
+                    .as_ref()
+                    .map_or(0, AuxReranker::evict_vram_cache),
+            );
+        if freed > 0
+            && reclaim_driver
+            && let Ok(broker) = self.daemon.vram_broker()
+        {
+            let slab = broker.slab_bytes().max(1);
+            let _ = broker.reclaim_free_slabs(freed.div_ceil(slab));
+        }
+        freed
+    }
+}
+
+impl DaemonRuntimeHook for AuxDaemonHookImpl {
+    fn on_prepare_for_sleep(&self, going_to_sleep: bool) {
+        if going_to_sleep {
+            let _run = self.run_mu.lock().unwrap_or_else(|e| e.into_inner());
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref cuda) = st.cuda {
+                let _ = cuda.rt.bind_current_thread();
+                let _ = cuda.rt.blocking_sync_compute();
+                let _ = cuda.rt.blocking_sync_copy();
+            }
+            let freed = st
+                .embedder
+                .as_ref()
+                .map_or(0, AuxEmbedder::evict_vram_cache)
+                .saturating_add(
+                    st.reranker
+                        .as_ref()
+                        .map_or(0, AuxReranker::evict_vram_cache),
+                );
+            if freed > 0
+                && let Ok(broker) = self.daemon.vram_broker()
+            {
+                let slab = broker.slab_bytes().max(1);
+                let _ = broker.reclaim_free_slabs(freed.div_ceil(slab));
+            }
+        }
+    }
+
+    fn on_nvml_vram_action(&self, action: VramAction, _snap: VramSnapshot) {
+        if matches!(action, VramAction::Shrink { .. }) {
+            let freed = self.evict_now(true);
+            record_aux_nvml_shrink(&self.daemon, freed);
+        }
+    }
+
+    fn try_shrink_for_peer(&self, target_bytes: usize) -> usize {
+        if target_bytes == 0 {
+            return 0;
+        }
+        self.evict_now(false)
+    }
+}
+
 pub struct AuxModelsHost {
     embed_meta: Option<AuxModelMeta>,
     rerank_meta: Option<AuxModelMeta>,
-    state: Mutex<AuxLoadedState>,
+    state: Arc<Mutex<AuxLoadedState>>,
     daemon: Option<Arc<DaemonRuntime>>,
-    run_mu: Mutex<()>,
+    daemon_hook_id: Option<u64>,
+    _daemon_hook: Option<Arc<AuxDaemonHookImpl>>,
+    run_mu: Arc<Mutex<()>>,
     epoch: Instant,
     last_used_ms: AtomicU64,
-    in_flight: AtomicUsize,
+    in_flight: Arc<AtomicUsize>,
+    evict_pending: Arc<AtomicBool>,
+    evict_from_nvml: Arc<AtomicBool>,
     created: u64,
     device_name: String,
     device_cc: String,
@@ -238,7 +449,22 @@ impl<'a> AuxActivityGuard<'a> {
 impl Drop for AuxActivityGuard<'_> {
     fn drop(&mut self) {
         self.0.touch_activity();
-        self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
+        let prev = self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 && self.0.evict_pending.swap(false, Ordering::AcqRel) {
+            let from_nvml = self.0.evict_from_nvml.swap(false, Ordering::AcqRel);
+            let freed = self.0.evict_vram_cache();
+            if freed > 0
+                && let Some(ref daemon) = self.0.daemon
+            {
+                if let Ok(broker) = daemon.vram_broker() {
+                    let slab = broker.slab_bytes().max(1);
+                    let _ = broker.reclaim_free_slabs(freed.div_ceil(slab));
+                }
+                if from_nvml {
+                    record_aux_nvml_shrink(daemon, freed);
+                }
+            }
+        }
     }
 }
 
@@ -369,17 +595,21 @@ impl AuxModelsHost {
             return Ok(Self {
                 embed_meta,
                 rerank_meta,
-                state: Mutex::new(AuxLoadedState {
+                state: Arc::new(Mutex::new(AuxLoadedState {
                     reranker,
                     embedder,
                     cuda: None,
                     tracked_host_bytes: host_bytes,
-                }),
+                })),
                 daemon: Some(daemon),
-                run_mu: Mutex::new(()),
+                daemon_hook_id: None,
+                _daemon_hook: None,
+                run_mu: Arc::new(Mutex::new(())),
                 epoch: Instant::now(),
                 last_used_ms: AtomicU64::new(0),
-                in_flight: AtomicUsize::new(0),
+                in_flight: Arc::new(AtomicUsize::new(0)),
+                evict_pending: Arc::new(AtomicBool::new(false)),
+                evict_from_nvml: Arc::new(AtomicBool::new(false)),
                 created,
                 device_name: "CPU".to_string(),
                 device_cc: "cpu".to_string(),
@@ -443,29 +673,76 @@ impl AuxModelsHost {
                 .record_accounted_bytes(EvictionTier::AccountedPinned, pinned as isize);
         }
 
+        let state = Arc::new(Mutex::new(AuxLoadedState {
+            reranker,
+            embedder,
+            cuda: Some(AuxCudaState {
+                gemm,
+                vram_broker,
+                rt,
+            }),
+            tracked_host_bytes: pinned,
+        }));
+        let run_mu = Arc::new(Mutex::new(()));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let evict_pending = Arc::new(AtomicBool::new(false));
+        let evict_from_nvml = Arc::new(AtomicBool::new(false));
+        let hook = Arc::new(AuxDaemonHookImpl {
+            daemon: Arc::clone(&daemon),
+            state: Arc::clone(&state),
+            run_mu: Arc::clone(&run_mu),
+            in_flight: Arc::clone(&in_flight),
+            evict_pending: Arc::clone(&evict_pending),
+            evict_from_nvml: Arc::clone(&evict_from_nvml),
+        });
+        let daemon_hook_id =
+            daemon.register_runtime_hook(Arc::downgrade(&hook) as Weak<dyn DaemonRuntimeHook>);
+
         Ok(Self {
             embed_meta,
             rerank_meta,
-            state: Mutex::new(AuxLoadedState {
-                reranker,
-                embedder,
-                cuda: Some(AuxCudaState {
-                    gemm,
-                    vram_broker,
-                    rt,
-                }),
-                tracked_host_bytes: pinned,
-            }),
+            state,
             daemon: Some(daemon),
-            run_mu: Mutex::new(()),
+            daemon_hook_id: Some(daemon_hook_id),
+            _daemon_hook: Some(hook),
+            run_mu,
             epoch: Instant::now(),
             last_used_ms: AtomicU64::new(0),
-            in_flight: AtomicUsize::new(0),
+            in_flight,
+            evict_pending,
+            evict_from_nvml,
             created,
             device_name,
             device_cc,
             vram_total_mib,
         })
+    }
+
+    pub fn evict_vram_cache(&self) -> usize {
+        let _run = self.run_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.evict_pending.store(false, Ordering::Release);
+        self.evict_from_nvml.store(false, Ordering::Release);
+        st.embedder
+            .as_ref()
+            .map_or(0, AuxEmbedder::evict_vram_cache)
+            .saturating_add(
+                st.reranker
+                    .as_ref()
+                    .map_or(0, AuxReranker::evict_vram_cache),
+            )
+    }
+
+    pub fn vram_cache_bytes(&self) -> usize {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.embedder
+            .as_ref()
+            .map_or(0, AuxEmbedder::vram_cache_bytes)
+            .saturating_add(
+                st.reranker
+                    .as_ref()
+                    .map_or(0, AuxReranker::vram_cache_bytes),
+            )
     }
 
     pub fn has_gpu_handles(&self) -> bool {
@@ -507,6 +784,21 @@ impl AuxModelsHost {
             let _ = cuda.rt.bind_current_thread();
             let _ = cuda.rt.blocking_sync_compute();
             let _ = cuda.rt.blocking_sync_copy();
+        }
+        let evicted = st
+            .embedder
+            .as_ref()
+            .map_or(0, AuxEmbedder::evict_vram_cache)
+            .saturating_add(
+                st.reranker
+                    .as_ref()
+                    .map_or(0, AuxReranker::evict_vram_cache),
+            );
+        if evicted > 0
+            && let Some(ref cuda) = st.cuda
+        {
+            let slab = cuda.vram_broker.slab_bytes().max(1);
+            let _ = cuda.vram_broker.reclaim_free_slabs(evicted.div_ceil(slab));
         }
         if matches!(st.embedder, Some(AuxEmbedder::Cuda(_))) {
             st.embedder = None;
@@ -969,11 +1261,29 @@ impl AuxModelsHost {
 
 impl Drop for AuxModelsHost {
     fn drop(&mut self) {
+        if let (Some(daemon), Some(hook_id)) = (self.daemon.as_ref(), self.daemon_hook_id) {
+            daemon.unregister_runtime_hook(hook_id);
+        }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref cuda) = st.cuda {
             let _ = cuda.rt.bind_current_thread();
             let _ = cuda.rt.blocking_sync_compute();
             let _ = cuda.rt.blocking_sync_copy();
+        }
+        let evicted = st
+            .embedder
+            .as_ref()
+            .map_or(0, AuxEmbedder::evict_vram_cache)
+            .saturating_add(
+                st.reranker
+                    .as_ref()
+                    .map_or(0, AuxReranker::evict_vram_cache),
+            );
+        if evicted > 0
+            && let Some(ref cuda) = st.cuda
+        {
+            let slab = cuda.vram_broker.slab_bytes().max(1);
+            let _ = cuda.vram_broker.reclaim_free_slabs(evicted.div_ceil(slab));
         }
         st.embedder = None;
         st.reranker = None;
@@ -2651,6 +2961,87 @@ mod tests {
     }
 
     #[test]
+    fn aux_model_matches_normalized_hf_and_gguf_names() {
+        let emb_id = "Jina Embeddings v5 Text Small Retrieval";
+        let emb_path = Path::new("v5-small-retrieval-F16.gguf");
+        assert!(aux_model_matches(
+            "jinaai/jina-embeddings-v5-text-small-retrieval",
+            emb_id,
+            emb_path
+        ));
+        assert!(aux_model_matches("v5-small-retrieval", emb_id, emb_path));
+        assert!(aux_model_matches(
+            "v5-small-retrieval-F16",
+            emb_id,
+            emb_path
+        ));
+        assert!(aux_model_matches(
+            "Jina Embeddings v5 Text Small Retrieval",
+            emb_id,
+            emb_path
+        ));
+        assert!(aux_model_matches("", emb_id, emb_path));
+        assert!(aux_model_matches("   ", emb_id, emb_path));
+        assert!(!aux_model_matches(
+            "totally-different-model",
+            emb_id,
+            emb_path
+        ));
+        assert!(!aux_model_matches("---", emb_id, emb_path));
+        assert!(!aux_model_matches("org/", emb_id, emb_path));
+        assert!(!aux_model_matches("retrieval", emb_id, emb_path));
+        assert!(!aux_model_matches("f16", emb_id, emb_path));
+        assert!(!aux_model_matches("small-retrieval", emb_id, emb_path));
+        assert!(!aux_model_matches("bogus/retrieval", emb_id, emb_path));
+        assert!(!aux_model_matches("модель", emb_id, emb_path));
+        assert!(!aux_model_matches("ééé", emb_id, emb_path));
+
+        let rr_id = "Qwen Qwen3 Reranker 0.6B";
+        let rr_path = Path::new("Qwen3-Reranker-0.6B-BF16.gguf");
+        assert!(aux_model_matches(
+            "Qwen/Qwen3-Reranker-0.6B",
+            rr_id,
+            rr_path
+        ));
+        assert!(aux_model_matches("Qwen3-Reranker-0.6B", rr_id, rr_path));
+        assert!(aux_model_matches(
+            "Qwen3-Reranker-0.6B-BF16.gguf",
+            rr_id,
+            rr_path
+        ));
+        assert!(aux_model_matches(
+            "Qwen Qwen3 Reranker 0.6B",
+            rr_id,
+            rr_path
+        ));
+        assert!(aux_model_matches("", rr_id, rr_path));
+        assert!(!aux_model_matches("6b", rr_id, rr_path));
+        assert!(!aux_model_matches("0.6B", rr_id, rr_path));
+        assert!(!aux_model_matches("bf16", rr_id, rr_path));
+        assert!(!aux_model_matches("bogus/6b", rr_id, rr_path));
+        assert!(!aux_model_matches(
+            "totally-different-model",
+            rr_id,
+            rr_path
+        ));
+
+        let quant_path = Path::new("custom-embed-Q4_K_M.gguf");
+        assert!(aux_model_matches("custom-embed", "other-name", quant_path));
+        let q5_path = Path::new("custom-embed-Q5_K.gguf");
+        assert!(aux_model_matches("custom-embed", "other-name", q5_path));
+        let q6_path = Path::new("custom-embed-Q6_K.gguf");
+        assert!(aux_model_matches("custom-embed", "other-name", q6_path));
+        let q8_path = Path::new("custom-embed-Q8_0.gguf");
+        assert!(aux_model_matches("custom-embed", "other-name", q8_path));
+        let generic_path = Path::new("model.gguf");
+        assert!(!aux_model_matches(
+            "totally-different-model",
+            emb_id,
+            generic_path
+        ));
+    }
+
+    #[test]
     fn resolve_generation_stop_prefers_eos_on_final_step() {
         assert_eq!(
             resolve_generation_stop(false, true, false, false, 8, 8),
@@ -2828,6 +3219,7 @@ mod tests {
             return;
         }
         let aux = Arc::new(AuxModelsHost::load(Some(emb_path), Some(rr_path)).unwrap());
+        let aux_ref = Arc::clone(&aux);
         let svc = Arc::new(AuxOnlyService::new(aux, None));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2843,20 +3235,26 @@ mod tests {
         assert_eq!(st, 200);
         assert_eq!(models["data"].as_array().unwrap().len(), 2);
 
-        let emb_body = json!({
-            "model": "v5-small-retrieval",
-            "input": ["Rust CUDA inference engine", "NixOS flakes"],
-            "dimensions": 256
-        })
-        .to_string();
-        let (st, emb_json) = http_json(addr, "POST", "/v1/embeddings", Some(&emb_body)).await;
-        assert_eq!(st, 200);
-        assert_eq!(emb_json["object"], "list");
-        let emb_data = emb_json["data"].as_array().unwrap();
-        assert_eq!(emb_data.len(), 2);
-        assert_eq!(emb_data[0]["embedding"].as_array().unwrap().len(), 256);
+        for req_model in [
+            "v5-small-retrieval",
+            "jinaai/jina-embeddings-v5-text-small-retrieval",
+        ] {
+            let emb_body = json!({
+                "model": req_model,
+                "input": ["Rust CUDA inference engine", "NixOS flakes"],
+                "dimensions": 256
+            })
+            .to_string();
+            let (st, emb_json) = http_json(addr, "POST", "/v1/embeddings", Some(&emb_body)).await;
+            assert_eq!(st, 200);
+            assert_eq!(emb_json["object"], "list");
+            let emb_data = emb_json["data"].as_array().unwrap();
+            assert_eq!(emb_data.len(), 2);
+            assert_eq!(emb_data[0]["embedding"].as_array().unwrap().len(), 256);
+        }
 
         let rr_body = json!({
+            "model": "Qwen/Qwen3-Reranker-0.6B",
             "query": "How to build a NixOS flake?",
             "documents": [
                 "Chocolate cake baking recipe.",
@@ -2880,6 +3278,14 @@ mod tests {
                     .unwrap()
                     .contains("nix build")
             );
+        }
+
+        if aux_ref.vram_cache_bytes() > 0
+            && let Some(daemon) = aux_ref.daemon()
+        {
+            let freed = daemon.request_peer_vram_shrink(1 << 20, None);
+            assert!(freed > 0);
+            assert_eq!(aux_ref.vram_cache_bytes(), 0);
         }
 
         server.abort();

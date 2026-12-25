@@ -363,16 +363,7 @@ impl Mistral5Model {
                 }
                 let max_ctx = self.m5_config.context_length.max(256);
                 let min_kv_bucket = self.m5_config.idx_top_k.min(max_ctx).max(256);
-                let kv_bucket = if max_end_kv <= min_kv_bucket {
-                    min_kv_bucket
-                } else if max_end_kv.saturating_add(512) <= 16384 {
-                    (max_end_kv.saturating_add(512).div_ceil(2048) * 2048).min(max_ctx)
-                } else {
-                    max_end_kv
-                        .saturating_add(512)
-                        .next_power_of_two()
-                        .min(max_ctx)
-                };
+                let kv_bucket = super::decode::sdsa_kv_bucket(max_end_kv, min_kv_bucket, max_ctx);
                 let gkey = (batch, step_depth, kv_bucket, record_eids);
                 if !self.draft_chain_graphs.contains_key(&gkey) {
                     self.capture_draft_chain_graph(batch, step_depth, kv_bucket, record_eids)?;

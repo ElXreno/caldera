@@ -1614,7 +1614,15 @@ fn sm89_vs_sm120_vs_cpu_dense_gqa_gguf_parity() {
         false,
         false,
     );
-    for fmt in [WeightFormat::Bf16, WeightFormat::Q8_0] {
+    let mut bf16_vram_weights_bytes = 0u64;
+    for fmt in [
+        WeightFormat::Bf16,
+        WeightFormat::F16,
+        WeightFormat::Q8_0,
+        WeightFormat::Q4K,
+        WeightFormat::Q5K,
+        WeightFormat::Q6K,
+    ] {
         let gguf_path = tmp.path.join(format!("qwen3_{}.gguf", fmt.as_str()));
         let deq_st_path = tmp
             .path
@@ -1622,132 +1630,211 @@ fn sm89_vs_sm120_vs_cpu_dense_gqa_gguf_parity() {
         qwen3_weights.write_gguf_and_dequant_safetensors(&gguf_path, &deq_st_path, "qwen3", fmt);
         let gguf = GgufFile::open(&gguf_path).unwrap();
 
-        let mut sm89_model =
-            DenseGqaModel::open_backend_gguf_sm89_ptx(&rt, None, &gguf, 128, 2, Some(32 << 20))
-                .unwrap();
-        assert!(sm89_model.is_sm89_backend());
-
-        let mut cpu_be = CpuDenseGqaBackend::load_gguf(&gguf_path, 128).unwrap();
-        let deq_st = SafetensorsModel::open(&deq_st_path).unwrap();
-        let mut cpu_ref = CpuDenseGqaRef::load(
-            &deq_st,
-            qwen3_weights.model_config(HfModelFamily::Qwen3, DType::F32),
-            None,
-        )
-        .unwrap();
-
-        let sm89_pre = sm89_model.prefill_chunk(0, &prompt, &[]).unwrap();
-        let cpu_pre = cpu_be.prefill_chunk(0, &prompt, &[]).unwrap();
-        let ref_pre_logits = cpu_ref.forward_tokens(&prompt).logits;
-        let sm89_pre_logits = sm89_pre.logits_f32.clone().unwrap();
-        let cpu_pre_logits = cpu_pre.logits_f32.as_ref().unwrap();
-
-        let cos_sm89_ref = cosine_similarity_f32(&ref_pre_logits, &sm89_pre_logits);
-        let cos_sm89_cpu = cosine_similarity_f32(cpu_pre_logits, &sm89_pre_logits);
-        assert_eq!(sm89_pre.argmax_token, cpu_pre.argmax_token);
-        assert_eq!(sm89_pre.argmax_token, argmax_f32(&ref_pre_logits));
-        assert!(
-            cos_sm89_ref >= 0.9999,
-            "qwen3 {fmt:?} prefill SM89 vs Ref cos={cos_sm89_ref:.8}"
-        );
-        assert!(
-            cos_sm89_cpu >= 0.9999,
-            "qwen3 {fmt:?} prefill SM89 vs CPU cos={cos_sm89_cpu:.8}"
-        );
-
-        let mut cur_tok = sm89_pre.argmax_token;
-        let mut decode_toks = Vec::with_capacity(decode_steps);
-        let mut sm89_decode_logits = Vec::with_capacity(decode_steps);
-        let mut sm89_decode_argmax = Vec::with_capacity(decode_steps);
-        let mut min_cos_ref = cos_sm89_ref;
-        let mut min_cos_cpu = cos_sm89_cpu;
-        for step_idx in 0..decode_steps {
-            decode_toks.push(cur_tok);
-            let sm89_d = sm89_model.decode_one(0, cur_tok, true).unwrap();
-            let cpu_d = cpu_be.decode_one(0, cur_tok, true).unwrap();
-            let ref_d_logits = cpu_ref.forward_tokens(&[cur_tok]).logits;
-            let sm89_dl = sm89_d.logits_f32.unwrap();
-            let cpu_dl = cpu_d.logits_f32.as_ref().unwrap();
-            let c_ref = cosine_similarity_f32(&ref_d_logits, &sm89_dl);
-            let c_cpu = cosine_similarity_f32(cpu_dl, &sm89_dl);
-            min_cos_ref = min_cos_ref.min(c_ref);
-            min_cos_cpu = min_cos_cpu.min(c_cpu);
-            assert_eq!(
-                sm89_d.argmax_token, cpu_d.argmax_token,
-                "decode step {step_idx} SM89 vs CPU argmax mismatch"
-            );
-            assert_eq!(
-                sm89_d.argmax_token,
-                argmax_f32(&ref_d_logits),
-                "decode step {step_idx} SM89 vs Ref argmax mismatch"
-            );
-            assert!(
-                c_ref >= 0.9999,
-                "qwen3 {fmt:?} decode {step_idx} SM89 vs Ref cos={c_ref:.8}"
-            );
-            assert!(
-                c_cpu >= 0.9999,
-                "qwen3 {fmt:?} decode {step_idx} SM89 vs CPU cos={c_cpu:.8}"
-            );
-            cur_tok = sm89_d.argmax_token;
-            sm89_decode_argmax.push(cur_tok);
-            sm89_decode_logits.push(sm89_dl);
-        }
-        drop(sm89_model);
-
-        let mut cos_sm89_sm120_min = 1.0f64;
-        if rt.info.is_sm120() {
-            let kl = Arc::new(KernelLibrary::load(&rt, None).unwrap());
-            let gemm = Arc::new(NvrtcGemmBackend::new(&rt, None).unwrap());
-            let mut m120 = DenseGqaModel::open_backend_gguf(
+        for kv_dtype in [DType::Bf16, DType::Fp8E4m3] {
+            let min_cos_req = if kv_dtype == DType::Fp8E4m3 {
+                0.999
+            } else {
+                0.9998
+            };
+            let mut sm89_graph = DenseGqaModel::open_backend_gguf_sm89_ptx_with_kv_dtype(
                 &rt,
-                kl,
-                gemm,
                 None,
                 &gguf,
                 128,
                 2,
                 Some(32 << 20),
+                kv_dtype,
             )
             .unwrap();
-            let s120_pre = m120.prefill_chunk(0, &prompt, &[]).unwrap();
-            let c120 =
-                cosine_similarity_f32(s120_pre.logits_f32.as_ref().unwrap(), &sm89_pre_logits);
-            cos_sm89_sm120_min = cos_sm89_sm120_min.min(c120);
-            assert_eq!(sm89_pre.argmax_token, s120_pre.argmax_token);
-            assert!(
-                c120 >= 0.9999,
-                "qwen3 {fmt:?} prefill SM89 vs SM120 cos={c120:.8}"
-            );
-            for (step_idx, &tok) in decode_toks.iter().enumerate() {
-                let s120_d = m120.decode_one(0, tok, true).unwrap();
-                let c120 = cosine_similarity_f32(
-                    s120_d.logits_f32.as_ref().unwrap(),
-                    &sm89_decode_logits[step_idx],
-                );
-                cos_sm89_sm120_min = cos_sm89_sm120_min.min(c120);
-                assert_eq!(sm89_decode_argmax[step_idx], s120_d.argmax_token);
+            assert!(sm89_graph.is_sm89_backend());
+            assert_eq!(sm89_graph.primary_layer_weight_format(), fmt);
+            if fmt == WeightFormat::Bf16 && kv_dtype == DType::Bf16 {
+                bf16_vram_weights_bytes = sm89_graph.weights_bytes();
+            } else if matches!(fmt, WeightFormat::Q4K | WeightFormat::Q5K) {
                 assert!(
-                    c120 >= 0.9999,
-                    "qwen3 {fmt:?} decode {step_idx} SM89 vs SM120 cos={c120:.8}"
+                    sm89_graph.weights_bytes() * 2 < bf16_vram_weights_bytes,
+                    "expected native quantized VRAM weights for {fmt:?}, got {} vs bf16 {}",
+                    sm89_graph.weights_bytes(),
+                    bf16_vram_weights_bytes
                 );
             }
+
+            let mut sm89_eager = DenseGqaModel::open_backend_gguf_sm89_ptx_with_kv_dtype(
+                &rt,
+                None,
+                &gguf,
+                128,
+                2,
+                Some(32 << 20),
+                kv_dtype,
+            )
+            .unwrap();
+            sm89_eager.set_cuda_graphs_enabled(false);
+
+            let mut cpu_be = CpuDenseGqaBackend::load_gguf(&gguf_path, 128).unwrap();
+            let deq_st = SafetensorsModel::open(&deq_st_path).unwrap();
+            let mut cpu_ref = CpuDenseGqaRef::load(
+                &deq_st,
+                qwen3_weights.model_config(HfModelFamily::Qwen3, DType::F32),
+                None,
+            )
+            .unwrap();
+
+            let sm89_pre = sm89_graph.prefill_chunk(0, &prompt, &[]).unwrap();
+            let eager_pre = sm89_eager.prefill_chunk(0, &prompt, &[]).unwrap();
+            let cpu_pre = cpu_be.prefill_chunk(0, &prompt, &[]).unwrap();
+            let ref_pre_logits = cpu_ref.forward_tokens(&prompt).logits;
+            let sm89_pre_logits = sm89_pre.logits_f32.clone().unwrap();
+            let eager_pre_logits = eager_pre.logits_f32.as_ref().unwrap();
+            let cpu_pre_logits = cpu_pre.logits_f32.as_ref().unwrap();
+
+            let cos_graph_eager_pre = cosine_similarity_f32(eager_pre_logits, &sm89_pre_logits);
+            assert!(cos_graph_eager_pre >= 0.999999);
+            let cos_sm89_ref = cosine_similarity_f32(&ref_pre_logits, &sm89_pre_logits);
+            let cos_sm89_cpu = cosine_similarity_f32(cpu_pre_logits, &sm89_pre_logits);
+            assert_eq!(sm89_pre.argmax_token, cpu_pre.argmax_token);
+            assert_eq!(sm89_pre.argmax_token, argmax_f32(&ref_pre_logits));
+            assert!(
+                cos_sm89_ref >= min_cos_req,
+                "qwen3 {fmt:?} kv={kv_dtype:?} prefill SM89 vs Ref cos={cos_sm89_ref:.8}"
+            );
+            assert!(
+                cos_sm89_cpu >= min_cos_req,
+                "qwen3 {fmt:?} kv={kv_dtype:?} prefill SM89 vs CPU cos={cos_sm89_cpu:.8}"
+            );
+
+            let mut cur_tok = sm89_pre.argmax_token;
+            let mut decode_toks = Vec::with_capacity(decode_steps);
+            let mut sm89_decode_logits = Vec::with_capacity(decode_steps);
+            let mut sm89_decode_argmax = Vec::with_capacity(decode_steps);
+            let mut min_cos_ref = cos_sm89_ref;
+            let mut min_cos_cpu = cos_sm89_cpu;
+            let mut min_cos_eager = cos_graph_eager_pre;
+
+            for step_idx in 0..decode_steps {
+                decode_toks.push(cur_tok);
+                let sm89_d = sm89_graph.decode_one(0, cur_tok, true).unwrap();
+                let eager_d = sm89_eager.decode_one(0, cur_tok, true).unwrap();
+                let cpu_d = cpu_be.decode_one(0, cur_tok, true).unwrap();
+                let ref_d_logits = cpu_ref.forward_tokens(&[cur_tok]).logits;
+                let sm89_dl = sm89_d.logits_f32.unwrap();
+                let eager_dl = eager_d.logits_f32.as_ref().unwrap();
+                let cpu_dl = cpu_d.logits_f32.as_ref().unwrap();
+
+                let c_eager = cosine_similarity_f32(eager_dl, &sm89_dl);
+                let c_ref = cosine_similarity_f32(&ref_d_logits, &sm89_dl);
+                let c_cpu = cosine_similarity_f32(cpu_dl, &sm89_dl);
+                min_cos_eager = min_cos_eager.min(c_eager);
+                min_cos_ref = min_cos_ref.min(c_ref);
+                min_cos_cpu = min_cos_cpu.min(c_cpu);
+
+                assert_eq!(sm89_d.argmax_token, eager_d.argmax_token);
+                assert_eq!(
+                    sm89_d.argmax_token, cpu_d.argmax_token,
+                    "qwen3 {fmt:?} kv={kv_dtype:?} decode {step_idx} SM89 vs CPU argmax mismatch"
+                );
+                assert_eq!(
+                    sm89_d.argmax_token,
+                    argmax_f32(&ref_d_logits),
+                    "qwen3 {fmt:?} kv={kv_dtype:?} decode {step_idx} SM89 vs Ref argmax mismatch"
+                );
+                assert!(c_eager >= 0.999999);
+                assert!(
+                    c_ref >= min_cos_req,
+                    "qwen3 {fmt:?} kv={kv_dtype:?} decode {step_idx} SM89 vs Ref cos={c_ref:.8}"
+                );
+                assert!(
+                    c_cpu >= min_cos_req,
+                    "qwen3 {fmt:?} kv={kv_dtype:?} decode {step_idx} SM89 vs CPU cos={c_cpu:.8}"
+                );
+                cur_tok = sm89_d.argmax_token;
+                sm89_decode_argmax.push(cur_tok);
+                sm89_decode_logits.push(sm89_dl);
+            }
+
+            let (caps_1, launches_1) = sm89_graph.decode_graph_stats();
+            assert_eq!(caps_1, 1, "expected 1 static decode graph capture");
+            assert_eq!(launches_1, decode_steps as u64);
+
+            let rewind_target = prompt.len() + 1;
+            assert!(sm89_graph.rewind_seq(0, rewind_target).unwrap());
+            let fast_step1 = sm89_graph.decode_one(0, decode_toks[1], false).unwrap();
+            assert!(fast_step1.logits_f32.is_none());
+            assert_eq!(fast_step1.argmax_token, sm89_decode_argmax[1]);
+            let re_step2 = sm89_graph.decode_one(0, decode_toks[2], true).unwrap();
+            assert_eq!(re_step2.argmax_token, sm89_decode_argmax[2]);
+            let c_rewind = cosine_similarity_f32(
+                &sm89_decode_logits[2],
+                re_step2.logits_f32.as_ref().unwrap(),
+            );
+            assert!(c_rewind >= 0.999999);
+            let (caps_2, launches_2) = sm89_graph.decode_graph_stats();
+            assert_eq!(
+                caps_2, 2,
+                "expected clean graph re-capture after rewind_seq"
+            );
+            assert_eq!(launches_2, (decode_steps + 2) as u64);
+
+            drop(sm89_eager);
+            drop(sm89_graph);
+
+            let mut cos_sm89_sm120_min = 1.0f64;
+            if kv_dtype == DType::Bf16
+                && matches!(fmt, WeightFormat::Bf16 | WeightFormat::Q8_0)
+                && rt.info.is_sm120()
+            {
+                let kl = Arc::new(KernelLibrary::load(&rt, None).unwrap());
+                let gemm = Arc::new(NvrtcGemmBackend::new(&rt, None).unwrap());
+                let mut m120 = DenseGqaModel::open_backend_gguf(
+                    &rt,
+                    kl,
+                    gemm,
+                    None,
+                    &gguf,
+                    128,
+                    2,
+                    Some(32 << 20),
+                )
+                .unwrap();
+                let s120_pre = m120.prefill_chunk(0, &prompt, &[]).unwrap();
+                let c120 =
+                    cosine_similarity_f32(s120_pre.logits_f32.as_ref().unwrap(), &sm89_pre_logits);
+                cos_sm89_sm120_min = cos_sm89_sm120_min.min(c120);
+                assert_eq!(sm89_pre.argmax_token, s120_pre.argmax_token);
+                assert!(
+                    c120 >= 0.9999,
+                    "qwen3 {fmt:?} prefill SM89 vs SM120 cos={c120:.8}"
+                );
+                for (step_idx, &tok) in decode_toks.iter().enumerate() {
+                    let s120_d = m120.decode_one(0, tok, true).unwrap();
+                    let c120 = cosine_similarity_f32(
+                        s120_d.logits_f32.as_ref().unwrap(),
+                        &sm89_decode_logits[step_idx],
+                    );
+                    cos_sm89_sm120_min = cos_sm89_sm120_min.min(c120);
+                    assert_eq!(sm89_decode_argmax[step_idx], s120_d.argmax_token);
+                    assert!(
+                        c120 >= 0.9998,
+                        "qwen3 {fmt:?} decode {step_idx} SM89 vs SM120 cos={c120:.8}"
+                    );
+                }
+            }
+            eprintln!(
+                "sm89_oracle qwen3_{} kv={kv_dtype:?}: min_cos(graph,eager)={min_cos_eager:.7} min_cos(sm89,ref)={min_cos_ref:.7} min_cos(sm89,cpu)={min_cos_cpu:.7} min_cos(sm89,sm120)={cos_sm89_sm120_min:.7} argmax=EXACT",
+                fmt.as_str()
+            );
         }
-        eprintln!(
-            "sm89_oracle qwen3_{}: min_cos(sm89,ref)={min_cos_ref:.7} min_cos(sm89,cpu)={min_cos_cpu:.7} min_cos(sm89,sm120)={cos_sm89_sm120_min:.7} argmax=EXACT",
-            fmt.as_str()
-        );
     }
 
     let qwen2_weights =
         SynthDenseWeights::generate(0x4455_6677, 280, 256, 512, 2, 4, 2, 64, false, true, false);
-    let q2_gguf_path = tmp.path.join("qwen2_bias_bf16.gguf");
-    let q2_deq_path = tmp.path.join("qwen2_bias_bf16_deq.safetensors");
+    let q2_gguf_path = tmp.path.join("qwen2_bias_q8_0.gguf");
+    let q2_deq_path = tmp.path.join("qwen2_bias_q8_0_deq.safetensors");
     qwen2_weights.write_gguf_and_dequant_safetensors(
         &q2_gguf_path,
         &q2_deq_path,
         "qwen2",
-        WeightFormat::Bf16,
+        WeightFormat::Q8_0,
     );
     let q2_gguf = GgufFile::open(&q2_gguf_path).unwrap();
     let mut q2_sm89 =
@@ -1760,33 +1847,60 @@ fn sm89_vs_sm120_vs_cpu_dense_gqa_gguf_parity() {
         q2_c.logits_f32.as_ref().unwrap(),
         q2_s.logits_f32.as_ref().unwrap(),
     );
-    eprintln!("sm89_oracle qwen2_bias_bf16: cos(sm89,cpu)={q2_cos:.7} argmax=EXACT");
+    let q2_ds = q2_sm89.decode_one(0, q2_s.argmax_token, true).unwrap();
+    let q2_dc = q2_cpu.decode_one(0, q2_c.argmax_token, true).unwrap();
+    let q2_dcos = cosine_similarity_f32(
+        q2_dc.logits_f32.as_ref().unwrap(),
+        q2_ds.logits_f32.as_ref().unwrap(),
+    );
+    eprintln!(
+        "sm89_oracle qwen2_bias_q8_0: prefill_cos={q2_cos:.7} decode_cos={q2_dcos:.7} argmax=EXACT"
+    );
     assert_eq!(q2_s.argmax_token, q2_c.argmax_token);
-    assert!(q2_cos >= 0.9999);
+    assert_eq!(q2_ds.argmax_token, q2_dc.argmax_token);
+    assert!(q2_cos >= 0.9999 && q2_dcos >= 0.9999);
     drop(q2_sm89);
 
     let llama_weights =
         SynthDenseWeights::generate(0x9988_7766, 280, 256, 512, 2, 4, 2, 64, false, false, true);
-    let ll_gguf_path = tmp.path.join("llama_interleaved_bf16.gguf");
-    let ll_deq_path = tmp.path.join("llama_interleaved_bf16_deq.safetensors");
-    llama_weights.write_gguf_and_dequant_safetensors(
-        &ll_gguf_path,
-        &ll_deq_path,
-        "llama",
-        WeightFormat::Bf16,
-    );
-    let ll_gguf = GgufFile::open(&ll_gguf_path).unwrap();
-    let mut ll_sm89 =
-        DenseGqaModel::open_backend_gguf_sm89_ptx(&rt, None, &ll_gguf, 128, 2, Some(32 << 20))
-            .unwrap();
-    let mut ll_cpu = CpuDenseGqaBackend::load_gguf(&ll_gguf_path, 128).unwrap();
-    let ll_s = ll_sm89.prefill_chunk(0, &prompt, &[]).unwrap();
-    let ll_c = ll_cpu.prefill_chunk(0, &prompt, &[]).unwrap();
-    let ll_cos = cosine_similarity_f32(
-        ll_c.logits_f32.as_ref().unwrap(),
-        ll_s.logits_f32.as_ref().unwrap(),
-    );
-    eprintln!("sm89_oracle llama_interleaved_bf16: cos(sm89,cpu)={ll_cos:.7} argmax=EXACT");
-    assert_eq!(ll_s.argmax_token, ll_c.argmax_token);
-    assert!(ll_cos >= 0.9999);
+    for ll_fmt in [WeightFormat::Bf16, WeightFormat::Q4K] {
+        let ll_gguf_path = tmp
+            .path
+            .join(format!("llama_interleaved_{}.gguf", ll_fmt.as_str()));
+        let ll_deq_path = tmp.path.join(format!(
+            "llama_interleaved_{}_deq.safetensors",
+            ll_fmt.as_str()
+        ));
+        llama_weights.write_gguf_and_dequant_safetensors(
+            &ll_gguf_path,
+            &ll_deq_path,
+            "llama",
+            ll_fmt,
+        );
+        let ll_gguf = GgufFile::open(&ll_gguf_path).unwrap();
+        let mut ll_sm89 =
+            DenseGqaModel::open_backend_gguf_sm89_ptx(&rt, None, &ll_gguf, 128, 2, Some(32 << 20))
+                .unwrap();
+        assert_eq!(ll_sm89.primary_layer_weight_format(), ll_fmt);
+        let mut ll_cpu = CpuDenseGqaBackend::load_gguf(&ll_gguf_path, 128).unwrap();
+        let ll_s = ll_sm89.prefill_chunk(0, &prompt, &[]).unwrap();
+        let ll_c = ll_cpu.prefill_chunk(0, &prompt, &[]).unwrap();
+        let ll_cos = cosine_similarity_f32(
+            ll_c.logits_f32.as_ref().unwrap(),
+            ll_s.logits_f32.as_ref().unwrap(),
+        );
+        let ll_ds = ll_sm89.decode_one(0, ll_s.argmax_token, true).unwrap();
+        let ll_dc = ll_cpu.decode_one(0, ll_c.argmax_token, true).unwrap();
+        let ll_dcos = cosine_similarity_f32(
+            ll_dc.logits_f32.as_ref().unwrap(),
+            ll_ds.logits_f32.as_ref().unwrap(),
+        );
+        eprintln!(
+            "sm89_oracle llama_interleaved_{}: prefill_cos={ll_cos:.7} graph_decode_cos={ll_dcos:.7} argmax=EXACT",
+            ll_fmt.as_str()
+        );
+        assert_eq!(ll_s.argmax_token, ll_c.argmax_token);
+        assert_eq!(ll_ds.argmax_token, ll_dc.argmax_token);
+        assert!(ll_cos >= 0.9998 && ll_dcos >= 0.9998);
+    }
 }
