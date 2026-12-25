@@ -447,6 +447,7 @@ impl<'a> MuseGlimmerModel<'a> {
             s.df_min_pos = pos0;
         }
         s.df_end_pos = new_end;
+        s.df_max_written = s.df_max_written.max(new_end);
         if cap > 0 && new_end > cap {
             s.df_min_pos = s.df_min_pos.max(new_end - cap);
         }

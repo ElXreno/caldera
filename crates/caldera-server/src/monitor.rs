@@ -1,0 +1,1344 @@
+use crate::router::AppState;
+use crate::service::{
+    CompletedToolCall, GenerationMetrics, HardwareMemoryState, InferenceService, ModelRuntimeState,
+    SlotState, TokenUsage,
+};
+use crate::{ServerError, TelemetryMetadata, resolve_request_id, with_request_id};
+use axum::Json;
+use axum::extract::{Path as AxumPath, RawQuery, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use caldera_codec::{
+    ToolDefinition, decode_base64, format_image_placeholder, summarize_data_uri_image,
+};
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{broadcast, mpsc};
+use tokio_stream::wrappers::ReceiverStream;
+
+pub const MAX_MONITOR_REQUESTS: usize = 100;
+pub const MAX_MONITOR_FIELD_BYTES: usize = 128 * 1024;
+const MAX_MONITOR_LOGS: usize = 500;
+const MAX_SPARK_POINTS: usize = 60;
+const BROADCAST_CAP: usize = 512;
+
+const EMBED_INDEX_HTML: &str = include_str!("../web/index.html");
+const EMBED_APP_CSS: &str = include_str!("../web/app.css");
+const EMBED_APP_JS: &str = include_str!("../web/app.js");
+const EMBED_MONITOR_JS: &str = include_str!("../web/monitor.js");
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn cap_field_bytes(dst: &mut String, addition: &str, max_bytes: usize) {
+    if addition.is_empty() || dst.len() >= max_bytes {
+        return;
+    }
+    let suffix = "\n...[truncated]";
+    if dst.len() + addition.len() <= max_bytes {
+        dst.push_str(addition);
+        return;
+    }
+    let budget = max_bytes
+        .saturating_sub(dst.len())
+        .saturating_sub(suffix.len());
+    if budget > 0 {
+        let mut cut = budget.min(addition.len());
+        while cut > 0 && !addition.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        dst.push_str(&addition[..cut]);
+    }
+    if !dst.ends_with(suffix) {
+        dst.push_str(suffix);
+    }
+}
+
+pub fn sanitize_str_data_uris(input: &str) -> String {
+    if !input.contains("data:image/") {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len().min(4096));
+    let mut cursor = input;
+    while let Some(pos) = cursor.find("data:image/") {
+        out.push_str(&cursor[..pos]);
+        let rest = &cursor[pos..];
+        let end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']'))
+            .unwrap_or(rest.len());
+        let candidate = &rest[..end];
+        if candidate.contains(";base64,") {
+            out.push_str(&summarize_data_uri_image(candidate));
+        } else {
+            out.push_str(candidate);
+        }
+        cursor = &rest[end..];
+    }
+    out.push_str(cursor);
+    out
+}
+
+pub fn sanitize_json_for_monitor(value: &Value) -> Value {
+    match value {
+        Value::String(s) => Value::String(sanitize_str_data_uris(s)),
+        Value::Array(arr) => Value::Array(arr.iter().map(sanitize_json_for_monitor).collect()),
+        Value::Object(map) => {
+            if map.get("type").and_then(Value::as_str) == Some("base64")
+                && let Some(data) = map.get("data").and_then(Value::as_str)
+                && let Some(media) = map.get("media_type").and_then(Value::as_str)
+                && media.to_ascii_lowercase().starts_with("image/")
+            {
+                let placeholder = match decode_base64(data) {
+                    Ok(bytes) => format_image_placeholder(&bytes, Some(media)),
+                    Err(_) => summarize_data_uri_image(&format!("data:{media};base64,{data}")),
+                };
+                let mut out = Map::new();
+                out.insert("type".to_string(), Value::String("base64".to_string()));
+                out.insert("media_type".to_string(), Value::String(media.to_string()));
+                out.insert("data".to_string(), Value::String(placeholder));
+                return Value::Object(out);
+            }
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                out.insert(k.clone(), sanitize_json_for_monitor(v));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+pub fn summarize_offered_tools(tools: &[ToolDefinition]) -> Vec<ToolSchemaSummary> {
+    tools
+        .iter()
+        .map(|t| {
+            let props = t
+                .parameters
+                .get("properties")
+                .and_then(Value::as_object)
+                .map(|m| m.keys().cloned().collect::<Vec<_>>())
+                .unwrap_or_default();
+            let required = t
+                .parameters
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let mut desc = t.description.clone().unwrap_or_default();
+            if desc.len() > 256 {
+                let mut cut = 256;
+                while cut > 0 && !desc.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                desc.truncate(cut);
+                desc.push_str("...");
+            }
+            ToolSchemaSummary {
+                name: t.name.clone(),
+                description: desc,
+                properties: props,
+                required,
+            }
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolSchemaSummary {
+    pub name: String,
+    pub description: String,
+    pub properties: Vec<String>,
+    pub required: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MonitoredToolCall {
+    pub index: usize,
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RequestTimings {
+    pub ttft_ms: f64,
+    pub prefill_done: u32,
+    pub prefill_total: u32,
+    pub prefill_tok_s: f64,
+    pub decode_tok_s: f64,
+    pub win_tok_s: f64,
+    pub avg_tok_s: f64,
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    pub cached_tok: u32,
+    pub expert_hit_pct: f32,
+    pub mtp_acc: f64,
+    pub batch: usize,
+    pub finish_reason: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MonitoredRequest {
+    pub id: String,
+    pub method: String,
+    pub path: String,
+    pub model: String,
+    pub stream: bool,
+    pub status: String,
+    pub http_status: u16,
+    pub started_at_ms: u64,
+    pub finished_at_ms: Option<u64>,
+    pub duration_ms: f64,
+    pub input: Value,
+    pub offered_tools: Vec<ToolSchemaSummary>,
+    pub output: String,
+    pub reasoning: String,
+    pub tool_calls: Vec<MonitoredToolCall>,
+    pub raw_response: String,
+    pub timings: RequestTimings,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MonitoredRequestSummary {
+    pub id: String,
+    pub method: String,
+    pub path: String,
+    pub model: String,
+    pub stream: bool,
+    pub status: String,
+    pub http_status: u16,
+    pub started_at_ms: u64,
+    pub duration_ms: f64,
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    pub decode_tok_s: f64,
+    pub win_tok_s: f64,
+    pub finish_reason: Option<String>,
+    pub error: Option<String>,
+}
+
+impl MonitoredRequest {
+    fn summary(&self) -> MonitoredRequestSummary {
+        MonitoredRequestSummary {
+            id: self.id.clone(),
+            method: self.method.clone(),
+            path: self.path.clone(),
+            model: self.model.clone(),
+            stream: self.stream,
+            status: self.status.clone(),
+            http_status: self.http_status,
+            started_at_ms: self.started_at_ms,
+            duration_ms: self.duration_ms,
+            prompt_tokens: self.timings.prompt_tokens,
+            completion_tokens: self.timings.completion_tokens,
+            decode_tok_s: self.timings.decode_tok_s,
+            win_tok_s: self.timings.win_tok_s,
+            finish_reason: self.timings.finish_reason.clone(),
+            error: self.timings.error.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LogEntry {
+    pub ts_ms: u64,
+    pub level: String,
+    pub target: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SparkPoint {
+    pub ts_ms: u64,
+    pub decode_tok_s: f64,
+    pub prefill_tok_s: f64,
+    pub expert_hit_pct: f32,
+    pub vram_used_mib: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct MonitorStats {
+    pub total_requests: u64,
+    pub active_requests: usize,
+    pub error_requests: u64,
+    pub cancelled_requests: u64,
+    pub total_prompt_tokens: u64,
+    pub total_cached_tokens: u64,
+    pub total_completion_tokens: u64,
+    pub avg_ttft_ms: f64,
+    pub avg_decode_tok_s: f64,
+    pub avg_prefill_tok_s: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct UiSseEvent {
+    pub event: &'static str,
+    pub data: String,
+}
+
+struct ActiveRuntime {
+    started_at: Instant,
+    first_token_at: Option<Instant>,
+    recent_ticks: VecDeque<Instant>,
+    output_chunks: u32,
+    cancel: Arc<AtomicBool>,
+}
+
+struct MonitorInner {
+    requests: VecDeque<MonitoredRequest>,
+    active_rt: HashMap<String, ActiveRuntime>,
+    logs: VecDeque<LogEntry>,
+    spark_history: VecDeque<SparkPoint>,
+    total_requests: u64,
+    error_requests: u64,
+    cancelled_requests: u64,
+    total_prompt_tokens: u64,
+    total_cached_tokens: u64,
+    total_completion_tokens: u64,
+    ttft_sum_ms: f64,
+    ttft_samples: u64,
+    dec_sum: f64,
+    dec_samples: u64,
+    pre_sum: f64,
+    pre_samples: u64,
+    last_prefill_done: u32,
+    last_prefill_total: u32,
+    last_prefill_tok_s: f64,
+}
+
+impl MonitorInner {
+    fn new() -> Self {
+        Self {
+            requests: VecDeque::with_capacity(MAX_MONITOR_REQUESTS),
+            active_rt: HashMap::new(),
+            logs: VecDeque::with_capacity(MAX_MONITOR_LOGS),
+            spark_history: VecDeque::with_capacity(MAX_SPARK_POINTS),
+            total_requests: 0,
+            error_requests: 0,
+            cancelled_requests: 0,
+            total_prompt_tokens: 0,
+            total_cached_tokens: 0,
+            total_completion_tokens: 0,
+            ttft_sum_ms: 0.0,
+            ttft_samples: 0,
+            dec_sum: 0.0,
+            dec_samples: 0,
+            pre_sum: 0.0,
+            pre_samples: 0,
+            last_prefill_done: 0,
+            last_prefill_total: 0,
+            last_prefill_tok_s: 0.0,
+        }
+    }
+
+    fn find_mut(&mut self, id: &str) -> Option<&mut MonitoredRequest> {
+        self.requests.iter_mut().find(|r| r.id == id)
+    }
+
+    fn evict_if_full(&mut self) {
+        while self.requests.len() >= MAX_MONITOR_REQUESTS {
+            if let Some(pos) = self.requests.iter().rposition(|r| r.status != "active") {
+                self.requests.remove(pos);
+            } else {
+                self.requests.pop_back();
+            }
+        }
+    }
+
+    fn current_decode_tok_s(&self) -> f64 {
+        let now = Instant::now();
+        let mut total = 0.0f64;
+        for rt in self.active_rt.values() {
+            let count = rt
+                .recent_ticks
+                .iter()
+                .filter(|t| now.saturating_duration_since(**t) <= Duration::from_secs(1))
+                .count();
+            if count > 0 {
+                total += count as f64;
+            }
+        }
+        total
+    }
+
+    fn stats(&self) -> MonitorStats {
+        MonitorStats {
+            total_requests: self.total_requests,
+            active_requests: self.active_rt.len(),
+            error_requests: self.error_requests,
+            cancelled_requests: self.cancelled_requests,
+            total_prompt_tokens: self.total_prompt_tokens,
+            total_cached_tokens: self.total_cached_tokens,
+            total_completion_tokens: self.total_completion_tokens,
+            avg_ttft_ms: if self.ttft_samples > 0 {
+                self.ttft_sum_ms / self.ttft_samples as f64
+            } else {
+                0.0
+            },
+            avg_decode_tok_s: if self.dec_samples > 0 {
+                self.dec_sum / self.dec_samples as f64
+            } else {
+                0.0
+            },
+            avg_prefill_tok_s: if self.pre_samples > 0 {
+                self.pre_sum / self.pre_samples as f64
+            } else {
+                0.0
+            },
+        }
+    }
+}
+
+pub struct ApiMonitor {
+    enabled: bool,
+    started_at: Instant,
+    inner: Mutex<MonitorInner>,
+    tx: broadcast::Sender<UiSseEvent>,
+}
+
+impl ApiMonitor {
+    pub fn new(enabled: bool) -> Self {
+        let (tx, _) = broadcast::channel(BROADCAST_CAP);
+        Self {
+            enabled,
+            started_at: Instant::now(),
+            inner: Mutex::new(MonitorInner::new()),
+            tx,
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn uptime_secs(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<UiSseEvent> {
+        self.tx.subscribe()
+    }
+
+    fn emit(&self, event: &'static str, payload: Value) {
+        if self.tx.receiver_count() == 0 {
+            return;
+        }
+        if let Ok(data) = serde_json::to_string(&payload) {
+            let _ = self.tx.send(UiSseEvent { event, data });
+        }
+    }
+
+    pub fn push_log(&self, level: &str, target: &str, message: &str) {
+        let entry = LogEntry {
+            ts_ms: now_epoch_ms(),
+            level: level.to_string(),
+            target: target.to_string(),
+            message: message.to_string(),
+        };
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.logs.len() >= MAX_MONITOR_LOGS {
+                inner.logs.pop_front();
+            }
+            inner.logs.push_back(entry.clone());
+        }
+        self.emit("log", json!(entry));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_request(
+        &self,
+        id: String,
+        method: &str,
+        path: &str,
+        model: String,
+        stream: bool,
+        input: Value,
+        offered_tools: Vec<ToolSchemaSummary>,
+        cancel: Arc<AtomicBool>,
+    ) {
+        let started_at_ms = now_epoch_ms();
+        let tools_count = offered_tools.len();
+        let sanitized_input = if self.enabled {
+            cap_json_value(sanitize_json_for_monitor(&input), MAX_MONITOR_FIELD_BYTES)
+        } else {
+            Value::Null
+        };
+
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.total_requests = inner.total_requests.saturating_add(1);
+            inner.active_rt.insert(
+                id.clone(),
+                ActiveRuntime {
+                    started_at: Instant::now(),
+                    first_token_at: None,
+                    recent_ticks: VecDeque::with_capacity(64),
+                    output_chunks: 0,
+                    cancel,
+                },
+            );
+            if self.enabled {
+                inner.evict_if_full();
+                inner.requests.push_front(MonitoredRequest {
+                    id: id.clone(),
+                    method: method.to_string(),
+                    path: path.to_string(),
+                    model: model.clone(),
+                    stream,
+                    status: "active".to_string(),
+                    http_status: 200,
+                    started_at_ms,
+                    finished_at_ms: None,
+                    duration_ms: 0.0,
+                    input: sanitized_input,
+                    offered_tools,
+                    output: String::new(),
+                    reasoning: String::new(),
+                    tool_calls: Vec::new(),
+                    raw_response: String::new(),
+                    timings: RequestTimings {
+                        batch: 1,
+                        ..RequestTimings::default()
+                    },
+                });
+            }
+        }
+
+        self.emit(
+            "request_start",
+            json!({
+                "id": id,
+                "method": method,
+                "path": path,
+                "model": model,
+                "stream": stream,
+                "started_at_ms": started_at_ms,
+                "tools_count": tools_count,
+            }),
+        );
+    }
+
+    pub fn record_prompt_usage(&self, id: &str, prompt_tokens: u32) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(req) = inner.find_mut(id) {
+            req.timings.prompt_tokens = prompt_tokens;
+            if req.timings.prefill_total == 0 {
+                req.timings.prefill_total = prompt_tokens;
+                req.timings.prefill_done = prompt_tokens;
+            }
+        }
+    }
+
+    pub fn record_prefill_progress(&self, id: &str, done: u32, total: u32, tok_s: f64) {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.last_prefill_done = done;
+            inner.last_prefill_total = total;
+            inner.last_prefill_tok_s = tok_s;
+            if tok_s > 0.0 {
+                inner.pre_sum += tok_s;
+                inner.pre_samples = inner.pre_samples.saturating_add(1);
+            }
+            if let Some(req) = inner.find_mut(id) {
+                req.timings.prefill_done = done;
+                req.timings.prefill_total = total;
+                req.timings.prefill_tok_s = tok_s;
+            }
+        }
+        self.emit(
+            "prefill_progress",
+            json!({
+                "id": id,
+                "done": done,
+                "total": total,
+                "tok_s": tok_s,
+            }),
+        );
+    }
+
+    pub fn record_text_delta(&self, id: &str, kind: &str, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let (win_tok_s, avg_tok_s, out_tok) = {
+            let mut inner = self.inner.lock().unwrap();
+            let mut ttft_ms = None;
+            let (win, avg, cnt) = if let Some(rt) = inner.active_rt.get_mut(id) {
+                if rt.first_token_at.is_none() {
+                    rt.first_token_at = Some(now);
+                    ttft_ms =
+                        Some(now.saturating_duration_since(rt.started_at).as_secs_f64() * 1e3);
+                }
+                rt.output_chunks = rt.output_chunks.saturating_add(1);
+                rt.recent_ticks.push_back(now);
+                while let Some(&front) = rt.recent_ticks.front() {
+                    if now.saturating_duration_since(front) > Duration::from_secs(1) {
+                        rt.recent_ticks.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                let win = rt.recent_ticks.len() as f64;
+                let elapsed = rt
+                    .first_token_at
+                    .map(|t0| now.saturating_duration_since(t0).as_secs_f64())
+                    .unwrap_or(0.0);
+                let avg = if elapsed > 0.001 {
+                    rt.output_chunks as f64 / elapsed
+                } else {
+                    win
+                };
+                (win, avg, rt.output_chunks)
+            } else {
+                (0.0, 0.0, 0)
+            };
+
+            if self.enabled
+                && let Some(req) = inner.find_mut(id)
+            {
+                if let Some(ttft) = ttft_ms {
+                    req.timings.ttft_ms = ttft;
+                }
+                req.timings.win_tok_s = win;
+                req.timings.avg_tok_s = avg;
+                req.timings.decode_tok_s = avg;
+                req.timings.completion_tokens = cnt;
+                if kind == "reasoning" {
+                    cap_field_bytes(&mut req.reasoning, delta, MAX_MONITOR_FIELD_BYTES);
+                } else {
+                    cap_field_bytes(&mut req.output, delta, MAX_MONITOR_FIELD_BYTES);
+                }
+            }
+            (win, avg, cnt)
+        };
+
+        if self.enabled {
+            self.emit(
+                "request_delta",
+                json!({
+                    "id": id,
+                    "kind": kind,
+                    "text": delta,
+                    "win_tok_s": win_tok_s,
+                    "avg_tok_s": avg_tok_s,
+                    "output_tokens": out_tok,
+                }),
+            );
+        }
+    }
+
+    pub fn record_tool_call(&self, id: &str, tc: &CompletedToolCall) {
+        let mut args = serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".to_string());
+        if args.len() > MAX_MONITOR_FIELD_BYTES {
+            let mut capped = String::new();
+            cap_field_bytes(&mut capped, &args, MAX_MONITOR_FIELD_BYTES);
+            args = capped;
+        }
+        let item = MonitoredToolCall {
+            index: tc.index,
+            id: tc.id.clone(),
+            name: tc.name.clone(),
+            arguments: args,
+        };
+        let (win_tok_s, avg_tok_s, out_tok) = {
+            let mut inner = self.inner.lock().unwrap();
+            let (win, avg, cnt) = inner
+                .active_rt
+                .get(id)
+                .map(|rt| (rt.recent_ticks.len() as f64, 0.0, rt.output_chunks))
+                .unwrap_or((0.0, 0.0, 0));
+            if self.enabled
+                && let Some(req) = inner.find_mut(id)
+            {
+                if let Some(existing) = req.tool_calls.iter_mut().find(|c| c.id == item.id) {
+                    *existing = item.clone();
+                } else {
+                    req.tool_calls.push(item.clone());
+                }
+            }
+            (win, avg, cnt)
+        };
+        if self.enabled {
+            self.emit(
+                "request_delta",
+                json!({
+                    "id": id,
+                    "kind": "tool_call",
+                    "tool_call": item,
+                    "win_tok_s": win_tok_s,
+                    "avg_tok_s": avg_tok_s,
+                    "output_tokens": out_tok,
+                }),
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_request(
+        &self,
+        id: &str,
+        status: &str,
+        http_status: u16,
+        usage: TokenUsage,
+        metrics: GenerationMetrics,
+        finish_reason: Option<&str>,
+        error: Option<&str>,
+        raw_response: Option<&str>,
+    ) {
+        let finished_at_ms = now_epoch_ms();
+        let (duration_ms, timings_out) = {
+            let mut inner = self.inner.lock().unwrap();
+            let rt = inner.active_rt.remove(id);
+            let duration_ms = rt
+                .as_ref()
+                .map(|r| r.started_at.elapsed().as_secs_f64() * 1e3)
+                .unwrap_or(0.0);
+
+            if status == "error" {
+                inner.error_requests = inner.error_requests.saturating_add(1);
+            } else if status == "cancelled" {
+                inner.cancelled_requests = inner.cancelled_requests.saturating_add(1);
+            }
+            inner.total_prompt_tokens = inner
+                .total_prompt_tokens
+                .saturating_add(usage.prompt_tokens as u64);
+            inner.total_cached_tokens = inner
+                .total_cached_tokens
+                .saturating_add(metrics.cached_tokens as u64);
+            inner.total_completion_tokens = inner
+                .total_completion_tokens
+                .saturating_add(usage.completion_tokens as u64);
+
+            let mtp_acc = if metrics.mtp_drafts > 0 {
+                (metrics.mtp_accepted as f64) / (metrics.mtp_drafts as f64)
+            } else {
+                0.0
+            };
+
+            let ttft_ms = if metrics.ttft_ms > 0.0 {
+                metrics.ttft_ms
+            } else {
+                rt.as_ref()
+                    .and_then(|r| {
+                        r.first_token_at.map(|t1| {
+                            t1.saturating_duration_since(r.started_at).as_secs_f64() * 1e3
+                        })
+                    })
+                    .unwrap_or(0.0)
+            };
+            if ttft_ms > 0.0 {
+                inner.ttft_sum_ms += ttft_ms;
+                inner.ttft_samples = inner.ttft_samples.saturating_add(1);
+            }
+            let decode_tok_s = if metrics.dec_tok_s > 0.0 {
+                metrics.dec_tok_s
+            } else if duration_ms > 0.0 && usage.completion_tokens > 0 {
+                usage.completion_tokens as f64 / (duration_ms / 1e3)
+            } else {
+                0.0
+            };
+            if decode_tok_s > 0.0 {
+                inner.dec_sum += decode_tok_s;
+                inner.dec_samples = inner.dec_samples.saturating_add(1);
+            }
+            let prefill_tok_s = if ttft_ms > 0.0 && usage.prompt_tokens > 0 {
+                usage.prompt_tokens as f64 / (ttft_ms / 1e3)
+            } else {
+                0.0
+            };
+            if prefill_tok_s > 0.0 {
+                inner.last_prefill_tok_s = prefill_tok_s;
+                inner.last_prefill_done = usage.prompt_tokens;
+                inner.last_prefill_total = usage.prompt_tokens;
+                inner.pre_sum += prefill_tok_s;
+                inner.pre_samples = inner.pre_samples.saturating_add(1);
+            }
+
+            let timings = RequestTimings {
+                ttft_ms,
+                prefill_done: usage.prompt_tokens,
+                prefill_total: usage.prompt_tokens,
+                prefill_tok_s,
+                decode_tok_s,
+                win_tok_s: decode_tok_s,
+                avg_tok_s: decode_tok_s,
+                prompt_tokens: usage.prompt_tokens,
+                completion_tokens: usage.completion_tokens,
+                cached_tok: metrics.cached_tokens,
+                expert_hit_pct: metrics.expert_hit_pct,
+                mtp_acc,
+                batch: metrics.batch_size.max(1),
+                finish_reason: finish_reason.map(ToOwned::to_owned),
+                error: error.map(ToOwned::to_owned),
+            };
+
+            if self.enabled
+                && let Some(req) = inner.find_mut(id)
+            {
+                req.status = status.to_string();
+                req.http_status = http_status;
+                req.finished_at_ms = Some(finished_at_ms);
+                req.duration_ms = duration_ms;
+                req.timings = timings.clone();
+                if let Some(raw) = raw_response {
+                    cap_field_bytes(&mut req.raw_response, raw, MAX_MONITOR_FIELD_BYTES);
+                }
+            }
+            (duration_ms, timings)
+        };
+
+        self.emit(
+            "request_finish",
+            json!({
+                "id": id,
+                "status": status,
+                "http_status": http_status,
+                "duration_ms": duration_ms,
+                "finish_reason": finish_reason,
+                "error": error,
+                "timings": timings_out,
+                "usage": usage,
+            }),
+        );
+    }
+
+    pub fn cancel_request(&self, id: &str) -> bool {
+        let inner = self.inner.lock().unwrap();
+        if let Some(rt) = inner.active_rt.get(id) {
+            rt.cancel.store(true, Ordering::Release);
+            return true;
+        }
+        false
+    }
+
+    pub fn cancel_all_active(&self) {
+        let inner = self.inner.lock().unwrap();
+        for rt in inner.active_rt.values() {
+            rt.cancel.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn clear_finished(&self) -> (usize, usize) {
+        let mut inner = self.inner.lock().unwrap();
+        let before = inner.requests.len();
+        inner.requests.retain(|r| r.status == "active");
+        let remaining = inner.requests.len();
+        (before.saturating_sub(remaining), remaining)
+    }
+
+    pub fn list_summaries(
+        &self,
+        q: Option<&str>,
+        filter: Option<&str>,
+        limit: Option<usize>,
+    ) -> Vec<MonitoredRequestSummary> {
+        let inner = self.inner.lock().unwrap();
+        let needle = q
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let filter_mode = filter.map(|s| s.trim().to_ascii_lowercase());
+        let cap = limit
+            .unwrap_or(MAX_MONITOR_REQUESTS)
+            .min(MAX_MONITOR_REQUESTS);
+        inner
+            .requests
+            .iter()
+            .filter(|r| {
+                if let Some(ref f) = filter_mode {
+                    match f.as_str() {
+                        "active" if r.status != "active" => return false,
+                        "errors" | "error" if r.status != "error" => return false,
+                        _ => {}
+                    }
+                }
+                if let Some(ref n) = needle {
+                    let hay = format!("{} {} {}", r.id, r.path, r.model).to_ascii_lowercase();
+                    if !hay.contains(n) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .take(cap)
+            .map(MonitoredRequest::summary)
+            .collect()
+    }
+
+    pub fn get_request(&self, id: &str) -> Option<MonitoredRequest> {
+        let inner = self.inner.lock().unwrap();
+        inner.requests.iter().find(|r| r.id == id).cloned()
+    }
+
+    pub fn record_telemetry_tick(
+        &self,
+        tel: &TelemetryMetadata,
+    ) -> (f64, u32, u32, f64, MonitorStats) {
+        let mut inner = self.inner.lock().unwrap();
+        let dec = inner.current_decode_tok_s();
+        let pre = inner.last_prefill_tok_s;
+        let pdone = inner.last_prefill_done;
+        let ptot = inner.last_prefill_total;
+        let pt = SparkPoint {
+            ts_ms: now_epoch_ms(),
+            decode_tok_s: dec,
+            prefill_tok_s: pre,
+            expert_hit_pct: tel.expert_hit_pct,
+            vram_used_mib: tel.vram_used_mib,
+        };
+        if inner.spark_history.len() >= MAX_SPARK_POINTS {
+            inner.spark_history.pop_front();
+        }
+        inner.spark_history.push_back(pt);
+        (dec, pdone, ptot, pre, inner.stats())
+    }
+
+    pub fn build_ui_state_payload<S: InferenceService>(&self, service: &S) -> UiStateResponse {
+        let snap = service.ui_state();
+        let mut inner = self.inner.lock().unwrap();
+        let dec = inner.current_decode_tok_s();
+        let stats = inner.stats();
+        let active_requests: Vec<ActiveRequestSnippet> = inner
+            .requests
+            .iter()
+            .filter(|r| r.status == "active")
+            .map(|r| ActiveRequestSnippet {
+                id: r.id.clone(),
+                path: r.path.clone(),
+                model: r.model.clone(),
+                output: r.output.clone(),
+                reasoning: r.reasoning.clone(),
+                win_tok_s: r.timings.win_tok_s,
+                output_tokens: r.timings.completion_tokens,
+            })
+            .collect();
+        let recent_logs: Vec<LogEntry> = inner.logs.iter().cloned().collect();
+        if inner.spark_history.is_empty() {
+            let prefill_tok_s = inner.last_prefill_tok_s;
+            inner.spark_history.push_back(SparkPoint {
+                ts_ms: now_epoch_ms(),
+                decode_tok_s: dec,
+                prefill_tok_s,
+                expert_hit_pct: snap.telemetry.expert_hit_pct,
+                vram_used_mib: snap.telemetry.vram_used_mib,
+            });
+        }
+        let sparkline_history: Vec<SparkPoint> = inner.spark_history.iter().cloned().collect();
+        UiStateResponse {
+            enabled: self.enabled,
+            uptime_s: self.uptime_secs(),
+            telemetry: snap.telemetry,
+            models: snap.models,
+            slots: snap.slots,
+            hardware: snap.hardware,
+            stats: stats.clone(),
+            decode_tok_s: dec,
+            avg_decode_tok_s: stats.avg_decode_tok_s,
+            prefill_tok_s: inner.last_prefill_tok_s,
+            prefill_done: inner.last_prefill_done,
+            prefill_total: inner.last_prefill_total,
+            active_requests,
+            recent_logs,
+            sparkline_history,
+        }
+    }
+
+    pub fn broadcast_models_changed(&self, models: &[ModelRuntimeState]) {
+        self.emit("models_changed", json!({ "models": models }));
+    }
+}
+
+fn cap_json_value(val: Value, max_bytes: usize) -> Value {
+    let Ok(serialized) = serde_json::to_string(&val) else {
+        return Value::Null;
+    };
+    if serialized.len() <= max_bytes {
+        return val;
+    }
+    let mut capped = String::new();
+    cap_field_bytes(&mut capped, &serialized, max_bytes);
+    json!({ "_truncated_json": capped })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActiveRequestSnippet {
+    pub id: String,
+    pub path: String,
+    pub model: String,
+    pub output: String,
+    pub reasoning: String,
+    pub win_tok_s: f64,
+    pub output_tokens: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UiStateResponse {
+    pub enabled: bool,
+    pub uptime_s: u64,
+    pub telemetry: TelemetryMetadata,
+    pub models: Vec<ModelRuntimeState>,
+    pub slots: Vec<SlotState>,
+    pub hardware: HardwareMemoryState,
+    pub stats: MonitorStats,
+    pub decode_tok_s: f64,
+    pub avg_decode_tok_s: f64,
+    pub prefill_tok_s: f64,
+    pub prefill_done: u32,
+    pub prefill_total: u32,
+    pub active_requests: Vec<ActiveRequestSnippet>,
+    pub recent_logs: Vec<LogEntry>,
+    pub sparkline_history: Vec<SparkPoint>,
+}
+
+fn read_web_asset(web_dir: Option<&Path>, file: &str) -> Option<(String, &'static str)> {
+    let (embedded, content_type) = match file {
+        "index.html" => (EMBED_INDEX_HTML, "text/html; charset=utf-8"),
+        "app.css" => (EMBED_APP_CSS, "text/css; charset=utf-8"),
+        "app.js" => (EMBED_APP_JS, "application/javascript; charset=utf-8"),
+        "monitor.js" => (EMBED_MONITOR_JS, "application/javascript; charset=utf-8"),
+        _ => return None,
+    };
+    if let Some(dir) = web_dir {
+        let candidate = dir.join(file);
+        if let Ok(content) = std::fs::read_to_string(candidate) {
+            return Some((content, content_type));
+        }
+    }
+    Some((embedded.to_string(), content_type))
+}
+
+pub async fn serve_index<S: InferenceService>(State(state): State<AppState<S>>) -> Response {
+    let (body, ct) = read_web_asset(state.web_dir.as_deref(), "index.html")
+        .unwrap_or_else(|| (EMBED_INDEX_HTML.to_string(), "text/html; charset=utf-8"));
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, ct),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+pub async fn serve_web_asset<S: InferenceService>(
+    State(state): State<AppState<S>>,
+    AxumPath(file): AxumPath<String>,
+) -> Response {
+    let Some((body, ct)) = read_web_asset(state.web_dir.as_deref(), &file) else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, ct),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+pub async fn get_ui_state<S: InferenceService>(
+    State(state): State<AppState<S>>,
+    headers: HeaderMap,
+) -> Response {
+    let req_id = resolve_request_id(&headers);
+    let payload = state.monitor.build_ui_state_payload(state.service.as_ref());
+    with_request_id((StatusCode::OK, Json(payload)).into_response(), &req_id)
+}
+
+pub async fn get_ui_events<S: InferenceService>(
+    State(state): State<AppState<S>>,
+    headers: HeaderMap,
+) -> Response {
+    let req_id = resolve_request_id(&headers);
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(128);
+    let mut b_rx = state.monitor.subscribe();
+    let service = Arc::clone(&state.service);
+    let monitor = Arc::clone(&state.monitor);
+    let shutdown = Arc::clone(&state.shutdown);
+    let shutdown_flag = Arc::clone(&state.shutdown_flag);
+
+    tokio::spawn(async move {
+        if shutdown_flag.load(Ordering::Acquire) {
+            return;
+        }
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                _ = shutdown.notified() => return,
+                _ = tick.tick() => {
+                    let snap = service.ui_state();
+                    let (dec, pdone, ptot, pre, stats) =
+                        monitor.record_telemetry_tick(&snap.telemetry);
+                    let payload = json!({
+                        "uptime_s": monitor.uptime_secs(),
+                        "telemetry": snap.telemetry,
+                        "models": snap.models,
+                        "slots": snap.slots,
+                        "hardware": snap.hardware,
+                        "stats": stats,
+                        "decode_tok_s": dec,
+                        "avg_decode_tok_s": stats.avg_decode_tok_s,
+                        "prefill_tok_s": pre,
+                        "prefill_done": pdone,
+                        "prefill_total": ptot,
+                    });
+                    if let Ok(data) = serde_json::to_string(&payload)
+                        && tx
+                            .send(Ok(Event::default().event("telemetry").data(data)))
+                            .await
+                            .is_err()
+                    {
+                        return;
+                    }
+                }
+                ev = b_rx.recv() => {
+                    match ev {
+                        Ok(msg) => {
+                            if tx
+                                .send(Ok(Event::default().event(msg.event).data(msg.data)))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => return,
+                    }
+                }
+            }
+        }
+    });
+
+    let resp = Sse::new(ReceiverStream::new(rx))
+        .keep_alive(KeepAlive::default())
+        .into_response();
+    with_request_id(resp, &req_id)
+}
+
+fn parse_query_params(raw: Option<&str>) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Some(qs) = raw else {
+        return map;
+    };
+    for pair in qs.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        map.insert(k.to_string(), percent_decode(v));
+    }
+    map
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+pub async fn list_ui_requests<S: InferenceService>(
+    State(state): State<AppState<S>>,
+    headers: HeaderMap,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
+    let req_id = resolve_request_id(&headers);
+    let params = parse_query_params(raw_query.as_deref());
+    let q = params.get("q").map(String::as_str);
+    let filter = params.get("filter").map(String::as_str);
+    let limit = params.get("limit").and_then(|v| v.parse::<usize>().ok());
+    let requests = state.monitor.list_summaries(q, filter, limit);
+    with_request_id(
+        (
+            StatusCode::OK,
+            Json(json!({
+                "enabled": state.monitor.is_enabled(),
+                "requests": requests,
+            })),
+        )
+            .into_response(),
+        &req_id,
+    )
+}
+
+pub async fn get_ui_request<S: InferenceService>(
+    State(state): State<AppState<S>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let req_id = resolve_request_id(&headers);
+    match state.monitor.get_request(&id) {
+        Some(record) => with_request_id((StatusCode::OK, Json(record)).into_response(), &req_id),
+        None => with_request_id(
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("request '{id}' not found") })),
+            )
+                .into_response(),
+            &req_id,
+        ),
+    }
+}
+
+pub async fn cancel_ui_request<S: InferenceService>(
+    State(state): State<AppState<S>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let req_id = resolve_request_id(&headers);
+    let cancelled_mon = state.monitor.cancel_request(&id);
+    let cancelled_svc = state.service.cancel_request(&id);
+    if cancelled_mon || cancelled_svc {
+        state
+            .monitor
+            .push_log("WARN", "ui", &format!("cancelled request id={id}"));
+        with_request_id(
+            (StatusCode::OK, Json(json!({ "cancelled": true, "id": id }))).into_response(),
+            &req_id,
+        )
+    } else {
+        with_request_id(
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "cancelled": false, "error": format!("active request '{id}' not found") })),
+            )
+                .into_response(),
+            &req_id,
+        )
+    }
+}
+
+pub async fn clear_ui_requests<S: InferenceService>(
+    State(state): State<AppState<S>>,
+    headers: HeaderMap,
+) -> Response {
+    let req_id = resolve_request_id(&headers);
+    let (cleared, remaining_active) = state.monitor.clear_finished();
+    with_request_id(
+        (
+            StatusCode::OK,
+            Json(json!({
+                "cleared": cleared,
+                "remaining_active": remaining_active,
+            })),
+        )
+            .into_response(),
+        &req_id,
+    )
+}
+
+fn map_ui_model_error(err: ServerError) -> Response {
+    let status = match &err {
+        ServerError::BadRequest(_) => StatusCode::BAD_REQUEST,
+        ServerError::NotFound(_) => StatusCode::NOT_FOUND,
+        ServerError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+        ServerError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, Json(json!({ "error": err.to_string() }))).into_response()
+}
+
+pub async fn load_ui_model<S: InferenceService>(
+    State(state): State<AppState<S>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let req_id = resolve_request_id(&headers);
+    let svc = Arc::clone(&state.service);
+    let model_id = id.clone();
+    let res = match tokio::task::spawn_blocking(move || svc.load_model(&model_id)).await {
+        Ok(r) => r,
+        Err(e) => Err(ServerError::Internal(format!("load worker failed: {e}"))),
+    };
+    let resp = match res {
+        Ok(model_state) => {
+            state
+                .monitor
+                .push_log("INFO", "models", &format!("loaded model={id}"));
+            let models = state.service.models_state();
+            state.monitor.broadcast_models_changed(&models);
+            (StatusCode::OK, Json(model_state)).into_response()
+        }
+        Err(err) => {
+            state
+                .monitor
+                .push_log("WARN", "models", &format!("load failed model={id}: {err}"));
+            map_ui_model_error(err)
+        }
+    };
+    with_request_id(resp, &req_id)
+}
+
+pub async fn unload_ui_model<S: InferenceService>(
+    State(state): State<AppState<S>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let req_id = resolve_request_id(&headers);
+    let svc = Arc::clone(&state.service);
+    let model_id = id.clone();
+    let res = match tokio::task::spawn_blocking(move || svc.unload_model(&model_id)).await {
+        Ok(r) => r,
+        Err(e) => Err(ServerError::Internal(format!("unload worker failed: {e}"))),
+    };
+    let resp = match res {
+        Ok(ack) => {
+            state
+                .monitor
+                .push_log("INFO", "models", &format!("unloaded model={id}"));
+            let models = state.service.models_state();
+            state.monitor.broadcast_models_changed(&models);
+            (StatusCode::OK, Json(ack)).into_response()
+        }
+        Err(err) => {
+            state.monitor.push_log(
+                "WARN",
+                "models",
+                &format!("unload failed model={id}: {err}"),
+            );
+            map_ui_model_error(err)
+        }
+    };
+    with_request_id(resp, &req_id)
+}

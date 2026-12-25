@@ -174,6 +174,7 @@ impl PrefixNode {
 pub struct PrefixDag {
     nodes: HashMap<BlockHash, PrefixNode>,
     sdsa_pages: HashMap<BlockHash, Vec<KvPageHandle>>,
+    overflow_sdsa_pages: HashMap<BlockHash, Vec<Vec<KvPageHandle>>>,
 }
 
 impl PrefixDag {
@@ -193,10 +194,28 @@ impl PrefixDag {
         gdp_checkpoint: Option<GdpCheckpointHandle>,
     ) {
         let first = pages.first().copied();
-        let inserted = match self.nodes.get_mut(&hash) {
+        match self.nodes.get_mut(&hash) {
             Some(existing) => {
                 existing.refcount += 1;
-                false
+                if existing.gdp_checkpoint.is_none() {
+                    existing.gdp_checkpoint = gdp_checkpoint;
+                }
+                match self.sdsa_pages.entry(hash) {
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        existing.kv_page = first;
+                        if !pages.is_empty() {
+                            e.insert(pages);
+                        }
+                    }
+                    std::collections::hash_map::Entry::Occupied(e) => {
+                        if !pages.is_empty() && e.get() != &pages {
+                            self.overflow_sdsa_pages
+                                .entry(hash)
+                                .or_default()
+                                .push(pages);
+                        }
+                    }
+                }
             }
             None => {
                 self.nodes.insert(
@@ -210,11 +229,54 @@ impl PrefixDag {
                         refcount: 1,
                     },
                 );
-                true
+                if !pages.is_empty() {
+                    self.sdsa_pages.insert(hash, pages);
+                }
             }
-        };
-        if inserted || !self.sdsa_pages.contains_key(&hash) {
-            self.sdsa_pages.insert(hash, pages);
+        }
+    }
+
+    pub fn try_insert_sdsa(
+        &mut self,
+        hash: BlockHash,
+        parent: BlockHash,
+        token_count: usize,
+        pages: Vec<KvPageHandle>,
+        gdp_checkpoint: Option<GdpCheckpointHandle>,
+    ) -> Result<(), Vec<KvPageHandle>> {
+        let first = pages.first().copied();
+        match self.nodes.get_mut(&hash) {
+            Some(existing) => match self.sdsa_pages.entry(hash) {
+                std::collections::hash_map::Entry::Occupied(_) => Err(pages),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    existing.refcount += 1;
+                    existing.kv_page = first;
+                    if existing.gdp_checkpoint.is_none() {
+                        existing.gdp_checkpoint = gdp_checkpoint;
+                    }
+                    if !pages.is_empty() {
+                        e.insert(pages);
+                    }
+                    Ok(())
+                }
+            },
+            None => {
+                self.nodes.insert(
+                    hash,
+                    PrefixNode {
+                        hash,
+                        parent,
+                        token_count,
+                        kv_page: first,
+                        gdp_checkpoint,
+                        refcount: 1,
+                    },
+                );
+                if !pages.is_empty() {
+                    self.sdsa_pages.insert(hash, pages);
+                }
+                Ok(())
+            }
         }
     }
 
@@ -228,7 +290,12 @@ impl PrefixDag {
             .get_mut(&hash)
             .ok_or(KvError::MissingPrefixNode)?;
         node.kv_page = pages.first().copied();
-        self.sdsa_pages.insert(hash, pages);
+        if let Some(prev) = self.sdsa_pages.insert(hash, pages)
+            && !prev.is_empty()
+            && self.sdsa_pages.get(&hash) != Some(&prev)
+        {
+            self.overflow_sdsa_pages.entry(hash).or_default().push(prev);
+        }
         Ok(())
     }
 
@@ -237,6 +304,10 @@ impl PrefixDag {
             node.kv_page = None;
         }
         self.sdsa_pages.remove(&hash)
+    }
+
+    pub fn take_overflow_sdsa_pages(&mut self, hash: BlockHash) -> Vec<Vec<KvPageHandle>> {
+        self.overflow_sdsa_pages.remove(&hash).unwrap_or_default()
     }
 
     pub fn sdsa_pages(&self, hash: BlockHash) -> Option<&[KvPageHandle]> {
@@ -294,6 +365,7 @@ impl PrefixDag {
             };
             if remove && let Some(n) = self.nodes.remove(&cur) {
                 self.sdsa_pages.remove(&cur);
+                self.overflow_sdsa_pages.remove(&cur);
                 freed.push(n);
             }
             cur = parent;
@@ -315,11 +387,23 @@ impl PrefixDag {
             } else {
                 break;
             };
-            if remove && let Some(n) = self.nodes.remove(&cur) {
-                if let Some(pages) = self.sdsa_pages.remove(&cur) {
+            if remove {
+                if let Some(n) = self.nodes.remove(&cur) {
+                    if let Some(pages) = self.sdsa_pages.remove(&cur) {
+                        freed_pages.push(pages);
+                    }
+                    if let Some(extra) = self.overflow_sdsa_pages.remove(&cur) {
+                        freed_pages.extend(extra);
+                    }
+                    freed_nodes.push(n);
+                }
+            } else if let Some(stack) = self.overflow_sdsa_pages.get_mut(&cur) {
+                if let Some(pages) = stack.pop() {
                     freed_pages.push(pages);
                 }
-                freed_nodes.push(n);
+                if stack.is_empty() {
+                    self.overflow_sdsa_pages.remove(&cur);
+                }
             }
             cur = parent;
         }
@@ -524,6 +608,16 @@ impl InclusiveDecayLfuCache {
     pub fn exp_in_slot(&self, slot: usize) -> Option<usize> {
         let e = *self.exp_in_slot.get(slot)?;
         (e >= 0).then_some(e as usize)
+    }
+
+    pub fn clear_slot_if_expert(&mut self, slot: usize, expert_id: usize) {
+        if slot < self.num_slots && self.exp_in_slot[slot] == expert_id as i32 {
+            self.exp_in_slot[slot] = -1;
+            if expert_id < self.num_experts && self.slot_of_exp[expert_id] == slot as i32 {
+                self.slot_of_exp[expert_id] = -1;
+            }
+            self.last_use[slot] = 0;
+        }
     }
 
     pub fn peek_slot(&self, expert_id: usize) -> Option<usize> {
@@ -1435,5 +1529,286 @@ mod tests {
             "prof_dec={prof_dec} naive_dec={naive_dec}"
         );
         assert!(prof_dec >= naive_dec);
+    }
+
+    #[test]
+    fn gdp_grow_from_arena_rolls_back_partial_superblocks_and_reclaims() {
+        let sb = 4 << 20;
+        let ckpt_bytes = 6 << 20;
+        let mut arena = TwoSidedSuperblockArena::new(0x1000_0000, 4 * sb, sb);
+        for _ in 0..3 {
+            arena.alloc_expert_block().unwrap();
+        }
+        assert_eq!(arena.free_blocks(), 1);
+        let saved_kv_lo = arena.kv_lo;
+        let mut gdp = GdpCheckpointPool::empty(ckpt_bytes).unwrap();
+        assert!(matches!(
+            gdp.grow_from_arena(&mut arena),
+            Err(KvError::Cuda(caldera_cuda::CudaError::OutOfArena))
+        ));
+        assert_eq!(arena.kv_lo, saved_kv_lo);
+
+        arena.expert_hi -= 1;
+        assert_eq!(arena.free_blocks(), 2);
+        let h = gdp
+            .alloc_slot_or_grow(&mut arena, BlockHash([9u8; 32]), 384)
+            .unwrap();
+        assert_eq!(arena.kv_lo, 2);
+        assert_eq!(gdp.owned_superblocks(), 2);
+        assert_eq!(gdp.reclaim_empty_superblocks(&mut arena), 0);
+        gdp.free_slot(h).unwrap();
+        assert_eq!(gdp.reclaim_empty_superblocks(&mut arena), 2);
+        assert_eq!(arena.kv_lo, 4);
+        assert_eq!(gdp.capacity(), 0);
+        assert_eq!(gdp.allocated_slots(), 0);
+    }
+
+    #[test]
+    fn prefix_dag_duplicate_insert_sdsa_never_leaks_pages() {
+        let sb = 4 << 20;
+        let mut arena = TwoSidedSuperblockArena::new(0x2000_0000, 16 * sb, sb);
+        let mut kv = PagedKvAllocator::for_mistral5_sdsa(&arena).unwrap();
+        let mut dag = PrefixDag::default();
+        let h0 = BlockHash([0x42; 32]);
+
+        let pages_a = kv.alloc_pages(&mut arena, 4).unwrap();
+        let pages_b = kv.alloc_pages(&mut arena, 4).unwrap();
+        assert_eq!(kv.allocated_pages(), 8);
+
+        dag.insert_sdsa(h0, BlockHash::ROOT, 384, pages_a, None);
+        dag.insert_sdsa(h0, BlockHash::ROOT, 384, pages_b, None);
+        assert_eq!(dag.get(h0).unwrap().refcount, 2);
+
+        let (freed_nodes1, freed_pages1) = dag.release_chain_sdsa(h0);
+        assert!(freed_nodes1.is_empty());
+        assert_eq!(freed_pages1.len(), 1);
+        for batch in freed_pages1 {
+            for p in batch {
+                kv.free_page(p).unwrap();
+            }
+        }
+        assert_eq!(kv.allocated_pages(), 4);
+
+        let (freed_nodes2, freed_pages2) = dag.release_chain_sdsa(h0);
+        assert_eq!(freed_nodes2.len(), 1);
+        assert_eq!(freed_pages2.len(), 1);
+        for batch in freed_pages2 {
+            for p in batch {
+                kv.free_page(p).unwrap();
+            }
+        }
+        assert_eq!(kv.allocated_pages(), 0);
+        kv.reclaim_empty_superblocks(&mut arena);
+        assert_eq!(arena.kv_lo, arena.total_blocks);
+    }
+
+    mod state_machine_proptests {
+        use super::*;
+        use proptest::prelude::*;
+        use std::collections::HashSet;
+
+        #[derive(Debug, Clone)]
+        enum SmOp {
+            AllocKv(u8),
+            IncKv(usize),
+            FreeKv(usize),
+            AllocGdp(u8),
+            FreeGdp(usize),
+            ReclaimKvGdp,
+            ExtendExperts(u8),
+            SeedExperts,
+            ShrinkExperts(u8),
+            StepAsync(u8, u8, bool),
+            FlushOrAbortPromos(bool),
+        }
+
+        fn op_strategy() -> impl Strategy<Value = SmOp> {
+            prop_oneof![
+                (1u8..=4).prop_map(SmOp::AllocKv),
+                (0usize..64).prop_map(SmOp::IncKv),
+                (0usize..64).prop_map(SmOp::FreeKv),
+                (1u8..=2).prop_map(SmOp::AllocGdp),
+                (0usize..32).prop_map(SmOp::FreeGdp),
+                Just(SmOp::ReclaimKvGdp),
+                (1u8..=3).prop_map(SmOp::ExtendExperts),
+                Just(SmOp::SeedExperts),
+                (1u8..=3).prop_map(SmOp::ShrinkExperts),
+                (0u8..4, 0u8..8, any::<bool>()).prop_map(|(l, e, p)| SmOp::StepAsync(l, e, p)),
+                any::<bool>().prop_map(SmOp::FlushOrAbortPromos),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(16))]
+            #[test]
+            fn arena_kv_gdp_expert_invariants_hold_over_1000_random_ops(
+                ops in proptest::collection::vec(op_strategy(), 1000)
+            ) {
+                let sb = 1usize << 20;
+                let total_sbs = 24usize;
+                let page_bytes = 256usize << 10;
+                let ckpt_bytes = 1536usize << 10;
+                let blob_bytes = 256usize << 10;
+                let n_layers = 3usize;
+                let n_experts = 6usize;
+                let weights = [1u32, 1, 1];
+
+                let mut arena = TwoSidedSuperblockArena::new(0x8000_0000, total_sbs * sb, sb);
+                let mut kv =
+                    PagedKvAllocator::new(arena.base_ptr, arena.superblock_bytes, page_bytes)
+                        .unwrap();
+                let mut gdp = GdpCheckpointPool::empty(ckpt_bytes).unwrap();
+                let mut bank = ExpertCacheBank::with_layer_slots_and_policy(
+                    n_experts,
+                    &[2, 2, 2],
+                    1,
+                    8,
+                );
+                bank.allocate_slots_from_arena(&mut arena, blob_bytes).unwrap();
+                bank.seed_deterministic_fallback();
+
+                let mut held_kv: Vec<KvPageHandle> = Vec::new();
+                let mut held_gdp: Vec<GdpCheckpointHandle> = Vec::new();
+                let mut hash_seq = 1u64;
+
+                for op in ops {
+                    match op {
+                        SmOp::AllocKv(cnt) => {
+                            if let Ok(hs) = kv.alloc_pages(&mut arena, cnt as usize) {
+                                held_kv.extend(hs);
+                            }
+                        }
+                        SmOp::IncKv(idx) => {
+                            if !held_kv.is_empty() {
+                                let h = held_kv[idx % held_kv.len()];
+                                kv.retain_page(h).unwrap();
+                                held_kv.push(h);
+                            }
+                        }
+                        SmOp::FreeKv(idx) => {
+                            if !held_kv.is_empty() {
+                                let h = held_kv.swap_remove(idx % held_kv.len());
+                                kv.free_page(h).unwrap();
+                            }
+                        }
+                        SmOp::AllocGdp(cnt) => {
+                            for _ in 0..cnt {
+                                let mut hb = [0u8; 32];
+                                hb[..8].copy_from_slice(&hash_seq.to_le_bytes());
+                                hash_seq += 1;
+                                if let Ok(h) = gdp.alloc_slot_or_grow(&mut arena, BlockHash(hb), 128) {
+                                    held_gdp.push(h);
+                                }
+                            }
+                        }
+                        SmOp::FreeGdp(idx) => {
+                            if !held_gdp.is_empty() {
+                                let h = held_gdp.swap_remove(idx % held_gdp.len());
+                                gdp.free_slot(h).unwrap();
+                            }
+                        }
+                        SmOp::ReclaimKvGdp => {
+                            loop {
+                                let r = kv.reclaim_empty_superblocks(&mut arena)
+                                    + gdp.reclaim_empty_superblocks(&mut arena);
+                                if r == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                        SmOp::ExtendExperts(sbs) => {
+                            for op_p in bank.drain_pending_promotions() {
+                                bank.abort_promotion(&op_p);
+                            }
+                            let _ = bank.grow_striped_slots_from_arena(
+                                &mut arena,
+                                sbs as usize,
+                                &weights,
+                            );
+                        }
+                        SmOp::SeedExperts => {
+                            for op_p in bank.drain_pending_promotions() {
+                                bank.abort_promotion(&op_p);
+                            }
+                            bank.seed_deterministic_fallback();
+                        }
+                        SmOp::ShrinkExperts(sbs) => {
+                            for op_p in bank.drain_pending_promotions() {
+                                bank.abort_promotion(&op_p);
+                            }
+                            bank.shrink_top_superblocks(&mut arena, sbs as usize);
+                        }
+                        SmOp::StepAsync(l_seed, e_seed, is_decode) => {
+                            let mut trace = Vec::with_capacity(n_layers);
+                            for l in 0..n_layers {
+                                let e0 = ((e_seed as usize) + l + (l_seed as usize)) % n_experts;
+                                let e1 = (e0 + 1) % n_experts;
+                                trace.push(vec![e0, e1]);
+                            }
+                            let phase = if is_decode {
+                                CachePhase::Decode
+                            } else {
+                                CachePhase::Prefill
+                            };
+                            let _ = bank.record_step_async_tokens_with_phase(&trace, 1, 4, phase);
+                        }
+                        SmOp::FlushOrAbortPromos(do_flush) => {
+                            if do_flush {
+                                bank.flush_promotions_with(|_| Ok(())).unwrap();
+                            } else {
+                                for op_p in bank.drain_pending_promotions() {
+                                    bank.abort_promotion(&op_p);
+                                }
+                            }
+                        }
+                    }
+
+                    prop_assert!(arena.expert_hi <= arena.kv_lo);
+                    prop_assert!(arena.kv_lo <= arena.total_blocks);
+
+                    let unique_kv: HashSet<u32> = held_kv.iter().map(|h| h.0).collect();
+                    let active_unique = unique_kv
+                        .iter()
+                        .filter(|&&id| kv.page_refcount(KvPageHandle(id)) > 0)
+                        .count();
+                    prop_assert_eq!(kv.allocated_pages(), unique_kv.len());
+                    prop_assert_eq!(kv.allocated_pages(), active_unique);
+
+                    for &id in &unique_kv {
+                        let expected_rc = held_kv.iter().filter(|h| h.0 == id).count() as u32;
+                        prop_assert_eq!(kv.page_refcount(KvPageHandle(id)), expected_rc);
+                    }
+
+                    let all_on_card = (0..n_layers).all(|l| bank.is_layer_all_resident(l));
+                    if all_on_card {
+                        for l in 0..n_layers {
+                            for eid in 0..n_experts {
+                                prop_assert_ne!(bank.vram_slot_ptr(l, eid), 0);
+                            }
+                        }
+                    }
+                }
+
+                for h in held_kv.drain(..) {
+                    kv.free_page(h).unwrap();
+                }
+                for h in held_gdp.drain(..) {
+                    gdp.free_slot(h).unwrap();
+                }
+                for op_p in bank.drain_pending_promotions() {
+                    bank.abort_promotion(&op_p);
+                }
+                loop {
+                    let r = kv.reclaim_empty_superblocks(&mut arena)
+                        + gdp.reclaim_empty_superblocks(&mut arena);
+                    if r == 0 {
+                        break;
+                    }
+                }
+                prop_assert_eq!(kv.allocated_pages(), 0);
+                prop_assert_eq!(gdp.allocated_slots(), 0);
+                prop_assert_eq!(arena.kv_lo, arena.total_blocks);
+            }
+        }
     }
 }

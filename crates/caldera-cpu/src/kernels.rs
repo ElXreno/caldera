@@ -3584,7 +3584,19 @@ pub(crate) fn mxfp4_sparse_down_colmajor_rows(
     if r0 >= r1 || batch == 0 {
         return;
     }
-    debug_assert!(r0.is_multiple_of(64) && r1.is_multiple_of(64));
+    assert!(
+        !w_colmajor.is_null()
+            && !out_base.is_null()
+            && (active_cgs.is_empty() || !hidden_interleaved.is_null())
+            && active_cgs.len() == active_masks.len()
+            && latent_dim > 0
+            && latent_dim.is_multiple_of(64)
+            && r0.is_multiple_of(64)
+            && r1.is_multiple_of(64)
+            && r1 <= latent_dim
+            && r1 <= out_stride,
+        "mxfp4_sparse_down_colmajor_rows out of bounds: r0={r0} r1={r1} latent_dim={latent_dim} out_stride={out_stride}"
+    );
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")

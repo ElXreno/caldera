@@ -189,6 +189,16 @@ impl<const MAX_BATCH: usize> PendingVerifyRouting<MAX_BATCH> {
         self.resolved[..self.batch].iter().all(|&r| r)
     }
 
+    pub fn drop_slot(&mut self, seq_slot: usize) -> bool {
+        for bi in 0..self.batch {
+            if self.seq_slots[bi] == seq_slot && !self.resolved[bi] {
+                self.accepted_lens[bi] = 0;
+                self.resolved[bi] = true;
+            }
+        }
+        self.resolved[..self.batch].iter().all(|&r| r)
+    }
+
     pub fn build_row_kept(&self) -> Vec<bool> {
         build_row_kept_mask(
             self.batch,

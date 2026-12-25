@@ -3449,6 +3449,7 @@ impl GlimmerTreeFuncs {
         unsafe { m_cfg.launch(rt, self.tree_decode_merge, stream, &mut m_args) }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn launch_farkv_staged_tree_decode_attn(
         &self,
         rt: &CudaRuntime,
@@ -3457,107 +3458,99 @@ impl GlimmerTreeFuncs {
         stage_v: [CuDevicePtr; 2],
         stage_cap_bytes: usize,
         far_chunks: &[FarKvHostSpan],
+        copy_done: [caldera_cuda::CuEvent; 2],
+        stage_free: [caldera_cuda::CuEvent; 2],
     ) -> Result<(), CudaError> {
         let has_resident = base.key_hi > base.key_lo;
         let total_passes = far_chunks.len() + usize::from(has_resident);
         if total_passes == 0 {
             return Ok(());
         }
-        let copy_done = [rt.create_blocking_event()?, rt.create_blocking_event()?];
-        let stage_free = [rt.create_blocking_event()?, rt.create_blocking_event()?];
 
-        let run_res = (|| -> Result<(), CudaError> {
-            let compute = rt.compute_stream;
-            let copy = rt.copy_stream;
-            for &ev in &stage_free {
-                rt.record_event(ev, compute)?;
+        let compute = rt.compute_stream;
+        let copy = rt.copy_stream;
+        for &ev in &stage_free {
+            rt.record_event(ev, compute)?;
+        }
+        if !far_chunks.is_empty() {
+            let c0 = &far_chunks[0];
+            let bytes0 = (c0.num_cells as usize) * c0.cell_bytes;
+            if bytes0 > stage_cap_bytes {
+                return Err(CudaError::InvalidArg(format!(
+                    "FarKv chunk bytes {} > stage_cap_bytes {}",
+                    bytes0, stage_cap_bytes
+                )));
             }
-            if !far_chunks.is_empty() {
-                let c0 = &far_chunks[0];
-                let bytes0 = (c0.num_cells as usize) * c0.cell_bytes;
-                if bytes0 > stage_cap_bytes {
+            rt.stream_wait_event(copy, stage_free[0])?;
+            rt.copy_htod_async_raw(stage_k[0], c0.k_host as *const c_void, bytes0, copy)?;
+            rt.copy_htod_async_raw(stage_v[0], c0.v_host as *const c_void, bytes0, copy)?;
+            rt.record_event(copy_done[0], copy)?;
+        }
+
+        for (idx, chunk) in far_chunks.iter().enumerate() {
+            let buf = idx & 1;
+            if idx + 1 < far_chunks.len() {
+                let nxt = &far_chunks[idx + 1];
+                let nxt_buf = buf ^ 1;
+                let nbytes = (nxt.num_cells as usize) * nxt.cell_bytes;
+                if nbytes > stage_cap_bytes {
                     return Err(CudaError::InvalidArg(format!(
                         "FarKv chunk bytes {} > stage_cap_bytes {}",
-                        bytes0, stage_cap_bytes
+                        nbytes, stage_cap_bytes
                     )));
                 }
-                rt.stream_wait_event(copy, stage_free[0])?;
-                rt.copy_htod_async_raw(stage_k[0], c0.k_host as *const c_void, bytes0, copy)?;
-                rt.copy_htod_async_raw(stage_v[0], c0.v_host as *const c_void, bytes0, copy)?;
-                rt.record_event(copy_done[0], copy)?;
+                rt.stream_wait_event(copy, stage_free[nxt_buf])?;
+                rt.copy_htod_async_raw(
+                    stage_k[nxt_buf],
+                    nxt.k_host as *const c_void,
+                    nbytes,
+                    copy,
+                )?;
+                rt.copy_htod_async_raw(
+                    stage_v[nxt_buf],
+                    nxt.v_host as *const c_void,
+                    nbytes,
+                    copy,
+                )?;
+                rt.record_event(copy_done[nxt_buf], copy)?;
             }
 
-            for (idx, chunk) in far_chunks.iter().enumerate() {
-                let buf = idx & 1;
-                if idx + 1 < far_chunks.len() {
-                    let nxt = &far_chunks[idx + 1];
-                    let nxt_buf = buf ^ 1;
-                    let nbytes = (nxt.num_cells as usize) * nxt.cell_bytes;
-                    if nbytes > stage_cap_bytes {
-                        return Err(CudaError::InvalidArg(format!(
-                            "FarKv chunk bytes {} > stage_cap_bytes {}",
-                            nbytes, stage_cap_bytes
-                        )));
-                    }
-                    rt.stream_wait_event(copy, stage_free[nxt_buf])?;
-                    rt.copy_htod_async_raw(
-                        stage_k[nxt_buf],
-                        nxt.k_host as *const c_void,
-                        nbytes,
-                        copy,
-                    )?;
-                    rt.copy_htod_async_raw(
-                        stage_v[nxt_buf],
-                        nxt.v_host as *const c_void,
-                        nbytes,
-                        copy,
-                    )?;
-                    rt.record_event(copy_done[nxt_buf], copy)?;
-                }
-
-                rt.stream_wait_event(compute, copy_done[buf])?;
-                let mut flags = 0u32;
-                if idx == 0 {
-                    flags |= HYBRID_ATTN_PASS_INIT;
-                }
-                if idx + 1 == total_passes {
-                    flags |= HYBRID_ATTN_PASS_FINALIZE;
-                }
-                let mut sub = base;
-                sub.k_cache = stage_k[buf];
-                sub.v_cache = stage_v[buf];
-                sub.k_cell_stride = chunk.cell_bytes as u64;
-                sub.v_cell_stride = chunk.cell_bytes as u64;
-                sub.kv_base_pos = chunk.kv_base_pos;
-                sub.ring_cells = 0;
-                sub.key_lo = chunk.kv_base_pos;
-                sub.key_hi = chunk.kv_base_pos + chunk.num_cells;
-                sub.tree_anc = 0;
-                sub.tree_w0_dev = 0;
-                sub.pass_flags = flags;
-                sub.enable_pdl = false;
-                self.launch_tree_decode_attn(rt, compute, sub)?;
-                rt.record_event(stage_free[buf], compute)?;
+            rt.stream_wait_event(compute, copy_done[buf])?;
+            let mut flags = 0u32;
+            if idx == 0 {
+                flags |= HYBRID_ATTN_PASS_INIT;
             }
-
-            if has_resident {
-                let mut flags = HYBRID_ATTN_PASS_FINALIZE;
-                if far_chunks.is_empty() {
-                    flags |= HYBRID_ATTN_PASS_INIT;
-                }
-                let mut sub = base;
-                sub.pass_flags = flags;
-                sub.enable_pdl = false;
-                self.launch_tree_decode_attn(rt, compute, sub)?;
+            if idx + 1 == total_passes {
+                flags |= HYBRID_ATTN_PASS_FINALIZE;
             }
-            Ok(())
-        })();
-
-        for b in 0..2 {
-            let _ = rt.destroy_event(copy_done[b]);
-            let _ = rt.destroy_event(stage_free[b]);
+            let mut sub = base;
+            sub.k_cache = stage_k[buf];
+            sub.v_cache = stage_v[buf];
+            sub.k_cell_stride = chunk.cell_bytes as u64;
+            sub.v_cell_stride = chunk.cell_bytes as u64;
+            sub.kv_base_pos = chunk.kv_base_pos;
+            sub.ring_cells = 0;
+            sub.key_lo = chunk.kv_base_pos;
+            sub.key_hi = chunk.kv_base_pos + chunk.num_cells;
+            sub.tree_anc = 0;
+            sub.tree_w0_dev = 0;
+            sub.pass_flags = flags;
+            sub.enable_pdl = false;
+            self.launch_tree_decode_attn(rt, compute, sub)?;
+            rt.record_event(stage_free[buf], compute)?;
         }
-        run_res
+
+        if has_resident {
+            let mut flags = HYBRID_ATTN_PASS_FINALIZE;
+            if far_chunks.is_empty() {
+                flags |= HYBRID_ATTN_PASS_INIT;
+            }
+            let mut sub = base;
+            sub.pass_flags = flags;
+            sub.enable_pdl = false;
+            self.launch_tree_decode_attn(rt, compute, sub)?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -1647,18 +1647,27 @@ struct Q81Block {
 static_assert(sizeof(Q81Block) == 36, "Q81Block size must be 36");
 
 struct VHeadScratch {
-    u32 hist[8][1024];
+    u32 hist[8][512];
     float thr[8];
     float col_max[8];
     float col_min[8];
     u64 exact_best_packed[8];
     float max_abs_err[8];
+    float sum_sq_err[8];
+    float col_x_hat_sq[8];
+    float col_dx_sq[8];
+    float col_xs_err_sq[8];
+    float col_max_blk_x[8];
+    float max_row_s_sq;
+    float max_blk_s;
     u32 rescored_cnt[8];
     u32 uncertain_mask;
     u32 done_score;
     u32 done_rescore;
-    u32 _pad;
+    u32 _pad[3];
 };
+
+static_assert(sizeof(VHeadScratch) <= 33024, "VHeadScratch exceeds scratch budget");
 
 __device__ __forceinline__ void atomic_max_f32_nonneg(float* addr, float val) {
     u32* uaddr = (u32*)addr;
@@ -1768,6 +1777,31 @@ extern "C" __global__ __launch_bounds__(256, 2) void mx_head_proxy_pack(
             wr += __shfl_xor_sync(0xffffffffu, wr, o);
         }
         sc_f = (amax > 0.0f && sh > 0.0f) ? ((wr > 0.0f) ? (sh * sqrtf(ww / wr)) : sh) : 0.0f;
+        sc_f = fminf(sc_f, 65504.0f);
+        float s_chk = f16_to_f32(f32_to_f16(sc_f));
+        float dr0 = w0 - ((float)q0 - 1.5f) * s_chk;
+        float dr1 = w1 - ((float)q1 - 1.5f) * s_chk;
+        float dr2 = w2 - ((float)q2 - 1.5f) * s_chk;
+        float dr3 = w3 - ((float)q3 - 1.5f) * s_chk;
+        float err_sq = dr0 * dr0 + dr1 * dr1 + dr2 * dr2 + dr3 * dr3;
+#pragma unroll
+        for (i32 o = 4; o > 0; o >>= 1) {
+            err_sq += __shfl_xor_sync(0xffffffffu, err_sq, o);
+        }
+        if (amax > 0.0f && !(err_sq <= 12.0f * s_chk * s_chk && ww <= 96.0f * s_chk * s_chk)) {
+            float req = fmaxf(amax * (1.0f / 2.5f), fmaxf(sqrtf(ww * (1.0f / 95.0f)), 6.0e-8f));
+            sc_f = fminf(req, 65504.0f);
+            float s_fix = f16_to_f32(f32_to_f16(sc_f));
+            if (s_fix < req && sc_f < 65504.0f) {
+                sc_f = fminf(req * 1.01f + 6.0e-8f, 65504.0f);
+                s_fix = f16_to_f32(f32_to_f16(sc_f));
+            }
+            float inv_fix = (s_fix > 0.0f) ? (1.0f / s_fix) : 0.0f;
+            q0 = (s_fix > 0.0f) ? (i32)floorf(w0 * inv_fix + 2.0f) : 0; q0 = q0 < 0 ? 0 : (q0 > 3 ? 3 : q0);
+            q1 = (s_fix > 0.0f) ? (i32)floorf(w1 * inv_fix + 2.0f) : 0; q1 = q1 < 0 ? 0 : (q1 > 3 ? 3 : q1);
+            q2 = (s_fix > 0.0f) ? (i32)floorf(w2 * inv_fix + 2.0f) : 0; q2 = q2 < 0 ? 0 : (q2 > 3 ? 3 : q2);
+            q3 = (s_fix > 0.0f) ? (i32)floorf(w3 * inv_fix + 2.0f) : 0; q3 = q3 < 0 ? 0 : (q3 > 3 ? 3 : q3);
+        }
         lv_packed = (u32)q0 | ((u32)q1 << 8) | ((u32)q2 << 16) | ((u32)q3 << 24);
     };
 
@@ -1814,7 +1848,7 @@ extern "C" __global__ void mx_quantize_x_q8_1_and_reset(
     u32 tid = threadIdx.x;
 
     if (vs && blockIdx.x == 0u && col == 0u) {
-        for (u32 i = tid; i < 8u * 1024u; i += blockDim.x) {
+        for (u32 i = tid; i < 8u * 512u; i += blockDim.x) {
             ((u32*)vs->hist)[i] = 0u;
         }
         if (tid < 8u) {
@@ -1823,9 +1857,16 @@ extern "C" __global__ void mx_quantize_x_q8_1_and_reset(
             *(u32*)(&vs->col_min[tid]) = f32_to_ordered_u32(__int_as_float(0x7f800000));
             vs->exact_best_packed[tid] = ((u64)f32_to_ordered_u32(__int_as_float(0xff800000)) << 32);
             vs->max_abs_err[tid] = 0.0f;
+            vs->sum_sq_err[tid] = 0.0f;
+            vs->col_x_hat_sq[tid] = 0.0f;
+            vs->col_dx_sq[tid] = 0.0f;
+            vs->col_xs_err_sq[tid] = 0.0f;
+            vs->col_max_blk_x[tid] = 0.0f;
             vs->rescored_cnt[tid] = 0u;
         }
         if (tid == 0u) {
+            vs->max_row_s_sq = 0.0f;
+            vs->max_blk_s = 0.0f;
             vs->uncertain_mask = 0u;
             vs->done_score = 0u;
             vs->done_rescore = 0u;
@@ -2652,9 +2693,9 @@ __device__ __forceinline__ void mx_vhead_score_2bit_impl(
     u32 pdl
 ) {
     constexpr i32 THREADS = WARPS * 32;
-    constexpr i32 VHIST = 1024;
-    constexpr float VBIN = 8.0f;
-    constexpr i32 VKEEP = 64;
+    constexpr i32 VHIST = 512;
+    constexpr float VBIN = 2.0f;
+    constexpr i32 VKEEP = 256;
     constexpr i32 VTARGET = 2048;
 
     pdl_wait(pdl);
@@ -2670,6 +2711,36 @@ __device__ __forceinline__ void mx_vhead_score_2bit_impl(
     i32 g = lane >> 2;
     i32 t = lane & 3;
     u32 n_tiles = (n_rows + 15u) >> 4;
+
+    if (blockIdx.x == 0u) {
+        u32 total_cb = m * n_blks;
+        for (u32 cb = (u32)warp; cb < total_cb; cb += (u32)WARPS) {
+            u32 col_i = cb / n_blks;
+            u32 blk_i = cb % n_blks;
+            const Q81Block& qb = x_q8[(u64)col_i * (u64)n_blks + (u64)blk_i];
+            float d_f = f16_to_f32((u16)(qb.ds & 0xffffu));
+            float s_f = f16_to_f32((u16)(qb.ds >> 16));
+            i32 qv = (i32)qb.qs[lane];
+            i32 qsum_i = qv;
+            i32 qsq_i = qv * qv;
+#pragma unroll
+            for (i32 o = 16; o > 0; o >>= 1) {
+                qsum_i += __shfl_xor_sync(0xffffffffu, qsum_i, o);
+                qsq_i += __shfl_xor_sync(0xffffffffu, qsq_i, o);
+            }
+            if (lane == 0) {
+                float xh_sq = d_f * d_f * (float)qsq_i;
+                float dx_sq = 10.5f * d_f * d_f + 1.0e-10f;
+                float xs_diff = s_f - d_f * (float)qsum_i;
+                float xs_sq = 2.25f * xs_diff * xs_diff;
+                float blk_norm = sqrtf(xh_sq + dx_sq);
+                atomicAdd(&vs->col_x_hat_sq[col_i], xh_sq);
+                atomicAdd(&vs->col_dx_sq[col_i], dx_sq);
+                atomicAdd(&vs->col_xs_err_sq[col_i], xs_sq);
+                atomic_max_f32_nonneg(&vs->col_max_blk_x[col_i], blk_norm);
+            }
+        }
+    }
 
     for (u32 idx = (u32)tid; idx < n_blks * 4u; idx += (u32)THREADS) {
         u32 blk = idx >> 2;
@@ -2727,6 +2798,8 @@ __device__ __forceinline__ void mx_vhead_score_2bit_impl(
     float vmax = __int_as_float(0xff800000);
     float cmax = __int_as_float(0xff800000);
     float cmin = __int_as_float(0x7f800000);
+    float max_row_ssq = 0.0f;
+    float max_bs = 0.0f;
 
     auto emit_max = [&]() {
         float vm = vmax;
@@ -2753,6 +2826,8 @@ __device__ __forceinline__ void mx_vhead_score_2bit_impl(
         }
 
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float s0_sq = 0.0f;
+        float s1_sq = 0.0f;
         for (i32 ci = 0; ci < my_chunks; ++ci) {
             u32 c = (u32)warp + (u32)ci * (u32)WARPS;
             u64 tc = (u64)tile * (u64)n_chunks + (u64)c;
@@ -2777,6 +2852,11 @@ __device__ __forceinline__ void mx_vhead_score_2bit_impl(
                 acc[1] = fmaf(s0, fmaf(f.y, (float)cc[1], f.w), acc[1]);
                 acc[2] = fmaf(s1, fmaf(f.x, (float)cc[2], f.z), acc[2]);
                 acc[3] = fmaf(s1, fmaf(f.y, (float)cc[3], f.w), acc[3]);
+                if (t == 0) {
+                    s0_sq = fmaf(s0, s0, s0_sq);
+                    s1_sq = fmaf(s1, s1, s1_sq);
+                    max_bs = fmaxf(max_bs, fmaxf(s0, s1));
+                }
             }
         }
 
@@ -2812,6 +2892,11 @@ __device__ __forceinline__ void mx_vhead_score_2bit_impl(
                     acc[1] = fmaf(s0, fmaf(f.y, (float)cc[1], f.w), acc[1]);
                     acc[2] = fmaf(s1, fmaf(f.x, (float)cc[2], f.z), acc[2]);
                     acc[3] = fmaf(s1, fmaf(f.y, (float)cc[3], f.w), acc[3]);
+                    if (t == 0) {
+                        s0_sq = fmaf(s0, s0, s0_sq);
+                        s1_sq = fmaf(s1, s1, s1_sq);
+                        max_bs = fmaxf(max_bs, fmaxf(s0, s1));
+                    }
                 }
             }
         }
@@ -2820,6 +2905,10 @@ __device__ __forceinline__ void mx_vhead_score_2bit_impl(
         red[(warp * 16 + g) * 9 + 2 * t + 1] = acc[1];
         red[(warp * 16 + g + 8) * 9 + 2 * t] = acc[2];
         red[(warp * 16 + g + 8) * 9 + 2 * t + 1] = acc[3];
+        if (t == 0) {
+            red[(warp * 16 + g) * 9 + 8] = s0_sq;
+            red[(warp * 16 + g + 8) * 9 + 8] = s1_sq;
+        }
         __syncthreads();
 
         if (ocol < (i32)m) {
@@ -2832,6 +2921,15 @@ __device__ __forceinline__ void mx_vhead_score_2bit_impl(
                 vmax = fmaxf(vmax, v);
                 cmax = fmaxf(cmax, v);
                 cmin = fminf(cmin, v);
+            }
+        }
+        if (tid < 16) {
+            u32 row_id = tile * 16u + (u32)tid;
+            if (row_id < n_rows) {
+                float rsq = red[tid * 9 + 8];
+#pragma unroll
+                for (i32 w = 1; w < WARPS; ++w) rsq += red[(w * 16 + tid) * 9 + 8];
+                max_row_ssq = fmaxf(max_row_ssq, rsq);
             }
         }
         __syncthreads();
@@ -2857,6 +2955,16 @@ __device__ __forceinline__ void mx_vhead_score_2bit_impl(
         if (cm > __int_as_float(0xff800000)) atomic_max_f32_ordered((u32*)&vs->col_max[ocol], cm);
         if (cn < __int_as_float(0x7f800000)) atomic_min_f32_ordered((u32*)&vs->col_min[ocol], cn);
     }
+    if (tid < 16) {
+        float rss = max_row_ssq;
+#pragma unroll
+        for (i32 o = 8; o > 0; o >>= 1) rss = fmaxf(rss, __shfl_xor_sync(0x0000ffffu, rss, o));
+        if (tid == 0 && rss > 0.0f) atomic_max_f32_nonneg(&vs->max_row_s_sq, rss);
+    }
+    float bs = max_bs;
+#pragma unroll
+    for (i32 o = 16; o > 0; o >>= 1) bs = fmaxf(bs, __shfl_xor_sync(0xffffffffu, bs, o));
+    if (lane == 0 && bs > 0.0f) atomic_max_f32_nonneg(&vs->max_blk_s, bs);
 
     __shared__ bool last;
     __threadfence();
@@ -2875,7 +2983,7 @@ __device__ __forceinline__ void mx_vhead_score_2bit_impl(
         u32 run = 0u;
         u32 row_v = 0u;
         i32 row = -1;
-        for (i32 i = 31; i >= 0; --i) {
+        for (i32 i = (VHIST / 32) - 1; i >= 0; --i) {
             u32 vi = __ldcg(&vs->hist[c][i * 32 + lane]);
             u32 ti = __reduce_add_sync(0xffffffffu, vi);
             if (run + ti >= (u32)VKEEP) {
@@ -2900,11 +3008,11 @@ __device__ __forceinline__ void mx_vhead_score_2bit_impl(
             float gmax = ordered_u32_to_f32(__ldcg((const u32*)&vs->col_max[c]));
             float gmin = ordered_u32_to_f32(__ldcg((const u32*)&vs->col_min[c]));
             float spread = fmaxf(0.0f, gmax - gmin);
-            float delta = fmaxf(0.35f * spread * 0.5f, 1.5f);
-            if (spread < 2.0f) delta = fmaxf(0.5f * spread, 0.25f);
-            if (delta > 4.0f) delta = 4.0f;
-            float base_thr = (bin > 0) ? ((float)(bin - VHIST / 2) / VBIN) : gmax;
-            vs->thr[c] = (bin > 0) ? (base_thr - delta) : __int_as_float(0xff800000);
+            float delta = fmaxf(0.35f * spread, 10.0f);
+            if (spread < 2.0f) delta = fmaxf(0.75f * spread, 1.0f);
+            if (delta > 16.0f) delta = 16.0f;
+            float base_thr = (bin > 0 && bin < VHIST - 1) ? ((float)(bin - VHIST / 2) / VBIN) : gmax;
+            vs->thr[c] = (bin > 0 && bin < VHIST - 1) ? (base_thr - delta) : __int_as_float(0xff800000);
         }
     }
     pdl_launch_dependents(pdl);
@@ -2950,6 +3058,7 @@ extern "C" __global__ __launch_bounds__(512, 2) void mx_vhead_rescore_exact(
     __shared__ u32 count;
     __shared__ u64 cta_best_packed[8];
     __shared__ float cta_max_err[8];
+    __shared__ float cta_sum_sq_err[8];
     __shared__ u32 cta_cnt[8];
     __shared__ u32 cta_uncertain;
 
@@ -2961,6 +3070,7 @@ extern "C" __global__ __launch_bounds__(512, 2) void mx_vhead_rescore_exact(
         thr[tid] = (tid < m) ? __ldcg(&vs->thr[tid]) : __int_as_float(0x7f800000);
         cta_best_packed[tid] = ((u64)f32_to_ordered_u32(__int_as_float(0xff800000)) << 32);
         cta_max_err[tid] = 0.0f;
+        cta_sum_sq_err[tid] = 0.0f;
         cta_cnt[tid] = 0u;
     }
     if (tid == 0u) {
@@ -2979,6 +3089,7 @@ extern "C" __global__ __launch_bounds__(512, 2) void mx_vhead_rescore_exact(
             *yp = sum;
             float err = fabsf(sum - approx);
             atomic_max_f32_nonneg(&cta_max_err[c], err);
+            atomicAdd(&cta_sum_sq_err[c], err * err);
             atomicAdd(&cta_cnt[c], 1u);
             u32 cur_o = f32_to_ordered_u32(sum);
             u64 cur_p = ((u64)cur_o << 32) | (u64)(0xffffffffu - row);
@@ -3065,6 +3176,13 @@ extern "C" __global__ __launch_bounds__(512, 2) void mx_vhead_rescore_exact(
         u32 skip_mask = cta_uncertain;
         if (r4 < n4) {
             u32 base_r = r4 << 2;
+            u32 probe_mask = (i0 == blockIdx.x * STEP && tid == 0u) ? (((1u << m) - 1u) & ~skip_mask) : 0u;
+            if (probe_mask != 0u) {
+                if (base_r + 0u < n_rows) cm0 |= probe_mask;
+                if (base_r + 1u < n_rows) cm1 |= probe_mask;
+                if (base_r + 2u < n_rows) cm2 |= probe_mask;
+                if (base_r + 3u < n_rows) cm3 |= probe_mask;
+            }
             for (u32 col = 0u; col < m; ++col) {
                 if (skip_mask & (1u << col)) continue;
                 float th = thr[col];
@@ -3128,6 +3246,7 @@ extern "C" __global__ __launch_bounds__(512, 2) void mx_vhead_rescore_exact(
         u32 c = tid;
         atomicAdd(&vs->rescored_cnt[c], cta_cnt[c]);
         atomic_max_f32_nonneg(&vs->max_abs_err[c], cta_max_err[c]);
+        atomicAdd(&vs->sum_sq_err[c], cta_sum_sq_err[c]);
         atomicMax((unsigned long long*)&vs->exact_best_packed[c], (unsigned long long)cta_best_packed[c]);
         if (cta_uncertain & (1u << c)) {
             atomicOr(&vs->uncertain_mask, 1u << c);
@@ -3156,7 +3275,23 @@ extern "C" __global__ __launch_bounds__(512, 2) void mx_vhead_rescore_exact(
         float merr = __ldcg(&vs->max_abs_err[c]);
         u32 rc = __ldcg(&vs->rescored_cnt[c]);
         u32 um = __ldcg(&vs->uncertain_mask);
-        if (rc == 0u || !(best_ex > th + 1.35f * merr)) {
+        float cs_bound = sqrtf(fmaxf(0.0f, __ldcg(&vs->max_row_s_sq))) * (
+            sqrtf(12.01f * fmaxf(0.0f, __ldcg(&vs->col_x_hat_sq[c])))
+            + sqrtf(96.01f * fmaxf(0.0f, __ldcg(&vs->col_dx_sq[c])))
+            + sqrtf(fmaxf(0.0f, __ldcg(&vs->col_xs_err_sq[c])))
+        );
+        float single_blk = 3.5f * __ldcg(&vs->max_blk_s) * __ldcg(&vs->col_max_blk_x[c]);
+        float sigma_sq = (rc > 0u) ? (__ldcg(&vs->sum_sq_err[c]) / (float)rc) : 0.0f;
+        float sigma_err = sqrtf(fmaxf(0.0f, sigma_sq));
+        float emp_bound = fmaxf(3.0f * merr, 8.5f * sigma_err) + single_blk;
+        float err_bound = fminf(cs_bound, emp_bound);
+        float pmax_margin = (sigma_sq < 0.5f) ? 6.0f : 14.0f;
+        bool sound = (rc > 0u) && (
+            (rc >= n_rows)
+            || (best_ex > th + cs_bound + pmax_margin)
+            || (rc >= 64u && best_ex > th + err_bound + pmax_margin)
+        );
+        if (!sound) {
             atomicOr(&vs->uncertain_mask, 1u << c);
         } else if (out_token_ids && ((um & (1u << c)) == 0u)) {
             out_token_ids[c] = best_id;

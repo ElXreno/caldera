@@ -11,13 +11,16 @@ use caldera_io::{
     DIRECT_IO_ALIGN, DIRECT_STREAM_SQE_BYTES, DirectChunkRead, DirectFile, DirectUringReader,
     IoError,
 };
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use std::collections::VecDeque;
 use std::ffi::{CString, c_void};
+use std::io::Cursor;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 
 pub const MAX_VISION_IMAGE_PIXELS: u64 = 64 << 20;
+pub const MAX_IMAGE_PIXELS: u64 = MAX_VISION_IMAGE_PIXELS;
 const CLIP_MEAN: [f32; 3] = [0.48145466, 0.4578275, 0.40821073];
 const CLIP_STD: [f32; 3] = [0.268_629_54, 0.261_302_6, 0.275_777_1];
 
@@ -671,6 +674,18 @@ pub fn plan_image(
     })
 }
 
+fn cubic_kernel(x: f32) -> f32 {
+    let a = -0.75f32;
+    let ax = x.abs();
+    if ax < 1.0 {
+        ((a + 2.0) * ax - (a + 3.0)) * ax * ax + 1.0
+    } else if ax < 2.0 {
+        ((a * ax - 5.0 * a) * ax + 8.0 * a) * ax - 4.0 * a
+    } else {
+        0.0
+    }
+}
+
 fn cubic_weights(x: f32) -> [f32; 4] {
     let a = -0.75f32;
     let xp1 = x + 1.0;
@@ -683,27 +698,63 @@ fn cubic_weights(x: f32) -> [f32; 4] {
 }
 
 struct CubicTaps {
+    offsets: Vec<usize>,
     at: Vec<usize>,
     w: Vec<f32>,
 }
 
 fn build_cubic_taps(src: usize, dst: usize) -> CubicTaps {
-    let mut at = Vec::with_capacity(dst * 4);
-    let mut w = Vec::with_capacity(dst * 4);
     let scale = (src as f64) / (dst as f64);
     let max_idx = (src as isize) - 1;
-    for d in 0..dst {
-        let f_raw = (((d as f64) + 0.5) * scale - 0.5) as f32;
-        let s = f_raw.floor() as isize;
-        let frac = f_raw - (s as f32);
-        let cw = cubic_weights(frac);
-        w.extend_from_slice(&cw);
-        for k in 0..4isize {
-            let clamped = (s - 1 + k).clamp(0, max_idx) as usize;
-            at.push(clamped);
+    if src <= dst {
+        let mut offsets = Vec::with_capacity(dst + 1);
+        let mut at = Vec::with_capacity(dst * 4);
+        let mut w = Vec::with_capacity(dst * 4);
+        offsets.push(0);
+        for d in 0..dst {
+            let f_raw = (((d as f64) + 0.5) * scale - 0.5) as f32;
+            let s = f_raw.floor() as isize;
+            let frac = f_raw - (s as f32);
+            let cw = cubic_weights(frac);
+            w.extend_from_slice(&cw);
+            for k in 0..4isize {
+                let clamped = (s - 1 + k).clamp(0, max_idx) as usize;
+                at.push(clamped);
+            }
+            offsets.push(at.len());
         }
+        return CubicTaps { offsets, at, w };
     }
-    CubicTaps { at, w }
+
+    let filter_scale = scale;
+    let support = 2.0 * filter_scale;
+    let est_taps = ((2.0 * support).ceil() as usize + 1).max(4);
+    let mut offsets = Vec::with_capacity(dst + 1);
+    let mut at = Vec::with_capacity(dst * est_taps);
+    let mut w = Vec::with_capacity(dst * est_taps);
+    offsets.push(0);
+    for d in 0..dst {
+        let center = ((d as f64) + 0.5) * scale - 0.5;
+        let k_min = (center - support).ceil() as isize;
+        let k_max = (center + support).floor() as isize;
+        let start = w.len();
+        let mut sum_w = 0.0f64;
+        for k in k_min..=k_max {
+            let u = ((k as f64 - center) / filter_scale) as f32;
+            let wk = cubic_kernel(u);
+            at.push(k.clamp(0, max_idx) as usize);
+            w.push(wk);
+            sum_w += wk as f64;
+        }
+        if sum_w != 0.0 {
+            let inv = (1.0 / sum_w) as f32;
+            for wk in &mut w[start..] {
+                *wk *= inv;
+            }
+        }
+        offsets.push(at.len());
+    }
+    CubicTaps { offsets, at, w }
 }
 
 pub fn preprocess_mistral5(src: &DecodedImage, plan: ImagePlan) -> Vec<f32> {
@@ -722,21 +773,21 @@ pub fn preprocess_mistral5(src: &DecodedImage, plan: ImagePlan) -> Vec<f32> {
             let src_row = &src.rgb[y * sw * 3..(y + 1) * sw * 3];
             let dst_row = &mut horiz[y * dst_w * 3..(y + 1) * dst_w * 3];
             for x in 0..dst_w {
-                let b = x * 4;
-                let i0 = tx.at[b] * 3;
-                let i1 = tx.at[b + 1] * 3;
-                let i2 = tx.at[b + 2] * 3;
-                let i3 = tx.at[b + 3] * 3;
-                let w0 = tx.w[b];
-                let w1 = tx.w[b + 1];
-                let w2 = tx.w[b + 2];
-                let w3 = tx.w[b + 3];
-                for c in 0..3 {
-                    dst_row[x * 3 + c] = (src_row[i0 + c] as f32) * w0
-                        + (src_row[i1 + c] as f32) * w1
-                        + (src_row[i2 + c] as f32) * w2
-                        + (src_row[i3 + c] as f32) * w3;
+                let t0 = tx.offsets[x];
+                let t1 = tx.offsets[x + 1];
+                let mut r = 0.0f32;
+                let mut g = 0.0f32;
+                let mut b_ch = 0.0f32;
+                for t in t0..t1 {
+                    let idx = tx.at[t] * 3;
+                    let wt = tx.w[t];
+                    r += (src_row[idx] as f32) * wt;
+                    g += (src_row[idx + 1] as f32) * wt;
+                    b_ch += (src_row[idx + 2] as f32) * wt;
                 }
+                dst_row[x * 3] = r;
+                dst_row[x * 3 + 1] = g;
+                dst_row[x * 3 + 2] = b_ch;
             }
         }
     }
@@ -756,19 +807,15 @@ pub fn preprocess_mistral5(src: &DecodedImage, plan: ImagePlan) -> Vec<f32> {
     } else {
         let ty = build_cubic_taps(sh, dst_h);
         for y in 0..dst_h {
-            let b = y * 4;
-            let r0 = &horiz[ty.at[b] * dst_w * 3..(ty.at[b] + 1) * dst_w * 3];
-            let r1 = &horiz[ty.at[b + 1] * dst_w * 3..(ty.at[b + 1] + 1) * dst_w * 3];
-            let r2 = &horiz[ty.at[b + 2] * dst_w * 3..(ty.at[b + 2] + 1) * dst_w * 3];
-            let r3 = &horiz[ty.at[b + 3] * dst_w * 3..(ty.at[b + 3] + 1) * dst_w * 3];
-            let w0 = ty.w[b];
-            let w1 = ty.w[b + 1];
-            let w2 = ty.w[b + 2];
-            let w3 = ty.w[b + 3];
+            let t0 = ty.offsets[y];
+            let t1 = ty.offsets[y + 1];
             for x in 0..dst_w {
                 let x3 = x * 3;
                 for c in 0..3 {
-                    let v = r0[x3 + c] * w0 + r1[x3 + c] * w1 + r2[x3 + c] * w2 + r3[x3 + c] * w3;
+                    let mut v = 0.0f32;
+                    for t in t0..t1 {
+                        v += horiz[ty.at[t] * dst_w * 3 + x3 + c] * ty.w[t];
+                    }
                     let n = (v / 255.0 - CLIP_MEAN[c]) / CLIP_STD[c];
                     planar[c * plane + y * dst_w + x] = n;
                 }
@@ -779,1229 +826,79 @@ pub fn preprocess_mistral5(src: &DecodedImage, plan: ImagePlan) -> Vec<f32> {
 }
 
 pub fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedImage, ModelError> {
-    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
-        decode_png(bytes)
-    } else if bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] == 0xd8 {
-        decode_jpeg(bytes)
-    } else {
-        Err(ModelError::InvalidConfig(
-            "unsupported image format (expected PNG or baseline JPEG)".to_string(),
-        ))
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| ModelError::InvalidConfig(format!("failed to read image header: {e}")))?;
+    let fmt = reader.format().ok_or_else(|| {
+        ModelError::InvalidConfig(
+            "unsupported image format (expected PNG, JPEG, WebP, or GIF)".to_string(),
+        )
+    })?;
+    if !matches!(
+        fmt,
+        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Gif
+    ) {
+        return Err(ModelError::InvalidConfig(format!(
+            "unsupported image format '{fmt:?}' (expected PNG, JPEG, WebP, or GIF)"
+        )));
     }
-}
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(65_536);
+    limits.max_image_height = Some(65_536);
+    limits.max_alloc = Some(MAX_IMAGE_PIXELS.saturating_mul(8));
+    reader.limits(limits.clone());
 
-fn composite_alpha_over_white(rgb: &mut [u8], alpha: &[u8]) {
-    for (i, &a_u8) in alpha.iter().enumerate() {
-        let a = a_u8 as i32;
-        if a == 255 {
-            continue;
-        }
-        let inv = 255 - a;
-        let base = i * 3;
-        for c in 0..3 {
-            let s = rgb[base + c] as i32;
-            let t = 255 * inv + s * a + 128;
-            rgb[base + c] = (((t >> 8) + t) >> 8) as u8;
-        }
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| ModelError::InvalidConfig(format!("invalid image header: {e}")))?;
+    let (raw_w, raw_h) = decoder.dimensions();
+    if raw_w == 0 || raw_h == 0 || (raw_w as u64).saturating_mul(raw_h as u64) > MAX_IMAGE_PIXELS {
+        return Err(ModelError::InvalidConfig(format!(
+            "invalid or oversized image dimensions {raw_w}x{raw_h}"
+        )));
     }
-}
+    decoder
+        .set_limits(limits)
+        .map_err(|e| ModelError::InvalidConfig(format!("image exceeds decode limits: {e}")))?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut dyn_img = DynamicImage::from_decoder(decoder)
+        .map_err(|e| ModelError::InvalidConfig(format!("corrupt or undecodable image: {e}")))?;
+    dyn_img.apply_orientation(orientation);
 
-struct InflateBitReader<'a> {
-    data: &'a [u8],
-    pos: usize,
-    buf: u64,
-    bits: u32,
-}
-
-impl<'a> InflateBitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self {
-            data,
-            pos: 0,
-            buf: 0,
-            bits: 0,
-        }
-    }
-
-    fn ensure(&mut self, n: u32) -> Result<(), ModelError> {
-        while self.bits < n && self.pos < self.data.len() {
-            self.buf |= (self.data[self.pos] as u64) << self.bits;
-            self.pos += 1;
-            self.bits += 8;
-        }
-        if self.bits < n {
-            return Err(ModelError::InvalidConfig(
-                "truncated deflate bitstream".to_string(),
-            ));
-        }
-        Ok(())
+    let width = dyn_img.width() as usize;
+    let height = dyn_img.height() as usize;
+    if width == 0 || height == 0 || (width as u64).saturating_mul(height as u64) > MAX_IMAGE_PIXELS
+    {
+        return Err(ModelError::InvalidConfig(format!(
+            "invalid or oversized oriented image dimensions {width}x{height}"
+        )));
     }
 
-    fn read_bits(&mut self, n: u32) -> Result<u32, ModelError> {
-        if n == 0 {
-            return Ok(0);
-        }
-        self.ensure(n)?;
-        let val = (self.buf & ((1u64 << n) - 1)) as u32;
-        self.buf >>= n;
-        self.bits -= n;
-        Ok(val)
-    }
-
-    fn align_byte(&mut self) {
-        let drop_bits = self.bits & 7;
-        self.buf >>= drop_bits;
-        self.bits -= drop_bits;
-    }
-
-    fn read_u16_le_aligned(&mut self) -> Result<u16, ModelError> {
-        self.align_byte();
-        let lo = self.read_bits(8)? as u16;
-        let hi = self.read_bits(8)? as u16;
-        Ok(lo | (hi << 8))
-    }
-}
-
-struct InflateHuff {
-    count: [u16; 16],
-    first_code: [u32; 16],
-    first_sym: [u16; 16],
-    syms: Vec<u16>,
-    max_len: usize,
-}
-
-impl InflateHuff {
-    fn build(lengths: &[u8]) -> Result<Self, ModelError> {
-        let mut count = [0u16; 16];
-        let mut max_len = 0usize;
-        for &l in lengths {
-            if l > 15 {
-                return Err(ModelError::InvalidConfig(
-                    "invalid deflate huffman code length".to_string(),
-                ));
-            }
-            if l > 0 {
-                count[l as usize] += 1;
-                max_len = max_len.max(l as usize);
-            }
-        }
-        let mut first_code = [0u32; 16];
-        let mut first_sym = [0u16; 16];
-        let mut code = 0u32;
-        let mut sym_idx = 0u16;
-        for bits in 1..=15 {
-            first_code[bits] = code;
-            first_sym[bits] = sym_idx;
-            sym_idx = sym_idx.wrapping_add(count[bits]);
-            code = (code + count[bits] as u32) << 1;
-        }
-        let mut syms = vec![0u16; sym_idx as usize];
-        let mut offs = first_sym;
-        for (sym, &l) in lengths.iter().enumerate() {
-            if l > 0 {
-                let idx = offs[l as usize] as usize;
-                syms[idx] = sym as u16;
-                offs[l as usize] += 1;
-            }
-        }
-        Ok(Self {
-            count,
-            first_code,
-            first_sym,
-            syms,
-            max_len,
-        })
-    }
-
-    fn decode(&self, br: &mut InflateBitReader<'_>) -> Result<u16, ModelError> {
-        let mut code = 0u32;
-        for len in 1..=self.max_len {
-            let bit = br.read_bits(1)?;
-            code = (code << 1) | bit;
-            let cnt = self.count[len] as u32;
-            let fc = self.first_code[len];
-            if cnt > 0 && code >= fc && (code - fc) < cnt {
-                let idx = self.first_sym[len] as usize + (code - fc) as usize;
-                return Ok(self.syms[idx]);
-            }
-        }
-        Err(ModelError::InvalidConfig(
-            "invalid deflate huffman code".to_string(),
-        ))
-    }
-}
-
-fn inflate_zlib(data: &[u8], max_out: usize) -> Result<Vec<u8>, ModelError> {
-    if data.len() < 6 {
-        return Err(ModelError::InvalidConfig(
-            "truncated zlib stream".to_string(),
-        ));
-    }
-    let cmf = data[0];
-    let flg = data[1];
-    if (cmf & 0x0f) != 8 || !(((cmf as u16) << 8) | flg as u16).is_multiple_of(31) {
-        return Err(ModelError::InvalidConfig("invalid zlib header".to_string()));
-    }
-    if (flg & 0x20) != 0 {
-        return Err(ModelError::InvalidConfig(
-            "preset zlib dictionary not supported".to_string(),
-        ));
-    }
-    const LEN_BASE: [u16; 29] = [
-        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
-        131, 163, 195, 227, 258,
-    ];
-    const LEN_EXTRA: [u8; 29] = [
-        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
-    ];
-    const DIST_BASE: [u16; 30] = [
-        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
-        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
-    ];
-    const DIST_EXTRA: [u8; 30] = [
-        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
-        13, 13,
-    ];
-    const CL_ORDER: [usize; 19] = [
-        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
-    ];
-
-    let mut br = InflateBitReader::new(&data[2..]);
-    let mut out = Vec::with_capacity(max_out.min(1 << 20));
-    loop {
-        let bfinal = br.read_bits(1)?;
-        let btype = br.read_bits(2)?;
-        if btype == 0 {
-            let len = br.read_u16_le_aligned()? as usize;
-            let nlen = br.read_u16_le_aligned()?;
-            if (len as u16) != !nlen {
-                return Err(ModelError::InvalidConfig(
-                    "invalid deflate stored block length".to_string(),
-                ));
-            }
-            if out.len().saturating_add(len) > max_out {
-                return Err(ModelError::InvalidConfig(
-                    "deflate output exceeds image buffer bound".to_string(),
-                ));
-            }
-            for _ in 0..len {
-                out.push(br.read_bits(8)? as u8);
-            }
-        } else if btype == 1 || btype == 2 {
-            let (lit_huff, dist_huff) = if btype == 1 {
-                let mut lit_lens = [0u8; 288];
-                lit_lens[..144].fill(8);
-                lit_lens[144..256].fill(9);
-                lit_lens[256..280].fill(7);
-                lit_lens[280..288].fill(8);
-                let dist_lens = [5u8; 32];
-                (
-                    InflateHuff::build(&lit_lens)?,
-                    InflateHuff::build(&dist_lens)?,
-                )
+    let rgb = if dyn_img.color().has_alpha() {
+        let rgba = dyn_img.into_rgba8().into_raw();
+        let mut out = Vec::with_capacity(width * height * 3);
+        for px in rgba.as_chunks::<4>().0 {
+            let a = px[3] as i32;
+            if a == 255 {
+                out.push(px[0]);
+                out.push(px[1]);
+                out.push(px[2]);
+            } else if a == 0 {
+                out.extend_from_slice(&[255, 255, 255]);
             } else {
-                let hlit = br.read_bits(5)? as usize + 257;
-                let hdist = br.read_bits(5)? as usize + 1;
-                let hclen = br.read_bits(4)? as usize + 4;
-                let mut cl_lens = [0u8; 19];
-                for i in 0..hclen {
-                    cl_lens[CL_ORDER[i]] = br.read_bits(3)? as u8;
-                }
-                let cl_huff = InflateHuff::build(&cl_lens)?;
-                let total = hlit + hdist;
-                let mut lens = Vec::with_capacity(total);
-                while lens.len() < total {
-                    let sym = cl_huff.decode(&mut br)?;
-                    match sym {
-                        0..=15 => lens.push(sym as u8),
-                        16 => {
-                            let prev = *lens.last().ok_or_else(|| {
-                                ModelError::InvalidConfig("invalid deflate repeat code".to_string())
-                            })?;
-                            let rep = br.read_bits(2)? as usize + 3;
-                            for _ in 0..rep {
-                                lens.push(prev);
-                            }
-                        }
-                        17 => {
-                            let rep = br.read_bits(3)? as usize + 3;
-                            lens.resize(lens.len() + rep, 0);
-                        }
-                        18 => {
-                            let rep = br.read_bits(7)? as usize + 11;
-                            lens.resize(lens.len() + rep, 0);
-                        }
-                        _ => {
-                            return Err(ModelError::InvalidConfig(
-                                "invalid deflate code length symbol".to_string(),
-                            ));
-                        }
-                    }
-                }
-                if lens.len() > total {
-                    return Err(ModelError::InvalidConfig(
-                        "deflate code length table overflow".to_string(),
-                    ));
-                }
-                (
-                    InflateHuff::build(&lens[..hlit])?,
-                    InflateHuff::build(&lens[hlit..])?,
-                )
-            };
-
-            loop {
-                let sym = lit_huff.decode(&mut br)?;
-                if sym < 256 {
-                    if out.len() >= max_out {
-                        return Err(ModelError::InvalidConfig(
-                            "deflate output exceeds image buffer bound".to_string(),
-                        ));
-                    }
-                    out.push(sym as u8);
-                } else if sym == 256 {
-                    break;
-                } else if sym <= 285 {
-                    let li = (sym - 257) as usize;
-                    let length =
-                        LEN_BASE[li] as usize + br.read_bits(LEN_EXTRA[li] as u32)? as usize;
-                    let dsym = dist_huff.decode(&mut br)? as usize;
-                    if dsym >= 30 {
-                        return Err(ModelError::InvalidConfig(
-                            "invalid deflate distance symbol".to_string(),
-                        ));
-                    }
-                    let dist =
-                        DIST_BASE[dsym] as usize + br.read_bits(DIST_EXTRA[dsym] as u32)? as usize;
-                    if dist == 0 || dist > out.len() {
-                        return Err(ModelError::InvalidConfig(
-                            "invalid deflate back-reference distance".to_string(),
-                        ));
-                    }
-                    if out.len().saturating_add(length) > max_out {
-                        return Err(ModelError::InvalidConfig(
-                            "deflate output exceeds image buffer bound".to_string(),
-                        ));
-                    }
-                    let start = out.len() - dist;
-                    for k in 0..length {
-                        let b = out[start + k];
-                        out.push(b);
-                    }
-                } else {
-                    return Err(ModelError::InvalidConfig(
-                        "invalid deflate literal/length symbol".to_string(),
-                    ));
+                let inv = 255 - a;
+                for &ch in &px[..3] {
+                    let t = 255 * inv + (ch as i32) * a + 128;
+                    out.push((((t >> 8) + t) >> 8) as u8);
                 }
             }
-        } else {
-            return Err(ModelError::InvalidConfig(
-                "invalid deflate block type 3".to_string(),
-            ));
         }
-        if bfinal != 0 {
-            break;
-        }
-    }
-    Ok(out)
-}
-
-fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
-    let ai = a as i32;
-    let bi = b as i32;
-    let ci = c as i32;
-    let p = ai + bi - ci;
-    let pa = (p - ai).abs();
-    let pb = (p - bi).abs();
-    let pc = (p - ci).abs();
-    if pa <= pb && pa <= pc {
-        a
-    } else if pb <= pc {
-        b
+        out
     } else {
-        c
-    }
-}
-
-fn unfilter_png_pass(
-    raw: &[u8],
-    offset: &mut usize,
-    pass_w: usize,
-    pass_h: usize,
-    bits_per_pixel: usize,
-) -> Result<Vec<u8>, ModelError> {
-    let row_bytes = (pass_w * bits_per_pixel).div_ceil(8);
-    let bpp = bits_per_pixel.div_ceil(8).max(1);
-    let mut out = vec![0u8; pass_h * row_bytes];
-    for y in 0..pass_h {
-        if *offset + 1 + row_bytes > raw.len() {
-            return Err(ModelError::InvalidConfig(
-                "truncated PNG scanline data".to_string(),
-            ));
-        }
-        let filter = raw[*offset];
-        *offset += 1;
-        let src = &raw[*offset..*offset + row_bytes];
-        *offset += row_bytes;
-        let cur_start = y * row_bytes;
-        let prev_start = if y > 0 { (y - 1) * row_bytes } else { 0 };
-        match filter {
-            0 => {
-                out[cur_start..cur_start + row_bytes].copy_from_slice(src);
-            }
-            1 => {
-                for x in 0..row_bytes {
-                    let left = if x >= bpp {
-                        out[cur_start + x - bpp]
-                    } else {
-                        0
-                    };
-                    out[cur_start + x] = src[x].wrapping_add(left);
-                }
-            }
-            2 => {
-                for x in 0..row_bytes {
-                    let up = if y > 0 { out[prev_start + x] } else { 0 };
-                    out[cur_start + x] = src[x].wrapping_add(up);
-                }
-            }
-            3 => {
-                for x in 0..row_bytes {
-                    let left = if x >= bpp {
-                        out[cur_start + x - bpp] as u16
-                    } else {
-                        0
-                    };
-                    let up = if y > 0 { out[prev_start + x] as u16 } else { 0 };
-                    out[cur_start + x] = src[x].wrapping_add(((left + up) >> 1) as u8);
-                }
-            }
-            4 => {
-                for x in 0..row_bytes {
-                    let a = if x >= bpp {
-                        out[cur_start + x - bpp]
-                    } else {
-                        0
-                    };
-                    let b = if y > 0 { out[prev_start + x] } else { 0 };
-                    let c = if y > 0 && x >= bpp {
-                        out[prev_start + x - bpp]
-                    } else {
-                        0
-                    };
-                    out[cur_start + x] = src[x].wrapping_add(paeth_predictor(a, b, c));
-                }
-            }
-            other => {
-                return Err(ModelError::InvalidConfig(format!(
-                    "unsupported PNG filter type {other}"
-                )));
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn scale_sample_to_u8(val: u16, bit_depth: u8) -> u8 {
-    match bit_depth {
-        1 => {
-            if val != 0 {
-                255
-            } else {
-                0
-            }
-        }
-        2 => (val as u8) * 85,
-        4 => (val as u8) * 17,
-        8 => val as u8,
-        16 => (val >> 8) as u8,
-        _ => val as u8,
-    }
-}
-
-fn read_packed_sample(row: &[u8], idx: usize, bit_depth: u8) -> u16 {
-    match bit_depth {
-        1 => ((row[idx >> 3] >> (7 - (idx & 7))) & 1) as u16,
-        2 => ((row[idx >> 2] >> (6 - 2 * (idx & 3))) & 3) as u16,
-        4 => ((row[idx >> 1] >> (4 - 4 * (idx & 1))) & 15) as u16,
-        8 => row[idx] as u16,
-        16 => u16::from_be_bytes([row[idx * 2], row[idx * 2 + 1]]),
-        _ => 0,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn decode_png_pass_pixels(
-    pass_data: &[u8],
-    pass_w: usize,
-    pass_h: usize,
-    x0: usize,
-    y0: usize,
-    dx: usize,
-    dy: usize,
-    full_w: usize,
-    bit_depth: u8,
-    color_type: u8,
-    palette: &[u8],
-    trns: &[u8],
-    rgb: &mut [u8],
-    alpha: &mut Option<Vec<u8>>,
-) -> Result<(), ModelError> {
-    let channels: usize = match color_type {
-        0 | 3 => 1,
-        2 => 3,
-        4 => 2,
-        6 => 4,
-        _ => {
-            return Err(ModelError::InvalidConfig(format!(
-                "unsupported PNG color_type {color_type}"
-            )));
-        }
+        dyn_img.into_rgb8().into_raw()
     };
-    let row_bytes = (pass_w * channels * bit_depth as usize).div_ceil(8);
-    let trns_gray = if color_type == 0 && trns.len() >= 2 {
-        Some(u16::from_be_bytes([trns[0], trns[1]]))
-    } else {
-        None
-    };
-    let trns_rgb = if color_type == 2 && trns.len() >= 6 {
-        Some([
-            u16::from_be_bytes([trns[0], trns[1]]),
-            u16::from_be_bytes([trns[2], trns[3]]),
-            u16::from_be_bytes([trns[4], trns[5]]),
-        ])
-    } else {
-        None
-    };
-
-    for py in 0..pass_h {
-        let row = &pass_data[py * row_bytes..(py + 1) * row_bytes];
-        let fy = y0 + py * dy;
-        for px in 0..pass_w {
-            let fx = x0 + px * dx;
-            let dst_px = fy * full_w + fx;
-            let dst = dst_px * 3;
-            match color_type {
-                0 => {
-                    let raw_g = read_packed_sample(row, px, bit_depth);
-                    let g = scale_sample_to_u8(raw_g, bit_depth);
-                    rgb[dst] = g;
-                    rgb[dst + 1] = g;
-                    rgb[dst + 2] = g;
-                    if let Some(ref mut al) = *alpha {
-                        al[dst_px] = if trns_gray == Some(raw_g) { 0 } else { 255 };
-                    }
-                }
-                2 => {
-                    let r_raw = read_packed_sample(row, px * 3, bit_depth);
-                    let g_raw = read_packed_sample(row, px * 3 + 1, bit_depth);
-                    let b_raw = read_packed_sample(row, px * 3 + 2, bit_depth);
-                    rgb[dst] = scale_sample_to_u8(r_raw, bit_depth);
-                    rgb[dst + 1] = scale_sample_to_u8(g_raw, bit_depth);
-                    rgb[dst + 2] = scale_sample_to_u8(b_raw, bit_depth);
-                    if let Some(ref mut al) = *alpha {
-                        al[dst_px] = if trns_rgb == Some([r_raw, g_raw, b_raw]) {
-                            0
-                        } else {
-                            255
-                        };
-                    }
-                }
-                3 => {
-                    let pi = read_packed_sample(row, px, bit_depth) as usize;
-                    if pi * 3 + 2 >= palette.len() {
-                        return Err(ModelError::InvalidConfig(
-                            "PNG palette index out of bounds".to_string(),
-                        ));
-                    }
-                    rgb[dst] = palette[pi * 3];
-                    rgb[dst + 1] = palette[pi * 3 + 1];
-                    rgb[dst + 2] = palette[pi * 3 + 2];
-                    if let Some(ref mut al) = *alpha {
-                        al[dst_px] = if pi < trns.len() { trns[pi] } else { 255 };
-                    }
-                }
-                4 => {
-                    let g =
-                        scale_sample_to_u8(read_packed_sample(row, px * 2, bit_depth), bit_depth);
-                    let a = scale_sample_to_u8(
-                        read_packed_sample(row, px * 2 + 1, bit_depth),
-                        bit_depth,
-                    );
-                    rgb[dst] = g;
-                    rgb[dst + 1] = g;
-                    rgb[dst + 2] = g;
-                    if let Some(ref mut al) = *alpha {
-                        al[dst_px] = a;
-                    }
-                }
-                6 => {
-                    let r =
-                        scale_sample_to_u8(read_packed_sample(row, px * 4, bit_depth), bit_depth);
-                    let g = scale_sample_to_u8(
-                        read_packed_sample(row, px * 4 + 1, bit_depth),
-                        bit_depth,
-                    );
-                    let b = scale_sample_to_u8(
-                        read_packed_sample(row, px * 4 + 2, bit_depth),
-                        bit_depth,
-                    );
-                    let a = scale_sample_to_u8(
-                        read_packed_sample(row, px * 4 + 3, bit_depth),
-                        bit_depth,
-                    );
-                    rgb[dst] = r;
-                    rgb[dst + 1] = g;
-                    rgb[dst + 2] = b;
-                    if let Some(ref mut al) = *alpha {
-                        al[dst_px] = a;
-                    }
-                }
-                _ => unreachable!(),
-            }
-        }
-    }
-    Ok(())
-}
-
-fn decode_png(bytes: &[u8]) -> Result<DecodedImage, ModelError> {
-    if bytes.len() < 33 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
-        return Err(ModelError::InvalidConfig(
-            "invalid PNG signature".to_string(),
-        ));
-    }
-    let mut pos = 8usize;
-    let mut width = 0usize;
-    let mut height = 0usize;
-    let mut bit_depth = 0u8;
-    let mut color_type = 0u8;
-    let mut interlace = 0u8;
-    let mut saw_ihdr = false;
-    let mut palette: Vec<u8> = Vec::new();
-    let mut trns: Vec<u8> = Vec::new();
-    let mut idat: Vec<u8> = Vec::new();
-
-    while pos + 12 <= bytes.len() {
-        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
-            as usize;
-        let kind = &bytes[pos + 4..pos + 8];
-        pos += 8;
-        if pos + len + 4 > bytes.len() {
-            return Err(ModelError::InvalidConfig("truncated PNG chunk".to_string()));
-        }
-        let chunk = &bytes[pos..pos + len];
-        pos += len + 4;
-        match kind {
-            b"IHDR" => {
-                if len != 13 {
-                    return Err(ModelError::InvalidConfig(
-                        "invalid PNG IHDR length".to_string(),
-                    ));
-                }
-                width = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
-                height = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as usize;
-                bit_depth = chunk[8];
-                color_type = chunk[9];
-                if chunk[10] != 0 || chunk[11] != 0 || chunk[12] > 1 {
-                    return Err(ModelError::InvalidConfig(
-                        "unsupported PNG compression/filter/interlace".to_string(),
-                    ));
-                }
-                interlace = chunk[12];
-                if width == 0
-                    || height == 0
-                    || (width as u64).saturating_mul(height as u64) > MAX_VISION_IMAGE_PIXELS
-                {
-                    return Err(ModelError::InvalidConfig(format!(
-                        "PNG dimensions {width}x{height} out of bounds"
-                    )));
-                }
-                saw_ihdr = true;
-            }
-            b"PLTE" => {
-                palette.extend_from_slice(chunk);
-            }
-            b"tRNS" => {
-                trns.extend_from_slice(chunk);
-            }
-            b"IDAT" => {
-                idat.extend_from_slice(chunk);
-            }
-            b"IEND" => break,
-            _ => {}
-        }
-    }
-    if !saw_ihdr || idat.is_empty() {
-        return Err(ModelError::InvalidConfig(
-            "PNG missing IHDR or IDAT".to_string(),
-        ));
-    }
-    let channels: usize = match color_type {
-        0 | 3 => 1,
-        2 => 3,
-        4 => 2,
-        6 => 4,
-        other => {
-            return Err(ModelError::InvalidConfig(format!(
-                "unsupported PNG color type {other}"
-            )));
-        }
-    };
-    let bits_per_pixel = channels * (bit_depth as usize);
-    let max_raw = if interlace == 0 {
-        height * (1 + (width * bits_per_pixel).div_ceil(8)) + 64
-    } else {
-        height * (1 + (width * bits_per_pixel).div_ceil(8)) * 2 + 4096
-    };
-    let raw = inflate_zlib(&idat, max_raw)?;
-    let has_alpha = color_type == 4 || color_type == 6 || !trns.is_empty();
-    let mut rgb = vec![0u8; width * height * 3];
-    let mut alpha = if has_alpha {
-        Some(vec![255u8; width * height])
-    } else {
-        None
-    };
-
-    let mut off = 0usize;
-    if interlace == 0 {
-        let pass = unfilter_png_pass(&raw, &mut off, width, height, bits_per_pixel)?;
-        decode_png_pass_pixels(
-            &pass, width, height, 0, 0, 1, 1, width, bit_depth, color_type, &palette, &trns,
-            &mut rgb, &mut alpha,
-        )?;
-    } else {
-        const ADAM7: [(usize, usize, usize, usize); 7] = [
-            (0, 0, 8, 8),
-            (4, 0, 8, 8),
-            (0, 4, 4, 8),
-            (2, 0, 4, 4),
-            (0, 2, 2, 4),
-            (1, 0, 2, 2),
-            (0, 1, 1, 2),
-        ];
-        for (x0, y0, dx, dy) in ADAM7 {
-            if width <= x0 || height <= y0 {
-                continue;
-            }
-            let pw = (width - x0).div_ceil(dx);
-            let ph = (height - y0).div_ceil(dy);
-            let pass = unfilter_png_pass(&raw, &mut off, pw, ph, bits_per_pixel)?;
-            decode_png_pass_pixels(
-                &pass, pw, ph, x0, y0, dx, dy, width, bit_depth, color_type, &palette, &trns,
-                &mut rgb, &mut alpha,
-            )?;
-        }
-    }
-    if let Some(ref al) = alpha {
-        composite_alpha_over_white(&mut rgb, al);
-    }
-    Ok(DecodedImage { width, height, rgb })
-}
-
-#[derive(Clone, Default)]
-struct JpegHuff {
-    count: [u16; 17],
-    first_code: [u32; 17],
-    first_sym: [u16; 17],
-    syms: Vec<u8>,
-    valid: bool,
-}
-
-impl JpegHuff {
-    fn from_dht(counts: &[u8; 16], syms: &[u8]) -> Self {
-        let mut count = [0u16; 17];
-        let mut first_code = [0u32; 17];
-        let mut first_sym = [0u16; 17];
-        let mut code = 0u32;
-        let mut idx = 0u16;
-        for bits in 1..=16 {
-            count[bits] = counts[bits - 1] as u16;
-            first_code[bits] = code;
-            first_sym[bits] = idx;
-            idx = idx.wrapping_add(count[bits]);
-            code = (code + count[bits] as u32) << 1;
-        }
-        Self {
-            count,
-            first_code,
-            first_sym,
-            syms: syms.to_vec(),
-            valid: true,
-        }
-    }
-}
-
-struct JpegBitReader<'a> {
-    data: &'a [u8],
-    pos: usize,
-    buf: u32,
-    bits: u32,
-}
-
-impl<'a> JpegBitReader<'a> {
-    fn new(data: &'a [u8], pos: usize) -> Self {
-        Self {
-            data,
-            pos,
-            buf: 0,
-            bits: 0,
-        }
-    }
-
-    fn next_byte(&mut self) -> Result<u8, ModelError> {
-        if self.pos >= self.data.len() {
-            return Ok(0);
-        }
-        let b = self.data[self.pos];
-        self.pos += 1;
-        if b == 0xff {
-            while self.pos < self.data.len() && self.data[self.pos] == 0xff {
-                self.pos += 1;
-            }
-            if self.pos < self.data.len() {
-                let next = self.data[self.pos];
-                if next == 0x00 {
-                    self.pos += 1;
-                    return Ok(0xff);
-                }
-                self.pos -= 1;
-                return Ok(0);
-            }
-        }
-        Ok(b)
-    }
-
-    fn read_bit(&mut self) -> Result<u32, ModelError> {
-        if self.bits == 0 {
-            let b = self.next_byte()? as u32;
-            self.buf = b;
-            self.bits = 8;
-        }
-        self.bits -= 1;
-        Ok((self.buf >> self.bits) & 1)
-    }
-
-    fn read_bits(&mut self, n: u32) -> Result<u32, ModelError> {
-        let mut v = 0u32;
-        for _ in 0..n {
-            v = (v << 1) | self.read_bit()?;
-        }
-        Ok(v)
-    }
-
-    fn decode_huff(&mut self, h: &JpegHuff) -> Result<u8, ModelError> {
-        if !h.valid {
-            return Err(ModelError::InvalidConfig(
-                "missing JPEG Huffman table".to_string(),
-            ));
-        }
-        let mut code = 0u32;
-        for len in 1..=16 {
-            code = (code << 1) | self.read_bit()?;
-            let cnt = h.count[len] as u32;
-            let fc = h.first_code[len];
-            if cnt > 0 && code >= fc && (code - fc) < cnt {
-                let idx = h.first_sym[len] as usize + (code - fc) as usize;
-                if idx < h.syms.len() {
-                    return Ok(h.syms[idx]);
-                }
-            }
-        }
-        Err(ModelError::InvalidConfig(
-            "invalid JPEG Huffman code".to_string(),
-        ))
-    }
-
-    fn consume_restart(&mut self) {
-        self.bits = 0;
-        self.buf = 0;
-        while self.pos + 1 < self.data.len() {
-            if self.data[self.pos] == 0xff {
-                let m = self.data[self.pos + 1];
-                if (0xd0..=0xd7).contains(&m) {
-                    self.pos += 2;
-                    return;
-                }
-                if m == 0x00 {
-                    self.pos += 2;
-                    continue;
-                }
-                return;
-            }
-            self.pos += 1;
-        }
-    }
-}
-
-fn jpeg_extend(v: u32, nbits: u32) -> i32 {
-    if nbits == 0 {
-        return 0;
-    }
-    let half = 1u32 << (nbits - 1);
-    if v < half {
-        (v as i32) - ((1i32 << nbits) - 1)
-    } else {
-        v as i32
-    }
-}
-
-fn build_idct_cos_table() -> [[f32; 8]; 8] {
-    let mut tab = [[0.0f32; 8]; 8];
-    let pi = std::f64::consts::PI;
-    for (u, row) in tab.iter_mut().enumerate() {
-        let cu = if u == 0 {
-            (0.125f64).sqrt()
-        } else {
-            (0.25f64).sqrt()
-        };
-        for (x, cell) in row.iter_mut().enumerate() {
-            *cell = (cu * (((2 * x + 1) * u) as f64 * pi / 16.0).cos()) as f32;
-        }
-    }
-    tab
-}
-
-fn idct_8x8(coeffs: &[i32; 64], cos_tab: &[[f32; 8]; 8], out: &mut [u8; 64]) {
-    let mut tmp = [0.0f32; 64];
-    for r in 0..8 {
-        for x in 0..8 {
-            let mut sum = 0.0f32;
-            for u in 0..8 {
-                sum += (coeffs[r * 8 + u] as f32) * cos_tab[u][x];
-            }
-            tmp[r * 8 + x] = sum;
-        }
-    }
-    for x in 0..8 {
-        for y in 0..8 {
-            let mut sum = 0.0f32;
-            for v in 0..8 {
-                sum += tmp[v * 8 + x] * cos_tab[v][y];
-            }
-            out[y * 8 + x] = (sum + 128.0).round().clamp(0.0, 255.0) as u8;
-        }
-    }
-}
-
-fn decode_jpeg(bytes: &[u8]) -> Result<DecodedImage, ModelError> {
-    const ZIGZAG: [usize; 64] = [
-        0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27,
-        20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
-        58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
-    ];
-    if bytes.len() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 {
-        return Err(ModelError::InvalidConfig("invalid JPEG SOI".to_string()));
-    }
-    let mut qt = [[0i32; 64]; 4];
-    let mut dc_huff: [JpegHuff; 4] = Default::default();
-    let mut ac_huff: [JpegHuff; 4] = Default::default();
-    let mut restart_interval = 0usize;
-    let mut width = 0usize;
-    let mut height = 0usize;
-    #[derive(Clone, Copy, Default)]
-    struct Comp {
-        id: u8,
-        h: usize,
-        v: usize,
-        q_id: usize,
-        dc_id: usize,
-        ac_id: usize,
-    }
-    let mut comps: Vec<Comp> = Vec::new();
-    let mut scan_start = 0usize;
-    let mut i = 2usize;
-    while i + 1 < bytes.len() {
-        if bytes[i] != 0xff {
-            i += 1;
-            continue;
-        }
-        while i < bytes.len() && bytes[i] == 0xff {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let marker = bytes[i];
-        i += 1;
-        if marker == 0xd9 {
-            break;
-        }
-        if marker == 0x00 || marker == 0x01 || (0xd0..=0xd8).contains(&marker) {
-            continue;
-        }
-        if i + 2 > bytes.len() {
-            return Err(ModelError::InvalidConfig(
-                "truncated JPEG marker".to_string(),
-            ));
-        }
-        let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
-        if seg_len < 2 || i + seg_len > bytes.len() {
-            return Err(ModelError::InvalidConfig(
-                "truncated JPEG segment".to_string(),
-            ));
-        }
-        let seg = &bytes[i + 2..i + seg_len];
-        i += seg_len;
-        match marker {
-            0xdb => {
-                let mut p = 0usize;
-                while p < seg.len() {
-                    let info = seg[p];
-                    p += 1;
-                    let prec = info >> 4;
-                    let id = (info & 0x0f) as usize;
-                    if id >= 4 {
-                        return Err(ModelError::InvalidConfig("invalid JPEG DQT id".to_string()));
-                    }
-                    if prec == 0 {
-                        if p + 64 > seg.len() {
-                            return Err(ModelError::InvalidConfig(
-                                "truncated JPEG DQT".to_string(),
-                            ));
-                        }
-                        for k in 0..64 {
-                            qt[id][k] = seg[p + k] as i32;
-                        }
-                        p += 64;
-                    } else {
-                        if p + 128 > seg.len() {
-                            return Err(ModelError::InvalidConfig(
-                                "truncated JPEG DQT16".to_string(),
-                            ));
-                        }
-                        for k in 0..64 {
-                            qt[id][k] =
-                                u16::from_be_bytes([seg[p + 2 * k], seg[p + 2 * k + 1]]) as i32;
-                        }
-                        p += 128;
-                    }
-                }
-            }
-            0xc4 => {
-                let mut p = 0usize;
-                while p + 17 <= seg.len() {
-                    let info = seg[p];
-                    p += 1;
-                    let tc = info >> 4;
-                    let th = (info & 0x0f) as usize;
-                    if th >= 4 {
-                        return Err(ModelError::InvalidConfig("invalid JPEG DHT id".to_string()));
-                    }
-                    let mut counts = [0u8; 16];
-                    counts.copy_from_slice(&seg[p..p + 16]);
-                    p += 16;
-                    let total: usize = counts.iter().map(|&c| c as usize).sum();
-                    if p + total > seg.len() {
-                        return Err(ModelError::InvalidConfig("truncated JPEG DHT".to_string()));
-                    }
-                    let table = JpegHuff::from_dht(&counts, &seg[p..p + total]);
-                    p += total;
-                    if tc == 0 {
-                        dc_huff[th] = table;
-                    } else {
-                        ac_huff[th] = table;
-                    }
-                }
-            }
-            0xdd => {
-                if seg.len() >= 2 {
-                    restart_interval = u16::from_be_bytes([seg[0], seg[1]]) as usize;
-                }
-            }
-            0xc0 | 0xc1 => {
-                if seg.len() < 6 {
-                    return Err(ModelError::InvalidConfig("truncated JPEG SOF".to_string()));
-                }
-                if seg[0] != 8 {
-                    return Err(ModelError::InvalidConfig(
-                        "unsupported JPEG precision != 8".to_string(),
-                    ));
-                }
-                height = u16::from_be_bytes([seg[1], seg[2]]) as usize;
-                width = u16::from_be_bytes([seg[3], seg[4]]) as usize;
-                if width == 0
-                    || height == 0
-                    || (width as u64).saturating_mul(height as u64) > MAX_VISION_IMAGE_PIXELS
-                {
-                    return Err(ModelError::InvalidConfig(format!(
-                        "JPEG dimensions {width}x{height} out of bounds"
-                    )));
-                }
-                let ncomp = seg[5] as usize;
-                if (ncomp != 1 && ncomp != 3) || seg.len() < 6 + ncomp * 3 {
-                    return Err(ModelError::InvalidConfig(
-                        "unsupported JPEG component count".to_string(),
-                    ));
-                }
-                comps.clear();
-                for c in 0..ncomp {
-                    let base = 6 + c * 3;
-                    let h = ((seg[base + 1] >> 4) as usize).max(1);
-                    let v = ((seg[base + 1] & 0x0f) as usize).max(1);
-                    let q_id = (seg[base + 2] as usize).min(3);
-                    comps.push(Comp {
-                        id: seg[base],
-                        h,
-                        v,
-                        q_id,
-                        dc_id: 0,
-                        ac_id: 0,
-                    });
-                }
-            }
-            0xc2 => {
-                return Err(ModelError::InvalidConfig(
-                    "progressive JPEG not supported (expected baseline JPEG or PNG)".to_string(),
-                ));
-            }
-            0xda => {
-                if seg.is_empty() {
-                    return Err(ModelError::InvalidConfig("empty JPEG SOS".to_string()));
-                }
-                let ns = seg[0] as usize;
-                if seg.len() < 1 + ns * 2 + 3 {
-                    return Err(ModelError::InvalidConfig("truncated JPEG SOS".to_string()));
-                }
-                for c in 0..ns {
-                    let cid = seg[1 + c * 2];
-                    let sel = seg[2 + c * 2];
-                    if let Some(comp) = comps.iter_mut().find(|x| x.id == cid) {
-                        comp.dc_id = ((sel >> 4) as usize).min(3);
-                        comp.ac_id = ((sel & 0x0f) as usize).min(3);
-                    }
-                }
-                scan_start = i;
-                break;
-            }
-            _ => {}
-        }
-    }
-
-    if width == 0 || height == 0 || comps.is_empty() || scan_start == 0 {
-        return Err(ModelError::InvalidConfig(
-            "JPEG missing SOF or SOS scan data".to_string(),
-        ));
-    }
-
-    let max_h = comps.iter().map(|c| c.h).max().unwrap_or(1);
-    let max_v = comps.iter().map(|c| c.v).max().unwrap_or(1);
-    let mcu_w = max_h * 8;
-    let mcu_h = max_v * 8;
-    let mcu_cols = width.div_ceil(mcu_w);
-    let mcu_rows = height.div_ceil(mcu_h);
-
-    let mut br = JpegBitReader::new(bytes, scan_start);
-    let cos_tab = build_idct_cos_table();
-    let mut rgb = vec![0u8; width * height * 3];
-    let mut dc_pred = [0i32; 4];
-    let mut mcu_count = 0usize;
-
-    let mut comp_bufs: Vec<Vec<u8>> = comps.iter().map(|c| vec![0u8; c.h * 8 * c.v * 8]).collect();
-
-    for my in 0..mcu_rows {
-        for mx in 0..mcu_cols {
-            if restart_interval > 0 && mcu_count > 0 && mcu_count.is_multiple_of(restart_interval) {
-                br.consume_restart();
-                dc_pred = [0; 4];
-            }
-            mcu_count += 1;
-            for (ci, comp) in comps.iter().enumerate() {
-                let cw = comp.h * 8;
-                let qtab = &qt[comp.q_id];
-                let dh = &dc_huff[comp.dc_id];
-                let ah = &ac_huff[comp.ac_id];
-                for by in 0..comp.v {
-                    for bx in 0..comp.h {
-                        let mut coeffs = [0i32; 64];
-                        let s = br.decode_huff(dh)? as u32;
-                        let diff = if s > 0 {
-                            let bits = br.read_bits(s)?;
-                            jpeg_extend(bits, s)
-                        } else {
-                            0
-                        };
-                        dc_pred[ci] += diff;
-                        coeffs[0] = dc_pred[ci] * qtab[0];
-                        let mut k = 1usize;
-                        while k < 64 {
-                            let rs = br.decode_huff(ah)?;
-                            if rs == 0 {
-                                break;
-                            }
-                            let run = (rs >> 4) as usize;
-                            let size = (rs & 0x0f) as u32;
-                            if size == 0 {
-                                if run == 15 {
-                                    k += 16;
-                                } else {
-                                    break;
-                                }
-                            } else {
-                                k += run;
-                                if k >= 64 {
-                                    break;
-                                }
-                                let bits = br.read_bits(size)?;
-                                coeffs[ZIGZAG[k]] = jpeg_extend(bits, size) * qtab[k];
-                                k += 1;
-                            }
-                        }
-                        let mut block = [0u8; 64];
-                        idct_8x8(&coeffs, &cos_tab, &mut block);
-                        let cb = &mut comp_bufs[ci];
-                        for py in 0..8 {
-                            let dst_row = (by * 8 + py) * cw + bx * 8;
-                            cb[dst_row..dst_row + 8].copy_from_slice(&block[py * 8..py * 8 + 8]);
-                        }
-                    }
-                }
-            }
-
-            let y_base = my * mcu_h;
-            let x_base = mx * mcu_w;
-            for py in 0..mcu_h {
-                let gy = y_base + py;
-                if gy >= height {
-                    break;
-                }
-                for px in 0..mcu_w {
-                    let gx = x_base + px;
-                    if gx >= width {
-                        break;
-                    }
-                    let dst = (gy * width + gx) * 3;
-                    if comps.len() == 1 {
-                        let c0 = &comps[0];
-                        let sy = py * c0.v / max_v;
-                        let sx = px * c0.h / max_h;
-                        let yv = comp_bufs[0][sy * (c0.h * 8) + sx];
-                        rgb[dst] = yv;
-                        rgb[dst + 1] = yv;
-                        rgb[dst + 2] = yv;
-                    } else {
-                        let c0 = &comps[0];
-                        let c1 = &comps[1];
-                        let c2 = &comps[2];
-                        let yv = comp_bufs[0]
-                            [(py * c0.v / max_v) * (c0.h * 8) + (px * c0.h / max_h)]
-                            as f32;
-                        let cb = comp_bufs[1]
-                            [(py * c1.v / max_v) * (c1.h * 8) + (px * c1.h / max_h)]
-                            as f32
-                            - 128.0;
-                        let cr = comp_bufs[2]
-                            [(py * c2.v / max_v) * (c2.h * 8) + (px * c2.h / max_h)]
-                            as f32
-                            - 128.0;
-                        rgb[dst] = (yv + 1.402 * cr).round().clamp(0.0, 255.0) as u8;
-                        rgb[dst + 1] = (yv - 0.344136 * cb - 0.714136 * cr)
-                            .round()
-                            .clamp(0.0, 255.0) as u8;
-                        rgb[dst + 2] = (yv + 1.772 * cb).round().clamp(0.0, 255.0) as u8;
-                    }
-                }
-            }
-        }
-    }
 
     Ok(DecodedImage { width, height, rgb })
 }
@@ -3224,35 +2121,6 @@ impl<'a> VisionEncoder<'a> {
         let gs = self.weights.globals;
         let ls = self.weights.layer_slices;
 
-        self.rt.copy_htod_async_raw(
-            ws.globals,
-            self.weights.globals_buf.as_ptr() as *const c_void,
-            gs.total_bytes,
-            s,
-        )?;
-
-        let fetch_layer = |l: usize| -> Result<(), ModelError> {
-            let b = l & 1;
-            if l >= 2 {
-                self.rt.stream_wait_event(cs, self.freed_evs[b])?;
-            }
-            self.rt.copy_htod_async_raw(
-                ws.layer[b],
-                self.weights.layer_bufs[l].as_ptr() as *const c_void,
-                ls.total_bytes,
-                cs,
-            )?;
-            self.rt.record_event(self.ready_evs[b], cs)?;
-            Ok(())
-        };
-
-        if cfg.layers > 0 {
-            fetch_layer(0)?;
-        }
-        if cfg.layers > 1 {
-            fetch_layer(1)?;
-        }
-
         let planar_bytes = planar.len() * 4;
         let planar_dev = ws.big;
         let patch_rows_dev = ws.big + align_up(planar_bytes, TENSOR_ALIGN) as u64;
@@ -3268,207 +2136,173 @@ impl<'a> VisionEncoder<'a> {
             );
         }
         let planar_pinned = PinnedHostMmap::register_existing(self.rt, planar_pinned)?;
-        self.rt.copy_htod_async_raw(
-            planar_dev,
-            planar_pinned.as_ptr() as *const c_void,
-            planar_bytes,
-            s,
-        )?;
-        let mut r0 = 0usize;
-        while r0 < n {
-            let rc = (n - r0).min(patch_chunk);
-            self.kernels.launch_patches_f32(
-                s,
-                planar_dev,
-                patch_rows_dev,
-                gx as u32,
-                gy as u32,
-                cfg.patch_size as u32,
-                r0 as u32,
-                rc as u32,
-            )?;
-            gemm.matmul_ex(
-                s,
-                GemmExOp {
-                    m: rc,
-                    n: w,
-                    k: pp,
-                    a: patch_rows_dev,
-                    b: ws.globals + gs.patch_embd_f32 as u64,
-                    c: pl_out_dev,
-                    d: pl_out_dev,
-                    a_dtype: DType::F32,
-                    b_dtype: DType::F32,
-                    c_dtype: DType::F32,
-                    d_dtype: DType::F32,
-                    trans_a: false,
-                    trans_b: true,
-                    alpha: 1.0,
-                    beta: 0.0,
-                    a_scale: None,
-                    b_scale: None,
-                    d_scale: None,
-                },
-            )?;
-            self.kernels.launch_rms_norm_f32(
-                s,
-                pl_out_dev,
-                ws.globals + gs.ln_pre as u64,
-                ws.x + (r0 * w * 4) as u64,
-                rc as u32,
-                w as u32,
-                cfg.eps,
-            )?;
-            r0 += rc;
-        }
 
-        let qkv_chunk = n.min(2048);
-        let ffn_chunk = (ws.big_bytes / (2 * f * 4 + f * 2 + TENSOR_ALIGN)).clamp(1, n);
-
-        for l in 0..cfg.layers {
-            let b = l & 1;
-            self.rt.stream_wait_event(s, self.ready_evs[b])?;
-            let l_base = ws.layer[b];
-
-            self.kernels.launch_rms_norm_bf16(
+        let run_res: Result<CuEvent, ModelError> = (|| {
+            self.rt.copy_htod_async_raw(
+                ws.globals,
+                self.weights.globals_buf.as_ptr() as *const c_void,
+                gs.total_bytes,
                 s,
-                ws.x,
-                l_base + ls.attn_norm as u64,
-                ws.h,
-                n as u32,
-                w as u32,
-                cfg.eps,
             )?;
 
-            let mut qr0 = 0usize;
-            while qr0 < n {
-                let rc = (n - qr0).min(qkv_chunk);
-                gemm.matmul_ex(
-                    s,
-                    GemmExOp {
-                        m: rc,
-                        n: 3 * w,
-                        k: w,
-                        a: ws.h + (qr0 * w * 2) as u64,
-                        b: l_base + ls.attn_qkv as u64,
-                        c: ws.big,
-                        d: ws.big,
-                        a_dtype: DType::Bf16,
-                        b_dtype: DType::Bf16,
-                        c_dtype: DType::F32,
-                        d_dtype: DType::F32,
-                        trans_a: false,
-                        trans_b: true,
-                        alpha: 1.0,
-                        beta: 0.0,
-                        a_scale: None,
-                        b_scale: None,
-                        d_scale: None,
-                    },
+            let fetch_layer = |l: usize| -> Result<(), ModelError> {
+                let b = l & 1;
+                if l >= 2 {
+                    self.rt.stream_wait_event(cs, self.freed_evs[b])?;
+                }
+                self.rt.copy_htod_async_raw(
+                    ws.layer[b],
+                    self.weights.layer_bufs[l].as_ptr() as *const c_void,
+                    ls.total_bytes,
+                    cs,
                 )?;
-                self.kernels.launch_qkv_2d_rope_bf16(
-                    s,
-                    ws.big,
-                    ws.q,
-                    ws.k,
-                    ws.v,
-                    qr0 as u32,
-                    rc as u32,
-                    n as u32,
-                    gx as u32,
-                    cfg.heads as u32,
-                    cfg.head_dim as u32,
-                    cfg.rope_theta,
-                )?;
-                qr0 += rc;
+                self.rt.record_event(self.ready_evs[b], cs)?;
+                Ok(())
+            };
+
+            if cfg.layers > 0 {
+                fetch_layer(0)?;
+            }
+            if cfg.layers > 1 {
+                fetch_layer(1)?;
             }
 
-            self.kernels.launch_flash_attn_bf16(
+            self.rt.copy_htod_async_raw(
+                planar_dev,
+                planar_pinned.as_ptr() as *const c_void,
+                planar_bytes,
                 s,
-                ws.q,
-                ws.k,
-                ws.v,
-                ws.h,
-                n as u32,
-                cfg.heads as u32,
-                cfg.head_dim as u32,
             )?;
-
-            gemm.matmul_ex(
-                s,
-                GemmExOp {
-                    m: n,
-                    n: w,
-                    k: w,
-                    a: ws.h,
-                    b: l_base + ls.attn_out as u64,
-                    c: ws.x,
-                    d: ws.x,
-                    a_dtype: DType::Bf16,
-                    b_dtype: DType::Bf16,
-                    c_dtype: DType::F32,
-                    d_dtype: DType::F32,
-                    trans_a: false,
-                    trans_b: true,
-                    alpha: 1.0,
-                    beta: 1.0,
-                    a_scale: None,
-                    b_scale: None,
-                    d_scale: None,
-                },
-            )?;
-
-            self.kernels.launch_rms_norm_bf16(
-                s,
-                ws.x,
-                l_base + ls.ffn_norm as u64,
-                ws.h,
-                n as u32,
-                w as u32,
-                cfg.eps,
-            )?;
-
-            let mut fr0 = 0usize;
-            while fr0 < n {
-                let rc = (n - fr0).min(ffn_chunk);
-                let gu_dev = ws.big;
-                let act_dev = ws.big + align_up(rc * 2 * f * 4, TENSOR_ALIGN) as u64;
-                gemm.matmul_ex(
+            let mut r0 = 0usize;
+            while r0 < n {
+                let rc = (n - r0).min(patch_chunk);
+                self.kernels.launch_patches_f32(
                     s,
-                    GemmExOp {
-                        m: rc,
-                        n: 2 * f,
-                        k: w,
-                        a: ws.h + (fr0 * w * 2) as u64,
-                        b: l_base + ls.ffn_gate_up as u64,
-                        c: gu_dev,
-                        d: gu_dev,
-                        a_dtype: DType::Bf16,
-                        b_dtype: DType::Bf16,
-                        c_dtype: DType::F32,
-                        d_dtype: DType::F32,
-                        trans_a: false,
-                        trans_b: true,
-                        alpha: 1.0,
-                        beta: 0.0,
-                        a_scale: None,
-                        b_scale: None,
-                        d_scale: None,
-                    },
+                    planar_dev,
+                    patch_rows_dev,
+                    gx as u32,
+                    gy as u32,
+                    cfg.patch_size as u32,
+                    r0 as u32,
+                    rc as u32,
                 )?;
-                self.kernels
-                    .launch_swiglu_bf16(s, gu_dev, act_dev, rc as u32, f as u32)?;
-                let x_row = ws.x + (fr0 * w * 4) as u64;
                 gemm.matmul_ex(
                     s,
                     GemmExOp {
                         m: rc,
                         n: w,
-                        k: f,
-                        a: act_dev,
-                        b: l_base + ls.ffn_down as u64,
-                        c: x_row,
-                        d: x_row,
+                        k: pp,
+                        a: patch_rows_dev,
+                        b: ws.globals + gs.patch_embd_f32 as u64,
+                        c: pl_out_dev,
+                        d: pl_out_dev,
+                        a_dtype: DType::F32,
+                        b_dtype: DType::F32,
+                        c_dtype: DType::F32,
+                        d_dtype: DType::F32,
+                        trans_a: false,
+                        trans_b: true,
+                        alpha: 1.0,
+                        beta: 0.0,
+                        a_scale: None,
+                        b_scale: None,
+                        d_scale: None,
+                    },
+                )?;
+                self.kernels.launch_rms_norm_f32(
+                    s,
+                    pl_out_dev,
+                    ws.globals + gs.ln_pre as u64,
+                    ws.x + (r0 * w * 4) as u64,
+                    rc as u32,
+                    w as u32,
+                    cfg.eps,
+                )?;
+                r0 += rc;
+            }
+
+            let qkv_chunk = n.min(2048);
+            let ffn_chunk = (ws.big_bytes / (2 * f * 4 + f * 2 + TENSOR_ALIGN)).clamp(1, n);
+
+            for l in 0..cfg.layers {
+                let b = l & 1;
+                self.rt.stream_wait_event(s, self.ready_evs[b])?;
+                let l_base = ws.layer[b];
+
+                self.kernels.launch_rms_norm_bf16(
+                    s,
+                    ws.x,
+                    l_base + ls.attn_norm as u64,
+                    ws.h,
+                    n as u32,
+                    w as u32,
+                    cfg.eps,
+                )?;
+
+                let mut qr0 = 0usize;
+                while qr0 < n {
+                    let rc = (n - qr0).min(qkv_chunk);
+                    gemm.matmul_ex(
+                        s,
+                        GemmExOp {
+                            m: rc,
+                            n: 3 * w,
+                            k: w,
+                            a: ws.h + (qr0 * w * 2) as u64,
+                            b: l_base + ls.attn_qkv as u64,
+                            c: ws.big,
+                            d: ws.big,
+                            a_dtype: DType::Bf16,
+                            b_dtype: DType::Bf16,
+                            c_dtype: DType::F32,
+                            d_dtype: DType::F32,
+                            trans_a: false,
+                            trans_b: true,
+                            alpha: 1.0,
+                            beta: 0.0,
+                            a_scale: None,
+                            b_scale: None,
+                            d_scale: None,
+                        },
+                    )?;
+                    self.kernels.launch_qkv_2d_rope_bf16(
+                        s,
+                        ws.big,
+                        ws.q,
+                        ws.k,
+                        ws.v,
+                        qr0 as u32,
+                        rc as u32,
+                        n as u32,
+                        gx as u32,
+                        cfg.heads as u32,
+                        cfg.head_dim as u32,
+                        cfg.rope_theta,
+                    )?;
+                    qr0 += rc;
+                }
+
+                self.kernels.launch_flash_attn_bf16(
+                    s,
+                    ws.q,
+                    ws.k,
+                    ws.v,
+                    ws.h,
+                    n as u32,
+                    cfg.heads as u32,
+                    cfg.head_dim as u32,
+                )?;
+
+                gemm.matmul_ex(
+                    s,
+                    GemmExOp {
+                        m: n,
+                        n: w,
+                        k: w,
+                        a: ws.h,
+                        b: l_base + ls.attn_out as u64,
+                        c: ws.x,
+                        d: ws.x,
                         a_dtype: DType::Bf16,
                         b_dtype: DType::Bf16,
                         c_dtype: DType::F32,
@@ -3482,104 +2316,176 @@ impl<'a> VisionEncoder<'a> {
                         d_scale: None,
                     },
                 )?;
-                fr0 += rc;
+
+                self.kernels.launch_rms_norm_bf16(
+                    s,
+                    ws.x,
+                    l_base + ls.ffn_norm as u64,
+                    ws.h,
+                    n as u32,
+                    w as u32,
+                    cfg.eps,
+                )?;
+
+                let mut fr0 = 0usize;
+                while fr0 < n {
+                    let rc = (n - fr0).min(ffn_chunk);
+                    let gu_dev = ws.big;
+                    let act_dev = ws.big + align_up(rc * 2 * f * 4, TENSOR_ALIGN) as u64;
+                    gemm.matmul_ex(
+                        s,
+                        GemmExOp {
+                            m: rc,
+                            n: 2 * f,
+                            k: w,
+                            a: ws.h + (fr0 * w * 2) as u64,
+                            b: l_base + ls.ffn_gate_up as u64,
+                            c: gu_dev,
+                            d: gu_dev,
+                            a_dtype: DType::Bf16,
+                            b_dtype: DType::Bf16,
+                            c_dtype: DType::F32,
+                            d_dtype: DType::F32,
+                            trans_a: false,
+                            trans_b: true,
+                            alpha: 1.0,
+                            beta: 0.0,
+                            a_scale: None,
+                            b_scale: None,
+                            d_scale: None,
+                        },
+                    )?;
+                    self.kernels
+                        .launch_swiglu_bf16(s, gu_dev, act_dev, rc as u32, f as u32)?;
+                    let x_row = ws.x + (fr0 * w * 4) as u64;
+                    gemm.matmul_ex(
+                        s,
+                        GemmExOp {
+                            m: rc,
+                            n: w,
+                            k: f,
+                            a: act_dev,
+                            b: l_base + ls.ffn_down as u64,
+                            c: x_row,
+                            d: x_row,
+                            a_dtype: DType::Bf16,
+                            b_dtype: DType::Bf16,
+                            c_dtype: DType::F32,
+                            d_dtype: DType::F32,
+                            trans_a: false,
+                            trans_b: true,
+                            alpha: 1.0,
+                            beta: 1.0,
+                            a_scale: None,
+                            b_scale: None,
+                            d_scale: None,
+                        },
+                    )?;
+                    fr0 += rc;
+                }
+
+                self.rt.record_event(self.freed_evs[b], s)?;
+                if l + 2 < cfg.layers {
+                    fetch_layer(l + 2)?;
+                }
             }
 
-            self.rt.record_event(self.freed_evs[b], s)?;
-            if l + 2 < cfg.layers {
-                fetch_layer(l + 2)?;
-            }
+            self.kernels.launch_rms_norm_bf16(
+                s,
+                ws.x,
+                ws.globals + gs.pre_proj_norm as u64,
+                ws.h,
+                n as u32,
+                w as u32,
+                cfg.text_eps,
+            )?;
+            self.kernels
+                .launch_unfold2_bf16(s, ws.h, ws.q, gx as u32, gy as u32, w as u32)?;
+            gemm.matmul_ex(
+                s,
+                GemmExOp {
+                    m: nm,
+                    n: w,
+                    k: 4 * w,
+                    a: ws.q,
+                    b: ws.globals + gs.merger as u64,
+                    c: ws.k,
+                    d: ws.k,
+                    a_dtype: DType::Bf16,
+                    b_dtype: DType::Bf16,
+                    c_dtype: DType::Bf16,
+                    d_dtype: DType::Bf16,
+                    trans_a: false,
+                    trans_b: true,
+                    alpha: 1.0,
+                    beta: 0.0,
+                    a_scale: None,
+                    b_scale: None,
+                    d_scale: None,
+                },
+            )?;
+            let a_f32 = ws.big;
+            let a_bf16 = ws.big + align_up(nm * e * 4, TENSOR_ALIGN) as u64;
+            gemm.matmul_ex(
+                s,
+                GemmExOp {
+                    m: nm,
+                    n: e,
+                    k: w,
+                    a: ws.k,
+                    b: ws.globals + gs.adapter_in as u64,
+                    c: a_f32,
+                    d: a_f32,
+                    a_dtype: DType::Bf16,
+                    b_dtype: DType::Bf16,
+                    c_dtype: DType::F32,
+                    d_dtype: DType::F32,
+                    trans_a: false,
+                    trans_b: true,
+                    alpha: 1.0,
+                    beta: 0.0,
+                    a_scale: None,
+                    b_scale: None,
+                    d_scale: None,
+                },
+            )?;
+            self.kernels
+                .launch_gelu_bf16(s, a_f32, a_bf16, (nm * e) as u64)?;
+            gemm.matmul_ex(
+                s,
+                GemmExOp {
+                    m: nm,
+                    n: e,
+                    k: e,
+                    a: a_bf16,
+                    b: ws.globals + gs.adapter_out as u64,
+                    c: out_dev_ptr,
+                    d: out_dev_ptr,
+                    a_dtype: DType::Bf16,
+                    b_dtype: DType::Bf16,
+                    c_dtype: DType::F32,
+                    d_dtype: DType::F32,
+                    trans_a: false,
+                    trans_b: true,
+                    alpha: 1.0,
+                    beta: 0.0,
+                    a_scale: None,
+                    b_scale: None,
+                    d_scale: None,
+                },
+            )?;
+
+            self.rt.record_event(self.done_ev, s)?;
+            self.rt.synchronize_event(self.done_ev)?;
+            Ok(self.done_ev)
+        })();
+
+        if run_res.is_err() {
+            let _ = self.rt.blocking_sync_compute();
+            let _ = self.rt.blocking_sync_copy();
         }
-
-        self.kernels.launch_rms_norm_bf16(
-            s,
-            ws.x,
-            ws.globals + gs.pre_proj_norm as u64,
-            ws.h,
-            n as u32,
-            w as u32,
-            cfg.text_eps,
-        )?;
-        self.kernels
-            .launch_unfold2_bf16(s, ws.h, ws.q, gx as u32, gy as u32, w as u32)?;
-        gemm.matmul_ex(
-            s,
-            GemmExOp {
-                m: nm,
-                n: w,
-                k: 4 * w,
-                a: ws.q,
-                b: ws.globals + gs.merger as u64,
-                c: ws.k,
-                d: ws.k,
-                a_dtype: DType::Bf16,
-                b_dtype: DType::Bf16,
-                c_dtype: DType::Bf16,
-                d_dtype: DType::Bf16,
-                trans_a: false,
-                trans_b: true,
-                alpha: 1.0,
-                beta: 0.0,
-                a_scale: None,
-                b_scale: None,
-                d_scale: None,
-            },
-        )?;
-        let a_f32 = ws.big;
-        let a_bf16 = ws.big + align_up(nm * e * 4, TENSOR_ALIGN) as u64;
-        gemm.matmul_ex(
-            s,
-            GemmExOp {
-                m: nm,
-                n: e,
-                k: w,
-                a: ws.k,
-                b: ws.globals + gs.adapter_in as u64,
-                c: a_f32,
-                d: a_f32,
-                a_dtype: DType::Bf16,
-                b_dtype: DType::Bf16,
-                c_dtype: DType::F32,
-                d_dtype: DType::F32,
-                trans_a: false,
-                trans_b: true,
-                alpha: 1.0,
-                beta: 0.0,
-                a_scale: None,
-                b_scale: None,
-                d_scale: None,
-            },
-        )?;
-        self.kernels
-            .launch_gelu_bf16(s, a_f32, a_bf16, (nm * e) as u64)?;
-        gemm.matmul_ex(
-            s,
-            GemmExOp {
-                m: nm,
-                n: e,
-                k: e,
-                a: a_bf16,
-                b: ws.globals + gs.adapter_out as u64,
-                c: out_dev_ptr,
-                d: out_dev_ptr,
-                a_dtype: DType::Bf16,
-                b_dtype: DType::Bf16,
-                c_dtype: DType::F32,
-                d_dtype: DType::F32,
-                trans_a: false,
-                trans_b: true,
-                alpha: 1.0,
-                beta: 0.0,
-                a_scale: None,
-                b_scale: None,
-                d_scale: None,
-            },
-        )?;
-
-        self.rt.record_event(self.done_ev, s)?;
-        self.rt.synchronize_event(self.done_ev)?;
         drop(planar_pinned);
-        Ok(self.done_ev)
+        run_res
     }
 }
 

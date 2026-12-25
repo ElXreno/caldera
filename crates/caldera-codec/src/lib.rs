@@ -32,11 +32,12 @@ pub use tekken::{MISTRAL5_TEKKEN_PATTERN, MistralTekkenCodec};
 pub use template::{ChatTemplateRenderer, TokenizerConfig, normalize_mistral_reasoning_effort};
 pub use vision::{
     ChatContentPart, ImageAttachment, MAX_IMAGE_PAYLOAD_BYTES, MAX_IMAGE_PIXELS,
-    MistralVisionTokenSpec, PendingImageEntry, decode_base64, decode_image_base64,
-    expand_mistral_image_block_tokens, format_mistral_image_block_str, has_pending_token_images,
-    normalize_image_media_type, parse_data_uri_image, plan_mistral_image_cells,
-    probe_image_dimensions, promote_staged_images_for_tokens, stage_rendered_images,
-    take_pending_images_for_tokens,
+    MistralVisionTokenSpec, PendingImageEntry, blake3_hex_prefix, decode_base64,
+    decode_image_base64, expand_mistral_image_block_tokens, format_image_placeholder,
+    format_mistral_image_block_str, has_pending_token_images, normalize_image_media_type,
+    parse_data_uri_image, plan_mistral_image_cells, probe_image_dimensions, probe_image_info,
+    promote_staged_images_for_tokens, stage_rendered_images, summarize_data_uri_image,
+    take_pending_images_for_tokens, validate_image_bytes,
 };
 
 use llguidance::toktrie::TokEnv;
@@ -153,6 +154,10 @@ pub struct ConservativeLoopBreaker {
     tail_pmax: Vec<f32>,
     nudges_fired: u32,
     tokens_since_nudge: usize,
+    tokens_since_second_nudge: usize,
+    scratch_prev_set: HashSet<u32>,
+    scratch_novel: Vec<u32>,
+    scratch_prev_4g: HashSet<[u32; 4]>,
 }
 
 impl ConservativeLoopBreaker {
@@ -167,6 +172,10 @@ impl ConservativeLoopBreaker {
             tail_pmax: Vec::with_capacity(1024),
             nudges_fired: 0,
             tokens_since_nudge: 0,
+            tokens_since_second_nudge: 0,
+            scratch_prev_set: HashSet::with_capacity(256),
+            scratch_novel: Vec::with_capacity(8),
+            scratch_prev_4g: HashSet::with_capacity(256),
         }
     }
 
@@ -175,6 +184,7 @@ impl ConservativeLoopBreaker {
         self.tail_pmax.clear();
         self.nudges_fired = 0;
         self.tokens_since_nudge = 0;
+        self.tokens_since_second_nudge = 0;
     }
 
     pub fn observe_generated(
@@ -189,34 +199,71 @@ impl ConservativeLoopBreaker {
         self.tail_tokens.push(token);
         self.tail_pmax.push(p_max);
         self.tokens_since_nudge += 1;
+        if self.nudges_fired >= 2 {
+            self.tokens_since_second_nudge += 1;
+        }
+
+        let min_len = self.window.saturating_mul(2);
+        if self.tail_tokens.len() > min_len.saturating_mul(2) && min_len > 0 {
+            let drop_n = self.tail_tokens.len() - min_len;
+            self.tail_tokens.drain(..drop_n);
+            self.tail_pmax.drain(..drop_n);
+        }
 
         let n = self.tail_tokens.len();
-        if n < self.window * 2 {
+        if n < min_len || self.window == 0 {
+            return LoopAction::None;
+        }
+
+        let can_act = match self.mode {
+            LoopBreakerMode::Off => false,
+            LoopBreakerMode::Observe => true,
+            LoopBreakerMode::Nudge => self.tokens_since_nudge >= 32,
+            LoopBreakerMode::Full => {
+                if self.nudges_fired < 2 {
+                    self.tokens_since_nudge >= 32
+                } else {
+                    (in_buffered_think && self.tokens_since_second_nudge >= self.window)
+                        || self.tokens_since_nudge >= 32
+                }
+            }
+        };
+        if !can_act {
+            return LoopAction::None;
+        }
+
+        let curr_pmax = &self.tail_pmax[n - self.window..n];
+        let low_count = curr_pmax
+            .iter()
+            .filter(|&&p| p.total_cmp(&self.min_median_pmax).is_lt())
+            .count();
+        if low_count > curr_pmax.len() / 2 {
             return LoopAction::None;
         }
 
         let prev = &self.tail_tokens[n - 2 * self.window..n - self.window];
         let curr = &self.tail_tokens[n - self.window..n];
 
-        let prev_set: HashSet<u32> = prev.iter().copied().collect();
-        let mut novel_set = HashSet::new();
+        self.scratch_prev_set.clear();
+        self.scratch_prev_set.extend(prev.iter().copied());
+        self.scratch_novel.clear();
         for &t in curr {
-            if !prev_set.contains(&t) {
-                novel_set.insert(t);
+            if !self.scratch_prev_set.contains(&t) && !self.scratch_novel.contains(&t) {
+                self.scratch_novel.push(t);
+                if self.scratch_novel.len() > self.max_novel_tokens {
+                    return LoopAction::None;
+                }
             }
         }
-        if novel_set.len() > self.max_novel_tokens {
-            return LoopAction::None;
-        }
 
-        let mut prev_4g: HashSet<[u32; 4]> = HashSet::with_capacity(self.window);
+        self.scratch_prev_4g.clear();
         for w in prev.windows(4) {
-            prev_4g.insert([w[0], w[1], w[2], w[3]]);
+            self.scratch_prev_4g.insert([w[0], w[1], w[2], w[3]]);
         }
         let mut matched = 0usize;
         let total_4g = curr.len().saturating_sub(3);
         for w in curr.windows(4) {
-            if prev_4g.contains(&[w[0], w[1], w[2], w[3]]) {
+            if self.scratch_prev_4g.contains(&[w[0], w[1], w[2], w[3]]) {
                 matched += 1;
             }
         }
@@ -226,13 +273,6 @@ impl ConservativeLoopBreaker {
             0.0
         };
         if overlap < self.min_self_overlap {
-            return LoopAction::None;
-        }
-
-        let mut pvals: Vec<f32> = self.tail_pmax[n - self.window..n].to_vec();
-        pvals.sort_by(|a, b| a.total_cmp(b));
-        let med_p = pvals[pvals.len() / 2];
-        if med_p < self.min_median_pmax {
             return LoopAction::None;
         }
 
@@ -253,19 +293,49 @@ impl ConservativeLoopBreaker {
                     if self.tokens_since_nudge >= 32 {
                         self.nudges_fired += 1;
                         self.tokens_since_nudge = 0;
+                        if self.nudges_fired == 2 {
+                            self.tokens_since_second_nudge = 0;
+                        }
                         return LoopAction::NudgeBanToken(token);
                     }
                     return LoopAction::None;
                 }
-                if in_buffered_think && self.tokens_since_nudge >= self.window {
+                if in_buffered_think && self.tokens_since_second_nudge >= self.window {
+                    self.tokens_since_nudge = 0;
+                    self.tokens_since_second_nudge = 0;
                     LoopAction::ForceCloseAndRollback {
                         rollback_tokens: self.window * 2,
                     }
-                } else {
+                } else if self.tokens_since_nudge >= 32 {
+                    self.nudges_fired += 1;
+                    self.tokens_since_nudge = 0;
                     LoopAction::NudgeBanToken(token)
+                } else {
+                    LoopAction::None
                 }
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedChat {
+    pub rendered: String,
+    pub tokens: Vec<u32>,
+    pub images: Vec<PendingImageEntry>,
+}
+
+impl std::ops::Deref for EncodedChat {
+    type Target = [u32];
+
+    fn deref(&self) -> &[u32] {
+        &self.tokens
+    }
+}
+
+impl AsRef<[u32]> for EncodedChat {
+    fn as_ref(&self) -> &[u32] {
+        &self.tokens
     }
 }
 
@@ -279,9 +349,15 @@ pub trait ChatCodec: Send + Sync {
     fn decode_raw(&self, tokens: &[u32]) -> Result<String, CodecError>;
     fn render_chat(&self, request: &ChatRenderRequest) -> Result<String, CodecError>;
     fn tok_env(&self) -> Result<TokEnv, CodecError>;
-    fn encode_chat(&self, request: &ChatRenderRequest) -> Result<Vec<u32>, CodecError> {
+    fn encode_chat(&self, request: &ChatRenderRequest) -> Result<EncodedChat, CodecError> {
         let rendered = self.render_chat(request)?;
-        self.encode(&rendered)
+        let tokens = self.encode(&rendered)?;
+        let images = crate::vision::take_pending_images_for_tokens(&tokens).unwrap_or_default();
+        Ok(EncodedChat {
+            rendered,
+            tokens,
+            images,
+        })
     }
 }
 
@@ -843,9 +919,11 @@ mod tests {
             let piece = codec.decode_raw(&[tok]).unwrap();
             ctrl.commit_token(tok, &piece).unwrap();
         }
-        assert!(ctrl.is_accepting().unwrap() || !ctrl.is_active());
+        assert!(!ctrl.is_active());
+        assert_eq!(ctrl.compute_mask().unwrap(), MaskAction::Unconstrained);
 
         assert!(ctrl.commit_token(trigger_id, "[TOOL_CALLS]").unwrap());
+        assert_eq!(ctrl.stats().activations, 2);
         let payload2 = "get_weather[ARGS]{\"city\":\"Paris\",\"unit\":\"c\"}";
         for tok in codec.encode(payload2).unwrap() {
             let mask = match ctrl.compute_mask().unwrap() {
@@ -856,7 +934,8 @@ mod tests {
             let piece = codec.decode_raw(&[tok]).unwrap();
             ctrl.commit_token(tok, &piece).unwrap();
         }
-        assert!(ctrl.is_accepting().unwrap() || !ctrl.is_active());
+        assert!(!ctrl.is_active());
+        assert_eq!(ctrl.compute_mask().unwrap(), MaskAction::Unconstrained);
 
         let mut cfg = ToolParserConfig::new(ChatDialect::MistralTekken);
         cfg.tools = vec![weather_tool()];
@@ -1079,8 +1158,10 @@ mod tests {
 
     #[test]
     fn mistral_tekken_codec_loads_real_basalt_sections_and_enforces_grammar() {
-        let basalt_path =
-            Path::new("/mnt/models/mistral-5-nano-basalt/Mistral-5-Nano-Preview-MXFP4.basalt");
+        let Ok(raw_path) = std::env::var("CALDERA_TEST_MISTRAL5_MODEL") else {
+            return;
+        };
+        let basalt_path = Path::new(&raw_path);
         if !basalt_path.exists() {
             return;
         }
@@ -1180,7 +1261,8 @@ mod tests {
             let piece = codec.decode_raw(&[tok]).unwrap();
             ctrl.commit_token(tok, &piece).unwrap();
         }
-        assert!(ctrl.is_accepting().unwrap());
+        assert!(!ctrl.is_active());
+        assert_eq!(ctrl.compute_mask().unwrap(), MaskAction::Unconstrained);
 
         assert!(ctrl.commit_token(tool_calls_id, "[TOOL_CALLS]").unwrap());
         let call_payload2 = "get_weather[ARGS]{\"city\":\"Osaka\",\"unit\":\"f\"}";
@@ -1193,7 +1275,8 @@ mod tests {
             let piece = codec.decode_raw(&[tok]).unwrap();
             ctrl.commit_token(tok, &piece).unwrap();
         }
-        assert!(ctrl.is_accepting().unwrap());
+        assert!(!ctrl.is_active());
+        assert_eq!(ctrl.compute_mask().unwrap(), MaskAction::Unconstrained);
     }
 
     #[test]
@@ -1308,7 +1391,8 @@ mod tests {
             let piece = codec.decode_raw(&[tok]).unwrap();
             ctrl.commit_token(tok, &piece).unwrap();
         }
-        assert!(ctrl.is_accepting().unwrap());
+        assert!(!ctrl.is_active());
+        assert_eq!(ctrl.compute_mask().unwrap(), MaskAction::Unconstrained);
 
         let mut pcfg = ToolParserConfig::new(ChatDialect::MistralTekken);
         pcfg.tools = tools;
@@ -1326,51 +1410,52 @@ mod tests {
             other => panic!("expected ToolCallComplete, got {other:?}"),
         }
 
-        let basalt_path =
-            Path::new("/mnt/models/mistral-5-nano-basalt/Mistral-5-Nano-Preview-MXFP4.basalt");
-        if basalt_path.exists() {
-            let real_codec = MistralTekkenCodec::from_basalt_file(basalt_path).unwrap();
-            let real_engine = GrammarEngine::from_chat_codec(&real_codec).unwrap();
-            let mut suite = vec![sorted_workspace_note_tool()];
-            for i in 0..13 {
-                suite.push(ToolDefinition {
-                    name: format!("tool_{i}"),
-                    description: Some("Helper".to_string()),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": {
-                            "alpha": { "type": "string" },
-                            "beta": { "type": "integer" },
-                            "gamma": { "type": "boolean" }
-                        },
-                        "required": ["beta", "alpha"]
-                    }),
-                });
+        if let Ok(raw_path) = std::env::var("CALDERA_TEST_MISTRAL5_MODEL") {
+            let basalt_path = Path::new(&raw_path);
+            if basalt_path.exists() {
+                let real_codec = MistralTekkenCodec::from_basalt_file(basalt_path).unwrap();
+                let real_engine = GrammarEngine::from_chat_codec(&real_codec).unwrap();
+                let mut suite = vec![sorted_workspace_note_tool()];
+                for i in 0..13 {
+                    suite.push(ToolDefinition {
+                        name: format!("tool_{i}"),
+                        description: Some("Helper".to_string()),
+                        parameters: json!({
+                            "type": "object",
+                            "properties": {
+                                "alpha": { "type": "string" },
+                                "beta": { "type": "integer" },
+                                "gamma": { "type": "boolean" }
+                            },
+                            "required": ["beta", "alpha"]
+                        }),
+                    });
+                }
+                let rt0 = std::time::Instant::now();
+                let mut rctrl = real_engine
+                    .create_lazy_controller(LazyGrammarConfig::for_tool_calls(
+                        ChatDialect::MistralTekken,
+                        suite,
+                    ))
+                    .unwrap();
+                assert!(
+                    rt0.elapsed().as_secs_f64() < 2.0,
+                    "14-tool grammar compile took {:?}",
+                    rt0.elapsed()
+                );
+                let tid = real_codec.token_to_id("[TOOL_CALLS]").unwrap();
+                assert!(rctrl.commit_token(tid, "[TOOL_CALLS]").unwrap());
+                for tok in real_codec.encode(payload).unwrap() {
+                    let mask = match rctrl.compute_mask().unwrap() {
+                        MaskAction::Mask(m) => m,
+                        other => panic!("expected mask, got {other:?}"),
+                    };
+                    assert!(mask.is_allowed(tok));
+                    let piece = real_codec.decode_raw(&[tok]).unwrap();
+                    rctrl.commit_token(tok, &piece).unwrap();
+                }
+                assert!(!rctrl.is_active());
             }
-            let rt0 = std::time::Instant::now();
-            let mut rctrl = real_engine
-                .create_lazy_controller(LazyGrammarConfig::for_tool_calls(
-                    ChatDialect::MistralTekken,
-                    suite,
-                ))
-                .unwrap();
-            assert!(
-                rt0.elapsed().as_secs_f64() < 2.0,
-                "14-tool grammar compile took {:?}",
-                rt0.elapsed()
-            );
-            let tid = real_codec.token_to_id("[TOOL_CALLS]").unwrap();
-            assert!(rctrl.commit_token(tid, "[TOOL_CALLS]").unwrap());
-            for tok in real_codec.encode(payload).unwrap() {
-                let mask = match rctrl.compute_mask().unwrap() {
-                    MaskAction::Mask(m) => m,
-                    other => panic!("expected mask, got {other:?}"),
-                };
-                assert!(mask.is_allowed(tok));
-                let piece = real_codec.decode_raw(&[tok]).unwrap();
-                rctrl.commit_token(tok, &piece).unwrap();
-            }
-            assert!(rctrl.is_accepting().unwrap());
         }
     }
 
@@ -1629,6 +1714,762 @@ mod tests {
                 ctrl.commit_token(tok, &piece).unwrap();
             }
             assert!(rejected);
+        }
+    }
+
+    fn encode_test_b64(data: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+        for chunk in data.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    fn encode_rgb_image(w: u32, h: u32, fmt: image::ImageFormat) -> Vec<u8> {
+        let mut img = image::RgbImage::new(w, h);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = image::Rgb([(x % 255) as u8, (y % 255) as u8, 128]);
+        }
+        let dyn_img = image::DynamicImage::ImageRgb8(img);
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        dyn_img.write_to(&mut cursor, fmt).unwrap();
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn vision_validates_png_jpeg_webp_gif_rejects_corrupt_and_encode_chat_avoids_tls() {
+        for (fmt, media, short) in [
+            (image::ImageFormat::Png, "image/png", "png"),
+            (image::ImageFormat::Jpeg, "image/jpeg", "jpeg"),
+            (image::ImageFormat::WebP, "image/webp", "webp"),
+            (image::ImageFormat::Gif, "image/gif", "gif"),
+        ] {
+            let bytes = encode_rgb_image(48, 32, fmt);
+            let (w, h, detected_media) = validate_image_bytes(&bytes).unwrap();
+            assert_eq!((w, h), (48, 32));
+            assert_eq!(detected_media, media);
+            assert_eq!(probe_image_dimensions(&bytes).unwrap(), (48, 32));
+            let b64 = encode_test_b64(&bytes);
+            let att = decode_image_base64(media, &b64).unwrap();
+            assert_eq!(att.media_type, media);
+            assert_eq!(att.bytes, bytes);
+            let uri = format!("data:{media};base64,{b64}");
+            let att2 = parse_data_uri_image(&uri).unwrap();
+            assert_eq!(att2.bytes, bytes);
+            let summary = summarize_data_uri_image(&uri);
+            assert!(summary.starts_with(&format!("[image: 48x32 {short}, ")));
+            assert!(summary.contains("blake3:"));
+            assert!(summary.ends_with(']'));
+        }
+
+        let mut corrupt_png = encode_rgb_image(16, 16, image::ImageFormat::Png);
+        corrupt_png.truncate(30);
+        assert!(validate_image_bytes(&corrupt_png).is_err());
+
+        let header_only_jpg = vec![
+            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x10, 0x00, 0x10, 0x03, 0x01, 0x11,
+            0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00, 0xff, 0xd9,
+        ];
+        assert!(validate_image_bytes(&header_only_jpg).is_err());
+        assert!(validate_image_bytes(b"not an image at all").is_err());
+        assert!(decode_image_base64("image/bmp", "Qk0=").is_err());
+
+        let qwen_codec = HfChatCodec::from_json_str(
+            &byte_level_tokenizer_json(ChatDialect::Qwen),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(qwen_codec.vision_spec().image_size, 768);
+        assert_eq!(qwen_codec.vision_spec().patch_size, 16);
+        assert_eq!(qwen_codec.vision_spec().spatial_merge_size, 2);
+
+        let png = encode_rgb_image(64, 64, image::ImageFormat::Png);
+        let req = ChatRenderRequest {
+            messages: vec![ChatMessage::user_with_images(
+                "look",
+                vec![ImageAttachment {
+                    media_type: "image/png".to_string(),
+                    bytes: png,
+                }],
+            )],
+            tools: Vec::new(),
+            add_generation_prompt: true,
+            enable_thinking: Some(false),
+            ..Default::default()
+        };
+        let encoded = qwen_codec.encode_chat(&req).unwrap();
+        assert_eq!(encoded.images.len(), 1);
+        assert_eq!(encoded.images[0].cols, 2);
+        assert_eq!(encoded.images[0].rows, 2);
+        assert!(encoded.rendered.contains("<|vision_start|>"));
+        assert!(!encoded.tokens.is_empty());
+        assert!(take_pending_images_for_tokens(&encoded.tokens).is_none());
+    }
+
+    #[test]
+    fn template_sort_keys_qwen4_protocol_dedup_tools_and_deferred_tools() {
+        let cfg_json = json!({
+            "chat_template": "{{ tools[0] | tojson(sort_keys=False) }}||{{ tools[0] | tojson(sort_keys=True) }}||{{ messages[0].content | tojson(ensure_ascii=True) }}"
+        })
+        .to_string();
+        let codec = HfChatCodec::from_json_str(
+            &byte_level_tokenizer_json(ChatDialect::Qwen),
+            Some(&cfg_json),
+            None,
+            None,
+        )
+        .unwrap();
+        let mut props = serde_json::Map::new();
+        props.insert("zeta".to_string(), json!({"type": "string"}));
+        props.insert("alpha".to_string(), json!({"type": "integer"}));
+        let tool = ToolDefinition {
+            name: "demo".to_string(),
+            description: Some("desc".to_string()),
+            parameters: json!({"type": "object", "properties": props}),
+        };
+        let rendered = codec
+            .render_chat(&ChatRenderRequest {
+                messages: vec![ChatMessage::user("café")],
+                tools: vec![tool.clone()],
+                add_generation_prompt: false,
+                ..Default::default()
+            })
+            .unwrap();
+        let parts: Vec<&str> = rendered.split("||").collect();
+        assert_eq!(parts.len(), 3);
+        let unsorted: Value = serde_json::from_str(parts[0]).unwrap();
+        assert!(unsorted.get("name").is_none());
+        assert!(unsorted.get("parameters").is_none());
+        assert_eq!(unsorted["function"]["name"], "demo");
+        assert!(parts[0].find("\"zeta\"").unwrap() < parts[0].find("\"alpha\"").unwrap());
+        assert!(parts[1].find("\"alpha\"").unwrap() < parts[1].find("\"zeta\"").unwrap());
+        assert!(parts[2].contains("\\u00e9"));
+
+        let qwen4_codec = HfChatCodec::from_json_str(
+            &byte_level_tokenizer_json(ChatDialect::Qwen),
+            None,
+            Some(crate::template::QWEN4_CHAT_PROTOCOL_SENTINEL),
+            Some(ChatDialect::Qwen),
+        )
+        .unwrap();
+        let mut assistant = ChatMessage::assistant("  indented\n");
+        assistant.reasoning_content = Some("  spaced thought  ".to_string());
+        let mut tool_msg = ChatMessage::tool_result("c1", "boom");
+        tool_msg.is_error = true;
+        tool_msg.deferred_tools = vec![tool];
+        let q4 = qwen4_codec
+            .render_chat(&ChatRenderRequest {
+                messages: vec![
+                    ChatMessage::system("Sys prompt."),
+                    ChatMessage::user("hi"),
+                    assistant,
+                    tool_msg,
+                ],
+                tools: vec![weather_tool()],
+                add_generation_prompt: true,
+                enable_thinking: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(q4.matches("<|im_start|>system").count(), 1);
+        assert!(q4.contains("Sys prompt.\n\nReasoning effort is set to high."));
+        assert!(q4.contains("<think>  spaced thought  </think>  indented\n"));
+        assert!(q4.contains("<tools>\n"));
+        assert!(q4.contains("[ERROR] boom"));
+    }
+
+    #[test]
+    fn parser_unclosed_think_suffix_gating_and_close_tag_inside_json_string() {
+        let user_mentions_think =
+            "<|im_start|>user\nShow me <think> example<|im_end|>\n<|im_start|>assistant\n";
+        assert_eq!(
+            unclosed_think_close_tag(ChatDialect::Qwen, user_mentions_think),
+            None
+        );
+        let assistant_opens_think =
+            "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>";
+        assert_eq!(
+            unclosed_think_close_tag(ChatDialect::Qwen, assistant_opens_think),
+            Some("</think>")
+        );
+        let mistral_user_think = "<s>[INST]Explain [THINK] syntax[/INST]";
+        assert_eq!(
+            unclosed_think_close_tag(ChatDialect::MistralTekken, mistral_user_think),
+            None
+        );
+
+        let mut cfg_off = ToolParserConfig::new(ChatDialect::Qwen);
+        cfg_off.enable_thinking = false;
+        let mut p_off = StreamingToolParser::from_rendered_prompt(cfg_off, assistant_opens_think);
+        assert!(!p_off.in_thinking());
+        let out_off = p_off.push_text("<think>literal</think>");
+        let mut off_text = String::new();
+        for ev in out_off.events.into_iter().chain(p_off.finish()) {
+            match ev {
+                ParseEvent::TextDelta(t) => off_text.push_str(&t),
+                other => panic!("expected verbatim TextDelta when thinking off, got {other:?}"),
+            }
+        }
+        assert_eq!(off_text, "<think>literal</think>");
+
+        let cfg_mid = ToolParserConfig::new(ChatDialect::Qwen);
+        let mut p_mid = StreamingToolParser::new(cfg_mid);
+        let out_mid = p_mid.push_text("Prose mentioning <think> tag.");
+        let mut mid_text = String::new();
+        for ev in out_mid.events.into_iter().chain(p_mid.finish()) {
+            match ev {
+                ParseEvent::TextDelta(t) => mid_text.push_str(&t),
+                other => panic!("mid-turn <think> must stay TextDelta, got {other:?}"),
+            }
+        }
+        assert_eq!(mid_text, "Prose mentioning <think> tag.");
+
+        let mut cfg_tool = ToolParserConfig::new(ChatDialect::Qwen);
+        cfg_tool.tools = vec![weather_tool()];
+        let mut p_tool = StreamingToolParser::new(cfg_tool);
+        let payload = "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"hello </tool_call> \\\"</tool_call>\\\" world\"}}</tool_call>";
+        let out_tool = p_tool.push_text(payload);
+        assert_eq!(out_tool.events.len(), 1);
+        match &out_tool.events[0] {
+            ParseEvent::ToolCallComplete(tc) => {
+                assert_eq!(
+                    tc.arguments["city"],
+                    "hello </tool_call> \"</tool_call>\" world"
+                );
+            }
+            other => panic!("expected ToolCallComplete, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn glimmer_aborts_truncated_unknown_and_schema_invalid_and_escapes_literal_patch() {
+        let mut p_trunc = GlimmerParser::new(true, vec![weather_tool()], true);
+        let _ = p_trunc.feed(&GlimmerParser::mark_framing_literals(
+            " to=get_weather<|message|><atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Par",
+        ));
+        let fin = p_trunc.finish();
+        assert!(
+            fin.iter()
+                .any(|e| matches!(e, ParseEvent::ToolCallAborted { .. }))
+        );
+        assert!(
+            !fin.iter()
+                .any(|e| matches!(e, ParseEvent::ToolCallComplete(_)))
+        );
+
+        let mut p_unknown = GlimmerParser::new(true, vec![weather_tool()], true);
+        let evs_u = p_unknown.feed(&GlimmerParser::mark_framing_literals(
+            " to=evil<|message|><atem:function_calls><atem:invoke name=\"evil\"><atem:parameter name=\"city\">Paris</atem:parameter></atem:invoke></atem:function_calls><|eot|>",
+        ));
+        assert!(
+            evs_u
+                .iter()
+                .any(|e| matches!(e, ParseEvent::ToolCallAborted { .. }))
+        );
+        assert!(
+            !evs_u
+                .iter()
+                .any(|e| matches!(e, ParseEvent::ToolCallComplete(_)))
+        );
+
+        let mut p_bad_schema = GlimmerParser::new(true, vec![weather_tool()], true);
+        let evs_s = p_bad_schema.feed(&GlimmerParser::mark_framing_literals(
+            " to=get_weather<|message|><atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"unit\">c</atem:parameter></atem:invoke></atem:function_calls><|eot|>",
+        ));
+        assert!(
+            evs_s
+                .iter()
+                .any(|e| matches!(e, ParseEvent::ToolCallAborted { .. }))
+        );
+        assert!(
+            !evs_s
+                .iter()
+                .any(|e| matches!(e, ParseEvent::ToolCallComplete(_)))
+        );
+
+        let png = encode_rgb_image(56, 56, image::ImageFormat::Png);
+        let mut msg = ChatMessage::user("literal <|patch|> before image");
+        msg.content_parts = vec![
+            ChatContentPart::Text {
+                text: "literal <|patch|> before image ".to_string(),
+            },
+            ChatContentPart::Image {
+                image: ImageAttachment {
+                    media_type: "image/png".to_string(),
+                    bytes: png,
+                },
+            },
+        ];
+        msg.images = vec![match &msg.content_parts[1] {
+            ChatContentPart::Image { image } => image.clone(),
+            _ => unreachable!(),
+        }];
+        let req = ChatRenderRequest {
+            messages: vec![msg],
+            add_generation_prompt: true,
+            ..Default::default()
+        };
+        let (rendered, pending) = crate::glimmer::render_muse_glimmer_template(
+            ChatDialect::MuseGlimmer.default_template(),
+            GLIMMER_BOS,
+            &req,
+            4096,
+            28,
+        )
+        .unwrap();
+        assert_eq!(pending.len(), 1);
+        let lit_pos = rendered.find("literal <|patch|> before image ").unwrap();
+        let img_start_pos = rendered.find(GLIMMER_IMAGE_START).unwrap();
+        assert!(lit_pos < img_start_pos);
+    }
+
+    #[test]
+    fn loop_breaker_full_mode_respects_32_token_cooldown_outside_think() {
+        let mut lb = ConservativeLoopBreaker::new(LoopBreakerMode::Full);
+        lb.window = 16;
+        let pattern = [1u32, 2, 3, 4, 5, 6];
+        let mut nudge_steps = Vec::new();
+        for step in 0..300 {
+            let tok = pattern[step % pattern.len()];
+            if matches!(
+                lb.observe_generated(tok, 0.95, false),
+                LoopAction::NudgeBanToken(_)
+            ) {
+                nudge_steps.push(step);
+            }
+        }
+        assert!(nudge_steps.len() >= 5);
+        for w in nudge_steps.windows(2) {
+            assert!(
+                w[1] - w[0] >= 32,
+                "cooldown violated between nudges at {} and {}",
+                w[0],
+                w[1]
+            );
+        }
+    }
+
+    #[test]
+    fn schema_validator_resolves_json_pointer_refs_and_guards_cycles() {
+        let schema = json!({
+            "$defs": {
+                "city": { "type": "string", "minLength": 2 },
+                "slash/tilde~key": { "type": "integer", "minimum": 1 },
+                "loop": { "$ref": "#/$defs/loop" }
+            },
+            "type": "object",
+            "properties": {
+                "city": { "$ref": "#/$defs/city" },
+                "n": { "$ref": "#/$defs/slash~1tilde~0key" }
+            },
+            "required": ["city", "n"],
+            "additionalProperties": false
+        });
+        assert!(validate_json_schema(&json!({"city": "Paris", "n": 2}), &schema).is_ok());
+        assert!(validate_json_schema(&json!({"city": "A", "n": 2}), &schema).is_err());
+        assert!(validate_json_schema(&json!({"city": "Paris", "n": 0}), &schema).is_err());
+
+        let cyclic = json!({
+            "$defs": { "a": { "$ref": "#/$defs/b" }, "b": { "$ref": "#/$defs/a" } },
+            "$ref": "#/$defs/a"
+        });
+        assert!(validate_json_schema(&json!({}), &cyclic).is_err());
+        assert!(validate_json_schema(&json!({}), &json!({"$ref": "#/$defs/missing"})).is_err());
+    }
+
+    #[test]
+    fn grammar_additional_props_required_gt4_optional_think_multitoken_glimmer_cache_and_affinity()
+    {
+        let mistral_codec = HfChatCodec::from_json_str(
+            &byte_level_tokenizer_json(ChatDialect::MistralTekken),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let engine = GrammarEngine::from_chat_codec(&mistral_codec).unwrap();
+
+        let open_schema = json!({
+            "type": "object",
+            "properties": { "a": { "type": "string" } },
+            "required": ["a"]
+        });
+        let mut open_ctrl = engine
+            .create_lazy_controller(LazyGrammarConfig::immediate_json_schema(
+                ChatDialect::MistralTekken,
+                open_schema.clone(),
+            ))
+            .unwrap();
+        for tok in mistral_codec.encode("{\"a\":\"ok\",\"extra\":42}").unwrap() {
+            let MaskAction::Mask(m) = open_ctrl.compute_mask().unwrap() else {
+                panic!("expected mask");
+            };
+            assert!(m.is_allowed(tok));
+            let piece = mistral_codec.decode_raw(&[tok]).unwrap();
+            open_ctrl.commit_token(tok, &piece).unwrap();
+        }
+        assert!(open_ctrl.is_accepting().unwrap());
+
+        let hits_before = engine.cache_hits();
+        let _cached_ctrl = engine
+            .create_lazy_controller(LazyGrammarConfig::immediate_json_schema(
+                ChatDialect::MistralTekken,
+                open_schema,
+            ))
+            .unwrap();
+        assert_eq!(engine.cache_hits(), hits_before + 1);
+        assert!(engine.cache_len() >= 1);
+
+        let five_req = json!({
+            "type": "object",
+            "properties": {
+                "a": { "type": "integer" },
+                "b": { "type": "integer" },
+                "c": { "type": "integer" },
+                "d": { "type": "integer" },
+                "e": { "type": "integer" },
+                "opt": { "type": "string" }
+            },
+            "required": ["a", "b", "c", "d", "e"],
+            "additionalProperties": false
+        });
+        let mut ctrl5 = engine
+            .create_lazy_controller(LazyGrammarConfig::immediate_json_schema(
+                ChatDialect::MistralTekken,
+                five_req.clone(),
+            ))
+            .unwrap();
+        for tok in mistral_codec
+            .encode("{\"opt\":\"x\",\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5}")
+            .unwrap()
+        {
+            let MaskAction::Mask(m) = ctrl5.compute_mask().unwrap() else {
+                panic!("expected mask");
+            };
+            assert!(m.is_allowed(tok));
+            let piece = mistral_codec.decode_raw(&[tok]).unwrap();
+            ctrl5.commit_token(tok, &piece).unwrap();
+        }
+        assert!(ctrl5.is_accepting().unwrap());
+
+        let mut ctrl5_bad = engine
+            .create_lazy_controller(LazyGrammarConfig::immediate_json_schema(
+                ChatDialect::MistralTekken,
+                five_req,
+            ))
+            .unwrap();
+        let mut rejected_incomplete = false;
+        for tok in mistral_codec
+            .encode("{\"a\":1,\"b\":2,\"c\":3,\"d\":4}")
+            .unwrap()
+        {
+            let MaskAction::Mask(m) = ctrl5_bad.compute_mask().unwrap() else {
+                panic!("expected mask");
+            };
+            if !m.is_allowed(tok) {
+                rejected_incomplete = true;
+                break;
+            }
+            let piece = mistral_codec.decode_raw(&[tok]).unwrap();
+            ctrl5_bad.commit_token(tok, &piece).unwrap();
+        }
+        assert!(rejected_incomplete || !ctrl5_bad.is_accepting().unwrap());
+
+        let opt_schema = json!({
+            "type": "object",
+            "properties": { "ans": { "type": "integer" } },
+            "required": ["ans"],
+            "additionalProperties": false
+        });
+        let mut opt_think_ctrl = engine
+            .create_lazy_controller(LazyGrammarConfig::json_schema_with_thinking(
+                ChatDialect::MistralTekken,
+                opt_schema.clone(),
+                false,
+                true,
+            ))
+            .unwrap();
+        let think_toks = mistral_codec
+            .encode("[THINK]reasoning freely[/THINK]")
+            .unwrap();
+        let MaskAction::Mask(m0) = opt_think_ctrl.compute_mask().unwrap() else {
+            panic!("expected step0 mask");
+        };
+        assert!(m0.is_allowed(think_toks[0]));
+        assert!(m0.is_allowed(mistral_codec.encode("{").unwrap()[0]));
+        for (idx, &tok) in think_toks.iter().enumerate() {
+            if idx > 0 {
+                assert_eq!(
+                    opt_think_ctrl.compute_mask().unwrap(),
+                    MaskAction::Unconstrained
+                );
+            }
+            let piece = mistral_codec.decode_raw(&[tok]).unwrap();
+            opt_think_ctrl.commit_token(tok, &piece).unwrap();
+        }
+        assert!(opt_think_ctrl.is_active());
+        for tok in mistral_codec.encode("{\"ans\":7}").unwrap() {
+            let MaskAction::Mask(m) = opt_think_ctrl.compute_mask().unwrap() else {
+                panic!("expected mask after think");
+            };
+            assert!(m.is_allowed(tok));
+            let piece = mistral_codec.decode_raw(&[tok]).unwrap();
+            opt_think_ctrl.commit_token(tok, &piece).unwrap();
+        }
+        assert!(opt_think_ctrl.is_accepting().unwrap());
+
+        let mut direct_ctrl = engine
+            .create_lazy_controller(LazyGrammarConfig::json_schema_with_thinking(
+                ChatDialect::MistralTekken,
+                opt_schema,
+                false,
+                true,
+            ))
+            .unwrap();
+        for tok in mistral_codec.encode("{\"ans\":9}").unwrap() {
+            let MaskAction::Mask(m) = direct_ctrl.compute_mask().unwrap() else {
+                panic!("expected mask on direct json");
+            };
+            assert!(m.is_allowed(tok));
+            let piece = mistral_codec.decode_raw(&[tok]).unwrap();
+            direct_ctrl.commit_token(tok, &piece).unwrap();
+        }
+        assert!(direct_ctrl.is_accepting().unwrap());
+
+        let mut no_special_qwen_val: Value =
+            serde_json::from_str(&byte_level_tokenizer_json(ChatDialect::Qwen)).unwrap();
+        no_special_qwen_val["added_tokens"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|v| v["content"] != "<tool_call>" && v["content"] != "</tool_call>");
+        let split_codec = HfChatCodec::from_json_str(
+            &no_special_qwen_val.to_string(),
+            None,
+            None,
+            Some(ChatDialect::Qwen),
+        )
+        .unwrap();
+        let split_engine = GrammarEngine::from_chat_codec(&split_codec).unwrap();
+        let mut split_ctrl = split_engine
+            .create_lazy_controller(LazyGrammarConfig::forced_tool_calls(
+                ChatDialect::Qwen,
+                vec![weather_tool()],
+                true,
+            ))
+            .unwrap();
+        let trigger_toks = split_codec.encode("<tool_call>").unwrap();
+        assert!(trigger_toks.len() > 1);
+        for &tok in &trigger_toks {
+            let piece = split_codec.decode_raw(&[tok]).unwrap();
+            split_ctrl.commit_token(tok, &piece).unwrap();
+        }
+        assert!(split_ctrl.is_active());
+        for tok in split_codec
+            .encode("{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Oslo\"}}</tool_call>")
+            .unwrap()
+        {
+            let MaskAction::Mask(m) = split_ctrl.compute_mask().unwrap() else {
+                panic!("expected mask after multi-token trigger");
+            };
+            assert!(m.is_allowed(tok));
+            let piece = split_codec.decode_raw(&[tok]).unwrap();
+            split_ctrl.commit_token(tok, &piece).unwrap();
+        }
+        assert!(split_ctrl.is_accepting().unwrap());
+
+        let glimmer_codec = HfChatCodec::from_json_str(
+            &byte_level_tokenizer_json(ChatDialect::MuseGlimmer),
+            None,
+            None,
+            Some(ChatDialect::MuseGlimmer),
+        )
+        .unwrap();
+        let glimmer_engine = GrammarEngine::from_chat_codec(&glimmer_codec).unwrap();
+        let mut g_ctrl = glimmer_engine
+            .create_lazy_controller(LazyGrammarConfig::for_tool_calls(
+                ChatDialect::MuseGlimmer,
+                vec![weather_tool()],
+            ))
+            .unwrap();
+        for tok in glimmer_codec.encode("<atem:function_calls>").unwrap() {
+            let piece = glimmer_codec.decode_raw(&[tok]).unwrap();
+            g_ctrl.commit_token(tok, &piece).unwrap();
+        }
+        assert!(g_ctrl.is_active());
+        let g_body = "\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n<atem:parameter name=\"unit\">c</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        for tok in glimmer_codec.encode(g_body).unwrap() {
+            let MaskAction::Mask(m) = g_ctrl.compute_mask().unwrap() else {
+                panic!("expected glimmer mask");
+            };
+            assert!(m.is_allowed(tok));
+            let piece = glimmer_codec.decode_raw(&[tok]).unwrap();
+            g_ctrl.commit_token(tok, &piece).unwrap();
+        }
+        assert!(!g_ctrl.is_active());
+
+        let mut g_json_ctrl = glimmer_engine
+            .create_lazy_controller(LazyGrammarConfig::json_schema_with_thinking(
+                ChatDialect::MuseGlimmer,
+                json!({
+                    "type": "object",
+                    "properties": { "ok": { "type": "boolean" } },
+                    "required": ["ok"],
+                    "additionalProperties": false
+                }),
+                false,
+                true,
+            ))
+            .unwrap();
+        for tok in glimmer_codec
+            .encode(
+                " to=self<|message|>plan<|eom|><|start|>assistant to=user<|message|>{\"ok\":true}",
+            )
+            .unwrap()
+        {
+            if let MaskAction::Mask(m) = g_json_ctrl.compute_mask().unwrap() {
+                assert!(m.is_allowed(tok));
+            }
+            let piece = glimmer_codec.decode_raw(&[tok]).unwrap();
+            g_json_ctrl.commit_token(tok, &piece).unwrap();
+        }
+        assert!(g_json_ctrl.is_accepting().unwrap());
+
+        #[cfg(target_os = "linux")]
+        {
+            let eng_clone = engine.clone();
+            let handle = std::thread::spawn(move || {
+                let before = crate::grammar::current_thread_affinity_bits().unwrap();
+                {
+                    let mut ctrl = eng_clone
+                        .create_lazy_controller(LazyGrammarConfig::immediate_json_schema(
+                            ChatDialect::MistralTekken,
+                            json!({"type": "object"}),
+                        ))
+                        .unwrap();
+                    let _ = ctrl.compute_mask().unwrap();
+                }
+                let after = crate::grammar::current_thread_affinity_bits().unwrap();
+                assert_eq!(before, after);
+            });
+            handle.join().unwrap();
+        }
+    }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn prop_base64_roundtrip_with_whitespace(data in proptest::collection::vec(any::<u8>(), 1..1024)) {
+                let encoded = encode_test_b64(&data);
+                let mut with_ws = String::with_capacity(encoded.len() + 32);
+                for (i, ch) in encoded.chars().enumerate() {
+                    if i % 19 == 7 {
+                        with_ws.push('\n');
+                    }
+                    with_ws.push(ch);
+                }
+                let decoded = decode_base64(&with_ws).unwrap();
+                prop_assert_eq!(decoded, data);
+            }
+
+            #[test]
+            fn prop_qwen_tool_close_tag_inside_string_never_truncates(
+                prefix in "[a-zA-Z0-9 _\\-]{0,20}",
+                suffix in "[a-zA-Z0-9 _\\-]{0,20}",
+                chunk_size in 1usize..16,
+            ) {
+                let city = format!("{prefix}</tool_call>\"{suffix}");
+                let json_payload = serde_json::to_string(&json!({
+                    "name": "get_weather",
+                    "arguments": { "city": city }
+                })).unwrap();
+                let stream = format!("<tool_call>{json_payload}</tool_call>");
+                let mut cfg = ToolParserConfig::new(ChatDialect::Qwen);
+                cfg.tools = vec![weather_tool()];
+                let mut parser = StreamingToolParser::new(cfg);
+                let mut found = Vec::new();
+                let chars: Vec<char> = stream.chars().collect();
+                for ch_chunk in chars.chunks(chunk_size) {
+                    let s: String = ch_chunk.iter().collect();
+                    found.extend(parser.push_text(&s).events);
+                }
+                found.extend(parser.finish());
+                let calls: Vec<&ParsedToolCall> = found
+                    .iter()
+                    .filter_map(|e| match e {
+                        ParseEvent::ToolCallComplete(tc) => Some(tc),
+                        _ => None,
+                    })
+                    .collect();
+                prop_assert_eq!(calls.len(), 1);
+                prop_assert_eq!(calls[0].arguments["city"].as_str(), Some(city.as_str()));
+            }
+
+            #[test]
+            fn prop_glimmer_chunk_invariance(
+                thought in "[a-zA-Z0-9 .,]{1,30}",
+                city in "[a-zA-Z]{2,16}",
+                chunk_size in 1usize..12,
+            ) {
+                let raw = format!(
+                    " to=self{GLIMMER_MESSAGE}{thought}{GLIMMER_EOM}{GLIMMER_START}assistant to=get_weather{GLIMMER_MESSAGE}<atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">{city}</atem:parameter></atem:invoke></atem:function_calls>{GLIMMER_EOT}"
+                );
+                let marked = GlimmerParser::mark_framing_literals(&raw);
+                let mut p = GlimmerParser::new(true, vec![weather_tool()], true);
+                let mut events = Vec::new();
+                let chars: Vec<char> = marked.chars().collect();
+                for sl in chars.chunks(chunk_size) {
+                    let s: String = sl.iter().collect();
+                    events.extend(p.feed(&s));
+                }
+                events.extend(p.finish());
+                let mut acc_think = String::new();
+                let mut calls = Vec::new();
+                for ev in events {
+                    match ev {
+                        ParseEvent::ThinkingDelta(t) => acc_think.push_str(&t),
+                        ParseEvent::ToolCallComplete(tc) => calls.push(tc),
+                        _ => {}
+                    }
+                }
+                prop_assert_eq!(acc_think, thought);
+                prop_assert_eq!(calls.len(), 1);
+                prop_assert_eq!(calls[0].arguments["city"].as_str(), Some(city.as_str()));
+            }
+
+            #[test]
+            fn prop_schema_ref_int_bounds(n in -100i64..200i64) {
+                let schema = json!({
+                    "$defs": { "bounded": { "type": "integer", "minimum": 0, "maximum": 100 } },
+                    "type": "object",
+                    "properties": { "v": { "$ref": "#/$defs/bounded" } },
+                    "required": ["v"],
+                    "additionalProperties": false
+                });
+                let res = validate_json_schema(&json!({"v": n}), &schema);
+                prop_assert_eq!(res.is_ok(), (0..=100).contains(&n));
+            }
         }
     }
 }

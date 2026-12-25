@@ -12,9 +12,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const REAL_BASALT_PATH: &str =
-    "/mnt/models/mistral-5-nano-basalt/Mistral-5-Nano-Preview-MXFP4.basalt";
-
 struct TempDir {
     path: PathBuf,
 }
@@ -1099,11 +1096,11 @@ fn vision_preprocess_matches_mistral_common_golden_vectors_and_decoders() {
             exp_rw: 1540,
             exp_rh: 784,
             exp_rows: 1568,
-            exp_sum: 678059.727529,
-            exp_abs: 3233894.769391,
-            exp_s0: -1.776178,
-            exp_s1: 0.143664,
-            exp_s2: 1.164397,
+            exp_sum: 678080.583922,
+            exp_abs: 3022614.502745,
+            exp_s0: -1.773097,
+            exp_s1: 0.114568,
+            exp_s2: 1.146504,
         },
     ];
 
@@ -1368,11 +1365,11 @@ fn query_process_vram_mib() -> Option<u64> {
 
 #[test]
 fn real_basalt_vision_parity_latency_and_zero_leak() {
-    let path = Path::new(REAL_BASALT_PATH);
+    let Some(raw_path) = std::env::var_os("CALDERA_TEST_MISTRAL5_MODEL") else {
+        return;
+    };
+    let path = Path::new(&raw_path);
     if !path.exists() {
-        eprintln!(
-            "skipping real_basalt_vision_parity_latency_and_zero_leak: {REAL_BASALT_PATH} missing"
-        );
         return;
     }
     let cache = shared_nvrtc_cache_dir();
@@ -1471,5 +1468,69 @@ fn real_basalt_vision_parity_latency_and_zero_leak() {
     assert!(
         free_before.saturating_sub(free_after) <= (4 << 20),
         "real vision encodes global VRAM drop exceeded 4 MiB: before={free_before} after={free_after}"
+    );
+}
+
+#[test]
+fn image_crate_webp_gif_exif_limits_and_antialias_downsample() {
+    let gif_1x1_red: &[u8] = &[
+        b'G', b'I', b'F', b'8', b'9', b'a', 1, 0, 1, 0, 0x80, 0, 0, 250, 10, 20, 0, 0, 0, 0x2c, 0,
+        0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 0x01, 0, 0x3b,
+    ];
+    let dec_gif = decode_image_bytes(gif_1x1_red).unwrap();
+    assert_eq!((dec_gif.width, dec_gif.height), (1, 1));
+    assert_eq!(&dec_gif.rgb, &[250, 10, 20]);
+
+    let mut exif_jpeg = encode_solid_baseline_jpeg(16, 8, 180, 90, 45);
+    let exif_app1: &[u8] = &[
+        0xff, 0xe1, 0x00, 0x22, b'E', b'x', b'i', b'f', 0x00, 0x00, b'M', b'M', 0x00, 0x2a, 0x00,
+        0x00, 0x00, 0x08, 0x00, 0x01, 0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x06,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    exif_jpeg.splice(2..2, exif_app1.iter().copied());
+    let dec_exif = decode_image_bytes(&exif_jpeg).unwrap();
+    assert_eq!((dec_exif.width, dec_exif.height), (8, 16));
+
+    let mut huge_ihdr = Vec::with_capacity(13);
+    huge_ihdr.extend_from_slice(&16384u32.to_be_bytes());
+    huge_ihdr.extend_from_slice(&16384u32.to_be_bytes());
+    huge_ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let mut huge_png = Vec::new();
+    huge_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    huge_png.extend_from_slice(&png_chunk(b"IHDR", &huge_ihdr));
+    huge_png.extend_from_slice(&png_chunk(b"IEND", &[]));
+    assert!(decode_image_bytes(&huge_png).is_err());
+
+    let cw = 560usize;
+    let ch = 560usize;
+    let mut checker = vec![0u8; cw * ch * 3];
+    for y in 0..ch {
+        for x in 0..cw {
+            let v = if ((x + y) & 1) == 0 { 255u8 } else { 0u8 };
+            let p = (y * cw + x) * 3;
+            checker[p] = v;
+            checker[p + 1] = v;
+            checker[p + 2] = v;
+        }
+    }
+    let checker_img = DecodedImage {
+        width: cw,
+        height: ch,
+        rgb: checker,
+    };
+    let small_plan = plan_image(cw, ch, 56, 14, 2).unwrap();
+    assert_eq!((small_plan.width_px(), small_plan.height_px()), (56, 56));
+    let aa_planar = preprocess_mistral5(&checker_img, small_plan);
+    let plane = 56 * 56;
+    let mut max_dev = 0.0f32;
+    let mean0 = aa_planar[..plane].iter().sum::<f32>() / (plane as f32);
+    for y in 4..52 {
+        for x in 4..52 {
+            max_dev = max_dev.max((aa_planar[y * 56 + x] - mean0).abs());
+        }
+    }
+    assert!(
+        max_dev < 0.05,
+        "antialiased downsampling left checkerboard ripple max_dev={max_dev}"
     );
 }

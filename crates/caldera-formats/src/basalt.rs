@@ -2,7 +2,7 @@ use crate::{ChunkPackPlan, ChunkPackPlanner, ChunkPackStrategy, FormatError, Pac
 use caldera_hal::DType;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -15,6 +15,7 @@ pub const BASALT_PART_ENTRY_BYTES: usize = 40;
 pub const BASALT_MAX_SECTIONS: usize = 511;
 pub const BASALT_SECTION_ALIGN: u64 = 2 * 1024 * 1024;
 pub const BASALT_TENSOR_ALIGN: u64 = 4096;
+pub const BASALT_MAX_METADATA_SECTION_BYTES: u64 = 64 << 20;
 
 pub const MISTRAL5_EXPERT_BLOB_BYTES: u64 = 3_342_336;
 pub const MISTRAL5_EXPERTS_PER_LAYER: usize = 512;
@@ -305,6 +306,11 @@ fn basalt_tensor_expected_bytes(
             "basalt tensor has 0 dimensions".into(),
         ));
     }
+    if shape.contains(&0) {
+        return Err(FormatError::Invalid(
+            "basalt tensor has zero-sized dimension".into(),
+        ));
+    }
     let ne0 = shape[0] as u64;
     let mut outer = 1u64;
     for &d in &shape[1..] {
@@ -547,6 +553,11 @@ impl ExpertsLayout {
             let blob_bytes = fields[4].parse::<u64>().map_err(|e| {
                 FormatError::Invalid(format!("invalid blob_bytes in experts.layout: {e}"))
             })?;
+            if blob_bytes == 0 {
+                return Err(FormatError::Invalid(
+                    "experts.layout entry has zero blob_bytes".into(),
+                ));
+            }
             if version == Some(8) {
                 let up_type_id = fields[5].parse::<u32>().map_err(|e| {
                     FormatError::Invalid(format!("invalid up_type in experts.layout: {e}"))
@@ -1017,6 +1028,11 @@ pub fn parse_qwen4_dense_index(
         let ne1 = f[8]
             .parse::<usize>()
             .map_err(|e| FormatError::Invalid(format!("dense.index ne1: {e}")))?;
+        if ne0 == 0 {
+            return Err(FormatError::Invalid(format!(
+                "dense.index entry {name} has zero-sized primary dimension ({ne0}, {ne1})"
+            )));
+        }
         let code_bits = f[9]
             .parse::<i32>()
             .map_err(|e| FormatError::Invalid(format!("dense.index code_bits: {e}")))?;
@@ -1189,9 +1205,19 @@ impl Qwen4PackMeta {
         };
 
         let block_count = req_usize("qwen4exp.block_count")?;
+        if block_count == 0 {
+            return Err(FormatError::Invalid(
+                "qwen4exp.block_count must be > 0".into(),
+            ));
+        }
         let full_attention_interval = meta
             .kv_usize("qwen4exp.full_attention_interval")
             .unwrap_or(4);
+        if full_attention_interval == 0 {
+            return Err(FormatError::Invalid(
+                "qwen4exp.full_attention_interval must be > 0".into(),
+            ));
+        }
         let recurrent_layers = if let Some(arr) = meta
             .kv("qwen4exp.attention.recurrent_layers")
             .and_then(Value::as_array)
@@ -1238,19 +1264,26 @@ impl Qwen4PackMeta {
             vec![1]
         };
 
-        let head_i8 = meta
-            .raw_json
-            .get("head_i8")
-            .and_then(Value::as_object)
-            .map(|hobj| Qwen4HeadI8Meta {
+        let head_i8 = if let Some(hobj) = meta.raw_json.get("head_i8").and_then(Value::as_object) {
+            let in_dim = hobj.get("in").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let out_dim = hobj.get("out").and_then(Value::as_u64).unwrap_or(0) as usize;
+            if in_dim == 0 || out_dim == 0 {
+                return Err(FormatError::Invalid(
+                    "qwen4exp head_i8 has zero-sized dimension".into(),
+                ));
+            }
+            Some(Qwen4HeadI8Meta {
                 bytes: hobj.get("bytes").and_then(Value::as_u64).unwrap_or(0),
-                in_dim: hobj.get("in").and_then(Value::as_u64).unwrap_or(0) as usize,
-                out_dim: hobj.get("out").and_then(Value::as_u64).unwrap_or(0) as usize,
+                in_dim,
+                out_dim,
                 scales_offset: hobj
                     .get("scales_offset")
                     .and_then(Value::as_u64)
                     .unwrap_or(0),
-            });
+            })
+        } else {
+            None
+        };
 
         let vocab_size = meta
             .kv_usize("qwen4exp.vocab_size")
@@ -1266,6 +1299,11 @@ impl Qwen4PackMeta {
                     .map(Vec::len)
             })
             .ok_or_else(|| FormatError::Invalid("cannot determine qwen4exp vocab_size".into()))?;
+        if vocab_size == 0 {
+            return Err(FormatError::Invalid(
+                "qwen4exp vocab_size must be > 0".into(),
+            ));
+        }
 
         let mut dense_i8 = BTreeMap::new();
         if let Some(dobj) = meta
@@ -1276,12 +1314,19 @@ impl Qwen4PackMeta {
         {
             for (name, val) in dobj {
                 if let Some(o) = val.as_object() {
+                    let in_dim = o.get("in").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let out_dim = o.get("out").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    if in_dim == 0 || out_dim == 0 {
+                        return Err(FormatError::Invalid(format!(
+                            "qwen4exp dense_i8 tensor {name} has zero-sized dimension"
+                        )));
+                    }
                     dense_i8.insert(
                         name.clone(),
                         Qwen4DenseI8Tensor {
                             offset: o.get("offset").and_then(Value::as_u64).unwrap_or(0),
-                            in_dim: o.get("in").and_then(Value::as_u64).unwrap_or(0) as usize,
-                            out_dim: o.get("out").and_then(Value::as_u64).unwrap_or(0) as usize,
+                            in_dim,
+                            out_dim,
                             scales_offset: o
                                 .get("scales_offset")
                                 .and_then(Value::as_u64)
@@ -1301,11 +1346,18 @@ impl Qwen4PackMeta {
         {
             for (name, val) in hobj {
                 if let Some(o) = val.as_object() {
+                    let rows = o.get("rows").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let cols = o.get("cols").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    if rows == 0 || cols == 0 {
+                        return Err(FormatError::Invalid(format!(
+                            "qwen4exp hc_fp8 tensor {name} has zero-sized dimension"
+                        )));
+                    }
                     hc_fp8.insert(
                         name.clone(),
                         Qwen4HcFp8Tensor {
-                            rows: o.get("rows").and_then(Value::as_u64).unwrap_or(0) as usize,
-                            cols: o.get("cols").and_then(Value::as_u64).unwrap_or(0) as usize,
+                            rows,
+                            cols,
                             codes_offset: o.get("codes").and_then(Value::as_u64).unwrap_or(0),
                             scales_offset: o.get("scales").and_then(Value::as_u64).unwrap_or(0),
                         },
@@ -1319,7 +1371,7 @@ impl Qwen4PackMeta {
             if let Some(tobj) = dfo.get("tensors").and_then(Value::as_object) {
                 for (name, val) in tobj {
                     if let Some(o) = val.as_object() {
-                        let shape = o
+                        let shape: Vec<usize> = o
                             .get("shape")
                             .and_then(Value::as_array)
                             .map(|a| {
@@ -1328,6 +1380,11 @@ impl Qwen4PackMeta {
                                     .collect()
                             })
                             .unwrap_or_default();
+                        if shape.is_empty() || shape.contains(&0) {
+                            return Err(FormatError::Invalid(format!(
+                                "qwen4exp dflash2 tensor {name} has invalid zero-sized shape"
+                            )));
+                        }
                         tensors.insert(
                             name.clone(),
                             Qwen4DFlash2Tensor {
@@ -1395,23 +1452,38 @@ impl Qwen4PackMeta {
                 (None, None)
             };
 
+        let context_length = req_usize("qwen4exp.context_length")?;
+        let embedding_length = req_usize("qwen4exp.embedding_length")?;
+        let attn_head_count = req_usize("qwen4exp.attention.head_count")?;
+        let attn_head_count_kv = req_usize("qwen4exp.attention.head_count_kv")?;
+        let attn_key_length = req_usize("qwen4exp.attention.key_length")?;
+        let attn_value_length = meta
+            .kv_usize("qwen4exp.attention.value_length")
+            .unwrap_or(attn_key_length);
+        if context_length == 0
+            || embedding_length == 0
+            || attn_head_count == 0
+            || attn_head_count_kv == 0
+            || attn_key_length == 0
+            || attn_value_length == 0
+        {
+            return Err(FormatError::Invalid(
+                "qwen4exp dimensions must be non-zero".into(),
+            ));
+        }
+
         Ok(Self {
             arch,
             name: meta.name.clone(),
             block_count,
-            context_length: req_usize("qwen4exp.context_length")?,
-            embedding_length: req_usize("qwen4exp.embedding_length")?,
+            context_length,
+            embedding_length,
             vocab_size,
             rms_eps: req_f64("qwen4exp.attention.layer_norm_rms_epsilon")?,
-            attn_head_count: req_usize("qwen4exp.attention.head_count")?,
-            attn_head_count_kv: req_usize("qwen4exp.attention.head_count_kv")?,
-            attn_key_length: req_usize("qwen4exp.attention.key_length")?,
-            attn_value_length: meta
-                .kv_usize("qwen4exp.attention.value_length")
-                .unwrap_or_else(|| {
-                    meta.kv_usize("qwen4exp.attention.key_length")
-                        .unwrap_or(256)
-                }),
+            attn_head_count,
+            attn_head_count_kv,
+            attn_key_length,
+            attn_value_length,
             full_attention_interval,
             recurrent_layers,
             compress_ratios,
@@ -1552,7 +1624,7 @@ impl Mistral5PackMeta {
             None
         };
 
-        Ok(Self {
+        let out_cfg = Self {
             arch,
             name: meta.name.clone(),
             block_count: req_usize("mistral5.block_count")?,
@@ -1598,7 +1670,21 @@ impl Mistral5PackMeta {
                 .kv_str("mistral5.tokenizer.version")
                 .map(ToOwned::to_owned),
             vision,
-        })
+        };
+        if out_cfg.block_count == 0
+            || out_cfg.context_length == 0
+            || out_cfg.embedding_length == 0
+            || out_cfg.feed_forward_length == 0
+            || out_cfg.vocab_size == 0
+            || out_cfg.attn_head_count == 0
+            || out_cfg.attn_head_count_kv == 0
+            || out_cfg.attn_key_length == 0
+        {
+            return Err(FormatError::Invalid(
+                "mistral5 dimensions must be non-zero".into(),
+            ));
+        }
+        Ok(out_cfg)
     }
 }
 
@@ -1749,7 +1835,7 @@ impl MuseGlimmerPackMeta {
             None
         };
 
-        Ok(Self {
+        let out_cfg = Self {
             arch,
             name: meta.name.clone(),
             block_count,
@@ -1784,7 +1870,22 @@ impl MuseGlimmerPackMeta {
                 .and_then(|v| u32::try_from(v).ok()),
             dflash,
             vision,
-        })
+        };
+        if out_cfg.block_count == 0
+            || out_cfg.context_length == 0
+            || out_cfg.embedding_length == 0
+            || out_cfg.feed_forward_length == 0
+            || out_cfg.vocab_size == 0
+            || out_cfg.attn_head_count == 0
+            || out_cfg.attn_head_count_kv == 0
+            || out_cfg.attn_key_length == 0
+            || out_cfg.attn_value_length == 0
+        {
+            return Err(FormatError::Invalid(
+                "museglimmer dimensions must be non-zero".into(),
+            ));
+        }
+        Ok(out_cfg)
     }
 }
 
@@ -1948,7 +2049,15 @@ impl BasaltFile {
             part_sizes.push(slen);
         }
 
+        let mut seen_names: BTreeSet<&str> = BTreeSet::new();
+        let mut by_part: Vec<Vec<(u64, u64, &str)>> = vec![Vec::new(); part_sizes.len()];
         for sec in &sections {
+            if !seen_names.insert(sec.name.as_str()) {
+                return Err(FormatError::Invalid(format!(
+                    "duplicate basalt section {}",
+                    sec.name
+                )));
+            }
             let p = sec.part as usize;
             if p >= part_sizes.len() {
                 return Err(FormatError::Invalid(format!(
@@ -1970,6 +2079,19 @@ impl BasaltFile {
                     "section {} [{}, {end}) exceeds part {} size {}",
                     sec.name, sec.offset, sec.part, part_sizes[p]
                 )));
+            }
+            by_part[p].push((sec.offset, end, sec.name.as_str()));
+        }
+        for (part_idx, intervals) in by_part.iter_mut().enumerate() {
+            intervals.sort_by_key(|&(s, e, _)| (s, e));
+            for pair in intervals.windows(2) {
+                let (s0, e0, n0) = pair[0];
+                let (s1, _e1, n1) = pair[1];
+                if s1 < e0 || s1 == s0 {
+                    return Err(FormatError::Invalid(format!(
+                        "overlapping basalt sections in part {part_idx}: {n0} [{s0}, {e0}) and {n1} at {s1}"
+                    )));
+                }
             }
         }
 
@@ -2016,6 +2138,12 @@ impl BasaltFile {
         let sec = self
             .section(name)
             .ok_or_else(|| FormatError::Invalid(format!("missing basalt section {name}")))?;
+        if sec.bytes > BASALT_MAX_METADATA_SECTION_BYTES {
+            return Err(FormatError::Invalid(format!(
+                "basalt section {name} size {} exceeds metadata cap {BASALT_MAX_METADATA_SECTION_BYTES}",
+                sec.bytes
+            )));
+        }
         let len = usize::try_from(sec.bytes).map_err(|_| {
             FormatError::Invalid(format!("basalt section {name} too large to buffer"))
         })?;
@@ -2478,7 +2606,10 @@ mod tests {
 
     #[test]
     fn reads_and_verifies_real_mistral5_basalt_if_present() {
-        let p = Path::new("/mnt/models/mistral-5-nano-basalt/Mistral-5-Nano-Preview-MXFP4.basalt");
+        let Some(p_os) = std::env::var_os("CALDERA_TEST_MISTRAL5_MODEL") else {
+            return;
+        };
+        let p = Path::new(&p_os);
         if !p.is_file() {
             return;
         }
@@ -2576,9 +2707,10 @@ mod tests {
 
     #[test]
     fn open_real_muse_glimmer_pack_if_present() {
-        let path = Path::new(
-            "/mnt/models/muse-glimmer-1.5-30b-nvfp4-basalt/Muse-Glimmer-1.5-30B-NVFP4-010.basalt",
-        );
+        let Some(p_os) = std::env::var_os("CALDERA_TEST_GLIMMER_MODEL") else {
+            return;
+        };
+        let path = Path::new(&p_os);
         if !path.exists() {
             return;
         }
@@ -2609,9 +2741,10 @@ mod tests {
 
     #[test]
     fn reads_and_verifies_real_qwen4_basalt_if_present() {
-        let p = Path::new(
-            "/mnt/models/qwen4-35b-a3b-stq-basalt/Qwen4-35B-A3B-STQ-4.000bpw-24GB.basalt",
-        );
+        let Some(p_os) = std::env::var_os("CALDERA_TEST_QWEN4_MODEL") else {
+            return;
+        };
+        let p = Path::new(&p_os);
         if !p.is_file() {
             return;
         }
@@ -2638,5 +2771,102 @@ mod tests {
         let didx_raw = bf.read_section_bytes("dense.index").unwrap();
         let didx = parse_qwen4_dense_index(std::str::from_utf8(&didx_raw).unwrap()).unwrap();
         assert_eq!(didx.len(), 739);
+    }
+
+    #[test]
+    fn basalt_rejects_malformed_layouts_zero_dims_overlaps_and_oversized_meta() {
+        assert!(ExpertsLayout::parse("# experts v6: n_expert 512 total 0\n0 39 39 0 0\n").is_err());
+
+        let bad_zero_dim_meta = serde_json::json!({
+            "format": "basalt",
+            "version": 2,
+            "name": "bad",
+            "arch": "mistral5",
+            "gguf_kv": {},
+            "tensors": {
+                "t": {
+                    "type_id": 0,
+                    "shape": [0, 32],
+                    "bytes": 0,
+                    "offset": 0
+                }
+            }
+        });
+        assert!(BasaltMeta::parse_bytes(&serde_json::to_vec(&bad_zero_dim_meta).unwrap()).is_err());
+
+        let bad_qwen4_interval = serde_json::json!({
+            "format": "basalt",
+            "version": 2,
+            "name": "bad-qwen4",
+            "arch": "qwen4exp",
+            "gguf_kv": {
+                "qwen4exp.block_count": 4,
+                "qwen4exp.full_attention_interval": 0
+            },
+            "tensors": {}
+        });
+        let qmeta =
+            BasaltMeta::parse_bytes(&serde_json::to_vec(&bad_qwen4_interval).unwrap()).unwrap();
+        assert!(qmeta.qwen4_config().is_err());
+
+        let dir =
+            std::env::temp_dir().join(format!("caldera_basalt_malformed_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let dup_buf = build_synthetic_basalt_header_and_sections(
+            2,
+            0,
+            0,
+            [0u8; 32],
+            &[
+                ("meta", BASALT_HEADER_BYTES as u64, b"{}", 0),
+                ("meta", BASALT_HEADER_BYTES as u64 + 4096, b"{}", 0),
+            ],
+            &[],
+            BASALT_HEADER_BYTES as u64 + 8192,
+        );
+        let dup_path = dir.join("dup.basalt");
+        fs::write(&dup_path, &dup_buf).unwrap();
+        assert!(BasaltFile::open_headers_only(&dup_path).is_err());
+
+        let overlap_buf = build_synthetic_basalt_header_and_sections(
+            2,
+            0,
+            0,
+            [0u8; 32],
+            &[
+                ("a", BASALT_HEADER_BYTES as u64, &[1u8; 256], 0),
+                ("b", BASALT_HEADER_BYTES as u64 + 128, &[2u8; 256], 0),
+            ],
+            &[],
+            BASALT_HEADER_BYTES as u64 + 4096,
+        );
+        let overlap_path = dir.join("overlap.basalt");
+        fs::write(&overlap_path, &overlap_buf).unwrap();
+        assert!(BasaltFile::open_headers_only(&overlap_path).is_err());
+
+        let huge_sec_path = dir.join("huge_meta.basalt");
+        let total_sparse = BASALT_HEADER_BYTES as u64 + BASALT_MAX_METADATA_SECTION_BYTES + 4096;
+        let mut hdr_only = vec![0u8; BASALT_HEADER_BYTES];
+        hdr_only[0..8].copy_from_slice(&BASALT_MAGIC);
+        hdr_only[8..12].copy_from_slice(&2u32.to_le_bytes());
+        hdr_only[12..16].copy_from_slice(&1u32.to_le_bytes());
+        hdr_only[16..24].copy_from_slice(&total_sparse.to_le_bytes());
+        let sec_off = BASALT_FILE_HEADER_BYTES;
+        hdr_only[sec_off..sec_off + 4].copy_from_slice(b"meta");
+        hdr_only[sec_off + 64..sec_off + 72]
+            .copy_from_slice(&(BASALT_HEADER_BYTES as u64).to_le_bytes());
+        hdr_only[sec_off + 72..sec_off + 80]
+            .copy_from_slice(&(BASALT_MAX_METADATA_SECTION_BYTES + 1).to_le_bytes());
+        {
+            use std::io::Write;
+            let mut f = File::create(&huge_sec_path).unwrap();
+            f.write_all(&hdr_only).unwrap();
+            f.set_len(total_sparse).unwrap();
+        }
+        assert!(BasaltFile::open(&huge_sec_path).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

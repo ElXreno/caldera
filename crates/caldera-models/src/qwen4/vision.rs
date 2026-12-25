@@ -1160,44 +1160,312 @@ fn read_direct_span(path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, Mod
     Ok(slice.to_vec())
 }
 
-pub fn preprocess_qwen3vl_merge_patches(src: &DecodedImage, plan: ImagePlan) -> Vec<f32> {
-    let dst_w = plan.width_px();
-    let dst_h = plan.height_px();
-    let sw = src.width.max(1);
-    let sh = src.height.max(1);
-    let mut resized = vec![0.0f32; dst_h * dst_w * 3];
-    for y in 0..dst_h {
-        let fy =
-            (((y as f64) + 0.5) * (sh as f64) / (dst_h as f64) - 0.5).clamp(0.0, (sh - 1) as f64);
-        let y0 = fy.floor() as usize;
-        let y1 = (y0 + 1).min(sh - 1);
-        let dy = (fy - y0 as f64) as f32;
-        for x in 0..dst_w {
-            let fx = (((x as f64) + 0.5) * (sw as f64) / (dst_w as f64) - 0.5)
-                .clamp(0.0, (sw - 1) as f64);
-            let x0 = fx.floor() as usize;
-            let x1 = (x0 + 1).min(sw - 1);
-            let dx = (fx - x0 as f64) as f32;
-            for c in 0..3 {
-                let p00 = src.rgb[(y0 * sw + x0) * 3 + c] as f32;
-                let p01 = src.rgb[(y0 * sw + x1) * 3 + c] as f32;
-                let p10 = src.rgb[(y1 * sw + x0) * 3 + c] as f32;
-                let p11 = src.rgb[(y1 * sw + x1) * 3 + c] as f32;
-                let v =
-                    (1.0 - dy) * ((1.0 - dx) * p00 + dx * p01) + dy * ((1.0 - dx) * p10 + dx * p11);
-                resized[(y * dst_w + x) * 3 + c] = (v - 127.5) / 127.5;
-            }
+pub fn read_mmproj_plan_params_from_bytes(
+    mmproj_bytes: &[u8],
+) -> Result<(usize, usize, usize), ModelError> {
+    let mut cur = Cursor::new(mmproj_bytes);
+    let gf = GgufFile::read_from(&mut cur)?;
+    let image_size = gf
+        .metadata
+        .get("clip.vision.image_size")
+        .and_then(|v| v.as_usize())
+        .unwrap_or(768);
+    let patch_size = gf
+        .metadata
+        .get("clip.vision.patch_size")
+        .and_then(|v| v.as_usize())
+        .unwrap_or(16);
+    let merge_size = gf
+        .metadata
+        .get("clip.vision.spatial_merge_size")
+        .and_then(|v| v.as_usize())
+        .unwrap_or(2);
+    if image_size == 0 || patch_size == 0 || merge_size == 0 {
+        return Err(ModelError::InvalidConfig(format!(
+            "invalid mmproj plan metadata image_size={image_size} patch_size={patch_size} merge_size={merge_size}"
+        )));
+    }
+    Ok((image_size, patch_size, merge_size))
+}
+
+pub fn read_mmproj_plan_params_from_span(
+    part_path: &Path,
+    sec_off: u64,
+    sec_len: usize,
+) -> Result<(usize, usize, usize), ModelError> {
+    let probe_len = sec_len.min(2 << 20);
+    let head = read_direct_span(part_path, sec_off, probe_len)?;
+    if let Ok(params) = read_mmproj_plan_params_from_bytes(&head) {
+        return Ok(params);
+    }
+    if probe_len < sec_len {
+        let full = read_direct_span(part_path, sec_off, sec_len)?;
+        return read_mmproj_plan_params_from_bytes(&full);
+    }
+    read_mmproj_plan_params_from_bytes(&head)
+}
+
+const BICUBIC_BITS: i32 = 22;
+
+struct BicubicTaps {
+    ksize: usize,
+    max_count: usize,
+    start: Vec<usize>,
+    count: Vec<usize>,
+    w: Vec<i32>,
+}
+
+#[inline]
+fn catmull_rom_cubic(mut x: f64) -> f64 {
+    const A: f64 = -0.5;
+    x = x.abs();
+    if x < 1.0 {
+        return ((A + 2.0) * x - (A + 3.0)) * x * x + 1.0;
+    }
+    if x < 2.0 {
+        return (((x - 5.0) * x + 8.0) * x - 4.0) * A;
+    }
+    0.0
+}
+
+#[inline]
+fn clip_u8(v: i32) -> u8 {
+    v.clamp(0, 255) as u8
+}
+
+fn make_bicubic_taps(in_len: usize, out_len: usize) -> BicubicTaps {
+    let scale = (in_len as f64) / (out_len as f64);
+    let fscale = scale.max(1.0);
+    let support = 2.0 * fscale;
+    let ksize = (support.ceil() as usize) * 2 + 1;
+    let mut start = vec![0usize; out_len];
+    let mut count = vec![0usize; out_len];
+    let mut w = vec![0i32; out_len * ksize];
+    let mut tmp = vec![0.0f64; ksize];
+    let mut max_cnt = 0usize;
+    let ss = 1.0 / fscale;
+    let fp_one = (1i64 << BICUBIC_BITS) as f64;
+    for o in 0..out_len {
+        let center = (o as f64 + 0.5) * scale;
+        let lo_raw = (center - support + 0.5) as isize;
+        let hi_raw = (center + support + 0.5) as isize;
+        let lo = lo_raw.max(0) as usize;
+        let hi_clamped = (hi_raw.max(0) as usize).min(in_len);
+        let cnt = hi_clamped.saturating_sub(lo);
+        let mut sum = 0.0f64;
+        for (i, slot) in tmp.iter_mut().enumerate().take(cnt) {
+            let v = catmull_rom_cubic(((i + lo) as f64 - center + 0.5) * ss);
+            *slot = v;
+            sum += v;
+        }
+        for (i, &tv) in tmp.iter().enumerate().take(cnt) {
+            let v = if sum != 0.0 { tv / sum } else { tv };
+            let s = v * fp_one;
+            w[o * ksize + i] = (s + if v < 0.0 { -0.5 } else { 0.5 }) as i32;
+        }
+        start[o] = lo;
+        count[o] = cnt;
+        if cnt > max_cnt {
+            max_cnt = cnt;
         }
     }
+    BicubicTaps {
+        ksize,
+        max_count: max_cnt,
+        start,
+        count,
+        w,
+    }
+}
 
+fn bicubic_resample_x(
+    src: &[u8],
+    dst: &mut [u8],
+    iw: usize,
+    ih: usize,
+    ow: usize,
+    t: &BicubicTaps,
+) {
+    let bias = 1i32 << (BICUBIC_BITS - 1);
+    for y in 0..ih {
+        let row = &src[y * iw * 3..(y + 1) * iw * 3];
+        let d = &mut dst[y * ow * 3..(y + 1) * ow * 3];
+        for x in 0..ow {
+            let k = &t.w[x * t.ksize..x * t.ksize + t.count[x]];
+            let p_base = t.start[x] * 3;
+            let mut s0 = bias;
+            let mut s1 = bias;
+            let mut s2 = bias;
+            for (i, &w) in k.iter().enumerate() {
+                let off = p_base + i * 3;
+                s0 += (row[off] as i32) * w;
+                s1 += (row[off + 1] as i32) * w;
+                s2 += (row[off + 2] as i32) * w;
+            }
+            d[x * 3] = clip_u8(s0 >> BICUBIC_BITS);
+            d[x * 3 + 1] = clip_u8(s1 >> BICUBIC_BITS);
+            d[x * 3 + 2] = clip_u8(s2 >> BICUBIC_BITS);
+        }
+    }
+}
+
+fn bicubic_resample_y_row_ring(
+    ring: &[u8],
+    ring_cap: usize,
+    start_slot: usize,
+    cnt: usize,
+    k: &[i32],
+    dst_row: &mut [u8],
+    row_bytes: usize,
+) {
+    const TILE: usize = 256;
+    let n0 = cnt.min(ring_cap - start_slot);
+    let n1 = cnt - n0;
+    let bias = 1i32 << (BICUBIC_BITS - 1);
+    let mut acc = [0i32; TILE];
+    let mut j0 = 0usize;
+    while j0 < row_bytes {
+        let len = TILE.min(row_bytes - j0);
+        for a in &mut acc[..len] {
+            *a = bias;
+        }
+        let mut accum_seg = |base_off: usize, ks: &[i32], n: usize| {
+            let mut i = 0usize;
+            while i + 4 <= n {
+                let s0 = &ring[base_off + i * row_bytes + j0..base_off + i * row_bytes + j0 + len];
+                let s1 = &ring[base_off + (i + 1) * row_bytes + j0
+                    ..base_off + (i + 1) * row_bytes + j0 + len];
+                let s2 = &ring[base_off + (i + 2) * row_bytes + j0
+                    ..base_off + (i + 2) * row_bytes + j0 + len];
+                let s3 = &ring[base_off + (i + 3) * row_bytes + j0
+                    ..base_off + (i + 3) * row_bytes + j0 + len];
+                let (k0, k1, k2, k3) = (ks[i], ks[i + 1], ks[i + 2], ks[i + 3]);
+                for j in 0..len {
+                    acc[j] += (s0[j] as i32) * k0
+                        + (s1[j] as i32) * k1
+                        + (s2[j] as i32) * k2
+                        + (s3[j] as i32) * k3;
+                }
+                i += 4;
+            }
+            while i < n {
+                let s = &ring[base_off + i * row_bytes + j0..base_off + i * row_bytes + j0 + len];
+                let ki = ks[i];
+                for j in 0..len {
+                    acc[j] += (s[j] as i32) * ki;
+                }
+                i += 1;
+            }
+        };
+        accum_seg(start_slot * row_bytes, k, n0);
+        if n1 > 0 {
+            accum_seg(0, &k[n0..], n1);
+        }
+        for j in 0..len {
+            dst_row[j0 + j] = clip_u8(acc[j] >> BICUBIC_BITS);
+        }
+        j0 += TILE;
+    }
+}
+
+fn resize_rgb_bicubic_u8(src: &[u8], sw: usize, sh: usize, ow: usize, oh: usize) -> Vec<u8> {
+    if sw == 0 || sh == 0 || ow == 0 || oh == 0 {
+        return Vec::new();
+    }
+    let hx = ow != sw;
+    let hy = oh != sh;
+    if hx && hy {
+        let tx = make_bicubic_taps(sw, ow);
+        let ty = make_bicubic_taps(sh, oh);
+        let mut dst = vec![0u8; ow * oh * 3];
+        let ring_cap = sh.min((ty.max_count + 15) & !7).max(1);
+        let src_row = sw * 3;
+        let mid_row = ow * 3;
+        let mut ring = vec![0u8; ring_cap * mid_row];
+        let mut produced = 0usize;
+        for y in 0..oh {
+            let need = ty.start[y] + ty.count[y];
+            while produced < need {
+                let rem_ring = ring_cap - (produced % ring_cap);
+                let batch = 8usize.min(sh - produced).min(rem_ring);
+                let slot = produced % ring_cap;
+                bicubic_resample_x(
+                    &src[produced * src_row..(produced + batch) * src_row],
+                    &mut ring[slot * mid_row..(slot + batch) * mid_row],
+                    sw,
+                    batch,
+                    ow,
+                    &tx,
+                );
+                produced += batch;
+            }
+            bicubic_resample_y_row_ring(
+                &ring,
+                ring_cap,
+                ty.start[y] % ring_cap,
+                ty.count[y],
+                &ty.w[y * ty.ksize..y * ty.ksize + ty.count[y]],
+                &mut dst[y * mid_row..(y + 1) * mid_row],
+                mid_row,
+            );
+        }
+        dst
+    } else if hx {
+        let tx = make_bicubic_taps(sw, ow);
+        let mut dst = vec![0u8; ow * sh * 3];
+        bicubic_resample_x(src, &mut dst, sw, sh, ow, &tx);
+        dst
+    } else if hy {
+        let ty = make_bicubic_taps(sh, oh);
+        let mut dst = vec![0u8; sw * oh * 3];
+        let row = sw * 3;
+        for y in 0..oh {
+            let cnt = ty.count[y].max(1);
+            let base = ty.start[y] * row;
+            bicubic_resample_y_row_ring(
+                &src[base..base + ty.count[y] * row],
+                cnt,
+                0,
+                ty.count[y],
+                &ty.w[y * ty.ksize..y * ty.ksize + ty.count[y]],
+                &mut dst[y * row..(y + 1) * row],
+                row,
+            );
+        }
+        dst
+    } else {
+        src[..ow * oh * 3].to_vec()
+    }
+}
+
+pub fn try_preprocess_qwen3vl_merge_patches(
+    src: &DecodedImage,
+    plan: ImagePlan,
+) -> Result<Vec<f32>, ModelError> {
     let ps = plan.patch_size;
-    let p2 = ps * ps;
-    let pp = 3 * p2;
     let gx = plan.grid_x();
     let gy = plan.grid_y();
+    if ps == 0 || gx == 0 || gy == 0 || !gx.is_multiple_of(2) || !gy.is_multiple_of(2) {
+        return Err(ModelError::InvalidConfig(format!(
+            "invalid qwen4 vision patch grid gx={gx} gy={gy} patch_size={ps} (requires non-zero even gx, gy)"
+        )));
+    }
+    if src.width == 0 || src.height == 0 || src.rgb.len() < src.width * src.height * 3 {
+        return Err(ModelError::InvalidConfig(
+            "invalid decoded image dimensions in qwen4 vision preprocess".into(),
+        ));
+    }
+
+    let dst_w = plan.width_px();
+    let dst_h = plan.height_px();
+    let resized_u8 = resize_rgb_bicubic_u8(&src.rgb, src.width, src.height, dst_w, dst_h);
+
+    let p2 = ps * ps;
+    let pp = 3 * p2;
     let n_patches = gx * gy;
     let mut patches = vec![0.0f32; n_patches * pp];
     let half_gx = gx / 2;
+    let inv_norm = 1.0f32 / 127.5f32;
     for t in 0..n_patches {
         let g = t / 4;
         let r = t % 4;
@@ -1206,15 +1474,22 @@ pub fn preprocess_qwen3vl_merge_patches(src: &DecodedImage, plan: ImagePlan) -> 
         let dst = &mut patches[t * pp..(t + 1) * pp];
         for c in 0..3 {
             for ky in 0..ps {
+                let y = py * ps + ky;
+                let row_base = (y * dst_w + px * ps) * 3 + c;
+                let dst_row = &mut dst[c * p2 + ky * ps..c * p2 + (ky + 1) * ps];
                 for kx in 0..ps {
-                    let y = py * ps + ky;
-                    let x = px * ps + kx;
-                    dst[c * p2 + ky * ps + kx] = resized[(y * dst_w + x) * 3 + c];
+                    let v = resized_u8[row_base + kx * 3] as f32;
+                    dst_row[kx] = (v - 127.5f32) * inv_norm;
                 }
             }
         }
     }
-    patches
+    Ok(patches)
+}
+
+pub fn preprocess_qwen3vl_merge_patches(src: &DecodedImage, plan: ImagePlan) -> Vec<f32> {
+    try_preprocess_qwen3vl_merge_patches(src, plan)
+        .expect("qwen4 vision preprocess requires non-zero even patch grid")
 }
 
 impl<'a> Qwen4VisionEncoder<'a> {
@@ -1571,13 +1846,19 @@ impl<'a> Qwen4VisionEncoder<'a> {
         let gy = plan.grid_y();
         let n = plan.patch_count();
         let nm = plan.merged_count();
-        if n == 0 || !n.is_multiple_of(4) || gx == 0 || gy == 0 {
-            return Err(ModelError::InvalidConfig(
-                "invalid qwen4 vision image plan".into(),
-            ));
+        if n == 0
+            || !n.is_multiple_of(4)
+            || gx == 0
+            || gy == 0
+            || !gx.is_multiple_of(2)
+            || !gy.is_multiple_of(2)
+        {
+            return Err(ModelError::InvalidConfig(format!(
+                "invalid qwen4 vision image plan gx={gx} gy={gy} n={n}"
+            )));
         }
 
-        let patches = preprocess_qwen3vl_merge_patches(img, plan);
+        let patches = try_preprocess_qwen3vl_merge_patches(img, plan)?;
         let patches_bytes = patches.len() * 4;
         let out_elems = nm * self.cfg.target_hidden;
         let out_bytes = out_elems * 4;
@@ -2028,16 +2309,16 @@ impl Drop for Qwen4VisionEncoder<'_> {
     }
 }
 
-pub fn encode_qwen4_image_cached(
+pub fn encode_qwen4_image_cached_arc_with_hash(
     encoder: &mut Qwen4VisionEncoder<'_>,
     cache: &mut VisionMediaCache,
     gemm: &NvrtcGemmBackend<'_>,
     image_bytes: &[u8],
+    hash: [u8; 32],
     borrowed_arena: Option<(CuDevicePtr, usize)>,
-) -> Result<(ImagePlan, Vec<f32>), ModelError> {
-    let hash = VisionMediaCache::hash_bytes(image_bytes);
+) -> Result<Arc<CachedVisionEmbedding>, ModelError> {
     if let Some(hit) = cache.get(&hash) {
-        return Ok((hit.plan, hit.rows_f32.clone()));
+        return Ok(hit);
     }
     let cfg = encoder.config();
     let img = decode_image_bytes(image_bytes)?;
@@ -2049,13 +2330,36 @@ pub fn encode_qwen4_image_cached(
         cfg.merge_size,
     )?;
     let rows_f32 = encoder.encode_decoded(gemm, &img, plan, borrowed_arena)?;
-    cache.insert(Arc::new(CachedVisionEmbedding {
+    let entry = Arc::new(CachedVisionEmbedding {
         hash,
         plan,
         hidden_size: cfg.target_hidden,
-        rows_f32: rows_f32.clone(),
-    }));
-    Ok((plan, rows_f32))
+        rows_f32,
+    });
+    cache.insert(Arc::clone(&entry));
+    Ok(entry)
+}
+
+pub fn encode_qwen4_image_cached_arc(
+    encoder: &mut Qwen4VisionEncoder<'_>,
+    cache: &mut VisionMediaCache,
+    gemm: &NvrtcGemmBackend<'_>,
+    image_bytes: &[u8],
+    borrowed_arena: Option<(CuDevicePtr, usize)>,
+) -> Result<Arc<CachedVisionEmbedding>, ModelError> {
+    let hash = VisionMediaCache::hash_bytes(image_bytes);
+    encode_qwen4_image_cached_arc_with_hash(encoder, cache, gemm, image_bytes, hash, borrowed_arena)
+}
+
+pub fn encode_qwen4_image_cached(
+    encoder: &mut Qwen4VisionEncoder<'_>,
+    cache: &mut VisionMediaCache,
+    gemm: &NvrtcGemmBackend<'_>,
+    image_bytes: &[u8],
+    borrowed_arena: Option<(CuDevicePtr, usize)>,
+) -> Result<(ImagePlan, Vec<f32>), ModelError> {
+    let entry = encode_qwen4_image_cached_arc(encoder, cache, gemm, image_bytes, borrowed_arena)?;
+    Ok((entry.plan, entry.rows_f32.clone()))
 }
 
 #[cfg(test)]
@@ -2762,7 +3066,9 @@ mod tests {
         use caldera_formats::BasaltFile;
         use std::time::Instant;
 
-        let Ok(raw_path) = std::env::var("CALDERA_QWEN4_BASALT") else {
+        let Ok(raw_path) = std::env::var("CALDERA_TEST_QWEN4_MODEL")
+            .or_else(|_| std::env::var("CALDERA_QWEN4_BASALT"))
+        else {
             return;
         };
         let path = Path::new(&raw_path);
@@ -2807,5 +3113,151 @@ mod tests {
             "qwen4 real mmproj: load={load_ms:.1}ms ws={ws_mib:.1}MiB patches={} encode_768x768={enc_ms:.1}ms",
             plan.patch_count()
         );
+    }
+
+    #[test]
+    fn qwen4_vision_odd_grid_rejected_without_panic() {
+        let img = synthetic_image(64, 64);
+        let odd_gx_plan = ImagePlan {
+            cols: 1,
+            rows: 4,
+            patch_size: 16,
+            merge_size: 1,
+        };
+        let err = try_preprocess_qwen3vl_merge_patches(&img, odd_gx_plan).unwrap_err();
+        assert!(matches!(err, ModelError::InvalidConfig(_)));
+
+        let odd_gy_plan = ImagePlan {
+            cols: 4,
+            rows: 3,
+            patch_size: 16,
+            merge_size: 1,
+        };
+        let err2 = try_preprocess_qwen3vl_merge_patches(&img, odd_gy_plan).unwrap_err();
+        assert!(matches!(err2, ModelError::InvalidConfig(_)));
+    }
+
+    #[test]
+    fn qwen4_vision_spatial_grounding_and_bicubic_math() {
+        let mut const_rgb = vec![0u8; 96 * 64 * 3];
+        for px in const_rgb.as_chunks_mut::<3>().0 {
+            px[0] = 200;
+            px[1] = 100;
+            px[2] = 50;
+        }
+        let const_img = DecodedImage {
+            width: 96,
+            height: 64,
+            rgb: const_rgb,
+        };
+        let plan = ImagePlan {
+            cols: 3,
+            rows: 2,
+            patch_size: 16,
+            merge_size: 2,
+        };
+        let patches = try_preprocess_qwen3vl_merge_patches(&const_img, plan).unwrap();
+        let pp = 3 * 16 * 16;
+        assert_eq!(patches.len(), 24 * pp);
+        for blk in patches.chunks_exact(pp) {
+            for &r in &blk[0..256] {
+                assert!((r - (200.0 - 127.5) / 127.5).abs() < 1e-6);
+            }
+            for &g in &blk[256..512] {
+                assert!((g - (100.0 - 127.5) / 127.5).abs() < 1e-6);
+            }
+            for &b in &blk[512..768] {
+                assert!((b - (50.0 - 127.5) / 127.5).abs() < 1e-6);
+            }
+        }
+
+        let gx = plan.grid_x();
+        let gy = plan.grid_y();
+        assert_eq!((gx, gy), (6, 4));
+        let mut seen = vec![false; gy * gx];
+        let expected_coords = [
+            (0, 0),
+            (0, 1),
+            (1, 0),
+            (1, 1),
+            (0, 2),
+            (0, 3),
+            (1, 2),
+            (1, 3),
+            (0, 4),
+            (0, 5),
+            (1, 4),
+            (1, 5),
+            (2, 0),
+            (2, 1),
+            (3, 0),
+            (3, 1),
+        ];
+        let half_gx = gx / 2;
+        for t in 0..(gx * gy) {
+            let g = t / 4;
+            let r = t % 4;
+            let py = (g / half_gx) * 2 + (r / 2);
+            let px = (g % half_gx) * 2 + (r % 2);
+            if t < expected_coords.len() {
+                assert_eq!((py, px), expected_coords[t]);
+            }
+            seen[py * gx + px] = true;
+        }
+        assert!(seen.into_iter().all(|v| v));
+
+        let mut quadrant_rgb = vec![0u8; 64 * 64 * 3];
+        for y in 0..64 {
+            for x in 0..64 {
+                let off = (y * 64 + x) * 3;
+                quadrant_rgb[off] = if x >= 32 { 255 } else { 0 };
+                quadrant_rgb[off + 1] = if y >= 32 { 255 } else { 0 };
+                quadrant_rgb[off + 2] = 128;
+            }
+        }
+        let quad_img = DecodedImage {
+            width: 64,
+            height: 64,
+            rgb: quadrant_rgb,
+        };
+        let qplan = ImagePlan {
+            cols: 2,
+            rows: 2,
+            patch_size: 16,
+            merge_size: 2,
+        };
+        let qpatches = try_preprocess_qwen3vl_merge_patches(&quad_img, qplan).unwrap();
+        assert!((qpatches[0] - (-1.0)).abs() < 1e-5);
+        assert!((qpatches[256] - (-1.0)).abs() < 1e-5);
+        assert!((qpatches[4 * pp] - 1.0).abs() < 1e-5);
+        assert!((qpatches[4 * pp + 256] - (-1.0)).abs() < 1e-5);
+        assert!((qpatches[8 * pp] - (-1.0)).abs() < 1e-5);
+        assert!((qpatches[8 * pp + 256] - 1.0).abs() < 1e-5);
+        assert!((qpatches[12 * pp] - 1.0).abs() < 1e-5);
+        assert!((qpatches[12 * pp + 256] - 1.0).abs() < 1e-5);
+
+        let cols = 3usize;
+        let rows = 2usize;
+        let n = cols * rows;
+        let p0 = 5i32;
+        let mut pos3 = Vec::with_capacity(n);
+        for j in 0..n {
+            pos3.push((p0, p0 + (j / cols) as i32, p0 + (j % cols) as i32));
+        }
+        assert_eq!(
+            pos3,
+            vec![
+                (5, 5, 5),
+                (5, 5, 6),
+                (5, 5, 7),
+                (5, 6, 5),
+                (5, 6, 6),
+                (5, 6, 7),
+            ]
+        );
+        let delta = (cols.max(rows) as i32) - (n as i32);
+        assert_eq!(delta, -3);
+        let next_text_token_idx = 5 + (n as i32);
+        assert_eq!(next_text_token_idx + delta, 8);
     }
 }

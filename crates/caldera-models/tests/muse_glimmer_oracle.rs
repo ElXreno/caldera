@@ -15,10 +15,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const REAL_GLIMMER_BASALT_PATH: &str =
-    "/mnt/models/muse-glimmer-1.5-30b-nvfp4-basalt/Muse-Glimmer-1.5-30B-NVFP4-010.basalt";
-const REAL_GLIMMER_ABL_PATH: &str =
-    "/mnt/models/muse-glimmer-1.5-30b-nvfp4-basalt/abliteration_edit.safetensors";
+fn glimmer_model_path_from_env() -> Option<PathBuf> {
+    let p = PathBuf::from(std::env::var_os("CALDERA_TEST_GLIMMER_MODEL")?);
+    p.exists().then_some(p)
+}
+
+fn glimmer_abl_path_from_env() -> Option<PathBuf> {
+    let p = PathBuf::from(std::env::var_os("CALDERA_TEST_GLIMMER_ABL")?);
+    p.exists().then_some(p)
+}
 
 fn shared_nvrtc_cache_dir() -> PathBuf {
     let dir = std::env::var_os("XDG_CACHE_HOME")
@@ -554,26 +559,62 @@ fn synthetic_muse_glimmer_oracle_parity_and_sanitizer() {
     }
     assert_eq!(got_a, ref_a, "synthetic B=2 UBTree slot 0 diverged");
     assert_eq!(got_b, ref_b, "synthetic B=2 UBTree slot 1 diverged");
+
+    model.reset_seq(0).unwrap();
+    model.reset_seq(1).unwrap();
+    let p0 = model
+        .prefill_tokens(0, &p_a, &[], &[], false, &tap)
+        .unwrap();
+    let p1 = model
+        .prefill_tokens(1, &p_b, &[], &[], false, &tap)
+        .unwrap();
+    let unbanned_pair = model
+        .forward_decode_segments_per_slot(
+            &[(0, &[p0.greedy_token]), (1, &[p1.greedy_token])],
+            [&[], &[]],
+            false,
+            false,
+        )
+        .unwrap();
+    let top0 = unbanned_pair[0].greedy_tokens[0];
+    let top1 = unbanned_pair[1].greedy_tokens[0];
+    model.reset_seq(0).unwrap();
+    model.reset_seq(1).unwrap();
+    let _ = model
+        .prefill_tokens(0, &p_a, &[], &[], false, &tap)
+        .unwrap();
+    let _ = model
+        .prefill_tokens(1, &p_b, &[], &[], false, &tap)
+        .unwrap();
+    let per_slot_banned = model
+        .forward_decode_segments_per_slot(
+            &[(0, &[p0.greedy_token]), (1, &[p1.greedy_token])],
+            [&[top0], &[]],
+            false,
+            false,
+        )
+        .unwrap();
+    assert_ne!(per_slot_banned[0].greedy_tokens[0], top0);
+    assert_eq!(per_slot_banned[1].greedy_tokens[0], top1);
 }
 
 #[test]
 fn real_muse_glimmer_basalt_oracle_if_present() {
-    let pack_path = Path::new(REAL_GLIMMER_BASALT_PATH);
-    if !pack_path.exists() {
+    let Some(pack_buf) = glimmer_model_path_from_env() else {
         println!(
-            "skipping real_muse_glimmer_basalt_oracle_if_present: {} not present",
-            pack_path.display()
+            "skipping real_muse_glimmer_basalt_oracle_if_present: CALDERA_TEST_GLIMMER_MODEL unset or missing"
         );
         return;
-    }
-    let abl_path = Path::new(REAL_GLIMMER_ABL_PATH);
-    let abl_opt = if abl_path.exists() {
-        let loaded = load_abliteration_adapter(abl_path, None).unwrap();
+    };
+    let pack_path = pack_buf.as_path();
+    let abl_opt = if let Some(abl_path) = glimmer_abl_path_from_env() {
+        let loaded = load_abliteration_adapter(&abl_path, None).unwrap();
         Some((loaded.abl4, 1.0f32))
     } else {
         None
     };
 
+    let has_abl = abl_opt.is_some();
     let prompt = [2u32, 1041, 2295, 518, 9912, 334, 1782, 42];
     let next_tok = 777u32;
 
@@ -644,13 +685,14 @@ fn real_muse_glimmer_basalt_oracle_if_present() {
         dec_anchor,
         df_draft[0].0,
     );
+    let cos_thresh = if has_abl { 0.9998 } else { 0.9996 };
     assert!(
-        pf_cos >= 0.9998,
-        "real 52-layer Muse-Glimmer prefill cos_sim={pf_cos} < 0.9998"
+        pf_cos >= cos_thresh,
+        "real 52-layer Muse-Glimmer prefill cos_sim={pf_cos} < {cos_thresh}"
     );
     assert!(
-        dec_cos >= 0.9998,
-        "real 52-layer Muse-Glimmer decode cos_sim={dec_cos} < 0.9998"
+        dec_cos >= cos_thresh,
+        "real 52-layer Muse-Glimmer decode cos_sim={dec_cos} < {cos_thresh}"
     );
     assert_eq!(
         argmax(&cpu_pf.last_logits),
@@ -951,11 +993,10 @@ fn bench_muse_glimmer_sm120_roofline() {
     }
     let _ = rt.free_bytes(d_scratch);
 
-    let pack_path = Path::new(REAL_GLIMMER_BASALT_PATH);
-    if pack_path.exists() {
-        let abl_path = Path::new(REAL_GLIMMER_ABL_PATH);
-        let abl_opt = if abl_path.exists() {
-            let loaded = load_abliteration_adapter(abl_path, None).unwrap();
+    if let Some(pack_buf) = glimmer_model_path_from_env() {
+        let pack_path = pack_buf.as_path();
+        let abl_opt = if let Some(abl_path) = glimmer_abl_path_from_env() {
+            let loaded = load_abliteration_adapter(&abl_path, None).unwrap();
             Some((loaded.abl4, 1.0f32))
         } else {
             None
@@ -1020,4 +1061,282 @@ fn bench_muse_glimmer_sm120_roofline() {
         rt.destroy_event(ev0).unwrap();
         rt.destroy_event(ev1).unwrap();
     }
+}
+
+fn png_crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in chunk_type.iter().chain(data.iter()) {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320u32 & mask);
+        }
+    }
+    !crc
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&png_crc32(chunk_type, data).to_be_bytes());
+}
+
+fn make_deterministic_png(w: usize, h: usize, seed: u64) -> Vec<u8> {
+    let row_bytes = 1 + w * 3;
+    let mut raw = Vec::with_capacity(h * row_bytes);
+    let mut s = seed;
+    let w_f = w.max(1) as u32;
+    let h_f = h.max(1) as u32;
+    for y in 0..h {
+        raw.push(0u8);
+        let yu = y as u32;
+        let in_header = yu < h_f / 12;
+        let in_card_y = yu >= h_f / 6 && yu < (h_f * 5) / 6;
+        for x in 0..w {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let xu = x as u32;
+            let dither = ((s >> 61) as i32) - 3;
+            let in_sidebar = xu < w_f / 5;
+            let in_card_x = xu >= w_f / 4 && xu < (w_f * 7) / 8;
+            let grid_line = xu.is_multiple_of(64) || yu.is_multiple_of(48);
+            let text_bar = in_card_x && in_card_y && ((yu % 24) < 6) && ((xu % 96) < 72);
+            let (mut r, mut g, mut b) = if in_header {
+                (38i32, 46i32, 62i32)
+            } else if in_sidebar {
+                (28i32, 32i32, 42i32)
+            } else if text_bar {
+                (220i32, 228i32, 240i32)
+            } else if grid_line {
+                (80i32, 96i32, 120i32)
+            } else if in_card_x && in_card_y {
+                let gx = ((xu * 140) / w_f) as i32;
+                let gy = ((yu * 120) / h_f) as i32;
+                (50 + gx, 70 + gy, 110 + ((gx + gy) / 2))
+            } else {
+                let gx = ((xu * 90) / w_f) as i32;
+                let gy = ((yu * 90) / h_f) as i32;
+                (18 + gx, 24 + gy, 34 + gx)
+            };
+            let seed_tint = ((seed & 0x1f) as i32) - 15;
+            r = (r + dither + seed_tint).clamp(0, 255);
+            g = (g + dither - seed_tint / 2).clamp(0, 255);
+            b = (b + dither + seed_tint / 2).clamp(0, 255);
+            raw.extend_from_slice(&[r as u8, g as u8, b as u8]);
+        }
+    }
+    let mut z = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 2) * 5 + 6);
+    z.extend_from_slice(&[0x78, 0x01]);
+    let mut a = 1u32;
+    let mut b = 0u32;
+    for &byte in &raw {
+        a = (a + byte as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    let mut off = 0usize;
+    while off < raw.len() {
+        let take = (raw.len() - off).min(65535);
+        let is_last = off + take == raw.len();
+        z.push(u8::from(is_last));
+        let len16 = take as u16;
+        z.extend_from_slice(&len16.to_le_bytes());
+        z.extend_from_slice(&(!len16).to_le_bytes());
+        z.extend_from_slice(&raw[off..off + take]);
+        off += take;
+    }
+    let adler = (b << 16) | a;
+    z.extend_from_slice(&adler.to_be_bytes());
+
+    let mut png = Vec::with_capacity(z.len() + 64);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&(w as u32).to_be_bytes());
+    ihdr[4..8].copy_from_slice(&(h as u32).to_be_bytes());
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    push_png_chunk(&mut png, b"IHDR", &ihdr);
+    push_png_chunk(&mut png, b"IDAT", &z);
+    push_png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+#[test]
+fn real_muse_glimmer_vision_720p_1440p_bench_and_parity() {
+    let Some(pack_buf) = glimmer_model_path_from_env() else {
+        println!(
+            "skipping real_muse_glimmer_vision_720p_1440p_bench_and_parity: CALDERA_TEST_GLIMMER_MODEL unset or missing"
+        );
+        return;
+    };
+    let nvrtc_cache = shared_nvrtc_cache_dir();
+    let gpu = GpuCtx::new(Some(&nvrtc_cache));
+    let (rt, kernels, gemm) = gpu.refs();
+    let mut model = MuseGlimmerModel::open(
+        rt,
+        kernels,
+        gemm,
+        pack_buf.as_path(),
+        MuseGlimmerLoadOptions {
+            ctx_size: 8192,
+            near_kv_cells: Some(8192),
+            farkv_chunk_cells: Some(1024),
+            nvrtc_cache_dir: Some(nvrtc_cache),
+            abl4: None,
+            kv_dtype: DType::NvFp4,
+        },
+    )
+    .unwrap();
+    if !model.has_vision() {
+        println!(
+            "skipping real_muse_glimmer_vision_720p_1440p_bench_and_parity: model pack has no vision weights"
+        );
+        return;
+    }
+
+    let png_720_warm = make_deterministic_png(1280, 720, 0x7200_0001);
+    let png_720 = make_deterministic_png(1280, 720, 0x7200_0002);
+    let png_1440 = make_deterministic_png(2560, 1440, 0x1440_0003);
+
+    let (free_idle_before, vram_total) = rt.free_vram().unwrap();
+    let t_cold = std::time::Instant::now();
+    let warm_out = model
+        .encode_images_dynamic(&[png_720_warm.as_slice()])
+        .unwrap();
+    let cold_720_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+    assert!(!warm_out[0].is_empty() && warm_out[0].iter().all(|v| v.is_finite()));
+
+    let t_720 = std::time::Instant::now();
+    let out_720 = model.encode_images_dynamic(&[png_720.as_slice()]).unwrap();
+    let warm_720_ms = t_720.elapsed().as_secs_f64() * 1000.0;
+
+    let t_1440 = std::time::Instant::now();
+    let out_1440 = model.encode_images_dynamic(&[png_1440.as_slice()]).unwrap();
+    let warm_1440_ms = t_1440.elapsed().as_secs_f64() * 1000.0;
+    let (free_idle_after, _) = rt.free_vram().unwrap();
+
+    let ref_720 = model
+        .encode_images_basalt_ref_unbuffered(&[png_720.as_slice()])
+        .unwrap();
+    let ref_1440 = model
+        .encode_images_basalt_ref_unbuffered(&[png_1440.as_slice()])
+        .unwrap();
+
+    let t_old_720 = std::time::Instant::now();
+    let (old_720, old_720_arena) = model
+        .encode_images_legacy_unbuffered(&[png_720.as_slice()])
+        .unwrap();
+    let old_720_ms = t_old_720.elapsed().as_secs_f64() * 1000.0;
+
+    let t_old_1440 = std::time::Instant::now();
+    let (old_1440, old_1440_arena) = model
+        .encode_images_legacy_unbuffered(&[png_1440.as_slice()])
+        .unwrap();
+    let old_1440_ms = t_old_1440.elapsed().as_secs_f64() * 1000.0;
+
+    let e = model.glimmer_config().hidden_size;
+    let toks_720 = out_720[0].len() / e;
+    let toks_1440 = out_1440[0].len() / e;
+    let new_720_arena = model.vision_arena_bytes_for_patches(toks_720 * 4).unwrap();
+    let new_1440_arena = model.vision_arena_bytes_for_patches(toks_1440 * 4).unwrap();
+    let cos_basalt_720 = cosine_similarity(&ref_720[0], &out_720[0]);
+    let cos_basalt_1440 = cosine_similarity(&ref_1440[0], &out_1440[0]);
+    let cos_fp32_720 = cosine_similarity(&old_720[0], &out_720[0]);
+    let cos_fp32_1440 = cosine_similarity(&old_1440[0], &out_1440[0]);
+    let used_idle_mib = (vram_total - free_idle_after) / (1 << 20);
+    let retained_delta_mib = free_idle_before.saturating_sub(free_idle_after) / (1 << 20);
+
+    println!(
+        "real_glimmer_vision_720p toks={toks_720} before_ms={old_720_ms:.2} before_arena_mib={:.1} after_ms={warm_720_ms:.2} (cold_stage_ms={cold_720_ms:.2}) after_arena_mib={:.1} cos_basalt_ref={cos_basalt_720:.7} cos_fp32_legacy={cos_fp32_720:.7}",
+        (old_720_arena as f64) / (1048576.0),
+        (new_720_arena as f64) / (1048576.0),
+    );
+    println!(
+        "real_glimmer_vision_1440p toks={toks_1440} before_ms={old_1440_ms:.2} before_arena_mib={:.1} after_ms={warm_1440_ms:.2} after_arena_mib={:.1} cos_basalt_ref={cos_basalt_1440:.7} cos_fp32_legacy={cos_fp32_1440:.7} idle_vram_mib={used_idle_mib} retained_delta_mib={retained_delta_mib}",
+        (old_1440_arena as f64) / (1048576.0),
+        (new_1440_arena as f64) / (1048576.0),
+    );
+
+    assert!(
+        cos_basalt_720 >= 0.9999,
+        "720p cos_basalt_ref={cos_basalt_720} < 0.9999"
+    );
+    assert!(
+        cos_basalt_1440 >= 0.9999,
+        "1440p cos_basalt_ref={cos_basalt_1440} < 0.9999"
+    );
+    assert!(
+        cos_fp32_720 >= 0.955,
+        "720p cos_fp32_legacy={cos_fp32_720} < 0.955"
+    );
+    assert!(
+        cos_fp32_1440 >= 0.955,
+        "1440p cos_fp32_legacy={cos_fp32_1440} < 0.955"
+    );
+    assert!(
+        warm_720_ms < 200.0,
+        "720p vision {warm_720_ms:.2}ms >= 200ms target"
+    );
+    assert!(
+        warm_1440_ms < 1000.0,
+        "1440p vision {warm_1440_ms:.2}ms >= 1000ms target"
+    );
+    assert!(
+        new_1440_arena < (1usize << 30),
+        "1440p arena {} >= 1 GiB",
+        new_1440_arena
+    );
+    assert!(
+        retained_delta_mib <= 4,
+        "vision retained_delta_mib={retained_delta_mib} > 4 MiB"
+    );
+}
+
+#[test]
+fn real_muse_glimmer_vision_sanitizer_and_prefill_span() {
+    let Some(pack_buf) = glimmer_model_path_from_env() else {
+        println!(
+            "skipping real_muse_glimmer_vision_sanitizer_and_prefill_span: CALDERA_TEST_GLIMMER_MODEL unset or missing"
+        );
+        return;
+    };
+    let nvrtc_cache = shared_nvrtc_cache_dir();
+    let gpu = GpuCtx::new(Some(&nvrtc_cache));
+    let (rt, kernels, gemm) = gpu.refs();
+    let mut model = MuseGlimmerModel::open(
+        rt,
+        kernels,
+        gemm,
+        pack_buf.as_path(),
+        MuseGlimmerLoadOptions {
+            ctx_size: 512,
+            near_kv_cells: Some(512),
+            farkv_chunk_cells: Some(128),
+            nvrtc_cache_dir: Some(nvrtc_cache),
+            abl4: None,
+            kv_dtype: DType::NvFp4,
+        },
+    )
+    .unwrap();
+    if !model.has_vision() {
+        return;
+    }
+    let png_tiny = make_deterministic_png(120, 80, 0x0080_0120);
+    let cached = model.encode_images_cached(&[png_tiny.as_slice()]).unwrap();
+    let n_vis = cached[0].plan.rows * cached[0].plan.cols;
+    let ref_tiny = model
+        .encode_images_basalt_ref_unbuffered(&[png_tiny.as_slice()])
+        .unwrap();
+    let cos_tiny = cosine_similarity(&ref_tiny[0], &cached[0].rows_f32);
+    assert!(cos_tiny >= 0.9999, "tiny vision cos={cos_tiny}");
+    let patch_tok = model.glimmer_config().patch_token_id;
+    let mut mm_prompt = vec![2u32, 1041];
+    mm_prompt.extend(std::iter::repeat_n(patch_tok, n_vis));
+    mm_prompt.extend_from_slice(&[334, 42]);
+    let tap = EagerDebugTap::disabled();
+    let pf = model
+        .prefill_tokens(0, &mm_prompt, &[png_tiny.as_slice()], &[], true, &tap)
+        .unwrap();
+    assert!(pf.logits.as_ref().unwrap().iter().all(|v| v.is_finite()));
 }

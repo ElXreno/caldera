@@ -344,6 +344,11 @@ impl PagedKvAllocator {
         for &h in &pages {
             self.free_page(h)?;
         }
+        for extra in dag.take_overflow_sdsa_pages(hash) {
+            for h in extra {
+                self.free_page(h)?;
+            }
+        }
         self.reclaim_empty_superblocks(arena);
         dag.clear_sdsa_pages(hash);
         self.parked_blocks.insert(hash, meta);
@@ -543,10 +548,17 @@ pub struct ParkedGdpCheckpointMeta {
     pub byte_len: usize,
 }
 
+struct GdpOwnedSpan {
+    sb_count: usize,
+    slots: Vec<u32>,
+}
+
 pub struct GdpCheckpointPool {
     slot_bytes: usize,
     slot_ptrs: Vec<CuDevicePtr>,
     free_slots: Vec<u32>,
+    reusable_slot_ids: Vec<u32>,
+    owned_spans: HashMap<usize, GdpOwnedSpan>,
     active: HashMap<u32, GdpCheckpointMeta>,
     spilled: HashMap<BlockHash, ParkedGdpCheckpointMeta>,
 }
@@ -568,6 +580,8 @@ impl GdpCheckpointPool {
             slot_bytes,
             slot_ptrs,
             free_slots,
+            reusable_slot_ids: Vec::new(),
+            owned_spans: HashMap::new(),
             active: HashMap::new(),
             spilled: HashMap::new(),
         })
@@ -581,6 +595,8 @@ impl GdpCheckpointPool {
             slot_bytes,
             slot_ptrs: Vec::new(),
             free_slots: Vec::new(),
+            reusable_slot_ids: Vec::new(),
+            owned_spans: HashMap::new(),
             active: HashMap::new(),
             spilled: HashMap::new(),
         })
@@ -597,18 +613,45 @@ impl GdpCheckpointPool {
         if self.slot_bytes == 0 || arena.superblock_bytes == 0 {
             return Err(KvError::InvalidSlotSize(self.slot_bytes));
         }
+        let saved_kv_lo = arena.kv_lo;
         let slots_in_sb = arena.superblock_bytes / self.slot_bytes;
         if slots_in_sb >= 1 {
-            let (_, ptr) = arena.alloc_kv_block()?;
-            let start_id = self.slot_ptrs.len();
-            for i in 0..slots_in_sb {
-                self.slot_ptrs
-                    .push(ptr + (i as u64) * (self.slot_bytes as u64));
+            let need_fresh = slots_in_sb.saturating_sub(self.reusable_slot_ids.len());
+            if need_fresh > 0
+                && u32::try_from(
+                    self.slot_ptrs
+                        .len()
+                        .saturating_add(need_fresh)
+                        .saturating_sub(1),
+                )
+                .is_err()
+            {
+                return Err(KvError::OutOfCheckpoints);
             }
-            for i in (0..slots_in_sb).rev() {
-                let slot_id = u32::try_from(start_id + i).map_err(|_| KvError::OutOfCheckpoints)?;
+            let (sb_idx, ptr) = arena.alloc_kv_block()?;
+            let mut span_slots = Vec::with_capacity(slots_in_sb);
+            for i in 0..slots_in_sb {
+                let slot_ptr = ptr + (i as u64) * (self.slot_bytes as u64);
+                let slot_id = if let Some(reused) = self.reusable_slot_ids.pop() {
+                    self.slot_ptrs[reused as usize] = slot_ptr;
+                    reused
+                } else {
+                    let id = self.slot_ptrs.len() as u32;
+                    self.slot_ptrs.push(slot_ptr);
+                    id
+                };
+                span_slots.push(slot_id);
+            }
+            for &slot_id in span_slots.iter().rev() {
                 self.free_slots.push(slot_id);
             }
+            self.owned_spans.insert(
+                sb_idx,
+                GdpOwnedSpan {
+                    sb_count: 1,
+                    slots: span_slots,
+                },
+            );
             return Ok(slots_in_sb);
         }
 
@@ -616,22 +659,76 @@ impl GdpCheckpointPool {
         if arena.free_blocks() < n_sb {
             return Err(KvError::Cuda(CudaError::OutOfArena));
         }
+        if self.reusable_slot_ids.is_empty() && u32::try_from(self.slot_ptrs.len()).is_err() {
+            return Err(KvError::OutOfCheckpoints);
+        }
         let mut prev: Option<(usize, CuDevicePtr)> = None;
         let mut min_ptr = 0u64;
+        let mut min_idx = 0usize;
         for _ in 0..n_sb {
-            let (idx, ptr) = arena.alloc_kv_block()?;
+            let (idx, ptr) = match arena.alloc_kv_block() {
+                Ok(v) => v,
+                Err(e) => {
+                    arena.kv_lo = saved_kv_lo;
+                    return Err(KvError::Cuda(e));
+                }
+            };
             if let Some((prev_idx, prev_ptr)) = prev
                 && (prev_idx != idx + 1 || prev_ptr != ptr + (arena.superblock_bytes as u64))
             {
+                arena.kv_lo = saved_kv_lo;
                 return Err(KvError::ArenaMismatch);
             }
             prev = Some((idx, ptr));
             min_ptr = ptr;
+            min_idx = idx;
         }
-        let slot_id = u32::try_from(self.slot_ptrs.len()).map_err(|_| KvError::OutOfCheckpoints)?;
-        self.slot_ptrs.push(min_ptr);
+        let slot_id = if let Some(reused) = self.reusable_slot_ids.pop() {
+            self.slot_ptrs[reused as usize] = min_ptr;
+            reused
+        } else {
+            let id = self.slot_ptrs.len() as u32;
+            self.slot_ptrs.push(min_ptr);
+            id
+        };
         self.free_slots.push(slot_id);
+        self.owned_spans.insert(
+            min_idx,
+            GdpOwnedSpan {
+                sb_count: n_sb,
+                slots: vec![slot_id],
+            },
+        );
         Ok(1)
+    }
+
+    pub fn reclaim_empty_superblocks(&mut self, arena: &mut TwoSidedSuperblockArena) -> usize {
+        let mut reclaimed = 0usize;
+        while arena.kv_lo < arena.total_blocks {
+            let frontier = arena.kv_lo;
+            let can_reclaim = self
+                .owned_spans
+                .get(&frontier)
+                .is_some_and(|span| span.slots.iter().all(|id| !self.active.contains_key(id)));
+            if !can_reclaim {
+                break;
+            }
+            let span = self.owned_spans.remove(&frontier).expect("checked above");
+            self.free_slots.retain(|id| !span.slots.contains(id));
+            for id in span.slots {
+                if let Some(p) = self.slot_ptrs.get_mut(id as usize) {
+                    *p = 0;
+                }
+                self.reusable_slot_ids.push(id);
+            }
+            arena.kv_lo += span.sb_count;
+            reclaimed += span.sb_count;
+        }
+        reclaimed
+    }
+
+    pub fn owned_superblocks(&self) -> usize {
+        self.owned_spans.values().map(|s| s.sb_count).sum()
     }
 
     pub fn alloc_slot(
@@ -835,7 +932,7 @@ impl GdpCheckpointPool {
     }
 
     pub fn capacity(&self) -> usize {
-        self.slot_ptrs.len()
+        self.active.len() + self.free_slots.len()
     }
 
     pub fn allocated_slots(&self) -> usize {

@@ -381,10 +381,16 @@ struct BellSharedState {
     wave_waiter_sleeping: CachePadded<AtomicU32>,
     coordinator_sleeping: CachePadded<AtomicU32>,
     wake_state: CachePadded<AtomicU32>,
+    active_window_refs: CachePadded<AtomicU32>,
     done_waiter_sleeping: CachePadded<AtomicU32>,
     next_task: CachePadded<AtomicUsize>,
     ready_count: AtomicU32,
     stop: AtomicBool,
+    wave_aborted: AtomicBool,
+    fatal_error: AtomicBool,
+    coordinator_exited: AtomicBool,
+    #[cfg(test)]
+    panic_next_worker_task: AtomicBool,
     expert_sync: [ExpertSync; MAX_BELL_TASKS],
     q8_sync: [Q8Sync; MAX_BELL_TASKS],
     dispatches: AtomicU64,
@@ -450,7 +456,81 @@ fn finish_wave_task(st: &BellSharedState) {
     }
 }
 
-fn run_bell_worker_fused(st: &BellSharedState) {
+fn abort_active_wave(st: &BellSharedState) {
+    st.wave_aborted.store(true, Ordering::SeqCst);
+    st.fatal_error.store(true, Ordering::SeqCst);
+    st.next_task.0.store(usize::MAX / 2, Ordering::SeqCst);
+    for qsync in &st.q8_sync {
+        qsync.ready.0.store(2, Ordering::SeqCst);
+        futex_wake_all(&qsync.ready.0);
+    }
+    for esync in &st.expert_sync {
+        esync.ready.0.store(2, Ordering::SeqCst);
+        futex_wake_all(&esync.ready.0);
+    }
+    st.wave_state.0.fetch_or(WAVE_CLOSED, Ordering::SeqCst);
+    futex_wake_all(&st.wave_state.0);
+}
+
+struct WorkerWaveEnrollGuard<'a> {
+    st: &'a BellSharedState,
+    finished_cleanly: bool,
+}
+
+impl Drop for WorkerWaveEnrollGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished_cleanly {
+            abort_active_wave(self.st);
+        }
+        let prev = self.st.wave_state.0.fetch_sub(1, Ordering::SeqCst);
+        if (prev & !WAVE_CLOSED) == 1
+            && ((prev & WAVE_CLOSED) != 0 || self.st.wave_aborted.load(Ordering::SeqCst))
+        {
+            self.st.wave_state.0.fetch_or(WAVE_CLOSED, Ordering::SeqCst);
+            futex_wake_all(&self.st.wave_state.0);
+        }
+    }
+}
+
+struct CoordinatorExitGuard<'a> {
+    st: &'a BellSharedState,
+}
+
+impl Drop for CoordinatorExitGuard<'_> {
+    fn drop(&mut self) {
+        self.st.coordinator_exited.store(true, Ordering::SeqCst);
+        self.st.stop.store(true, Ordering::SeqCst);
+        self.st.work_epoch.0.fetch_add(1, Ordering::SeqCst);
+        futex_wake_all(&self.st.work_epoch.0);
+        let ctrl = unsafe { self.st.region.ctrl() };
+        let db = ctrl.doorbell.load(Ordering::Acquire);
+        let ds = ctrl.done_seq.load(Ordering::Acquire);
+        if db != ds {
+            ctrl.status.store(BELL_STATUS_ERROR, Ordering::Release);
+            ctrl.done_seq.store(db, Ordering::SeqCst);
+        }
+        futex_wake_all(&ctrl.done_seq);
+    }
+}
+
+fn wait_for_enrolled_workers_exit(st: &BellSharedState) {
+    loop {
+        let cur = st.wave_state.0.load(Ordering::Acquire);
+        if (cur & !WAVE_CLOSED) == 0 && (cur & WAVE_CLOSED) != 0 {
+            break;
+        }
+        wait_until_ne_umwait_futex(
+            &st.wave_state.0,
+            cur,
+            Some(&st.wave_waiter_sleeping.0),
+            st.umwait_budget_us,
+            st.umwait_max_tsc,
+        );
+    }
+}
+
+fn run_bell_worker_fused(st: &BellSharedState, on_coordinator: bool) {
+    let _ = on_coordinator;
     let work_opt = unsafe { &*st.work.get() };
     let Some(work) = work_opt.as_ref() else {
         return;
@@ -462,14 +542,28 @@ fn run_bell_worker_fused(st: &BellSharedState) {
     let q8_total = work.q8_job_total;
     let up_parts = work.up_parts;
     let down_parts = work.down_parts;
-    let up_end = q8_total + n_experts * up_parts;
+    let Some(up_span) = n_experts.checked_mul(up_parts) else {
+        abort_active_wave(st);
+        return;
+    };
+    let Some(up_end) = q8_total.checked_add(up_span) else {
+        abort_active_wave(st);
+        return;
+    };
     let total_tasks = work.total_tasks;
     let n_blocks = work.latent_dim / MXFP4_BLOCK_ELEMS;
 
     loop {
-        let tid = st.next_task.0.fetch_add(1, Ordering::Relaxed);
-        if tid >= total_tasks {
+        if st.wave_aborted.load(Ordering::Acquire) {
             break;
+        }
+        let tid = st.next_task.0.fetch_add(1, Ordering::Relaxed);
+        if tid >= total_tasks || st.wave_aborted.load(Ordering::Acquire) {
+            break;
+        }
+        #[cfg(test)]
+        if !on_coordinator && st.panic_next_worker_task.swap(false, Ordering::SeqCst) {
+            panic!("injected MoeBell worker panic");
         }
         if tid < q8_total {
             let job = &work.q8_jobs[tid];
@@ -506,6 +600,9 @@ fn run_bell_worker_fused(st: &BellSharedState) {
                     let all_finite = if task.q8_m4_slot != usize::MAX {
                         let qsync = &st.q8_sync[task.q8_m4_slot];
                         while qsync.ready.0.load(Ordering::Acquire) == 0 {
+                            if st.wave_aborted.load(Ordering::Acquire) {
+                                break;
+                            }
                             wait_until_ne_umwait_futex(
                                 &qsync.ready.0,
                                 0,
@@ -513,6 +610,10 @@ fn run_bell_worker_fused(st: &BellSharedState) {
                                 st.umwait_budget_us,
                                 st.umwait_max_tsc,
                             );
+                        }
+                        if st.wave_aborted.load(Ordering::Acquire) {
+                            finish_wave_task(st);
+                            break;
                         }
                         qsync.all_finite.0.load(Ordering::Acquire) != 0
                     } else {
@@ -596,6 +697,9 @@ fn run_bell_worker_fused(st: &BellSharedState) {
             }
             let sync = &st.expert_sync[e];
             while sync.ready.0.load(Ordering::Acquire) == 0 {
+                if st.wave_aborted.load(Ordering::Acquire) {
+                    break;
+                }
                 wait_until_ne_umwait_futex(
                     &sync.ready.0,
                     0,
@@ -603,6 +707,10 @@ fn run_bell_worker_fused(st: &BellSharedState) {
                     st.umwait_budget_us,
                     st.umwait_max_tsc,
                 );
+            }
+            if st.wave_aborted.load(Ordering::Acquire) {
+                finish_wave_task(st);
+                break;
             }
             let task = &work.tasks[e];
             if task.use_colmajor {
@@ -658,12 +766,23 @@ fn run_bell_worker_fused(st: &BellSharedState) {
 }
 
 fn dispatch_workers_fused(st: &BellSharedState, n_spawned: usize, total_tasks: usize) {
+    if st.fatal_error.load(Ordering::Acquire) {
+        st.wave_aborted.store(true, Ordering::SeqCst);
+        st.wave_state.0.store(WAVE_CLOSED, Ordering::Release);
+        return;
+    }
+    st.wave_aborted.store(false, Ordering::SeqCst);
     st.next_task.0.store(0, Ordering::Relaxed);
     if n_spawned == 0 || total_tasks == 0 {
         st.wave_tasks_left
             .0
             .store(total_tasks as u32, Ordering::Relaxed);
-        run_bell_worker_fused(st);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_bell_worker_fused(st, true);
+        }));
+        if res.is_err() {
+            abort_active_wave(st);
+        }
         st.wave_state.0.store(WAVE_CLOSED, Ordering::Release);
         return;
     }
@@ -677,20 +796,13 @@ fn dispatch_workers_fused(st: &BellSharedState, n_spawned: usize, total_tasks: u
     if st.workers_sleeping.0.load(Ordering::SeqCst) > 0 {
         futex_wake_all(&st.work_epoch.0);
     }
-    run_bell_worker_fused(st);
-    loop {
-        let cur = st.wave_state.0.load(Ordering::Acquire);
-        if cur == WAVE_CLOSED {
-            break;
-        }
-        wait_until_ne_umwait_futex(
-            &st.wave_state.0,
-            cur,
-            Some(&st.wave_waiter_sleeping.0),
-            st.umwait_budget_us,
-            st.umwait_max_tsc,
-        );
+    let coord_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_bell_worker_fused(st, true);
+    }));
+    if coord_res.is_err() {
+        abort_active_wave(st);
     }
+    wait_for_enrolled_workers_exit(st);
 }
 
 struct CoordinatorScratch {
@@ -915,7 +1027,14 @@ fn execute_wave(
         sync.active_len.0.store(0, Ordering::Relaxed);
     }
 
-    let total_tasks = q8_job_total + n_experts * (up_parts + down_parts);
+    let Some(total_tasks) = up_parts
+        .checked_add(down_parts)
+        .and_then(|p| n_experts.checked_mul(p))
+        .and_then(|ep| q8_job_total.checked_add(ep))
+    else {
+        abort_active_wave(st);
+        return;
+    };
     let tasks_moved = std::mem::take(&mut scratch.active_tasks);
     let q8_jobs_moved = std::mem::take(&mut scratch.q8_jobs);
     let q8_blk_moved = std::mem::take(&mut scratch.q8_blk_ptrs);
@@ -977,6 +1096,7 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
     if st.ready_count.fetch_add(1, Ordering::AcqRel) + 1 == n_total_threads as u32 {
         futex_wake_all(&st.ready_count);
     }
+    let _exit_guard = CoordinatorExitGuard { st };
 
     loop {
         let outcome = {
@@ -989,6 +1109,7 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
                 st.umwait_budget_us,
                 st.umwait_max_tsc,
                 &st.wake_state.0,
+                &st.active_window_refs.0,
                 ACTIVE_WINDOW_FUTEX_TIMEOUT_NS,
             )
         };
@@ -1013,59 +1134,224 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
         let seq = ctrl.doorbell.load(Ordering::Acquire);
         seen_seq = seq;
 
-        if n_spawned > 0 && ctrl.num_tasks > 0 && st.workers_sleeping.0.load(Ordering::SeqCst) > 0 {
-            futex_wake_all(&st.work_epoch.0);
-        }
+        let dispatch_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let ctrl = unsafe { st.region.ctrl_mut() };
+            let t_dispatch = std::time::Instant::now();
+            let host_batch = st.host_tasks.lock().ok().and_then(|mut g| g.take());
+            let layer = ctrl.layer;
+            let latent_dim = ctrl.latent_dim as usize;
+            let hidden_dim = ctrl.hidden_dim as usize;
+            let clamp = ctrl.clamp;
+            let payload_elems = st.region.payload_elems();
 
-        let t_dispatch = std::time::Instant::now();
-        let host_batch = st.host_tasks.lock().ok().and_then(|mut g| g.take());
-        let layer = ctrl.layer;
-        let latent_dim = ctrl.latent_dim as usize;
-        let hidden_dim = ctrl.hidden_dim as usize;
-        let clamp = ctrl.clamp;
-        let payload_elems = st.region.payload_elems();
-
-        if latent_dim == 0
-            || hidden_dim == 0
-            || !latent_dim.is_multiple_of(MXFP4_BLOCK_ELEMS)
-            || !hidden_dim.is_multiple_of(MXFP4_BLOCK_ELEMS)
-        {
-            if host_batch.is_none() {
-                let num_tasks = (ctrl.num_tasks as usize).min(MAX_BELL_TASKS);
-                for t in &mut ctrl.tasks[..num_tasks] {
-                    t.status = BELL_STATUS_ERROR;
+            let dims_opt = if latent_dim == 0
+                || hidden_dim == 0
+                || !latent_dim.is_multiple_of(MXFP4_BLOCK_ELEMS)
+                || !hidden_dim.is_multiple_of(MXFP4_BLOCK_ELEMS)
+            {
+                None
+            } else {
+                let up_row_bytes = (latent_dim / MXFP4_BLOCK_ELEMS).checked_mul(MXFP4_BLOCK_BYTES);
+                let down_row_bytes =
+                    (hidden_dim / MXFP4_BLOCK_ELEMS).checked_mul(MXFP4_BLOCK_BYTES);
+                let up_bytes = up_row_bytes.and_then(|r| hidden_dim.checked_mul(r));
+                let down_bytes = down_row_bytes.and_then(|r| latent_dim.checked_mul(r));
+                match (up_row_bytes, down_row_bytes, up_bytes, down_bytes) {
+                    (Some(ur), Some(dr), Some(ub), Some(db)) => {
+                        ub.checked_add(db).map(|nb| (ur, dr, ub, nb))
+                    }
+                    _ => None,
                 }
-            }
-            ctrl.executed_cpu_count.store(0, Ordering::Release);
-            ctrl.bypassed_gpu_count.store(0, Ordering::Release);
-            ctrl.disk_fallback_count.store(0, Ordering::Release);
-            ctrl.status.store(BELL_STATUS_ERROR, Ordering::Release);
-            ctrl.done_seq.store(seq, Ordering::SeqCst);
-            if st.done_waiter_sleeping.0.load(Ordering::SeqCst) > 0 {
-                futex_wake_all(&ctrl.done_seq);
-            }
-            continue;
-        }
+            };
 
-        let up_row_bytes = (latent_dim / MXFP4_BLOCK_ELEMS) * MXFP4_BLOCK_BYTES;
-        let down_row_bytes = (hidden_dim / MXFP4_BLOCK_ELEMS) * MXFP4_BLOCK_BYTES;
-        let up_bytes = hidden_dim * up_row_bytes;
-        let down_bytes = latent_dim * down_row_bytes;
-        let need_blob_bytes = up_bytes + down_bytes;
-        let n_groups = hidden_dim / 32;
-        let bell_colmajor = st.down_colmajor.load(Ordering::Acquire);
-        let colmajor_fits = mxfp4_sparse_down_fits(latent_dim, hidden_dim);
+            let Some((up_row_bytes, down_row_bytes, up_bytes, need_blob_bytes)) = dims_opt else {
+                if host_batch.is_none() {
+                    let num_tasks = (ctrl.num_tasks as usize).min(MAX_BELL_TASKS);
+                    for t in &mut ctrl.tasks[..num_tasks] {
+                        t.status = BELL_STATUS_ERROR;
+                    }
+                }
+                ctrl.executed_cpu_count.store(0, Ordering::Release);
+                ctrl.bypassed_gpu_count.store(0, Ordering::Release);
+                ctrl.disk_fallback_count.store(0, Ordering::Release);
+                ctrl.status.store(BELL_STATUS_ERROR, Ordering::Release);
+                ctrl.done_seq.store(seq, Ordering::SeqCst);
+                if st.done_waiter_sleeping.0.load(Ordering::SeqCst) > 0 {
+                    futex_wake_all(&ctrl.done_seq);
+                }
+                return;
+            };
 
-        let mut total_executed_cpu = 0u32;
-        let mut bypassed_gpu = 0u32;
-        let mut disk_fallbacks = 0u32;
-        let mut any_error = false;
-        let mut acquire_ns = 0u64;
-        let mut pack_ns = 0u64;
-        let mut phase1_ns = 0u64;
+            let n_groups = hidden_dim / 32;
+            let bell_colmajor = st.down_colmajor.load(Ordering::Acquire);
+            let colmajor_fits = mxfp4_sparse_down_fits(latent_dim, hidden_dim);
 
-        if let Some(tasks_vec) = host_batch {
-            for wave in tasks_vec.chunks(MAX_BELL_TASKS) {
+            let mut total_executed_cpu = 0u32;
+            let mut bypassed_gpu = 0u32;
+            let mut disk_fallbacks = 0u32;
+            let mut any_error = st.fatal_error.load(Ordering::Acquire);
+            let mut acquire_ns = 0u64;
+            let mut pack_ns = 0u64;
+            let mut phase1_ns = 0u64;
+
+            if let Some(tasks_vec) = host_batch {
+                for wave in tasks_vec.chunks(MAX_BELL_TASKS) {
+                    if any_error {
+                        break;
+                    }
+                    let t_w_acq = std::time::Instant::now();
+                    chunk_ids_scratch.clear();
+                    scratch.active_tasks.clear();
+                    let pin_guard = ChunkPinGuard {
+                        source: st.source.as_ref(),
+                        chunk_ids: &mut chunk_ids_scratch,
+                    };
+                    for (idx, task) in wave.iter().enumerate() {
+                        let bc = task.batch_count as usize;
+                        if bc == 0 {
+                            continue;
+                        }
+                        let Some(batch_elems) = bc.checked_mul(latent_dim) else {
+                            any_error = true;
+                            continue;
+                        };
+                        let Some(lat_end) =
+                            (task.lat_offset_elems as usize).checked_add(batch_elems)
+                        else {
+                            any_error = true;
+                            continue;
+                        };
+                        let Some(out_end) =
+                            (task.out_offset_elems as usize).checked_add(batch_elems)
+                        else {
+                            any_error = true;
+                            continue;
+                        };
+                        let Some(need_hidden) = bc.checked_mul(hidden_dim) else {
+                            any_error = true;
+                            continue;
+                        };
+                        if lat_end > payload_elems || out_end > payload_elems {
+                            any_error = true;
+                            continue;
+                        }
+                        let acquired = st.source.acquire_expert(
+                            layer,
+                            task.expert_id,
+                            &mut scratch.fallback_bufs[idx],
+                        );
+                        let blob_ptr = match acquired {
+                            Ok(ExpertWeights::PinnedChunk { bytes, chunk_id }) => {
+                                pin_guard.chunk_ids.push(chunk_id);
+                                if bytes.len() < need_blob_bytes {
+                                    any_error = true;
+                                    continue;
+                                }
+                                bytes.as_ptr()
+                            }
+                            Ok(ExpertWeights::DiskFallback { len }) => {
+                                disk_fallbacks += 1;
+                                if len < need_blob_bytes
+                                    || scratch.fallback_bufs[idx].len() < need_blob_bytes
+                                {
+                                    any_error = true;
+                                    continue;
+                                }
+                                scratch.fallback_bufs[idx].as_ptr()
+                            }
+                            Err(_) => {
+                                any_error = true;
+                                continue;
+                            }
+                        };
+                        if scratch.hidden_bufs[idx].len() < need_hidden {
+                            scratch.hidden_bufs[idx].resize(need_hidden, 0.0);
+                        }
+                        let use_colmajor = colmajor_fits
+                            && (bell_colmajor || (task.flags & BELL_FLAG_DOWN_COLMAJOR) != 0);
+                        if use_colmajor {
+                            if scratch.group_masks_bufs[idx].len() < n_groups {
+                                scratch.group_masks_bufs[idx].resize(n_groups, 0);
+                            }
+                            if scratch.active_cgs_bufs[idx].len() < n_groups {
+                                scratch.active_cgs_bufs[idx].resize(n_groups, 0);
+                            }
+                            if scratch.active_masks_bufs[idx].len() < n_groups {
+                                scratch.active_masks_bufs[idx].resize(n_groups, 0);
+                            }
+                        }
+                        let payload_f32 = st.region.payload_ptr as *mut f32;
+                        let lat_ptr = unsafe {
+                            payload_f32.add(task.lat_offset_elems as usize) as *const f32
+                        };
+                        let out_ptr = unsafe { payload_f32.add(task.out_offset_elems as usize) };
+                        scratch.active_tasks.push(ActiveBellTask {
+                            task_idx: idx,
+                            batch_count: bc,
+                            up_ptr: blob_ptr,
+                            down_ptr: unsafe { blob_ptr.add(up_bytes) },
+                            lat_ptr,
+                            out_ptr,
+                            hidden_ptr: scratch.hidden_bufs[idx].as_mut_ptr(),
+                            group_masks_ptr: scratch.group_masks_bufs[idx].as_mut_ptr(),
+                            active_cgs_ptr: scratch.active_cgs_bufs[idx].as_mut_ptr(),
+                            active_masks_ptr: scratch.active_masks_bufs[idx].as_mut_ptr(),
+                            q8_m4_ptr: std::ptr::null(),
+                            q8_offset: 0,
+                            q8_m4_slot: usize::MAX,
+                            all_finite: true,
+                            use_colmajor,
+                            weight: task.weight,
+                        });
+                    }
+                    acquire_ns += t_w_acq.elapsed().as_nanos() as u64;
+                    let wave_exec = scratch.active_tasks.len() as u32;
+                    if wave_exec > 0 {
+                        execute_wave(
+                            st,
+                            n_spawned,
+                            n_total_threads,
+                            latent_dim,
+                            hidden_dim,
+                            up_row_bytes,
+                            down_row_bytes,
+                            clamp,
+                            &mut scratch,
+                            &mut pack_ns,
+                            &mut phase1_ns,
+                        );
+                        if st.wave_aborted.load(Ordering::Acquire)
+                            || st.fatal_error.load(Ordering::Acquire)
+                        {
+                            any_error = true;
+                        } else {
+                            total_executed_cpu += wave_exec;
+                        }
+                        scratch.active_tasks.clear();
+                    }
+                    drop(pin_guard);
+                }
+            } else {
+                let num_tasks = (ctrl.num_tasks as usize).min(MAX_BELL_TASKS);
+                let mut eid_counts = [(0u32, 0u32); MAX_BELL_TASKS];
+                let mut eid_unique = 0usize;
+                for t in &ctrl.tasks[..num_tasks] {
+                    if (t.flags & BELL_FLAG_SHARED_EXPERT) == 0 && t.batch_count > 0 {
+                        let mut found = false;
+                        for pair in &mut eid_counts[..eid_unique] {
+                            if pair.0 == t.expert_id {
+                                pair.1 = pair.1.saturating_add(t.batch_count);
+                                found = true;
+                                break;
+                            }
+                        }
+                        if !found && eid_unique < MAX_BELL_TASKS {
+                            eid_counts[eid_unique] = (t.expert_id, t.batch_count);
+                            eid_unique += 1;
+                        }
+                    }
+                }
+
                 let t_w_acq = std::time::Instant::now();
                 chunk_ids_scratch.clear();
                 scratch.active_tasks.clear();
@@ -1073,17 +1359,60 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
                     source: st.source.as_ref(),
                     chunk_ids: &mut chunk_ids_scratch,
                 };
-                for (idx, task) in wave.iter().enumerate() {
-                    let bc = task.batch_count as usize;
-                    if bc == 0 {
+
+                for idx in 0..num_tasks {
+                    let task = &mut ctrl.tasks[idx];
+                    if any_error && st.fatal_error.load(Ordering::Acquire) {
+                        task.status = BELL_STATUS_ERROR;
                         continue;
                     }
-                    let lat_end = (task.lat_offset_elems as usize).saturating_add(bc * latent_dim);
-                    let out_end = (task.out_offset_elems as usize).saturating_add(bc * latent_dim);
+                    let mut total_be = 0u32;
+                    for &(eid, cnt) in &eid_counts[..eid_unique] {
+                        if eid == task.expert_id {
+                            total_be = cnt;
+                            break;
+                        }
+                    }
+                    let is_shared = (task.flags & BELL_FLAG_SHARED_EXPERT) != 0;
+                    let allow_multi = (task.flags & BELL_FLAG_ALLOW_MULTI_BATCH) != 0;
+                    if is_shared
+                        || task.batch_count == 0
+                        || (!allow_multi && (task.batch_count != 1 || total_be >= 2))
+                    {
+                        task.status = BELL_STATUS_BYPASSED_GPU;
+                        bypassed_gpu += 1;
+                        continue;
+                    }
+
+                    let bc = task.batch_count as usize;
+                    let Some(batch_elems) = bc.checked_mul(latent_dim) else {
+                        task.status = BELL_STATUS_ERROR;
+                        any_error = true;
+                        continue;
+                    };
+                    let Some(lat_end) = (task.lat_offset_elems as usize).checked_add(batch_elems)
+                    else {
+                        task.status = BELL_STATUS_ERROR;
+                        any_error = true;
+                        continue;
+                    };
+                    let Some(out_end) = (task.out_offset_elems as usize).checked_add(batch_elems)
+                    else {
+                        task.status = BELL_STATUS_ERROR;
+                        any_error = true;
+                        continue;
+                    };
+                    let Some(need_hidden) = bc.checked_mul(hidden_dim) else {
+                        task.status = BELL_STATUS_ERROR;
+                        any_error = true;
+                        continue;
+                    };
                     if lat_end > payload_elems || out_end > payload_elems {
+                        task.status = BELL_STATUS_ERROR;
                         any_error = true;
                         continue;
                     }
+
                     let acquired = st.source.acquire_expert(
                         layer,
                         task.expert_id,
@@ -1093,6 +1422,7 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
                         Ok(ExpertWeights::PinnedChunk { bytes, chunk_id }) => {
                             pin_guard.chunk_ids.push(chunk_id);
                             if bytes.len() < need_blob_bytes {
+                                task.status = BELL_STATUS_ERROR;
                                 any_error = true;
                                 continue;
                             }
@@ -1103,17 +1433,19 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
                             if len < need_blob_bytes
                                 || scratch.fallback_bufs[idx].len() < need_blob_bytes
                             {
+                                task.status = BELL_STATUS_ERROR;
                                 any_error = true;
                                 continue;
                             }
                             scratch.fallback_bufs[idx].as_ptr()
                         }
                         Err(_) => {
+                            task.status = BELL_STATUS_ERROR;
                             any_error = true;
                             continue;
                         }
                     };
-                    let need_hidden = bc * hidden_dim;
+
                     if scratch.hidden_bufs[idx].len() < need_hidden {
                         scratch.hidden_bufs[idx].resize(need_hidden, 0.0);
                     }
@@ -1153,10 +1485,10 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
                         weight: task.weight,
                     });
                 }
-                acquire_ns += t_w_acq.elapsed().as_nanos() as u64;
-                let wave_exec = scratch.active_tasks.len() as u32;
-                total_executed_cpu += wave_exec;
-                if wave_exec > 0 {
+                acquire_ns = t_w_acq.elapsed().as_nanos() as u64;
+
+                let candidate_exec = scratch.active_tasks.len() as u32;
+                if !scratch.active_tasks.is_empty() {
                     execute_wave(
                         st,
                         n_spawned,
@@ -1170,201 +1502,83 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
                         &mut pack_ns,
                         &mut phase1_ns,
                     );
+                    if st.wave_aborted.load(Ordering::Acquire)
+                        || st.fatal_error.load(Ordering::Acquire)
+                    {
+                        any_error = true;
+                        for t in &scratch.active_tasks {
+                            ctrl.tasks[t.task_idx].status = BELL_STATUS_ERROR;
+                        }
+                    } else {
+                        total_executed_cpu = candidate_exec;
+                        for t in &scratch.active_tasks {
+                            ctrl.tasks[t.task_idx].status = BELL_STATUS_EXECUTED_CPU;
+                        }
+                    }
                     scratch.active_tasks.clear();
                 }
                 drop(pin_guard);
             }
-        } else {
-            let num_tasks = (ctrl.num_tasks as usize).min(MAX_BELL_TASKS);
-            let mut eid_counts = [(0u32, 0u32); MAX_BELL_TASKS];
-            let mut eid_unique = 0usize;
-            for t in &ctrl.tasks[..num_tasks] {
-                if (t.flags & BELL_FLAG_SHARED_EXPERT) == 0 && t.batch_count > 0 {
-                    let mut found = false;
-                    for pair in &mut eid_counts[..eid_unique] {
-                        if pair.0 == t.expert_id {
-                            pair.1 += t.batch_count;
-                            found = true;
-                            break;
-                        }
-                    }
-                    if !found && eid_unique < MAX_BELL_TASKS {
-                        eid_counts[eid_unique] = (t.expert_id, t.batch_count);
-                        eid_unique += 1;
-                    }
-                }
+
+            let executed_cpu = total_executed_cpu;
+            if executed_cpu > 0 {
+                let total_ns = t_dispatch.elapsed().as_nanos() as u64;
+                let bytes = (executed_cpu as u64).saturating_mul(need_blob_bytes as u64);
+                st.timing_dispatches.fetch_add(1, Ordering::Relaxed);
+                st.timing_tasks
+                    .fetch_add(executed_cpu as u64, Ordering::Relaxed);
+                st.timing_bytes.fetch_add(bytes, Ordering::Relaxed);
+                st.timing_busy_ns.fetch_add(total_ns, Ordering::Relaxed);
+                st.timing_acquire_ns
+                    .fetch_add(acquire_ns, Ordering::Relaxed);
+                st.timing_pack_ns.fetch_add(pack_ns, Ordering::Relaxed);
+                st.timing_phase1_ns.fetch_add(phase1_ns, Ordering::Relaxed);
             }
 
-            let t_w_acq = std::time::Instant::now();
-            chunk_ids_scratch.clear();
-            scratch.active_tasks.clear();
-            let pin_guard = ChunkPinGuard {
-                source: st.source.as_ref(),
-                chunk_ids: &mut chunk_ids_scratch,
-            };
-
-            for idx in 0..num_tasks {
-                let task = &mut ctrl.tasks[idx];
-                let mut total_be = 0u32;
-                for &(eid, cnt) in &eid_counts[..eid_unique] {
-                    if eid == task.expert_id {
-                        total_be = cnt;
-                        break;
-                    }
-                }
-                let is_shared = (task.flags & BELL_FLAG_SHARED_EXPERT) != 0;
-                let allow_multi = (task.flags & BELL_FLAG_ALLOW_MULTI_BATCH) != 0;
-                if is_shared
-                    || task.batch_count == 0
-                    || (!allow_multi && (task.batch_count != 1 || total_be >= 2))
-                {
-                    task.status = BELL_STATUS_BYPASSED_GPU;
-                    bypassed_gpu += 1;
-                    continue;
-                }
-
-                let bc = task.batch_count as usize;
-                let lat_end = (task.lat_offset_elems as usize).saturating_add(bc * latent_dim);
-                let out_end = (task.out_offset_elems as usize).saturating_add(bc * latent_dim);
-                if lat_end > payload_elems || out_end > payload_elems {
-                    task.status = BELL_STATUS_ERROR;
-                    any_error = true;
-                    continue;
-                }
-
-                let acquired = st.source.acquire_expert(
-                    layer,
-                    task.expert_id,
-                    &mut scratch.fallback_bufs[idx],
-                );
-                let blob_ptr = match acquired {
-                    Ok(ExpertWeights::PinnedChunk { bytes, chunk_id }) => {
-                        pin_guard.chunk_ids.push(chunk_id);
-                        if bytes.len() < need_blob_bytes {
-                            task.status = BELL_STATUS_ERROR;
-                            any_error = true;
-                            continue;
-                        }
-                        bytes.as_ptr()
-                    }
-                    Ok(ExpertWeights::DiskFallback { len }) => {
-                        disk_fallbacks += 1;
-                        if len < need_blob_bytes
-                            || scratch.fallback_bufs[idx].len() < need_blob_bytes
-                        {
-                            task.status = BELL_STATUS_ERROR;
-                            any_error = true;
-                            continue;
-                        }
-                        scratch.fallback_bufs[idx].as_ptr()
-                    }
-                    Err(_) => {
-                        task.status = BELL_STATUS_ERROR;
-                        any_error = true;
-                        continue;
-                    }
-                };
-
-                let need_hidden = bc * hidden_dim;
-                if scratch.hidden_bufs[idx].len() < need_hidden {
-                    scratch.hidden_bufs[idx].resize(need_hidden, 0.0);
-                }
-                let use_colmajor =
-                    colmajor_fits && (bell_colmajor || (task.flags & BELL_FLAG_DOWN_COLMAJOR) != 0);
-                if use_colmajor {
-                    if scratch.group_masks_bufs[idx].len() < n_groups {
-                        scratch.group_masks_bufs[idx].resize(n_groups, 0);
-                    }
-                    if scratch.active_cgs_bufs[idx].len() < n_groups {
-                        scratch.active_cgs_bufs[idx].resize(n_groups, 0);
-                    }
-                    if scratch.active_masks_bufs[idx].len() < n_groups {
-                        scratch.active_masks_bufs[idx].resize(n_groups, 0);
-                    }
-                }
-                let payload_f32 = st.region.payload_ptr as *mut f32;
-                let lat_ptr =
-                    unsafe { payload_f32.add(task.lat_offset_elems as usize) as *const f32 };
-                let out_ptr = unsafe { payload_f32.add(task.out_offset_elems as usize) };
-                scratch.active_tasks.push(ActiveBellTask {
-                    task_idx: idx,
-                    batch_count: bc,
-                    up_ptr: blob_ptr,
-                    down_ptr: unsafe { blob_ptr.add(up_bytes) },
-                    lat_ptr,
-                    out_ptr,
-                    hidden_ptr: scratch.hidden_bufs[idx].as_mut_ptr(),
-                    group_masks_ptr: scratch.group_masks_bufs[idx].as_mut_ptr(),
-                    active_cgs_ptr: scratch.active_cgs_bufs[idx].as_mut_ptr(),
-                    active_masks_ptr: scratch.active_masks_bufs[idx].as_mut_ptr(),
-                    q8_m4_ptr: std::ptr::null(),
-                    q8_offset: 0,
-                    q8_m4_slot: usize::MAX,
-                    all_finite: true,
-                    use_colmajor,
-                    weight: task.weight,
-                });
-            }
-            acquire_ns = t_w_acq.elapsed().as_nanos() as u64;
-
-            total_executed_cpu = scratch.active_tasks.len() as u32;
-            if !scratch.active_tasks.is_empty() {
-                execute_wave(
-                    st,
-                    n_spawned,
-                    n_total_threads,
-                    latent_dim,
-                    hidden_dim,
-                    up_row_bytes,
-                    down_row_bytes,
-                    clamp,
-                    &mut scratch,
-                    &mut pack_ns,
-                    &mut phase1_ns,
-                );
-                for t in &scratch.active_tasks {
-                    ctrl.tasks[t.task_idx].status = BELL_STATUS_EXECUTED_CPU;
-                }
-                scratch.active_tasks.clear();
-            }
-            drop(pin_guard);
-        }
-
-        let executed_cpu = total_executed_cpu;
-        if executed_cpu > 0 {
-            let total_ns = t_dispatch.elapsed().as_nanos() as u64;
-            let bytes = (executed_cpu as u64) * (need_blob_bytes as u64);
-            st.timing_dispatches.fetch_add(1, Ordering::Relaxed);
-            st.timing_tasks
+            ctrl.executed_cpu_count
+                .store(executed_cpu, Ordering::Release);
+            ctrl.bypassed_gpu_count
+                .store(bypassed_gpu, Ordering::Release);
+            ctrl.disk_fallback_count
+                .store(disk_fallbacks, Ordering::Release);
+            ctrl.status.store(
+                if any_error { BELL_STATUS_ERROR } else { 0 },
+                Ordering::Release,
+            );
+            st.dispatches.fetch_add(1, Ordering::Relaxed);
+            st.executed_cpu_tasks
                 .fetch_add(executed_cpu as u64, Ordering::Relaxed);
-            st.timing_bytes.fetch_add(bytes, Ordering::Relaxed);
-            st.timing_busy_ns.fetch_add(total_ns, Ordering::Relaxed);
-            st.timing_acquire_ns
-                .fetch_add(acquire_ns, Ordering::Relaxed);
-            st.timing_pack_ns.fetch_add(pack_ns, Ordering::Relaxed);
-            st.timing_phase1_ns.fetch_add(phase1_ns, Ordering::Relaxed);
-        }
+            st.bypassed_gpu_tasks
+                .fetch_add(bypassed_gpu as u64, Ordering::Relaxed);
+            st.disk_fallbacks
+                .fetch_add(disk_fallbacks as u64, Ordering::Relaxed);
 
-        ctrl.executed_cpu_count
-            .store(executed_cpu, Ordering::Release);
-        ctrl.bypassed_gpu_count
-            .store(bypassed_gpu, Ordering::Release);
-        ctrl.disk_fallback_count
-            .store(disk_fallbacks, Ordering::Release);
-        ctrl.status.store(
-            if any_error { BELL_STATUS_ERROR } else { 0 },
-            Ordering::Release,
-        );
-        st.dispatches.fetch_add(1, Ordering::Relaxed);
-        st.executed_cpu_tasks
-            .fetch_add(executed_cpu as u64, Ordering::Relaxed);
-        st.bypassed_gpu_tasks
-            .fetch_add(bypassed_gpu as u64, Ordering::Relaxed);
-        st.disk_fallbacks
-            .fetch_add(disk_fallbacks as u64, Ordering::Relaxed);
+            ctrl.done_seq.store(seq, Ordering::SeqCst);
+            if st.done_waiter_sleeping.0.load(Ordering::SeqCst) > 0 {
+                futex_wake_all(&ctrl.done_seq);
+            }
+        }));
 
-        ctrl.done_seq.store(seq, Ordering::SeqCst);
-        if st.done_waiter_sleeping.0.load(Ordering::SeqCst) > 0 {
+        if dispatch_res.is_err() {
+            abort_active_wave(st);
+            wait_for_enrolled_workers_exit(st);
+            unsafe {
+                let _ = (*st.work.get()).take();
+            }
+            let ctrl = unsafe { st.region.ctrl_mut() };
+            let num_tasks = (ctrl.num_tasks as usize).min(MAX_BELL_TASKS);
+            for t in &mut ctrl.tasks[..num_tasks] {
+                t.status = BELL_STATUS_ERROR;
+            }
+            ctrl.executed_cpu_count.store(0, Ordering::Release);
+            ctrl.status.store(BELL_STATUS_ERROR, Ordering::Release);
+            let prev_done = ctrl.done_seq.load(Ordering::Acquire);
+            let next_done = if seq != prev_done {
+                seq
+            } else {
+                prev_done.wrapping_add(1)
+            };
+            ctrl.done_seq.store(next_done, Ordering::SeqCst);
             futex_wake_all(&ctrl.done_seq);
         }
     }
@@ -1411,7 +1625,15 @@ impl MoeBell {
             ctrl.disk_fallback_count.store(0, Ordering::SeqCst);
         }
 
-        let worker_cores = if cores.is_empty() { vec![0] } else { cores };
+        let worker_cores = if cores.is_empty() {
+            caldera_hal::allowed_cpu_set()
+                .first()
+                .copied()
+                .map(|c| vec![c])
+                .unwrap_or_else(|| vec![0])
+        } else {
+            cores
+        };
         let n_workers = worker_cores.len();
         let mut worker_tids = Vec::with_capacity(n_workers);
         for _ in 0..n_workers {
@@ -1431,10 +1653,16 @@ impl MoeBell {
             wave_waiter_sleeping: CachePadded(AtomicU32::new(0)),
             coordinator_sleeping: CachePadded(AtomicU32::new(0)),
             wake_state: CachePadded(AtomicU32::new(0)),
+            active_window_refs: CachePadded(AtomicU32::new(0)),
             done_waiter_sleeping: CachePadded(AtomicU32::new(0)),
             next_task: CachePadded(AtomicUsize::new(0)),
             ready_count: AtomicU32::new(0),
             stop: AtomicBool::new(false),
+            wave_aborted: AtomicBool::new(false),
+            fatal_error: AtomicBool::new(false),
+            coordinator_exited: AtomicBool::new(false),
+            #[cfg(test)]
+            panic_next_worker_task: AtomicBool::new(false),
             expert_sync: [const { ExpertSync::new() }; MAX_BELL_TASKS],
             q8_sync: [const { Q8Sync::new() }; MAX_BELL_TASKS],
             dispatches: AtomicU64::new(0),
@@ -1469,55 +1697,59 @@ impl MoeBell {
                     futex_wake_all(&st.ready_count);
                 }
                 let mut seen = 0u32;
-                loop {
-                    let outcome = wait_until_ne_umwait_futex(
-                        &st.work_epoch.0,
-                        seen,
-                        Some(&st.workers_sleeping.0),
-                        st.umwait_budget_us,
-                        st.umwait_max_tsc,
-                    );
-                    match outcome {
-                        WaitOutcome::Umwait => {
-                            st.umwait_wakes.fetch_add(1, Ordering::Relaxed);
-                        }
-                        WaitOutcome::Futex => {
-                            st.futex_sleeps.fetch_add(1, Ordering::Relaxed);
-                        }
-                        WaitOutcome::Immediate => {}
-                    }
-                    if st.stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    seen = st.work_epoch.0.load(Ordering::Acquire);
-                    let mut enrolled = false;
-                    let mut cur = st.wave_state.0.load(Ordering::Acquire);
+                let loop_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     loop {
-                        if (cur & WAVE_CLOSED) != 0 {
+                        let outcome = wait_until_ne_umwait_futex(
+                            &st.work_epoch.0,
+                            seen,
+                            Some(&st.workers_sleeping.0),
+                            st.umwait_budget_us,
+                            st.umwait_max_tsc,
+                        );
+                        match outcome {
+                            WaitOutcome::Umwait => {
+                                st.umwait_wakes.fetch_add(1, Ordering::Relaxed);
+                            }
+                            WaitOutcome::Futex => {
+                                st.futex_sleeps.fetch_add(1, Ordering::Relaxed);
+                            }
+                            WaitOutcome::Immediate => {}
+                        }
+                        if st.stop.load(Ordering::Acquire) {
                             break;
                         }
-                        match st.wave_state.0.compare_exchange_weak(
-                            cur,
-                            cur + 1,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        ) {
-                            Ok(_) => {
-                                enrolled = true;
+                        seen = st.work_epoch.0.load(Ordering::Acquire);
+                        let mut enrolled = false;
+                        let mut cur = st.wave_state.0.load(Ordering::Acquire);
+                        loop {
+                            if (cur & WAVE_CLOSED) != 0 {
                                 break;
                             }
-                            Err(next) => cur = next,
+                            match st.wave_state.0.compare_exchange_weak(
+                                cur,
+                                cur + 1,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            ) {
+                                Ok(_) => {
+                                    enrolled = true;
+                                    break;
+                                }
+                                Err(next) => cur = next,
+                            }
+                        }
+                        if enrolled {
+                            let mut wave_guard = WorkerWaveEnrollGuard {
+                                st: &st,
+                                finished_cleanly: false,
+                            };
+                            run_bell_worker_fused(&st, false);
+                            wave_guard.finished_cleanly = true;
                         }
                     }
-                    if enrolled {
-                        run_bell_worker_fused(&st);
-                        let prev = st.wave_state.0.fetch_sub(1, Ordering::SeqCst);
-                        if prev == (WAVE_CLOSED | 1)
-                            && st.wave_waiter_sleeping.0.load(Ordering::SeqCst) > 0
-                        {
-                            futex_wake_all(&st.wave_state.0);
-                        }
-                    }
+                }));
+                if loop_res.is_err() {
+                    abort_active_wave(&st);
                 }
             }));
         }
@@ -1525,7 +1757,9 @@ impl MoeBell {
         let coord_core = worker_cores.first().copied();
         let coord_st = Arc::clone(&state);
         let coordinator = thread::spawn(move || {
-            run_coordinator_loop(&coord_st, coord_core, n_spawned);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_coordinator_loop(&coord_st, coord_core, n_spawned);
+            }));
         });
 
         let expected_ready = n_workers as u32;
@@ -1588,7 +1822,7 @@ impl MoeBell {
     }
 
     pub fn wake_if_sleeping(&self) {
-        self.state.wake_state.0.fetch_add(2, Ordering::SeqCst);
+        self.state.wake_state.0.fetch_add(1, Ordering::SeqCst);
         if self.state.coordinator_sleeping.0.load(Ordering::SeqCst) > 0 {
             futex_wake_all(&self.state.wake_state.0);
             let ctrl = unsafe { self.state.region.ctrl() };
@@ -1596,24 +1830,30 @@ impl MoeBell {
         }
     }
 
+    pub fn active_window_ref_count(&self) -> u32 {
+        self.state.active_window_refs.0.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_worker_panic_once(&self) {
+        self.state
+            .panic_next_worker_task
+            .store(true, Ordering::SeqCst);
+    }
+
     pub fn enter_active_window(&self) -> ActiveWindowGuard {
-        let mut cur = self.state.wake_state.0.load(Ordering::Acquire);
-        loop {
-            let next = cur.wrapping_add(2) | 1;
-            match self.state.wake_state.0.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::SeqCst,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(v) => cur = v,
+        let prev = self
+            .state
+            .active_window_refs
+            .0
+            .fetch_add(1, Ordering::SeqCst);
+        if prev == 0 {
+            self.state.wake_state.0.fetch_add(1, Ordering::SeqCst);
+            if self.state.coordinator_sleeping.0.load(Ordering::SeqCst) > 0 {
+                futex_wake_all(&self.state.wake_state.0);
+                let ctrl = unsafe { self.state.region.ctrl() };
+                futex_wake_all(&ctrl.doorbell);
             }
-        }
-        if self.state.coordinator_sleeping.0.load(Ordering::SeqCst) > 0 {
-            futex_wake_all(&self.state.wake_state.0);
-            let ctrl = unsafe { self.state.region.ctrl() };
-            futex_wake_all(&ctrl.doorbell);
         }
         ActiveWindowGuard {
             state: Arc::clone(&self.state),
@@ -1621,7 +1861,7 @@ impl MoeBell {
     }
 
     pub fn pre_wake(&self) {
-        self.state.wake_state.0.fetch_add(2, Ordering::SeqCst);
+        self.state.wake_state.0.fetch_add(1, Ordering::SeqCst);
         if self.state.coordinator_sleeping.0.load(Ordering::SeqCst) > 0 {
             futex_wake_all(&self.state.wake_state.0);
             let ctrl = unsafe { self.state.region.ctrl() };
@@ -1635,7 +1875,7 @@ impl MoeBell {
     pub fn ring(&self, seq: u32) {
         let ctrl = unsafe { self.state.region.ctrl() };
         ctrl.doorbell.store(seq, Ordering::SeqCst);
-        self.state.wake_state.0.fetch_add(2, Ordering::SeqCst);
+        self.state.wake_state.0.fetch_add(1, Ordering::SeqCst);
         if self.state.coordinator_sleeping.0.load(Ordering::SeqCst) > 0 {
             futex_wake_all(&self.state.wake_state.0);
             futex_wake_all(&ctrl.doorbell);
@@ -1664,6 +1904,11 @@ impl MoeBell {
         loop {
             let cur = ctrl.done_seq.load(Ordering::Acquire);
             if cur == target_seq {
+                return last_outcome;
+            }
+            if self.state.coordinator_exited.load(Ordering::Acquire) {
+                ctrl.status.store(BELL_STATUS_ERROR, Ordering::Release);
+                ctrl.done_seq.store(target_seq, Ordering::SeqCst);
                 return last_outcome;
             }
             last_outcome = wait_until_ne_umwait_futex(
@@ -1799,7 +2044,21 @@ pub struct ActiveWindowGuard {
 
 impl Drop for ActiveWindowGuard {
     fn drop(&mut self) {
-        self.state.wake_state.0.fetch_and(!1, Ordering::Release);
+        let mut cur = self.state.active_window_refs.0.load(Ordering::Acquire);
+        loop {
+            if cur == 0 {
+                break;
+            }
+            match self.state.active_window_refs.0.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
     }
 }
 
@@ -1808,12 +2067,15 @@ impl Drop for MoeBell {
         let ctrl = unsafe { self.state.region.ctrl() };
         ctrl.stop.store(1, Ordering::SeqCst);
         ctrl.doorbell.fetch_add(1, Ordering::SeqCst);
-        self.state.wake_state.0.fetch_add(2, Ordering::SeqCst);
+        self.state.wake_state.0.fetch_add(1, Ordering::SeqCst);
         futex_wake_all(&self.state.wake_state.0);
         futex_wake_all(&ctrl.doorbell);
         if let Some(coord) = self.coordinator.take() {
             let _ = coord.join();
         }
+        self.state.stop.store(true, Ordering::SeqCst);
+        self.state.work_epoch.0.fetch_add(1, Ordering::SeqCst);
+        futex_wake_all(&self.state.work_epoch.0);
         for w in self.workers.drain(..) {
             let _ = w.join();
         }

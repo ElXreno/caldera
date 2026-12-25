@@ -1,23 +1,57 @@
 pub mod anthropic;
 pub mod aux_api;
 pub mod control;
+pub mod monitor;
 pub mod openai;
 pub mod router;
 pub mod service;
 
-pub use router::{build_router, serve, serve_listener};
+pub use monitor::{ApiMonitor, MonitoredRequest, MonitoredRequestSummary};
+pub use router::{
+    ServerConfig, build_router, build_router_with_config, build_router_with_shutdown, serve,
+    serve_listener, serve_listener_with_config, serve_with_config,
+};
 pub use service::{
     AbortReason, CompletedToolCall, ControlAck, DebugTapConfig, DebugTapStatus, EmbeddingItem,
     EmbeddingsRequest, EmbeddingsResponse, GenerationEvent, GenerationMetrics, GenerationRequest,
-    GenerationStop, GenerationStream, GenerationSummary, IdleReleaseAck, InferenceService,
-    ModelDescriptor, RerankRequest, RerankResponse, RerankResultItem, SwapAbl4Request,
+    GenerationStop, GenerationStream, GenerationSummary, HardwareMemoryState, IdleReleaseAck,
+    InferenceService, ModelDescriptor, ModelResidency, ModelRuntimeState, RerankRequest,
+    RerankResponse, RerankResultItem, ServiceUiSnapshot, SlotState, SwapAbl4Request,
     SwapLoraRequest, TokenUsage, ToolChoice,
 };
 
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderName, HeaderValue};
+use axum::response::Response;
 use caldera_core::{log_info, log_warn};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
+
+static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn resolve_request_id(headers: &HeaderMap) -> String {
+    if let Some(raw) = headers.get("x-request-id").and_then(|v| v.to_str().ok()) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && trimmed.len() <= 128
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && b != b' ' && b != b'\r' && b != b'\n')
+        {
+            return trimmed.to_string();
+        }
+    }
+    let seq = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+    format!("req-{seq}")
+}
+
+pub(crate) fn with_request_id(mut resp: Response, request_id: &str) -> Response {
+    if let Ok(val) = HeaderValue::from_str(request_id) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static("x-request-id"), val);
+    }
+    resp
+}
 
 pub(crate) fn parse_keep_tool_prefix(headers: &HeaderMap) -> bool {
     headers
@@ -31,7 +65,10 @@ pub(crate) fn parse_keep_tool_prefix(headers: &HeaderMap) -> bool {
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn log_request_completion(
+    monitor: Option<&ApiMonitor>,
+    req_id: &str,
     method: &str,
     path: &str,
     status: u16,
@@ -45,33 +82,50 @@ pub(crate) fn log_request_completion(
         0.0
     };
     let batch = metrics.batch_size.max(1);
-    log_info(
-        "req",
-        &format!(
-            "{method} {path} status={status} in_tok={} cached_tok={} out_tok={} ttft_ms={:.1} dec_tok_s={:.1} expert_hit_pct={:.1} mtp_acc={:.2} finish_reason={finish_reason} batch={batch}",
-            usage.prompt_tokens,
-            metrics.cached_tokens,
-            usage.completion_tokens,
-            metrics.ttft_ms,
-            metrics.dec_tok_s,
-            metrics.expert_hit_pct,
-            mtp_acc,
-        ),
+    let msg = format!(
+        "{method} {path} req_id={req_id} status={status} in_tok={} cached_tok={} out_tok={} ttft_ms={:.1} dec_tok_s={:.1} expert_hit_pct={:.1} mtp_acc={:.2} finish_reason={finish_reason} batch={batch}",
+        usage.prompt_tokens,
+        metrics.cached_tokens,
+        usage.completion_tokens,
+        metrics.ttft_ms,
+        metrics.dec_tok_s,
+        metrics.expert_hit_pct,
+        mtp_acc,
     );
+    log_info("req", &msg);
+    if let Some(m) = monitor {
+        m.push_log("INFO", "req", &msg);
+    }
 }
 
-pub(crate) fn log_request_error(method: &str, path: &str, status: u16, kind: &str) {
-    log_warn(
-        "req",
-        &format!("{method} {path} status={status} error={kind}"),
-    );
+pub(crate) fn log_request_error(
+    monitor: Option<&ApiMonitor>,
+    req_id: &str,
+    method: &str,
+    path: &str,
+    status: u16,
+    kind: &str,
+) {
+    let msg = format!("{method} {path} req_id={req_id} status={status} error={kind}");
+    log_warn("req", &msg);
+    if let Some(m) = monitor {
+        m.push_log("WARN", "req", &msg);
+    }
 }
 
-pub(crate) fn log_client_disconnect(method: &str, path: &str, streamed_chunks: u32) {
-    log_warn(
-        "req",
-        &format!("{method} {path} client_disconnected chunks={streamed_chunks}"),
-    );
+pub(crate) fn log_client_disconnect(
+    monitor: Option<&ApiMonitor>,
+    req_id: &str,
+    method: &str,
+    path: &str,
+    streamed_chunks: u32,
+) {
+    let msg =
+        format!("{method} {path} req_id={req_id} client_disconnected chunks={streamed_chunks}");
+    log_warn("req", &msg);
+    if let Some(m) = monitor {
+        m.push_log("WARN", "req", &msg);
+    }
 }
 
 #[derive(Debug, Error)]
@@ -310,7 +364,7 @@ mod tests {
                     .uri("/v1/control/adapters/abl4")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        json!({"path": "/mnt/models/heretic-c7.abl4", "scale": 0.9}).to_string(),
+                        json!({"path": "/path/to/heretic-c7.abl4", "scale": 0.9}).to_string(),
                     ))
                     .unwrap(),
             )
@@ -321,7 +375,7 @@ mod tests {
             serde_json::from_slice(&abl_resp.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
         assert_eq!(abl_val["applied"], true);
-        assert_eq!(abl_val["active_path"], "/mnt/models/heretic-c7.abl4");
+        assert_eq!(abl_val["active_path"], "/path/to/heretic-c7.abl4");
 
         let lora_resp = app
             .clone()
@@ -331,7 +385,7 @@ mod tests {
                     .uri("/v1/control/adapters/lora")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        json!({"path": "/mnt/models/dense.lora", "scale": 0.5}).to_string(),
+                        json!({"path": "/path/to/dense.lora", "scale": 0.5}).to_string(),
                     ))
                     .unwrap(),
             )
@@ -443,6 +497,7 @@ mod tests {
             .to_str()
             .unwrap();
         assert!(ct.starts_with("text/event-stream"));
+        assert!(resp.headers().get("x-request-id").is_some());
         let raw = String::from_utf8(
             resp.into_body()
                 .collect()
@@ -452,7 +507,7 @@ mod tests {
                 .to_vec(),
         )
         .unwrap();
-        assert!(!raw.contains("private chain"));
+        assert!(raw.contains("private chain"));
 
         let frames = parse_sse_frames(&raw);
         assert_eq!(frames.last().unwrap().1, "[DONE]");
@@ -466,7 +521,10 @@ mod tests {
             assert_eq!(val["object"], "chat.completion.chunk");
             for choice in val["choices"].as_array().unwrap() {
                 assert_only_keys(choice, &["index", "delta", "finish_reason"]);
-                assert_only_keys(&choice["delta"], &["role", "content", "tool_calls"]);
+                assert_only_keys(
+                    &choice["delta"],
+                    &["role", "content", "reasoning_content", "tool_calls"],
+                );
             }
         }
 
@@ -890,9 +948,16 @@ mod tests {
             &oai_val["choices"][0],
             &["index", "message", "finish_reason"],
         );
-        assert_only_keys(&oai_val["choices"][0]["message"], &["role", "content"]);
+        assert_only_keys(
+            &oai_val["choices"][0]["message"],
+            &["role", "content", "reasoning_content"],
+        );
         assert_eq!(oai_val["choices"][0]["finish_reason"], "stop");
         assert_eq!(oai_val["choices"][0]["message"]["content"], "Answer.");
+        assert_eq!(
+            oai_val["choices"][0]["message"]["reasoning_content"],
+            "plan"
+        );
 
         let anth = app
             .oneshot(
@@ -1250,15 +1315,25 @@ mod tests {
 
         fn embeddings(&self, req: EmbeddingsRequest) -> Result<EmbeddingsResponse, ServerError> {
             let dim = req.dimensions.unwrap_or(4).min(4);
-            let data = req
-                .inputs
-                .iter()
-                .enumerate()
-                .map(|(idx, s)| EmbeddingItem {
-                    index: idx,
-                    embedding: vec![(s.len() as f32) / 10.0; dim],
-                })
-                .collect();
+            let data = if !req.token_inputs.is_empty() {
+                req.token_inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, toks)| EmbeddingItem {
+                        index: idx,
+                        embedding: vec![(toks.len() as f32) / 10.0; dim],
+                    })
+                    .collect()
+            } else {
+                req.inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, s)| EmbeddingItem {
+                        index: idx,
+                        embedding: vec![(s.len() as f32) / 10.0; dim],
+                    })
+                    .collect()
+            };
             Ok(EmbeddingsResponse {
                 model: req
                     .model

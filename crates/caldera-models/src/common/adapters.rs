@@ -12,7 +12,7 @@ use std::io::{BufReader, Read};
 use std::path::Path;
 
 pub const ABL4_SLOT_BYTES: usize = 2 << 20;
-pub const LORA_TARGET_SLOTS_PER_LAYER: usize = 17;
+pub const LORA_TARGET_SLOTS_PER_LAYER: usize = 18;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AblAdapterFormat {
@@ -42,14 +42,9 @@ impl AdapterIdentityHash {
     }
 }
 
-pub fn compute_adapter_identity_hash(
-    abl4: Option<&Abl4File>,
-    abl4_scale: f32,
-    lora: Option<&DenseLoraFile>,
-    lora_scale: f32,
-) -> AdapterIdentityHash {
+pub fn compute_abl4_identity_hash(abl4: Option<&Abl4File>, abl4_scale: f32) -> AdapterIdentityHash {
     let mut h = blake3::Hasher::new();
-    h.update(b"caldera.adapter.v1");
+    h.update(b"caldera.adapter.abl4.v1");
     if let Some(a) = abl4 {
         h.update(&[1u8]);
         h.update(&(a.header.hidden_size as u64).to_le_bytes());
@@ -72,6 +67,15 @@ pub fn compute_adapter_identity_hash(
     } else {
         h.update(&[0u8]);
     }
+    AdapterIdentityHash(*h.finalize().as_bytes())
+}
+
+pub fn compute_lora_identity_hash(
+    lora: Option<&DenseLoraFile>,
+    lora_scale: f32,
+) -> AdapterIdentityHash {
+    let mut h = blake3::Hasher::new();
+    h.update(b"caldera.adapter.lora.v1");
     if let Some(lf) = lora {
         h.update(&[1u8]);
         h.update(&lora_scale.to_bits().to_le_bytes());
@@ -96,6 +100,29 @@ pub fn compute_adapter_identity_hash(
     AdapterIdentityHash(*h.finalize().as_bytes())
 }
 
+pub fn combine_adapter_identity_hashes(
+    abl4_hash: AdapterIdentityHash,
+    lora_hash: AdapterIdentityHash,
+) -> AdapterIdentityHash {
+    let mut h = blake3::Hasher::new();
+    h.update(b"caldera.adapter.combined.v1");
+    h.update(&abl4_hash.0);
+    h.update(&lora_hash.0);
+    AdapterIdentityHash(*h.finalize().as_bytes())
+}
+
+pub fn compute_adapter_identity_hash(
+    abl4: Option<&Abl4File>,
+    abl4_scale: f32,
+    lora: Option<&DenseLoraFile>,
+    lora_scale: f32,
+) -> AdapterIdentityHash {
+    combine_adapter_identity_hashes(
+        compute_abl4_identity_hash(abl4, abl4_scale),
+        compute_lora_identity_hash(lora, lora_scale),
+    )
+}
+
 pub fn lora_target_slot_offset(target: DenseLoraTarget) -> usize {
     match target {
         DenseLoraTarget::AttnQkv => 0,
@@ -110,11 +137,12 @@ pub fn lora_target_slot_offset(target: DenseLoraTarget) -> usize {
         DenseLoraTarget::GdpOut => 9,
         DenseLoraTarget::ShexpUp => 10,
         DenseLoraTarget::ShexpDown => 11,
-        DenseLoraTarget::FfnUp => 12,
-        DenseLoraTarget::FfnDown => 13,
-        DenseLoraTarget::MoeLatDown => 14,
-        DenseLoraTarget::MoeLatUp => 15,
-        DenseLoraTarget::MtpEhProj => 16,
+        DenseLoraTarget::FfnGate => 12,
+        DenseLoraTarget::FfnUp => 13,
+        DenseLoraTarget::FfnDown => 14,
+        DenseLoraTarget::MoeLatDown => 15,
+        DenseLoraTarget::MoeLatUp => 16,
+        DenseLoraTarget::MtpEhProj => 17,
     }
 }
 
@@ -548,6 +576,7 @@ pub fn load_abliteration_adapter(
 
 pub struct RuntimeAdapterSlots {
     pub abl4_slot: CuDevicePtr,
+    pub abl4_slot_bytes: usize,
     pub abl4_active: bool,
     pub lora_weights_slot: CuDevicePtr,
     pub lora_weights_bytes: usize,
@@ -555,6 +584,8 @@ pub struct RuntimeAdapterSlots {
     pub lora_desc_count: usize,
     pub lora_active: bool,
     pub force_adapter_nodes: bool,
+    pub abl4_hash: AdapterIdentityHash,
+    pub lora_hash: AdapterIdentityHash,
     pub identity_hash: AdapterIdentityHash,
 }
 
@@ -564,7 +595,17 @@ impl RuntimeAdapterSlots {
         block_count: usize,
         hidden_size: usize,
     ) -> Result<Self, ModelError> {
-        let abl4_slot = rt.alloc_bytes(ABL4_SLOT_BYTES)?;
+        Self::alloc_with_abl4_bytes(rt, block_count, hidden_size, ABL4_SLOT_BYTES)
+    }
+
+    pub fn alloc_with_abl4_bytes(
+        rt: &CudaRuntime,
+        block_count: usize,
+        hidden_size: usize,
+        abl4_slot_bytes: usize,
+    ) -> Result<Self, ModelError> {
+        let abl4_bytes = abl4_slot_bytes.max(std::mem::size_of::<Abl4VramHeader>());
+        let abl4_slot = rt.alloc_bytes(abl4_bytes)?;
         let lora_weights_bytes = if hidden_size >= 2048 {
             32 << 20
         } else {
@@ -587,8 +628,11 @@ impl RuntimeAdapterSlots {
                     return Err(ModelError::Cuda(e));
                 }
             };
+        let abl4_hash = compute_abl4_identity_hash(None, 0.0);
+        let lora_hash = compute_lora_identity_hash(None, 0.0);
         Ok(Self {
             abl4_slot,
+            abl4_slot_bytes: abl4_bytes,
             abl4_active: false,
             lora_weights_slot,
             lora_weights_bytes,
@@ -596,8 +640,41 @@ impl RuntimeAdapterSlots {
             lora_desc_count,
             lora_active: false,
             force_adapter_nodes: false,
-            identity_hash: compute_adapter_identity_hash(None, 0.0, None, 0.0),
+            abl4_hash,
+            lora_hash,
+            identity_hash: combine_adapter_identity_hashes(abl4_hash, lora_hash),
         })
+    }
+
+    pub fn alloc_abl4_only(rt: &CudaRuntime, abl4_slot_bytes: usize) -> Result<Self, ModelError> {
+        let abl4_bytes = abl4_slot_bytes.max(std::mem::size_of::<Abl4VramHeader>());
+        let abl4_slot = rt.alloc_bytes(abl4_bytes)?;
+        let abl4_hash = compute_abl4_identity_hash(None, 0.0);
+        let lora_hash = compute_lora_identity_hash(None, 0.0);
+        Ok(Self {
+            abl4_slot,
+            abl4_slot_bytes: abl4_bytes,
+            abl4_active: false,
+            lora_weights_slot: 0,
+            lora_weights_bytes: 0,
+            lora_descs_slot: 0,
+            lora_desc_count: 0,
+            lora_active: false,
+            force_adapter_nodes: false,
+            abl4_hash,
+            lora_hash,
+            identity_hash: combine_adapter_identity_hashes(abl4_hash, lora_hash),
+        })
+    }
+
+    pub fn set_abl4_identity(&mut self, abl: Option<&Abl4File>, scale: f32) {
+        self.abl4_hash = compute_abl4_identity_hash(abl, scale);
+        self.identity_hash = combine_adapter_identity_hashes(self.abl4_hash, self.lora_hash);
+    }
+
+    pub fn set_lora_identity(&mut self, lora: Option<&DenseLoraFile>, scale: f32) {
+        self.lora_hash = compute_lora_identity_hash(lora, scale);
+        self.identity_hash = combine_adapter_identity_hashes(self.abl4_hash, self.lora_hash);
     }
 
     pub fn swap_abl4(
@@ -608,6 +685,11 @@ impl RuntimeAdapterSlots {
         scale: f32,
     ) -> Result<(), ModelError> {
         rt.bind_current_thread()?;
+        if self.abl4_slot == 0 {
+            return Err(ModelError::InvalidConfig(
+                "abl4 slot not allocated".to_string(),
+            ));
+        }
         let Some(abl) = abl else {
             self.abl4_active = false;
             let hdr = Abl4VramHeader {
@@ -623,6 +705,7 @@ impl RuntimeAdapterSlots {
                 )
             };
             rt.copy_htod_async(self.abl4_slot, bytes, rt.compute_stream)?;
+            self.set_abl4_identity(None, 0.0);
             return Ok(());
         };
         if abl.header.hidden_size != hidden_size {
@@ -636,9 +719,10 @@ impl RuntimeAdapterSlots {
         let nl = abl.header.num_layers;
         let layer_stride = 4 + (2 * kmax * kmax + h * kmax) * 4;
         let total = 16 + nl * layer_stride;
-        if total > ABL4_SLOT_BYTES {
+        if total > self.abl4_slot_bytes {
             return Err(ModelError::InvalidConfig(format!(
-                "abl4 payload {total} exceeds fixed 2 MiB slot"
+                "abl4 payload {total} exceeds slot capacity {}",
+                self.abl4_slot_bytes
             )));
         }
         let mut buf = vec![0u8; total];
@@ -674,6 +758,7 @@ impl RuntimeAdapterSlots {
         }
         rt.copy_htod_async(self.abl4_slot, &buf, rt.compute_stream)?;
         self.abl4_active = true;
+        self.set_abl4_identity(Some(abl), scale);
         Ok(())
     }
 
@@ -685,6 +770,16 @@ impl RuntimeAdapterSlots {
         scale: f32,
     ) -> Result<(), ModelError> {
         rt.bind_current_thread()?;
+        if self.lora_descs_slot == 0 || self.lora_desc_count == 0 {
+            if lora.is_none() {
+                self.lora_active = false;
+                self.set_lora_identity(None, 0.0);
+                return Ok(());
+            }
+            return Err(ModelError::InvalidConfig(
+                "LoRA slots not allocated".to_string(),
+            ));
+        }
         let mut descs = vec![LoraSlotDesc::default(); self.lora_desc_count];
         if let Some(lf) = lora {
             let mut weight_buf: Vec<u8> = Vec::new();
@@ -731,13 +826,20 @@ impl RuntimeAdapterSlots {
         };
         rt.copy_htod_async(self.lora_descs_slot, desc_bytes, rt.compute_stream)?;
         self.lora_active = lora.is_some_and(|lf| !lf.layers.is_empty());
+        self.set_lora_identity(lora, scale);
         Ok(())
     }
 
     pub fn free(&self, rt: &CudaRuntime) {
-        let _ = rt.free_bytes(self.lora_descs_slot);
-        let _ = rt.free_bytes(self.lora_weights_slot);
-        let _ = rt.free_bytes(self.abl4_slot);
+        if self.lora_descs_slot != 0 {
+            let _ = rt.free_bytes(self.lora_descs_slot);
+        }
+        if self.lora_weights_slot != 0 {
+            let _ = rt.free_bytes(self.lora_weights_slot);
+        }
+        if self.abl4_slot != 0 {
+            let _ = rt.free_bytes(self.abl4_slot);
+        }
     }
 }
 
@@ -808,7 +910,10 @@ mod tests {
 
     #[test]
     fn loads_abliteration_edit_safetensors_when_present() {
-        let p = Path::new("/mnt/models/mistral-5-nano-basalt/abliteration_edit.safetensors");
+        let Some(raw) = std::env::var_os("CALDERA_TEST_MISTRAL5_ABL_ST") else {
+            return;
+        };
+        let p = Path::new(&raw);
         if !p.is_file() {
             return;
         }
@@ -818,6 +923,57 @@ mod tests {
         assert!(loaded.abl4.active_layers().contains(&10));
         let h = compute_adapter_identity_hash(Some(&loaded.abl4), 1.0, None, 0.0);
         assert_eq!(h.to_hex().len(), 64);
+    }
+
+    #[test]
+    fn separate_abl4_and_lora_hashes_never_clobber_each_other() {
+        use caldera_formats::{DenseLoraLayer, DenseLoraTarget};
+        let abl = Abl4File {
+            path: None,
+            header: Abl4Header {
+                hidden_size: 4,
+                num_layers: 1,
+                max_rank: 1,
+            },
+            layers: vec![Abl4Layer {
+                layer_index: 0,
+                rank: 1,
+                hidden_size: 4,
+                max_rank: 1,
+                attn_matrix: vec![1.0],
+                mlp_matrix: vec![0.5],
+                basis: vec![1.0, 0.0, 0.0, 0.0],
+            }],
+        };
+        let lora = DenseLoraFile {
+            path: None,
+            rank: 1,
+            alpha: 1.0,
+            layers: vec![DenseLoraLayer {
+                layer_index: 0,
+                target: DenseLoraTarget::FfnGate,
+                in_features: 4,
+                out_features: 4,
+                rank: 1,
+                alpha: 1.0,
+                scale: 1.0,
+                lora_a: vec![0.25; 4],
+                lora_b: vec![0.5; 4],
+            }],
+        };
+        let both = compute_adapter_identity_hash(Some(&abl), 0.75, Some(&lora), 1.25);
+        let abl_only = compute_adapter_identity_hash(Some(&abl), 0.75, None, 0.0);
+        let lora_only = compute_adapter_identity_hash(None, 0.0, Some(&lora), 1.25);
+        let none_both = compute_adapter_identity_hash(None, 0.0, None, 0.0);
+        let mut a_h = compute_abl4_identity_hash(None, 0.0);
+        let mut l_h = compute_lora_identity_hash(None, 0.0);
+        assert_eq!(combine_adapter_identity_hashes(a_h, l_h), none_both);
+        a_h = compute_abl4_identity_hash(Some(&abl), 0.75);
+        assert_eq!(combine_adapter_identity_hashes(a_h, l_h), abl_only);
+        l_h = compute_lora_identity_hash(Some(&lora), 1.25);
+        assert_eq!(combine_adapter_identity_hashes(a_h, l_h), both);
+        a_h = compute_abl4_identity_hash(None, 0.0);
+        assert_eq!(combine_adapter_identity_hashes(a_h, l_h), lora_only);
     }
 
     #[test]

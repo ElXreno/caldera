@@ -16,6 +16,7 @@ pub struct ToolParserConfig {
     pub stream_tools: bool,
     pub json_answer: bool,
     pub stop_on_tool_prefix: bool,
+    pub enable_thinking: bool,
     pub glimmer_framing_ids: GlimmerFramingIds,
 }
 
@@ -31,6 +32,7 @@ impl ToolParserConfig {
             stream_tools: true,
             json_answer: false,
             stop_on_tool_prefix: false,
+            enable_thinking: true,
             glimmer_framing_ids: GlimmerFramingIds::default(),
         }
     }
@@ -118,6 +120,7 @@ pub struct StreamingToolParser {
     pending: String,
     next_tool_index: usize,
     had_prior_output: bool,
+    saw_turn_content: bool,
     tool_tokens_buffered: usize,
     tool_nudges_used: u8,
     tool_retries_used: u8,
@@ -130,11 +133,15 @@ impl StreamingToolParser {
         let loop_breaker = ConservativeLoopBreaker::new(config.loop_breaker_mode);
         let glimmer = if config.dialect == ChatDialect::MuseGlimmer {
             Some(
-                GlimmerParser::new(true, config.tools.clone(), config.stream_tools)
-                    .with_tool_id_prefix(config.tool_id_prefix.clone())
-                    .with_json_answer(config.json_answer)
-                    .with_stop_on_tool_prefix(config.stop_on_tool_prefix)
-                    .with_framing_ids(config.glimmer_framing_ids),
+                GlimmerParser::new(
+                    config.enable_thinking,
+                    config.tools.clone(),
+                    config.stream_tools,
+                )
+                .with_tool_id_prefix(config.tool_id_prefix.clone())
+                .with_json_answer(config.json_answer)
+                .with_stop_on_tool_prefix(config.stop_on_tool_prefix)
+                .with_framing_ids(config.glimmer_framing_ids),
             )
         } else {
             None
@@ -145,6 +152,7 @@ impl StreamingToolParser {
             pending: String::new(),
             next_tool_index: 0,
             had_prior_output: false,
+            saw_turn_content: false,
             tool_tokens_buffered: 0,
             tool_nudges_used: 0,
             tool_retries_used: 0,
@@ -155,12 +163,15 @@ impl StreamingToolParser {
 
     pub fn from_rendered_prompt(config: ToolParserConfig, rendered_prompt: &str) -> Self {
         let dialect = config.dialect;
+        let enable_thinking = config.enable_thinking;
         let mut parser = Self::new(config);
         if dialect == ChatDialect::MuseGlimmer && rendered_prompt.ends_with(" to=user<|message|>") {
             if let Some(ref mut g) = parser.glimmer {
                 g.start_in_content();
             }
-        } else if let Some(close_tag) = unclosed_think_close_tag(dialect, rendered_prompt) {
+        } else if enable_thinking
+            && let Some(close_tag) = unclosed_think_close_tag(dialect, rendered_prompt)
+        {
             parser.start_in_thinking(close_tag);
         }
         parser
@@ -197,6 +208,10 @@ impl StreamingToolParser {
 
     pub fn tool_tokens_buffered(&self) -> usize {
         self.tool_tokens_buffered
+    }
+
+    fn can_open_think_now(&self) -> bool {
+        self.config.enable_thinking && !self.saw_turn_content
     }
 
     pub fn observe_token(&mut self, token: u32, p_max: f32, text: &str) -> StepOutcome {
@@ -409,28 +424,40 @@ impl StreamingToolParser {
             match &self.state {
                 ParserState::Normal => {
                     let tags = self.config.dialect.tags();
-                    let mut candidates: Vec<(&'static str, OpenKind)> =
-                        vec![(tags.think_open, OpenKind::Think(tags.think_close))];
+                    let can_think = self.can_open_think_now();
+                    let mut candidates: Vec<(&'static str, OpenKind)> = Vec::with_capacity(3);
+                    if can_think {
+                        candidates.push((tags.think_open, OpenKind::Think(tags.think_close)));
+                        if let (Some(alt_o), Some(alt_c)) =
+                            (tags.alt_think_open, tags.alt_think_close)
+                        {
+                            candidates.push((alt_o, OpenKind::Think(alt_c)));
+                        }
+                    }
                     if !self.config.tools.is_empty() || self.config.stop_on_tool_prefix {
                         candidates.push((tags.tool_call_open, OpenKind::Tool));
-                    }
-                    if let (Some(alt_o), Some(alt_c)) = (tags.alt_think_open, tags.alt_think_close)
-                    {
-                        candidates.push((alt_o, OpenKind::Think(alt_c)));
                     }
 
                     let mut best: Option<(usize, usize, OpenKind)> = None;
                     for &(tag, kind) in &candidates {
-                        if let Some(pos) = self.pending.find(tag)
-                            && best.is_none_or(|(bpos, _, _)| pos < bpos)
-                        {
-                            best = Some((pos, tag.len(), kind));
+                        if let Some(pos) = self.pending.find(tag) {
+                            if matches!(kind, OpenKind::Think(_))
+                                && !self.pending[..pos].trim().is_empty()
+                            {
+                                continue;
+                            }
+                            if best.is_none_or(|(bpos, _, _)| pos < bpos) {
+                                best = Some((pos, tag.len(), kind));
+                            }
                         }
                     }
 
                     if let Some((pos, tag_len, kind)) = best {
                         if pos > 0 {
                             let prefix = self.pending[..pos].to_string();
+                            if !prefix.trim().is_empty() {
+                                self.saw_turn_content = true;
+                            }
                             self.had_prior_output = true;
                             events.push(ParseEvent::TextDelta(prefix));
                         }
@@ -442,6 +469,7 @@ impl StreamingToolParser {
                                 self.pending = rest;
                             }
                             OpenKind::Tool => {
+                                self.saw_turn_content = true;
                                 if self.config.tools.is_empty() && self.config.stop_on_tool_prefix {
                                     return RecoveryAction::StopSequence;
                                 }
@@ -462,11 +490,24 @@ impl StreamingToolParser {
                         continue;
                     }
 
-                    let tag_strs: Vec<&str> = candidates.iter().map(|(t, _)| *t).collect();
-                    let hold = partial_suffix_match(&self.pending, &tag_strs);
+                    let mut hold_tags: Vec<&str> = Vec::with_capacity(candidates.len());
+                    for &(tag, kind) in &candidates {
+                        if matches!(kind, OpenKind::Think(_)) {
+                            let trimmed = self.pending.trim_start();
+                            if !trimmed.is_empty() && tag.starts_with(trimmed) {
+                                hold_tags.push(tag);
+                            }
+                        } else {
+                            hold_tags.push(tag);
+                        }
+                    }
+                    let hold = partial_suffix_match(&self.pending, &hold_tags);
                     let emit_len = self.pending.len() - hold;
                     if emit_len > 0 {
                         let out: String = self.pending.drain(..emit_len).collect();
+                        if !out.trim().is_empty() {
+                            self.saw_turn_content = true;
+                        }
                         self.had_prior_output = true;
                         events.push(ParseEvent::TextDelta(out));
                     }
@@ -482,6 +523,7 @@ impl StreamingToolParser {
                         let rest = self.pending[pos + close_tag.len()..].to_string();
                         self.pending = rest;
                         self.state = ParserState::Normal;
+                        self.saw_turn_content = true;
                         continue;
                     }
                     let hold = partial_suffix_match(&self.pending, &[close_tag]);
@@ -500,7 +542,9 @@ impl StreamingToolParser {
                         .tool_call_close
                         .unwrap_or("</tool_call>");
                     let found = match &self.state {
-                        ParserState::BufferingTaggedTool { buf } => buf.find(close_tag),
+                        ParserState::BufferingTaggedTool { buf } => {
+                            find_tag_outside_json_string(buf, close_tag)
+                        }
                         _ => None,
                     };
                     let Some(pos) = found else {
@@ -518,6 +562,7 @@ impl StreamingToolParser {
                     match self.parse_and_validate_json_tool(&payload) {
                         Ok(call) => {
                             self.had_prior_output = true;
+                            self.saw_turn_content = true;
                             self.tool_tokens_buffered = 0;
                             self.tool_nudges_used = 0;
                             self.tool_retries_used = 0;
@@ -608,6 +653,7 @@ impl StreamingToolParser {
                 match self.parse_and_validate_json_tool(obj_str) {
                     Ok(call) => {
                         self.had_prior_output = true;
+                        self.saw_turn_content = true;
                         self.tool_tokens_buffered = 0;
                         self.tool_nudges_used = 0;
                         self.tool_retries_used = 0;
@@ -635,6 +681,7 @@ impl StreamingToolParser {
                 match self.parse_and_validate_json_tool(obj_str) {
                     Ok(call) => {
                         self.had_prior_output = true;
+                        self.saw_turn_content = true;
                         self.tool_tokens_buffered = 0;
                         self.tool_nudges_used = 0;
                         self.tool_retries_used = 0;
@@ -672,6 +719,7 @@ impl StreamingToolParser {
                 match self.validate_named_tool(&name, args_str) {
                     Ok(call) => {
                         self.had_prior_output = true;
+                        self.saw_turn_content = true;
                         self.tool_tokens_buffered = 0;
                         self.tool_nudges_used = 0;
                         self.tool_retries_used = 0;
@@ -805,13 +853,48 @@ impl StreamingToolParser {
     }
 }
 
+fn generation_prompt_suffix(dialect: ChatDialect, rendered_prompt: &str) -> Option<&str> {
+    match dialect {
+        ChatDialect::MuseGlimmer => None,
+        ChatDialect::Qwen => {
+            let header = "<|im_start|>assistant";
+            let pos = rendered_prompt.rfind(header)?;
+            let suffix = &rendered_prompt[pos + header.len()..];
+            if suffix.contains("<|im_end|>") {
+                return None;
+            }
+            Some(suffix)
+        }
+        ChatDialect::Llama => {
+            let header = "<|start_header_id|>assistant<|end_header_id|>";
+            let pos = rendered_prompt.rfind(header)?;
+            let suffix = &rendered_prompt[pos + header.len()..];
+            if suffix.contains("<|eot_id|>") {
+                return None;
+            }
+            Some(suffix)
+        }
+        ChatDialect::MistralTekken => {
+            let delimiters = ["[/INST]", "[/TOOL_RESULTS]", "</s>"];
+            let mut best_end: Option<usize> = None;
+            for delim in delimiters {
+                if let Some(pos) = rendered_prompt.rfind(delim) {
+                    let end = pos + delim.len();
+                    if best_end.is_none_or(|b| end > b) {
+                        best_end = Some(end);
+                    }
+                }
+            }
+            best_end.map(|end| &rendered_prompt[end..])
+        }
+    }
+}
+
 pub fn unclosed_think_close_tag(
     dialect: ChatDialect,
     rendered_prompt: &str,
 ) -> Option<&'static str> {
-    if dialect == ChatDialect::MuseGlimmer {
-        return None;
-    }
+    let suffix = generation_prompt_suffix(dialect, rendered_prompt)?;
     let tags = dialect.tags();
     let pairs: [Option<(&'static str, &'static str)>; 2] = [
         Some((tags.think_open, tags.think_close)),
@@ -820,12 +903,12 @@ pub fn unclosed_think_close_tag(
     let mut best_open: Option<(usize, &'static str)> = None;
     let mut best_close: Option<usize> = None;
     for (open, close) in pairs.into_iter().flatten() {
-        if let Some(pos) = rendered_prompt.rfind(open)
+        if let Some(pos) = suffix.rfind(open)
             && best_open.is_none_or(|(bpos, _)| pos > bpos)
         {
             best_open = Some((pos, close));
         }
-        if let Some(pos) = rendered_prompt.rfind(close)
+        if let Some(pos) = suffix.rfind(close)
             && best_close.is_none_or(|bpos| pos > bpos)
         {
             best_close = Some(pos);
@@ -866,6 +949,53 @@ fn partial_suffix_match(text: &str, tags: &[&str]) -> usize {
         }
     }
     longest
+}
+
+fn find_tag_outside_json_string(s: &str, close_tag: &str) -> Option<usize> {
+    if close_tag.is_empty() {
+        return None;
+    }
+    let trimmed = s.trim_start();
+    if trimmed.starts_with("<function=") {
+        let leading = s.len() - trimmed.len();
+        if let Some(fn_end) = trimmed.rfind("</function>") {
+            let after_fn = leading + fn_end + "</function>".len();
+            if let Some(rel) = s[after_fn..].find(close_tag) {
+                return Some(after_fn + rel);
+            }
+        }
+        return s.find(close_tag);
+    }
+
+    let bytes = s.as_bytes();
+    let tag_bytes = close_tag.as_bytes();
+    let mut in_string = false;
+    let mut escape = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if i + tag_bytes.len() <= bytes.len() && &bytes[i..i + tag_bytes.len()] == tag_bytes {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 fn find_balanced_json_object_end(s: &str) -> Option<usize> {

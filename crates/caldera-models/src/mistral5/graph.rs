@@ -14,6 +14,10 @@ use caldera_hal::DType;
 
 impl<'a> Mistral5Model<'a> {
     pub(super) fn capture_decode_graph(&mut self, key: GraphKey) -> Result<(), ModelError> {
+        self.rt.blocking_sync_compute()?;
+        self.rt.blocking_sync_side()?;
+        self.host_pinned_in_use = false;
+        self.mtp_k0_pinned_in_use = false;
         self.adapters.force_adapter_nodes = true;
         let res = self.capture_decode_graph_inner(key);
         self.adapters.force_adapter_nodes = false;
@@ -549,6 +553,10 @@ impl<'a> Mistral5Model<'a> {
         kv_bucket: usize,
         record_eids: bool,
     ) -> Result<(), ModelError> {
+        self.rt.blocking_sync_compute()?;
+        self.rt.blocking_sync_side()?;
+        self.host_pinned_in_use = false;
+        self.mtp_k0_pinned_in_use = false;
         self.adapters.force_adapter_nodes = true;
         let res = self.capture_draft_chain_graph_inner(batch, depth, kv_bucket, record_eids);
         self.adapters.force_adapter_nodes = false;

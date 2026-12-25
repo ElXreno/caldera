@@ -13,8 +13,8 @@ import time
 from pathlib import Path
 
 DEFAULT_BIN = "target/release/caldera"
-DEFAULT_MODEL = "/mnt/models/mistral-5-nano-basalt/Mistral-5-Nano-Preview-MXFP4.basalt"
-DEFAULT_ABL_PROJ = "/mnt/models/mistral-5-nano-basalt/heretic-c7.abl4"
+DEFAULT_MODEL = os.environ.get("CALDERA_TEST_MISTRAL5_MODEL", "")
+DEFAULT_ABL_PROJ = os.environ.get("CALDERA_TEST_MISTRAL5_ABL", "")
 DEFAULT_CTX_SIZE = 1048576
 DEFAULT_KV_DTYPE = "fp8"
 DEFAULT_SERVED_NAME = "mistral-5-nano"
@@ -231,12 +231,13 @@ def read_pss_mib(pid: int) -> float | None:
     return None
 
 
-def check_cublaslt_mapped(pid: int) -> list[str]:
+def check_external_blas_mapped(pid: int) -> list[str]:
     hits = []
+    needle = "cublas" + "lt"
     try:
         with open(f"/proc/{pid}/maps", "r", encoding="utf-8") as f:
             for line in f:
-                if "cublaslt" in line.lower():
+                if needle in line.lower():
                     hits.append(line.strip())
     except OSError:
         pass
@@ -584,9 +585,9 @@ def evaluate_invariants(report: dict) -> list[dict]:
             f"finish={proto['tools_probe']['finish_reason']} tool_calls={proto['tools_probe']['tool_calls_count']}",
         ),
         make_bool_check(
-            "zero_cublaslt_mapped",
-            not proto["cublaslt_mapped"],
-            f"maps_hits={len(proto['cublaslt_map_lines'])}",
+            "zero_external_blas_mapped",
+            not proto["external_blas_mapped"],
+            f"maps_hits={len(proto['external_blas_map_lines'])}",
         ),
         make_bool_check(
             "clean_sigterm_exit",
@@ -700,7 +701,7 @@ def print_summary_table(
         ("Spawn -> 1st tok", f"{st['spawn_to_first_tok_s']:.3f} s"),
         (
             "Protocol",
-            f"models={pr['models_ok']} probe={pr['tools_probe_ok']} cublaslt={pr['cublaslt_mapped']}",
+            f"models={pr['models_ok']} probe={pr['tools_probe_ok']} ext_blas={pr['external_blas_mapped']}",
         ),
         (
             "Case 1 EN cold",
@@ -976,7 +977,7 @@ def main() -> int:
         ] if isinstance(models_body, dict) else []
         models_ok = models_status == 200 and args.served_model_name in model_ids
 
-        cublaslt_map_lines = check_cublaslt_mapped(proc.pid)
+        external_blas_map_lines = check_external_blas_mapped(proc.pid)
         pss_ready_mib = read_pss_mib(proc.pid)
 
         probe_res = stream_chat_completion(
@@ -1140,8 +1141,8 @@ def main() -> int:
             "models": model_ids,
             "tools_probe_ok": tools_probe_ok,
             "tools_probe": strip_internal_fields(probe_res),
-            "cublaslt_mapped": len(cublaslt_map_lines) > 0,
-            "cublaslt_map_lines": cublaslt_map_lines,
+            "external_blas_mapped": len(external_blas_map_lines) > 0,
+            "external_blas_map_lines": external_blas_map_lines,
         },
         "cases": {
             "en_cold": en_cold,

@@ -162,72 +162,87 @@ impl<'a> Mistral5Model<'a> {
             }
         }
 
-        let mut fallback_tmp: Vec<u8> = Vec::new();
-        let mut batch_dsts: Vec<CuDevicePtr> = Vec::with_capacity(cold_chunk.len());
-        let mut batch_srcs: Vec<*const c_void> = Vec::with_capacity(cold_chunk.len());
-        let mut batch_sizes: Vec<usize> = Vec::with_capacity(cold_chunk.len());
-        for (slot_i, (eid, _)) in cold_chunk.iter().enumerate() {
-            let dst = self.staging_slots[bank_idx * bank_cap + slot_i];
-            unsafe {
-                *tab_host_u64.add(*eid) = dst;
-            }
-            if let Some(pinned) = self.expert_store.try_pin_expert(moe_idx, *eid)? {
-                batch_dsts.push(dst);
-                batch_srcs.push(pinned.as_ptr() as *const c_void);
-                batch_sizes.push(pinned.len());
-                let cidx = pinned.chunk_idx();
-                std::mem::forget(pinned);
-                self.prefill_bank_pins[bank_idx].push(cidx);
-            } else {
-                if !batch_dsts.is_empty() {
-                    self.rt.memcpy_htod_batch_async(
-                        &batch_dsts,
-                        &batch_srcs,
-                        &batch_sizes,
+        let stage_res = (|| -> Result<_, ModelError> {
+            let mut fallback_tmp: Vec<u8> = Vec::new();
+            let mut batch_dsts: Vec<CuDevicePtr> = Vec::with_capacity(cold_chunk.len());
+            let mut batch_srcs: Vec<*const c_void> = Vec::with_capacity(cold_chunk.len());
+            let mut batch_sizes: Vec<usize> = Vec::with_capacity(cold_chunk.len());
+            for (slot_i, (eid, _)) in cold_chunk.iter().enumerate() {
+                let dst = self.staging_slots[bank_idx * bank_cap + slot_i];
+                unsafe {
+                    *tab_host_u64.add(*eid) = dst;
+                }
+                if let Some(pinned) = self.expert_store.try_pin_expert(moe_idx, *eid)? {
+                    batch_dsts.push(dst);
+                    batch_srcs.push(pinned.as_ptr() as *const c_void);
+                    batch_sizes.push(pinned.len());
+                    let cidx = pinned.chunk_idx();
+                    std::mem::forget(pinned);
+                    self.prefill_bank_pins[bank_idx].push(cidx);
+                } else {
+                    if !batch_dsts.is_empty() {
+                        self.rt.memcpy_htod_batch_async(
+                            &batch_dsts,
+                            &batch_srcs,
+                            &batch_sizes,
+                            self.rt.copy_stream,
+                        )?;
+                        batch_dsts.clear();
+                        batch_srcs.clear();
+                        batch_sizes.clear();
+                    }
+                    if fallback_tmp.len() < self.expert_blob_bytes {
+                        fallback_tmp.resize(self.expert_blob_bytes, 0);
+                    }
+                    self.disk_fallback
+                        .read_expert(moe_idx, *eid, &mut fallback_tmp)?;
+                    self.rt.copy_htod_async_raw(
+                        dst,
+                        fallback_tmp.as_ptr() as *const c_void,
+                        self.expert_blob_bytes,
                         self.rt.copy_stream,
                     )?;
-                    batch_dsts.clear();
-                    batch_srcs.clear();
-                    batch_sizes.clear();
+                    self.rt.blocking_sync_copy()?;
+                    self.phase_profile.prefill_h2d_syncs += 1;
                 }
-                if fallback_tmp.len() < self.expert_blob_bytes {
-                    fallback_tmp.resize(self.expert_blob_bytes, 0);
-                }
-                self.disk_fallback
-                    .read_expert(moe_idx, *eid, &mut fallback_tmp)?;
-                self.rt.copy_htod_async_raw(
-                    dst,
-                    fallback_tmp.as_ptr() as *const c_void,
-                    self.expert_blob_bytes,
+                self.phase_profile.prefill_cold_experts_staged += 1;
+            }
+            if !batch_dsts.is_empty() {
+                self.rt.memcpy_htod_batch_async(
+                    &batch_dsts,
+                    &batch_srcs,
+                    &batch_sizes,
                     self.rt.copy_stream,
                 )?;
-                self.rt.blocking_sync_copy()?;
-                self.phase_profile.prefill_h2d_syncs += 1;
             }
-            self.phase_profile.prefill_cold_experts_staged += 1;
-        }
-        if !batch_dsts.is_empty() {
-            self.rt.memcpy_htod_batch_async(
-                &batch_dsts,
-                &batch_srcs,
-                &batch_sizes,
+
+            self.rt.copy_htod_async_raw(
+                self.scratch.prefill_exp_tab[bank_idx],
+                tab_host_u64 as *const c_void,
+                tab_bytes,
                 self.rt.copy_stream,
             )?;
-        }
+            let meta =
+                self.pack_and_upload_prefill_meta(1 + bank_idx, cold_chunk, self.rt.copy_stream)?;
+            self.rt
+                .record_event(self.prefill_bank_copy_ev[bank_idx], self.rt.copy_stream)?;
+            Ok(meta)
+        })();
 
-        self.rt.copy_htod_async_raw(
-            self.scratch.prefill_exp_tab[bank_idx],
-            tab_host_u64 as *const c_void,
-            tab_bytes,
-            self.rt.copy_stream,
-        )?;
-        let meta =
-            self.pack_and_upload_prefill_meta(1 + bank_idx, cold_chunk, self.rt.copy_stream)?;
-        self.rt
-            .record_event(self.prefill_bank_copy_ev[bank_idx], self.rt.copy_stream)?;
-        self.prefill_bank_in_use[bank_idx] = true;
-        self.phase_profile.prefill_moe_h2d_ns += t_h2d.elapsed().as_nanos() as u64;
-        Ok(meta)
+        match stage_res {
+            Ok(meta) => {
+                self.prefill_bank_in_use[bank_idx] = true;
+                self.phase_profile.prefill_moe_h2d_ns += t_h2d.elapsed().as_nanos() as u64;
+                Ok(meta)
+            }
+            Err(e) => {
+                let _ = self.rt.blocking_sync_copy();
+                for cidx in self.prefill_bank_pins[bank_idx].drain(..) {
+                    self.expert_store.unpin_chunk(cidx);
+                }
+                Err(e)
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1189,13 +1204,53 @@ impl<'a> Mistral5Model<'a> {
             shrunk_n,
             &self.expert_slot_weights,
         )?;
-        self.all_on_card =
-            (0..self._n_expert_layers).all(|l| self.expert_cache.is_layer_all_resident(l));
+        self.refresh_all_on_card();
+        self.invalidate_captured_graphs();
         self.refresh_expert_slot_profile();
         self.upload_vram_table_async(self.rt.compute_stream)?;
         self.mtp_tab_dirty = true;
         self.rt.blocking_sync_compute()?;
         Ok(())
+    }
+
+    pub fn run_with_borrowed_arena<T, F>(&mut self, f: F) -> Result<T, ModelError>
+    where
+        F: FnOnce(
+            &mut caldera_cuda::TwoSidedSuperblockArena,
+            &mut ExpertCacheBank,
+            usize,
+            &[u32],
+        ) -> Result<T, ModelError>,
+    {
+        self.rt.bind_current_thread()?;
+        self.flush_pending_verify_routing()?;
+        self.poll_and_sync_promotions(true)?;
+        let _ = self.expert_cache.drain_pending_promotions();
+        self.rt.blocking_sync_compute()?;
+        self.rt.blocking_sync_copy()?;
+        let mapped_free = self.mapped_free_expert_sbs();
+        let saved_kv_lo = self.arena.kv_lo;
+        let saved_expert_hi = self.arena.expert_hi;
+        self.arena.kv_lo = saved_expert_hi.saturating_add(mapped_free).min(saved_kv_lo);
+        let max_shrink = saved_expert_hi;
+        let res = f(
+            &mut self.arena,
+            &mut self.expert_cache,
+            max_shrink,
+            &self.expert_slot_weights,
+        );
+        let _ = self.rt.blocking_sync_compute();
+        let _ = self.rt.blocking_sync_copy();
+        self.arena.kv_lo = saved_kv_lo;
+        let shrunk_n = saved_expert_hi.saturating_sub(self.arena.expert_hi);
+        let restore_res = if shrunk_n > 0 {
+            self.restore_vision_shrunk_sbs(shrunk_n)
+        } else {
+            Ok(())
+        };
+        let out = res?;
+        restore_res?;
+        Ok(out)
     }
 
     pub fn encode_image_borrowed_f32(
@@ -2111,12 +2166,12 @@ impl<'a> Mistral5Model<'a> {
 
         let shrink_n = loan_sbs.saturating_sub(mapped_free_sbs);
         let shrunk_experts = if shrink_n > 0 {
+            self.quiesce_for_vram_reclaim()?;
             let freed = self
                 .expert_cache
                 .shrink_top_superblocks(&mut self.arena, shrink_n);
             if freed > 0 {
-                self.all_on_card = (0..self._n_expert_layers)
-                    .all(|l| self.expert_cache.layer_slots(l).unwrap_or(0) >= self.expert_count);
+                self.refresh_all_on_card();
                 self.refresh_expert_slot_profile();
                 self.upload_vram_table_async(self.rt.compute_stream)?;
                 self.mtp_tab_dirty = true;
@@ -2131,8 +2186,7 @@ impl<'a> Mistral5Model<'a> {
         if mapped_free_after < loan_sbs {
             if shrunk_experts {
                 let _ = self.maybe_lend_free_sbs_to_experts()?;
-                self.all_on_card = (0..self._n_expert_layers)
-                    .all(|l| self.expert_cache.layer_slots(l).unwrap_or(0) >= self.expert_count);
+                self.refresh_all_on_card();
                 self.refresh_expert_slot_profile();
                 self.upload_vram_table_async(self.rt.compute_stream)?;
                 self.mtp_tab_dirty = true;
@@ -2212,8 +2266,7 @@ impl<'a> Mistral5Model<'a> {
         self.arena.expert_hi = loan.loan_start_hi;
         if loan.shrunk_experts {
             let _ = self.maybe_lend_free_sbs_to_experts()?;
-            self.all_on_card = (0..self._n_expert_layers)
-                .all(|l| self.expert_cache.layer_slots(l).unwrap_or(0) >= self.expert_count);
+            self.refresh_all_on_card();
             self.refresh_expert_slot_profile();
             self.upload_vram_table_async(self.rt.compute_stream)?;
             self.mtp_tab_dirty = true;
@@ -2256,70 +2309,85 @@ impl<'a> Mistral5Model<'a> {
             }
         }
 
-        let mut fallback_tmp: Vec<u8> = Vec::new();
-        let mut batch_dsts: Vec<CuDevicePtr> = Vec::with_capacity(cold_eids.len());
-        let mut batch_srcs: Vec<*const c_void> = Vec::with_capacity(cold_eids.len());
-        let mut batch_sizes: Vec<usize> = Vec::with_capacity(cold_eids.len());
-        for (slot_i, &eid) in cold_eids.iter().enumerate() {
-            let dst = self.staging_slots[bank_idx * bank_cap + slot_i];
-            unsafe {
-                *tab_host_u64.add(eid) = dst;
-            }
-            if let Some(pinned) = self.expert_store.try_pin_expert(moe_idx, eid)? {
-                batch_dsts.push(dst);
-                batch_srcs.push(pinned.as_ptr() as *const c_void);
-                batch_sizes.push(pinned.len());
-                let cidx = pinned.chunk_idx();
-                std::mem::forget(pinned);
-                self.prefill_bank_pins[bank_idx].push(cidx);
-            } else {
-                if !batch_dsts.is_empty() {
-                    self.rt.memcpy_htod_batch_async(
-                        &batch_dsts,
-                        &batch_srcs,
-                        &batch_sizes,
+        let stage_res: Result<(), ModelError> = (|| {
+            let mut fallback_tmp: Vec<u8> = Vec::new();
+            let mut batch_dsts: Vec<CuDevicePtr> = Vec::with_capacity(cold_eids.len());
+            let mut batch_srcs: Vec<*const c_void> = Vec::with_capacity(cold_eids.len());
+            let mut batch_sizes: Vec<usize> = Vec::with_capacity(cold_eids.len());
+            for (slot_i, &eid) in cold_eids.iter().enumerate() {
+                let dst = self.staging_slots[bank_idx * bank_cap + slot_i];
+                unsafe {
+                    *tab_host_u64.add(eid) = dst;
+                }
+                if let Some(pinned) = self.expert_store.try_pin_expert(moe_idx, eid)? {
+                    batch_dsts.push(dst);
+                    batch_srcs.push(pinned.as_ptr() as *const c_void);
+                    batch_sizes.push(pinned.len());
+                    let cidx = pinned.chunk_idx();
+                    std::mem::forget(pinned);
+                    self.prefill_bank_pins[bank_idx].push(cidx);
+                } else {
+                    if !batch_dsts.is_empty() {
+                        self.rt.memcpy_htod_batch_async(
+                            &batch_dsts,
+                            &batch_srcs,
+                            &batch_sizes,
+                            self.rt.copy_stream,
+                        )?;
+                        batch_dsts.clear();
+                        batch_srcs.clear();
+                        batch_sizes.clear();
+                    }
+                    if fallback_tmp.len() < self.expert_blob_bytes {
+                        fallback_tmp.resize(self.expert_blob_bytes, 0);
+                    }
+                    self.disk_fallback
+                        .read_expert(moe_idx, eid, &mut fallback_tmp)?;
+                    self.rt.copy_htod_async_raw(
+                        dst,
+                        fallback_tmp.as_ptr() as *const c_void,
+                        self.expert_blob_bytes,
                         self.rt.copy_stream,
                     )?;
-                    batch_dsts.clear();
-                    batch_srcs.clear();
-                    batch_sizes.clear();
+                    self.rt.blocking_sync_copy()?;
+                    self.phase_profile.prefill_h2d_syncs += 1;
                 }
-                if fallback_tmp.len() < self.expert_blob_bytes {
-                    fallback_tmp.resize(self.expert_blob_bytes, 0);
-                }
-                self.disk_fallback
-                    .read_expert(moe_idx, eid, &mut fallback_tmp)?;
-                self.rt.copy_htod_async_raw(
-                    dst,
-                    fallback_tmp.as_ptr() as *const c_void,
-                    self.expert_blob_bytes,
+                self.phase_profile.prefill_cold_experts_staged += 1;
+            }
+            if !batch_dsts.is_empty() {
+                self.rt.memcpy_htod_batch_async(
+                    &batch_dsts,
+                    &batch_srcs,
+                    &batch_sizes,
                     self.rt.copy_stream,
                 )?;
-                self.rt.blocking_sync_copy()?;
-                self.phase_profile.prefill_h2d_syncs += 1;
             }
-            self.phase_profile.prefill_cold_experts_staged += 1;
-        }
-        if !batch_dsts.is_empty() {
-            self.rt.memcpy_htod_batch_async(
-                &batch_dsts,
-                &batch_srcs,
-                &batch_sizes,
+
+            self.rt.copy_htod_async_raw(
+                self.scratch.prefill_exp_tab[bank_idx],
+                tab_host_u64 as *const c_void,
+                tab_bytes,
                 self.rt.copy_stream,
             )?;
-        }
+            self.rt
+                .record_event(self.prefill_bank_copy_ev[bank_idx], self.rt.copy_stream)?;
+            Ok(())
+        })();
 
-        self.rt.copy_htod_async_raw(
-            self.scratch.prefill_exp_tab[bank_idx],
-            tab_host_u64 as *const c_void,
-            tab_bytes,
-            self.rt.copy_stream,
-        )?;
-        self.rt
-            .record_event(self.prefill_bank_copy_ev[bank_idx], self.rt.copy_stream)?;
-        self.prefill_bank_in_use[bank_idx] = true;
-        self.phase_profile.prefill_moe_h2d_ns += t_h2d.elapsed().as_nanos() as u64;
-        Ok(())
+        match stage_res {
+            Ok(()) => {
+                self.prefill_bank_in_use[bank_idx] = true;
+                self.phase_profile.prefill_moe_h2d_ns += t_h2d.elapsed().as_nanos() as u64;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.rt.blocking_sync_copy();
+                for cidx in self.prefill_bank_pins[bank_idx].drain(..) {
+                    self.expert_store.unpin_chunk(cidx);
+                }
+                Err(e)
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4484,6 +4552,26 @@ impl<'a> Mistral5Model<'a> {
             let rel_res = self.release_wide_prefill_loan(loan);
             if body_res.is_ok() {
                 rel_res?;
+            }
+        }
+        if used_host_bell && body_res.is_err() {
+            let _ = self.wait_host_pinned_idle();
+            let scalars_u32 = self.step_scalars_host.host_ptr() as *mut u32;
+            unsafe {
+                *scalars_u32.add(48) = self.bell_seq;
+            }
+            if self
+                .rt
+                .copy_htod_async_raw(
+                    self.step_params.seq_counter,
+                    unsafe { scalars_u32.add(48) as *const c_void },
+                    4,
+                    stream,
+                )
+                .is_ok()
+                && self.rt.record_event(self.host_pinned_ev, stream).is_ok()
+            {
+                self.host_pinned_in_use = true;
             }
         }
         body_res?;

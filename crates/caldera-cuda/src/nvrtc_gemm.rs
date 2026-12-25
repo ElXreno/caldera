@@ -1001,6 +1001,7 @@ unsafe impl Sync for NvrtcGemmBackend<'_> {}
 
 impl<'a> NvrtcGemmBackend<'a> {
     pub fn new(rt: &'a CudaRuntime, cache_dir: Option<&Path>) -> Result<Self, CudaError> {
+        rt.bind_current_thread()?;
         let nvrtc = NvrtcApi::load()?;
         let default_cache = if cache_dir.is_none() {
             crate::default_nvrtc_cache_dir()
@@ -1015,13 +1016,8 @@ impl<'a> NvrtcGemmBackend<'a> {
             rt.info.driver_version,
             eff_cache,
         )?;
-        let mut module: CuModule = std::ptr::null_mut();
-        unsafe {
-            cu_ok((rt.api.cu_module_load_data)(
-                &mut module,
-                prog.image.as_ptr() as *const c_void,
-            ))?;
-        }
+        let (module, prog) =
+            nvrtc.load_module_with_cache_fallback(rt, prog, NVRTC_GEMM_SRC, &arch, eff_cache)?;
         let res = (|| -> Result<Self, CudaError> {
             let bf16_nt = load_fn(rt, module, "nvrtc_gemm_bf16_nt")?;
             let bf16_nt_64 = load_fn(rt, module, "nvrtc_gemm_bf16_nt_64")?;
@@ -1385,6 +1381,7 @@ impl GemmBackend for NvrtcGemmBackend<'_> {
 impl Drop for NvrtcGemmBackend<'_> {
     fn drop(&mut self) {
         if !self.module.is_null() {
+            let _ = self.rt.bind_current_thread();
             unsafe {
                 let _ = (self.rt.api.cu_module_unload)(self.module);
             }

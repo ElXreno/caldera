@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 pub const MAX_UMWAIT_US: u64 = 20;
 pub const UMWAIT_CTRL_C02: u32 = 0;
+const MAX_ACTIVE_FUTEX_TIMEOUT_NS: u64 = 5_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitOutcome {
@@ -223,6 +224,7 @@ pub fn wait_until_ne_umwait_futex_active(
     max_umwait_us: u64,
     umwait_max_tsc: Option<u32>,
     wake_state: &AtomicU32,
+    active_window_refs: &AtomicU32,
     active_futex_timeout_ns: u64,
 ) -> WaitOutcome {
     if atom.load(Ordering::Acquire) != expected || stop.load(Ordering::Acquire) != 0 {
@@ -233,41 +235,62 @@ pub fn wait_until_ne_umwait_futex_active(
         return WaitOutcome::Umwait;
     }
 
+    let base_timeout_ns = active_futex_timeout_ns.max(10_000);
+    let mut cur_timeout_ns = base_timeout_ns;
+
     if let Some(counter) = sleeping_counter {
         counter.fetch_add(1, Ordering::SeqCst);
         let _guard = SleepCounterGuard(counter);
         while atom.load(Ordering::SeqCst) == expected && stop.load(Ordering::SeqCst) == 0 {
-            let ws = wake_state.load(Ordering::SeqCst);
-            if (ws & 1) != 0 {
-                futex_wait_timeout(atom, expected, active_futex_timeout_ns);
+            if active_window_refs.load(Ordering::SeqCst) > 0 {
+                futex_wait_timeout(atom, expected, cur_timeout_ns);
+                cur_timeout_ns = cur_timeout_ns
+                    .saturating_mul(2)
+                    .min(MAX_ACTIVE_FUTEX_TIMEOUT_NS);
             } else {
+                let ws = wake_state.load(Ordering::SeqCst);
+                if active_window_refs.load(Ordering::SeqCst) > 0 {
+                    continue;
+                }
                 if atom.load(Ordering::SeqCst) != expected || stop.load(Ordering::SeqCst) != 0 {
                     return WaitOutcome::Futex;
                 }
                 futex_wait(wake_state, ws);
+                cur_timeout_ns = base_timeout_ns;
             }
             if atom.load(Ordering::Acquire) != expected || stop.load(Ordering::Acquire) != 0 {
                 return WaitOutcome::Futex;
             }
-            if try_umwait_c02(atom, expected, max_umwait_us, umwait_max_tsc) {
+            if cur_timeout_ns <= 160_000
+                && try_umwait_c02(atom, expected, max_umwait_us, umwait_max_tsc)
+            {
                 return WaitOutcome::Umwait;
             }
         }
     } else {
         while atom.load(Ordering::Acquire) == expected && stop.load(Ordering::Acquire) == 0 {
-            let ws = wake_state.load(Ordering::SeqCst);
-            if (ws & 1) != 0 {
-                futex_wait_timeout(atom, expected, active_futex_timeout_ns);
+            if active_window_refs.load(Ordering::SeqCst) > 0 {
+                futex_wait_timeout(atom, expected, cur_timeout_ns);
+                cur_timeout_ns = cur_timeout_ns
+                    .saturating_mul(2)
+                    .min(MAX_ACTIVE_FUTEX_TIMEOUT_NS);
             } else {
+                let ws = wake_state.load(Ordering::SeqCst);
+                if active_window_refs.load(Ordering::SeqCst) > 0 {
+                    continue;
+                }
                 if atom.load(Ordering::SeqCst) != expected || stop.load(Ordering::SeqCst) != 0 {
                     return WaitOutcome::Futex;
                 }
                 futex_wait(wake_state, ws);
+                cur_timeout_ns = base_timeout_ns;
             }
             if atom.load(Ordering::Acquire) != expected || stop.load(Ordering::Acquire) != 0 {
                 return WaitOutcome::Futex;
             }
-            if try_umwait_c02(atom, expected, max_umwait_us, umwait_max_tsc) {
+            if cur_timeout_ns <= 160_000
+                && try_umwait_c02(atom, expected, max_umwait_us, umwait_max_tsc)
+            {
                 return WaitOutcome::Umwait;
             }
         }

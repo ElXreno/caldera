@@ -1164,6 +1164,39 @@ struct Qwen4AblSlotHeader {
     float scale;
 };
 
+__device__ __forceinline__ u32 resolve_abl4_header(
+    const void* abl_slot,
+    u32 abl_layer,
+    u32 abl_site,
+    float abl_scale_override,
+    u32& out_h,
+    u32& out_rmax,
+    float& out_gscale,
+    const float*& out_m_mat,
+    const float*& out_basis
+) {
+    if (!abl_slot) return 0u;
+    const Qwen4AblSlotHeader* hdr = (const Qwen4AblSlotHeader*)abl_slot;
+    u32 h = hdr->hidden_size;
+    u32 nl = hdr->num_layers;
+    u32 rmax = hdr->max_rank;
+    float gscale = (abl_scale_override >= 0.0f) ? (hdr->scale * abl_scale_override) : hdr->scale;
+    if (h == 0u || rmax == 0u || abl_layer >= nl || abl_site >= 2u || gscale == 0.0f) return 0u;
+
+    u64 layer_stride = 4ull + (2ull * (u64)rmax * (u64)rmax + (u64)h * (u64)rmax) * 4ull;
+    const u8* lbase = (const u8*)abl_slot + 16ull + (u64)abl_layer * layer_stride;
+    u32 rank = *(const u32*)lbase;
+    if (rank == 0u || rank > 64u || rank > rmax) return 0u;
+
+    const float* mats = (const float*)(lbase + 4ull);
+    out_h = h;
+    out_rmax = rmax;
+    out_gscale = gscale;
+    out_m_mat = mats + (u64)abl_site * (u64)rmax * (u64)rmax;
+    out_basis = mats + 2ull * (u64)rmax * (u64)rmax;
+    return rank;
+}
+
 __device__ __forceinline__ void apply_abl4_inplace_2048(
     float (&vals)[8],
     const void* abl_slot,
@@ -1175,22 +1208,15 @@ __device__ __forceinline__ void apply_abl4_inplace_2048(
     float* s_proj,
     u32 vec4_layout
 ) {
-    if (!abl_slot) return;
-    const Qwen4AblSlotHeader* hdr = (const Qwen4AblSlotHeader*)abl_slot;
-    u32 h = hdr->hidden_size;
-    u32 nl = hdr->num_layers;
-    u32 rmax = hdr->max_rank;
-    float gscale = (abl_scale_override >= 0.0f) ? (hdr->scale * abl_scale_override) : hdr->scale;
-    if (h == 0u || rmax == 0u || abl_layer >= nl || abl_site >= 2u || gscale == 0.0f) return;
-
-    u64 layer_stride = 4ull + (2ull * (u64)rmax * (u64)rmax + (u64)h * (u64)rmax) * 4ull;
-    const u8* lbase = (const u8*)abl_slot + 16ull + (u64)abl_layer * layer_stride;
-    u32 rank = *(const u32*)lbase;
-    if (rank == 0u || rank > 4u || rank > rmax) return;
-
-    const float* mats = (const float*)(lbase + 4ull);
-    const float* m_mat = mats + (u64)abl_site * (u64)rmax * (u64)rmax;
-    const float* basis = mats + 2ull * (u64)rmax * (u64)rmax;
+    u32 h = 0u;
+    u32 rmax = 0u;
+    float gscale = 0.0f;
+    const float* m_mat = nullptr;
+    const float* basis = nullptr;
+    u32 rank = resolve_abl4_header(
+        abl_slot, abl_layer, abl_site, abl_scale_override, h, rmax, gscale, m_mat, basis
+    );
+    if (rank == 0u) return;
 
     u32 tid = threadIdx.x;
     u32 lane = tid & 31u;
@@ -1240,6 +1266,26 @@ __device__ __forceinline__ void apply_abl4_inplace_2048(
     __syncthreads();
 }
 
+__device__ __forceinline__ float qwen4_moe_combine_scalar_elem(
+    const float* p_tok,
+    const float* rw_tok,
+    const float* sh_tok,
+    float g_sh,
+    u32 top_k,
+    u32 hidden_size,
+    u32 col
+) {
+    float acc = 0.0f;
+#pragma unroll 1
+    for (u32 e = 0u; e < top_k; ++e) {
+        acc = fmaf(rw_tok[e], p_tok[(u64)e * (u64)hidden_size + (u64)col], acc);
+    }
+    if (sh_tok) {
+        acc = fmaf(sh_tok[col], g_sh, acc);
+    }
+    return acc;
+}
+
 extern "C" __global__ __launch_bounds__(256, 2) void qwen4_moe_combine_abl_grwrite(
     const float* __restrict__ parts,
     const float* __restrict__ router_weights,
@@ -1259,8 +1305,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_moe_combine_abl_grwri
     u32 pdl
 ) {
     __shared__ float s_wred[8];
-    __shared__ float s_dots[4];
-    __shared__ float s_proj[4];
+    __shared__ float s_dots[64];
+    __shared__ float s_proj[64];
 
     pdl_wait(pdl);
     u32 tok = blockIdx.x;
@@ -1358,51 +1404,130 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_moe_combine_abl_grwri
         return;
     }
 
-    float vals[8];
-#pragma unroll
-    for (u32 j = 0u; j < 8u; ++j) {
-        u32 col = tid + j * 256u;
-        float acc = 0.0f;
-        if (col < hidden_size) {
-#pragma unroll 1
-            for (u32 e = 0u; e < top_k; ++e) {
-                float w = router_weights[(u64)tok * (u64)top_k + (u64)e];
-                float p = parts[((u64)tok * (u64)top_k + (u64)e) * (u64)hidden_size + (u64)col];
-                acc = fmaf(w, p, acc);
-            }
-            if (shared_raw) {
-                acc = fmaf(shared_raw[(u64)tok * (u64)hidden_size + (u64)col], g_sh, acc);
-            }
-        }
-        vals[j] = acc;
-    }
-
-    if (abl_slot && hidden_size <= 2048u) {
-        apply_abl4_inplace_2048(vals, abl_slot, abl_layer, abl_site, abl_scale_override, s_wred, s_dots, s_proj, 0u);
-    }
-
-    if (block_out) {
+    if (hidden_size <= 2048u) {
+        float vals[8];
 #pragma unroll
         for (u32 j = 0u; j < 8u; ++j) {
             u32 col = tid + j * 256u;
+            float acc = 0.0f;
             if (col < hidden_size) {
-                block_out[(u64)tok * (u64)hidden_size + (u64)col] = vals[j];
+#pragma unroll 1
+                for (u32 e = 0u; e < top_k; ++e) {
+                    float w = router_weights[(u64)tok * (u64)top_k + (u64)e];
+                    float p = parts[((u64)tok * (u64)top_k + (u64)e) * (u64)hidden_size + (u64)col];
+                    acc = fmaf(w, p, acc);
+                }
+                if (shared_raw) {
+                    acc = fmaf(shared_raw[(u64)tok * (u64)hidden_size + (u64)col], g_sh, acc);
+                }
             }
+            vals[j] = acc;
         }
-    }
 
-    if (r_streams && inject_scale) {
-        u64 hc_dim = (u64)hc_count * (u64)hidden_size;
-        float* r_tok = r_streams + (u64)tok * hc_dim;
-        for (u32 c = 0u; c < hc_count; ++c) {
-            float isc = inject_scale[(u64)tok * (u64)hc_count + (u64)c];
-            float* rc = r_tok + (u64)c * (u64)hidden_size;
+        if (abl_slot) {
+            apply_abl4_inplace_2048(vals, abl_slot, abl_layer, abl_site, abl_scale_override, s_wred, s_dots, s_proj, 0u);
+        }
+
+        if (block_out) {
 #pragma unroll
             for (u32 j = 0u; j < 8u; ++j) {
                 u32 col = tid + j * 256u;
                 if (col < hidden_size) {
-                    rc[col] = fmaf(vals[j], isc, rc[col]);
+                    block_out[(u64)tok * (u64)hidden_size + (u64)col] = vals[j];
                 }
+            }
+        }
+
+        if (r_streams && inject_scale) {
+            u64 hc_dim = (u64)hc_count * (u64)hidden_size;
+            float* r_tok = r_streams + (u64)tok * hc_dim;
+            for (u32 c = 0u; c < hc_count; ++c) {
+                float isc = inject_scale[(u64)tok * (u64)hc_count + (u64)c];
+                float* rc = r_tok + (u64)c * (u64)hidden_size;
+#pragma unroll
+                for (u32 j = 0u; j < 8u; ++j) {
+                    u32 col = tid + j * 256u;
+                    if (col < hidden_size) {
+                        rc[col] = fmaf(vals[j], isc, rc[col]);
+                    }
+                }
+            }
+        }
+        pdl_launch_dependents(pdl);
+        return;
+    }
+
+    const float* rw_tok = router_weights + (u64)tok * (u64)top_k;
+    const float* p_tok = parts + (u64)tok * (u64)top_k * (u64)hidden_size;
+    const float* sh_tok = shared_raw ? (shared_raw + (u64)tok * (u64)hidden_size) : nullptr;
+    float* bo = block_out ? (block_out + (u64)tok * (u64)hidden_size) : nullptr;
+    if (bo) {
+        for (u32 col = tid; col < hidden_size; col += 256u) {
+            bo[col] = qwen4_moe_combine_scalar_elem(p_tok, rw_tok, sh_tok, g_sh, top_k, hidden_size, col);
+        }
+        __syncthreads();
+    }
+
+    u32 abl_h = 0u;
+    u32 rmax = 0u;
+    float gscale = 0.0f;
+    const float* m_mat = nullptr;
+    const float* basis = nullptr;
+    u32 rank = resolve_abl4_header(
+        abl_slot, abl_layer, abl_site, abl_scale_override, abl_h, rmax, gscale, m_mat, basis
+    );
+    if (rank > 0u) {
+        u32 lane = tid & 31u;
+        u32 warp = tid >> 5;
+        for (u32 r = 0u; r < rank; ++r) {
+            float d = 0.0f;
+            for (u32 col = tid; col < hidden_size; col += 256u) {
+                if (col < abl_h) {
+                    float v = bo
+                        ? bo[col]
+                        : qwen4_moe_combine_scalar_elem(p_tok, rw_tok, sh_tok, g_sh, top_k, hidden_size, col);
+                    d = fmaf(v, basis[(u64)col * (u64)rmax + (u64)r], d);
+                }
+            }
+#pragma unroll
+            for (i32 o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+            if (lane == 0u) s_wred[warp] = d;
+            __syncthreads();
+            if (tid == 0u) {
+                float tot = 0.0f;
+#pragma unroll
+                for (u32 w = 0u; w < 8u; ++w) tot += s_wred[w];
+                s_dots[r] = tot;
+            }
+            __syncthreads();
+        }
+        if (tid < rank) {
+            float acc = 0.0f;
+            for (u32 j = 0u; j < rank; ++j) {
+                acc = fmaf(m_mat[(u64)tid * (u64)rmax + (u64)j], s_dots[j], acc);
+            }
+            s_proj[tid] = gscale * acc;
+        }
+        __syncthreads();
+    }
+
+    u64 hc_dim = (u64)hc_count * (u64)hidden_size;
+    float* r_tok = (r_streams && inject_scale) ? (r_streams + (u64)tok * hc_dim) : nullptr;
+    for (u32 col = tid; col < hidden_size; col += 256u) {
+        float v = bo
+            ? bo[col]
+            : qwen4_moe_combine_scalar_elem(p_tok, rw_tok, sh_tok, g_sh, top_k, hidden_size, col);
+        if (rank > 0u && col < abl_h) {
+            for (u32 r = 0u; r < rank; ++r) {
+                v -= s_proj[r] * basis[(u64)col * (u64)rmax + (u64)r];
+            }
+            if (bo) bo[col] = v;
+        }
+        if (r_tok) {
+            for (u32 c = 0u; c < hc_count; ++c) {
+                float isc = inject_scale[(u64)tok * (u64)hc_count + (u64)c];
+                float* rc = r_tok + (u64)c * (u64)hidden_size;
+                rc[col] = fmaf(v, isc, rc[col]);
             }
         }
     }
@@ -5137,7 +5262,7 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_hc_inject_scale_prefill(
     pdl_launch_dependents(pdl);
 }
 
-extern "C" __global__ __launch_bounds__(256) void qwen4_hc_write_abl(
+extern "C" __global__ __launch_bounds__(256, 2) void qwen4_hc_write_abl(
     const void* __restrict__ block_in,
     u32 in_bf16,
     const void* __restrict__ abl_slot,
@@ -5152,8 +5277,8 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_hc_write_abl(
     u32 pdl
 ) {
     __shared__ float s_wred[8];
-    __shared__ float s_dots[4];
-    __shared__ float s_proj[4];
+    __shared__ float s_dots[64];
+    __shared__ float s_proj[64];
 
     pdl_wait(pdl);
     u32 tok = blockIdx.x;
@@ -5213,30 +5338,91 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_hc_write_abl(
         return;
     }
 
-    float vals[8];
+    if (hidden_size <= 2048u) {
+        float vals[8];
 #pragma unroll
-    for (u32 j = 0u; j < 8u; ++j) {
-        u32 col = tid + j * 256u;
-        vals[j] = (col < hidden_size)
-            ? ld_act(block_in, (u64)tok * (u64)hidden_size + (u64)col, in_bf16)
-            : 0.0f;
+        for (u32 j = 0u; j < 8u; ++j) {
+            u32 col = tid + j * 256u;
+            vals[j] = (col < hidden_size)
+                ? ld_act(block_in, (u64)tok * (u64)hidden_size + (u64)col, in_bf16)
+                : 0.0f;
+        }
+
+        if (abl_slot) {
+            apply_abl4_inplace_2048(vals, abl_slot, abl_layer, abl_site, abl_scale_override, s_wred, s_dots, s_proj, 0u);
+        }
+
+        u64 hc_dim = (u64)hc_count * (u64)hidden_size;
+        float* r_tok = r_streams + (u64)tok * hc_dim;
+        for (u32 c = 0u; c < hc_count; ++c) {
+            float isc = inject_scale[(u64)tok * (u64)hc_count + (u64)c];
+            float* rc = r_tok + (u64)c * (u64)hidden_size;
+#pragma unroll
+            for (u32 j = 0u; j < 8u; ++j) {
+                u32 col = tid + j * 256u;
+                if (col < hidden_size) {
+                    rc[col] = fmaf(vals[j], isc, rc[col]);
+                }
+            }
+        }
+        pdl_launch_dependents(pdl);
+        return;
     }
 
-    if (abl_slot && hidden_size <= 2048u) {
-        apply_abl4_inplace_2048(vals, abl_slot, abl_layer, abl_site, abl_scale_override, s_wred, s_dots, s_proj, 0u);
+    u32 abl_h = 0u;
+    u32 rmax = 0u;
+    float gscale = 0.0f;
+    const float* m_mat = nullptr;
+    const float* basis = nullptr;
+    u32 rank = resolve_abl4_header(
+        abl_slot, abl_layer, abl_site, abl_scale_override, abl_h, rmax, gscale, m_mat, basis
+    );
+    if (rank > 0u) {
+        u32 lane = tid & 31u;
+        u32 warp = tid >> 5;
+        for (u32 r = 0u; r < rank; ++r) {
+            float d = 0.0f;
+            for (u32 col = tid; col < hidden_size; col += 256u) {
+                if (col < abl_h) {
+                    float v = ld_act(block_in, (u64)tok * (u64)hidden_size + (u64)col, in_bf16);
+                    d = fmaf(v, basis[(u64)col * (u64)rmax + (u64)r], d);
+                }
+            }
+#pragma unroll
+            for (i32 o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+            if (lane == 0u) s_wred[warp] = d;
+            __syncthreads();
+            if (tid == 0u) {
+                float tot = 0.0f;
+#pragma unroll
+                for (u32 w = 0u; w < 8u; ++w) tot += s_wred[w];
+                s_dots[r] = tot;
+            }
+            __syncthreads();
+        }
+        if (tid < rank) {
+            float acc = 0.0f;
+            for (u32 j = 0u; j < rank; ++j) {
+                acc = fmaf(m_mat[(u64)tid * (u64)rmax + (u64)j], s_dots[j], acc);
+            }
+            s_proj[tid] = gscale * acc;
+        }
+        __syncthreads();
     }
 
     u64 hc_dim = (u64)hc_count * (u64)hidden_size;
     float* r_tok = r_streams + (u64)tok * hc_dim;
-    for (u32 c = 0u; c < hc_count; ++c) {
-        float isc = inject_scale[(u64)tok * (u64)hc_count + (u64)c];
-        float* rc = r_tok + (u64)c * (u64)hidden_size;
-#pragma unroll
-        for (u32 j = 0u; j < 8u; ++j) {
-            u32 col = tid + j * 256u;
-            if (col < hidden_size) {
-                rc[col] = fmaf(vals[j], isc, rc[col]);
+    for (u32 col = tid; col < hidden_size; col += 256u) {
+        float v = ld_act(block_in, (u64)tok * (u64)hidden_size + (u64)col, in_bf16);
+        if (rank > 0u && col < abl_h) {
+            for (u32 r = 0u; r < rank; ++r) {
+                v -= s_proj[r] * basis[(u64)col * (u64)rmax + (u64)r];
             }
+        }
+        for (u32 c = 0u; c < hc_count; ++c) {
+            float isc = inject_scale[(u64)tok * (u64)hc_count + (u64)c];
+            float* rc = r_tok + (u64)c * (u64)hidden_size;
+            rc[col] = fmaf(v, isc, rc[col]);
         }
     }
     pdl_launch_dependents(pdl);
@@ -6234,9 +6420,16 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_prep_kv_append(
     u32 cell_pos = positions_dev ? positions_dev[tok] : (start_pos + tok);
     if (d < 64u) {
         u32 pair = (d < 32u) ? d : (d - 32u);
-        i32 rot_pos = mrope_pos3_dev
-            ? mrope_pos3_dev[(u64)cell_pos * 3ull + (u64)(pair % 3u)]
-            : (i32)cell_pos;
+        i32 rot_pos;
+        if (!mrope_pos3_dev) {
+            rot_pos = (i32)cell_pos;
+        } else {
+            u32 filled = (u32)mrope_pos3_dev[0];
+            i32 delta = mrope_pos3_dev[1];
+            rot_pos = (cell_pos < filled)
+                ? mrope_pos3_dev[4ull + (u64)cell_pos * 3ull + (u64)(pair % 3u)]
+                : ((i32)cell_pos + delta);
+        }
         float freq = q4_powf_pos(rope_theta, -2.0f * (float)pair * (1.0f / 64.0f));
         float sn, cs;
         q4_sincos_f64((double)rot_pos * (double)freq, sn, cs);
@@ -6353,9 +6546,16 @@ extern "C" __global__ __launch_bounds__(128) void qwen4_qsa_indexer_prep_and_poo
         u32 cell_pos = positions_dev ? positions_dev[tok] : (start_pos + tok);
         if (d < 64u) {
             u32 pair = (d < 32u) ? d : (d - 32u);
-            i32 rot_pos = mrope_pos3_dev
-                ? mrope_pos3_dev[(u64)cell_pos * 3ull + (u64)(pair % 3u)]
-                : (i32)cell_pos;
+            i32 rot_pos;
+            if (!mrope_pos3_dev) {
+                rot_pos = (i32)cell_pos;
+            } else {
+                u32 filled = (u32)mrope_pos3_dev[0];
+                i32 delta = mrope_pos3_dev[1];
+                rot_pos = (cell_pos < filled)
+                    ? mrope_pos3_dev[4ull + (u64)cell_pos * 3ull + (u64)(pair % 3u)]
+                    : ((i32)cell_pos + delta);
+            }
             float freq = q4_powf_pos(rope_theta, -2.0f * (float)pair * (1.0f / 64.0f));
             float sn, cs;
             q4_sincos_f64((double)rot_pos * (double)freq, sn, cs);
@@ -6398,9 +6598,16 @@ extern "C" __global__ __launch_bounds__(128) void qwen4_qsa_indexer_prep_and_poo
                 u32 blk_pos0 = blk << 2;
                 if (d < 64u) {
                     u32 pair = (d < 32u) ? d : (d - 32u);
-                    i32 rot_pos = mrope_pos3_dev
-                        ? mrope_pos3_dev[(u64)blk_pos0 * 3ull + (u64)(pair % 3u)]
-                        : (i32)blk_pos0;
+                    i32 rot_pos;
+                    if (!mrope_pos3_dev) {
+                        rot_pos = (i32)blk_pos0;
+                    } else {
+                        u32 filled = (u32)mrope_pos3_dev[0];
+                        i32 delta = mrope_pos3_dev[1];
+                        rot_pos = (blk_pos0 < filled)
+                            ? mrope_pos3_dev[4ull + (u64)blk_pos0 * 3ull + (u64)(pair % 3u)]
+                            : ((i32)blk_pos0 + delta);
+                    }
                     float freq = q4_powf_pos(rope_theta, -2.0f * (float)pair * (1.0f / 64.0f));
                     float sn, cs;
                     q4_sincos_f64((double)rot_pos * (double)freq, sn, cs);

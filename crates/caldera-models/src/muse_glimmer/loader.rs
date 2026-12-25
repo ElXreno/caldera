@@ -195,6 +195,9 @@ pub struct GlimmerSeqState<'a> {
     pub(crate) lookahead: Option<VerifiedLookahead>,
     pub(crate) token_history: Vec<u32>,
     pub(crate) last_linear_row_off: usize,
+    pub(crate) last_linear_tokens: Vec<u32>,
+    pub(crate) swa_max_written: usize,
+    pub(crate) df_max_written: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -206,7 +209,8 @@ pub(crate) struct TargetDecodeGraphKey {
     pub rows1: u8,
     pub bucket1: u32,
     pub abl_active: bool,
-    pub num_banned: u8,
+    pub num_banned0: u8,
+    pub num_banned1: u8,
     pub tree_flags: u8,
 }
 
@@ -223,7 +227,7 @@ pub(crate) struct GlimmerHostIoPage {
     pub tokens: [u32; GLIMMER_PREFILL_CHUNK],
     pub positions: [u32; GLIMMER_PREFILL_CHUNK],
     pub skip_mask: [u8; GLIMMER_PREFILL_CHUNK],
-    pub banned: [u32; 16],
+    pub banned: [u32; GLIMMER_MAX_BATCH * 16],
     pub greedy_ids: [u32; GLIMMER_MAX_VERIFY_ROWS],
     pub greedy_pmax: [f32; GLIMMER_MAX_VERIFY_ROWS],
     pub df_anchors: [u32; GLIMMER_MAX_BATCH],
@@ -306,6 +310,7 @@ pub(crate) struct GlimmerScratch<'a> {
     pub d_kv_ptrs: CuDevicePtr,
     pub d_layer_is_swa: CuDevicePtr,
     pub host_io: PinnedHostMmap<'a>,
+    pub host_logits: PinnedHostMmap<'a>,
 }
 
 impl GlimmerScratch<'_> {
@@ -359,7 +364,36 @@ pub struct MuseGlimmerModel<'a> {
     pub(crate) seen_decode_keys: std::collections::HashSet<TargetDecodeGraphKey>,
     pub(crate) dflash_graphs: HashMap<DFlashDraftGraphKey, CapturedGraph<'a>>,
     pub(crate) vision_cache: VisionMediaCache,
+    pub(crate) vision_state: Option<crate::muse_glimmer::vision::MuseGlimmerVisionState<'a>>,
     pub(crate) profile: MuseGlimmerPhaseProfile,
+}
+
+struct VramAllocGuard<'a>(&'a CudaRuntime, CuDevicePtr);
+
+impl<'a> VramAllocGuard<'a> {
+    fn new(rt: &'a CudaRuntime, bytes: usize) -> Result<Self, ModelError> {
+        Ok(Self(rt, rt.alloc_bytes(bytes)?))
+    }
+
+    fn ptr(&self) -> CuDevicePtr {
+        self.1
+    }
+
+    fn disarm(mut self) -> CuDevicePtr {
+        let p = self.1;
+        self.1 = 0;
+        p
+    }
+}
+
+impl Drop for VramAllocGuard<'_> {
+    fn drop(&mut self) {
+        if self.1 != 0 {
+            let _ = self.0.blocking_sync_compute();
+            let _ = self.0.blocking_sync_copy();
+            let _ = self.0.free_bytes(self.1);
+        }
+    }
 }
 
 unsafe impl Send for MuseGlimmerModel<'_> {}
@@ -482,6 +516,13 @@ impl<'a> MuseGlimmerModel<'a> {
         rt.bind_current_thread()?;
         let basalt = BasaltFile::open(path)?;
         let cfg = MuseGlimmerConfig::from_basalt(path, &basalt)?;
+        let max_supported_vocab = GLIMMER_MAX_LOGPROB_CHUNKS * GLIMMER_LOGPROB_CHUNK;
+        if cfg.vocab_size > max_supported_vocab {
+            return Err(ModelError::InvalidConfig(format!(
+                "vocab_size {} exceeds max supported {}",
+                cfg.vocab_size, max_supported_vocab
+            )));
+        }
         let global_kv_format = match opts.kv_dtype {
             DType::F16 | DType::Bf16 => HybridKvFormat::Fp16,
             _ => HybridKvFormat::NvFp4,
@@ -723,15 +764,10 @@ impl<'a> MuseGlimmerModel<'a> {
         };
 
         let dense_slab_bytes = align_up(planner.cursor.max(TENSOR_ALIGN), TENSOR_ALIGN);
-        let dense_slab = rt.alloc_bytes(dense_slab_bytes)?;
+        let dense_slab_guard = VramAllocGuard::new(rt, dense_slab_bytes)?;
+        let dense_slab = dense_slab_guard.ptr();
         let uploaded_dense_bytes =
-            match upload_dense_slab_from_basalt(rt, &basalt, &planner, dense_slab) {
-                Ok(b) => b,
-                Err(e) => {
-                    let _ = rt.free_bytes(dense_slab);
-                    return Err(e);
-                }
-            };
+            upload_dense_slab_from_basalt(rt, &basalt, &planner, dense_slab)?;
 
         let mut norms_host: Vec<u8> = Vec::new();
         let mut push_f32_vec = |vals: &[f32]| -> usize {
@@ -895,18 +931,9 @@ impl<'a> MuseGlimmerModel<'a> {
 
         let norms_bytes = align_up(norms_host.len().max(TENSOR_ALIGN), TENSOR_ALIGN);
         norms_host.resize(norms_bytes, 0);
-        let norms_slab = match rt.alloc_bytes(norms_bytes) {
-            Ok(p) => p,
-            Err(err) => {
-                let _ = rt.free_bytes(dense_slab);
-                return Err(ModelError::Cuda(err));
-            }
-        };
-        if let Err(err) = rt.copy_htod_async(norms_slab, &norms_host, rt.compute_stream) {
-            let _ = rt.free_bytes(norms_slab);
-            let _ = rt.free_bytes(dense_slab);
-            return Err(ModelError::Cuda(err));
-        }
+        let norms_slab_guard = VramAllocGuard::new(rt, norms_bytes)?;
+        let norms_slab = norms_slab_guard.ptr();
+        rt.copy_htod_async(norms_slab, &norms_host, rt.compute_stream)?;
 
         let output = NvFp4WeightGpu {
             w_ptr: dense_slab + out_off as u64,
@@ -1061,14 +1088,7 @@ impl<'a> MuseGlimmerModel<'a> {
             _ => None,
         };
 
-        let abl4_slot = match rt.alloc_bytes(GLIMMER_ABL4_SLOT_BYTES) {
-            Ok(p) => p,
-            Err(err) => {
-                let _ = rt.free_bytes(norms_slab);
-                let _ = rt.free_bytes(dense_slab);
-                return Err(ModelError::Cuda(err));
-            }
-        };
+        let abl4_slot_guard = VramAllocGuard::new(rt, GLIMMER_ABL4_SLOT_BYTES)?;
 
         let max_ctx_cells = opts.ctx_size.clamp(64, cfg.context_length.max(64));
         let farkv_chunk_cells = opts
@@ -1138,15 +1158,9 @@ impl<'a> MuseGlimmerModel<'a> {
             seq_offs.push((swa_k_offs, swa_v_offs, gk_offs, gv_offs, dk_offs, dv_offs));
         }
         let kv_slab_bytes = align_up(kv_cursor.max(TENSOR_ALIGN), TENSOR_ALIGN);
-        let kv_slab = match rt.alloc_bytes(kv_slab_bytes) {
-            Ok(p) => p,
-            Err(err) => {
-                let _ = rt.free_bytes(abl4_slot);
-                let _ = rt.free_bytes(norms_slab);
-                let _ = rt.free_bytes(dense_slab);
-                return Err(ModelError::Cuda(err));
-            }
-        };
+        let kv_slab_guard = VramAllocGuard::new(rt, kv_slab_bytes)?;
+        let kv_slab = kv_slab_guard.ptr();
+        rt.memset_async(kv_slab, 0, kv_slab_bytes, rt.compute_stream)?;
 
         let build_seq = |idx: usize| -> GlimmerSeqState<'a> {
             let (ref sk, ref sv, ref gk, ref gv, ref dk, ref dv) = seq_offs[idx];
@@ -1167,20 +1181,18 @@ impl<'a> MuseGlimmerModel<'a> {
                 lookahead: None,
                 token_history: Vec::new(),
                 last_linear_row_off: 0,
+                last_linear_tokens: Vec::new(),
+                swa_max_written: 0,
+                df_max_written: 0,
             }
         };
         let seqs = [build_seq(0), build_seq(1)];
 
-        let scratch = match alloc_glimmer_scratch(rt, &cfg, farkv_chunk_cells * global_cell_bytes) {
-            Ok(s) => s,
-            Err(err) => {
-                let _ = rt.free_bytes(kv_slab);
-                let _ = rt.free_bytes(abl4_slot);
-                let _ = rt.free_bytes(norms_slab);
-                let _ = rt.free_bytes(dense_slab);
-                return Err(err);
-            }
-        };
+        let scratch = alloc_glimmer_scratch(rt, &cfg, farkv_chunk_cells * global_cell_bytes)?;
+        let dense_slab = dense_slab_guard.disarm();
+        let norms_slab = norms_slab_guard.disarm();
+        let abl4_slot = abl4_slot_guard.disarm();
+        let kv_slab = kv_slab_guard.disarm();
 
         let mut model = Self {
             rt,
@@ -1223,6 +1235,7 @@ impl<'a> MuseGlimmerModel<'a> {
             seen_decode_keys: std::collections::HashSet::new(),
             dflash_graphs: HashMap::new(),
             vision_cache: VisionMediaCache::default(),
+            vision_state: None,
             profile: MuseGlimmerPhaseProfile::default(),
         };
 
@@ -1369,6 +1382,27 @@ impl<'a> MuseGlimmerModel<'a> {
         }
     }
 
+    pub(crate) fn swa_ring_wrapped_for(&self, slot: usize, target_len: usize) -> bool {
+        if target_len == 0 || self.swa_ring_cells == 0 || !self.layers.iter().any(|l| l.is_swa) {
+            return false;
+        }
+        let s = &self.seqs[slot];
+        let old_written = s.seq_len.max(s.swa_max_written);
+        old_written.saturating_sub(self.swa_ring_cells as usize)
+            > target_len.saturating_sub(self.cfg.sliding_window)
+    }
+
+    pub fn can_reuse_prefix(&self, slot: usize, target_len: usize) -> bool {
+        if slot >= GLIMMER_MAX_BATCH || target_len > self.seqs[slot].seq_len {
+            return false;
+        }
+        if target_len == 0 {
+            return true;
+        }
+        target_len >= self.seqs[slot].global_near_base_pos
+            && !self.swa_ring_wrapped_for(slot, target_len)
+    }
+
     pub fn reset_seq(&mut self, slot: usize) -> Result<(), ModelError> {
         if slot >= GLIMMER_MAX_BATCH {
             return Err(ModelError::InvalidConfig(format!(
@@ -1385,6 +1419,10 @@ impl<'a> MuseGlimmerModel<'a> {
         s.pending_commit = None;
         s.lookahead = None;
         s.token_history.clear();
+        s.last_linear_row_off = 0;
+        s.last_linear_tokens.clear();
+        s.swa_max_written = 0;
+        s.df_max_written = 0;
         Ok(())
     }
 
@@ -1398,19 +1436,39 @@ impl<'a> MuseGlimmerModel<'a> {
             return self.reset_seq(slot);
         }
         self.clear_spec_state(slot);
-        let s = &mut self.seqs[slot];
-        if target_len > s.seq_len {
+        let old_seq_len = self.seqs[slot].seq_len;
+        if target_len > old_seq_len {
             return Err(ModelError::InvalidConfig(format!(
-                "truncate_seq target {target_len} > seq_len {}",
-                s.seq_len
+                "truncate_seq target {target_len} > seq_len {old_seq_len}"
             )));
         }
-        if target_len < s.global_near_base_pos {
-            return self.reset_seq(slot);
+        if target_len < self.seqs[slot].global_near_base_pos {
+            let _ = self.reset_seq(slot);
+            return Err(ModelError::InvalidConfig(format!(
+                "truncate_seq target {target_len} < global_near_base_pos",
+            )));
         }
+        if self.swa_ring_wrapped_for(slot, target_len) {
+            let _ = self.reset_seq(slot);
+            return Err(ModelError::InvalidConfig(format!(
+                "truncate_seq target {target_len} invalidated by wrapped SWA ring (old_seq_len={old_seq_len})"
+            )));
+        }
+        let df_cap = self.df_ring_cap as usize;
+        let s = &mut self.seqs[slot];
+        s.swa_max_written = s.swa_max_written.max(old_seq_len);
         s.seq_len = target_len;
-        s.df_end_pos = s.df_end_pos.min(target_len);
-        s.df_min_pos = s.df_min_pos.min(s.df_end_pos);
+        let old_df_written = s.df_max_written.max(s.df_end_pos);
+        let surviving_df_min = s.df_min_pos.max(old_df_written.saturating_sub(df_cap));
+        let clamped_df_end = s.df_end_pos.min(target_len);
+        if df_cap == 0 || target_len <= surviving_df_min || clamped_df_end < target_len {
+            s.df_min_pos = 0;
+            s.df_end_pos = 0;
+        } else {
+            s.df_min_pos = surviving_df_min;
+            s.df_end_pos = clamped_df_end;
+        }
+        s.df_max_written = old_df_written;
         if s.token_history.len() >= target_len {
             s.token_history.truncate(target_len);
         } else {
@@ -1442,18 +1500,29 @@ impl<'a> MuseGlimmerModel<'a> {
                 self.seqs[src_slot].seq_len
             )));
         }
+        if self.swa_ring_wrapped_for(src_slot, prefix_len) {
+            return Err(ModelError::InvalidConfig(format!(
+                "copy_seq_prefix len {prefix_len} invalidated by wrapped SWA ring on slot {src_slot}"
+            )));
+        }
         self.rt.bind_current_thread()?;
         let st = self.rt.compute_stream;
 
-        let swa_bytes = (self.swa_ring_cells as usize) * self.swa_cell_bytes;
-        for idx in 0..self.seqs[src_slot].swa_k.len() {
-            let sk = self.seqs[src_slot].swa_k[idx];
-            let dk = self.seqs[dst_slot].swa_k[idx];
-            let sv = self.seqs[src_slot].swa_v[idx];
-            let dv = self.seqs[dst_slot].swa_v[idx];
-            unsafe {
-                check_cu((self.rt.api.cu_memcpy_dtod_async)(dk, sk, swa_bytes, st))?;
-                check_cu((self.rt.api.cu_memcpy_dtod_async)(dv, sv, swa_bytes, st))?;
+        let src_swa_written = self.seqs[src_slot]
+            .swa_max_written
+            .max(self.seqs[src_slot].seq_len);
+        let swa_copy_cells = src_swa_written.min(self.swa_ring_cells as usize);
+        let swa_bytes = swa_copy_cells * self.swa_cell_bytes;
+        if swa_bytes > 0 {
+            for idx in 0..self.seqs[src_slot].swa_k.len() {
+                let sk = self.seqs[src_slot].swa_k[idx];
+                let dk = self.seqs[dst_slot].swa_k[idx];
+                let sv = self.seqs[src_slot].swa_v[idx];
+                let dv = self.seqs[dst_slot].swa_v[idx];
+                unsafe {
+                    check_cu((self.rt.api.cu_memcpy_dtod_async)(dk, sk, swa_bytes, st))?;
+                    check_cu((self.rt.api.cu_memcpy_dtod_async)(dv, sv, swa_bytes, st))?;
+                }
             }
         }
 
@@ -1507,6 +1576,19 @@ impl<'a> MuseGlimmerModel<'a> {
 
         let src_df_min = self.seqs[src_slot].df_min_pos;
         let src_df_end = self.seqs[src_slot].df_end_pos;
+        let src_df_written = self.seqs[src_slot].df_max_written.max(src_df_end);
+        let src_swa_written = self.seqs[src_slot]
+            .swa_max_written
+            .max(self.seqs[src_slot].seq_len);
+        let df_cap = self.df_ring_cap as usize;
+        let surviving_df_min = src_df_min.max(src_df_written.saturating_sub(df_cap));
+        let clamped_df_end = src_df_end.min(prefix_len);
+        let (dst_df_min, dst_df_end) =
+            if df_cap == 0 || prefix_len <= surviving_df_min || clamped_df_end < prefix_len {
+                (0, 0)
+            } else {
+                (surviving_df_min, clamped_df_end)
+            };
         let prefix_hist = if self.seqs[src_slot].token_history.len() >= prefix_len {
             self.seqs[src_slot].token_history[..prefix_len].to_vec()
         } else {
@@ -1516,11 +1598,15 @@ impl<'a> MuseGlimmerModel<'a> {
         dst.seq_len = prefix_len;
         dst.global_near_base_pos = near_base.min(prefix_len);
         dst.far_chunks = cloned_far;
-        dst.df_end_pos = src_df_end.min(prefix_len);
-        dst.df_min_pos = src_df_min.min(dst.df_end_pos);
+        dst.df_min_pos = dst_df_min;
+        dst.df_end_pos = dst_df_end;
+        dst.df_max_written = src_df_written;
+        dst.swa_max_written = src_swa_written;
         dst.pending_tree = None;
         dst.pending_commit = None;
         dst.lookahead = None;
+        dst.last_linear_row_off = 0;
+        dst.last_linear_tokens.clear();
         dst.token_history = prefix_hist;
         Ok(())
     }
@@ -1533,7 +1619,7 @@ impl<'a> MuseGlimmerModel<'a> {
         if slot >= GLIMMER_MAX_BATCH || incoming_tokens == 0 {
             return Ok(());
         }
-        let live_end = self.seqs[slot]
+        let mut live_end = self.seqs[slot]
             .lookahead
             .as_ref()
             .map(|la| la.kv_end_pos.max(self.seqs[slot].seq_len))
@@ -1556,7 +1642,15 @@ impl<'a> MuseGlimmerModel<'a> {
                 .saturating_sub(self.seqs[slot].global_near_base_pos);
             let spill_cells = self.farkv_chunk_cells.min(cur_committed_near);
             if spill_cells == 0 {
-                break;
+                if self.seqs[slot].lookahead.is_some() {
+                    self.clear_spec_state(slot);
+                    live_end = self.seqs[slot].seq_len;
+                    continue;
+                }
+                return Err(ModelError::InvalidConfig(format!(
+                    "incoming_tokens {incoming_tokens} exceeds near_kv_cells {} with 0 committed spillable cells",
+                    self.near_kv_cells
+                )));
             }
             let cur_live_near = live_end.saturating_sub(self.seqs[slot].global_near_base_pos);
             let layer_plane_bytes = align_up(spill_cells * self.global_cell_bytes, TENSOR_ALIGN);
@@ -1564,27 +1658,34 @@ impl<'a> MuseGlimmerModel<'a> {
             let mut pinned = PinnedHostMmap::alloc_and_register(self.rt, total_chunk_bytes, 0)?;
             let copy_bytes = spill_cells * self.global_cell_bytes;
             let st = self.rt.compute_stream;
-            for gl in 0..num_global {
-                let k_off = (gl * 2) * layer_plane_bytes;
-                let v_off = k_off + layer_plane_bytes;
-                let k_dev = self.seqs[slot].global_near_k[gl];
-                let v_dev = self.seqs[slot].global_near_v[gl];
-                unsafe {
-                    self.rt.copy_dtoh_async_raw(
-                        pinned.as_mut_ptr().add(k_off) as *mut c_void,
-                        k_dev,
-                        copy_bytes,
-                        st,
-                    )?;
-                    self.rt.copy_dtoh_async_raw(
-                        pinned.as_mut_ptr().add(v_off) as *mut c_void,
-                        v_dev,
-                        copy_bytes,
-                        st,
-                    )?;
+            let copy_res = (|| -> Result<(), ModelError> {
+                for gl in 0..num_global {
+                    let k_off = (gl * 2) * layer_plane_bytes;
+                    let v_off = k_off + layer_plane_bytes;
+                    let k_dev = self.seqs[slot].global_near_k[gl];
+                    let v_dev = self.seqs[slot].global_near_v[gl];
+                    unsafe {
+                        self.rt.copy_dtoh_async_raw(
+                            pinned.as_mut_ptr().add(k_off) as *mut c_void,
+                            k_dev,
+                            copy_bytes,
+                            st,
+                        )?;
+                        self.rt.copy_dtoh_async_raw(
+                            pinned.as_mut_ptr().add(v_off) as *mut c_void,
+                            v_dev,
+                            copy_bytes,
+                            st,
+                        )?;
+                    }
                 }
+                self.rt.blocking_sync_compute()?;
+                Ok(())
+            })();
+            if let Err(err) = copy_res {
+                let _ = self.rt.blocking_sync_compute();
+                return Err(err);
             }
-            self.rt.blocking_sync_compute()?;
 
             let remain_cells = cur_live_near - spill_cells;
             if remain_cells > 0 {
@@ -1796,7 +1897,7 @@ fn alloc_glimmer_scratch<'a>(
     let o_tokens = take(max_m * 4);
     let o_positions = take(max_m * 4);
     let o_skip_mask = take(max_m);
-    let o_banned = take(64);
+    let o_banned = take(GLIMMER_MAX_BATCH * 16 * 4);
     let o_x = take(max_m * e * 4);
     let o_act = take(max_m * e * 4);
     let o_qgkv = take(max_m * qg * 4);
@@ -1866,6 +1967,15 @@ fn alloc_glimmer_scratch<'a>(
     let host_io = match PinnedHostMmap::alloc_and_register(rt, io_bytes, 0) {
         Ok(h) => h,
         Err(err) => {
+            let _ = rt.free_bytes(slab);
+            return Err(ModelError::Cuda(err));
+        }
+    };
+    let logits_host_bytes = align_up((max_dec * vs * 4).max(max_m * e * 4), DIRECT_IO_ALIGN);
+    let host_logits = match PinnedHostMmap::alloc_and_register(rt, logits_host_bytes, 0) {
+        Ok(h) => h,
+        Err(err) => {
+            drop(host_io);
             let _ = rt.free_bytes(slab);
             return Err(ModelError::Cuda(err));
         }
@@ -1941,6 +2051,7 @@ fn alloc_glimmer_scratch<'a>(
         d_kv_ptrs: slab + o_kv_ptrs as u64,
         d_layer_is_swa: slab + o_layer_is_swa as u64,
         host_io,
+        host_logits,
     })
 }
 
@@ -1949,6 +2060,7 @@ impl Drop for MuseGlimmerModel<'_> {
         let _ = self.rt.bind_current_thread();
         let _ = self.rt.blocking_sync_compute();
         let _ = self.rt.blocking_sync_copy();
+        self.vision_state = None;
         self.decode_graphs.clear();
         self.dflash_graphs.clear();
         let _ = self.rt.free_bytes(self.scratch.slab);

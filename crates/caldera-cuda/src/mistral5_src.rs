@@ -6275,7 +6275,10 @@ extern "C" __global__ void mxfp8_decode_gemv(
     u32 group = lane >> 2;
     u32 tid = lane & 3u;
     u32 n_base = blockIdx.x * 16u;
-    if (n_base >= n) return;
+    if (n_base >= n) {
+        pdl_launch_dependents(pdl);
+        return;
+    }
 
     u32 n_chunks = k >> 7;
     u64 row_stride = (u64)n_chunks * 132ull;
@@ -6416,7 +6419,10 @@ extern "C" __global__ void mxfp8_decode_gemv_prequant(
     u32 n_base = blockIdx.x * 16u;
     u32 split_k = gridDim.y;
     u32 split_id = blockIdx.y;
-    if (n_base >= n) return;
+    if (n_base >= n) {
+        pdl_launch_dependents(pdl);
+        return;
+    }
 
     u32 n_chunks = k >> 7;
     u32 n_sgs = k >> 5;
@@ -6580,7 +6586,10 @@ extern "C" __global__ void mxfp8_prefill_gemm_qmma_64x32(
     pdl_wait(pdl);
     u32 n_base = blockIdx.x * 64u;
     u32 m_base = blockIdx.y * 32u;
-    if (n_base >= n || m_base >= m) return;
+    if (n_base >= n || m_base >= m) {
+        pdl_launch_dependents(pdl);
+        return;
+    }
     u32 m_cnt = m - m_base;
     if (m_cnt > 32u) m_cnt = 32u;
 
@@ -7517,7 +7526,10 @@ extern "C" __global__ void mxfp4_moe_grouped_gemv(
     pdl_wait(pdl);
     u32 task_idx = blockIdx.y;
     u32 n_base = blockIdx.x * 32u;
-    if (task_idx >= num_tasks || n_base >= n) return;
+    if (task_idx >= num_tasks || n_base >= n) {
+        pdl_launch_dependents(pdl);
+        return;
+    }
 
     u32 eid = task_expert_ids[task_idx];
     u64 base_ptr = (eid < num_experts) ? expert_table[eid] : 0ull;
@@ -7682,7 +7694,10 @@ extern "C" __global__ void mxfp4_moe_grouped_gemv_prequant(
     pdl_wait(pdl);
     u32 task_idx = blockIdx.y;
     u32 n_base = blockIdx.x * 16u;
-    if (task_idx >= num_tasks || n_base >= n) return;
+    if (task_idx >= num_tasks || n_base >= n) {
+        pdl_launch_dependents(pdl);
+        return;
+    }
 
     u32 eid = task_expert_ids[task_idx];
     u64 base_ptr = (eid < num_experts) ? expert_table[eid] : 0ull;
@@ -8292,25 +8307,37 @@ extern "C" __global__ void mxfp4_moe_prefill_grouped_gemm(
     u32 n_base = blockIdx.x * 128u;
     u32 g = blockIdx.y;
     u32 m_tile = blockIdx.z;
-    if (n_base >= n) return;
+    if (n_base >= n) {
+        pdl_launch_dependents(pdl);
+        return;
+    }
 
     u32 start;
     u32 end;
     u32 eid;
     if (group_offsets && group_expert_ids) {
-        if (g >= num_groups) return;
+        if (g >= num_groups) {
+            pdl_launch_dependents(pdl);
+            return;
+        }
         start = group_offsets[g];
         end = group_offsets[g + 1u];
         eid = group_expert_ids[g];
     } else {
-        if (g >= num_tasks || m_tile > 0u) return;
+        if (g >= num_tasks || m_tile > 0u) {
+            pdl_launch_dependents(pdl);
+            return;
+        }
         start = g;
         end = g + 1u;
         eid = task_expert_ids[g];
     }
 
     u32 tile_start = start + m_tile * 32u;
-    if (tile_start >= end) return;
+    if (tile_start >= end) {
+        pdl_launch_dependents(pdl);
+        return;
+    }
     u32 m_cnt = end - tile_start;
     if (m_cnt > 32u) m_cnt = 32u;
 
@@ -8544,25 +8571,37 @@ extern "C" __global__ void mxfp4_moe_prefill_grouped_gemm_prequant(
     u32 n_base = blockIdx.x * 128u;
     u32 g = blockIdx.y;
     u32 m_tile = blockIdx.z;
-    if (n_base >= n) return;
+    if (n_base >= n) {
+        pdl_launch_dependents(pdl);
+        return;
+    }
 
     u32 start;
     u32 end;
     u32 eid;
     if (group_offsets && group_expert_ids) {
-        if (g >= num_groups) return;
+        if (g >= num_groups) {
+            pdl_launch_dependents(pdl);
+            return;
+        }
         start = group_offsets[g];
         end = group_offsets[g + 1u];
         eid = group_expert_ids[g];
     } else {
-        if (g >= num_tasks || m_tile > 0u) return;
+        if (g >= num_tasks || m_tile > 0u) {
+            pdl_launch_dependents(pdl);
+            return;
+        }
         start = g;
         end = g + 1u;
         eid = task_expert_ids[g];
     }
 
     u32 tile_start = start + m_tile * 32u;
-    if (tile_start >= end) return;
+    if (tile_start >= end) {
+        pdl_launch_dependents(pdl);
+        return;
+    }
     u32 m_cnt = end - tile_start;
     if (m_cnt > 32u) m_cnt = 32u;
 
@@ -8778,25 +8817,37 @@ __device__ __forceinline__ void mxfp4_moe_prefill_gemm_pq_tiled(
     u32 n_base = blockIdx.x * N_TILE;
     u32 g = blockIdx.y;
     u32 m_tile = blockIdx.z;
-    if (n_base >= n) return;
+    if (n_base >= n) {
+        pdl_launch_dependents(pdl);
+        return;
+    }
 
     u32 start;
     u32 end;
     u32 eid;
     if (group_offsets && group_expert_ids) {
-        if (g >= num_groups) return;
+        if (g >= num_groups) {
+            pdl_launch_dependents(pdl);
+            return;
+        }
         start = group_offsets[g];
         end = group_offsets[g + 1u];
         eid = group_expert_ids[g];
     } else {
-        if (g >= num_tasks || m_tile > 0u) return;
+        if (g >= num_tasks || m_tile > 0u) {
+            pdl_launch_dependents(pdl);
+            return;
+        }
         start = g;
         end = g + 1u;
         eid = task_expert_ids[g];
     }
 
     u32 tile_start = start + m_tile * M_TILE;
-    if (tile_start >= end) return;
+    if (tile_start >= end) {
+        pdl_launch_dependents(pdl);
+        return;
+    }
     u32 m_cnt = end - tile_start;
     if (m_cnt > M_TILE) m_cnt = M_TILE;
 

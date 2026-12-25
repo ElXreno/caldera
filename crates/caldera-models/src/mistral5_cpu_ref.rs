@@ -2879,22 +2879,21 @@ mod tests {
 
     #[test]
     fn real_mistral5_basalt_smoke_forward_and_rss_budget() {
-        let model_path =
-            Path::new("/mnt/models/mistral-5-nano-basalt/Mistral-5-Nano-Preview-MXFP4.basalt");
+        let Some(model_raw) = std::env::var_os("CALDERA_TEST_MISTRAL5_MODEL") else {
+            return;
+        };
+        let model_path = Path::new(&model_raw);
         if !model_path.exists() {
-            eprintln!(
-                "skipping real_mistral5_basalt_smoke_forward_and_rss_budget: missing basalt model at {}",
-                model_path.display()
-            );
+            return;
+        }
+        let Some(abl_raw) = std::env::var_os("CALDERA_TEST_MISTRAL5_ABL") else {
+            return;
+        };
+        let abl_path = Path::new(&abl_raw);
+        if !abl_path.exists() {
             return;
         }
         let mut cpu = CpuMistral5Ref::open(model_path).unwrap();
-        let abl_path = Path::new("/mnt/models/mistral-5-nano-basalt/heretic-c7.abl4");
-        assert!(
-            abl_path.exists(),
-            "missing abl4 sidecar at {}",
-            abl_path.display()
-        );
         let abl = Abl4File::open(abl_path).unwrap();
         cpu.set_abl4(Some(abl), 1.0);
 

@@ -1,15 +1,16 @@
 use crate::dialect::{ChatDialect, ChatMessage, ChatRenderRequest, ChatRole, ToolDefinition};
 use crate::hf::HfTokEnv;
 use crate::parser::{ParseEvent, ParsedToolCall};
-use crate::template::build_jinja_environment;
+use crate::schema::{resolve_json_pointer, validate_json_schema};
+use crate::template::{build_jinja_environment, format_tool_value};
 use crate::vision::{
     ChatContentPart, ImageAttachment, PendingImageEntry, probe_image_dimensions,
     promote_staged_images_for_tokens, stage_rendered_images,
 };
-use crate::{ChatCodec, CodecError};
+use crate::{ChatCodec, CodecError, EncodedChat};
 use llguidance::toktrie::{TokEnv, TokTrie};
-use minijinja::context;
 use minijinja::value::Serde;
+use minijinja::{Environment, context};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
@@ -134,6 +135,7 @@ pub struct GlimmerParser {
     block_called: bool,
     after_calls: bool,
     started: bool,
+    had_prior_output: bool,
 }
 
 impl GlimmerParser {
@@ -169,6 +171,7 @@ impl GlimmerParser {
             block_called: false,
             after_calls: false,
             started: false,
+            had_prior_output: false,
         }
     }
 
@@ -269,12 +272,13 @@ impl GlimmerParser {
             GlimmerState::Call => {
                 if !self.stream_tools {
                     let body = replace_message_marks(&self.buf);
-                    if parse_calls(&body, &self.tools).is_some() {
-                        self.emit_calls(&mut out, &body);
+                    if !body.trim().is_empty() {
+                        self.emit_calls_or_abort(&mut out, &body);
                     }
-                } else if self.call.is_some() {
-                    let tail = std::mem::take(&mut self.buf);
-                    self.close_cut(&mut out, &tail);
+                } else if self.call.is_some()
+                    || (!self.block_called && !self.after_calls && !self.buf.trim().is_empty())
+                {
+                    self.abort_active_call(&mut out);
                 }
             }
             GlimmerState::Reasoning => {
@@ -293,6 +297,7 @@ impl GlimmerParser {
                         self.hit_tool_prefix_stop = true;
                     }
                     if !text.is_empty() {
+                        self.had_prior_output = true;
                         out.push(ParseEvent::TextDelta(text));
                     }
                 }
@@ -310,6 +315,7 @@ impl GlimmerParser {
                         || trimmed.starts_with(GLIMMER_ROLE_ASSISTANT)
                         || GLIMMER_ROLE_ASSISTANT.starts_with(trimmed);
                     if !is_orphan_header {
+                        self.had_prior_output = true;
                         out.push(ParseEvent::TextDelta(text.to_string()));
                     }
                 }
@@ -353,11 +359,42 @@ impl GlimmerParser {
         }
     }
 
+    fn validate_call_schema(&self, name: &str, args: &Value) -> bool {
+        if name.is_empty() {
+            return false;
+        }
+        if self.tools.is_empty() {
+            return true;
+        }
+        let Some(def) = self.tools.get(name) else {
+            return false;
+        };
+        validate_json_schema(args, &def.parameters).is_ok()
+    }
+
+    fn abort_active_call(&mut self, out: &mut Vec<ParseEvent>) {
+        self.call = None;
+        self.sub = CallSubState::Between;
+        self.raw.clear();
+        self.args.clear();
+        self.started = false;
+        out.push(ParseEvent::ToolCallAborted {
+            had_prior_output: self.had_prior_output,
+        });
+    }
+
     fn emit_call_end(&mut self, out: &mut Vec<ParseEvent>) {
         let Some(c) = self.call.clone() else {
             return;
         };
+        let args = std::mem::take(&mut self.args);
+        let args_val = Value::Object(args);
+        if !self.validate_call_schema(&c.name, &args_val) {
+            self.abort_active_call(out);
+            return;
+        }
         if !self.started && self.stream_tools {
+            self.had_prior_output = true;
             out.push(ParseEvent::ToolCallStart {
                 index: c.index,
                 id: c.id.clone(),
@@ -366,12 +403,12 @@ impl GlimmerParser {
             self.push_args_delta(out, "{");
         }
         self.push_args_delta(out, "}");
-        let args = std::mem::take(&mut self.args);
+        self.had_prior_output = true;
         out.push(ParseEvent::ToolCallComplete(ParsedToolCall {
             index: c.index,
             id: c.id,
             name: c.name,
-            arguments: Value::Object(args),
+            arguments: args_val,
         }));
         self.call = None;
         self.sub = CallSubState::Between;
@@ -379,45 +416,21 @@ impl GlimmerParser {
         self.started = false;
     }
 
-    fn close_cut(&mut self, out: &mut Vec<ParseEvent>, tail: &str) {
-        if self.call.is_none() {
-            return;
-        }
-        if !self.started {
-            self.call = None;
-            self.sub = CallSubState::Between;
-            self.raw.clear();
-            return;
-        }
-        if self.sub == CallSubState::Value {
-            self.raw.push_str(tail);
-            if self.text_value {
-                let mut piece = json_escape_inner(tail);
-                piece.push('"');
-                self.push_args_delta(out, &piece);
-            } else {
-                let val = decode_param(&self.raw, self.schema.as_ref());
-                let piece = compact_json(&val);
-                self.args.insert(self.key.clone(), val);
-                self.push_args_delta(out, &piece);
-            }
-        }
-        self.push_args_delta(out, "}");
-        self.call = None;
-        self.sub = CallSubState::Between;
-        self.raw.clear();
-    }
-
     fn end_message(&mut self, out: &mut Vec<ParseEvent>) -> bool {
         let Some((i, n)) = self.find_end() else {
             return false;
         };
         if self.call.is_some() {
-            self.close_cut(out, "");
+            self.abort_active_call(out);
         } else if !self.block_called && i > 0 {
             let text = replace_message_marks(&self.buf[..i]);
             if !text.is_empty() {
-                out.push(ParseEvent::TextDelta(text));
+                if text.contains(GLIMMER_CALLS_OPEN) || text.contains(GLIMMER_INVOKE_OPEN_PREFIX) {
+                    self.abort_active_call(out);
+                } else {
+                    self.had_prior_output = true;
+                    out.push(ParseEvent::TextDelta(text));
+                }
             }
         }
         let rest = self.buf[i + n..].to_string();
@@ -525,6 +538,7 @@ impl GlimmerParser {
                 if stop_idx > 0 {
                     let chunk = replace_message_marks(&self.buf[..stop_idx]);
                     if !chunk.is_empty() {
+                        self.had_prior_output = true;
                         out.push(ParseEvent::TextDelta(chunk));
                     }
                 }
@@ -541,6 +555,7 @@ impl GlimmerParser {
                     if self.state == GlimmerState::Reasoning {
                         out.push(ParseEvent::ThinkingDelta(text));
                     } else {
+                        self.had_prior_output = true;
                         out.push(ParseEvent::TextDelta(text));
                     }
                 }
@@ -569,6 +584,7 @@ impl GlimmerParser {
                 if self.state == GlimmerState::Reasoning {
                     out.push(ParseEvent::ThinkingDelta(chunk));
                 } else {
+                    self.had_prior_output = true;
                     out.push(ParseEvent::TextDelta(chunk));
                 }
             }
@@ -578,16 +594,24 @@ impl GlimmerParser {
         false
     }
 
-    fn emit_calls(&mut self, out: &mut Vec<ParseEvent>, body: &str) {
+    fn emit_calls_or_abort(&mut self, out: &mut Vec<ParseEvent>, body: &str) {
         let Some(calls) = parse_calls(body, &self.tools) else {
-            if !body.is_empty() {
+            if body.contains(GLIMMER_CALLS_OPEN) || body.contains(GLIMMER_INVOKE_OPEN_PREFIX) {
+                self.abort_active_call(out);
+            } else if !body.is_empty() {
+                self.had_prior_output = true;
                 out.push(ParseEvent::TextDelta(body.to_string()));
             }
             return;
         };
         for (name, args_map) in calls {
-            let active = self.next_call(name);
             let args_val = Value::Object(args_map);
+            if !self.validate_call_schema(&name, &args_val) {
+                self.abort_active_call(out);
+                continue;
+            }
+            let active = self.next_call(name);
+            self.had_prior_output = true;
             if self.stream_tools {
                 out.push(ParseEvent::ToolCallStart {
                     index: active.index,
@@ -615,7 +639,7 @@ impl GlimmerParser {
                 return false;
             };
             let body = replace_message_marks(&self.buf[..i]);
-            self.emit_calls(out, &body);
+            self.emit_calls_or_abort(out, &body);
             let rest = self.buf[i + n..].to_string();
             self.buf = rest;
             self.state = GlimmerState::Header;
@@ -683,6 +707,12 @@ impl GlimmerParser {
             }
             if let Some((raw_name, end_off)) = matched {
                 let name = unescape_attr(raw_name);
+                if name.is_empty() || (!self.tools.is_empty() && !self.tools.contains_key(&name)) {
+                    self.abort_active_call(out);
+                    self.buf = rest[end_off..].to_string();
+                    self.after_calls = true;
+                    return false;
+                }
                 let rest_str = rest[end_off..].to_string();
                 self.call = Some(self.next_call(name));
                 self.args = Map::new();
@@ -701,7 +731,7 @@ impl GlimmerParser {
             return true;
         }
         if let Some(after_calls) = s.strip_prefix(GLIMMER_CALLS_CLOSE) {
-            self.close_cut(out, "");
+            self.abort_active_call(out);
             self.buf = after_calls.to_string();
             self.after_calls = true;
             return true;
@@ -720,6 +750,7 @@ impl GlimmerParser {
             self.text_value = is_text && !is_null;
             self.raw.clear();
             if !self.started {
+                self.had_prior_output = true;
                 if self.stream_tools {
                     out.push(ParseEvent::ToolCallStart {
                         index: c.index,
@@ -797,7 +828,7 @@ impl GlimmerParser {
             return self.buf.len() != old_len;
         }
 
-        self.close_cut(out, "");
+        self.abort_active_call(out);
         if match_invoke_head(s).is_some() || partial_tag(s, GLIMMER_INVOKE_OPEN_PREFIX) {
             self.buf = s.to_string();
             self.sub = CallSubState::Between;
@@ -1092,21 +1123,9 @@ fn parse_calls(
 
 fn deref_schema<'a>(root: &'a Value, node: &'a Value) -> &'a Value {
     if let Some(r) = node.get("$ref").and_then(Value::as_str)
-        && let Some(path) = r.strip_prefix("#/")
+        && let Some(resolved) = resolve_json_pointer(root, r)
     {
-        let mut cur = root;
-        let mut ok = true;
-        for seg in path.split('/') {
-            if let Some(next) = cur.get(seg) {
-                cur = next;
-            } else {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
-            return cur;
-        }
+        return resolved;
     }
     node
 }
@@ -1370,7 +1389,7 @@ pub struct MuseGlimmerCodec {
     token_bytes: Vec<Vec<u8>>,
     is_special: Vec<bool>,
     id_to_token: Vec<String>,
-    template_source: String,
+    env: Arc<Environment<'static>>,
     eos_token_ids: Vec<u32>,
     bos_token_id: Option<u32>,
     bos_token_str: String,
@@ -1638,7 +1657,7 @@ impl MuseGlimmerCodec {
             .unwrap_or_else(|| ChatDialect::MuseGlimmer.default_template().to_string());
         let template_source = preprocess_glimmer_jinja(&raw_template);
         let mut env = build_jinja_environment();
-        env.add_template("chat", &template_source)
+        env.add_template_owned("chat".to_string(), template_source)
             .map_err(|e| CodecError::Template(e.to_string()))?;
 
         let vocab_size = tokenizer.get_vocab_size(true);
@@ -1647,7 +1666,7 @@ impl MuseGlimmerCodec {
             token_bytes,
             is_special,
             id_to_token,
-            template_source,
+            env: Arc::new(env),
             eos_token_ids: resolved_eos,
             bos_token_id,
             bos_token_str: bos_str,
@@ -1746,8 +1765,8 @@ impl ChatCodec for MuseGlimmerCodec {
     }
 
     fn render_chat(&self, request: &ChatRenderRequest) -> Result<String, CodecError> {
-        let (rendered, pending_images) = render_muse_glimmer_template(
-            &self.template_source,
+        let (rendered, pending_images) = render_muse_glimmer_with_env(
+            &self.env,
             &self.bos_token_str,
             request,
             self.max_image_tokens,
@@ -1767,6 +1786,44 @@ impl ChatCodec for MuseGlimmerCodec {
         )?;
         Ok(Arc::new(env))
     }
+
+    fn encode_chat(&self, request: &ChatRenderRequest) -> Result<EncodedChat, CodecError> {
+        let (rendered, images) = render_muse_glimmer_with_env(
+            &self.env,
+            &self.bos_token_str,
+            request,
+            self.max_image_tokens,
+            self.cell_px,
+        )?;
+        let tokens = self.encode_with_options(&rendered, false, false)?;
+        Ok(EncodedChat {
+            rendered,
+            tokens,
+            images,
+        })
+    }
+}
+
+fn choose_unique_patch_sentinel(request: &ChatRenderRequest) -> String {
+    let mut candidate = "\u{F260E}__CALDERA_IMG_PATCH_GUARD__\u{F260F}".to_string();
+    let mut seq = 0u32;
+    loop {
+        let collides = request.messages.iter().any(|m| {
+            m.content.contains(&candidate)
+                || m.reasoning_content
+                    .as_deref()
+                    .is_some_and(|rc| rc.contains(&candidate))
+                || m.content_parts.iter().any(|p| match p {
+                    ChatContentPart::Text { text } => text.contains(&candidate),
+                    ChatContentPart::Image { .. } => false,
+                })
+        });
+        if !collides {
+            return candidate;
+        }
+        seq += 1;
+        candidate = format!("\u{F260E}__CALDERA_IMG_PATCH_GUARD_{seq}__\u{F260F}");
+    }
 }
 
 pub fn render_muse_glimmer_template(
@@ -1777,11 +1834,37 @@ pub fn render_muse_glimmer_template(
     cell_px: usize,
 ) -> Result<(String, Vec<PendingImageEntry>), CodecError> {
     let mut env = build_jinja_environment();
-    env.add_template("chat", preprocessed_template)
+    env.add_template_owned("chat".to_string(), preprocessed_template.to_string())
         .map_err(|e| CodecError::Template(e.to_string()))?;
+    render_muse_glimmer_with_env(&env, bos_token, request, max_image_tokens, cell_px)
+}
+
+pub(crate) fn render_muse_glimmer_with_env(
+    env: &Environment<'static>,
+    bos_token: &str,
+    request: &ChatRenderRequest,
+    max_image_tokens: usize,
+    cell_px: usize,
+) -> Result<(String, Vec<PendingImageEntry>), CodecError> {
     let tmpl = env
         .get_template("chat")
         .map_err(|e| CodecError::Template(e.to_string()))?;
+
+    let has_any_images = request.messages.iter().any(ChatMessage::has_images);
+    let literal_patch_guard = if has_any_images {
+        Some(choose_unique_patch_sentinel(request))
+    } else {
+        None
+    };
+    let escape_literal_patch = |s: &str| -> String {
+        if let Some(ref guard) = literal_patch_guard
+            && s.contains(GLIMMER_IMAGE_PAD)
+        {
+            s.replace(GLIMMER_IMAGE_PAD, guard)
+        } else {
+            s.to_string()
+        }
+    };
 
     let mut pending_images: Vec<PendingImageEntry> = Vec::new();
     let mut image_expansions: Vec<String> = Vec::new();
@@ -1809,12 +1892,16 @@ pub fn render_muse_glimmer_template(
                 m,
                 max_image_tokens,
                 cell_px,
+                literal_patch_guard.as_deref(),
                 &mut pending_images,
                 &mut image_expansions,
             )?;
             map.insert("content".to_string(), Value::Array(parts));
         } else {
-            map.insert("content".to_string(), Value::String(m.content.clone()));
+            map.insert(
+                "content".to_string(),
+                Value::String(escape_literal_patch(&m.content)),
+            );
         }
 
         match m.role {
@@ -1882,7 +1969,21 @@ pub fn render_muse_glimmer_template(
         }
 
         if let Some(ref rc) = m.reasoning_content {
-            map.insert("reasoning_content".to_string(), Value::String(rc.clone()));
+            map.insert(
+                "reasoning_content".to_string(),
+                Value::String(escape_literal_patch(rc)),
+            );
+        }
+        if !m.deferred_tools.is_empty() {
+            let deferred: Vec<Value> = m
+                .deferred_tools
+                .iter()
+                .map(|t| format_tool_value(t, ChatDialect::MuseGlimmer))
+                .collect();
+            map.insert("deferred_tools".to_string(), Value::Array(deferred));
+        }
+        if m.is_error {
+            map.insert("is_error".to_string(), Value::Bool(true));
         }
         messages_val.push(Value::Object(map));
     }
@@ -1894,19 +1995,7 @@ pub fn render_muse_glimmer_template(
             request
                 .tools
                 .iter()
-                .map(|t| {
-                    json!({
-                        "type": "function",
-                        "name": t.name,
-                        "description": t.description.clone().unwrap_or_default(),
-                        "parameters": t.parameters,
-                        "function": {
-                            "name": t.name,
-                            "description": t.description.clone().unwrap_or_default(),
-                            "parameters": t.parameters,
-                        }
-                    })
-                })
+                .map(|t| format_tool_value(t, ChatDialect::MuseGlimmer))
                 .collect(),
         )
     };
@@ -1954,6 +2043,12 @@ pub fn render_muse_glimmer_template(
         rendered = expanded;
     }
 
+    if let Some(ref guard) = literal_patch_guard
+        && rendered.contains(guard.as_str())
+    {
+        rendered = rendered.replace(guard.as_str(), GLIMMER_IMAGE_PAD);
+    }
+
     let explicit_no_think = request.enable_thinking == Some(false)
         || request.reasoning_effort.as_deref().is_some_and(|s| {
             matches!(s.trim().to_ascii_lowercase().as_str(), "none" | "off" | "0")
@@ -1973,10 +2068,20 @@ fn build_glimmer_content_parts(
     m: &ChatMessage,
     max_image_tokens: usize,
     cell_px: usize,
+    literal_patch_guard: Option<&str>,
     pending_out: &mut Vec<PendingImageEntry>,
     expansions_out: &mut Vec<String>,
 ) -> Result<Vec<Value>, CodecError> {
     let mut parts = Vec::new();
+    let escape_text = |text: &str| -> String {
+        if let Some(guard) = literal_patch_guard
+            && text.contains(GLIMMER_IMAGE_PAD)
+        {
+            text.replace(GLIMMER_IMAGE_PAD, guard)
+        } else {
+            text.to_string()
+        }
+    };
     let mut push_img = |img: &ImageAttachment, dst: &mut Vec<Value>| -> Result<(), CodecError> {
         let (w, h) = probe_image_dimensions(&img.bytes)?;
         let (cols, rows) = plan_muse_glimmer_image_cells(w, h, max_image_tokens, cell_px);
@@ -2004,7 +2109,7 @@ fn build_glimmer_content_parts(
             match part {
                 ChatContentPart::Text { text } => {
                     if !text.is_empty() {
-                        parts.push(json!({ "type": "text", "text": text }));
+                        parts.push(json!({ "type": "text", "text": escape_text(text) }));
                     }
                 }
                 ChatContentPart::Image { image } => push_img(image, &mut parts)?,
@@ -2015,7 +2120,7 @@ fn build_glimmer_content_parts(
             push_img(img, &mut parts)?;
         }
         if !m.content.is_empty() {
-            parts.push(json!({ "type": "text", "text": m.content }));
+            parts.push(json!({ "type": "text", "text": escape_text(&m.content) }));
         }
     }
     Ok(parts)
@@ -2374,9 +2479,10 @@ mod tests {
 
     #[test]
     fn real_muse_glimmer_codec_renders_and_decodes_if_present() {
-        let path = Path::new(
-            "/mnt/models/muse-glimmer-1.5-30b-nvfp4-basalt/Muse-Glimmer-1.5-30B-NVFP4-010.basalt",
-        );
+        let Ok(raw_path) = std::env::var("CALDERA_TEST_GLIMMER_MODEL") else {
+            return;
+        };
+        let path = Path::new(&raw_path);
         if !path.exists() {
             return;
         }
@@ -2402,6 +2508,7 @@ mod tests {
                     deferred_tools: Vec::new(),
                     images: Vec::new(),
                     content_parts: Vec::new(),
+                    is_error: false,
                 },
                 ChatMessage::tool_result("c1", "sunny"),
             ],

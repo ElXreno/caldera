@@ -14,7 +14,7 @@ pub const MISTRAL5_GDP_LAYER_STATE_BYTES: usize = 24 * 64 * 128 * 4;
 pub const MISTRAL5_GDP_LAYER_CONV_BYTES: usize = 3 * 16896 * 4;
 pub const MISTRAL5_GDP_CHECKPOINT_BYTES: usize =
     MISTRAL5_GDP_LAYERS * (MISTRAL5_GDP_LAYER_STATE_BYTES + MISTRAL5_GDP_LAYER_CONV_BYTES);
-pub const DEFAULT_PARKING_DIR: &str = "/mnt/models/prefix-park";
+pub const DEFAULT_PARKING_DIR: &str = "prefix-park";
 
 const PARK_BUNDLE_MAGIC: [u8; 8] = *b"CPARK001";
 const PARK_BUNDLE_VERSION: u32 = 1;
@@ -480,7 +480,12 @@ impl PrefixParkReader {
         let count = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
         let expected_kv_bytes = u32::from_le_bytes(raw[16..20].try_into().unwrap());
         let expected_gdp_bytes = u32::from_le_bytes(raw[20..24].try_into().unwrap());
-        let need_len = PARK_HEADER_BYTES + count * PARK_RECORD_BYTES;
+        let need_len = count
+            .checked_mul(PARK_RECORD_BYTES)
+            .and_then(|b| b.checked_add(PARK_HEADER_BYTES))
+            .ok_or_else(|| {
+                IoError::InvalidParkingBundle("parking manifest size overflow".into())
+            })?;
         if raw.len() != need_len {
             return Err(IoError::InvalidParkingBundle(format!(
                 "parking manifest size {} != expected {}",
@@ -731,26 +736,34 @@ mod tests {
         assert_eq!(restored_gdp1, gdp1);
 
         let reg_len = 32 << 20;
-        let reg_ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                reg_len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            ) as *mut u8
+        let mut rl = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
         };
-        assert_ne!(reg_ptr as *mut libc::c_void, libc::MAP_FAILED);
-        let buf_idx = unsafe { ring.register_external_buffer(reg_ptr, reg_len) }.unwrap();
-        let reg_got = reader
-            .restore_gdp_checkpoint_into_registered(&mut ring, &h1, buf_idx, 0)
-            .unwrap();
-        assert_eq!(reg_got, MISTRAL5_GDP_CHECKPOINT_BYTES);
-        let reg_slice = unsafe { std::slice::from_raw_parts(reg_ptr, reg_got) };
-        assert_eq!(reg_slice, &gdp1[..]);
-        ring.unregister_external_buffers().unwrap();
-        unsafe { libc::munmap(reg_ptr as *mut libc::c_void, reg_len) };
+        let can_memlock = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut rl) } == 0
+            && (rl.rlim_cur == libc::RLIM_INFINITY || rl.rlim_cur as usize >= reg_len);
+        if can_memlock {
+            let reg_ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    reg_len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                ) as *mut u8
+            };
+            assert_ne!(reg_ptr as *mut libc::c_void, libc::MAP_FAILED);
+            let buf_idx = unsafe { ring.register_external_buffer(reg_ptr, reg_len) }.unwrap();
+            let reg_got = reader
+                .restore_gdp_checkpoint_into_registered(&mut ring, &h1, buf_idx, 0)
+                .unwrap();
+            assert_eq!(reg_got, MISTRAL5_GDP_CHECKPOINT_BYTES);
+            let reg_slice = unsafe { std::slice::from_raw_parts(reg_ptr, reg_got) };
+            assert_eq!(reg_slice, &gdp1[..]);
+            ring.unregister_external_buffers().unwrap();
+            unsafe { libc::munmap(reg_ptr as *mut libc::c_void, reg_len) };
+        }
     }
 
     #[test]
@@ -766,16 +779,18 @@ mod tests {
         ));
         run_roundtrip_at(&tmp_path, false);
 
-        let xfs_dir = Path::new("/mnt/models");
-        if detect_fs_kind(xfs_dir) == FsKind::Xfs {
-            let tip = make_block_hash(99);
-            let xfs_path = park_bundle_path(xfs_dir, &tip);
-            let xfs_tmp_path = xfs_dir.join(format!(
-                ".caldera_park_test_{}_{}",
-                std::process::id(),
-                xfs_path.file_name().unwrap().to_string_lossy()
-            ));
-            run_roundtrip_at(&xfs_tmp_path, true);
+        if let Some(park_dir_os) = std::env::var_os("CALDERA_TEST_PARK_DIR") {
+            let xfs_dir = Path::new(&park_dir_os);
+            if xfs_dir.is_dir() && detect_fs_kind(xfs_dir) == FsKind::Xfs {
+                let tip = make_block_hash(99);
+                let xfs_path = park_bundle_path(xfs_dir, &tip);
+                let xfs_tmp_path = xfs_dir.join(format!(
+                    ".caldera_park_test_{}_{}",
+                    std::process::id(),
+                    xfs_path.file_name().unwrap().to_string_lossy()
+                ));
+                run_roundtrip_at(&xfs_tmp_path, true);
+            }
         }
     }
 }

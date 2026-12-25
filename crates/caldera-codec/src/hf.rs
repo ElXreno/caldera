@@ -1,6 +1,7 @@
 use crate::dialect::{ChatDialect, ChatRenderRequest};
 use crate::template::{ChatTemplateRenderer, TokenizerConfig};
-use crate::{ChatCodec, CodecError};
+use crate::vision::{MistralVisionTokenSpec, stage_rendered_images};
+use crate::{ChatCodec, CodecError, EncodedChat};
 use llguidance::toktrie::{TokEnv, TokRxInfo, TokTrie, TokenId, TokenizerEnv};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -99,6 +100,7 @@ pub struct HfChatCodec {
     eos_token_ids: Vec<u32>,
     bos_token_id: Option<u32>,
     vocab_size: usize,
+    vision_spec: MistralVisionTokenSpec,
 }
 
 impl HfChatCodec {
@@ -125,12 +127,16 @@ impl HfChatCodec {
             None
         };
 
-        Self::from_json_str(
+        let mut codec = Self::from_json_str(
             &tokenizer_json_str,
             config_str.as_deref(),
             jinja_str.as_deref(),
             dialect_override,
-        )
+        )?;
+        if let Some(spec) = probe_dir_vision_spec(dir, codec.dialect, &codec.tokenizer) {
+            codec.vision_spec = spec;
+        }
+        Ok(codec)
     }
 
     pub fn from_json_str(
@@ -226,6 +232,18 @@ impl HfChatCodec {
 
         let bos_token_id = bos_str.as_deref().and_then(|s| tokenizer.token_to_id(s));
         let vocab_size = tokenizer.get_vocab_size(true);
+        let mut vision_spec = MistralVisionTokenSpec::default_for_dialect(dialect);
+        if dialect == ChatDialect::Qwen {
+            if let Some(id) = tokenizer.token_to_id("<|image_pad|>") {
+                vision_spec.image_token_id = id;
+            }
+            if let Some(id) = tokenizer.token_to_id("<|vision_start|>") {
+                vision_spec.image_break_token_id = id;
+            }
+            if let Some(id) = tokenizer.token_to_id("<|vision_end|>") {
+                vision_spec.image_end_token_id = id;
+            }
+        }
 
         Ok(Self {
             tokenizer,
@@ -235,7 +253,12 @@ impl HfChatCodec {
             eos_token_ids,
             bos_token_id,
             vocab_size,
+            vision_spec,
         })
+    }
+
+    pub fn vision_spec(&self) -> MistralVisionTokenSpec {
+        self.vision_spec
     }
 
     pub fn tokenizer(&self) -> &Tokenizer {
@@ -290,6 +313,39 @@ impl HfChatCodec {
     }
 }
 
+fn probe_dir_vision_spec(
+    dir: &Path,
+    dialect: ChatDialect,
+    tokenizer: &Tokenizer,
+) -> Option<MistralVisionTokenSpec> {
+    let cfg_path = dir.join("config.json");
+    let raw = fs::read_to_string(cfg_path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let vc = val.get("vision_config").and_then(Value::as_object)?;
+    let mut spec = MistralVisionTokenSpec::default_for_dialect(dialect);
+    if let Some(v) = vc.get("image_size").and_then(Value::as_u64) {
+        spec.image_size = v as usize;
+    }
+    if let Some(v) = vc.get("patch_size").and_then(Value::as_u64) {
+        spec.patch_size = v as usize;
+    }
+    if let Some(v) = vc
+        .get("spatial_merge_size")
+        .or_else(|| vc.get("merge_size"))
+        .and_then(Value::as_u64)
+    {
+        spec.spatial_merge_size = v as usize;
+    }
+    if let Some(v) = val.get("image_token_id").and_then(Value::as_u64) {
+        spec.image_token_id = v as u32;
+    } else if dialect == ChatDialect::Qwen
+        && let Some(id) = tokenizer.token_to_id("<|image_pad|>")
+    {
+        spec.image_token_id = id;
+    }
+    Some(spec)
+}
+
 impl ChatCodec for HfChatCodec {
     fn family(&self) -> &'static str {
         self.dialect.as_str()
@@ -326,11 +382,29 @@ impl ChatCodec for HfChatCodec {
     }
 
     fn render_chat(&self, request: &ChatRenderRequest) -> Result<String, CodecError> {
-        self.template.render(request)
+        let (rendered, entries) = self
+            .template
+            .render_with_vision_spec(request, Some(self.vision_spec))?;
+        if !entries.is_empty() {
+            stage_rendered_images(&rendered, entries);
+        }
+        Ok(rendered)
     }
 
     fn tok_env(&self) -> Result<TokEnv, CodecError> {
         self.tok_env()
+    }
+
+    fn encode_chat(&self, request: &ChatRenderRequest) -> Result<EncodedChat, CodecError> {
+        let (rendered, images) = self
+            .template
+            .render_with_vision_spec(request, Some(self.vision_spec))?;
+        let tokens = self.encode_with_options(&rendered, false, false)?;
+        Ok(EncodedChat {
+            rendered,
+            tokens,
+            images,
+        })
     }
 }
 

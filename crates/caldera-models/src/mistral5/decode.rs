@@ -224,9 +224,7 @@ impl<'a> Mistral5Model<'a> {
         let mut max_kv_len = 0usize;
 
         self.verify_logits_rows = 0;
-        if self.host_pinned_in_use {
-            self.wait_host_pinned_idle()?;
-        }
+        self.wait_host_pinned_idle()?;
         let scalars_u32 = self.step_scalars_host.host_ptr() as *mut u32;
         for (bi, &(seq_slot, toks)) in items.iter().enumerate() {
             if seq_slot >= MAX_BATCH {
@@ -334,6 +332,21 @@ impl<'a> Mistral5Model<'a> {
             )?;
             self.last_s_ptrs_state = Some(s_key);
         }
+
+        if !self.all_on_card && self.bell.is_some() {
+            unsafe {
+                *scalars_u32.add(48) = self.bell_seq;
+            }
+            self.rt.copy_htod_async_raw(
+                self.step_params.seq_counter,
+                unsafe { scalars_u32.add(48) as *const c_void },
+                4,
+                self.rt.compute_stream,
+            )?;
+        }
+        self.rt
+            .record_event(self.host_pinned_ev, self.rt.compute_stream)?;
+        self.host_pinned_in_use = true;
 
         let max_ctx = self.m5_config.context_length.max(256);
         let min_kv_bucket = self.m5_config.idx_top_k.min(max_ctx).max(256);
@@ -654,16 +667,7 @@ impl<'a> Mistral5Model<'a> {
             self.bell_seq = bell.doorbell_seq();
         }
         if use_hybrid_split {
-            for b in 0..2 {
-                if self.prefill_bank_in_use[b] {
-                    for cidx in self.prefill_bank_pins[b].drain(..) {
-                        self.expert_store.unpin_chunk(cidx);
-                    }
-                    self.prefill_bank_in_use[b] = false;
-                }
-                self.prefill_bank_comp_in_use[b] = false;
-                self.bell_scatter_in_use[b] = false;
-            }
+            self.drain_prefill_banks()?;
             self.prefill_hot_meta_in_use = false;
         }
 

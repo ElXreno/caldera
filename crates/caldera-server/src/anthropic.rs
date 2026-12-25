@@ -1,27 +1,30 @@
+use crate::monitor::{ApiMonitor, summarize_offered_tools};
+use crate::router::AppState;
 use crate::service::{
     AbortReason, GenerationEvent, GenerationMetrics, GenerationRequest, GenerationStop,
     InferenceService, TokenUsage, ToolChoice,
 };
 use crate::{
     AnthropicStopReason, ServerError, log_client_disconnect, log_request_completion,
-    log_request_error, parse_keep_tool_prefix,
+    log_request_error, parse_keep_tool_prefix, resolve_request_id, with_request_id,
 };
 use axum::Json;
 use axum::extract::State;
+use axum::extract::rejection::JsonRejection;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use caldera_codec::{
     ChatContentPart, ChatMessage, ChatRole, ImageAttachment, ToolCall, ToolDefinition,
-    decode_image_base64,
+    blake3_hex_prefix, decode_image_base64,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use tokio::sync::{Notify, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
 static NEXT_MESSAGE_ID: AtomicU64 = AtomicU64::new(1);
@@ -41,6 +44,10 @@ fn anthropic_tool_id(id: &str) -> String {
     }
 }
 
+fn thinking_signature(id: &str, thinking: &str) -> String {
+    format!("sig_{id}_{}", blake3_hex_prefix(thinking.as_bytes(), 16))
+}
+
 fn stop_reason_label(reason: AnthropicStopReason) -> &'static str {
     match reason {
         AnthropicStopReason::EndTurn => "end_turn",
@@ -50,7 +57,33 @@ fn stop_reason_label(reason: AnthropicStopReason) -> &'static str {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+struct CancelOnDrop {
+    cancel: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    fn new(cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            cancel,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancel.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnthropicOutputConfig {
     #[serde(default)]
     pub effort: Option<String>,
@@ -58,7 +91,7 @@ pub struct AnthropicOutputConfig {
     pub format: Option<Value>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnthropicMessageRequest {
     pub model: String,
     pub max_tokens: u32,
@@ -76,6 +109,8 @@ pub struct AnthropicMessageRequest {
     #[serde(default)]
     pub top_p: Option<f32>,
     #[serde(default)]
+    pub top_k: Option<u32>,
+    #[serde(default)]
     pub stream: Option<bool>,
     #[serde(default)]
     pub thinking: Option<AnthropicThinkingConfig>,
@@ -85,7 +120,7 @@ pub struct AnthropicMessageRequest {
     pub effort: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnthropicThinkingConfig {
     #[serde(rename = "type")]
     pub kind: String,
@@ -93,14 +128,14 @@ pub struct AnthropicThinkingConfig {
     pub budget_tokens: Option<u32>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum AnthropicSystemInput {
     Text(String),
     Blocks(Vec<AnthropicSystemBlock>),
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnthropicSystemBlock {
     #[serde(rename = "type")]
     pub kind: String,
@@ -108,20 +143,20 @@ pub struct AnthropicSystemBlock {
     pub text: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnthropicInputMessage {
     pub role: String,
     pub content: AnthropicInputContent,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum AnthropicInputContent {
     Text(String),
     Blocks(Vec<AnthropicInputBlock>),
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnthropicImageSource {
     #[serde(rename = "type")]
     pub kind: String,
@@ -131,7 +166,7 @@ pub struct AnthropicImageSource {
     pub data: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AnthropicInputBlock {
     Text {
@@ -142,6 +177,8 @@ pub enum AnthropicInputBlock {
     },
     Thinking {
         thinking: String,
+        #[serde(default)]
+        signature: Option<String>,
     },
     ToolUse {
         id: String,
@@ -152,17 +189,22 @@ pub enum AnthropicInputBlock {
         tool_use_id: String,
         #[serde(default)]
         content: Option<Value>,
+        #[serde(default)]
+        is_error: bool,
     },
     #[serde(other)]
     Other,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnthropicToolSpec {
     pub name: String,
+    #[serde(rename = "type", default)]
+    pub kind: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
-    pub input_schema: Value,
+    #[serde(default)]
+    pub input_schema: Option<Value>,
     #[serde(default)]
     pub defer_loading: bool,
 }
@@ -172,6 +214,7 @@ pub struct AnthropicToolSpec {
 pub enum AnthropicContentBlock {
     Thinking {
         thinking: String,
+        signature: String,
     },
     Text {
         text: String,
@@ -187,6 +230,23 @@ pub enum AnthropicContentBlock {
 pub struct AnthropicUsage {
     pub input_tokens: u32,
     pub output_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_creation_input_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read_input_tokens: Option<u32>,
+}
+
+impl AnthropicUsage {
+    fn from_usage_and_metrics(u: TokenUsage, m: GenerationMetrics) -> Self {
+        let cached = m.cached_tokens.min(u.prompt_tokens);
+        let uncached = u.prompt_tokens.saturating_sub(cached);
+        Self {
+            input_tokens: uncached,
+            output_tokens: u.completion_tokens,
+            cache_creation_input_tokens: Some(0),
+            cache_read_input_tokens: Some(cached),
+        }
+    }
 }
 
 impl From<TokenUsage> for AnthropicUsage {
@@ -194,6 +254,8 @@ impl From<TokenUsage> for AnthropicUsage {
         Self {
             input_tokens: u.prompt_tokens,
             output_tokens: u.completion_tokens,
+            cache_creation_input_tokens: Some(0),
+            cache_read_input_tokens: Some(0),
         }
     }
 }
@@ -244,6 +306,8 @@ struct AnthropicContentBlockStartPayload {
 enum AnthropicDeltaPayload {
     #[serde(rename = "thinking_delta")]
     Thinking { thinking: String },
+    #[serde(rename = "signature_delta")]
+    Signature { signature: String },
     #[serde(rename = "text_delta")]
     Text { text: String },
     #[serde(rename = "input_json_delta")]
@@ -273,7 +337,13 @@ struct AnthropicMessageDeltaBody {
 
 #[derive(Debug, Clone, Serialize)]
 struct AnthropicDeltaUsage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_tokens: Option<u32>,
     output_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_creation_input_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_read_input_tokens: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -312,18 +382,57 @@ enum OpenBlockKind {
 }
 
 pub async fn create_message<S: InferenceService>(
-    State(service): State<Arc<S>>,
+    State(state): State<AppState<S>>,
     headers: HeaderMap,
-    Json(req): Json<AnthropicMessageRequest>,
+    payload: Result<Json<AnthropicMessageRequest>, JsonRejection>,
 ) -> Response {
+    let req_id = resolve_request_id(&headers);
+    let Json(req) = match payload {
+        Ok(j) => j,
+        Err(rej) => {
+            log_request_error(
+                Some(&state.monitor),
+                &req_id,
+                "POST",
+                "/v1/messages",
+                400,
+                "invalid_request_error",
+            );
+            return with_request_id(
+                anthropic_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    &rej.body_text(),
+                ),
+                &req_id,
+            );
+        }
+    };
+
     if req.model.trim().is_empty() || req.max_tokens == 0 || req.messages.is_empty() {
-        log_request_error("POST", "/v1/messages", 400, "invalid_request_error");
-        return anthropic_error_response(
-            StatusCode::BAD_REQUEST,
+        log_request_error(
+            Some(&state.monitor),
+            &req_id,
+            "POST",
+            "/v1/messages",
+            400,
             "invalid_request_error",
-            "model, max_tokens, and messages are required",
+        );
+        return with_request_id(
+            anthropic_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "model, max_tokens, and messages are required",
+            ),
+            &req_id,
         );
     }
+
+    let input_snapshot = if state.monitor.is_enabled() {
+        serde_json::to_value(&req).unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
 
     let keep_tool_prefix = parse_keep_tool_prefix(&headers);
     let stream = req.stream.unwrap_or(false);
@@ -331,48 +440,136 @@ pub async fn create_message<S: InferenceService>(
         .thinking
         .as_ref()
         .is_some_and(|t| matches!(t.kind.as_str(), "enabled" | "adaptive"));
-    let model = service
+    let model = state
+        .service
         .served_model_name()
         .unwrap_or_else(|| req.model.clone());
 
-    let gen_req = match convert_anthropic_request(req, thinking_enabled, keep_tool_prefix) {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let gen_req = match convert_anthropic_request(
+        req,
+        thinking_enabled,
+        keep_tool_prefix,
+        Arc::clone(&cancel),
+        req_id.clone(),
+    ) {
         Ok(r) => r,
         Err(msg) => {
-            log_request_error("POST", "/v1/messages", 400, "invalid_request_error");
-            return anthropic_error_response(
-                StatusCode::BAD_REQUEST,
+            log_request_error(
+                Some(&state.monitor),
+                &req_id,
+                "POST",
+                "/v1/messages",
+                400,
                 "invalid_request_error",
-                &msg,
+            );
+            return with_request_id(
+                anthropic_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", &msg),
+                &req_id,
             );
         }
     };
 
-    let rx = match service.generate(gen_req) {
+    let offered_tools = summarize_offered_tools(&gen_req.tools);
+    state.monitor.start_request(
+        req_id.clone(),
+        "POST",
+        "/v1/messages",
+        model.clone(),
+        stream,
+        input_snapshot,
+        offered_tools,
+        Arc::clone(&cancel),
+    );
+
+    let svc = Arc::clone(&state.service);
+    let gen_res = match tokio::task::spawn_blocking(move || svc.generate(gen_req)).await {
+        Ok(r) => r,
+        Err(e) => Err(ServerError::Internal(format!(
+            "generation worker failed: {e}"
+        ))),
+    };
+    let rx = match gen_res {
         Ok(rx) => rx,
-        Err(err) => return map_service_error(err),
+        Err(err) => {
+            let err_msg = err.to_string();
+            let code = match &err {
+                ServerError::BadRequest(_) => 400,
+                ServerError::NotFound(_) => 404,
+                ServerError::ServiceUnavailable(_) => 503,
+                ServerError::Internal(_) => 500,
+            };
+            state.monitor.finish_request(
+                &req_id,
+                "error",
+                code,
+                TokenUsage::default(),
+                GenerationMetrics::default(),
+                None,
+                Some(&err_msg),
+                None,
+            );
+            return with_request_id(map_service_error(&state.monitor, &req_id, err), &req_id);
+        }
     };
 
     let message_id = next_message_id();
 
     if stream {
         let (tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+        let monitor = Arc::clone(&state.monitor);
+        let shutdown = Arc::clone(&state.shutdown);
+        let shutdown_flag = Arc::clone(&state.shutdown_flag);
+        let req_id_bg = req_id.clone();
         tokio::spawn(async move {
-            drive_anthropic_sse(rx, tx, message_id, model, thinking_enabled).await;
+            drive_anthropic_sse(
+                rx,
+                tx,
+                message_id,
+                model,
+                thinking_enabled,
+                cancel,
+                monitor,
+                shutdown,
+                shutdown_flag,
+                req_id_bg,
+            )
+            .await;
         });
-        Sse::new(ReceiverStream::new(sse_rx))
+        let resp = Sse::new(ReceiverStream::new(sse_rx))
             .keep_alive(KeepAlive::default())
-            .into_response()
+            .into_response();
+        with_request_id(resp, &req_id)
     } else {
-        collect_anthropic_response(rx, message_id, model, thinking_enabled).await
+        let resp = collect_anthropic_response(
+            rx,
+            message_id,
+            model,
+            thinking_enabled,
+            cancel,
+            Arc::clone(&state.monitor),
+            Arc::clone(&state.shutdown),
+            Arc::clone(&state.shutdown_flag),
+            req_id.clone(),
+        )
+        .await;
+        with_request_id(resp, &req_id)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn collect_anthropic_response(
     mut rx: mpsc::Receiver<GenerationEvent>,
     id: String,
     model: String,
     thinking_enabled: bool,
+    cancel: Arc<AtomicBool>,
+    monitor: Arc<ApiMonitor>,
+    shutdown: Arc<Notify>,
+    shutdown_flag: Arc<AtomicBool>,
+    req_id: String,
 ) -> Response {
+    let mut drop_guard = CancelOnDrop::new(Arc::clone(&cancel));
     let mut thinking = String::new();
     let mut text = String::new();
     let mut tool_blocks: Vec<AnthropicContentBlock> = Vec::new();
@@ -380,20 +577,77 @@ async fn collect_anthropic_response(
     let mut stop_sequence = None;
     let mut usage = TokenUsage::default();
     let mut metrics = GenerationMetrics::default();
+    let mut completed = false;
+    let mut saw_done = false;
 
-    while let Some(ev) = rx.recv().await {
+    if shutdown_flag.load(Ordering::Acquire) {
+        cancel.store(true, Ordering::Release);
+        monitor.finish_request(
+            &req_id,
+            "cancelled",
+            503,
+            usage,
+            metrics,
+            None,
+            Some("server shutting down"),
+            None,
+        );
+        return anthropic_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "overloaded_error",
+            "server shutting down",
+        );
+    }
+
+    loop {
+        let ev = tokio::select! {
+            biased;
+            _ = shutdown.notified() => {
+                cancel.store(true, Ordering::Release);
+                drop_guard.disarm();
+                monitor.finish_request(
+                    &req_id,
+                    "cancelled",
+                    503,
+                    usage,
+                    metrics,
+                    None,
+                    Some("server shutting down"),
+                    None,
+                );
+                return anthropic_error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "overloaded_error",
+                    "server shutting down",
+                );
+            }
+            maybe = rx.recv() => match maybe {
+                Some(ev) => ev,
+                None => break,
+            }
+        };
+
         match ev {
             GenerationEvent::PromptUsage { prompt_tokens } => {
                 usage.prompt_tokens = prompt_tokens;
+                monitor.record_prompt_usage(&req_id, prompt_tokens);
+            }
+            GenerationEvent::PrefillProgress { done, total, tok_s } => {
+                monitor.record_prefill_progress(&req_id, done, total, tok_s);
             }
             GenerationEvent::ThinkingDelta(t) => {
+                monitor.record_text_delta(&req_id, "reasoning", &t);
                 if thinking_enabled {
                     thinking.push_str(&t);
                 }
             }
-            GenerationEvent::TextDelta(t) => text.push_str(&t),
+            GenerationEvent::TextDelta(t) => {
+                monitor.record_text_delta(&req_id, "output", &t);
+                text.push_str(&t);
+            }
             GenerationEvent::ToolCallStart { .. } | GenerationEvent::ToolCallArgsDelta { .. } => {}
             GenerationEvent::ToolCallComplete(tc) => {
+                monitor.record_tool_call(&req_id, &tc);
                 tool_blocks.push(AnthropicContentBlock::ToolUse {
                     id: anthropic_tool_id(&tc.id),
                     name: tc.name,
@@ -405,6 +659,8 @@ async fn collect_anthropic_response(
                 metrics = summary.metrics;
                 stop_sequence = summary.stop_sequence;
                 stop_reason = map_anthropic_stop(summary.stop, !tool_blocks.is_empty());
+                completed = true;
+                saw_done = true;
                 break;
             }
             GenerationEvent::Abort {
@@ -412,12 +668,56 @@ async fn collect_anthropic_response(
                 usage: abort_usage,
             } => {
                 usage = abort_usage;
+                if reason == AbortReason::InternalError {
+                    drop_guard.disarm();
+                    log_request_error(
+                        Some(&monitor),
+                        &req_id,
+                        "POST",
+                        "/v1/messages",
+                        500,
+                        "api_error",
+                    );
+                    monitor.finish_request(
+                        &req_id,
+                        "error",
+                        500,
+                        usage,
+                        metrics,
+                        None,
+                        Some("internal generation error"),
+                        None,
+                    );
+                    return anthropic_error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "api_error",
+                        "internal generation error",
+                    );
+                }
                 if reason != AbortReason::MaxTokens
                     && thinking.is_empty()
                     && text.is_empty()
                     && tool_blocks.is_empty()
                 {
-                    log_request_error("POST", "/v1/messages", 500, "api_error");
+                    drop_guard.disarm();
+                    log_request_error(
+                        Some(&monitor),
+                        &req_id,
+                        "POST",
+                        "/v1/messages",
+                        500,
+                        "api_error",
+                    );
+                    monitor.finish_request(
+                        &req_id,
+                        "error",
+                        500,
+                        usage,
+                        metrics,
+                        None,
+                        Some("generation aborted before output"),
+                        None,
+                    );
                     return anthropic_error_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "api_error",
@@ -426,27 +726,66 @@ async fn collect_anthropic_response(
                 }
                 stop_reason = AnthropicStopReason::MaxTokens;
                 stop_sequence = None;
+                completed = true;
                 break;
             }
         }
     }
 
+    drop_guard.disarm();
+
+    if !completed {
+        let was_cancelled = cancel.load(Ordering::Acquire);
+        let msg = if was_cancelled {
+            "generation cancelled"
+        } else {
+            "generation stream closed unexpectedly"
+        };
+        let status_label = if was_cancelled { "cancelled" } else { "error" };
+        log_request_error(
+            Some(&monitor),
+            &req_id,
+            "POST",
+            "/v1/messages",
+            500,
+            "api_error",
+        );
+        monitor.finish_request(
+            &req_id,
+            status_label,
+            500,
+            usage,
+            metrics,
+            None,
+            Some(msg),
+            None,
+        );
+        return anthropic_error_response(StatusCode::INTERNAL_SERVER_ERROR, "api_error", msg);
+    }
+
     let mut content = Vec::new();
     if !thinking.is_empty() {
-        content.push(AnthropicContentBlock::Thinking { thinking });
+        let sig = thinking_signature(&id, &thinking);
+        content.push(AnthropicContentBlock::Thinking {
+            thinking,
+            signature: sig,
+        });
     }
     if !text.is_empty() {
         content.push(AnthropicContentBlock::Text { text });
     }
     content.extend(tool_blocks);
 
+    let stop_lbl = stop_reason_label(stop_reason);
     log_request_completion(
+        Some(&monitor),
+        &req_id,
         "POST",
         "/v1/messages",
         200,
         usage,
         metrics,
-        stop_reason_label(stop_reason),
+        stop_lbl,
     );
 
     let body = AnthropicMessageResponse {
@@ -457,33 +796,172 @@ async fn collect_anthropic_response(
         content,
         stop_reason,
         stop_sequence,
-        usage: AnthropicUsage::from(usage),
+        usage: if saw_done {
+            AnthropicUsage::from_usage_and_metrics(usage, metrics)
+        } else {
+            AnthropicUsage::from(usage)
+        },
     };
+    let raw_json = serde_json::to_string(&body).ok();
+    monitor.finish_request(
+        &req_id,
+        "done",
+        200,
+        usage,
+        metrics,
+        Some(stop_lbl),
+        None,
+        raw_json.as_deref(),
+    );
 
     (StatusCode::OK, Json(body)).into_response()
 }
 
+async fn close_open_block(
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+    open_block: &mut Option<(usize, OpenBlockKind)>,
+    msg_id: &str,
+    thinking_acc: &mut String,
+) -> Result<(), ()> {
+    let Some((prev_idx, kind)) = open_block.take() else {
+        return Ok(());
+    };
+    if kind == OpenBlockKind::Thinking {
+        let sig = thinking_signature(msg_id, thinking_acc);
+        thinking_acc.clear();
+        send_block_delta(
+            tx,
+            prev_idx,
+            AnthropicDeltaPayload::Signature { signature: sig },
+        )
+        .await?;
+    }
+    send_block_stop(tx, prev_idx).await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn drive_anthropic_sse(
     mut rx: mpsc::Receiver<GenerationEvent>,
     tx: mpsc::Sender<Result<Event, Infallible>>,
     id: String,
     model: String,
     thinking_enabled: bool,
+    cancel: Arc<AtomicBool>,
+    monitor: Arc<ApiMonitor>,
+    shutdown: Arc<Notify>,
+    shutdown_flag: Arc<AtomicBool>,
+    req_id: String,
 ) {
     let mut sent_message_start = false;
     let mut prompt_tokens = 0u32;
     let mut streamed_chunks = 0u32;
     let mut open_block: Option<(usize, OpenBlockKind)> = None;
+    let mut thinking_acc = String::new();
     let mut next_block_index = 0usize;
     let mut emitted_any_tool = false;
     let mut streamed_tool_ids: HashSet<String> = HashSet::new();
 
-    while let Some(ev) = rx.recv().await {
+    if shutdown_flag.load(Ordering::Acquire) {
+        cancel.store(true, Ordering::Release);
+        let err_payload = AnthropicErrorEnvelope {
+            kind: "error",
+            error: AnthropicErrorBody {
+                kind: "overloaded_error",
+                message: "server shutting down".to_string(),
+            },
+        };
+        let _ = send_named_event(&tx, "error", &err_payload).await;
+        let _ = send_named_event(
+            &tx,
+            "message_stop",
+            &AnthropicMessageStopPayload {
+                kind: "message_stop",
+            },
+        )
+        .await;
+        monitor.finish_request(
+            &req_id,
+            "cancelled",
+            503,
+            TokenUsage::default(),
+            GenerationMetrics::default(),
+            None,
+            Some("server_shutdown"),
+            None,
+        );
+        return;
+    }
+
+    loop {
+        let ev = tokio::select! {
+            biased;
+            _ = tx.closed() => {
+                cancel.store(true, Ordering::Release);
+                log_client_disconnect(
+                    Some(&monitor),
+                    &req_id,
+                    "POST",
+                    "/v1/messages",
+                    streamed_chunks,
+                );
+                monitor.finish_request(
+                    &req_id,
+                    "cancelled",
+                    499,
+                    TokenUsage { prompt_tokens, completion_tokens: 0 },
+                    GenerationMetrics::default(),
+                    None,
+                    Some("client_disconnected"),
+                    None,
+                );
+                return;
+            }
+            _ = shutdown.notified() => {
+                cancel.store(true, Ordering::Release);
+                let err_payload = AnthropicErrorEnvelope {
+                    kind: "error",
+                    error: AnthropicErrorBody {
+                        kind: "overloaded_error",
+                        message: "server shutting down".to_string(),
+                    },
+                };
+                let _ = send_named_event(&tx, "error", &err_payload).await;
+                let _ = send_named_event(
+                    &tx,
+                    "message_stop",
+                    &AnthropicMessageStopPayload {
+                        kind: "message_stop",
+                    },
+                )
+                .await;
+                monitor.finish_request(
+                    &req_id,
+                    "cancelled",
+                    503,
+                    TokenUsage { prompt_tokens, completion_tokens: 0 },
+                    GenerationMetrics::default(),
+                    None,
+                    Some("server_shutdown"),
+                    None,
+                );
+                return;
+            }
+            maybe = rx.recv() => match maybe {
+                Some(ev) => ev,
+                None => break,
+            }
+        };
+
         match ev {
             GenerationEvent::PromptUsage { prompt_tokens: pt } => {
                 prompt_tokens = pt;
+                monitor.record_prompt_usage(&req_id, pt);
+            }
+            GenerationEvent::PrefillProgress { done, total, tok_s } => {
+                monitor.record_prefill_progress(&req_id, done, total, tok_s);
             }
             GenerationEvent::ThinkingDelta(t) => {
+                monitor.record_text_delta(&req_id, "reasoning", &t);
                 if !thinking_enabled || t.is_empty() {
                     continue;
                 }
@@ -493,16 +971,59 @@ async fn drive_anthropic_sse(
                         .await
                         .is_err()
                     {
-                        log_client_disconnect("POST", "/v1/messages", streamed_chunks);
+                        cancel.store(true, Ordering::Release);
+                        log_client_disconnect(
+                            Some(&monitor),
+                            &req_id,
+                            "POST",
+                            "/v1/messages",
+                            streamed_chunks,
+                        );
+                        monitor.finish_request(
+                            &req_id,
+                            "cancelled",
+                            499,
+                            TokenUsage {
+                                prompt_tokens,
+                                completion_tokens: 0,
+                            },
+                            GenerationMetrics::default(),
+                            None,
+                            Some("client_disconnected"),
+                            None,
+                        );
                         return;
                     }
                     sent_message_start = true;
                 }
                 let block_idx = match open_block {
                     Some((idx, OpenBlockKind::Thinking)) => idx,
-                    Some((prev_idx, _)) => {
-                        if send_block_stop(&tx, prev_idx).await.is_err() {
-                            log_client_disconnect("POST", "/v1/messages", streamed_chunks);
+                    Some(_) => {
+                        if close_open_block(&tx, &mut open_block, &id, &mut thinking_acc)
+                            .await
+                            .is_err()
+                        {
+                            cancel.store(true, Ordering::Release);
+                            log_client_disconnect(
+                                Some(&monitor),
+                                &req_id,
+                                "POST",
+                                "/v1/messages",
+                                streamed_chunks,
+                            );
+                            monitor.finish_request(
+                                &req_id,
+                                "cancelled",
+                                499,
+                                TokenUsage {
+                                    prompt_tokens,
+                                    completion_tokens: 0,
+                                },
+                                GenerationMetrics::default(),
+                                None,
+                                Some("client_disconnected"),
+                                None,
+                            );
                             return;
                         }
                         let idx = next_block_index;
@@ -512,12 +1033,33 @@ async fn drive_anthropic_sse(
                             idx,
                             AnthropicContentBlock::Thinking {
                                 thinking: String::new(),
+                                signature: String::new(),
                             },
                         )
                         .await
                         .is_err()
                         {
-                            log_client_disconnect("POST", "/v1/messages", streamed_chunks);
+                            cancel.store(true, Ordering::Release);
+                            log_client_disconnect(
+                                Some(&monitor),
+                                &req_id,
+                                "POST",
+                                "/v1/messages",
+                                streamed_chunks,
+                            );
+                            monitor.finish_request(
+                                &req_id,
+                                "cancelled",
+                                499,
+                                TokenUsage {
+                                    prompt_tokens,
+                                    completion_tokens: 0,
+                                },
+                                GenerationMetrics::default(),
+                                None,
+                                Some("client_disconnected"),
+                                None,
+                            );
                             return;
                         }
                         open_block = Some((idx, OpenBlockKind::Thinking));
@@ -531,18 +1073,40 @@ async fn drive_anthropic_sse(
                             idx,
                             AnthropicContentBlock::Thinking {
                                 thinking: String::new(),
+                                signature: String::new(),
                             },
                         )
                         .await
                         .is_err()
                         {
-                            log_client_disconnect("POST", "/v1/messages", streamed_chunks);
+                            cancel.store(true, Ordering::Release);
+                            log_client_disconnect(
+                                Some(&monitor),
+                                &req_id,
+                                "POST",
+                                "/v1/messages",
+                                streamed_chunks,
+                            );
+                            monitor.finish_request(
+                                &req_id,
+                                "cancelled",
+                                499,
+                                TokenUsage {
+                                    prompt_tokens,
+                                    completion_tokens: 0,
+                                },
+                                GenerationMetrics::default(),
+                                None,
+                                Some("client_disconnected"),
+                                None,
+                            );
                             return;
                         }
                         open_block = Some((idx, OpenBlockKind::Thinking));
                         idx
                     }
                 };
+                thinking_acc.push_str(&t);
                 if send_block_delta(
                     &tx,
                     block_idx,
@@ -551,7 +1115,27 @@ async fn drive_anthropic_sse(
                 .await
                 .is_err()
                 {
-                    log_client_disconnect("POST", "/v1/messages", streamed_chunks);
+                    cancel.store(true, Ordering::Release);
+                    log_client_disconnect(
+                        Some(&monitor),
+                        &req_id,
+                        "POST",
+                        "/v1/messages",
+                        streamed_chunks,
+                    );
+                    monitor.finish_request(
+                        &req_id,
+                        "cancelled",
+                        499,
+                        TokenUsage {
+                            prompt_tokens,
+                            completion_tokens: 0,
+                        },
+                        GenerationMetrics::default(),
+                        None,
+                        Some("client_disconnected"),
+                        None,
+                    );
                     return;
                 }
             }
@@ -559,22 +1143,66 @@ async fn drive_anthropic_sse(
                 if t.is_empty() {
                     continue;
                 }
+                monitor.record_text_delta(&req_id, "output", &t);
                 streamed_chunks = streamed_chunks.saturating_add(1);
                 if !sent_message_start {
                     if send_message_start(&tx, &id, &model, prompt_tokens)
                         .await
                         .is_err()
                     {
-                        log_client_disconnect("POST", "/v1/messages", streamed_chunks);
+                        cancel.store(true, Ordering::Release);
+                        log_client_disconnect(
+                            Some(&monitor),
+                            &req_id,
+                            "POST",
+                            "/v1/messages",
+                            streamed_chunks,
+                        );
+                        monitor.finish_request(
+                            &req_id,
+                            "cancelled",
+                            499,
+                            TokenUsage {
+                                prompt_tokens,
+                                completion_tokens: 0,
+                            },
+                            GenerationMetrics::default(),
+                            None,
+                            Some("client_disconnected"),
+                            None,
+                        );
                         return;
                     }
                     sent_message_start = true;
                 }
                 let block_idx = match open_block {
                     Some((idx, OpenBlockKind::Text)) => idx,
-                    Some((prev_idx, _)) => {
-                        if send_block_stop(&tx, prev_idx).await.is_err() {
-                            log_client_disconnect("POST", "/v1/messages", streamed_chunks);
+                    Some(_) => {
+                        if close_open_block(&tx, &mut open_block, &id, &mut thinking_acc)
+                            .await
+                            .is_err()
+                        {
+                            cancel.store(true, Ordering::Release);
+                            log_client_disconnect(
+                                Some(&monitor),
+                                &req_id,
+                                "POST",
+                                "/v1/messages",
+                                streamed_chunks,
+                            );
+                            monitor.finish_request(
+                                &req_id,
+                                "cancelled",
+                                499,
+                                TokenUsage {
+                                    prompt_tokens,
+                                    completion_tokens: 0,
+                                },
+                                GenerationMetrics::default(),
+                                None,
+                                Some("client_disconnected"),
+                                None,
+                            );
                             return;
                         }
                         let idx = next_block_index;
@@ -589,7 +1217,27 @@ async fn drive_anthropic_sse(
                         .await
                         .is_err()
                         {
-                            log_client_disconnect("POST", "/v1/messages", streamed_chunks);
+                            cancel.store(true, Ordering::Release);
+                            log_client_disconnect(
+                                Some(&monitor),
+                                &req_id,
+                                "POST",
+                                "/v1/messages",
+                                streamed_chunks,
+                            );
+                            monitor.finish_request(
+                                &req_id,
+                                "cancelled",
+                                499,
+                                TokenUsage {
+                                    prompt_tokens,
+                                    completion_tokens: 0,
+                                },
+                                GenerationMetrics::default(),
+                                None,
+                                Some("client_disconnected"),
+                                None,
+                            );
                             return;
                         }
                         open_block = Some((idx, OpenBlockKind::Text));
@@ -608,7 +1256,27 @@ async fn drive_anthropic_sse(
                         .await
                         .is_err()
                         {
-                            log_client_disconnect("POST", "/v1/messages", streamed_chunks);
+                            cancel.store(true, Ordering::Release);
+                            log_client_disconnect(
+                                Some(&monitor),
+                                &req_id,
+                                "POST",
+                                "/v1/messages",
+                                streamed_chunks,
+                            );
+                            monitor.finish_request(
+                                &req_id,
+                                "cancelled",
+                                499,
+                                TokenUsage {
+                                    prompt_tokens,
+                                    completion_tokens: 0,
+                                },
+                                GenerationMetrics::default(),
+                                None,
+                                Some("client_disconnected"),
+                                None,
+                            );
                             return;
                         }
                         open_block = Some((idx, OpenBlockKind::Text));
@@ -619,7 +1287,27 @@ async fn drive_anthropic_sse(
                     .await
                     .is_err()
                 {
-                    log_client_disconnect("POST", "/v1/messages", streamed_chunks);
+                    cancel.store(true, Ordering::Release);
+                    log_client_disconnect(
+                        Some(&monitor),
+                        &req_id,
+                        "POST",
+                        "/v1/messages",
+                        streamed_chunks,
+                    );
+                    monitor.finish_request(
+                        &req_id,
+                        "cancelled",
+                        499,
+                        TokenUsage {
+                            prompt_tokens,
+                            completion_tokens: 0,
+                        },
+                        GenerationMetrics::default(),
+                        None,
+                        Some("client_disconnected"),
+                        None,
+                    );
                     return;
                 }
             }
@@ -632,15 +1320,56 @@ async fn drive_anthropic_sse(
                         .await
                         .is_err()
                     {
-                        log_client_disconnect("POST", "/v1/messages", streamed_chunks);
+                        cancel.store(true, Ordering::Release);
+                        log_client_disconnect(
+                            Some(&monitor),
+                            &req_id,
+                            "POST",
+                            "/v1/messages",
+                            streamed_chunks,
+                        );
+                        monitor.finish_request(
+                            &req_id,
+                            "cancelled",
+                            499,
+                            TokenUsage {
+                                prompt_tokens,
+                                completion_tokens: 0,
+                            },
+                            GenerationMetrics::default(),
+                            None,
+                            Some("client_disconnected"),
+                            None,
+                        );
                         return;
                     }
                     sent_message_start = true;
                 }
-                if let Some((prev_idx, _)) = open_block.take()
-                    && send_block_stop(&tx, prev_idx).await.is_err()
+                if close_open_block(&tx, &mut open_block, &id, &mut thinking_acc)
+                    .await
+                    .is_err()
                 {
-                    log_client_disconnect("POST", "/v1/messages", streamed_chunks);
+                    cancel.store(true, Ordering::Release);
+                    log_client_disconnect(
+                        Some(&monitor),
+                        &req_id,
+                        "POST",
+                        "/v1/messages",
+                        streamed_chunks,
+                    );
+                    monitor.finish_request(
+                        &req_id,
+                        "cancelled",
+                        499,
+                        TokenUsage {
+                            prompt_tokens,
+                            completion_tokens: 0,
+                        },
+                        GenerationMetrics::default(),
+                        None,
+                        Some("client_disconnected"),
+                        None,
+                    );
                     return;
                 }
                 let idx = next_block_index;
@@ -660,7 +1389,27 @@ async fn drive_anthropic_sse(
                 .await
                 .is_err()
                 {
-                    log_client_disconnect("POST", "/v1/messages", streamed_chunks);
+                    cancel.store(true, Ordering::Release);
+                    log_client_disconnect(
+                        Some(&monitor),
+                        &req_id,
+                        "POST",
+                        "/v1/messages",
+                        streamed_chunks,
+                    );
+                    monitor.finish_request(
+                        &req_id,
+                        "cancelled",
+                        499,
+                        TokenUsage {
+                            prompt_tokens,
+                            completion_tokens: 0,
+                        },
+                        GenerationMetrics::default(),
+                        None,
+                        Some("client_disconnected"),
+                        None,
+                    );
                     return;
                 }
                 open_block = Some((idx, OpenBlockKind::ToolUse));
@@ -685,17 +1434,58 @@ async fn drive_anthropic_sse(
                 .await
                 .is_err()
                 {
-                    log_client_disconnect("POST", "/v1/messages", streamed_chunks);
+                    cancel.store(true, Ordering::Release);
+                    log_client_disconnect(
+                        Some(&monitor),
+                        &req_id,
+                        "POST",
+                        "/v1/messages",
+                        streamed_chunks,
+                    );
+                    monitor.finish_request(
+                        &req_id,
+                        "cancelled",
+                        499,
+                        TokenUsage {
+                            prompt_tokens,
+                            completion_tokens: 0,
+                        },
+                        GenerationMetrics::default(),
+                        None,
+                        Some("client_disconnected"),
+                        None,
+                    );
                     return;
                 }
             }
             GenerationEvent::ToolCallComplete(tc) => {
+                monitor.record_tool_call(&req_id, &tc);
                 if streamed_tool_ids.contains(&tc.id) {
                     emitted_any_tool = true;
                     if let Some((idx, OpenBlockKind::ToolUse)) = open_block
                         && send_block_stop(&tx, idx).await.is_err()
                     {
-                        log_client_disconnect("POST", "/v1/messages", streamed_chunks);
+                        cancel.store(true, Ordering::Release);
+                        log_client_disconnect(
+                            Some(&monitor),
+                            &req_id,
+                            "POST",
+                            "/v1/messages",
+                            streamed_chunks,
+                        );
+                        monitor.finish_request(
+                            &req_id,
+                            "cancelled",
+                            499,
+                            TokenUsage {
+                                prompt_tokens,
+                                completion_tokens: 0,
+                            },
+                            GenerationMetrics::default(),
+                            None,
+                            Some("client_disconnected"),
+                            None,
+                        );
                         return;
                     }
                     open_block = None;
@@ -707,15 +1497,56 @@ async fn drive_anthropic_sse(
                         .await
                         .is_err()
                     {
-                        log_client_disconnect("POST", "/v1/messages", streamed_chunks);
+                        cancel.store(true, Ordering::Release);
+                        log_client_disconnect(
+                            Some(&monitor),
+                            &req_id,
+                            "POST",
+                            "/v1/messages",
+                            streamed_chunks,
+                        );
+                        monitor.finish_request(
+                            &req_id,
+                            "cancelled",
+                            499,
+                            TokenUsage {
+                                prompt_tokens,
+                                completion_tokens: 0,
+                            },
+                            GenerationMetrics::default(),
+                            None,
+                            Some("client_disconnected"),
+                            None,
+                        );
                         return;
                     }
                     sent_message_start = true;
                 }
-                if let Some((prev_idx, _)) = open_block.take()
-                    && send_block_stop(&tx, prev_idx).await.is_err()
+                if close_open_block(&tx, &mut open_block, &id, &mut thinking_acc)
+                    .await
+                    .is_err()
                 {
-                    log_client_disconnect("POST", "/v1/messages", streamed_chunks);
+                    cancel.store(true, Ordering::Release);
+                    log_client_disconnect(
+                        Some(&monitor),
+                        &req_id,
+                        "POST",
+                        "/v1/messages",
+                        streamed_chunks,
+                    );
+                    monitor.finish_request(
+                        &req_id,
+                        "cancelled",
+                        499,
+                        TokenUsage {
+                            prompt_tokens,
+                            completion_tokens: 0,
+                        },
+                        GenerationMetrics::default(),
+                        None,
+                        Some("client_disconnected"),
+                        None,
+                    );
                     return;
                 }
                 let idx = next_block_index;
@@ -738,34 +1569,134 @@ async fn drive_anthropic_sse(
                 .await
                 .is_err()
                 {
-                    log_client_disconnect("POST", "/v1/messages", streamed_chunks);
+                    cancel.store(true, Ordering::Release);
+                    log_client_disconnect(
+                        Some(&monitor),
+                        &req_id,
+                        "POST",
+                        "/v1/messages",
+                        streamed_chunks,
+                    );
+                    monitor.finish_request(
+                        &req_id,
+                        "cancelled",
+                        499,
+                        TokenUsage {
+                            prompt_tokens,
+                            completion_tokens: 0,
+                        },
+                        GenerationMetrics::default(),
+                        None,
+                        Some("client_disconnected"),
+                        None,
+                    );
                     return;
                 }
                 if send_block_delta(&tx, idx, AnthropicDeltaPayload::InputJson { partial_json })
                     .await
                     .is_err()
                 {
-                    log_client_disconnect("POST", "/v1/messages", streamed_chunks);
+                    cancel.store(true, Ordering::Release);
+                    log_client_disconnect(
+                        Some(&monitor),
+                        &req_id,
+                        "POST",
+                        "/v1/messages",
+                        streamed_chunks,
+                    );
+                    monitor.finish_request(
+                        &req_id,
+                        "cancelled",
+                        499,
+                        TokenUsage {
+                            prompt_tokens,
+                            completion_tokens: 0,
+                        },
+                        GenerationMetrics::default(),
+                        None,
+                        Some("client_disconnected"),
+                        None,
+                    );
                     return;
                 }
                 if send_block_stop(&tx, idx).await.is_err() {
-                    log_client_disconnect("POST", "/v1/messages", streamed_chunks);
+                    cancel.store(true, Ordering::Release);
+                    log_client_disconnect(
+                        Some(&monitor),
+                        &req_id,
+                        "POST",
+                        "/v1/messages",
+                        streamed_chunks,
+                    );
+                    monitor.finish_request(
+                        &req_id,
+                        "cancelled",
+                        499,
+                        TokenUsage {
+                            prompt_tokens,
+                            completion_tokens: 0,
+                        },
+                        GenerationMetrics::default(),
+                        None,
+                        Some("client_disconnected"),
+                        None,
+                    );
                     return;
                 }
             }
             GenerationEvent::Done(summary) => {
+                let cached = summary
+                    .metrics
+                    .cached_tokens
+                    .min(summary.usage.prompt_tokens);
+                let uncached = summary.usage.prompt_tokens.saturating_sub(cached);
                 if !sent_message_start
-                    && send_message_start(&tx, &id, &model, summary.usage.prompt_tokens)
+                    && send_message_start_with_cache(&tx, &id, &model, uncached, cached)
                         .await
                         .is_err()
                 {
-                    log_client_disconnect("POST", "/v1/messages", summary.usage.completion_tokens);
+                    cancel.store(true, Ordering::Release);
+                    log_client_disconnect(
+                        Some(&monitor),
+                        &req_id,
+                        "POST",
+                        "/v1/messages",
+                        summary.usage.completion_tokens,
+                    );
+                    monitor.finish_request(
+                        &req_id,
+                        "cancelled",
+                        499,
+                        summary.usage,
+                        summary.metrics,
+                        None,
+                        Some("client_disconnected"),
+                        None,
+                    );
                     return;
                 }
-                if let Some((prev_idx, _)) = open_block.take()
-                    && send_block_stop(&tx, prev_idx).await.is_err()
+                if close_open_block(&tx, &mut open_block, &id, &mut thinking_acc)
+                    .await
+                    .is_err()
                 {
-                    log_client_disconnect("POST", "/v1/messages", summary.usage.completion_tokens);
+                    cancel.store(true, Ordering::Release);
+                    log_client_disconnect(
+                        Some(&monitor),
+                        &req_id,
+                        "POST",
+                        "/v1/messages",
+                        summary.usage.completion_tokens,
+                    );
+                    monitor.finish_request(
+                        &req_id,
+                        "cancelled",
+                        499,
+                        summary.usage,
+                        summary.metrics,
+                        None,
+                        Some("client_disconnected"),
+                        None,
+                    );
                     return;
                 }
                 let stop_reason = map_anthropic_stop(summary.stop, emitted_any_tool);
@@ -776,14 +1707,34 @@ async fn drive_anthropic_sse(
                         stop_sequence: summary.stop_sequence,
                     },
                     usage: AnthropicDeltaUsage {
+                        input_tokens: Some(uncached),
                         output_tokens: summary.usage.completion_tokens,
+                        cache_creation_input_tokens: Some(0),
+                        cache_read_input_tokens: Some(cached),
                     },
                 };
                 if send_named_event(&tx, "message_delta", &delta_payload)
                     .await
                     .is_err()
                 {
-                    log_client_disconnect("POST", "/v1/messages", summary.usage.completion_tokens);
+                    cancel.store(true, Ordering::Release);
+                    log_client_disconnect(
+                        Some(&monitor),
+                        &req_id,
+                        "POST",
+                        "/v1/messages",
+                        summary.usage.completion_tokens,
+                    );
+                    monitor.finish_request(
+                        &req_id,
+                        "cancelled",
+                        499,
+                        summary.usage,
+                        summary.metrics,
+                        None,
+                        Some("client_disconnected"),
+                        None,
+                    );
                     return;
                 }
                 let _ = send_named_event(
@@ -794,19 +1745,76 @@ async fn drive_anthropic_sse(
                     },
                 )
                 .await;
+                let stop_lbl = stop_reason_label(stop_reason);
                 log_request_completion(
+                    Some(&monitor),
+                    &req_id,
                     "POST",
                     "/v1/messages",
                     200,
                     summary.usage,
                     summary.metrics,
-                    stop_reason_label(stop_reason),
+                    stop_lbl,
+                );
+                monitor.finish_request(
+                    &req_id,
+                    "done",
+                    200,
+                    summary.usage,
+                    summary.metrics,
+                    Some(stop_lbl),
+                    None,
+                    None,
                 );
                 return;
             }
             GenerationEvent::Abort { reason, usage } => {
+                if reason == AbortReason::InternalError {
+                    log_request_error(
+                        Some(&monitor),
+                        &req_id,
+                        "POST",
+                        "/v1/messages",
+                        500,
+                        "api_error",
+                    );
+                    let err_payload = AnthropicErrorEnvelope {
+                        kind: "error",
+                        error: AnthropicErrorBody {
+                            kind: "api_error",
+                            message: "internal generation error".to_string(),
+                        },
+                    };
+                    let _ = send_named_event(&tx, "error", &err_payload).await;
+                    let _ = send_named_event(
+                        &tx,
+                        "message_stop",
+                        &AnthropicMessageStopPayload {
+                            kind: "message_stop",
+                        },
+                    )
+                    .await;
+                    monitor.finish_request(
+                        &req_id,
+                        "error",
+                        500,
+                        usage,
+                        GenerationMetrics::default(),
+                        None,
+                        Some("internal generation error"),
+                        None,
+                    );
+                    return;
+                }
                 if reason != AbortReason::MaxTokens && !sent_message_start {
-                    log_request_error("POST", "/v1/messages", 500, "api_error");
+                    log_request_error(
+                        Some(&monitor),
+                        &req_id,
+                        "POST",
+                        "/v1/messages",
+                        500,
+                        "api_error",
+                    );
                     let err_payload = AnthropicErrorEnvelope {
                         kind: "error",
                         error: AnthropicErrorBody {
@@ -815,6 +1823,16 @@ async fn drive_anthropic_sse(
                         },
                     };
                     let _ = send_named_event(&tx, "error", &err_payload).await;
+                    monitor.finish_request(
+                        &req_id,
+                        "error",
+                        500,
+                        usage,
+                        GenerationMetrics::default(),
+                        None,
+                        Some("generation aborted before output"),
+                        None,
+                    );
                     return;
                 }
                 if !sent_message_start
@@ -822,13 +1840,48 @@ async fn drive_anthropic_sse(
                         .await
                         .is_err()
                 {
-                    log_client_disconnect("POST", "/v1/messages", usage.completion_tokens);
+                    cancel.store(true, Ordering::Release);
+                    log_client_disconnect(
+                        Some(&monitor),
+                        &req_id,
+                        "POST",
+                        "/v1/messages",
+                        usage.completion_tokens,
+                    );
+                    monitor.finish_request(
+                        &req_id,
+                        "cancelled",
+                        499,
+                        usage,
+                        GenerationMetrics::default(),
+                        None,
+                        Some("client_disconnected"),
+                        None,
+                    );
                     return;
                 }
-                if let Some((prev_idx, _)) = open_block.take()
-                    && send_block_stop(&tx, prev_idx).await.is_err()
+                if close_open_block(&tx, &mut open_block, &id, &mut thinking_acc)
+                    .await
+                    .is_err()
                 {
-                    log_client_disconnect("POST", "/v1/messages", usage.completion_tokens);
+                    cancel.store(true, Ordering::Release);
+                    log_client_disconnect(
+                        Some(&monitor),
+                        &req_id,
+                        "POST",
+                        "/v1/messages",
+                        usage.completion_tokens,
+                    );
+                    monitor.finish_request(
+                        &req_id,
+                        "cancelled",
+                        499,
+                        usage,
+                        GenerationMetrics::default(),
+                        None,
+                        Some("client_disconnected"),
+                        None,
+                    );
                     return;
                 }
                 let delta_payload = AnthropicMessageDeltaPayload {
@@ -838,7 +1891,10 @@ async fn drive_anthropic_sse(
                         stop_sequence: None,
                     },
                     usage: AnthropicDeltaUsage {
+                        input_tokens: Some(usage.prompt_tokens),
                         output_tokens: usage.completion_tokens,
+                        cache_creation_input_tokens: Some(0),
+                        cache_read_input_tokens: Some(0),
                     },
                 };
                 let _ = send_named_event(&tx, "message_delta", &delta_payload).await;
@@ -851,6 +1907,8 @@ async fn drive_anthropic_sse(
                 )
                 .await;
                 log_request_completion(
+                    Some(&monitor),
+                    &req_id,
                     "POST",
                     "/v1/messages",
                     200,
@@ -858,10 +1916,65 @@ async fn drive_anthropic_sse(
                     GenerationMetrics::default(),
                     "max_tokens",
                 );
+                monitor.finish_request(
+                    &req_id,
+                    "done",
+                    200,
+                    usage,
+                    GenerationMetrics::default(),
+                    Some("max_tokens"),
+                    None,
+                    None,
+                );
                 return;
             }
         }
     }
+
+    let was_cancelled = cancel.load(Ordering::Acquire);
+    let msg = if was_cancelled {
+        "generation cancelled"
+    } else {
+        "generation stream closed unexpectedly"
+    };
+    let status_label = if was_cancelled { "cancelled" } else { "error" };
+    log_request_error(
+        Some(&monitor),
+        &req_id,
+        "POST",
+        "/v1/messages",
+        500,
+        "api_error",
+    );
+    let err_payload = AnthropicErrorEnvelope {
+        kind: "error",
+        error: AnthropicErrorBody {
+            kind: "api_error",
+            message: msg.to_string(),
+        },
+    };
+    let _ = send_named_event(&tx, "error", &err_payload).await;
+    let _ = send_named_event(
+        &tx,
+        "message_stop",
+        &AnthropicMessageStopPayload {
+            kind: "message_stop",
+        },
+    )
+    .await;
+    monitor.finish_request(
+        &req_id,
+        status_label,
+        500,
+        TokenUsage {
+            prompt_tokens,
+            completion_tokens: 0,
+        },
+        GenerationMetrics::default(),
+        None,
+        Some(msg),
+        None,
+    );
 }
 
 async fn send_message_start(
@@ -869,6 +1982,16 @@ async fn send_message_start(
     id: &str,
     model: &str,
     input_tokens: u32,
+) -> Result<(), ()> {
+    send_message_start_with_cache(tx, id, model, input_tokens, 0).await
+}
+
+async fn send_message_start_with_cache(
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+    id: &str,
+    model: &str,
+    input_tokens: u32,
+    cache_read_input_tokens: u32,
 ) -> Result<(), ()> {
     let payload = AnthropicMessageStartPayload {
         kind: "message_start",
@@ -883,6 +2006,8 @@ async fn send_message_start(
             usage: AnthropicUsage {
                 input_tokens,
                 output_tokens: 0,
+                cache_creation_input_tokens: Some(0),
+                cache_read_input_tokens: Some(cache_read_input_tokens),
             },
         },
     };
@@ -1157,10 +2282,42 @@ fn extract_tool_result_content(
     }
 }
 
+fn flush_user_run(
+    messages: &mut Vec<ChatMessage>,
+    text: &mut String,
+    msg_images: &mut Vec<ImageAttachment>,
+    content_parts: &mut Vec<ChatContentPart>,
+) {
+    if text.is_empty() && msg_images.is_empty() {
+        content_parts.clear();
+        return;
+    }
+    let out_text = std::mem::take(text);
+    let out_images = std::mem::take(msg_images);
+    let mut out_parts = std::mem::take(content_parts);
+    if out_images.is_empty() {
+        out_parts.clear();
+    }
+    messages.push(ChatMessage {
+        role: ChatRole::User,
+        content: out_text,
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        name: None,
+        reasoning_content: None,
+        deferred_tools: Vec::new(),
+        images: out_images,
+        content_parts: out_parts,
+        is_error: false,
+    });
+}
+
 fn convert_anthropic_request(
     req: AnthropicMessageRequest,
     thinking_enabled: bool,
     keep_tool_prefix: bool,
+    cancel: Arc<AtomicBool>,
+    request_id: String,
 ) -> Result<GenerationRequest, String> {
     let tool_choice = parse_anthropic_tool_choice(req.tool_choice.as_ref())?;
     let reasoning_effort = resolve_anthropic_reasoning_effort(&req, thinking_enabled);
@@ -1172,10 +2329,13 @@ fn convert_anthropic_request(
     let mut active_tools: Vec<ToolDefinition> = Vec::with_capacity(req.tools.len());
 
     for t in req.tools {
+        let parameters = t
+            .input_schema
+            .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
         let def = ToolDefinition {
             name: t.name.clone(),
             description: t.description,
-            parameters: t.input_schema,
+            parameters,
         };
         tool_map.insert(t.name.clone(), def.clone());
         if !t.defer_loading {
@@ -1222,13 +2382,11 @@ fn convert_anthropic_request(
                     deferred_tools: Vec::new(),
                     images: Vec::new(),
                     content_parts: Vec::new(),
+                    is_error: false,
                 });
             }
-            AnthropicInputContent::Blocks(blocks) => {
+            AnthropicInputContent::Blocks(blocks) if role == ChatRole::User => {
                 let mut text = String::new();
-                let mut reasoning = String::new();
-                let mut tool_calls = Vec::new();
-                let mut tool_results = Vec::new();
                 let mut msg_images: Vec<ImageAttachment> = Vec::new();
                 let mut content_parts: Vec<ChatContentPart> = Vec::new();
                 for block in blocks {
@@ -1238,18 +2396,70 @@ fn convert_anthropic_request(
                             content_parts.push(ChatContentPart::Text { text: t });
                         }
                         AnthropicInputBlock::Image { source } => {
-                            if role != ChatRole::User {
-                                return Err(
-                                    "image content blocks are only supported on user messages"
-                                        .to_string(),
-                                );
-                            }
                             let img = decode_anthropic_image_source(&source)?;
                             all_images.push(img.clone());
                             msg_images.push(img.clone());
                             content_parts.push(ChatContentPart::Image { image: img });
                         }
-                        AnthropicInputBlock::Thinking { thinking } => reasoning.push_str(&thinking),
+                        AnthropicInputBlock::ToolResult {
+                            tool_use_id,
+                            content,
+                            is_error,
+                        } => {
+                            flush_user_run(
+                                &mut messages,
+                                &mut text,
+                                &mut msg_images,
+                                &mut content_parts,
+                            );
+                            let (rendered, deferred, tr_images, tr_parts) =
+                                extract_tool_result_content(
+                                    content,
+                                    &tool_map,
+                                    &mut loaded_deferred,
+                                )?;
+                            for def in &deferred {
+                                if active_tool_names.insert(def.name.clone()) {
+                                    active_tools.push(def.clone());
+                                }
+                            }
+                            all_images.extend(tr_images.iter().cloned());
+                            let mut msg = ChatMessage::tool_result(tool_use_id, rendered);
+                            msg.deferred_tools = deferred;
+                            msg.images = tr_images;
+                            msg.content_parts = tr_parts;
+                            msg.is_error = is_error;
+                            messages.push(msg);
+                        }
+                        AnthropicInputBlock::Thinking { .. }
+                        | AnthropicInputBlock::ToolUse { .. }
+                        | AnthropicInputBlock::Other => {}
+                    }
+                }
+                flush_user_run(
+                    &mut messages,
+                    &mut text,
+                    &mut msg_images,
+                    &mut content_parts,
+                );
+            }
+            AnthropicInputContent::Blocks(blocks) => {
+                let mut text = String::new();
+                let mut reasoning = String::new();
+                let mut tool_calls = Vec::new();
+                let mut tool_results = Vec::new();
+                for block in blocks {
+                    match block {
+                        AnthropicInputBlock::Text { text: t } => {
+                            text.push_str(&t);
+                        }
+                        AnthropicInputBlock::Image { .. } => {
+                            return Err("image content blocks are only supported on user messages"
+                                .to_string());
+                        }
+                        AnthropicInputBlock::Thinking { thinking, .. } => {
+                            reasoning.push_str(&thinking)
+                        }
                         AnthropicInputBlock::ToolUse { id, name, input } => {
                             tool_calls.push(ToolCall {
                                 id,
@@ -1260,6 +2470,7 @@ fn convert_anthropic_request(
                         AnthropicInputBlock::ToolResult {
                             tool_use_id,
                             content,
+                            is_error,
                         } => {
                             let (rendered, deferred, tr_images, tr_parts) =
                                 extract_tool_result_content(
@@ -1277,19 +2488,13 @@ fn convert_anthropic_request(
                             msg.deferred_tools = deferred;
                             msg.images = tr_images;
                             msg.content_parts = tr_parts;
+                            msg.is_error = is_error;
                             tool_results.push(msg);
                         }
                         AnthropicInputBlock::Other => {}
                     }
                 }
-                if msg_images.is_empty() {
-                    content_parts.clear();
-                }
-                if !text.is_empty()
-                    || !msg_images.is_empty()
-                    || !tool_calls.is_empty()
-                    || !reasoning.is_empty()
-                {
+                if !text.is_empty() || !tool_calls.is_empty() || !reasoning.is_empty() {
                     messages.push(ChatMessage {
                         role,
                         content: text,
@@ -1302,13 +2507,18 @@ fn convert_anthropic_request(
                             Some(reasoning)
                         },
                         deferred_tools: Vec::new(),
-                        images: msg_images,
-                        content_parts,
+                        images: Vec::new(),
+                        content_parts: Vec::new(),
+                        is_error: false,
                     });
                 }
                 messages.extend(tool_results);
             }
         }
+    }
+
+    if matches!(tool_choice, ToolChoice::Any) && active_tools.is_empty() {
+        return Err("tool_choice 'any' requires at least one tool".to_string());
     }
 
     if let ToolChoice::Tool(ref chosen) = tool_choice
@@ -1345,30 +2555,66 @@ fn convert_anthropic_request(
         max_tokens: Some(req.max_tokens),
         temperature: req.temperature,
         top_p: req.top_p,
+        min_p: None,
+        top_k: req.top_k,
+        seed: None,
+        presence_penalty: None,
+        frequency_penalty: None,
+        repetition_penalty: None,
         stop_sequences: req.stop_sequences,
         enable_thinking: thinking_enabled,
         reasoning_effort,
         json_schema,
         stream: req.stream.unwrap_or(false),
+        cancel,
+        request_id,
     })
 }
 
-fn map_service_error(err: ServerError) -> Response {
+fn map_service_error(monitor: &ApiMonitor, req_id: &str, err: ServerError) -> Response {
     match err {
         ServerError::BadRequest(msg) => {
-            log_request_error("POST", "/v1/messages", 400, "invalid_request_error");
+            log_request_error(
+                Some(monitor),
+                req_id,
+                "POST",
+                "/v1/messages",
+                400,
+                "invalid_request_error",
+            );
             anthropic_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", &msg)
         }
         ServerError::NotFound(msg) => {
-            log_request_error("POST", "/v1/messages", 404, "not_found_error");
+            log_request_error(
+                Some(monitor),
+                req_id,
+                "POST",
+                "/v1/messages",
+                404,
+                "not_found_error",
+            );
             anthropic_error_response(StatusCode::NOT_FOUND, "not_found_error", &msg)
         }
         ServerError::ServiceUnavailable(msg) => {
-            log_request_error("POST", "/v1/messages", 503, "overloaded_error");
+            log_request_error(
+                Some(monitor),
+                req_id,
+                "POST",
+                "/v1/messages",
+                503,
+                "overloaded_error",
+            );
             anthropic_error_response(StatusCode::SERVICE_UNAVAILABLE, "overloaded_error", &msg)
         }
         ServerError::Internal(msg) => {
-            log_request_error("POST", "/v1/messages", 500, "api_error");
+            log_request_error(
+                Some(monitor),
+                req_id,
+                "POST",
+                "/v1/messages",
+                500,
+                "api_error",
+            );
             anthropic_error_response(StatusCode::INTERNAL_SERVER_ERROR, "api_error", &msg)
         }
     }

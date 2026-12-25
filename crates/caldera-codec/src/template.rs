@@ -8,10 +8,11 @@ use crate::vision::{
 use minijinja::value::{Kwargs, Serde};
 use minijinja::{Environment, Error as JinjaError, ErrorKind, Value as JinjaValue, context};
 use serde::{Deserialize, Deserializer};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Default)]
@@ -85,6 +86,7 @@ pub const QWEN4_CHAT_PROTOCOL_SENTINEL: &str = "__caldera_qwen4_chat_protocol_v1
 #[derive(Debug, Clone)]
 pub struct ChatTemplateRenderer {
     template_source: String,
+    env: Arc<Environment<'static>>,
     dialect: ChatDialect,
     bos_token: Option<String>,
     eos_token: Option<String>,
@@ -98,10 +100,17 @@ impl ChatTemplateRenderer {
         eos_token: Option<String>,
     ) -> Result<Self, CodecError> {
         let mut env = build_environment();
-        env.add_template("chat", &template_source)
-            .map_err(|e| CodecError::Template(e.to_string()))?;
+        if dialect == ChatDialect::MuseGlimmer {
+            let pre = crate::glimmer::preprocess_glimmer_jinja(&template_source);
+            env.add_template_owned("chat".to_string(), pre)
+                .map_err(|e| CodecError::Template(e.to_string()))?;
+        } else if template_source != QWEN4_CHAT_PROTOCOL_SENTINEL {
+            env.add_template_owned("chat".to_string(), template_source.clone())
+                .map_err(|e| CodecError::Template(e.to_string()))?;
+        }
         Ok(Self {
             template_source,
+            env: Arc::new(env),
             dialect,
             bos_token,
             eos_token,
@@ -154,8 +163,8 @@ impl ChatTemplateRenderer {
     }
 
     pub fn render(&self, request: &ChatRenderRequest) -> Result<String, CodecError> {
-        let (rendered, entries) = self
-            .render_with_vision_spec(request, Some(MistralVisionTokenSpec::mistral5_default()))?;
+        let default_spec = MistralVisionTokenSpec::default_for_dialect(self.dialect);
+        let (rendered, entries) = self.render_with_vision_spec(request, Some(default_spec))?;
         if !entries.is_empty() {
             stage_rendered_images(&rendered, entries);
         }
@@ -168,25 +177,22 @@ impl ChatTemplateRenderer {
         vision_spec: Option<MistralVisionTokenSpec>,
     ) -> Result<(String, Vec<PendingImageEntry>), CodecError> {
         if self.dialect == ChatDialect::MuseGlimmer {
-            let pre = crate::glimmer::preprocess_glimmer_jinja(&self.template_source);
             let bos = self
                 .bos_token
                 .as_deref()
                 .unwrap_or(crate::glimmer::GLIMMER_BOS);
-            return crate::glimmer::render_muse_glimmer_template(&pre, bos, request, 4096, 28);
+            return crate::glimmer::render_muse_glimmer_with_env(&self.env, bos, request, 4096, 28);
         }
+        let spec = vision_spec
+            .unwrap_or_else(|| MistralVisionTokenSpec::default_for_dialect(self.dialect));
         if self.template_source == QWEN4_CHAT_PROTOCOL_SENTINEL {
-            let spec = vision_spec.unwrap_or_else(MistralVisionTokenSpec::mistral5_default);
             return render_qwen4_protocol(request, spec);
         }
-        let mut env = build_environment();
-        env.add_template("chat", &self.template_source)
-            .map_err(|e| CodecError::Template(e.to_string()))?;
-        let tmpl = env
+        let tmpl = self
+            .env
             .get_template("chat")
             .map_err(|e| CodecError::Template(e.to_string()))?;
 
-        let spec = vision_spec.unwrap_or_else(MistralVisionTokenSpec::mistral5_default);
         let mut pending_images: Vec<PendingImageEntry> = Vec::new();
         let mut messages_val: Vec<Value> = Vec::with_capacity(request.messages.len());
         for m in &request.messages {
@@ -214,7 +220,7 @@ impl ChatTemplateRenderer {
                     })
                 })
                 .collect();
-            let mut map = serde_json::Map::new();
+            let mut map = Map::new();
             map.insert("role".to_string(), Value::String(role_str.to_string()));
             map.insert("content".to_string(), Value::String(rendered_content));
             if !tool_calls.is_empty() {
@@ -236,6 +242,9 @@ impl ChatTemplateRenderer {
                     .map(|t| format_tool_value(t, self.dialect))
                     .collect();
                 map.insert("deferred_tools".to_string(), Value::Array(deferred));
+            }
+            if m.is_error {
+                map.insert("is_error".to_string(), Value::Bool(true));
             }
             messages_val.push(Value::Object(map));
         }
@@ -365,28 +374,15 @@ pub fn normalize_mistral_reasoning_effort(raw: &str) -> String {
     }
 }
 
-fn format_tool_value(t: &ToolDefinition, dialect: ChatDialect) -> Value {
-    match dialect {
-        ChatDialect::MistralTekken => serde_json::json!({
-            "type": "function",
-            "function": {
-                "name": t.name,
-                "description": t.description.clone().unwrap_or_default(),
-                "parameters": t.parameters,
-            }
-        }),
-        ChatDialect::Qwen | ChatDialect::Llama | ChatDialect::MuseGlimmer => serde_json::json!({
-            "type": "function",
+pub(crate) fn format_tool_value(t: &ToolDefinition, _dialect: ChatDialect) -> Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
             "name": t.name,
             "description": t.description.clone().unwrap_or_default(),
             "parameters": t.parameters,
-            "function": {
-                "name": t.name,
-                "description": t.description.clone().unwrap_or_default(),
-                "parameters": t.parameters,
-            }
-        }),
-    }
+        }
+    })
 }
 
 pub(crate) fn build_jinja_environment() -> Environment<'static> {
@@ -407,13 +403,56 @@ fn raise_exception(msg: String) -> Result<String, JinjaError> {
     Err(JinjaError::new(ErrorKind::InvalidOperation, msg))
 }
 
+fn sort_json_keys(val: Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut entries: Vec<(String, Value)> = map
+                .into_iter()
+                .map(|(k, v)| (k, sort_json_keys(v)))
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut sorted = Map::with_capacity(entries.len());
+            for (k, v) in entries {
+                sorted.insert(k, v);
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(sort_json_keys).collect()),
+        other => other,
+    }
+}
+
+fn escape_non_ascii_json(input: &str) -> String {
+    if input.is_ascii() {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len() + 32);
+    for ch in input.chars() {
+        if ch.is_ascii() {
+            out.push(ch);
+        } else {
+            let mut units = [0u16; 2];
+            for unit in ch.encode_utf16(&mut units) {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{unit:04x}");
+            }
+        }
+    }
+    out
+}
+
 fn hf_tojson(value: JinjaValue, args: Kwargs) -> Result<JinjaValue, JinjaError> {
     let indent: Option<usize> = args.get::<Option<usize>>("indent").unwrap_or(None);
-    let _ensure_ascii: Option<bool> = args.get::<Option<bool>>("ensure_ascii").unwrap_or(None);
-    let _sort_keys: Option<bool> = args.get::<Option<bool>>("sort_keys").unwrap_or(None);
-    let json_val: Value = serde_json::to_value(&value)
+    let ensure_ascii: Option<bool> = args.get::<Option<bool>>("ensure_ascii").unwrap_or(None);
+    let sort_keys: Option<bool> = args.get::<Option<bool>>("sort_keys").unwrap_or(None);
+    let raw_val: Value = serde_json::to_value(&value)
         .map_err(|e| JinjaError::new(ErrorKind::InvalidOperation, e.to_string()))?;
-    let rendered = match indent {
+    let json_val = if sort_keys == Some(true) {
+        sort_json_keys(raw_val)
+    } else {
+        raw_val
+    };
+    let mut rendered = match indent {
         Some(spaces) => {
             let indent_bytes = vec![b' '; spaces];
             let mut buf = Vec::new();
@@ -427,6 +466,9 @@ fn hf_tojson(value: JinjaValue, args: Kwargs) -> Result<JinjaValue, JinjaError> 
         None => serde_json::to_string(&json_val)
             .map_err(|e| JinjaError::new(ErrorKind::InvalidOperation, e.to_string()))?,
     };
+    if ensure_ascii == Some(true) {
+        rendered = escape_non_ascii_json(&rendered);
+    }
     Ok(JinjaValue::from_safe_string(rendered))
 }
 
@@ -513,7 +555,24 @@ fn render_qwen4_protocol(
     let mut pending_images: Vec<PendingImageEntry> = Vec::new();
     let mut out = String::with_capacity(1024);
 
-    out.push_str("<|im_start|>system\nReasoning effort is set to ");
+    let mut msg_start = 0usize;
+    out.push_str("<|im_start|>system\n");
+    if let Some(first) = request.messages.first()
+        && first.role == ChatRole::System
+    {
+        let sys_content = render_message_content_with_images(
+            first,
+            ChatDialect::Qwen,
+            spec,
+            &mut pending_images,
+        )?;
+        if !sys_content.is_empty() {
+            out.push_str(&sys_content);
+            out.push_str("\n\n");
+        }
+        msg_start = 1;
+    }
+    out.push_str("Reasoning effort is set to ");
     out.push_str(effort);
     out.push('.');
     if !request.tools.is_empty() {
@@ -532,7 +591,7 @@ fn render_qwen4_protocol(
     }
     out.push_str("<|im_end|>\n");
 
-    for m in &request.messages {
+    for m in &request.messages[msg_start..] {
         let rendered_content =
             render_message_content_with_images(m, ChatDialect::Qwen, spec, &mut pending_images)?;
         match m.role {
@@ -548,16 +607,30 @@ fn render_qwen4_protocol(
             }
             ChatRole::Tool => {
                 out.push_str("<|im_start|>tool\n");
+                if !m.deferred_tools.is_empty() {
+                    out.push_str("<tools>\n");
+                    for dt in &m.deferred_tools {
+                        let tv = format_tool_value(dt, ChatDialect::Qwen);
+                        let s = serde_json::to_string(&tv)
+                            .map_err(|e| CodecError::Template(e.to_string()))?;
+                        out.push_str(&s);
+                        out.push('\n');
+                    }
+                    out.push_str("</tools>\n");
+                }
+                if m.is_error {
+                    out.push_str("[ERROR] ");
+                }
                 out.push_str(&rendered_content);
                 out.push_str("\n<|im_end|>\n");
             }
             ChatRole::Assistant => {
                 out.push_str("<|im_start|>assistant\n<think>");
                 if let Some(ref rc) = m.reasoning_content {
-                    out.push_str(rc.trim());
+                    out.push_str(rc);
                 }
                 out.push_str("</think>");
-                out.push_str(rendered_content.trim());
+                out.push_str(&rendered_content);
                 for tc in &m.tool_calls {
                     let args_s = serde_json::to_string(&tc.arguments)
                         .map_err(|e| CodecError::Template(e.to_string()))?;

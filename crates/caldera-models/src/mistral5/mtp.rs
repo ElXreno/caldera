@@ -203,6 +203,9 @@ impl<'a> Mistral5Model<'a> {
         if self.mtp_promo_in_use {
             self.rt.stream_wait_event(stream, self.mtp_promo_ev)?;
         }
+        if self.mtp_k0_pinned_in_use || self.host_pinned_in_use {
+            self.wait_host_pinned_idle()?;
+        }
         if self.mtp_tab_dirty {
             if let Some(row) = self.expert_cache.layer_vram_table(mtp_expert_layer) {
                 let bytes = row.len() * 8;
@@ -487,6 +490,9 @@ impl<'a> Mistral5Model<'a> {
                 let t_mtp_step = Instant::now();
                 let mut page_counts = [0usize; MAX_BATCH];
                 let mut max_new_kv = 0usize;
+                if self.mtp_k0_pinned_in_use || self.host_pinned_in_use {
+                    self.wait_host_pinned_idle()?;
+                }
                 for bi in 0..batch {
                     let seq_slot = seq_slots[bi];
                     let mtp_pos = self.seq_states[seq_slot].mtp_pos;
@@ -500,9 +506,6 @@ impl<'a> Mistral5Model<'a> {
                     max_new_kv = max_new_kv.max(new_kv_len);
                 }
 
-                if self.mtp_k0_pinned_in_use {
-                    self.wait_host_pinned_idle()?;
-                }
                 {
                     let gather_slice =
                         &mut self.mtp_draft_embd_host.as_bytes_mut()[..batch * e * 2];
@@ -527,6 +530,17 @@ impl<'a> Mistral5Model<'a> {
                     batch * 4,
                     stream,
                 )?;
+                if use_bell {
+                    unsafe {
+                        *mtp_scalars_u32.add(48) = self.bell_seq;
+                    }
+                    self.rt.copy_htod_async_raw(
+                        self.step_params.seq_counter,
+                        unsafe { mtp_scalars_u32.add(48) as *const c_void },
+                        4,
+                        stream,
+                    )?;
+                }
                 let mtp_bt_key = (batch, seq_slots, page_counts);
                 if self.last_mtp_bt_state != Some(mtp_bt_key) {
                     let stride = self.step_params.mtp_block_table_stride;
@@ -1349,8 +1363,10 @@ impl<'a> Mistral5Model<'a> {
             self.ensure_mtp_pages(seq_slot, new_kv_len)?;
             let use_mtp_buf = b <= MAX_VERIFY_REPLAY.max(MAX_BATCH);
             let use_dev_gather = self.host_embd.dev_ptr().is_some() && !use_mtp_buf;
-            if use_dev_gather {
+            if self.mtp_k0_pinned_in_use || self.host_pinned_in_use {
                 self.wait_host_pinned_idle()?;
+            }
+            if use_dev_gather {
                 let embd_dev = self.host_embd.dev_ptr().unwrap();
                 unsafe {
                     std::ptr::copy_nonoverlapping(
@@ -1381,9 +1397,6 @@ impl<'a> Mistral5Model<'a> {
                     },
                 )?;
             } else if use_mtp_buf {
-                if self.mtp_k0_pinned_in_use {
-                    self.wait_host_pinned_idle()?;
-                }
                 let gather_slice = &mut self.mtp_draft_embd_host.as_bytes_mut()[..b * e * 2];
                 self.host_embd
                     .gather_rows_into(&tokens[off..off + b], gather_slice);
@@ -1394,7 +1407,6 @@ impl<'a> Mistral5Model<'a> {
                     stream,
                 )?;
             } else {
-                self.wait_host_pinned_idle()?;
                 let gather_slice = &mut self.embd_gather_host.as_bytes_mut()[..b * e * 2];
                 self.host_embd
                     .gather_rows_into(&tokens[off..off + b], gather_slice);

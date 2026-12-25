@@ -17,8 +17,11 @@ const IORING_REGISTER_BUFFERS: u32 = 0;
 const IORING_UNREGISTER_BUFFERS: u32 = 1;
 const IORING_OP_READ_FIXED: u8 = 4;
 const IORING_OP_WRITE_FIXED: u8 = 5;
+const IORING_OP_ASYNC_CANCEL: u8 = 14;
 const IORING_OP_READ: u8 = 22;
 const IORING_OP_WRITE: u8 = 23;
+const IORING_ASYNC_CANCEL_ALL: u32 = 1 << 0;
+const IORING_ASYNC_CANCEL_ANY: u32 = 1 << 1;
 const IORING_OFF_SQ_RING: libc::off_t = 0;
 const IORING_OFF_CQ_RING: libc::off_t = 0x8000000;
 const IORING_OFF_SQES: libc::off_t = 0x10000000;
@@ -197,6 +200,7 @@ pub struct DirectUringReader {
     staging_bytes: usize,
     fixed_registered: bool,
     host_registered: bool,
+    poisoned: bool,
     staging_cursor: usize,
     registered_iovs: Vec<libc::iovec>,
     staging_unregister_hook: Option<Box<dyn FnOnce(*mut u8, usize)>>,
@@ -367,6 +371,7 @@ impl DirectUringReader {
                 staging_bytes: aligned_staging,
                 fixed_registered,
                 host_registered: false,
+                poisoned: false,
                 staging_cursor: 0,
                 registered_iovs,
                 staging_unregister_hook: None,
@@ -459,6 +464,117 @@ impl DirectUringReader {
         self.fixed_registered && self.host_registered
     }
 
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    fn ensure_alive(&self) -> Result<(), IoError> {
+        if self.poisoned || self.ring_fd < 0 {
+            return Err(IoError::InvalidArg("io_uring ring is poisoned".into()));
+        }
+        Ok(())
+    }
+
+    fn teardown_ring_only(&mut self) {
+        unsafe {
+            if self.ring_fd >= 0 && self.fixed_registered {
+                let _ = libc::syscall(
+                    SYS_IO_URING_REGISTER,
+                    self.ring_fd,
+                    IORING_UNREGISTER_BUFFERS,
+                    std::ptr::null::<libc::c_void>(),
+                    0u32,
+                );
+                self.fixed_registered = false;
+            }
+            if !self.sqes.is_null() && self.sqes_sz > 0 {
+                libc::munmap(self.sqes as *mut libc::c_void, self.sqes_sz);
+                self.sqes = std::ptr::null_mut();
+                self.sqes_sz = 0;
+            }
+            if !self.cq_ptr.is_null() && self.cq_ptr != self.sq_ptr && self.cq_sz > 0 {
+                libc::munmap(self.cq_ptr as *mut libc::c_void, self.cq_sz);
+                self.cq_ptr = std::ptr::null_mut();
+                self.cq_sz = 0;
+            }
+            if !self.sq_ptr.is_null() && self.sq_sz > 0 {
+                libc::munmap(self.sq_ptr as *mut libc::c_void, self.sq_sz);
+                self.sq_ptr = std::ptr::null_mut();
+                self.cq_ptr = std::ptr::null_mut();
+                self.sq_sz = 0;
+                self.cq_sz = 0;
+            }
+            if self.ring_fd >= 0 {
+                libc::close(self.ring_fd);
+                self.ring_fd = -1;
+            }
+        }
+    }
+
+    fn poison_and_quiesce(&mut self, expected_inflight: usize) {
+        self.poisoned = true;
+        if self.ring_fd >= 0 && !self.sq_ptr.is_null() && !self.cq_ptr.is_null() {
+            unsafe {
+                let mut drained = 0usize;
+                let mut cq_head = (*self.cq_head).load(Ordering::Relaxed);
+                let cq_tail = (*self.cq_tail).load(Ordering::Acquire);
+                while cq_head != cq_tail {
+                    cq_head = cq_head.wrapping_add(1);
+                    drained += 1;
+                }
+                (*self.cq_head).store(cq_head, Ordering::Release);
+
+                if expected_inflight > drained {
+                    let sq_head = (*self.sq_head).load(Ordering::Acquire);
+                    let mut sq_tail = (*self.sq_tail).load(Ordering::Relaxed);
+                    let used = sq_tail.wrapping_sub(sq_head);
+                    let mut cancel_pushed = 0u32;
+                    if used < self.sq_entries && !self.sqes.is_null() {
+                        let idx = (sq_tail & self.sq_mask) as usize;
+                        *self.sqes.add(idx) = IoUringSqe {
+                            opcode: IORING_OP_ASYNC_CANCEL,
+                            fd: -1,
+                            op_flags: IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY,
+                            user_data: u64::MAX,
+                            ..Default::default()
+                        };
+                        *self.sq_array.add(idx) = idx as u32;
+                        sq_tail = sq_tail.wrapping_add(1);
+                        (*self.sq_tail).store(sq_tail, Ordering::Release);
+                        cancel_pushed = 1;
+                    }
+                    let mut to_submit =
+                        sq_tail.wrapping_sub((*self.sq_head).load(Ordering::Acquire));
+                    let wait_for =
+                        ((expected_inflight - drained) as u32).saturating_add(cancel_pushed);
+                    loop {
+                        let rc = libc::syscall(
+                            SYS_IO_URING_ENTER,
+                            self.ring_fd,
+                            to_submit,
+                            wait_for,
+                            IORING_ENTER_GETEVENTS,
+                            std::ptr::null::<libc::c_void>(),
+                            0usize,
+                        );
+                        if rc < 0 {
+                            let err = std::io::Error::last_os_error();
+                            if err.raw_os_error() == Some(libc::EINTR) {
+                                to_submit =
+                                    sq_tail.wrapping_sub((*self.sq_head).load(Ordering::Acquire));
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    let final_tail = (*self.cq_tail).load(Ordering::Acquire);
+                    (*self.cq_head).store(final_tail, Ordering::Release);
+                }
+            }
+        }
+        self.teardown_ring_only();
+    }
+
     pub fn reset_staging_cursor(&mut self) {
         self.staging_cursor = 0;
     }
@@ -516,6 +632,7 @@ impl DirectUringReader {
         ptr: *mut u8,
         len: usize,
     ) -> Result<u16, IoError> {
+        self.ensure_alive()?;
         if ptr.is_null() || len == 0 {
             return Err(IoError::InvalidArg(
                 "external buffer pointer must be non-null and len > 0".into(),
@@ -546,6 +663,7 @@ impl DirectUringReader {
     }
 
     pub fn unregister_external_buffers(&mut self) -> Result<(), IoError> {
+        self.ensure_alive()?;
         if self.registered_iovs.len() <= 1 {
             return Ok(());
         }
@@ -554,6 +672,7 @@ impl DirectUringReader {
     }
 
     fn reregister_fixed_buffers(&mut self) -> Result<(), IoError> {
+        self.ensure_alive()?;
         unsafe {
             if self.fixed_registered {
                 let rc = libc::syscall(
@@ -584,6 +703,7 @@ impl DirectUringReader {
     }
 
     fn submit_and_collect(&mut self, sqes_in: &[IoUringSqe]) -> Result<Vec<IoUringCqe>, IoError> {
+        self.ensure_alive()?;
         let count = sqes_in.len();
         if count == 0 {
             return Ok(Vec::new());
@@ -596,7 +716,15 @@ impl DirectUringReader {
         }
 
         unsafe {
+            let sq_head = (*self.sq_head).load(Ordering::Acquire);
             let mut tail = (*self.sq_tail).load(Ordering::Relaxed);
+            let sq_used = tail.wrapping_sub(sq_head) as usize;
+            let sq_headroom = (self.sq_entries as usize).saturating_sub(sq_used);
+            if count > sq_headroom {
+                return Err(IoError::InvalidArg(format!(
+                    "batch size {count} exceeds available sq headroom {sq_headroom}"
+                )));
+            }
             for sqe_src in sqes_in {
                 let idx = (tail & self.sq_mask) as usize;
                 *self.sqes.add(idx) = *sqe_src;
@@ -624,6 +752,8 @@ impl DirectUringReader {
                         to_submit = tail.wrapping_sub((*self.sq_head).load(Ordering::Acquire));
                         continue;
                     }
+                    let inflight = count.saturating_sub(completed.len());
+                    self.poison_and_quiesce(inflight);
                     return Err(IoError::Os(err));
                 }
                 to_submit = to_submit.saturating_sub(rc as u32);
@@ -1073,6 +1203,13 @@ impl DirectUringReader {
             let cqes = self.submit_and_collect(&sqes)?;
             let mut first_err: Option<IoError> = None;
             for cqe in cqes {
+                let idx = cqe.user_data as usize;
+                if idx >= batch.len() {
+                    if first_err.is_none() {
+                        first_err = Some(IoError::InvalidArg("corrupt cqe user_data".into()));
+                    }
+                    continue;
+                }
                 if cqe.res < 0 {
                     if first_err.is_none() {
                         first_err = Some(IoError::Cqe(cqe.res));
@@ -1080,7 +1217,7 @@ impl DirectUringReader {
                     continue;
                 }
                 let got = cqe.res as usize;
-                let span = batch[cqe.user_data as usize];
+                let span = batch[idx];
                 if got == 0 {
                     if first_err.is_none() {
                         first_err = Some(IoError::UnexpectedEof);
@@ -1090,7 +1227,12 @@ impl DirectUringReader {
                 total_read += got;
                 if got < span.len {
                     if !got.is_multiple_of(DIRECT_IO_ALIGN) {
-                        if first_err.is_none() {
+                        let end_off = span.file_offset.saturating_add(got as u64);
+                        let valid_eof_tail = file
+                            .file_len()
+                            .ok()
+                            .is_some_and(|flen| flen > span.file_offset && end_off == flen);
+                        if !valid_eof_tail && first_err.is_none() {
                             first_err = Some(IoError::UnexpectedEof);
                         }
                         continue;
@@ -1160,6 +1302,7 @@ impl DirectUringReader {
         P: FnMut() -> Result<Option<DirectChunkRead>, IoError>,
         C: FnMut(usize, usize) -> Result<(), IoError>,
     {
+        self.ensure_alive()?;
         if sqe_bytes < DIRECT_IO_ALIGN
             || !sqe_bytes.is_multiple_of(DIRECT_IO_ALIGN)
             || sqe_bytes > (1 << 30)
@@ -1334,6 +1477,7 @@ impl DirectUringReader {
                                 sq_tail.wrapping_sub((*self.sq_head).load(Ordering::Acquire));
                             continue;
                         }
+                        self.poison_and_quiesce(in_flight_count.saturating_add(to_submit as usize));
                         return Err(IoError::Os(err));
                     }
                     break;
@@ -1439,6 +1583,7 @@ impl DirectUringReader {
         file_offset: u64,
         data: &[u8],
     ) -> Result<usize, IoError> {
+        self.ensure_alive()?;
         if !file_offset.is_multiple_of(DIRECT_IO_ALIGN as u64) {
             return Err(IoError::AlignmentError(format!(
                 "write offset {file_offset} is not {DIRECT_IO_ALIGN}-byte aligned"
@@ -1486,12 +1631,26 @@ impl DirectUringReader {
                 if res <= 0 {
                     return Err(IoError::Cqe(res));
                 }
-                chunk_done += res as usize;
+                let got = (res as usize).min(aligned_len - chunk_done);
+                if file.is_direct()
+                    && chunk_done + got < aligned_len
+                    && !got.is_multiple_of(DIRECT_IO_ALIGN)
+                {
+                    let aligned_got = (got / DIRECT_IO_ALIGN) * DIRECT_IO_ALIGN;
+                    if aligned_got == 0 {
+                        return Err(IoError::AlignmentError(format!(
+                            "unaligned O_DIRECT short write of {got} bytes"
+                        )));
+                    }
+                    chunk_done += aligned_got;
+                } else {
+                    chunk_done += got;
+                }
             }
 
             src_off += take;
             cur_file_off += aligned_len as u64;
-            total_written += aligned_len;
+            total_written += take;
         }
 
         Ok(total_written)
@@ -1500,26 +1659,16 @@ impl DirectUringReader {
 
 impl Drop for DirectUringReader {
     fn drop(&mut self) {
+        self.teardown_ring_only();
         if let Some(hook) = self.staging_unregister_hook.take() {
             hook(self.staging, self.staging_bytes);
         }
         unsafe {
-            if self.fixed_registered {
-                libc::syscall(
-                    SYS_IO_URING_REGISTER,
-                    self.ring_fd,
-                    IORING_UNREGISTER_BUFFERS,
-                    std::ptr::null::<libc::c_void>(),
-                    0u32,
-                );
+            if !self.staging.is_null() && self.staging_bytes > 0 {
+                libc::munmap(self.staging as *mut libc::c_void, self.staging_bytes);
+                self.staging = std::ptr::null_mut();
+                self.staging_bytes = 0;
             }
-            libc::munmap(self.sqes as *mut libc::c_void, self.sqes_sz);
-            if self.cq_ptr != self.sq_ptr {
-                libc::munmap(self.cq_ptr as *mut libc::c_void, self.cq_sz);
-            }
-            libc::munmap(self.sq_ptr as *mut libc::c_void, self.sq_sz);
-            libc::close(self.ring_fd);
-            libc::munmap(self.staging as *mut libc::c_void, self.staging_bytes);
         }
     }
 }
@@ -1758,8 +1907,22 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    fn has_memlock_budget(bytes: usize) -> bool {
+        let mut rl = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut rl) } != 0 {
+            return false;
+        }
+        rl.rlim_cur == libc::RLIM_INFINITY || rl.rlim_cur as usize >= bytes
+    }
+
     #[test]
     fn dual_registered_256m_staging_ring_and_basalt_expert_extent_read() {
+        if !has_memlock_budget(DUAL_STAGING_RING_BYTES) {
+            return;
+        }
         let reg_called = Arc::new(AtomicBool::new(false));
         let unreg_called = Arc::new(AtomicBool::new(false));
         let reg_flag = Arc::clone(&reg_called);
@@ -1845,23 +2008,24 @@ mod tests {
         assert!(unreg_called.load(AtomicOrdering::SeqCst));
         let _ = std::fs::remove_file(&path);
 
-        let live_basalt =
-            Path::new("/mnt/models/mistral-5-nano-basalt/Mistral-5-Nano-Preview-MXFP4.basalt");
-        if live_basalt.is_file() {
-            use std::os::unix::fs::FileExt;
-            let mut ring = DirectUringReader::new(32, 8 << 20).unwrap();
-            let df = DirectFile::open_readonly(live_basalt).unwrap();
-            let experts_section_offset = 18_874_368u64;
-            let (ptr, got_len) = ring
-                .read_basalt_expert_into_staging(&df, experts_section_offset, 28, 511)
-                .unwrap();
-            assert_eq!(got_len, BASALT_EXPERT_BLOB_BYTES);
-            let disk_off = basalt_expert_disk_offset(experts_section_offset, 28, 511).unwrap();
-            let std_file = std::fs::File::open(live_basalt).unwrap();
-            let mut expected = vec![0u8; BASALT_EXPERT_BLOB_BYTES];
-            std_file.read_exact_at(&mut expected, disk_off).unwrap();
-            let got_slice = unsafe { std::slice::from_raw_parts(ptr, got_len) };
-            assert_eq!(got_slice, &expected[..]);
+        if let Some(live_basalt_os) = std::env::var_os("CALDERA_TEST_MISTRAL5_MODEL") {
+            let live_basalt = Path::new(&live_basalt_os);
+            if live_basalt.is_file() {
+                use std::os::unix::fs::FileExt;
+                let mut ring = DirectUringReader::new(32, 8 << 20).unwrap();
+                let df = DirectFile::open_readonly(live_basalt).unwrap();
+                let experts_section_offset = 18_874_368u64;
+                let (ptr, got_len) = ring
+                    .read_basalt_expert_into_staging(&df, experts_section_offset, 28, 511)
+                    .unwrap();
+                assert_eq!(got_len, BASALT_EXPERT_BLOB_BYTES);
+                let disk_off = basalt_expert_disk_offset(experts_section_offset, 28, 511).unwrap();
+                let std_file = std::fs::File::open(live_basalt).unwrap();
+                let mut expected = vec![0u8; BASALT_EXPERT_BLOB_BYTES];
+                std_file.read_exact_at(&mut expected, disk_off).unwrap();
+                let got_slice = unsafe { std::slice::from_raw_parts(ptr, got_len) };
+                assert_eq!(got_slice, &expected[..]);
+            }
         }
     }
 
@@ -1869,36 +2033,40 @@ mod tests {
     fn live_xfs_and_zfs_o_direct_batched_multi_span_reads() {
         let mut reader = DirectUringReader::new(32, 2 << 20).unwrap();
 
-        let xfs_file = Path::new("/mnt/models/mistral-5-nano-basalt/heretic-c7.abl4");
-        if xfs_file.is_file() && caldera_hal::detect_fs_kind(xfs_file) == caldera_hal::FsKind::Xfs {
-            let expected = std::fs::read(xfs_file).unwrap();
-            let mut spans = Vec::new();
-            let mut dst_off = 0usize;
-            for i in 0..24usize {
-                let off = if i == 23 {
-                    expected.len() - 5000
-                } else {
-                    (i * 47_111) % (expected.len() - 8192)
-                };
-                let len = 1000 + (i * 211) % 4000;
-                spans.push(ReadSpan {
-                    file_offset: off as u64,
-                    len,
-                    dst_offset: dst_off,
-                });
-                dst_off += len;
-            }
-            let mut dst = vec![0u8; dst_off];
-            let got = reader
-                .read_spans_into_buffer(xfs_file, &spans, &mut dst)
-                .unwrap();
-            assert_eq!(got, dst_off);
-            for s in &spans {
-                let fo = s.file_offset as usize;
-                assert_eq!(
-                    &dst[s.dst_offset..s.dst_offset + s.len],
-                    &expected[fo..fo + s.len]
-                );
+        if let Some(xfs_file_os) = std::env::var_os("CALDERA_TEST_MISTRAL5_ABL") {
+            let xfs_file = Path::new(&xfs_file_os);
+            if xfs_file.is_file()
+                && caldera_hal::detect_fs_kind(xfs_file) == caldera_hal::FsKind::Xfs
+            {
+                let expected = std::fs::read(xfs_file).unwrap();
+                let mut spans = Vec::new();
+                let mut dst_off = 0usize;
+                for i in 0..24usize {
+                    let off = if i == 23 {
+                        expected.len() - 5000
+                    } else {
+                        (i * 47_111) % (expected.len() - 8192)
+                    };
+                    let len = 1000 + (i * 211) % 4000;
+                    spans.push(ReadSpan {
+                        file_offset: off as u64,
+                        len,
+                        dst_offset: dst_off,
+                    });
+                    dst_off += len;
+                }
+                let mut dst = vec![0u8; dst_off];
+                let got = reader
+                    .read_spans_into_buffer(xfs_file, &spans, &mut dst)
+                    .unwrap();
+                assert_eq!(got, dst_off);
+                for s in &spans {
+                    let fo = s.file_offset as usize;
+                    assert_eq!(
+                        &dst[s.dst_offset..s.dst_offset + s.len],
+                        &expected[fo..fo + s.len]
+                    );
+                }
             }
         }
 
@@ -2064,6 +2232,110 @@ mod tests {
             libc::munmap(b1 as *mut libc::c_void, chunk_cap);
             libc::munmap(b2 as *mut libc::c_void, chunk_cap);
         }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn uring_drop_order_eof_tail_write_len_and_poison_on_enter_failure() {
+        let path =
+            std::env::temp_dir().join(format!("caldera_uring_safety_{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        let payload: Vec<u8> = (0..5000u32)
+            .map(|i| (i.wrapping_mul(17) & 0xff) as u8)
+            .collect();
+        let ring_closed_before_hook = Arc::new(AtomicBool::new(false));
+        let closed_flag = Arc::clone(&ring_closed_before_hook);
+        {
+            let mut ring = DirectUringReader::new(16, 64 * 1024).unwrap();
+            let saved_ring_fd = ring.ring_fd;
+            ring.attach_staging_hook(
+                |_p, _l| -> Result<(), IoError> { Ok(()) },
+                move |_p, _l| {
+                    let rc = unsafe { libc::fcntl(saved_ring_fd, libc::F_GETFD) };
+                    let err = std::io::Error::last_os_error().raw_os_error();
+                    if rc == -1 && err == Some(libc::EBADF) {
+                        closed_flag.store(true, AtomicOrdering::SeqCst);
+                    }
+                },
+            )
+            .unwrap();
+
+            let wf = DirectFile::create_write_once(&path).unwrap();
+            let written = ring.write_aligned_fd(&wf, 0, &payload).unwrap();
+            assert_eq!(written, payload.len());
+            wf.ftruncate(payload.len() as u64).unwrap();
+            drop(wf);
+
+            let ext_ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    8192,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                ) as *mut u8
+            };
+            assert_ne!(ext_ptr as *mut libc::c_void, libc::MAP_FAILED);
+            let idx = unsafe { ring.register_external_buffer(ext_ptr, 8192) }.unwrap();
+            let got_tail = ring
+                .read_spans_into_registered(
+                    &path,
+                    idx,
+                    &[ReadSpan {
+                        file_offset: 0,
+                        len: 8192,
+                        dst_offset: 0,
+                    }],
+                )
+                .unwrap();
+            assert_eq!(got_tail, payload.len());
+            let got_slice = unsafe { std::slice::from_raw_parts(ext_ptr, got_tail) };
+            assert_eq!(got_slice, &payload[..]);
+            ring.unregister_external_buffers().unwrap();
+            unsafe { libc::munmap(ext_ptr as *mut libc::c_void, 8192) };
+        }
+        assert!(ring_closed_before_hook.load(AtomicOrdering::SeqCst));
+
+        {
+            let mut bad_ring = DirectUringReader::new(8, 16 * 1024).unwrap();
+            let dev_null =
+                unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+            assert!(dev_null >= 0);
+            unsafe {
+                assert_eq!(libc::dup2(dev_null, bad_ring.ring_fd), bad_ring.ring_fd);
+                libc::close(dev_null);
+            }
+            let rf = DirectFile::open_readonly(&path).unwrap();
+            let mut dst = vec![0u8; 4096];
+            let err = bad_ring.read_fd_spans_into_buffer(
+                &rf,
+                &[ReadSpan {
+                    file_offset: 0,
+                    len: 4096,
+                    dst_offset: 0,
+                }],
+                &mut dst,
+            );
+            assert!(err.is_err());
+            assert!(bad_ring.is_poisoned());
+            assert_eq!(bad_ring.ring_fd, -1);
+            assert!(
+                bad_ring
+                    .read_fd_spans_into_buffer(
+                        &rf,
+                        &[ReadSpan {
+                            file_offset: 0,
+                            len: 4096,
+                            dst_offset: 0,
+                        }],
+                        &mut dst,
+                    )
+                    .is_err()
+            );
+        }
+
         let _ = std::fs::remove_file(&path);
     }
 }

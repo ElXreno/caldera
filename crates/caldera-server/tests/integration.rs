@@ -811,20 +811,27 @@ async fn mistral_tekken_openai_drops_thinking_and_anthropic_streams_thinking_plu
             .to_vec(),
     )
     .unwrap();
-    assert!(!oai_raw.contains("secret"));
-    assert!(!oai_raw.contains("reasoning"));
+    assert!(oai_raw.contains("\"reasoning_content\""));
     assert_eq!(
         *svc.last_reasoning_effort.lock().unwrap(),
         Some("high".to_string())
     );
     let oai_frames = parse_sse(&oai_raw);
     assert_eq!(oai_frames.last().unwrap().1, "[DONE]");
+    let mut oai_reasoning_acc = String::new();
     for (_, data) in &oai_frames[..oai_frames.len() - 1] {
         let val: Value = serde_json::from_str(data).unwrap();
         for ch in val["choices"].as_array().unwrap() {
-            assert_only_keys(&ch["delta"], &["role", "content", "tool_calls"]);
+            assert_only_keys(
+                &ch["delta"],
+                &["role", "content", "reasoning_content", "tool_calls"],
+            );
+            if let Some(rc) = ch["delta"]["reasoning_content"].as_str() {
+                oai_reasoning_acc.push_str(rc);
+            }
         }
     }
+    assert_eq!(oai_reasoning_acc, "secret reasoning");
 
     let anth_resp = app
         .oneshot(
@@ -1337,13 +1344,33 @@ fn make_red_square_on_blue_png(w: usize, h: usize) -> Vec<u8> {
     make_colored_square_png(w, h, [240, 20, 20], [20, 60, 240])
 }
 
-fn make_minimal_jpeg_header(width: u16, height: u16) -> Vec<u8> {
+fn make_valid_solid_jpeg(width: u16, height: u16) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&[0xff, 0xd8]);
+    out.extend_from_slice(&[0xff, 0xdb, 0x00, 0x43, 0x00]);
+    out.extend_from_slice(&[1u8; 64]);
     out.extend_from_slice(&[0xff, 0xc0, 0x00, 0x11, 0x08]);
     out.extend_from_slice(&height.to_be_bytes());
     out.extend_from_slice(&width.to_be_bytes());
     out.extend_from_slice(&[3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0]);
+    let mut dc_counts = [0u8; 16];
+    dc_counts[0] = 1;
+    out.extend_from_slice(&[0xff, 0xc4, 0x00, 20, 0x00]);
+    out.extend_from_slice(&dc_counts);
+    out.push(0x00);
+    let mut ac_counts = [0u8; 16];
+    ac_counts[0] = 1;
+    out.extend_from_slice(&[0xff, 0xc4, 0x00, 20, 0x10]);
+    out.extend_from_slice(&ac_counts);
+    out.push(0x00);
+    out.extend_from_slice(&[
+        0xff, 0xda, 0x00, 0x0c, 0x03, 1, 0x00, 2, 0x00, 3, 0x00, 0, 63, 0,
+    ]);
+    let mcu_cols = (width as usize).div_ceil(8);
+    let mcu_rows = (height as usize).div_ceil(8);
+    let total_bits = mcu_cols * mcu_rows * 6;
+    let zero_bytes = total_bits.div_ceil(8);
+    out.extend(std::iter::repeat_n(0x00u8, zero_bytes));
     out.extend_from_slice(&[0xff, 0xd9]);
     out
 }
@@ -1352,7 +1379,7 @@ fn make_minimal_jpeg_header(width: u16, height: u16) -> Vec<u8> {
 async fn multimodal_openai_and_anthropic_protocol_decoding_and_validation() {
     let png = make_red_square_on_blue_png(56, 56);
     let png_b64 = test_base64_encode(&png);
-    let jpg = make_minimal_jpeg_header(84, 56);
+    let jpg = make_valid_solid_jpeg(84, 56);
     let jpg_b64 = test_base64_encode(&jpg);
 
     struct CaptureService {
@@ -1555,11 +1582,11 @@ async fn multimodal_openai_and_anthropic_protocol_decoding_and_validation() {
 
 #[tokio::test]
 async fn live_mistral5_multimodal_openai_and_anthropic_e2e() {
-    let model_path = std::path::PathBuf::from(
-        "/mnt/models/mistral-5-nano-basalt/Mistral-5-Nano-Preview-MXFP4.basalt",
-    );
+    let Ok(raw_path) = std::env::var("CALDERA_TEST_MISTRAL5_MODEL") else {
+        return;
+    };
+    let model_path = std::path::PathBuf::from(raw_path);
     if !model_path.exists() {
-        eprintln!("skipping live_mistral5_multimodal_openai_and_anthropic_e2e: model missing");
         return;
     }
 
@@ -1895,4 +1922,820 @@ async fn live_mistral5_multimodal_openai_and_anthropic_e2e() {
         zswap_after <= zswap_before,
         "zswap grew during multimodal requests: before={zswap_before} after={zswap_after}"
     );
+}
+
+type MockScriptFn = Arc<dyn Fn(&GenerationRequest, mpsc::Sender<GenerationEvent>) + Send + Sync>;
+
+struct Wave4MockService {
+    captured_gen: Arc<Mutex<Vec<GenerationRequest>>>,
+    captured_rerank: Arc<Mutex<Vec<caldera_server::RerankRequest>>>,
+    script: MockScriptFn,
+}
+
+impl Wave4MockService {
+    fn new(
+        f: impl Fn(&GenerationRequest, mpsc::Sender<GenerationEvent>) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            captured_gen: Arc::new(Mutex::new(Vec::new())),
+            captured_rerank: Arc::new(Mutex::new(Vec::new())),
+            script: Arc::new(f),
+        }
+    }
+}
+
+impl InferenceService for Wave4MockService {
+    fn list_models(&self) -> Vec<ModelDescriptor> {
+        vec![ModelDescriptor {
+            id: "test-model".to_string(),
+            created: 1_700_000_000,
+            owned_by: "caldera".to_string(),
+        }]
+    }
+
+    fn telemetry(&self) -> TelemetryMetadata {
+        TelemetryMetadata {
+            active_model: "test-model".to_string(),
+            vram_used_mib: 8192,
+            vram_free_mib: 16384,
+            ram_pool_mib: 4096,
+            expert_hit_pct: 92.5,
+            active_requests: 0,
+            loop_breaker_events: 1,
+        }
+    }
+
+    fn swap_abl4(&self, req: SwapAbl4Request) -> Result<ControlAck, ServerError> {
+        Ok(ControlAck {
+            applied: true,
+            active_path: req.path,
+            scale: req.scale.unwrap_or(1.0),
+        })
+    }
+
+    fn swap_lora(&self, req: SwapLoraRequest) -> Result<ControlAck, ServerError> {
+        Ok(ControlAck {
+            applied: true,
+            active_path: req.path,
+            scale: req.scale.unwrap_or(1.0),
+        })
+    }
+
+    fn set_debug_taps(&self, _req: DebugTapConfig) -> Result<DebugTapStatus, ServerError> {
+        Ok(DebugTapStatus::default())
+    }
+
+    fn get_debug_taps(&self) -> DebugTapStatus {
+        DebugTapStatus::default()
+    }
+
+    fn generate(&self, req: GenerationRequest) -> Result<GenerationStream, ServerError> {
+        self.captured_gen.lock().unwrap().push(req.clone());
+        let (tx, rx) = mpsc::channel(64);
+        (self.script)(&req, tx);
+        Ok(rx)
+    }
+
+    fn embeddings(
+        &self,
+        req: caldera_server::EmbeddingsRequest,
+    ) -> Result<caldera_server::EmbeddingsResponse, ServerError> {
+        let count = req.inputs.len().max(req.token_inputs.len());
+        let data = (0..count)
+            .map(|idx| caldera_server::EmbeddingItem {
+                index: idx,
+                embedding: vec![1.0f32, -2.5f32, 0.25f32],
+            })
+            .collect();
+        Ok(caldera_server::EmbeddingsResponse {
+            model: req.model.unwrap_or_else(|| "embed-test".to_string()),
+            data,
+            prompt_tokens: 7,
+            borrow_ms: 0.1,
+            compute_ms: 1.0,
+            total_ms: 1.2,
+        })
+    }
+
+    fn rerank(
+        &self,
+        req: caldera_server::RerankRequest,
+    ) -> Result<caldera_server::RerankResponse, ServerError> {
+        self.captured_rerank.lock().unwrap().push(req.clone());
+        Ok(caldera_server::RerankResponse {
+            model: req.model.unwrap_or_else(|| "rerank-test".to_string()),
+            results: vec![caldera_server::RerankResultItem {
+                index: 0,
+                relevance_score: 0.9,
+            }],
+            prompt_tokens: 10,
+            borrow_ms: 0.1,
+            compute_ms: 1.0,
+            total_ms: 1.2,
+        })
+    }
+}
+
+#[tokio::test]
+async fn wave4_json_rejection_openai_anthropic_aux_errors_and_request_ids() {
+    let svc = Arc::new(Wave4MockService::new(|_, tx| {
+        tokio::spawn(async move {
+            let _ = tx.send(GenerationEvent::TextDelta("ok".to_string())).await;
+            let _ = tx
+                .send(GenerationEvent::Done(GenerationSummary {
+                    stop: GenerationStop::Stop,
+                    stop_sequence: None,
+                    usage: TokenUsage {
+                        prompt_tokens: 20,
+                        completion_tokens: 5,
+                    },
+                    metrics: GenerationMetrics {
+                        cached_tokens: 12,
+                        ttft_ms: 15.0,
+                        dec_tok_s: 80.0,
+                        expert_hit_pct: 95.0,
+                        mtp_accepted: 3,
+                        mtp_drafts: 4,
+                        batch_size: 1,
+                    },
+                }))
+                .await;
+        });
+    }));
+    let app = build_router(svc.clone());
+
+    for (uri, expected_key) in [
+        ("/v1/chat/completions", "error"),
+        ("/v1/messages", "error"),
+        ("/v1/embeddings", "error"),
+        ("/v1/rerank", "error"),
+        ("/v1/control/adapters/abl4", "error"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .header("x-request-id", "custom-req-42")
+                    .body(Body::from("{broken json"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "failed on {uri}");
+        assert_eq!(resp.headers().get("x-request-id").unwrap(), "custom-req-42");
+        let val: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(
+            val.get(expected_key).is_some(),
+            "missing {expected_key} on {uri}"
+        );
+    }
+
+    let empty_req_tc = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "test-model",
+                        "tool_choice": "required",
+                        "tools": [],
+                        "messages": [{"role": "user", "content": "hi"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_req_tc.status(), StatusCode::BAD_REQUEST);
+
+    let oai_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "test-model",
+                        "chat_template_kwargs": { "enable_thinking": true },
+                        "min_p": 0.05,
+                        "top_k": 40,
+                        "seed": 1234,
+                        "presence_penalty": 0.2,
+                        "frequency_penalty": 0.3,
+                        "repetition_penalty": 1.1,
+                        "messages": [
+                            {"role": "assistant", "content": "prev", "reasoning_content": "old thought"},
+                            {"role": "user", "content": "next"}
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(oai_ok.status(), StatusCode::OK);
+    assert!(oai_ok.headers().get("x-request-id").is_some());
+    let oai_val: Value =
+        serde_json::from_slice(&oai_ok.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        oai_val["usage"]["prompt_tokens_details"]["cached_tokens"],
+        12
+    );
+    assert!(
+        oai_val["choices"][0]["message"]
+            .get("reasoning_content")
+            .is_none()
+    );
+
+    let captured = svc.captured_gen.lock().unwrap().last().cloned().unwrap();
+    assert!(captured.enable_thinking);
+    assert_eq!(captured.min_p, Some(0.05));
+    assert_eq!(captured.top_k, Some(40));
+    assert_eq!(captured.seed, Some(1234));
+    assert_eq!(captured.presence_penalty, Some(0.2));
+    assert_eq!(captured.frequency_penalty, Some(0.3));
+    assert_eq!(captured.repetition_penalty, Some(1.1));
+    assert_eq!(
+        captured.messages[0].reasoning_content.as_deref(),
+        Some("old thought")
+    );
+
+    let emb_b64 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/embeddings")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "input": [[1, 2, 3], [4, 5]],
+                        "encoding_format": "base64"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(emb_b64.status(), StatusCode::OK);
+    let emb_val: Value =
+        serde_json::from_slice(&emb_b64.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let encoded_vec = emb_val["data"][0]["embedding"].as_str().unwrap();
+    let raw_bytes = caldera_codec::decode_base64(encoded_vec).unwrap();
+    assert_eq!(raw_bytes.len(), 12);
+    assert_eq!(
+        f32::from_le_bytes(raw_bytes[0..4].try_into().unwrap()),
+        1.0f32
+    );
+    assert_eq!(
+        f32::from_le_bytes(raw_bytes[4..8].try_into().unwrap()),
+        -2.5f32
+    );
+
+    let rr_empty_q = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/rerank")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"query": "   ", "documents": ["doc"]}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rr_empty_q.status(), StatusCode::BAD_REQUEST);
+
+    let rr_top0 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/rerank")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"query": "rust", "documents": ["doc"], "top_n": 0}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rr_top0.status(), StatusCode::OK);
+    let rr_top0_val: Value =
+        serde_json::from_slice(&rr_top0.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(rr_top0_val["results"].as_array().unwrap().len(), 0);
+    assert!(svc.captured_rerank.lock().unwrap().is_empty());
+
+    let rr_inst = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/rerank")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "query": "rust",
+                        "documents": ["doc"],
+                        "instruction": "Prefer systems docs"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rr_inst.status(), StatusCode::OK);
+    assert_eq!(
+        svc.captured_rerank.lock().unwrap()[0]
+            .instruction
+            .as_deref(),
+        Some("Prefer systems docs")
+    );
+}
+
+#[tokio::test]
+async fn wave4_anthropic_ordering_server_tools_is_error_cache_signature_and_internal_error() {
+    let svc = Arc::new(Wave4MockService::new(|_, tx| {
+        tokio::spawn(async move {
+            let _ = tx
+                .send(GenerationEvent::PromptUsage { prompt_tokens: 100 })
+                .await;
+            let _ = tx
+                .send(GenerationEvent::ThinkingDelta("deep plan".to_string()))
+                .await;
+            let _ = tx
+                .send(GenerationEvent::TextDelta("done".to_string()))
+                .await;
+            let _ = tx
+                .send(GenerationEvent::Done(GenerationSummary {
+                    stop: GenerationStop::Stop,
+                    stop_sequence: None,
+                    usage: TokenUsage {
+                        prompt_tokens: 100,
+                        completion_tokens: 12,
+                    },
+                    metrics: GenerationMetrics {
+                        cached_tokens: 70,
+                        ..GenerationMetrics::default()
+                    },
+                }))
+                .await;
+        });
+    }));
+    let app = build_router(svc.clone());
+
+    let png_b64 = test_base64_encode(&make_red_square_on_blue_png(32, 32));
+    let sse_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "test-model",
+                        "max_tokens": 128,
+                        "stream": true,
+                        "thinking": {"type": "enabled", "budget_tokens": 64},
+                        "tools": [
+                            {"type": "web_search_20250305", "name": "web_search"}
+                        ],
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "tool_result", "tool_use_id": "toolu_1", "is_error": true, "content": "boom"},
+                                    {"type": "text", "text": "Fix the error"},
+                                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png_b64}}
+                                ]
+                            }
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let raw = String::from_utf8(
+        sse_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    let frames = parse_sse(&raw);
+    assert!(frames.iter().any(|(ev, data)| {
+        ev.as_deref() == Some("content_block_delta")
+            && serde_json::from_str::<Value>(data).unwrap()["delta"]["type"] == "signature_delta"
+    }));
+    let msg_delta = frames
+        .iter()
+        .find(|(ev, _)| ev.as_deref() == Some("message_delta"))
+        .unwrap();
+    let md_val: Value = serde_json::from_str(&msg_delta.1).unwrap();
+    assert_eq!(md_val["usage"]["input_tokens"], 30);
+    assert_eq!(md_val["usage"]["cache_read_input_tokens"], 70);
+    assert_eq!(md_val["usage"]["cache_creation_input_tokens"], 0);
+
+    let captured = svc.captured_gen.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(captured.messages.len(), 2);
+    assert_eq!(captured.messages[0].role, caldera_codec::ChatRole::Tool);
+    assert!(captured.messages[0].is_error);
+    assert_eq!(captured.messages[1].role, caldera_codec::ChatRole::User);
+    assert_eq!(captured.messages[1].content, "Fix the error");
+    assert_eq!(captured.messages[1].images.len(), 1);
+
+    let err_svc = Arc::new(Wave4MockService::new(|_, tx| {
+        tokio::spawn(async move {
+            let _ = tx
+                .send(GenerationEvent::TextDelta("partial".to_string()))
+                .await;
+            let _ = tx
+                .send(GenerationEvent::Abort {
+                    reason: AbortReason::InternalError,
+                    usage: TokenUsage {
+                        prompt_tokens: 10,
+                        completion_tokens: 2,
+                    },
+                })
+                .await;
+        });
+    }));
+    let err_app = build_router(err_svc);
+    let oai_err_sse = err_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "test-model",
+                        "stream": true,
+                        "messages": [{"role": "user", "content": "hi"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let oai_err_raw = String::from_utf8(
+        oai_err_sse
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!oai_err_raw.contains("\"finish_reason\":\"length\""));
+    assert!(oai_err_raw.contains("\"type\":\"api_error\""));
+    assert!(oai_err_raw.contains("[DONE]"));
+
+    let anth_err_sse = err_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "test-model",
+                        "max_tokens": 64,
+                        "stream": true,
+                        "messages": [{"role": "user", "content": "hi"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let anth_err_raw = String::from_utf8(
+        anth_err_sse
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    let anth_err_frames = parse_sse(&anth_err_raw);
+    assert!(
+        anth_err_frames
+            .iter()
+            .any(|(ev, _)| ev.as_deref() == Some("error"))
+    );
+    assert_eq!(
+        anth_err_frames.last().unwrap().0.as_deref(),
+        Some("message_stop")
+    );
+}
+
+#[tokio::test]
+async fn wave4_web_ui_monitor_cancel_shutdown_and_image_stripping() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let observed_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+    let observed_clone = Arc::clone(&observed_cancel);
+    let svc = Arc::new(Wave4MockService::new(move |req, tx| {
+        let cancel = Arc::clone(&req.cancel);
+        *observed_clone.lock().unwrap() = Some(Arc::clone(&cancel));
+        let slow = req.messages.iter().any(|m| m.content.contains("SLOW"));
+        tokio::spawn(async move {
+            let _ = tx
+                .send(GenerationEvent::PromptUsage { prompt_tokens: 16 })
+                .await;
+            let _ = tx
+                .send(GenerationEvent::PrefillProgress {
+                    done: 16,
+                    total: 16,
+                    tok_s: 1200.0,
+                })
+                .await;
+            let _ = tx
+                .send(GenerationEvent::TextDelta("hello".to_string()))
+                .await;
+            if slow {
+                for _ in 0..100 {
+                    if cancel.load(Ordering::Acquire) {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
+            let _ = tx
+                .send(GenerationEvent::Done(GenerationSummary {
+                    stop: GenerationStop::Stop,
+                    stop_sequence: None,
+                    usage: TokenUsage {
+                        prompt_tokens: 16,
+                        completion_tokens: 3,
+                    },
+                    metrics: GenerationMetrics::default(),
+                }))
+                .await;
+        });
+    }));
+
+    let shutdown = Arc::new(tokio::sync::Notify::new());
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let app = caldera_server::build_router_with_shutdown(
+        svc.clone(),
+        caldera_server::ServerConfig::default(),
+        Arc::clone(&shutdown),
+        Arc::clone(&shutdown_flag),
+    );
+
+    for (uri, ct_prefix) in [
+        ("/", "text/html"),
+        ("/web/app.css", "text/css"),
+        ("/web/app.js", "application/javascript"),
+        ("/web/monitor.js", "application/javascript"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "asset {uri} failed");
+        let ct = resp
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(ct.starts_with(ct_prefix));
+        let txt = String::from_utf8(
+            resp.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!txt.contains("http://"));
+        assert!(!txt.contains("https://"));
+    }
+
+    let traversal = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/web/..%2FCargo.toml")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(traversal.status(), StatusCode::NOT_FOUND);
+
+    let png_b64 = test_base64_encode(&make_red_square_on_blue_png(56, 56));
+    let oai_img_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("x-request-id", "img-req-1")
+                .body(Body::from(
+                    json!({
+                        "model": "test-model",
+                        "messages": [{
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": "describe"},
+                                {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{png_b64}")}}
+                            ]
+                        }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(oai_img_resp.status(), StatusCode::OK);
+
+    let detail_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/ui/requests/img-req-1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail_resp.status(), StatusCode::OK);
+    let detail_str = String::from_utf8(
+        detail_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!detail_str.contains(&png_b64));
+    assert!(detail_str.contains("[image: 56x56 png, "));
+    assert!(detail_str.contains("blake3:"));
+
+    let state_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/ui/state")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(state_resp.status(), StatusCode::OK);
+    let state_val: Value =
+        serde_json::from_slice(&state_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(state_val["telemetry"]["active_model"], "test-model");
+    assert_eq!(state_val["models"][0]["residency"], "CoResidentVram");
+
+    let clear_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/ui/requests/clear")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(clear_resp.status(), StatusCode::OK);
+    let clear_val: Value =
+        serde_json::from_slice(&clear_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(clear_val["cleared"], 1);
+
+    let slow_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("x-request-id", "slow-req-1")
+                .body(Body::from(
+                    json!({
+                        "model": "test-model",
+                        "stream": true,
+                        "messages": [{"role": "user", "content": "SLOW"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(slow_resp.status(), StatusCode::OK);
+
+    let cancel_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/ui/requests/slow-req-1/cancel")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancel_resp.status(), StatusCode::OK);
+    let cflag = observed_cancel.lock().unwrap().clone().unwrap();
+    assert!(cflag.load(Ordering::Acquire));
+
+    let body_drop_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .header("x-request-id", "slow-ant-drop")
+                .body(Body::from(
+                    json!({
+                        "model": "test-model",
+                        "max_tokens": 64,
+                        "stream": true,
+                        "messages": [{"role": "user", "content": "SLOW"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    drop(body_drop_resp);
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    let cflag2 = observed_cancel.lock().unwrap().clone().unwrap();
+    assert!(cflag2.load(Ordering::Acquire));
+
+    let custom_dir =
+        std::env::temp_dir().join(format!("caldera-web-override-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&custom_dir);
+    std::fs::create_dir_all(&custom_dir).unwrap();
+    std::fs::write(
+        custom_dir.join("index.html"),
+        "<html>custom-override</html>",
+    )
+    .unwrap();
+    let custom_app = caldera_server::build_router_with_config(
+        svc,
+        caldera_server::ServerConfig {
+            web_dir: Some(custom_dir.clone()),
+            ui_monitor_enabled: true,
+        },
+    );
+    let ov_resp = custom_app
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let ov_body = String::from_utf8(
+        ov_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_eq!(ov_body, "<html>custom-override</html>");
+    let _ = std::fs::remove_dir_all(&custom_dir);
 }

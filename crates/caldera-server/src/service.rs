@@ -2,6 +2,8 @@ use crate::{ServerError, TelemetryMetadata};
 use caldera_codec::{ChatMessage, ImageAttachment, ParseEvent, ToolDefinition};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use tokio::sync::mpsc;
 
 pub type GenerationStream = mpsc::Receiver<GenerationEvent>;
@@ -11,6 +13,67 @@ pub struct ModelDescriptor {
     pub id: String,
     pub created: u64,
     pub owned_by: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModelResidency {
+    CoResidentVram,
+    WarmRam,
+    Cold,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelRuntimeState {
+    pub id: String,
+    pub residency: ModelResidency,
+    pub active: bool,
+    pub vram_mib: u64,
+    pub ram_mib: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ctx_size: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kv_dtype: Option<String>,
+    pub active_requests: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SlotState {
+    pub id: usize,
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub prompt_tokens: u32,
+    pub cached_tokens: u32,
+    pub generated_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ctx_size: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HardwareMemoryState {
+    pub vram_total_mib: u64,
+    pub vram_used_mib: u64,
+    pub vram_free_mib: u64,
+    pub vram_weights_mib: u64,
+    pub vram_experts_mib: u64,
+    pub vram_kv_mib: u64,
+    pub ram_total_mib: u64,
+    pub ram_available_mib: u64,
+    pub ram_pool_mib: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cgroup_limit_mib: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zfs_arc_mib: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ServiceUiSnapshot {
+    pub telemetry: TelemetryMetadata,
+    pub models: Vec<ModelRuntimeState>,
+    pub slots: Vec<SlotState>,
+    pub hardware: HardwareMemoryState,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +140,11 @@ pub enum GenerationEvent {
     PromptUsage {
         prompt_tokens: u32,
     },
+    PrefillProgress {
+        done: u32,
+        total: u32,
+        tok_s: f64,
+    },
     ThinkingDelta(String),
     TextDelta(String),
     ToolCallStart {
@@ -136,11 +204,19 @@ pub struct GenerationRequest {
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
+    pub min_p: Option<f32>,
+    pub top_k: Option<u32>,
+    pub seed: Option<u64>,
+    pub presence_penalty: Option<f32>,
+    pub frequency_penalty: Option<f32>,
+    pub repetition_penalty: Option<f32>,
     pub stop_sequences: Vec<String>,
     pub enable_thinking: bool,
     pub reasoning_effort: Option<String>,
     pub json_schema: Option<Value>,
     pub stream: bool,
+    pub cancel: Arc<AtomicBool>,
+    pub request_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -229,13 +305,71 @@ pub trait InferenceService: Send + Sync + 'static {
             "reranker model is not loaded".to_string(),
         ))
     }
+    fn cancel_request(&self, _request_id: &str) -> bool {
+        false
+    }
+    fn models_state(&self) -> Vec<ModelRuntimeState> {
+        let tel = self.telemetry();
+        let loaded = self.is_loaded();
+        self.list_models()
+            .into_iter()
+            .map(|m| {
+                let active = loaded && (tel.active_model == m.id || tel.active_model.is_empty());
+                ModelRuntimeState {
+                    id: m.id,
+                    residency: if active {
+                        ModelResidency::CoResidentVram
+                    } else if loaded {
+                        ModelResidency::WarmRam
+                    } else {
+                        ModelResidency::Cold
+                    },
+                    active,
+                    vram_mib: if active { tel.vram_used_mib } else { 0 },
+                    ram_mib: if active { tel.ram_pool_mib } else { 0 },
+                    ctx_size: None,
+                    kv_dtype: None,
+                    active_requests: if active { tel.active_requests } else { 0 },
+                }
+            })
+            .collect()
+    }
+    fn ui_state(&self) -> ServiceUiSnapshot {
+        let telemetry = self.telemetry();
+        let models = self.models_state();
+        let hardware = HardwareMemoryState {
+            vram_total_mib: telemetry
+                .vram_used_mib
+                .saturating_add(telemetry.vram_free_mib),
+            vram_used_mib: telemetry.vram_used_mib,
+            vram_free_mib: telemetry.vram_free_mib,
+            ram_pool_mib: telemetry.ram_pool_mib,
+            ..HardwareMemoryState::default()
+        };
+        ServiceUiSnapshot {
+            telemetry,
+            models,
+            slots: Vec::new(),
+            hardware,
+        }
+    }
+    fn load_model(&self, model_id: &str) -> Result<ModelRuntimeState, ServerError> {
+        Err(ServerError::NotFound(format!(
+            "dynamic load not supported for model '{model_id}'"
+        )))
+    }
+    fn unload_model(&self, _model_id: &str) -> Result<IdleReleaseAck, ServerError> {
+        self.idle_release()
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct EmbeddingsRequest {
     pub model: Option<String>,
     pub inputs: Vec<String>,
+    pub token_inputs: Vec<Vec<u32>>,
     pub dimensions: Option<usize>,
+    pub encoding_format: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -260,6 +394,7 @@ pub struct RerankRequest {
     pub query: String,
     pub documents: Vec<String>,
     pub top_n: Option<usize>,
+    pub instruction: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

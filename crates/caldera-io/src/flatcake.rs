@@ -6,6 +6,7 @@ pub const FLATCAKE_MAGIC: [u8; 8] = *b"FLTCAKE1";
 pub const FLATCAKE_VERSION: u32 = 1;
 pub const FLATCAKE_MIN_EXTENT_ALIGN: u64 = 1 << 20;
 pub const FLATCAKE_DEFAULT_EXTENT_ALIGN: u64 = 2 << 20;
+pub const FLATCAKE_MAX_INDEX_BYTES: u64 = 64 << 20;
 
 const HEADER_BYTES: usize = 64;
 const INDEX_START_OFFSET: u64 = 4096;
@@ -265,9 +266,17 @@ impl FlatCakeReader {
         let total_file_bytes = u64::from_le_bytes(hdr_page[48..56].try_into().unwrap());
         let expected_checksum = u64::from_le_bytes(hdr_page[56..HEADER_BYTES].try_into().unwrap());
 
+        let expected_index_bytes = (entry_count as u64)
+            .checked_mul(ENTRY_BYTES as u64)
+            .ok_or_else(|| IoError::InvalidFlatCake("FlatCake index byte overflow".into()))?;
+        let index_end = index_offset
+            .checked_add(index_bytes)
+            .ok_or_else(|| IoError::InvalidFlatCake("FlatCake index end overflow".into()))?;
         if index_offset != INDEX_START_OFFSET
-            || index_bytes != (entry_count as u64) * (ENTRY_BYTES as u64)
-            || index_offset + index_bytes > extent_align
+            || index_bytes != expected_index_bytes
+            || index_bytes > FLATCAKE_MAX_INDEX_BYTES
+            || index_end > extent_align
+            || index_end > actual_file_len
         {
             return Err(IoError::InvalidFlatCake(
                 "corrupt FlatCake index bounds".into(),
@@ -282,13 +291,15 @@ impl FlatCakeReader {
             )));
         }
 
-        let mut index_raw = vec![0u8; index_bytes as usize];
-        if index_bytes > 0 {
+        let index_bytes_usize = usize::try_from(index_bytes)
+            .map_err(|_| IoError::InvalidFlatCake("FlatCake index_bytes overflows usize".into()))?;
+        let mut index_raw = vec![0u8; index_bytes_usize];
+        if index_bytes_usize > 0 {
             ring.read_fd_spans_into_buffer(
                 &file,
                 &[ReadSpan {
                     file_offset: index_offset,
-                    len: index_bytes as usize,
+                    len: index_bytes_usize,
                     dst_offset: 0,
                 }],
                 &mut index_raw,
@@ -366,7 +377,8 @@ impl FlatCakeReader {
         key: &[u8; 32],
     ) -> Result<Vec<u8>, IoError> {
         let entry = self.find(key).ok_or(IoError::KeyNotFound)?;
-        let len = entry.payload_len as usize;
+        let len = usize::try_from(entry.payload_len)
+            .map_err(|_| IoError::InvalidFlatCake("payload_len overflows usize".into()))?;
         let mut out = vec![0u8; len];
         self.read_extent_into(ring, key, &mut out)?;
         Ok(out)
@@ -379,7 +391,8 @@ impl FlatCakeReader {
         dst: &mut [u8],
     ) -> Result<usize, IoError> {
         let entry = *self.find(key).ok_or(IoError::KeyNotFound)?;
-        let len = entry.payload_len as usize;
+        let len = usize::try_from(entry.payload_len)
+            .map_err(|_| IoError::InvalidFlatCake("payload_len overflows usize".into()))?;
         if dst.len() < len {
             return Err(IoError::BufferTooSmall {
                 required: len,
@@ -465,8 +478,27 @@ impl FlatCakeReader {
         dst_offset: usize,
     ) -> Result<usize, IoError> {
         let entry = *self.find(key).ok_or(IoError::KeyNotFound)?;
-        let len = entry.payload_len as usize;
-        let aligned_len = len.div_ceil(DIRECT_IO_ALIGN) * DIRECT_IO_ALIGN;
+        let len = usize::try_from(entry.payload_len)
+            .map_err(|_| IoError::InvalidFlatCake("payload_len overflows usize".into()))?;
+        let Some((base_ptr, base_len)) = ring.registered_buffer(buf_index) else {
+            return Err(IoError::BufferNotRegistered(buf_index));
+        };
+        let aligned_len = len
+            .div_ceil(DIRECT_IO_ALIGN)
+            .checked_mul(DIRECT_IO_ALIGN)
+            .ok_or_else(|| IoError::InvalidArg("aligned_len overflow".into()))?;
+        let _logical_end = dst_offset
+            .checked_add(len)
+            .ok_or_else(|| IoError::InvalidArg("dst_offset + len overflow".into()))?;
+        let dma_end = dst_offset
+            .checked_add(aligned_len)
+            .ok_or_else(|| IoError::InvalidArg("dst_offset + aligned_len overflow".into()))?;
+        if dma_end > base_len {
+            return Err(IoError::BufferTooSmall {
+                required: dma_end,
+                available: base_len,
+            });
+        }
         if aligned_len > 0 {
             ring.read_fd_spans_into_registered(
                 &self.file,
@@ -477,15 +509,6 @@ impl FlatCakeReader {
                     dst_offset,
                 }],
             )?;
-        }
-        let Some((base_ptr, base_len)) = ring.registered_buffer(buf_index) else {
-            return Err(IoError::BufferNotRegistered(buf_index));
-        };
-        if dst_offset + len > base_len {
-            return Err(IoError::BufferTooSmall {
-                required: dst_offset + len,
-                available: base_len,
-            });
         }
         let actual = unsafe {
             let slice = std::slice::from_raw_parts(base_ptr.add(dst_offset), len);
@@ -686,5 +709,77 @@ mod tests {
         ));
         drop(empty_reader);
         let _ = fs::remove_file(&empty_path);
+    }
+
+    #[test]
+    fn flatcake_rejects_huge_sparse_index_and_registered_rounding_overrun() {
+        let sparse_path = std::env::temp_dir().join(format!(
+            "caldera_flatcake_sparse_oom_{}.fc",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&sparse_path);
+        {
+            let f = fs::File::create(&sparse_path).unwrap();
+            let mut hdr = vec![0u8; 4096];
+            let huge_align: u64 = 1u64 << 38;
+            let huge_entries: u32 = 1u32 << 28;
+            let huge_index_bytes: u64 = (huge_entries as u64) * (ENTRY_BYTES as u64);
+            hdr[0..8].copy_from_slice(&FLATCAKE_MAGIC);
+            hdr[8..12].copy_from_slice(&FLATCAKE_VERSION.to_le_bytes());
+            hdr[16..24].copy_from_slice(&huge_align.to_le_bytes());
+            hdr[24..28].copy_from_slice(&huge_entries.to_le_bytes());
+            hdr[32..40].copy_from_slice(&INDEX_START_OFFSET.to_le_bytes());
+            hdr[40..48].copy_from_slice(&huge_index_bytes.to_le_bytes());
+            hdr[48..56].copy_from_slice(&huge_align.to_le_bytes());
+            use std::io::Write;
+            let mut fw = &f;
+            fw.write_all(&hdr).unwrap();
+            let _ = f.set_len(huge_align);
+        }
+        let mut ring = DirectUringReader::new(16, 64 * 1024).unwrap();
+        assert!(matches!(
+            FlatCakeReader::open(&sparse_path, &mut ring),
+            Err(IoError::InvalidFlatCake(_))
+        ));
+        let _ = fs::remove_file(&sparse_path);
+
+        let reg_test_path = std::env::temp_dir().join(format!(
+            "caldera_flatcake_reg_overrun_{}.fc",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&reg_test_path);
+        let mut writer = FlatCakeWriter::create(&reg_test_path, FLATCAKE_MIN_EXTENT_ALIGN).unwrap();
+        let k = make_key(55);
+        writer.append_extent(&mut ring, k, &[0xAB; 5000]).unwrap();
+        writer.finish_nosync(&mut ring).unwrap();
+        let reader = FlatCakeReader::open(&reg_test_path, &mut ring).unwrap();
+
+        let one_page = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            ) as *mut u8
+        };
+        assert_ne!(one_page as *mut libc::c_void, libc::MAP_FAILED);
+        let idx = unsafe { ring.register_external_buffer(one_page, 4096) }.unwrap();
+        assert!(matches!(
+            reader.read_extent_into_registered(&mut ring, &k, idx, 0),
+            Err(IoError::BufferTooSmall {
+                required: 8192,
+                available: 4096
+            })
+        ));
+        assert!(matches!(
+            reader.read_extent_into_registered(&mut ring, &k, idx, usize::MAX - 16),
+            Err(IoError::InvalidArg(_))
+        ));
+        ring.unregister_external_buffers().unwrap();
+        unsafe { libc::munmap(one_page as *mut libc::c_void, 4096) };
+        drop(reader);
+        let _ = fs::remove_file(&reg_test_path);
     }
 }

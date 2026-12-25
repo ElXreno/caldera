@@ -1,17 +1,125 @@
 use crate::dialect::{ChatDialect, ToolDefinition};
+use crate::glimmer::{
+    GLIMMER_CALLS_CLOSE, GLIMMER_CALLS_OPEN, GLIMMER_EOM, GLIMMER_INVOKE_CLOSE, GLIMMER_MESSAGE,
+    GLIMMER_PARAM_CLOSE, GLIMMER_START, M_EOM, M_MESSAGE,
+};
 use crate::hf::HfChatCodec;
+use crate::schema::resolve_json_pointer;
 use crate::{ChatCodec, CodecError};
 use caldera_hal::{HardwareCaps, pin_current_thread};
 use llguidance::api::TopLevelGrammar;
-use llguidance::toktrie::{SimpleVob, TokEnv};
+use llguidance::toktrie::{SimpleVob, TokEnv, TokenId};
 use llguidance::{Matcher, ParserFactory};
 use serde_json::{Map, Value, json};
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 const MAX_SCHEMA_DEPTH: usize = 16;
 const MAX_BITMASK_REQUIRED: usize = 4;
+const GRAMMAR_CACHE_CAPACITY: usize = 64;
+
+#[cfg(target_os = "linux")]
+mod affinity_guard {
+    use std::thread::ThreadId;
+
+    const CPU_SET_WORDS: usize = 16;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct RawCpuSet {
+        bits: [usize; CPU_SET_WORDS],
+    }
+
+    unsafe extern "C" {
+        fn sched_getaffinity(pid: i32, cpusetsize: usize, mask: *mut RawCpuSet) -> i32;
+        fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const RawCpuSet) -> i32;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_thread_affinity_bits() -> Option<[usize; CPU_SET_WORDS]> {
+        let mut orig = RawCpuSet {
+            bits: [0; CPU_SET_WORDS],
+        };
+        let got = unsafe { sched_getaffinity(0, std::mem::size_of::<RawCpuSet>(), &mut orig) };
+        if got == 0 { Some(orig.bits) } else { None }
+    }
+
+    pub(crate) struct ThreadAffinityGuard {
+        saved: Option<RawCpuSet>,
+        owner_thread: ThreadId,
+    }
+
+    impl ThreadAffinityGuard {
+        pub(crate) fn pin(cpus: &[usize]) -> Self {
+            let owner_thread = std::thread::current().id();
+            if cpus.is_empty() {
+                return Self {
+                    saved: None,
+                    owner_thread,
+                };
+            }
+            let mut orig = RawCpuSet {
+                bits: [0; CPU_SET_WORDS],
+            };
+            let got = unsafe { sched_getaffinity(0, std::mem::size_of::<RawCpuSet>(), &mut orig) };
+            if got != 0 {
+                return Self {
+                    saved: None,
+                    owner_thread,
+                };
+            }
+            if caldera_hal::pin_current_thread(cpus).is_ok() {
+                Self {
+                    saved: Some(orig),
+                    owner_thread,
+                }
+            } else {
+                Self {
+                    saved: None,
+                    owner_thread,
+                }
+            }
+        }
+    }
+
+    impl Drop for ThreadAffinityGuard {
+        fn drop(&mut self) {
+            if std::thread::current().id() != self.owner_thread {
+                return;
+            }
+            if let Some(ref orig) = self.saved {
+                unsafe {
+                    let _ = sched_setaffinity(
+                        0,
+                        std::mem::size_of::<RawCpuSet>(),
+                        orig as *const RawCpuSet,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod affinity_guard {
+    pub(crate) struct ThreadAffinityGuard;
+
+    impl ThreadAffinityGuard {
+        pub(crate) fn pin(cpus: &[usize]) -> Self {
+            let _ = caldera_hal::pin_current_thread(cpus);
+            Self
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn current_thread_affinity_bits() -> Option<[usize; 16]> {
+    affinity_guard::current_thread_affinity_bits()
+}
+
+use affinity_guard::ThreadAffinityGuard;
 
 #[derive(Debug, Clone)]
 pub enum GrammarSpec {
@@ -50,11 +158,27 @@ impl GrammarSpec {
             GrammarSpec::ToolCalls { tools, dialect } => match dialect {
                 ChatDialect::MistralTekken => {
                     let lark =
-                        build_mistral_tekken_lark(tools, "\"[TOOL_CALLS]\"", "\"[ARGS]\"", true)?;
+                        build_mistral_tekken_lark(tools, "\"[TOOL_CALLS]\"", "\"[ARGS]\"", false)?;
                     Ok(TopLevelGrammar::from_lark(lark))
                 }
-                ChatDialect::Qwen | ChatDialect::Llama | ChatDialect::MuseGlimmer => {
-                    let lark = build_tagged_tool_lark(tools, None, None, false)?;
+                ChatDialect::MuseGlimmer => {
+                    let lark = build_muse_glimmer_tool_lark(
+                        tools,
+                        "\"<|start|>\"",
+                        "\"<|message|>\"",
+                        "\"<|eom|>\"",
+                        false,
+                    )?;
+                    Ok(TopLevelGrammar::from_lark(lark))
+                }
+                ChatDialect::Qwen | ChatDialect::Llama => {
+                    let close_lit = dialect
+                        .tags()
+                        .tool_call_close
+                        .map(serde_json::to_string)
+                        .transpose()
+                        .map_err(|e| CodecError::Grammar(e.to_string()))?;
+                    let lark = build_tagged_tool_lark(tools, None, close_lit.as_deref(), false)?;
                     Ok(TopLevelGrammar::from_lark(lark))
                 }
             },
@@ -64,7 +188,17 @@ impl GrammarSpec {
                         build_mistral_tekken_lark(tools, "\"[TOOL_CALLS]\"", "\"[ARGS]\"", true)?;
                     Ok(TopLevelGrammar::from_lark(lark))
                 }
-                ChatDialect::Qwen | ChatDialect::Llama | ChatDialect::MuseGlimmer => {
+                ChatDialect::MuseGlimmer => {
+                    let lark = build_muse_glimmer_tool_lark(
+                        tools,
+                        "\"<|start|>\"",
+                        "\"<|message|>\"",
+                        "\"<|eom|>\"",
+                        true,
+                    )?;
+                    Ok(TopLevelGrammar::from_lark(lark))
+                }
+                ChatDialect::Qwen | ChatDialect::Llama => {
                     let tags = dialect.tags();
                     let open_lit = serde_json::to_string(tags.tool_call_open)
                         .map_err(|e| CodecError::Grammar(e.to_string()))?;
@@ -92,7 +226,17 @@ impl GrammarSpec {
                     )?;
                     Ok(TopLevelGrammar::from_lark(lark))
                 }
-                ChatDialect::Qwen | ChatDialect::Llama | ChatDialect::MuseGlimmer => {
+                ChatDialect::MuseGlimmer => {
+                    let lark = build_muse_glimmer_tools_or_json_lark(
+                        tools,
+                        schema,
+                        "\"<|start|>\"",
+                        "\"<|message|>\"",
+                        "\"<|eom|>\"",
+                    )?;
+                    Ok(TopLevelGrammar::from_lark(lark))
+                }
+                ChatDialect::Qwen | ChatDialect::Llama => {
                     let tags = dialect.tags();
                     let open_lit = serde_json::to_string(tags.tool_call_open)
                         .map_err(|e| CodecError::Grammar(e.to_string()))?;
@@ -111,6 +255,49 @@ impl GrammarSpec {
                 }
             },
         }
+    }
+
+    fn cache_key(&self, dialect_hint: Option<ChatDialect>) -> (u8, u8, [u8; 32]) {
+        let mut hasher = blake3::Hasher::new();
+        let d_tag = dialect_hint.map_or(0u8, |d| (d as u8) + 1);
+        let kind_tag: u8 = match self {
+            GrammarSpec::JsonSchema(schema) => {
+                hasher.update(serde_json::to_string(schema).unwrap_or_default().as_bytes());
+                1
+            }
+            GrammarSpec::JsonObject => 2,
+            GrammarSpec::Lark(s) => {
+                hasher.update(s.as_bytes());
+                3
+            }
+            GrammarSpec::Regex(s) => {
+                hasher.update(s.as_bytes());
+                4
+            }
+            GrammarSpec::ToolCalls { tools, dialect } => {
+                hasher.update(&[*dialect as u8]);
+                hasher.update(serde_json::to_string(tools).unwrap_or_default().as_bytes());
+                5
+            }
+            GrammarSpec::ForcedToolCalls { tools, dialect } => {
+                hasher.update(&[*dialect as u8]);
+                hasher.update(serde_json::to_string(tools).unwrap_or_default().as_bytes());
+                6
+            }
+            GrammarSpec::ToolCallsOrJsonSchema {
+                tools,
+                dialect,
+                schema,
+            } => {
+                hasher.update(&[*dialect as u8]);
+                hasher.update(serde_json::to_string(tools).unwrap_or_default().as_bytes());
+                hasher.update(&[0xff]);
+                hasher.update(serde_json::to_string(schema).unwrap_or_default().as_bytes());
+                7
+            }
+        };
+        let digest = *hasher.finalize().as_bytes();
+        (d_tag, kind_tag, digest)
     }
 }
 
@@ -157,6 +344,7 @@ pub fn build_tool_calls_schema(
 struct UnorderedLarkBuilder {
     rules: Vec<String>,
     next_id: usize,
+    emitted_glimmer_param_str: bool,
 }
 
 impl UnorderedLarkBuilder {
@@ -164,6 +352,7 @@ impl UnorderedLarkBuilder {
         Self {
             rules: Vec::new(),
             next_id: 0,
+            emitted_glimmer_param_str: false,
         }
     }
 
@@ -175,6 +364,16 @@ impl UnorderedLarkBuilder {
 
     fn add_rule(&mut self, name: &str, rhs: &str) {
         self.rules.push(format!("{name}: {rhs}"));
+    }
+
+    fn ensure_glimmer_param_str(&mut self) -> &'static str {
+        if !self.emitted_glimmer_param_str {
+            self.emitted_glimmer_param_str = true;
+            self.rules.push(format!(
+                "gparam_str[suffix=\"{GLIMMER_PARAM_CLOSE}\"]: /(?s:.*)/"
+            ));
+        }
+        "gparam_str"
     }
 
     fn emit_json_primitives(&mut self) {
@@ -421,8 +620,7 @@ impl UnorderedLarkBuilder {
                     self.add_rule(&kv, &format!("jstr ws \":\" ws {vrule}"));
                     self.add_rule(
                         &name,
-                        &format!("\" {{\" ws ({kv} (ws \",\" ws {kv})*)? ws \"}}\"")
-                            .replace("\" {{", "\"{"),
+                        &format!("\"{{\" ws ({kv} (ws \",\" ws {kv})*)? ws \"}}\""),
                     );
                     return Ok(name);
                 }
@@ -469,16 +667,16 @@ impl UnorderedLarkBuilder {
         }
 
         match add_prop {
-            Some(Value::Bool(true)) => {
-                opt_kv_rules.push("jkv".to_string());
-            }
+            Some(Value::Bool(false)) => {}
             Some(schema_val) if schema_val.is_object() => {
                 let vrule = self.compile_schema(schema_val, root, depth + 1)?;
                 let extra_kv = self.fresh_name("ekv");
                 self.add_rule(&extra_kv, &format!("jstr ws \":\" ws {vrule}"));
                 opt_kv_rules.push(extra_kv);
             }
-            _ => {}
+            _ => {
+                opt_kv_rules.push("jkv".to_string());
+            }
         }
 
         let obj_name = self.fresh_name("obj");
@@ -515,19 +713,19 @@ impl UnorderedLarkBuilder {
             return Ok(obj_name);
         }
 
-        if n_req <= MAX_BITMASK_REQUIRED {
-            let opt_pre_opt = if !opt_kv_rules.is_empty() {
-                let opt_union = self.fresh_name("opt");
-                self.add_rule(&opt_union, &opt_kv_rules.join(" | "));
-                let opt_pre = self.fresh_name("opre");
-                self.add_rule(&opt_pre, &format!("({opt_union} ws \",\" ws)*"));
-                let opt_suf = self.fresh_name("osuf");
-                self.add_rule(&opt_suf, &format!("(ws \",\" ws {opt_union})*"));
-                Some((opt_pre, opt_suf))
-            } else {
-                None
-            };
+        let opt_pre_opt = if !opt_kv_rules.is_empty() {
+            let opt_union = self.fresh_name("opt");
+            self.add_rule(&opt_union, &opt_kv_rules.join(" | "));
+            let opt_pre = self.fresh_name("opre");
+            self.add_rule(&opt_pre, &format!("({opt_union} ws \",\" ws)*"));
+            let opt_suf = self.fresh_name("osuf");
+            self.add_rule(&opt_suf, &format!("(ws \",\" ws {opt_union})*"));
+            Some((opt_pre, opt_suf))
+        } else {
+            None
+        };
 
+        if n_req <= MAX_BITMASK_REQUIRED {
             let full_mask = (1usize << n_req) - 1;
             let state_prefix = self.fresh_name("st");
             for mask in 1usize..=full_mask {
@@ -565,15 +763,200 @@ impl UnorderedLarkBuilder {
             return Ok(obj_name);
         }
 
-        let mut all_kvs = req_kv_rules;
-        all_kvs.extend(opt_kv_rules);
-        let any_kv = self.fresh_name("akv");
-        self.add_rule(&any_kv, &all_kvs.join(" | "));
-        self.add_rule(
-            &obj_name,
-            &format!("\"{{\" ws {any_kv} (ws \",\" ws {any_kv})* ws \"}}\""),
-        );
+        if let Some((opt_pre, opt_suf)) = opt_pre_opt {
+            let mut seq = Vec::with_capacity(req_kv_rules.len());
+            for req_rule in &req_kv_rules {
+                seq.push(format!("{opt_pre} {req_rule}"));
+            }
+            self.add_rule(
+                &obj_name,
+                &format!(
+                    "\"{{\" ws {} {opt_suf} ws \"}}\"",
+                    seq.join(" ws \",\" ws ")
+                ),
+            );
+        } else {
+            self.add_rule(
+                &obj_name,
+                &format!("\"{{\" ws {} ws \"}}\"", req_kv_rules.join(" ws \",\" ws ")),
+            );
+        }
         Ok(obj_name)
+    }
+
+    fn compile_glimmer_param_rule(
+        &mut self,
+        key: &str,
+        prop_schema: Option<&Value>,
+        root: &Value,
+    ) -> Result<String, CodecError> {
+        let resolved = prop_schema.and_then(|ps| {
+            ps.get("$ref")
+                .and_then(Value::as_str)
+                .and_then(|p| resolve_json_pointer(root, p))
+                .or(Some(ps))
+        });
+        let open_tag = serde_json::to_string(&format!("<atem:parameter name=\"{key}\">"))
+            .map_err(|e| CodecError::Grammar(e.to_string()))?;
+        let close_tag = serde_json::to_string(GLIMMER_PARAM_CLOSE)
+            .map_err(|e| CodecError::Grammar(e.to_string()))?;
+
+        let rule_name = self.fresh_name("gp");
+        if let Some(obj) = resolved.and_then(Value::as_object) {
+            if let Some(en) = obj.get("enum").and_then(Value::as_array)
+                && !en.is_empty()
+                && en.iter().all(Value::is_string)
+            {
+                let mut alts = Vec::with_capacity(en.len());
+                for v in en {
+                    let lit = serde_json::to_string(v.as_str().unwrap_or(""))
+                        .map_err(|e| CodecError::Grammar(e.to_string()))?;
+                    alts.push(lit);
+                }
+                self.add_rule(
+                    &rule_name,
+                    &format!("{open_tag} ({}) {close_tag}", alts.join(" | ")),
+                );
+                return Ok(rule_name);
+            }
+            if obj.get("type").and_then(Value::as_str) == Some("string") {
+                let pstr = self.ensure_glimmer_param_str();
+                self.add_rule(&rule_name, &format!("{open_tag} {pstr}"));
+                return Ok(rule_name);
+            }
+        }
+        if let Some(ps) = resolved {
+            let val_rule = self.compile_schema(ps, root, 1)?;
+            self.add_rule(
+                &rule_name,
+                &format!("{open_tag} ws {val_rule} ws {close_tag}"),
+            );
+            return Ok(rule_name);
+        }
+        let pstr = self.ensure_glimmer_param_str();
+        self.add_rule(&rule_name, &format!("{open_tag} {pstr}"));
+        Ok(rule_name)
+    }
+
+    fn compile_glimmer_invoke(&mut self, tool: &ToolDefinition) -> Result<String, CodecError> {
+        let open_inv = serde_json::to_string(&format!("<atem:invoke name=\"{}\">", tool.name))
+            .map_err(|e| CodecError::Grammar(e.to_string()))?;
+        let close_inv = serde_json::to_string(GLIMMER_INVOKE_CLOSE)
+            .map_err(|e| CodecError::Grammar(e.to_string()))?;
+
+        let root = &tool.parameters;
+        let obj = root.as_object();
+        let props = obj
+            .and_then(|o| o.get("properties"))
+            .and_then(Value::as_object);
+        let mut required_names: Vec<String> = Vec::new();
+        let mut required_set: HashSet<String> = HashSet::new();
+        if let Some(req_arr) = obj
+            .and_then(|o| o.get("required"))
+            .and_then(Value::as_array)
+        {
+            for r in req_arr {
+                if let Some(s) = r.as_str()
+                    && required_set.insert(s.to_string())
+                {
+                    required_names.push(s.to_string());
+                }
+            }
+        }
+
+        let mut req_rules = Vec::new();
+        for rk in &required_names {
+            let ps = props.and_then(|p| p.get(rk));
+            req_rules.push(self.compile_glimmer_param_rule(rk, ps, root)?);
+        }
+
+        let mut opt_rules = Vec::new();
+        if let Some(props_map) = props {
+            for (k, ps) in props_map {
+                if !required_set.contains(k) {
+                    opt_rules.push(self.compile_glimmer_param_rule(k, Some(ps), root)?);
+                }
+            }
+        }
+
+        let inv_name = self.fresh_name("ginv");
+        let n_req = req_rules.len();
+        if n_req == 0 {
+            if opt_rules.is_empty() {
+                self.add_rule(&inv_name, &format!("{open_inv} ws {close_inv}"));
+            } else {
+                let opt_u = self.fresh_name("gopt");
+                self.add_rule(&opt_u, &opt_rules.join(" | "));
+                self.add_rule(
+                    &inv_name,
+                    &format!("{open_inv} (ws {opt_u})* ws {close_inv}"),
+                );
+            }
+            return Ok(inv_name);
+        }
+
+        let opt_pre = if !opt_rules.is_empty() {
+            let opt_u = self.fresh_name("gopt");
+            self.add_rule(&opt_u, &opt_rules.join(" | "));
+            let pre = self.fresh_name("gopre");
+            self.add_rule(&pre, &format!("(ws {opt_u})*"));
+            Some(pre)
+        } else {
+            None
+        };
+
+        if n_req <= MAX_BITMASK_REQUIRED {
+            let full_mask = (1usize << n_req) - 1;
+            let state_prefix = self.fresh_name("gst");
+            for mask in 1usize..=full_mask {
+                let state_name = format!("{state_prefix}_m{mask}");
+                if mask.count_ones() == 1 {
+                    let idx = mask.trailing_zeros() as usize;
+                    self.add_rule(&state_name, &req_rules[idx]);
+                } else {
+                    let mut branches = Vec::new();
+                    for (idx, rr) in req_rules.iter().enumerate() {
+                        if (mask & (1usize << idx)) != 0 {
+                            let next_mask = mask ^ (1usize << idx);
+                            let next_state = format!("{state_prefix}_m{next_mask}");
+                            if let Some(ref pre) = opt_pre {
+                                branches.push(format!("{rr} {pre} ws {next_state}"));
+                            } else {
+                                branches.push(format!("{rr} ws {next_state}"));
+                            }
+                        }
+                    }
+                    self.add_rule(&state_name, &branches.join(" | "));
+                }
+            }
+            let root_state = format!("{state_prefix}_m{full_mask}");
+            if let Some(pre) = opt_pre {
+                self.add_rule(
+                    &inv_name,
+                    &format!("{open_inv} {pre} ws {root_state} {pre} ws {close_inv}"),
+                );
+            } else {
+                self.add_rule(
+                    &inv_name,
+                    &format!("{open_inv} ws {root_state} ws {close_inv}"),
+                );
+            }
+            return Ok(inv_name);
+        }
+
+        if let Some(pre) = opt_pre {
+            let seq: Vec<String> = req_rules.iter().map(|r| format!("{pre} ws {r}")).collect();
+            self.add_rule(
+                &inv_name,
+                &format!("{open_inv} {} {pre} ws {close_inv}", seq.join(" ")),
+            );
+        } else {
+            self.add_rule(
+                &inv_name,
+                &format!("{open_inv} ws {} ws {close_inv}", req_rules.join(" ws ")),
+            );
+        }
+        Ok(inv_name)
     }
 
     fn finish(mut self, start_rules: Vec<String>) -> String {
@@ -583,16 +966,6 @@ impl UnorderedLarkBuilder {
         out.extend(self.rules);
         out.join("\n")
     }
-}
-
-fn resolve_json_pointer<'a>(root: &'a Value, pointer: &str) -> Option<&'a Value> {
-    let rest = pointer.strip_prefix("#/")?;
-    let mut cur = root;
-    for part in rest.split('/') {
-        let decoded = part.replace("~1", "/").replace("~0", "~");
-        cur = cur.get(&decoded)?;
-    }
-    Some(cur)
 }
 
 fn merge_all_of(variants: &[Value], root: &Value) -> Value {
@@ -711,7 +1084,7 @@ fn build_mistral_tekken_lark(
     let start_rule = if require_leading_open {
         format!("start: ws ({tool_calls_expr} call)+")
     } else {
-        format!("start: call ({tool_calls_expr} call)*")
+        "start: call".to_string()
     };
     let call_alt = format!("call: {}", call_names.join(" | "));
     Ok(builder.finish(vec![start_rule, call_alt]))
@@ -823,10 +1196,172 @@ fn build_tagged_tools_or_json_lark(
     Ok(builder.finish(vec![start_rule, tool_alt]))
 }
 
+fn build_muse_glimmer_tool_lark(
+    tools: &[ToolDefinition],
+    start_expr: &str,
+    msg_expr: &str,
+    eom_expr: &str,
+    forced: bool,
+) -> Result<String, CodecError> {
+    if tools.is_empty() {
+        return Err(CodecError::Grammar(
+            "cannot build tool grammar from empty tool list".to_string(),
+        ));
+    }
+    let mut builder = UnorderedLarkBuilder::new();
+    let open_calls = serde_json::to_string(GLIMMER_CALLS_OPEN)
+        .map_err(|e| CodecError::Grammar(e.to_string()))?;
+    let close_calls = serde_json::to_string(GLIMMER_CALLS_CLOSE)
+        .map_err(|e| CodecError::Grammar(e.to_string()))?;
+
+    let mut inv_rules = Vec::with_capacity(tools.len());
+    let mut gcall_rules = Vec::with_capacity(tools.len());
+    for (idx, tool) in tools.iter().enumerate() {
+        let inv_rule = builder.compile_glimmer_invoke(tool)?;
+        inv_rules.push(inv_rule.clone());
+        if forced {
+            let name_lit = serde_json::to_string(&tool.name)
+                .map_err(|e| CodecError::Grammar(e.to_string()))?;
+            let gcall = format!("gcall_{idx}");
+            builder.add_rule(
+                &gcall,
+                &format!(
+                    "\" to=\" {name_lit} (\" constrain=\" /[a-zA-Z0-9_-]+/)? {msg_expr} ws {open_calls} ws {inv_rule} (ws ginv_any)* ws {close_calls}"
+                ),
+            );
+            gcall_rules.push(gcall);
+        }
+    }
+
+    let inv_any = format!("ginv_any: {}", inv_rules.join(" | "));
+    if !forced {
+        let start_rule = format!("start: ws ginv_any (ws ginv_any)* ws {close_calls}");
+        return Ok(builder.finish(vec![start_rule, inv_any]));
+    }
+
+    let gcall_any = format!("gcall: {}", gcall_rules.join(" | "));
+    let direct_calls = format!("{open_calls} ws ginv_any (ws ginv_any)* ws {close_calls}");
+    let start_rule = format!(
+        "start: ({start_expr} \"assistant\")? gcall (ws {eom_expr} ws {start_expr} \"assistant\" gcall)* | ws {direct_calls}"
+    );
+    Ok(builder.finish(vec![start_rule, gcall_any, inv_any]))
+}
+
+fn build_muse_glimmer_json_lark(
+    schema: &Value,
+    start_expr: &str,
+    msg_expr: &str,
+) -> Result<String, CodecError> {
+    let mut builder = UnorderedLarkBuilder::new();
+    let answer_rule = builder.compile_schema(schema, schema, 0)?;
+    let start_rule = format!(
+        "start: (({start_expr} \"assistant\")? \" to=user\" (\" constrain=\" /[a-zA-Z0-9_-]+/)? {msg_expr})? ws {answer_rule} ws"
+    );
+    Ok(builder.finish(vec![start_rule]))
+}
+
+fn build_muse_glimmer_tools_or_json_lark(
+    tools: &[ToolDefinition],
+    schema: &Value,
+    start_expr: &str,
+    msg_expr: &str,
+    eom_expr: &str,
+) -> Result<String, CodecError> {
+    if tools.is_empty() {
+        return build_muse_glimmer_json_lark(schema, start_expr, msg_expr);
+    }
+    let mut builder = UnorderedLarkBuilder::new();
+    let open_calls = serde_json::to_string(GLIMMER_CALLS_OPEN)
+        .map_err(|e| CodecError::Grammar(e.to_string()))?;
+    let close_calls = serde_json::to_string(GLIMMER_CALLS_CLOSE)
+        .map_err(|e| CodecError::Grammar(e.to_string()))?;
+
+    let mut inv_rules = Vec::with_capacity(tools.len());
+    let mut gcall_rules = Vec::with_capacity(tools.len());
+    for (idx, tool) in tools.iter().enumerate() {
+        let inv_rule = builder.compile_glimmer_invoke(tool)?;
+        inv_rules.push(inv_rule.clone());
+        let name_lit =
+            serde_json::to_string(&tool.name).map_err(|e| CodecError::Grammar(e.to_string()))?;
+        let gcall = format!("gcall_{idx}");
+        builder.add_rule(
+            &gcall,
+            &format!(
+                "\" to=\" {name_lit} (\" constrain=\" /[a-zA-Z0-9_-]+/)? {msg_expr} ws {open_calls} ws {inv_rule} (ws ginv_any)* ws {close_calls}"
+            ),
+        );
+        gcall_rules.push(gcall);
+    }
+    let answer_rule = builder.compile_schema(schema, schema, 0)?;
+    let inv_any = format!("ginv_any: {}", inv_rules.join(" | "));
+    let gcall_any = format!("gcall: {}", gcall_rules.join(" | "));
+    let user_branch = format!(
+        "(({start_expr} \"assistant\")? \" to=user\" (\" constrain=\" /[a-zA-Z0-9_-]+/)? {msg_expr})? ws {answer_rule} ws"
+    );
+    let call_branch = format!(
+        "({start_expr} \"assistant\")? gcall (ws {eom_expr} ws {start_expr} \"assistant\" gcall)*"
+    );
+    let start_rule = format!("start: {call_branch} | {user_branch}");
+    Ok(builder.finish(vec![start_rule, gcall_any, inv_any]))
+}
+
+type GrammarCacheKey = (u8, u8, [u8; 32]);
+
+struct GrammarMatcherCache {
+    entries: HashMap<GrammarCacheKey, Matcher>,
+    order: VecDeque<GrammarCacheKey>,
+    capacity: usize,
+}
+
+impl GrammarMatcherCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::with_capacity(capacity),
+            order: VecDeque::with_capacity(capacity),
+            capacity,
+        }
+    }
+
+    fn get(&mut self, key: &GrammarCacheKey) -> Option<Matcher> {
+        let m = self.entries.get(key)?.deep_clone();
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+            self.order.push_back(*key);
+        }
+        Some(m)
+    }
+
+    fn insert(&mut self, key: GrammarCacheKey, matcher: Matcher) {
+        if self.entries.contains_key(&key) {
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(key);
+            self.entries.insert(key, matcher);
+            return;
+        }
+        while self.entries.len() >= self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key);
+        self.entries.insert(key, matcher);
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 #[derive(Clone)]
 pub struct GrammarEngine {
     factory: Arc<ParserFactory>,
     p_cores: Vec<usize>,
+    cache: Arc<Mutex<GrammarMatcherCache>>,
+    cache_hits: Arc<AtomicU64>,
 }
 
 impl GrammarEngine {
@@ -839,6 +1374,8 @@ impl GrammarEngine {
         Ok(Self {
             factory: Arc::new(factory),
             p_cores,
+            cache: Arc::new(Mutex::new(GrammarMatcherCache::new(GRAMMAR_CACHE_CAPACITY))),
+            cache_hits: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -854,6 +1391,14 @@ impl GrammarEngine {
 
     pub fn p_cores(&self) -> &[usize] {
         &self.p_cores
+    }
+
+    pub fn cache_len(&self) -> usize {
+        self.cache.lock().unwrap().len()
+    }
+
+    pub fn cache_hits(&self) -> u64 {
+        self.cache_hits.load(Ordering::Acquire)
     }
 
     pub fn pin_current_thread(&self) -> Result<(), CodecError> {
@@ -874,8 +1419,24 @@ impl GrammarEngine {
         }
     }
 
-    pub fn create_matcher(&self, spec: &GrammarSpec) -> Result<Matcher, CodecError> {
+    fn create_matcher_for_dialect(
+        &self,
+        spec: &GrammarSpec,
+        dialect_hint: Option<ChatDialect>,
+    ) -> Result<Matcher, CodecError> {
+        let key = spec.cache_key(dialect_hint);
+        if let Some(hit) = self.cache.lock().unwrap().get(&key) {
+            self.cache_hits.fetch_add(1, Ordering::AcqRel);
+            return Ok(hit);
+        }
+
         let grammar = match spec {
+            GrammarSpec::JsonSchema(schema) if dialect_hint == Some(ChatDialect::MuseGlimmer) => {
+                let start_expr = self.special_or_literal(GLIMMER_START)?;
+                let msg_expr = self.special_or_literal(GLIMMER_MESSAGE)?;
+                let lark = build_muse_glimmer_json_lark(schema, &start_expr, &msg_expr)?;
+                TopLevelGrammar::from_lark(lark)
+            }
             GrammarSpec::ToolCalls { tools, dialect } => match dialect {
                 ChatDialect::MistralTekken => {
                     let tool_calls_expr = self.special_or_literal("[TOOL_CALLS]")?;
@@ -884,7 +1445,20 @@ impl GrammarEngine {
                         build_mistral_tekken_lark(tools, &tool_calls_expr, &args_expr, false)?;
                     TopLevelGrammar::from_lark(lark)
                 }
-                ChatDialect::Qwen | ChatDialect::Llama | ChatDialect::MuseGlimmer => {
+                ChatDialect::MuseGlimmer => {
+                    let start_expr = self.special_or_literal(GLIMMER_START)?;
+                    let msg_expr = self.special_or_literal(GLIMMER_MESSAGE)?;
+                    let eom_expr = self.special_or_literal(GLIMMER_EOM)?;
+                    let lark = build_muse_glimmer_tool_lark(
+                        tools,
+                        &start_expr,
+                        &msg_expr,
+                        &eom_expr,
+                        false,
+                    )?;
+                    TopLevelGrammar::from_lark(lark)
+                }
+                ChatDialect::Qwen | ChatDialect::Llama => {
                     let close_expr = dialect
                         .tags()
                         .tool_call_close
@@ -902,7 +1476,20 @@ impl GrammarEngine {
                         build_mistral_tekken_lark(tools, &tool_calls_expr, &args_expr, true)?;
                     TopLevelGrammar::from_lark(lark)
                 }
-                ChatDialect::Qwen | ChatDialect::Llama | ChatDialect::MuseGlimmer => {
+                ChatDialect::MuseGlimmer => {
+                    let start_expr = self.special_or_literal(GLIMMER_START)?;
+                    let msg_expr = self.special_or_literal(GLIMMER_MESSAGE)?;
+                    let eom_expr = self.special_or_literal(GLIMMER_EOM)?;
+                    let lark = build_muse_glimmer_tool_lark(
+                        tools,
+                        &start_expr,
+                        &msg_expr,
+                        &eom_expr,
+                        true,
+                    )?;
+                    TopLevelGrammar::from_lark(lark)
+                }
+                ChatDialect::Qwen | ChatDialect::Llama => {
                     let tags = dialect.tags();
                     let open_expr = self.special_or_literal(tags.tool_call_open)?;
                     let close_expr = tags
@@ -934,7 +1521,20 @@ impl GrammarEngine {
                     )?;
                     TopLevelGrammar::from_lark(lark)
                 }
-                ChatDialect::Qwen | ChatDialect::Llama | ChatDialect::MuseGlimmer => {
+                ChatDialect::MuseGlimmer => {
+                    let start_expr = self.special_or_literal(GLIMMER_START)?;
+                    let msg_expr = self.special_or_literal(GLIMMER_MESSAGE)?;
+                    let eom_expr = self.special_or_literal(GLIMMER_EOM)?;
+                    let lark = build_muse_glimmer_tools_or_json_lark(
+                        tools,
+                        schema,
+                        &start_expr,
+                        &msg_expr,
+                        &eom_expr,
+                    )?;
+                    TopLevelGrammar::from_lark(lark)
+                }
+                ChatDialect::Qwen | ChatDialect::Llama => {
                     let tags = dialect.tags();
                     let open_expr = self.special_or_literal(tags.tool_call_open)?;
                     let close_expr = tags
@@ -957,16 +1557,31 @@ impl GrammarEngine {
         if let Some(err) = matcher.get_error() {
             return Err(CodecError::Grammar(err));
         }
-        Ok(matcher)
+        let cloned = matcher.deep_clone();
+        self.cache.lock().unwrap().insert(key, matcher);
+        Ok(cloned)
+    }
+
+    pub fn create_matcher(&self, spec: &GrammarSpec) -> Result<Matcher, CodecError> {
+        self.create_matcher_for_dialect(spec, None)
     }
 
     pub fn create_lazy_controller(
         &self,
         config: LazyGrammarConfig,
     ) -> Result<LazyGrammarController, CodecError> {
-        let matcher = self.create_matcher(&config.spec)?;
+        let dialect_hint = if matches!(config.spec, GrammarSpec::JsonSchema(_))
+            && config.dialect == ChatDialect::MuseGlimmer
+        {
+            Some(ChatDialect::MuseGlimmer)
+        } else {
+            None
+        };
+        let matcher = self.create_matcher_for_dialect(&config.spec, dialect_hint)?;
+        let tok_env = self.factory.tok_env().clone();
         Ok(LazyGrammarController::new(
             matcher,
+            tok_env,
             config,
             self.p_cores.clone(),
         ))
@@ -981,6 +1596,7 @@ pub struct LazyGrammarConfig {
     pub rearm_after_close: bool,
     pub pin_to_p_cores: bool,
     pub force_after_think: bool,
+    pub allow_optional_think: bool,
 }
 
 impl LazyGrammarConfig {
@@ -994,6 +1610,7 @@ impl LazyGrammarConfig {
             rearm_after_close: true,
             pin_to_p_cores: true,
             force_after_think: false,
+            allow_optional_think: false,
         }
     }
 
@@ -1015,6 +1632,7 @@ impl LazyGrammarConfig {
             rearm_after_close: false,
             pin_to_p_cores: true,
             force_after_think: allow_thinking_first,
+            allow_optional_think: false,
         }
     }
 
@@ -1034,6 +1652,24 @@ impl LazyGrammarConfig {
             rearm_after_close: false,
             pin_to_p_cores: true,
             force_after_think: wait_for_think_close,
+            allow_optional_think: false,
+        }
+    }
+
+    pub fn json_schema_with_thinking(
+        dialect: ChatDialect,
+        schema: Value,
+        prompt_in_think: bool,
+        enable_thinking: bool,
+    ) -> Self {
+        Self {
+            spec: GrammarSpec::JsonSchema(schema),
+            dialect,
+            trigger_tags: Vec::new(),
+            rearm_after_close: false,
+            pin_to_p_cores: true,
+            force_after_think: prompt_in_think,
+            allow_optional_think: enable_thinking && !prompt_in_think,
         }
     }
 
@@ -1054,7 +1690,35 @@ impl LazyGrammarConfig {
             rearm_after_close: false,
             pin_to_p_cores: true,
             force_after_think: wait_for_think_close,
+            allow_optional_think: false,
         }
+    }
+
+    pub fn tool_calls_or_json_schema_with_thinking(
+        dialect: ChatDialect,
+        tools: Vec<ToolDefinition>,
+        schema: Value,
+        prompt_in_think: bool,
+        enable_thinking: bool,
+    ) -> Self {
+        Self {
+            spec: GrammarSpec::ToolCallsOrJsonSchema {
+                tools,
+                dialect,
+                schema,
+            },
+            dialect,
+            trigger_tags: Vec::new(),
+            rearm_after_close: false,
+            pin_to_p_cores: true,
+            force_after_think: prompt_in_think,
+            allow_optional_think: enable_thinking && !prompt_in_think,
+        }
+    }
+
+    pub fn with_optional_think(mut self, allow: bool) -> Self {
+        self.allow_optional_think = allow && !self.force_after_think;
+        self
     }
 }
 
@@ -1086,23 +1750,35 @@ impl GrammarStats {
 
 pub struct LazyGrammarController {
     matcher: Matcher,
+    tok_env: TokEnv,
     dialect: ChatDialect,
     trigger_tags: Vec<String>,
     rearm_after_close: bool,
     pin_to_p_cores: bool,
     force_after_think: bool,
+    allow_optional_think: bool,
+    optional_think_seqs: Vec<Vec<TokenId>>,
+    think_prefix_matched: Vec<TokenId>,
+    think_prefix_in_matcher: bool,
+    last_grammar_mask: Option<SimpleVob>,
     p_cores: Vec<usize>,
-    pinned: bool,
+    affinity_guard: Option<ThreadAffinityGuard>,
     active: bool,
     in_think: bool,
     tokens_in_region: usize,
     tail: String,
+    tail_tokens: Vec<(TokenId, usize)>,
     max_tail_bytes: usize,
     stats: GrammarStats,
 }
 
 impl LazyGrammarController {
-    fn new(matcher: Matcher, config: LazyGrammarConfig, p_cores: Vec<usize>) -> Self {
+    fn new(
+        matcher: Matcher,
+        tok_env: TokEnv,
+        config: LazyGrammarConfig,
+        p_cores: Vec<usize>,
+    ) -> Self {
         let tags = config.dialect.tags();
         let mut max_tag = tags.think_open.len().max(tags.think_close.len());
         if let Some(t) = tags.alt_think_open {
@@ -1115,24 +1791,44 @@ impl LazyGrammarController {
             max_tag = max_tag.max(t.len());
         }
         let immediate = config.trigger_tags.is_empty() && !config.force_after_think;
+        let optional_think_seqs = if config.allow_optional_think {
+            build_optional_think_seqs(&tok_env, config.dialect)
+        } else {
+            Vec::new()
+        };
+        let allow_optional_think =
+            config.allow_optional_think && !optional_think_seqs.is_empty() && immediate;
         Self {
             matcher,
+            tok_env,
             dialect: config.dialect,
             trigger_tags: config.trigger_tags,
             rearm_after_close: config.rearm_after_close,
             pin_to_p_cores: config.pin_to_p_cores,
             force_after_think: config.force_after_think,
+            allow_optional_think,
+            optional_think_seqs,
+            think_prefix_matched: Vec::new(),
+            think_prefix_in_matcher: true,
+            last_grammar_mask: None,
             p_cores,
-            pinned: false,
+            affinity_guard: None,
             active: immediate,
             in_think: false,
             tokens_in_region: 0,
             tail: String::new(),
+            tail_tokens: Vec::new(),
             max_tail_bytes: max_tag.max(32),
             stats: GrammarStats {
                 activations: u64::from(immediate),
                 ..GrammarStats::default()
             },
+        }
+    }
+
+    fn ensure_pinned(&mut self) {
+        if self.pin_to_p_cores && self.affinity_guard.is_none() {
+            self.affinity_guard = Some(ThreadAffinityGuard::pin(&self.p_cores));
         }
     }
 
@@ -1146,6 +1842,10 @@ impl LazyGrammarController {
 
     pub fn set_in_think(&mut self, in_think: bool) {
         self.in_think = in_think;
+        if in_think {
+            self.allow_optional_think = false;
+            self.think_prefix_matched.clear();
+        }
     }
 
     pub fn stats(&self) -> GrammarStats {
@@ -1167,9 +1867,19 @@ impl LazyGrammarController {
             return Ok(MaskAction::Unconstrained);
         }
 
-        if self.pin_to_p_cores && !self.pinned {
-            let _ = pin_current_thread(&self.p_cores);
-            self.pinned = true;
+        self.ensure_pinned();
+
+        if self.allow_optional_think && !self.think_prefix_in_matcher {
+            let vocab = self.tok_env.tok_trie().vocab_size();
+            let mut vob = SimpleVob::alloc(vocab);
+            let k = self.think_prefix_matched.len();
+            for seq in &self.optional_think_seqs {
+                if seq.len() > k && seq[..k] == self.think_prefix_matched[..] {
+                    vob.allow_token(seq[k]);
+                }
+            }
+            self.stats.constrained_steps += 1;
+            return Ok(MaskAction::Mask(vob));
         }
 
         if self.matcher.is_stopped() {
@@ -1182,10 +1892,19 @@ impl LazyGrammarController {
         }
 
         let t0 = Instant::now();
-        let mask = self
+        let mut mask = self
             .matcher
             .compute_mask()
             .map_err(|e| CodecError::Grammar(e.to_string()))?;
+        if self.allow_optional_think {
+            self.last_grammar_mask = Some(mask.clone());
+            let k = self.think_prefix_matched.len();
+            for seq in &self.optional_think_seqs {
+                if seq.len() > k && seq[..k] == self.think_prefix_matched[..] {
+                    mask.allow_token(seq[k]);
+                }
+            }
+        }
         let elapsed_ns = t0.elapsed().as_nanos() as u64;
         self.stats.constrained_steps += 1;
         self.stats.total_constrained_mask_ns += elapsed_ns;
@@ -1194,6 +1913,62 @@ impl LazyGrammarController {
 
     pub fn commit_token(&mut self, token_id: u32, token_text: &str) -> Result<bool, CodecError> {
         if self.active {
+            if self.allow_optional_think {
+                let mut candidate = self.think_prefix_matched.clone();
+                candidate.push(token_id);
+
+                let full_match = self.optional_think_seqs.contains(&candidate);
+                if full_match {
+                    self.in_think = true;
+                    self.active = false;
+                    self.force_after_think = true;
+                    self.allow_optional_think = false;
+                    self.think_prefix_matched.clear();
+                    self.think_prefix_in_matcher = true;
+                    self.last_grammar_mask = None;
+                    self.tokens_in_region = 0;
+                    self.tail.clear();
+                    self.tail_tokens.clear();
+                    self.affinity_guard = None;
+                    self.matcher
+                        .reset()
+                        .map_err(|e| CodecError::Grammar(e.to_string()))?;
+                    return Ok(false);
+                }
+
+                let prefix_match = self
+                    .optional_think_seqs
+                    .iter()
+                    .any(|s| s.len() > candidate.len() && s[..candidate.len()] == candidate[..]);
+                if prefix_match {
+                    self.think_prefix_matched = candidate;
+                    if self.think_prefix_in_matcher {
+                        let grammar_allows = match self.last_grammar_mask.take() {
+                            Some(m) => m.is_allowed(token_id),
+                            None => self
+                                .matcher
+                                .compute_mask()
+                                .map(|m| m.is_allowed(token_id))
+                                .unwrap_or(false),
+                        };
+                        if grammar_allows {
+                            self.matcher
+                                .consume_token(token_id)
+                                .map_err(|e| CodecError::Grammar(e.to_string()))?;
+                            self.tokens_in_region += 1;
+                        } else {
+                            self.think_prefix_in_matcher = false;
+                        }
+                    }
+                    return Ok(true);
+                }
+
+                self.allow_optional_think = false;
+                self.think_prefix_matched.clear();
+                self.think_prefix_in_matcher = true;
+                self.last_grammar_mask = None;
+            }
+
             self.matcher
                 .consume_token(token_id)
                 .map_err(|e| CodecError::Grammar(e.to_string()))?;
@@ -1206,6 +1981,7 @@ impl LazyGrammarController {
 
         let was_in_think = self.in_think;
         self.tail.push_str(token_text);
+        self.tail_tokens.push((token_id, token_text.len()));
         self.update_think_state();
 
         if self.force_after_think && was_in_think && !self.in_think {
@@ -1213,38 +1989,73 @@ impl LazyGrammarController {
             self.force_after_think = false;
             self.tokens_in_region = 0;
             self.tail.clear();
+            self.tail_tokens.clear();
             self.stats.activations += 1;
-            if self.pin_to_p_cores && !self.pinned {
-                let _ = pin_current_thread(&self.p_cores);
-                self.pinned = true;
-            }
+            self.ensure_pinned();
             return Ok(true);
         }
 
         if !self.in_think
             && !self.trigger_tags.is_empty()
-            && self.trigger_tags.iter().any(|tag| self.tail.ends_with(tag))
+            && let Some(matched_tag) = self
+                .trigger_tags
+                .iter()
+                .find(|tag| self.tail.ends_with(tag.as_str()))
+                .cloned()
         {
             self.active = true;
             self.tokens_in_region = 0;
-            self.tail.clear();
             self.stats.activations += 1;
-            if self.pin_to_p_cores && !self.pinned {
-                let _ = pin_current_thread(&self.p_cores);
-                self.pinned = true;
-            }
+            self.ensure_pinned();
             if self.force_after_think {
                 self.force_after_think = false;
-                self.matcher
-                    .consume_token(token_id)
-                    .map_err(|e| CodecError::Grammar(e.to_string()))?;
-                self.tokens_in_region = 1;
+                let consumed = self.consume_trigger_tokens(&matched_tag)?;
+                self.tokens_in_region = consumed;
             }
+            self.tail.clear();
+            self.tail_tokens.clear();
             return Ok(true);
         }
 
-        trim_tail(&mut self.tail, self.max_tail_bytes);
+        trim_tail_with_tokens(&mut self.tail, &mut self.tail_tokens, self.max_tail_bytes);
         Ok(false)
+    }
+
+    fn consume_trigger_tokens(&mut self, matched_tag: &str) -> Result<usize, CodecError> {
+        let mut needed = matched_tag.len();
+        let mut collected_rev = Vec::new();
+        for &(tid, blen) in self.tail_tokens.iter().rev() {
+            collected_rev.push(tid);
+            if blen >= needed {
+                needed = 0;
+                break;
+            }
+            needed -= blen;
+        }
+        if needed == 0 && !collected_rev.is_empty() {
+            collected_rev.reverse();
+            let mut ok = true;
+            for &tid in &collected_rev {
+                if self.matcher.consume_token(tid).is_err() {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return Ok(collected_rev.len());
+            }
+            self.matcher
+                .reset()
+                .map_err(|e| CodecError::Grammar(e.to_string()))?;
+        }
+
+        let fallback = self.tok_env.tokenize_bytes_special(matched_tag.as_bytes());
+        for &tid in &fallback {
+            self.matcher
+                .consume_token(tid)
+                .map_err(|e| CodecError::Grammar(e.to_string()))?;
+        }
+        Ok(fallback.len())
     }
 
     pub fn rollback(&mut self, num_tokens: usize) -> Result<(), CodecError> {
@@ -1271,6 +2082,11 @@ impl LazyGrammarController {
         self.active = false;
         self.tokens_in_region = 0;
         self.tail.clear();
+        self.tail_tokens.clear();
+        self.think_prefix_matched.clear();
+        self.think_prefix_in_matcher = true;
+        self.last_grammar_mask = None;
+        self.affinity_guard = None;
         self.matcher
             .reset()
             .map_err(|e| CodecError::Grammar(e.to_string()))
@@ -1278,17 +2094,30 @@ impl LazyGrammarController {
 
     fn update_think_state(&mut self) {
         let tags = self.dialect.tags();
-        let opens = [Some(tags.think_open), tags.alt_think_open];
-        let closes = [Some(tags.think_close), tags.alt_think_close];
+        let mut opens: Vec<&str> = vec![tags.think_open];
+        if let Some(alt) = tags.alt_think_open {
+            opens.push(alt);
+        }
+        let mut closes: Vec<&str> = vec![tags.think_close];
+        if let Some(alt) = tags.alt_think_close {
+            closes.push(alt);
+        }
+
+        let glimmer_open_mark = format!(" to=self{M_MESSAGE}");
+        let glimmer_close_mark = M_EOM.to_string();
+        if self.dialect == ChatDialect::MuseGlimmer {
+            opens.push(glimmer_open_mark.as_str());
+            closes.push(glimmer_close_mark.as_str());
+        }
 
         let mut last_open = None;
-        for open in opens.into_iter().flatten() {
+        for open in opens {
             if let Some(pos) = self.tail.rfind(open) {
                 last_open = Some(last_open.map_or(pos, |p: usize| p.max(pos)));
             }
         }
         let mut last_close = None;
-        for close in closes.into_iter().flatten() {
+        for close in closes {
             if let Some(pos) = self.tail.rfind(close) {
                 last_close = Some(last_close.map_or(pos, |p: usize| p.max(pos)));
             }
@@ -1303,6 +2132,30 @@ impl LazyGrammarController {
     }
 }
 
+fn build_optional_think_seqs(tok_env: &TokEnv, dialect: ChatDialect) -> Vec<Vec<TokenId>> {
+    let tags = dialect.tags();
+    let mut seqs: Vec<Vec<TokenId>> = Vec::new();
+    let trie = tok_env.tok_trie();
+    let mut push_tag = |tag: &str| {
+        if let Some(tid) = trie.get_special_token(tag) {
+            let v = vec![tid];
+            if !seqs.contains(&v) {
+                seqs.push(v);
+            }
+            return;
+        }
+        let toks = tok_env.tokenize_bytes_special(tag.as_bytes());
+        if !toks.is_empty() && !seqs.contains(&toks) {
+            seqs.push(toks);
+        }
+    };
+    push_tag(tags.think_open);
+    if let Some(alt) = tags.alt_think_open {
+        push_tag(alt);
+    }
+    seqs
+}
+
 pub fn apply_mask_to_logits(mask: &SimpleVob, logits: &mut [f32]) {
     let limit = logits.len();
     mask.iter_unset_entries(|idx| {
@@ -1312,7 +2165,7 @@ pub fn apply_mask_to_logits(mask: &SimpleVob, logits: &mut [f32]) {
     });
 }
 
-fn trim_tail(buf: &mut String, max_bytes: usize) {
+fn trim_tail_with_tokens(buf: &mut String, tokens: &mut Vec<(TokenId, usize)>, max_bytes: usize) {
     if buf.len() <= max_bytes {
         return;
     }
@@ -1321,4 +2174,22 @@ fn trim_tail(buf: &mut String, max_bytes: usize) {
         cut += 1;
     }
     buf.drain(..cut);
+    let mut dropped = 0usize;
+    let mut remove_count = 0usize;
+    for &(_, blen) in tokens.iter() {
+        if dropped + blen <= cut {
+            dropped += blen;
+            remove_count += 1;
+        } else {
+            break;
+        }
+    }
+    if remove_count > 0 {
+        tokens.drain(..remove_count);
+    }
+    if dropped < cut
+        && let Some(first) = tokens.first_mut()
+    {
+        first.1 = first.1.saturating_sub(cut - dropped);
+    }
 }

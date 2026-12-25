@@ -10,11 +10,14 @@ use thiserror::Error;
 pub use caldera_hal::{LogLevel, log_debug, log_info, log_warn, set_log_level};
 pub use caldera_models::CapturedTrace;
 pub use engine::{
-    Abl4State, CalderaEngine, DebugTapSettings, EngineStartupInfo, EngineTelemetry,
-    IdleReleaseResult, LoraState, Mistral5EngineProfile, MtpBenchStats, RunResult, SleepGate,
-    StepTokenInfo, capture_cpu_golden_trace,
+    Abl4State, CalderaEngine, DebugTapSettings, EngineSlotSnapshot, EngineStartupInfo,
+    EngineTelemetry, EngineUiSnapshot, IdleReleaseResult, LoraState, Mistral5EngineProfile,
+    MtpBenchStats, RunResult, SleepGate, StepTokenInfo, TokenStepDecision,
+    capture_cpu_golden_trace,
 };
-pub use sampler::{SamplingParams, sample_next_token};
+pub use sampler::{
+    SamplingParams, apply_token_penalties, sample_next_token, sample_next_token_checked,
+};
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -79,21 +82,29 @@ pub struct PolicyConfig {
 impl PolicyConfig {
     pub fn default_for(model_path: PathBuf) -> Self {
         let is_basalt = is_basalt_path(&model_path);
-        let is_glimmer = is_basalt
-            && caldera_formats::BasaltFile::open(&model_path)
+        let basalt_arch = if is_basalt {
+            caldera_formats::BasaltFile::open(&model_path)
                 .ok()
-                .and_then(|bf| bf.meta)
-                .is_some_and(|m| m.arch == "museglimmer");
+                .and_then(|bf| bf.meta.map(|m| m.architecture().to_string()))
+        } else {
+            None
+        };
+        let is_glimmer = basalt_arch.as_deref() == Some("museglimmer");
+        let is_qwen4 = basalt_arch.as_deref() == Some("qwen4exp");
         Self {
             model_path,
-            ctx_size: if is_glimmer {
+            ctx_size: if is_qwen4 {
+                262_144
+            } else if is_glimmer {
                 524_288
             } else if is_basalt {
                 1_048_576
             } else {
                 131_072
             },
-            kv_dtype: if is_glimmer {
+            kv_dtype: if is_qwen4 {
+                DType::Q8_0
+            } else if is_glimmer {
                 DType::NvFp4
             } else {
                 DType::Fp8E4m3
@@ -106,7 +117,9 @@ impl PolicyConfig {
                 LoopBreakerMode::Observe
             },
             allow_bg_batch_2: true,
-            spec_depth: if is_glimmer {
+            spec_depth: if is_qwen4 {
+                7
+            } else if is_glimmer {
                 15
             } else if is_basalt {
                 3

@@ -203,41 +203,53 @@ impl CpuExpertPool {
         for (idx, &core_id) in cores.iter().enumerate() {
             let st = Arc::clone(&state);
             workers.push(thread::spawn(move || {
+                struct PoolPendingGuard<'a> {
+                    st: &'a SharedPoolState,
+                    seen: u32,
+                }
+                impl Drop for PoolPendingGuard<'_> {
+                    fn drop(&mut self) {
+                        if self.st.pending_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
+                            self.st.done_epoch.store(self.seen, Ordering::SeqCst);
+                            if self.st.caller_sleeping.load(Ordering::SeqCst) > 0 {
+                                futex_wake_all(&self.st.done_epoch);
+                            }
+                        }
+                    }
+                }
+
                 let _ = pin_current_thread(&[core_id]);
                 st.worker_tids[idx].store(current_tid(), Ordering::Release);
                 if st.ready_workers.fetch_add(1, Ordering::AcqRel) + 1 == n as u32 {
                     futex_wake_all(&st.ready_workers);
                 }
                 let mut seen = 0u32;
-                loop {
-                    let outcome = wait_until_ne_umwait_futex(
-                        &st.epoch,
-                        seen,
-                        Some(&st.sleeping_workers),
-                        st.umwait_budget_us,
-                        st.umwait_max_tsc,
-                    );
-                    match outcome {
-                        WaitOutcome::Umwait => {
-                            st.umwait_wakes.fetch_add(1, Ordering::Relaxed);
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    loop {
+                        let outcome = wait_until_ne_umwait_futex(
+                            &st.epoch,
+                            seen,
+                            Some(&st.sleeping_workers),
+                            st.umwait_budget_us,
+                            st.umwait_max_tsc,
+                        );
+                        match outcome {
+                            WaitOutcome::Umwait => {
+                                st.umwait_wakes.fetch_add(1, Ordering::Relaxed);
+                            }
+                            WaitOutcome::Futex => {
+                                st.futex_sleeps.fetch_add(1, Ordering::Relaxed);
+                            }
+                            WaitOutcome::Immediate => {}
                         }
-                        WaitOutcome::Futex => {
-                            st.futex_sleeps.fetch_add(1, Ordering::Relaxed);
+                        if st.stop.load(Ordering::Acquire) {
+                            break;
                         }
-                        WaitOutcome::Immediate => {}
+                        seen = st.epoch.load(Ordering::Acquire);
+                        let _pending_guard = PoolPendingGuard { st: &st, seen };
+                        run_batch_worker(&st);
                     }
-                    if st.stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    seen = st.epoch.load(Ordering::Acquire);
-                    run_batch_worker(&st);
-                    if st.pending_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
-                        st.done_epoch.store(seen, Ordering::SeqCst);
-                        if st.caller_sleeping.load(Ordering::SeqCst) > 0 {
-                            futex_wake_all(&st.done_epoch);
-                        }
-                    }
-                }
+                }));
             }));
         }
         loop {
@@ -2707,5 +2719,198 @@ mod tests {
                 (down_ns_sum as f64 / 1e3) / cnt / 16.0,
             );
         }
+    }
+
+    #[test]
+    fn moebell_worker_and_coordinator_panics_nested_windows_and_bounds_safety() {
+        let allowed = caldera_hal::allowed_cpu_set();
+        let cores = if allowed.len() >= 2 {
+            vec![allowed[0], allowed[1]]
+        } else {
+            vec![allowed.first().copied().unwrap_or(0); 2]
+        };
+        let latent_dim = 64usize;
+        let hidden_dim = 128usize;
+        let mut blob_vec = make_mxfp4_matrix(hidden_dim, latent_dim, 91);
+        blob_vec.extend_from_slice(&make_mxfp4_matrix(latent_dim, hidden_dim, 92));
+        let blob = Arc::new(blob_vec);
+
+        let pins = Arc::new(AtomicU32::new(0));
+        let pins_p = Arc::clone(&pins);
+        let pins_u = Arc::clone(&pins);
+        let b_worker = Arc::clone(&blob);
+        let src_worker = Arc::new(CallbackExpertSource::new(
+            move |_layer, eid| {
+                pins_p.fetch_add(1, Ordering::AcqRel);
+                Some(PinnedChunkPtr {
+                    ptr: b_worker.as_ptr(),
+                    len: b_worker.len(),
+                    chunk_id: eid,
+                })
+            },
+            move |_cid| {
+                pins_u.fetch_sub(1, Ordering::AcqRel);
+            },
+            |_l: u32, _e: u32, _buf: &mut Vec<u8>| {
+                Err(CpuError::InvalidDimensions("no disk".into()))
+            },
+        ));
+
+        let owned = OwnedBellRegion::allocate(16 * latent_dim).unwrap();
+        let region = owned.as_mapped();
+        let bell =
+            MoeBell::with_cores(region, cores.clone(), MAX_UMWAIT_US, None, src_worker).unwrap();
+
+        assert_eq!(bell.active_window_ref_count(), 0);
+        let g_outer = bell.enter_active_window();
+        assert_eq!(bell.active_window_ref_count(), 1);
+        {
+            let _g_inner = bell.enter_active_window();
+            assert_eq!(bell.active_window_ref_count(), 2);
+        }
+        assert_eq!(bell.active_window_ref_count(), 1);
+        drop(g_outer);
+        assert_eq!(bell.active_window_ref_count(), 0);
+
+        let overflow_task = [BellExpertTask {
+            expert_id: 0,
+            batch_count: u32::MAX,
+            lat_offset_elems: u32::MAX - 4,
+            out_offset_elems: 0,
+            weight: 1.0,
+            flags: BELL_FLAG_ALLOW_MULTI_BATCH,
+            status: BELL_STATUS_PENDING,
+            reserved: 0,
+        }];
+        let ov_summary = bell
+            .dispatch_and_wait(
+                0,
+                latent_dim as u32,
+                hidden_dim as u32,
+                16.0,
+                &overflow_task,
+                1,
+            )
+            .unwrap();
+        assert_eq!(ov_summary.status, BELL_STATUS_ERROR);
+        assert_eq!(ov_summary.executed_cpu, 0);
+
+        bell.inject_worker_panic_once();
+        let mut wave_tasks = Vec::new();
+        for e in 0..4u32 {
+            wave_tasks.push(BellExpertTask {
+                expert_id: e,
+                batch_count: 1,
+                lat_offset_elems: 0,
+                out_offset_elems: ((4 + e as usize) * latent_dim) as u32,
+                weight: 1.0,
+                flags: 0,
+                status: BELL_STATUS_PENDING,
+                reserved: 0,
+            });
+        }
+        let panic_summary = bell
+            .dispatch_and_wait(
+                0,
+                latent_dim as u32,
+                hidden_dim as u32,
+                16.0,
+                &wave_tasks,
+                2,
+            )
+            .unwrap();
+        assert_eq!(panic_summary.seq, 2);
+        assert_eq!(panic_summary.status, BELL_STATUS_ERROR);
+        assert_eq!(bell.done_seq(), 2);
+        assert_eq!(pins.load(Ordering::Acquire), 0);
+        drop(bell);
+
+        let pins2 = Arc::new(AtomicU32::new(0));
+        let p2_pin = Arc::clone(&pins2);
+        let p2_unpin = Arc::clone(&pins2);
+        let b_coord = Arc::clone(&blob);
+        let src_coord_panic = Arc::new(CallbackExpertSource::new(
+            move |_layer, eid| {
+                if eid == 1 {
+                    panic!("injected acquire_expert coordinator panic");
+                }
+                p2_pin.fetch_add(1, Ordering::AcqRel);
+                Some(PinnedChunkPtr {
+                    ptr: b_coord.as_ptr(),
+                    len: b_coord.len(),
+                    chunk_id: eid,
+                })
+            },
+            move |_cid| {
+                p2_unpin.fetch_sub(1, Ordering::AcqRel);
+            },
+            |_l: u32, _e: u32, _buf: &mut Vec<u8>| {
+                Err(CpuError::InvalidDimensions("no disk".into()))
+            },
+        ));
+        let owned2 = OwnedBellRegion::allocate(8 * latent_dim).unwrap();
+        let bell2 = MoeBell::with_cores(
+            owned2.as_mapped(),
+            cores,
+            MAX_UMWAIT_US,
+            None,
+            src_coord_panic,
+        )
+        .unwrap();
+        let coord_tasks = [
+            BellExpertTask {
+                expert_id: 0,
+                batch_count: 1,
+                lat_offset_elems: 0,
+                out_offset_elems: (2 * latent_dim) as u32,
+                weight: 1.0,
+                flags: 0,
+                status: BELL_STATUS_PENDING,
+                reserved: 0,
+            },
+            BellExpertTask {
+                expert_id: 1,
+                batch_count: 1,
+                lat_offset_elems: 0,
+                out_offset_elems: (3 * latent_dim) as u32,
+                weight: 1.0,
+                flags: 0,
+                status: BELL_STATUS_PENDING,
+                reserved: 0,
+            },
+        ];
+        let coord_sum = bell2
+            .dispatch_and_wait(
+                0,
+                latent_dim as u32,
+                hidden_dim as u32,
+                16.0,
+                &coord_tasks,
+                1,
+            )
+            .unwrap();
+        assert_eq!(coord_sum.status, BELL_STATUS_ERROR);
+        assert_eq!(bell2.done_seq(), 1);
+        assert_eq!(pins2.load(Ordering::Acquire), 0);
+        drop(bell2);
+
+        let w_dummy = vec![0u8; 64 * MXFP4_BLOCK_BYTES];
+        let mut out_dummy = vec![0.0f32; 64];
+        let bad_bounds = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            kernels::mxfp4_sparse_down_colmajor_rows(
+                w_dummy.as_ptr(),
+                64,
+                &[],
+                &[],
+                std::ptr::null(),
+                1,
+                out_dummy.as_mut_ptr(),
+                64,
+                0,
+                32,
+                1.0,
+            );
+        }));
+        assert!(bad_bounds.is_err());
     }
 }

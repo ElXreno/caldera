@@ -977,57 +977,107 @@ pub fn prefill_qwen4_traced<'a>(
     let total_end = pos_base + prompt_tokens.len();
     st.ensure_slot_kv_capacity(slot_idx, cfg, total_end)?;
 
-    let use_mrope = !images.is_empty() || st.slots[slot_idx].rope_delta != 0;
-    let mrope_cap = QWEN4_MAX_ELASTIC_KV_CAP.min(cfg.context_length.max(4096));
-    let mrope_ptr = if use_mrope && total_end <= mrope_cap {
-        let mut delta = st.slots[slot_idx].rope_delta;
-        let mut pos3 = vec![0i32; prompt_tokens.len() * 3];
+    let mut sorted_images: Vec<&Qwen4ImageEmbedSpan> = images.iter().collect();
+    sorted_images.sort_by_key(|im| im.token_start);
+    let mut prev_span_end = 0usize;
+    for im in &sorted_images {
+        if im.cols == 0 || im.rows == 0 {
+            return Err(ModelError::InvalidConfig(
+                "image span cols and rows must be > 0".into(),
+            ));
+        }
+        let n = im
+            .cols
+            .checked_mul(im.rows)
+            .ok_or_else(|| ModelError::InvalidConfig("image span token count overflow".into()))?;
+        let end = im
+            .token_start
+            .checked_add(n)
+            .ok_or_else(|| ModelError::InvalidConfig("image span end overflow".into()))?;
+        if end > prompt_tokens.len() {
+            return Err(ModelError::InvalidConfig(format!(
+                "image span [{}..{end}) exceeds prompt_tokens len {}",
+                im.token_start,
+                prompt_tokens.len()
+            )));
+        }
+        if im.token_start < prev_span_end {
+            return Err(ModelError::InvalidConfig(
+                "overlapping image spans in prefill_qwen4".into(),
+            ));
+        }
+        if im.embeddings_f32.len() != n * cfg.hidden_size {
+            return Err(ModelError::ShapeMismatch(format!(
+                "image span embeddings len {} != {} * {}",
+                im.embeddings_f32.len(),
+                n,
+                cfg.hidden_size
+            )));
+        }
+        prev_span_end = end;
+    }
+
+    if !sorted_images.is_empty() {
+        st.ensure_slot_mrope_capacity(slot_idx, total_end)?;
+        let old_filled = st.slots[slot_idx].mrope_filled_cells;
+        let old_delta = st.slots[slot_idx].rope_delta;
+        let fill_start = old_filled.min(pos_base);
+        let gap_cells = pos_base - fill_start;
+        let total_cells = gap_cells + prompt_tokens.len();
+        let mut pos3 = vec![0i32; total_cells * 3];
+        for c in 0..gap_cells {
+            let p = ((fill_start + c) as i32) + old_delta;
+            pos3[c * 3] = p;
+            pos3[c * 3 + 1] = p;
+            pos3[c * 3 + 2] = p;
+        }
+        let mut delta = old_delta;
         let mut img_idx = 0usize;
         let mut t = 0usize;
         while t < prompt_tokens.len() {
-            while img_idx < images.len()
-                && images[img_idx].token_start + images[img_idx].cols * images[img_idx].rows <= t
-            {
-                img_idx += 1;
-            }
-            if img_idx < images.len() && t >= images[img_idx].token_start {
-                let im = &images[img_idx];
+            if img_idx < sorted_images.len() && t == sorted_images[img_idx].token_start {
+                let im = sorted_images[img_idx];
                 let n = im.cols * im.rows;
                 let p0 = (pos_base + im.token_start) as i32 + delta;
                 for j in 0..n {
-                    if im.token_start + j >= prompt_tokens.len() {
-                        break;
-                    }
-                    let base = (im.token_start + j) * 3;
+                    let base = (gap_cells + im.token_start + j) * 3;
                     pos3[base] = p0;
                     pos3[base + 1] = p0 + (j / im.cols) as i32;
                     pos3[base + 2] = p0 + (j % im.cols) as i32;
                 }
                 delta += (im.cols.max(im.rows) as i32) - (n as i32);
-                t = (im.token_start + n).min(prompt_tokens.len());
+                t += n;
                 img_idx += 1;
             } else {
                 let p = (pos_base + t) as i32 + delta;
-                pos3[t * 3] = p;
-                pos3[t * 3 + 1] = p;
-                pos3[t * 3 + 2] = p;
+                let base = (gap_cells + t) * 3;
+                pos3[base] = p;
+                pos3[base + 1] = p;
+                pos3[base + 2] = p;
                 t += 1;
             }
         }
         st.slots[slot_idx].rope_delta = delta;
+        st.slots[slot_idx].mrope_filled_cells = total_end;
         let mut raw = Vec::with_capacity(pos3.len() * 4);
         for v in pos3 {
             raw.extend_from_slice(&v.to_le_bytes());
         }
+        let slot_mrope = st.slots[slot_idx].mrope_pos3_dev;
         st.rt.copy_htod_async(
-            st.scratch.mrope_pos3_dev + (pos_base * 12) as u64,
+            slot_mrope + 16 + (fill_start * 12) as u64,
             &raw,
             st.rt.compute_stream,
         )?;
-        st.scratch.mrope_pos3_dev
-    } else {
-        0
-    };
+        let hdr_words = [total_end as i32, delta, 0i32, 0i32];
+        let mut hdr_bytes = [0u8; 16];
+        for (i, w) in hdr_words.iter().enumerate() {
+            hdr_bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        st.rt
+            .copy_htod_async(slot_mrope, &hdr_bytes, st.rt.compute_stream)?;
+    }
+    let mrope_ptr = st.slots[slot_idx].mrope_pos3_dev;
 
     let df_tail_start_rel = if let Some(ref df_cfg) = cfg.dflash2 {
         prompt_tokens.len().saturating_sub(df_cfg.window)
@@ -1072,7 +1122,7 @@ pub fn prefill_qwen4_traced<'a>(
             },
         )?;
 
-        for im in images {
+        for im in &sorted_images {
             let im_len = im.cols * im.rows;
             let im_end = im.token_start + im_len;
             let ov0 = c0.max(im.token_start);
@@ -1228,12 +1278,21 @@ pub fn prefill_qwen4_traced<'a>(
 
     let mut logits = vec![0.0f32; cfg.vocab_size];
     let byte_len = cfg.vocab_size * 4;
-    let mut raw = vec![0u8; byte_len];
-    st.rt
-        .copy_dtoh_async(&mut raw, st.scratch.logits_dev, stream)?;
+    unsafe {
+        st.rt.copy_dtoh_raw_async(
+            st.scratch.pinned_logits_buf.as_mut_ptr(),
+            st.scratch.logits_dev,
+            byte_len,
+            stream,
+        )?;
+    }
     st.rt.blocking_sync_compute()?;
-    for (i, ch) in raw.as_chunks::<4>().0.iter().enumerate() {
-        logits[i] = f32::from_le_bytes(*ch);
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            st.scratch.pinned_logits_buf.as_ptr() as *const f32,
+            logits.as_mut_ptr(),
+            cfg.vocab_size,
+        );
     }
     Ok(logits)
 }

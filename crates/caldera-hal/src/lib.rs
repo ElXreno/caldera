@@ -12,8 +12,10 @@ pub use vram_watch::{
 };
 
 use serde::{Deserialize, Serialize};
+use std::ffi::CString;
 use std::fs;
-use std::path::Path;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -77,7 +79,11 @@ pub struct CpuTopology {
 
 impl CpuTopology {
     pub fn host_core(&self) -> usize {
-        self.p_cores.first().copied().unwrap_or(0)
+        self.p_cores
+            .first()
+            .or_else(|| self.e_cores.first())
+            .copied()
+            .unwrap_or_else(|| allowed_cpu_set().first().copied().unwrap_or(0))
     }
 
     pub fn moe_worker_cores(&self) -> Vec<usize> {
@@ -86,15 +92,27 @@ impl CpuTopology {
         } else if !self.p_cores.is_empty() {
             self.p_cores.clone()
         } else {
-            (0..self.total_logical).collect()
+            let allowed = allowed_cpu_set();
+            if !allowed.is_empty() {
+                allowed
+            } else {
+                (0..self.total_logical).collect()
+            }
         }
     }
 
     pub fn grammar_cores(&self) -> Vec<usize> {
         if !self.p_cores.is_empty() {
             self.p_cores.clone()
+        } else if !self.e_cores.is_empty() {
+            self.e_cores.clone()
         } else {
-            vec![0]
+            let allowed = allowed_cpu_set();
+            if let Some(&first) = allowed.first() {
+                vec![first]
+            } else {
+                vec![0]
+            }
         }
     }
 }
@@ -106,9 +124,328 @@ pub struct MemSnapshot {
     pub cached_bytes: u64,
     pub slab_reclaimable_bytes: u64,
     pub slab_unreclaimable_bytes: u64,
+    pub swap_total_bytes: u64,
+    pub swap_free_bytes: u64,
     pub cgroup_memory_max: Option<u64>,
+    pub cgroup_memory_current: Option<u64>,
+    pub psi_some_avg10: Option<f64>,
     pub zfs_arc_size_bytes: Option<u64>,
     pub zfs_arc_data_bytes: Option<u64>,
+}
+
+impl MemSnapshot {
+    pub fn effective_available_bytes(&self) -> u64 {
+        match self.cgroup_memory_max {
+            Some(cg_max) => match self.cgroup_memory_current {
+                Some(cg_cur) => self.mem_available_bytes.min(cg_max.saturating_sub(cg_cur)),
+                None => self.mem_available_bytes.min(cg_max),
+            },
+            None => self.mem_available_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct PsiMemoryStats {
+    pub some_avg10: f64,
+    pub some_avg60: f64,
+    pub some_avg300: f64,
+    pub some_total_us: u64,
+    pub full_avg10: f64,
+    pub full_avg60: f64,
+    pub full_avg300: f64,
+    pub full_total_us: u64,
+}
+
+pub const DEFAULT_PSI_MEMORY_PATH: &str = "/proc/pressure/memory";
+pub const DEFAULT_PSI_TRIGGER_SPEC: &str = "some 30000 1000000";
+
+pub fn parse_psi_memory(raw: &str) -> Option<PsiMemoryStats> {
+    let mut stats = PsiMemoryStats::default();
+    let mut saw_some = false;
+    for line in raw.lines() {
+        let mut it = line.split_whitespace();
+        let Some(kind) = it.next() else {
+            continue;
+        };
+        let is_some = match kind {
+            "some" => {
+                saw_some = true;
+                true
+            }
+            "full" => false,
+            _ => continue,
+        };
+        for tok in it {
+            let Some((k, v)) = tok.split_once('=') else {
+                continue;
+            };
+            match k {
+                "avg10" => {
+                    if let Ok(f) = v.parse::<f64>()
+                        && f.is_finite()
+                        && f >= 0.0
+                    {
+                        if is_some {
+                            stats.some_avg10 = f;
+                        } else {
+                            stats.full_avg10 = f;
+                        }
+                    }
+                }
+                "avg60" => {
+                    if let Ok(f) = v.parse::<f64>()
+                        && f.is_finite()
+                        && f >= 0.0
+                    {
+                        if is_some {
+                            stats.some_avg60 = f;
+                        } else {
+                            stats.full_avg60 = f;
+                        }
+                    }
+                }
+                "avg300" => {
+                    if let Ok(f) = v.parse::<f64>()
+                        && f.is_finite()
+                        && f >= 0.0
+                    {
+                        if is_some {
+                            stats.some_avg300 = f;
+                        } else {
+                            stats.full_avg300 = f;
+                        }
+                    }
+                }
+                "total" => {
+                    if let Ok(u) = v.parse::<u64>() {
+                        if is_some {
+                            stats.some_total_us = u;
+                        } else {
+                            stats.full_total_us = u;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if saw_some { Some(stats) } else { None }
+}
+
+pub fn parse_psi_some_avg10(raw: &str) -> Option<f64> {
+    parse_psi_memory(raw).map(|s| s.some_avg10)
+}
+
+pub fn read_psi_memory() -> Option<PsiMemoryStats> {
+    let raw = fs::read_to_string(DEFAULT_PSI_MEMORY_PATH).ok()?;
+    parse_psi_memory(&raw)
+}
+
+pub fn read_psi_memory_some_avg10() -> Option<f64> {
+    read_psi_memory().map(|s| s.some_avg10)
+}
+
+pub struct PsiMemoryMonitor {
+    trigger_fd: Option<libc::c_int>,
+    wake_read_fd: libc::c_int,
+    wake_write_fd: libc::c_int,
+    pressure_path: PathBuf,
+    fallback_avg10_threshold: f64,
+}
+
+impl PsiMemoryMonitor {
+    pub fn open() -> Self {
+        Self::open_with_path(DEFAULT_PSI_MEMORY_PATH, DEFAULT_PSI_TRIGGER_SPEC, 3.0)
+    }
+
+    pub fn open_with_path(
+        path: impl AsRef<Path>,
+        trigger_spec: &str,
+        fallback_avg10_threshold: f64,
+    ) -> Self {
+        let pressure_path = path.as_ref().to_path_buf();
+        let trigger_fd = Self::try_register_trigger(&pressure_path, trigger_spec);
+        let mut pipe_fds = [-1 as libc::c_int; 2];
+        let rc = unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+        let (wake_read_fd, wake_write_fd) = if rc == 0 {
+            (pipe_fds[0], pipe_fds[1])
+        } else {
+            (-1, -1)
+        };
+        Self {
+            trigger_fd,
+            wake_read_fd,
+            wake_write_fd,
+            pressure_path,
+            fallback_avg10_threshold,
+        }
+    }
+
+    fn try_register_trigger(path: &Path, trigger_spec: &str) -> Option<libc::c_int> {
+        if trigger_spec.is_empty() {
+            return None;
+        }
+        let cstr = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let fd = unsafe {
+            libc::open(
+                cstr.as_ptr(),
+                libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return None;
+        }
+        let spec_bytes = trigger_spec.as_bytes();
+        let written = unsafe {
+            libc::write(
+                fd,
+                spec_bytes.as_ptr() as *const libc::c_void,
+                spec_bytes.len(),
+            )
+        };
+        if written != spec_bytes.len() as isize {
+            unsafe {
+                libc::close(fd);
+            }
+            return None;
+        }
+        Some(fd)
+    }
+
+    pub fn has_kernel_trigger(&self) -> bool {
+        self.trigger_fd.is_some()
+    }
+
+    pub fn read_stats(&self) -> Option<PsiMemoryStats> {
+        let raw = fs::read_to_string(&self.pressure_path).ok()?;
+        parse_psi_memory(&raw)
+    }
+
+    pub fn read_some_avg10(&self) -> Option<f64> {
+        self.read_stats().map(|s| s.some_avg10)
+    }
+
+    pub fn wake(&self) {
+        if self.wake_write_fd >= 0 {
+            let b = [1u8; 1];
+            unsafe {
+                let _ = libc::write(self.wake_write_fd, b.as_ptr() as *const libc::c_void, 1);
+            }
+        }
+    }
+
+    fn drain_wake_pipe(&self) {
+        if self.wake_read_fd >= 0 {
+            let mut buf = [0u8; 64];
+            loop {
+                let n = unsafe {
+                    libc::read(
+                        self.wake_read_fd,
+                        buf.as_mut_ptr() as *mut libc::c_void,
+                        buf.len(),
+                    )
+                };
+                if n <= 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    pub fn poll_triggered(&self, timeout: Duration) -> bool {
+        let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
+        if let Some(tfd) = self.trigger_fd {
+            let mut fds = [
+                libc::pollfd {
+                    fd: tfd,
+                    events: libc::POLLPRI,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.wake_read_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let nfds: libc::nfds_t = if self.wake_read_fd >= 0 { 2 } else { 1 };
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout_ms) };
+            if nfds == 2 && (fds[1].revents & libc::POLLIN) != 0 {
+                self.drain_wake_pipe();
+            }
+            if rc > 0 {
+                if (fds[0].revents & libc::POLLPRI) != 0 {
+                    return true;
+                }
+                if (fds[0].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    return self
+                        .read_some_avg10()
+                        .is_some_and(|v| v >= self.fallback_avg10_threshold);
+                }
+            }
+            return false;
+        }
+
+        if timeout_ms > 0 && self.wake_read_fd >= 0 {
+            let mut pfd = libc::pollfd {
+                fd: self.wake_read_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                self.drain_wake_pipe();
+            }
+        }
+        self.read_some_avg10()
+            .is_some_and(|v| v >= self.fallback_avg10_threshold)
+    }
+}
+
+impl Drop for PsiMemoryMonitor {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(fd) = self.trigger_fd.take()
+                && fd >= 0
+            {
+                libc::close(fd);
+            }
+            if self.wake_write_fd >= 0 {
+                libc::close(self.wake_write_fd);
+            }
+            if self.wake_read_fd >= 0 {
+                libc::close(self.wake_read_fd);
+            }
+        }
+    }
+}
+
+pub fn allowed_cpu_set() -> Vec<usize> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        let rc = libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set);
+        if rc == 0 {
+            for c in 0..(libc::CPU_SETSIZE as usize) {
+                if libc::CPU_ISSET(c, &set) {
+                    out.push(c);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn intersect_cpu_list(cores: &[usize], allowed: &[usize]) -> Vec<usize> {
+    if allowed.is_empty() {
+        return cores.to_vec();
+    }
+    cores
+        .iter()
+        .copied()
+        .filter(|c| allowed.contains(c))
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,11 +457,18 @@ pub struct HardwareCaps {
 
 impl HardwareCaps {
     pub fn detect() -> Self {
-        let p_cores = read_cpu_list("/sys/devices/cpu_core/cpus").unwrap_or_default();
-        let e_cores = read_cpu_list("/sys/devices/cpu_atom/cpus").unwrap_or_default();
-        let total_logical = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1);
+        let allowed = allowed_cpu_set();
+        let raw_p = read_cpu_list("/sys/devices/cpu_core/cpus").unwrap_or_default();
+        let raw_e = read_cpu_list("/sys/devices/cpu_atom/cpus").unwrap_or_default();
+        let p_cores = intersect_cpu_list(&raw_p, &allowed);
+        let e_cores = intersect_cpu_list(&raw_e, &allowed);
+        let total_logical = if !allowed.is_empty() {
+            allowed.len()
+        } else {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+        };
         let umwait_max_time = fs::read_to_string("/sys/devices/system/cpu/umwait_control/max_time")
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok());
@@ -188,6 +532,77 @@ pub fn read_cpu_list(path: impl AsRef<Path>) -> Option<Vec<usize>> {
     Some(out)
 }
 
+pub fn parse_cgroup_v2_rel_path(proc_self_cgroup: &str) -> Option<PathBuf> {
+    for line in proc_self_cgroup.lines() {
+        if let Some(rel) = line.trim().strip_prefix("0::") {
+            let trimmed = rel.trim().trim_start_matches('/');
+            let mut clean = PathBuf::new();
+            for comp in Path::new(trimmed).components() {
+                match comp {
+                    Component::Normal(seg) => clean.push(seg),
+                    Component::CurDir => {}
+                    _ => return None,
+                }
+            }
+            return Some(clean);
+        }
+    }
+    None
+}
+
+pub fn read_cgroup_v2_memory_from(
+    cgroup_root: &Path,
+    proc_self_cgroup: &str,
+) -> (Option<u64>, Option<u64>) {
+    let rel = parse_cgroup_v2_rel_path(proc_self_cgroup).unwrap_or_default();
+    let mut dirs = Vec::new();
+    let mut cur_dir = cgroup_root.to_path_buf();
+    dirs.push(cur_dir.clone());
+    for comp in rel.components() {
+        if let Component::Normal(seg) = comp {
+            cur_dir.push(seg);
+            dirs.push(cur_dir.clone());
+        }
+    }
+
+    let mut min_max: Option<u64> = None;
+    let mut min_max_current: Option<u64> = None;
+    let mut deepest_current: Option<u64> = None;
+
+    for dir in &dirs {
+        let cur_here = fs::read_to_string(dir.join("memory.current"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        if cur_here.is_some() {
+            deepest_current = cur_here;
+        }
+        if let Ok(raw_max) = fs::read_to_string(dir.join("memory.max")) {
+            let trimmed = raw_max.trim();
+            if trimmed != "max"
+                && let Ok(val) = trimmed.parse::<u64>()
+                && min_max.is_none_or(|prev| val <= prev)
+            {
+                min_max = Some(val);
+                if cur_here.is_some() {
+                    min_max_current = cur_here;
+                }
+            }
+        }
+    }
+
+    let effective_current = if min_max.is_some() {
+        min_max_current.or(deepest_current)
+    } else {
+        deepest_current
+    };
+    (min_max, effective_current)
+}
+
+pub fn read_cgroup_v2_memory() -> (Option<u64>, Option<u64>) {
+    let raw = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    read_cgroup_v2_memory_from(Path::new("/sys/fs/cgroup"), &raw)
+}
+
 pub fn read_mem_snapshot() -> MemSnapshot {
     let mut snap = MemSnapshot::default();
     if let Ok(raw) = fs::read_to_string("/proc/meminfo") {
@@ -198,23 +613,23 @@ pub fn read_mem_snapshot() -> MemSnapshot {
             let Ok(kib) = val_str.parse::<u64>() else {
                 continue;
             };
-            let bytes = kib * 1024;
+            let bytes = kib.saturating_mul(1024);
             match key {
                 "MemTotal:" => snap.mem_total_bytes = bytes,
                 "MemAvailable:" => snap.mem_available_bytes = bytes,
                 "Cached:" => snap.cached_bytes = bytes,
                 "SReclaimable:" => snap.slab_reclaimable_bytes = bytes,
                 "SUnreclaim:" => snap.slab_unreclaimable_bytes = bytes,
+                "SwapTotal:" => snap.swap_total_bytes = bytes,
+                "SwapFree:" => snap.swap_free_bytes = bytes,
                 _ => {}
             }
         }
     }
-    if let Ok(raw) = fs::read_to_string("/sys/fs/cgroup/memory.max") {
-        let trimmed = raw.trim();
-        if trimmed != "max" {
-            snap.cgroup_memory_max = trimmed.parse::<u64>().ok();
-        }
-    }
+    let (cg_max, cg_cur) = read_cgroup_v2_memory();
+    snap.cgroup_memory_max = cg_max;
+    snap.cgroup_memory_current = cg_cur;
+    snap.psi_some_avg10 = read_psi_memory_some_avg10();
     if let Ok(raw) = fs::read_to_string("/proc/spl/kstat/zfs/arcstats") {
         for line in raw.lines().skip(2) {
             let mut it = line.split_whitespace();
@@ -294,11 +709,13 @@ pub fn should_enable_thp_now(remaining_needed_bytes: usize) -> bool {
     )
 }
 
-pub fn read_ac_online() -> Option<bool> {
-    let entries = fs::read_dir("/sys/class/power_supply").ok()?;
+pub fn read_ac_online_from_dir(dir: &Path) -> Option<bool> {
+    let entries = fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
         let p = entry.path();
-        let kind = fs::read_to_string(p.join("type")).ok()?;
+        let Ok(kind) = fs::read_to_string(p.join("type")) else {
+            continue;
+        };
         if kind.trim() == "Mains"
             && let Ok(val) = fs::read_to_string(p.join("online"))
         {
@@ -308,9 +725,11 @@ pub fn read_ac_online() -> Option<bool> {
     None
 }
 
+pub fn read_ac_online() -> Option<bool> {
+    read_ac_online_from_dir(Path::new("/sys/class/power_supply"))
+}
+
 pub fn detect_fs_kind(path: impl AsRef<Path>) -> FsKind {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
     let Ok(cstr) = CString::new(path.as_ref().as_os_str().as_bytes()) else {
         return FsKind::Other;
     };
@@ -330,6 +749,11 @@ pub fn detect_fs_kind(path: impl AsRef<Path>) -> FsKind {
 pub fn pin_current_thread(cpus: &[usize]) -> Result<(), HalError> {
     if cpus.is_empty() {
         return Ok(());
+    }
+    for &c in cpus {
+        if c >= libc::CPU_SETSIZE as usize {
+            return Err(HalError::Affinity(libc::EINVAL));
+        }
     }
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
@@ -354,32 +778,52 @@ pub enum RamAction {
     Regrow { target_add_bytes: u64 },
 }
 
+const DEFAULT_REGROW_FREE_BYTES: u64 = 20 * (1 << 30);
+
 pub struct RamBudgetController {
     pub soft_free_bytes: u64,
+    pub regrow_free_bytes: u64,
     pub high_free_bytes: u64,
     pub chunk_bytes: u64,
+    pub shrink_step_bytes: u64,
+    pub sustained_pressure_duration: Duration,
+    pub psi_some_threshold_pct: f64,
+    pub swap_drop_threshold_bps: f64,
+    pub cgroup_high_utilization_ratio: f64,
     pub regrow_hysteresis: Duration,
     pub max_ram_override: Option<u64>,
     pub burst_drop_threshold_bps: f64,
     pub burst_lookahead_secs: f64,
+    pressure_since: Option<Instant>,
     high_since: Option<Instant>,
-    last_sample: Option<(Instant, u64)>,
+    last_sample: Option<(Instant, u64, u64, u64)>,
+    pending_self_regrow_bytes: u64,
     last_rate_bps: f64,
+    last_swap_drop_bps: f64,
 }
 
 impl RamBudgetController {
     pub fn new(max_ram_override: Option<u64>) -> Self {
         Self {
-            soft_free_bytes: 6 * (1 << 30),
-            high_free_bytes: 12 * (1 << 30),
+            soft_free_bytes: 12 * (1 << 30),
+            regrow_free_bytes: DEFAULT_REGROW_FREE_BYTES,
+            high_free_bytes: DEFAULT_REGROW_FREE_BYTES,
             chunk_bytes: 128 * (1 << 20),
+            shrink_step_bytes: 512 * (1 << 20),
+            sustained_pressure_duration: Duration::from_secs(1),
+            psi_some_threshold_pct: 3.0,
+            swap_drop_threshold_bps: 64.0 * 1024.0 * 1024.0,
+            cgroup_high_utilization_ratio: 0.85,
             regrow_hysteresis: Duration::from_secs(12),
             max_ram_override,
             burst_drop_threshold_bps: 256.0 * 1024.0 * 1024.0,
             burst_lookahead_secs: 2.0,
+            pressure_since: None,
             high_since: None,
             last_sample: None,
+            pending_self_regrow_bytes: 0,
             last_rate_bps: 0.0,
+            last_swap_drop_bps: 0.0,
         }
     }
 
@@ -387,18 +831,24 @@ impl RamBudgetController {
         self.last_rate_bps
     }
 
+    pub fn swap_drop_rate_bps(&self) -> f64 {
+        self.last_swap_drop_bps
+    }
+
     pub fn initial_budget_bytes(&self, snap: &MemSnapshot, cold_weights_bytes: u64) -> u64 {
-        let host_cap = snap
-            .cgroup_memory_max
-            .map(|c| c.min(snap.mem_total_bytes))
-            .unwrap_or(snap.mem_total_bytes);
+        let host_cap = match snap.cgroup_memory_max {
+            Some(c) if snap.mem_total_bytes > 0 => c.min(snap.mem_total_bytes),
+            Some(c) => c,
+            None => snap.mem_total_bytes,
+        };
         let reserve = (8u64 << 30).max(host_cap / 10);
         let mut safe_cap = host_cap.saturating_sub(reserve);
         if let Some(ov) = self.max_ram_override {
             safe_cap = safe_cap.min(ov);
         }
         let raw = cold_weights_bytes.min(safe_cap);
-        (raw / self.chunk_bytes) * self.chunk_bytes
+        let step_unit = self.chunk_bytes.max(1);
+        (raw / step_unit) * step_unit
     }
 
     pub fn evaluate(
@@ -408,55 +858,93 @@ impl RamBudgetController {
         desired_pool_bytes: u64,
         now: Instant,
     ) -> RamAction {
-        let avail = snap.mem_available_bytes;
-        if let Some((prev_t, prev_avail)) = self.last_sample
+        let avail = snap.effective_available_bytes();
+        let mut swap_drop_bps = 0.0f64;
+
+        if let Some((prev_t, prev_avail, prev_swap_free, prev_pool)) = self.last_sample
             && now > prev_t
         {
             let dt = now.duration_since(prev_t).as_secs_f64();
             if dt > 0.0 {
-                self.last_rate_bps = (avail as f64 - prev_avail as f64) / dt;
-            }
-        }
-        self.last_sample = Some((now, avail));
-
-        if avail < self.soft_free_bytes {
-            self.high_since = None;
-            let deficit = self.soft_free_bytes - avail + self.chunk_bytes;
-            let aligned = deficit.div_ceil(self.chunk_bytes) * self.chunk_bytes;
-            let release = aligned.min(current_pool_bytes);
-            if release > 0 {
-                return RamAction::Shrink {
-                    target_release_bytes: release,
+                let pool_growth = current_pool_bytes.saturating_sub(prev_pool);
+                let self_regrow = pool_growth.max(self.pending_self_regrow_bytes);
+                let raw_delta = avail as f64 - prev_avail as f64;
+                let adjusted_delta = if raw_delta < 0.0 && self_regrow > 0 {
+                    (raw_delta + self_regrow as f64).min(0.0)
+                } else {
+                    raw_delta
                 };
-            }
-            return RamAction::Hold;
-        }
+                self.last_rate_bps = adjusted_delta / dt;
 
-        if self.last_rate_bps <= -self.burst_drop_threshold_bps && self.burst_lookahead_secs > 0.0 {
-            let drop_bps = -self.last_rate_bps;
-            let drop_bytes = (drop_bps * self.burst_lookahead_secs).min(u64::MAX as f64) as u64;
-            let projected = avail.saturating_sub(drop_bytes);
-            if projected < self.soft_free_bytes {
-                self.high_since = None;
-                let deficit = self.soft_free_bytes - projected + self.chunk_bytes;
-                let aligned = deficit.div_ceil(self.chunk_bytes) * self.chunk_bytes;
-                let release = aligned.min(current_pool_bytes);
+                if prev_swap_free > snap.swap_free_bytes {
+                    swap_drop_bps = (prev_swap_free - snap.swap_free_bytes) as f64 / dt;
+                }
+            }
+        }
+        self.pending_self_regrow_bytes = 0;
+        self.last_swap_drop_bps = swap_drop_bps;
+        self.last_sample = Some((now, avail, snap.swap_free_bytes, current_pool_bytes));
+
+        let low_avail = avail < self.soft_free_bytes;
+        let burst_low = self.last_rate_bps <= -self.burst_drop_threshold_bps
+            && self.burst_lookahead_secs > 0.0
+            && {
+                let drop_bps = -self.last_rate_bps;
+                let drop_bytes = (drop_bps * self.burst_lookahead_secs).min(u64::MAX as f64) as u64;
+                avail.saturating_sub(drop_bytes) < self.soft_free_bytes
+            };
+        let psi_high = snap
+            .psi_some_avg10
+            .is_some_and(|psi| psi >= self.psi_some_threshold_pct);
+        let swap_dropping = swap_drop_bps > self.swap_drop_threshold_bps;
+        let cgroup_high = match (snap.cgroup_memory_max, snap.cgroup_memory_current) {
+            (Some(cg_max), Some(cg_cur)) if cg_max > 0 => {
+                (cg_cur as f64) > (cg_max as f64) * self.cgroup_high_utilization_ratio
+            }
+            _ => false,
+        };
+
+        let immediate_pressure = psi_high || swap_dropping || cgroup_high;
+        let under_pressure = low_avail || burst_low || immediate_pressure;
+
+        if under_pressure {
+            self.high_since = None;
+            let since = *self.pressure_since.get_or_insert(now);
+            let sustained =
+                now.saturating_duration_since(since) >= self.sustained_pressure_duration;
+            if sustained || immediate_pressure {
+                let unit = self.chunk_bytes.max(1);
+                let step = self.shrink_step_bytes.max(unit).div_ceil(unit) * unit;
+                let release = step.min(current_pool_bytes);
                 if release > 0 {
                     return RamAction::Shrink {
                         target_release_bytes: release,
                     };
                 }
             }
+            return RamAction::Hold;
         }
 
-        if avail >= self.high_free_bytes && current_pool_bytes < desired_pool_bytes {
+        self.pressure_since = None;
+
+        let regrow_thresh = if self.regrow_free_bytes != DEFAULT_REGROW_FREE_BYTES {
+            self.regrow_free_bytes
+        } else {
+            self.high_free_bytes
+        };
+
+        if avail >= regrow_thresh && current_pool_bytes < desired_pool_bytes {
             let since = *self.high_since.get_or_insert(now);
-            if now.duration_since(since) >= self.regrow_hysteresis {
-                let headroom = avail - self.high_free_bytes;
-                let can_add = (headroom / self.chunk_bytes) * self.chunk_bytes;
+            if now.saturating_duration_since(since) >= self.regrow_hysteresis {
+                let unit = self.chunk_bytes.max(1);
+                let max_step = self.shrink_step_bytes.max(4 * unit);
+                let headroom = avail - regrow_thresh;
+                let can_add = (headroom / unit) * unit;
                 let need = desired_pool_bytes - current_pool_bytes;
-                let add = can_add.min(need).min(4 * self.chunk_bytes);
+                let add = can_add.min(need).min(max_step);
                 if add > 0 {
+                    self.high_since = None;
+                    self.pending_self_regrow_bytes = add;
                     return RamAction::Regrow {
                         target_add_bytes: add,
                     };
@@ -875,6 +1363,9 @@ mod tests {
     #[test]
     fn ram_budget_shrink_and_regrow_hysteresis() {
         let mut ctrl = RamBudgetController::new(None);
+        assert_eq!(ctrl.soft_free_bytes, 12 << 30);
+        assert_eq!(ctrl.regrow_free_bytes, 20 << 30);
+
         let mut snap = MemSnapshot {
             mem_total_bytes: 93 << 30,
             mem_available_bytes: 80 << 30,
@@ -883,26 +1374,45 @@ mod tests {
         let init = ctrl.initial_budget_bytes(&snap, 46 << 30);
         assert_eq!(init, 46 << 30);
 
-        snap.mem_available_bytes = 4 << 30;
+        snap.mem_available_bytes = 8 << 30;
         let t0 = Instant::now();
-        match ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0) {
-            RamAction::Shrink {
-                target_release_bytes,
-            } => {
-                assert!(target_release_bytes >= (2 << 30));
-            }
-            other => panic!("expected shrink, got {:?}", other),
-        }
-
-        snap.mem_available_bytes = 20 << 30;
         assert_eq!(
-            ctrl.evaluate(&snap, 32 << 30, 46 << 30, t0 + Duration::from_secs(1)),
+            ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0),
             RamAction::Hold
         );
-        match ctrl.evaluate(&snap, 32 << 30, 46 << 30, t0 + Duration::from_secs(15)) {
-            RamAction::Regrow { target_add_bytes } => assert!(target_add_bytes > 0),
-            other => panic!("expected regrow, got {:?}", other),
-        }
+        assert_eq!(
+            ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0 + Duration::from_millis(400)),
+            RamAction::Hold
+        );
+        assert_eq!(
+            ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0 + Duration::from_secs(1)),
+            RamAction::Shrink {
+                target_release_bytes: 512 << 20
+            }
+        );
+
+        snap.mem_available_bytes = 24 << 30;
+        assert_eq!(
+            ctrl.evaluate(&snap, 32 << 30, 46 << 30, t0 + Duration::from_secs(2)),
+            RamAction::Hold
+        );
+        assert_eq!(
+            ctrl.evaluate(&snap, 32 << 30, 46 << 30, t0 + Duration::from_secs(14)),
+            RamAction::Regrow {
+                target_add_bytes: 512 << 20
+            }
+        );
+        snap.mem_available_bytes -= 512 << 20;
+        assert_eq!(
+            ctrl.evaluate(
+                &snap,
+                (32 << 30) + (512 << 20),
+                46 << 30,
+                t0 + Duration::from_millis(14_100)
+            ),
+            RamAction::Hold
+        );
+        assert_eq!(ctrl.mem_avail_rate_bps(), 0.0);
     }
 
     #[test]
@@ -911,7 +1421,7 @@ mod tests {
         let t0 = Instant::now();
         let mut snap = MemSnapshot {
             mem_total_bytes: 93 << 30,
-            mem_available_bytes: 12 << 30,
+            mem_available_bytes: 19 << 30,
             ..Default::default()
         };
         assert_eq!(
@@ -919,27 +1429,168 @@ mod tests {
             RamAction::Hold
         );
 
-        snap.mem_available_bytes = 8 << 30;
-        match ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0 + Duration::from_secs(1)) {
+        snap.mem_available_bytes = 16 << 30;
+        assert_eq!(
+            ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0 + Duration::from_millis(500)),
+            RamAction::Hold
+        );
+        assert!(ctrl.mem_avail_rate_bps() < -(3.0 * (1u64 << 30) as f64));
+
+        snap.mem_available_bytes = 13 << 30;
+        assert_eq!(
+            ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0 + Duration::from_millis(1500)),
             RamAction::Shrink {
-                target_release_bytes,
-            } => {
-                assert!(target_release_bytes >= (2 << 30));
-                assert!(ctrl.mem_avail_rate_bps() < -(3.0 * (1u64 << 30) as f64));
+                target_release_bytes: 512 << 20
             }
-            other => panic!("expected early burst shrink, got {:?}", other),
-        }
+        );
+
+        let mut transient_ctrl = RamBudgetController::new(None);
+        snap.mem_available_bytes = 19 << 30;
+        assert_eq!(
+            transient_ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0),
+            RamAction::Hold
+        );
+        snap.mem_available_bytes = 13 << 30;
+        assert_eq!(
+            transient_ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0 + Duration::from_millis(300)),
+            RamAction::Hold
+        );
+        assert_eq!(
+            transient_ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0 + Duration::from_millis(1500)),
+            RamAction::Hold
+        );
 
         let mut slow_ctrl = RamBudgetController::new(None);
-        snap.mem_available_bytes = 12 << 30;
+        snap.mem_available_bytes = 19 << 30;
         assert_eq!(
             slow_ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0),
             RamAction::Hold
         );
-        snap.mem_available_bytes = 8 << 30;
+        snap.mem_available_bytes = 13 << 30;
         assert_eq!(
             slow_ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0 + Duration::from_secs(60)),
             RamAction::Hold
+        );
+    }
+
+    #[test]
+    fn ram_budget_psi_swap_cgroup_and_cpuset_ac_checks() {
+        let allowed = allowed_cpu_set();
+        assert!(!allowed.is_empty());
+        let caps = HardwareCaps::detect();
+        for c in &caps.cpu.p_cores {
+            assert!(allowed.contains(c));
+        }
+        for c in &caps.cpu.e_cores {
+            assert!(allowed.contains(c));
+        }
+        assert!(allowed.contains(&caps.cpu.host_core()));
+        for c in caps.cpu.moe_worker_cores() {
+            assert!(allowed.contains(&c));
+        }
+        assert!(matches!(
+            pin_current_thread(&[libc::CPU_SETSIZE as usize]),
+            Err(HalError::Affinity(libc::EINVAL))
+        ));
+        assert_eq!(
+            intersect_cpu_list(&[0, 1, 2, 3, 16, 17], &[2, 3, 17]),
+            vec![2, 3, 17]
+        );
+
+        let ps_dir = std::env::temp_dir().join(format!("caldera_ps_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ps_dir);
+        fs::create_dir_all(ps_dir.join("00_broken")).unwrap();
+        fs::create_dir_all(ps_dir.join("99_mains")).unwrap();
+        fs::write(ps_dir.join("99_mains").join("type"), "Mains\n").unwrap();
+        fs::write(ps_dir.join("99_mains").join("online"), "1\n").unwrap();
+        assert_eq!(read_ac_online_from_dir(&ps_dir), Some(true));
+        let _ = fs::remove_dir_all(&ps_dir);
+
+        let cg_root =
+            std::env::temp_dir().join(format!("caldera_cgroup_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&cg_root);
+        let slice_dir = cg_root.join("system.slice");
+        let svc_dir = slice_dir.join("caldera.service");
+        fs::create_dir_all(&svc_dir).unwrap();
+        fs::write(slice_dir.join("memory.max"), format!("{}\n", 64u64 << 30)).unwrap();
+        fs::write(
+            slice_dir.join("memory.current"),
+            format!("{}\n", 56u64 << 30),
+        )
+        .unwrap();
+        fs::write(svc_dir.join("memory.max"), "max\n").unwrap();
+        fs::write(svc_dir.join("memory.current"), format!("{}\n", 20u64 << 30)).unwrap();
+        let (cg_max, cg_cur) =
+            read_cgroup_v2_memory_from(&cg_root, "0::/system.slice/caldera.service\n");
+        assert_eq!(cg_max, Some(64u64 << 30));
+        assert_eq!(cg_cur, Some(56u64 << 30));
+        let _ = fs::remove_dir_all(&cg_root);
+
+        let psi_sample = "some avg10=4.25 avg60=1.50 avg300=0.20 total=987654\nfull avg10=0.50 avg60=0.10 avg300=0.00 total=12345\n";
+        let psi_parsed = parse_psi_memory(psi_sample).unwrap();
+        assert!((psi_parsed.some_avg10 - 4.25).abs() < 1e-6);
+        assert_eq!(psi_parsed.some_total_us, 987_654);
+
+        let psi_file =
+            std::env::temp_dir().join(format!("caldera_psi_mock_{}", std::process::id()));
+        fs::write(&psi_file, psi_sample).unwrap();
+        let mon = PsiMemoryMonitor::open_with_path(&psi_file, "", 3.0);
+        assert!(!mon.has_kernel_trigger());
+        assert!(mon.poll_triggered(Duration::from_millis(1)));
+        let _ = fs::remove_file(&psi_file);
+
+        let t0 = Instant::now();
+        let mut psi_ctrl = RamBudgetController::new(None);
+        let psi_snap = MemSnapshot {
+            mem_total_bytes: 93 << 30,
+            mem_available_bytes: 18 << 30,
+            psi_some_avg10: Some(3.5),
+            ..Default::default()
+        };
+        assert_eq!(
+            psi_ctrl.evaluate(&psi_snap, 40 << 30, 46 << 30, t0),
+            RamAction::Shrink {
+                target_release_bytes: 512 << 20
+            }
+        );
+
+        let mut swap_ctrl = RamBudgetController::new(None);
+        let s0 = MemSnapshot {
+            mem_total_bytes: 93 << 30,
+            mem_available_bytes: 18 << 30,
+            swap_total_bytes: 32 << 30,
+            swap_free_bytes: 28 << 30,
+            ..Default::default()
+        };
+        assert_eq!(
+            swap_ctrl.evaluate(&s0, 40 << 30, 46 << 30, t0),
+            RamAction::Hold
+        );
+        let s1 = MemSnapshot {
+            swap_free_bytes: (28 << 30) - (128 << 20),
+            ..s0
+        };
+        assert_eq!(
+            swap_ctrl.evaluate(&s1, 40 << 30, 46 << 30, t0 + Duration::from_secs(1)),
+            RamAction::Shrink {
+                target_release_bytes: 512 << 20
+            }
+        );
+
+        let mut cg_ctrl = RamBudgetController::new(None);
+        let cg_snap = MemSnapshot {
+            mem_total_bytes: 93 << 30,
+            mem_available_bytes: 50 << 30,
+            cgroup_memory_max: Some(60 << 30),
+            cgroup_memory_current: Some(52 << 30),
+            ..Default::default()
+        };
+        assert_eq!(cg_snap.effective_available_bytes(), 8 << 30);
+        assert_eq!(
+            cg_ctrl.evaluate(&cg_snap, 40 << 30, 46 << 30, t0),
+            RamAction::Shrink {
+                target_release_bytes: 512 << 20
+            }
         );
     }
 

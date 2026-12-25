@@ -66,7 +66,8 @@ impl<'a> MuseGlimmerModel<'a> {
         stream: CuStream,
         segs: &[SegPassDesc],
         total_rows: usize,
-        num_banned: u32,
+        num_banned0: u32,
+        num_banned1: u32,
         use_far_kv: bool,
     ) -> Result<(), CudaError> {
         let e = self.cfg.hidden_size;
@@ -302,6 +303,8 @@ impl<'a> MuseGlimmerModel<'a> {
                             self.scratch.stage_v,
                             self.scratch.stage_cap_bytes,
                             &spans,
+                            self.gl_kernels.farkv_copy_done,
+                            self.gl_kernels.farkv_stage_free,
                         )?;
                     } else {
                         self.gl_kernels.tree.launch_tree_decode_attn(
@@ -588,11 +591,17 @@ impl<'a> MuseGlimmerModel<'a> {
             },
         )?;
 
-        self.gl_kernels.launch_greedy_rows(
+        let seg0_rows = segs
+            .first()
+            .map(|s| s.seg_rows as u32)
+            .unwrap_or(total_rows as u32);
+        self.gl_kernels.launch_greedy_rows_per_seg(
             stream,
             self.scratch.d_hraw,
             self.scratch.d_banned,
-            num_banned,
+            num_banned0,
+            num_banned1,
+            seg0_rows,
             self.scratch.d_greedy_part_max,
             self.scratch.d_greedy_part_sum,
             self.scratch.d_greedy_part_id,
@@ -612,7 +621,7 @@ impl<'a> MuseGlimmerModel<'a> {
         slot: usize,
         start_pos: usize,
         tail_toks: &[u32],
-        num_banned: usize,
+        slot_banned: &[u32],
         saved_total_rows: usize,
         head_src_row_off: usize,
         head_rows: usize,
@@ -626,6 +635,8 @@ impl<'a> MuseGlimmerModel<'a> {
         let st = self.rt.compute_stream;
         let save_ptr = self.scratch.d_ffn_up;
         let save_bytes = saved_total_rows * e * 4;
+        let tail_bytes = tail_len * e * 4;
+        let pos_save_ptr = save_ptr + (save_bytes + tail_bytes) as u64;
         if save_bytes > 0 && self.dflash.is_some() {
             unsafe {
                 check_cu((self.rt.api.cu_memcpy_dtod_async)(
@@ -636,27 +647,50 @@ impl<'a> MuseGlimmerModel<'a> {
                 ))?;
             }
         }
+        if saved_total_rows > 0 {
+            unsafe {
+                check_cu((self.rt.api.cu_memcpy_dtod_async)(
+                    pos_save_ptr,
+                    self.scratch.d_positions,
+                    saved_total_rows * 4,
+                    st,
+                ))?;
+            }
+        }
+        let num_banned = slot_banned.len().min(16);
+        let io_off = saved_total_rows;
         {
             let io = self.scratch.io_page_mut();
             for (i, &t) in tail_toks.iter().enumerate() {
-                io.tokens[i] = t;
-                io.positions[i] = (start_pos + i) as u32;
+                io.tokens[io_off + i] = t;
+                io.positions[io_off + i] = (start_pos + i) as u32;
+            }
+            for (bi, &bt) in slot_banned.iter().take(num_banned).enumerate() {
+                io.banned[bi] = bt;
             }
         }
         unsafe {
             let io_ptr: *const GlimmerHostIoPage = self.scratch.io_page();
             self.rt.copy_htod_async_raw(
                 self.scratch.d_tokens,
-                (&(*io_ptr).tokens[0]) as *const u32 as *const c_void,
+                (&(*io_ptr).tokens[io_off]) as *const u32 as *const c_void,
                 tail_len * 4,
                 st,
             )?;
             self.rt.copy_htod_async_raw(
                 self.scratch.d_positions,
-                (&(*io_ptr).positions[0]) as *const u32 as *const c_void,
+                (&(*io_ptr).positions[io_off]) as *const u32 as *const c_void,
                 tail_len * 4,
                 st,
             )?;
+            if num_banned > 0 {
+                self.rt.copy_htod_async_raw(
+                    self.scratch.d_banned,
+                    (&(*io_ptr).banned[0]) as *const u32 as *const c_void,
+                    num_banned * 4,
+                    st,
+                )?;
+            }
         }
         let near_base = self.seqs[slot].global_near_base_pos;
         let has_far = !self.seqs[slot].far_chunks.is_empty();
@@ -668,10 +702,20 @@ impl<'a> MuseGlimmerModel<'a> {
             is_tree: false,
             seg_idx: 0,
         }];
-        self.record_target_decode_pass(st, &desc, tail_len, num_banned as u32, has_far)?;
+        self.seqs[slot].swa_max_written = self.seqs[slot].swa_max_written.max(start_pos + tail_len);
+        self.record_target_decode_pass(st, &desc, tail_len, num_banned as u32, 0, has_far)?;
 
+        if saved_total_rows > 0 {
+            unsafe {
+                check_cu((self.rt.api.cu_memcpy_dtod_async)(
+                    self.scratch.d_positions,
+                    pos_save_ptr,
+                    saved_total_rows * 4,
+                    st,
+                ))?;
+            }
+        }
         if self.dflash.is_some() {
-            let tail_bytes = tail_len * e * 4;
             let head_bytes = head_rows * e * 4;
             let tail_stage = save_ptr + save_bytes as u64;
             unsafe {
@@ -736,6 +780,56 @@ impl<'a> MuseGlimmerModel<'a> {
         want_full_logits: bool,
         auto_commit_all: bool,
     ) -> Result<Vec<DecodeSegmentResult>, ModelError> {
+        self.forward_decode_segments_per_slot(
+            segments,
+            [banned_tokens, banned_tokens],
+            want_full_logits,
+            auto_commit_all,
+        )
+    }
+
+    pub fn forward_decode_segments_per_slot(
+        &mut self,
+        segments: &[(usize, &[u32])],
+        banned_per_slot: [&[u32]; GLIMMER_MAX_BATCH],
+        want_full_logits: bool,
+        auto_commit_all: bool,
+    ) -> Result<Vec<DecodeSegmentResult>, ModelError> {
+        self.forward_decode_segments_per_slot_inner(
+            segments,
+            banned_per_slot,
+            want_full_logits,
+            auto_commit_all,
+            want_full_logits,
+        )
+    }
+
+    pub fn forward_decode_single_pinned_logits(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+    ) -> Result<&mut [f32], ModelError> {
+        let _ = self.forward_decode_segments_per_slot_inner(
+            &[(slot, tokens)],
+            [&[], &[]],
+            true,
+            false,
+            false,
+        )?;
+        let len = tokens.len() * self.cfg.vocab_size;
+        Ok(unsafe {
+            std::slice::from_raw_parts_mut(self.scratch.host_logits.as_mut_ptr() as *mut f32, len)
+        })
+    }
+
+    fn forward_decode_segments_per_slot_inner(
+        &mut self,
+        segments: &[(usize, &[u32])],
+        banned_per_slot: [&[u32]; GLIMMER_MAX_BATCH],
+        want_full_logits: bool,
+        auto_commit_all: bool,
+        copy_logits_to_vec: bool,
+    ) -> Result<Vec<DecodeSegmentResult>, ModelError> {
         if segments.is_empty() || segments.len() > GLIMMER_MAX_BATCH {
             return Err(ModelError::InvalidConfig(
                 "forward_decode_segments expects 1 or 2 segments".to_string(),
@@ -765,10 +859,10 @@ impl<'a> MuseGlimmerModel<'a> {
         let t0 = Instant::now();
         self.rt.bind_current_thread()?;
 
-        let num_banned = banned_tokens.len().min(16);
-        let banned_slice = &banned_tokens[..num_banned];
-        let can_use_lookahead = !want_full_logits && banned_tokens.len() <= 16;
-        let can_spec = !auto_commit_all && can_use_lookahead;
+        let slot_banned = [
+            &banned_per_slot[0][..banned_per_slot[0].len().min(16)],
+            &banned_per_slot[1][..banned_per_slot[1].len().min(16)],
+        ];
         let max_tree_rows_per_seg = if segments.len() == 1 {
             GLIMMER_MAX_VERIFY_ROWS
         } else {
@@ -779,6 +873,9 @@ impl<'a> MuseGlimmerModel<'a> {
         for &(slot, toks) in segments.iter() {
             self.seqs[slot].pending_commit = None;
             let seq_len = self.seqs[slot].seq_len;
+            let banned_slice = slot_banned[slot];
+            let can_use_lookahead = !want_full_logits && banned_per_slot[slot].len() <= 16;
+            let can_spec = !auto_commit_all && can_use_lookahead;
             let mut chosen: Option<SegPlan> = None;
 
             if can_use_lookahead {
@@ -897,6 +994,10 @@ impl<'a> MuseGlimmerModel<'a> {
                         let pos0 = self.seqs[*slot].seq_len;
                         let near_base = self.seqs[*slot].global_near_base_pos;
                         self.seqs[*slot].last_linear_row_off = total_rows;
+                        self.seqs[*slot].last_linear_tokens.clear();
+                        self.seqs[*slot].last_linear_tokens.extend_from_slice(toks);
+                        self.seqs[*slot].swa_max_written =
+                            self.seqs[*slot].swa_max_written.max(pos0 + *rows);
                         if !self.seqs[*slot].far_chunks.is_empty() {
                             has_far_kv = true;
                         }
@@ -925,6 +1026,8 @@ impl<'a> MuseGlimmerModel<'a> {
                     } => {
                         let w0 = tree.base_pos;
                         let near_base = self.seqs[*slot].global_near_base_pos;
+                        self.seqs[*slot].swa_max_written =
+                            self.seqs[*slot].swa_max_written.max(w0 + *n_ver);
                         if !self.seqs[*slot].far_chunks.is_empty() {
                             has_far_kv = true;
                         }
@@ -954,13 +1057,30 @@ impl<'a> MuseGlimmerModel<'a> {
                     }
                 }
             }
+        }
+        let nb0 = seg_descs
+            .first()
+            .map(|d| slot_banned[d.slot].len())
+            .unwrap_or(0);
+        let nb1 = seg_descs
+            .get(1)
+            .map(|d| slot_banned[d.slot].len())
+            .unwrap_or(0);
+        {
             let io = self.scratch.io_page_mut();
-            for (bi, &bt) in banned_slice.iter().enumerate() {
-                io.banned[bi] = bt;
+            if let Some(d0) = seg_descs.first() {
+                for (bi, &bt) in slot_banned[d0.slot].iter().enumerate() {
+                    io.banned[bi] = bt;
+                }
+            }
+            if let Some(d1) = seg_descs.get(1) {
+                for (bi, &bt) in slot_banned[d1.slot].iter().enumerate() {
+                    io.banned[16 + bi] = bt;
+                }
             }
         }
 
-        let mut all_logits = None;
+        let mut have_pinned_logits = false;
         if total_rows > 0 {
             unsafe {
                 let io_ptr: *const GlimmerHostIoPage = self.scratch.io_page();
@@ -976,11 +1096,12 @@ impl<'a> MuseGlimmerModel<'a> {
                     total_rows * 4,
                     st,
                 )?;
-                if num_banned > 0 {
+                if nb0 > 0 || nb1 > 0 {
+                    let ban_copy_words = if nb1 > 0 { 16 + nb1 } else { nb0 };
                     self.rt.copy_htod_async_raw(
                         self.scratch.d_banned,
                         (&(*io_ptr).banned[0]) as *const u32 as *const c_void,
-                        num_banned * 4,
+                        ban_copy_words * 4,
                         st,
                     )?;
                 }
@@ -1028,7 +1149,8 @@ impl<'a> MuseGlimmerModel<'a> {
                     rows1: r1,
                     bucket1: b1,
                     abl_active: self.abl4_active,
-                    num_banned: num_banned as u8,
+                    num_banned0: nb0 as u8,
+                    num_banned1: nb1 as u8,
                     tree_flags,
                 };
                 let is_canonical = seg_descs.iter().all(|d| {
@@ -1037,17 +1159,13 @@ impl<'a> MuseGlimmerModel<'a> {
                             || d.seg_rows == 12
                             || d.seg_rows == 16
                             || d.seg_rows == 24))
-                        || (!d.is_tree && d.seg_rows == 1)
+                        || (!d.is_tree && (d.seg_rows == 1 || d.seg_rows == 8 || d.seg_rows == 16))
                 });
                 if let Some(graph) = self.decode_graphs.get(&key) {
                     graph.launch(st)?;
                 } else if !is_canonical && self.seen_decode_keys.insert(key) {
                     self.record_target_decode_pass(
-                        st,
-                        &seg_descs,
-                        total_rows,
-                        num_banned as u32,
-                        false,
+                        st, &seg_descs, total_rows, nb0 as u32, nb1 as u32, false,
                     )?;
                 } else {
                     let graph = CapturedGraph::capture(
@@ -1056,11 +1174,7 @@ impl<'a> MuseGlimmerModel<'a> {
                         CU_STREAM_CAPTURE_MODE_RELAXED,
                         |cap_st| {
                             self.record_target_decode_pass(
-                                cap_st,
-                                &seg_descs,
-                                total_rows,
-                                num_banned as u32,
-                                false,
+                                cap_st, &seg_descs, total_rows, nb0 as u32, nb1 as u32, false,
                             )
                         },
                     )?;
@@ -1069,28 +1183,26 @@ impl<'a> MuseGlimmerModel<'a> {
                 }
             } else {
                 self.record_target_decode_pass(
-                    st,
-                    &seg_descs,
-                    total_rows,
-                    num_banned as u32,
-                    has_far_kv,
+                    st, &seg_descs, total_rows, nb0 as u32, nb1 as u32, has_far_kv,
                 )?;
             }
 
-            unsafe {
-                let io_mut: *mut GlimmerHostIoPage = self.scratch.io_page_mut();
-                self.rt.copy_dtoh_async_raw(
-                    (&mut (*io_mut).greedy_ids[0]) as *mut u32 as *mut c_void,
-                    self.scratch.d_greedy_ids,
-                    total_rows * 4,
-                    st,
-                )?;
-                self.rt.copy_dtoh_async_raw(
-                    (&mut (*io_mut).greedy_pmax[0]) as *mut f32 as *mut c_void,
-                    self.scratch.d_greedy_pmax,
-                    total_rows * 4,
-                    st,
-                )?;
+            if !(want_full_logits && !copy_logits_to_vec) {
+                unsafe {
+                    let io_mut: *mut GlimmerHostIoPage = self.scratch.io_page_mut();
+                    self.rt.copy_dtoh_async_raw(
+                        (&mut (*io_mut).greedy_ids[0]) as *mut u32 as *mut c_void,
+                        self.scratch.d_greedy_ids,
+                        total_rows * 4,
+                        st,
+                    )?;
+                    self.rt.copy_dtoh_async_raw(
+                        (&mut (*io_mut).greedy_pmax[0]) as *mut f32 as *mut c_void,
+                        self.scratch.d_greedy_pmax,
+                        total_rows * 4,
+                        st,
+                    )?;
+                }
             }
 
             if want_full_logits {
@@ -1105,14 +1217,14 @@ impl<'a> MuseGlimmerModel<'a> {
                     self.cfg.logit_multiplier,
                     self.cfg.final_logit_softcapping,
                 )?;
-                let mut host_logits = vec![0.0f32; total_rows * vs];
+                let copy_bytes = total_rows * vs * 4;
                 self.rt.copy_dtoh_async_raw(
-                    host_logits.as_mut_ptr() as *mut c_void,
+                    self.scratch.host_logits.as_mut_ptr() as *mut c_void,
                     self.scratch.d_logits,
-                    host_logits.len() * 4,
+                    copy_bytes,
                     st,
                 )?;
-                all_logits = Some(host_logits);
+                have_pinned_logits = true;
             }
 
             self.rt.blocking_sync_compute()?;
@@ -1141,9 +1253,17 @@ impl<'a> MuseGlimmerModel<'a> {
                         .iter()
                         .map(|&(_, p)| p)
                         .collect();
-                    let seg_logits = all_logits
-                        .as_ref()
-                        .map(|v| v[row_off * vs..(row_off + rows) * vs].to_vec());
+                    let seg_logits = if have_pinned_logits && copy_logits_to_vec {
+                        let base_f32 = unsafe {
+                            std::slice::from_raw_parts(
+                                self.scratch.host_logits.as_ptr() as *const f32,
+                                total_rows * vs,
+                            )
+                        };
+                        Some(base_f32[row_off * vs..(row_off + rows) * vs].to_vec())
+                    } else {
+                        None
+                    };
                     results.push(DecodeSegmentResult {
                         greedy_tokens: g_ids,
                         greedy_pmax: g_pmax,
@@ -1191,6 +1311,7 @@ impl<'a> MuseGlimmerModel<'a> {
                     rem_toks,
                     banned_snap,
                 } => {
+                    let banned_slice = slot_banned[slot];
                     let node_picks = &gpu_greedy[row_off..row_off + n_ver];
                     let valid_ver = tree.valid_nodes.min(n_ver).max(1);
                     let mut path: Vec<u8> = Vec::with_capacity(16);
@@ -1267,7 +1388,7 @@ impl<'a> MuseGlimmerModel<'a> {
                             slot,
                             w0 + head_rows,
                             tail_slice,
-                            num_banned,
+                            banned_slice,
                             extra_dacc_cursor,
                             row_off,
                             head_rows,
@@ -1438,21 +1559,26 @@ impl<'a> MuseGlimmerModel<'a> {
 
         let _ = row_offset_in_pass;
         let eff_row_off = self.seqs[slot].last_linear_row_off;
-        if self.seqs[slot].token_history.len() == pos0
-            && eff_row_off + kept_rows <= crate::muse_glimmer::GLIMMER_PREFILL_CHUNK
-        {
-            let io_toks =
-                self.scratch.io_page().tokens[eff_row_off..eff_row_off + kept_rows].to_vec();
-            self.seqs[slot].token_history.extend_from_slice(&io_toks);
+        if self.seqs[slot].token_history.len() == pos0 {
+            if self.seqs[slot].last_linear_tokens.len() >= kept_rows {
+                let saved = self.seqs[slot].last_linear_tokens[..kept_rows].to_vec();
+                self.seqs[slot].token_history.extend_from_slice(&saved);
+            } else if eff_row_off + kept_rows <= crate::muse_glimmer::GLIMMER_PREFILL_CHUNK {
+                let io_toks =
+                    self.scratch.io_page().tokens[eff_row_off..eff_row_off + kept_rows].to_vec();
+                self.seqs[slot].token_history.extend_from_slice(&io_toks);
+            } else {
+                self.seqs[slot].token_history.clear();
+            }
         } else {
             self.seqs[slot].token_history.clear();
         }
         if self.dflash.is_some() {
             let dacc_ptr = self.scratch.d_dacc + (eff_row_off * e * 4) as u64;
-            let pos_ptr = self.scratch.d_positions + (eff_row_off * 4) as u64;
-            self.commit_dflash_context_rows(slot, dacc_ptr, pos_ptr, pos0, kept_rows)?;
+            self.commit_dflash_context_rows(slot, dacc_ptr, 0, pos0, kept_rows)?;
         }
         self.seqs[slot].seq_len = pos0 + kept_rows;
+        self.seqs[slot].swa_max_written = self.seqs[slot].swa_max_written.max(pos0 + kept_rows);
         Ok(())
     }
 
@@ -1469,7 +1595,30 @@ impl<'a> MuseGlimmerModel<'a> {
     }
 
     pub fn decode_one_logits(&mut self, slot: usize, token: u32) -> Result<Vec<f32>, ModelError> {
-        let mut res = self.forward_decode_segments(&[(slot, &[token])], &[], true, true)?;
-        Ok(res.pop().unwrap().full_logits.unwrap())
+        let mut out = Vec::new();
+        self.decode_one_logits_into(slot, token, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn decode_one_logits_into(
+        &mut self,
+        slot: usize,
+        token: u32,
+        dst: &mut Vec<f32>,
+    ) -> Result<(), ModelError> {
+        let _ = self.forward_decode_segments_per_slot_inner(
+            &[(slot, &[token])],
+            [&[], &[]],
+            true,
+            true,
+            false,
+        )?;
+        let vs = self.cfg.vocab_size;
+        let pinned = unsafe {
+            std::slice::from_raw_parts(self.scratch.host_logits.as_ptr() as *const f32, vs)
+        };
+        dst.clear();
+        dst.extend_from_slice(pinned);
+        Ok(())
     }
 }

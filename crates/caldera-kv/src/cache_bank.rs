@@ -1051,13 +1051,35 @@ impl ExpertCacheBank {
         Ok(())
     }
 
+    pub fn abort_promotion(&mut self, op: &AsyncPromotionOp) {
+        self.promotion_queue.retain(|q| q.seq != op.seq);
+        if let Some(pend) = self.slot_pending.get_mut(op.layer)
+            && let Some(flag) = pend.get_mut(op.slot)
+        {
+            *flag = false;
+        }
+        let is_unresident = self
+            .vram_table
+            .get(op.layer)
+            .and_then(|tab| tab.get(op.expert_id))
+            .copied()
+            .unwrap_or(0)
+            == 0;
+        if is_unresident && let Some(cache) = self.layers.get_mut(op.layer) {
+            cache.clear_slot_if_expert(op.slot, op.expert_id);
+        }
+    }
+
     pub fn flush_promotions_with<F>(&mut self, mut copy_fn: F) -> Result<usize, KvError>
     where
         F: FnMut(&AsyncPromotionOp) -> Result<(), KvError>,
     {
         let mut count = 0usize;
         while let Some(op) = self.promotion_queue.pop_front() {
-            copy_fn(&op)?;
+            if let Err(e) = copy_fn(&op) {
+                self.abort_promotion(&op);
+                return Err(e);
+            }
             self.complete_promotion(&op)?;
             count += 1;
         }

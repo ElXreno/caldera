@@ -5,7 +5,7 @@ use crate::vision::{
     MistralVisionTokenSpec, PendingImageEntry, promote_staged_images_for_tokens,
     stage_rendered_images,
 };
-use crate::{ChatCodec, CodecError};
+use crate::{ChatCodec, CodecError, EncodedChat};
 use llguidance::toktrie::{TokEnv, TokTrie};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -418,7 +418,7 @@ impl MistralTekkenCodec {
             eos_token_ids: resolved_eos,
             bos_token_id: resolved_bos,
             vocab_size,
-            vision_spec: MistralVisionTokenSpec::mistral5_default(),
+            vision_spec: MistralVisionTokenSpec::default_for_dialect(dialect),
         })
     }
 
@@ -430,11 +430,8 @@ impl MistralTekkenCodec {
         &self,
         request: &ChatRenderRequest,
     ) -> Result<(Vec<u32>, Vec<PendingImageEntry>), CodecError> {
-        let (rendered, entries) = self
-            .template
-            .render_with_vision_spec(request, Some(self.vision_spec))?;
-        let ids = self.encode_with_options(&rendered, false, false)?;
-        Ok((ids, entries))
+        let enc = ChatCodec::encode_chat(self, request)?;
+        Ok((enc.tokens, enc.images))
     }
 
     pub fn tokenizer(&self) -> &Tokenizer {
@@ -536,6 +533,18 @@ impl ChatCodec for MistralTekkenCodec {
 
     fn tok_env(&self) -> Result<TokEnv, CodecError> {
         self.build_tok_env()
+    }
+
+    fn encode_chat(&self, request: &ChatRenderRequest) -> Result<EncodedChat, CodecError> {
+        let (rendered, images) = self
+            .template
+            .render_with_vision_spec(request, Some(self.vision_spec))?;
+        let tokens = self.encode_with_options(&rendered, false, false)?;
+        Ok(EncodedChat {
+            rendered,
+            tokens,
+            images,
+        })
     }
 }
 

@@ -11,7 +11,8 @@ use caldera_cuda::{
 use caldera_formats::{GgufFile, GgufValue};
 use caldera_hal::DType;
 use caldera_kv::ExpertCacheBank;
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::ffi::{CString, c_void};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -341,6 +342,7 @@ __device__ __forceinline__ void flash_attn_impl(
 
     __shared__ float sK[16u * 128u];
     __shared__ float sV[16u * 128u];
+    if (head_dim == 0u || head_dim > 128u) return;
 
     u32 kv_limit = causal ? ((q_tile_base + 4u < s_len) ? (q_tile_base + 4u) : s_len) : s_len;
     for (u32 kv_base = 0u; kv_base < kv_limit; kv_base += 16u) {
@@ -1193,7 +1195,9 @@ pub fn qwen2_pretokenize(text: &str) -> Vec<&str> {
 
 pub struct GgufBpeTokenizer {
     vocab_size: usize,
-    byte_to_token: [u32; 256],
+    byte_to_token: [Option<u32>; 256],
+    unk_token_id: Option<u32>,
+    max_token_bytes: usize,
     merges: HashMap<(u32, u32), (u32, u32)>,
     special_tokens: Vec<(String, u32)>,
     bos_token_id: Option<u32>,
@@ -1201,6 +1205,16 @@ pub struct GgufBpeTokenizer {
     add_bos_token: bool,
     add_eos_token: bool,
     token_to_id: HashMap<String, u32>,
+}
+
+fn ceil_utf8_boundary(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
 }
 
 impl GgufBpeTokenizer {
@@ -1214,23 +1228,40 @@ impl GgufBpeTokenizer {
         let vocab_size = tokens_arr.values.len();
         let mut token_to_id: HashMap<String, u32> = HashMap::with_capacity(vocab_size);
         let mut tokens: Vec<String> = Vec::with_capacity(vocab_size);
+        let mut max_token_bytes = 16usize;
         for (idx, v) in tokens_arr.values.iter().enumerate() {
             let s = v.as_str().ok_or_else(|| {
                 ModelError::InvalidConfig("non-string entry in tokenizer.ggml.tokens".into())
             })?;
+            max_token_bytes = max_token_bytes.max(s.len()).max(s.chars().count());
             token_to_id.insert(s.to_string(), idx as u32);
             tokens.push(s.to_string());
         }
 
         let byte_chars = gpt2_byte_to_unicode();
-        let mut byte_to_token = [0u32; 256];
+        let mut byte_to_token = [None; 256];
         for b in 0..256usize {
             let mut s = String::with_capacity(4);
             s.push(byte_chars[b]);
             if let Some(&id) = token_to_id.get(&s) {
-                byte_to_token[b] = id;
+                byte_to_token[b] = Some(id);
+            } else if let Some(&id) = token_to_id
+                .get(&format!("<0x{b:02X}>"))
+                .or_else(|| token_to_id.get(&format!("<0x{b:02x}>")))
+            {
+                byte_to_token[b] = Some(id);
             }
         }
+
+        let unk_token_id = gguf
+            .meta_u32("tokenizer.ggml.unknown_token_id")
+            .filter(|&id| (id as usize) < vocab_size)
+            .or_else(|| {
+                token_to_id
+                    .get("<unk>")
+                    .or_else(|| token_to_id.get("<|unk|>"))
+                    .copied()
+            });
 
         let mut merges: HashMap<(u32, u32), (u32, u32)> = HashMap::new();
         if let Some(merges_arr) = gguf
@@ -1286,6 +1317,8 @@ impl GgufBpeTokenizer {
         Ok(Self {
             vocab_size,
             byte_to_token,
+            unk_token_id,
+            max_token_bytes,
             merges,
             special_tokens,
             bos_token_id,
@@ -1304,47 +1337,163 @@ impl GgufBpeTokenizer {
         self.token_to_id.get(token).copied()
     }
 
+    pub(crate) fn active_bos(&self) -> Option<u32> {
+        if self.add_bos_token {
+            self.bos_token_id
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn active_eos(&self) -> Option<u32> {
+        if self.add_eos_token {
+            self.eos_token_id
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn cap_text_for_budget<'a>(&self, text: &'a str, max_tokens: usize) -> &'a str {
+        let cap_bytes = max_tokens
+            .saturating_mul(self.max_token_bytes)
+            .saturating_add(4096);
+        if text.len() <= cap_bytes {
+            text
+        } else {
+            &text[..ceil_utf8_boundary(text, cap_bytes)]
+        }
+    }
+
+    fn run_bpe_heap(&self, init_ids: &[u32], out: &mut Vec<u32>) {
+        let n = init_ids.len();
+        if n == 0 {
+            return;
+        }
+        if n == 1 || self.merges.is_empty() {
+            out.extend_from_slice(init_ids);
+            return;
+        }
+        let mut tok = init_ids.to_vec();
+        let mut prev = vec![u32::MAX; n];
+        let mut next = vec![u32::MAX; n];
+        let mut ver = vec![0u32; n];
+        for i in 0..n {
+            if i > 0 {
+                prev[i] = (i - 1) as u32;
+            }
+            if i + 1 < n {
+                next[i] = (i + 1) as u32;
+            }
+        }
+        let mut heap: BinaryHeap<Reverse<(u32, usize, u32, u32)>> = BinaryHeap::with_capacity(n);
+        for i in 0..(n - 1) {
+            if let Some(&(rank, _)) = self.merges.get(&(tok[i], tok[i + 1])) {
+                heap.push(Reverse((rank, i, 0, 0)));
+            }
+        }
+        while let Some(Reverse((rank, left, lv, rv))) = heap.pop() {
+            if ver[left] != lv {
+                continue;
+            }
+            let right_u32 = next[left];
+            if right_u32 == u32::MAX {
+                continue;
+            }
+            let right = right_u32 as usize;
+            if ver[right] != rv {
+                continue;
+            }
+            let Some(&(cur_rank, merged_id)) = self.merges.get(&(tok[left], tok[right])) else {
+                continue;
+            };
+            if cur_rank != rank {
+                continue;
+            }
+            tok[left] = merged_id;
+            ver[left] = ver[left].wrapping_add(1);
+            ver[right] = u32::MAX;
+            let nr = next[right];
+            next[left] = nr;
+            if nr != u32::MAX {
+                prev[nr as usize] = left as u32;
+            }
+            let pl = prev[left];
+            if pl != u32::MAX {
+                let p = pl as usize;
+                if let Some(&(prank, _)) = self.merges.get(&(tok[p], tok[left])) {
+                    heap.push(Reverse((prank, p, ver[p], ver[left])));
+                }
+            }
+            if nr != u32::MAX {
+                let r = nr as usize;
+                if let Some(&(nrank, _)) = self.merges.get(&(tok[left], tok[r])) {
+                    heap.push(Reverse((nrank, left, ver[left], ver[r])));
+                }
+            }
+        }
+        let mut cur = 0u32;
+        while cur != u32::MAX {
+            let idx = cur as usize;
+            out.push(tok[idx]);
+            cur = next[idx];
+        }
+    }
+
+    fn encode_piece_checked(&self, piece: &str, out: &mut Vec<u32>) -> Result<(), ModelError> {
+        if piece.is_empty() {
+            return Ok(());
+        }
+        let bytes = piece.as_bytes();
+        let mut init_ids = Vec::with_capacity(bytes.len());
+        for &b in bytes {
+            let id = self.byte_to_token[b as usize]
+                .or(self.unk_token_id)
+                .ok_or_else(|| {
+                    ModelError::InvalidConfig(format!(
+                        "tokenizer missing byte fallback for byte 0x{b:02x}"
+                    ))
+                })?;
+            init_ids.push(id);
+        }
+        self.run_bpe_heap(&init_ids, out);
+        Ok(())
+    }
+
     fn encode_piece(&self, piece: &str, out: &mut Vec<u32>) {
         if piece.is_empty() {
             return;
         }
-        let mut ids: Vec<u32> = piece
-            .as_bytes()
-            .iter()
-            .map(|&b| self.byte_to_token[b as usize])
-            .collect();
-        while ids.len() >= 2 {
-            let mut best_rank = u32::MAX;
-            let mut best_pair = (0u32, 0u32);
-            let mut best_merged = 0u32;
-            for w in ids.windows(2) {
-                if let Some(&(rank, merged)) = self.merges.get(&(w[0], w[1]))
-                    && rank < best_rank
-                {
-                    best_rank = rank;
-                    best_pair = (w[0], w[1]);
-                    best_merged = merged;
-                }
+        let bytes = piece.as_bytes();
+        let mut init_ids = Vec::with_capacity(bytes.len());
+        for &b in bytes {
+            if let Some(id) = self.byte_to_token[b as usize].or(self.unk_token_id) {
+                init_ids.push(id);
             }
-            if best_rank == u32::MAX {
+        }
+        self.run_bpe_heap(&init_ids, out);
+    }
+
+    fn encode_plain_checked(
+        &self,
+        text: &str,
+        out: &mut Vec<u32>,
+        max_tokens: Option<usize>,
+    ) -> Result<(), ModelError> {
+        let capped = match max_tokens {
+            Some(budget) => self.cap_text_for_budget(text, budget),
+            None => text,
+        };
+        let start_len = out.len();
+        for piece in qwen2_pretokenize(capped) {
+            self.encode_piece_checked(piece, out)?;
+            if let Some(budget) = max_tokens
+                && out.len() - start_len >= budget
+            {
+                out.truncate(start_len + budget);
                 break;
             }
-            let mut i = 0usize;
-            let mut write = 0usize;
-            while i < ids.len() {
-                if i + 1 < ids.len() && ids[i] == best_pair.0 && ids[i + 1] == best_pair.1 {
-                    ids[write] = best_merged;
-                    write += 1;
-                    i += 2;
-                } else {
-                    ids[write] = ids[i];
-                    write += 1;
-                    i += 1;
-                }
-            }
-            ids.truncate(write);
         }
-        out.extend_from_slice(&ids);
+        Ok(())
     }
 
     fn encode_plain(&self, text: &str, out: &mut Vec<u32>) {
@@ -1353,11 +1502,112 @@ impl GgufBpeTokenizer {
         }
     }
 
+    pub(crate) fn encode_segment_checked(
+        &self,
+        text: &str,
+        parse_special: bool,
+        max_tokens: Option<usize>,
+    ) -> Result<Vec<u32>, ModelError> {
+        if max_tokens == Some(0) || text.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(
+            max_tokens
+                .map(|b| b.min(text.len() / 3 + 4))
+                .unwrap_or(text.len() / 3 + 4),
+        );
+        if !parse_special || self.special_tokens.is_empty() {
+            self.encode_plain_checked(text, &mut out, max_tokens)?;
+        } else {
+            let mut pos = 0usize;
+            let mut plain_start = 0usize;
+            while pos < text.len() {
+                if let Some(budget) = max_tokens
+                    && out.len() >= budget
+                {
+                    out.truncate(budget);
+                    return Ok(out);
+                }
+                let rem = &text[pos..];
+                let mut matched: Option<(usize, u32)> = None;
+                for (tok_str, tok_id) in &self.special_tokens {
+                    if rem.starts_with(tok_str.as_str()) {
+                        matched = Some((tok_str.len(), *tok_id));
+                        break;
+                    }
+                }
+                if let Some((mlen, tid)) = matched {
+                    if plain_start < pos {
+                        let rem_budget = max_tokens.map(|b| b.saturating_sub(out.len()));
+                        self.encode_plain_checked(&text[plain_start..pos], &mut out, rem_budget)?;
+                    }
+                    if max_tokens.is_none_or(|b| out.len() < b) {
+                        out.push(tid);
+                    }
+                    pos += mlen;
+                    plain_start = pos;
+                } else {
+                    let ch = rem.chars().next().unwrap();
+                    pos += ch.len_utf8();
+                }
+            }
+            if plain_start < text.len() && max_tokens.is_none_or(|b| out.len() < b) {
+                let rem_budget = max_tokens.map(|b| b.saturating_sub(out.len()));
+                self.encode_plain_checked(&text[plain_start..], &mut out, rem_budget)?;
+            }
+        }
+        if let Some(budget) = max_tokens
+            && out.len() > budget
+        {
+            out.truncate(budget);
+        }
+        Ok(out)
+    }
+
+    pub fn encode_checked(&self, text: &str, parse_special: bool) -> Result<Vec<u32>, ModelError> {
+        let mut out = Vec::new();
+        if let Some(bos) = self.active_bos() {
+            out.push(bos);
+        }
+        let seg = self.encode_segment_checked(text, parse_special, None)?;
+        out.extend_from_slice(&seg);
+        if let Some(eos) = self.active_eos() {
+            out.push(eos);
+        }
+        Ok(out)
+    }
+
+    pub fn tokenize_for_embed(&self, text: &str, max_ctx: usize) -> Result<Vec<u32>, ModelError> {
+        let max_ctx = max_ctx.max(1);
+        let bos = self.active_bos();
+        let eos = self.active_eos();
+        let fixed = usize::from(bos.is_some()) + usize::from(eos.is_some());
+        if max_ctx < fixed {
+            return Err(ModelError::InvalidConfig(format!(
+                "max_context_len {max_ctx} smaller than BOS+EOS count {fixed}"
+            )));
+        }
+        let body_budget = max_ctx - fixed;
+        let body = self.encode_segment_checked(text, false, Some(body_budget))?;
+        let mut ids = Vec::with_capacity(fixed + body.len());
+        if let Some(b) = bos {
+            ids.push(b);
+        }
+        ids.extend_from_slice(&body);
+        if let Some(e) = eos {
+            ids.push(e);
+        }
+        if ids.is_empty() {
+            return Err(ModelError::InvalidConfig(
+                "input text tokenized to 0 tokens".into(),
+            ));
+        }
+        Ok(ids)
+    }
+
     pub fn encode(&self, text: &str, parse_special: bool) -> Vec<u32> {
         let mut out = Vec::with_capacity(text.len() / 3 + 4);
-        if self.add_bos_token
-            && let Some(bos) = self.bos_token_id
-        {
+        if let Some(bos) = self.active_bos() {
             out.push(bos);
         }
         if !parse_special || self.special_tokens.is_empty() {
@@ -1390,9 +1640,7 @@ impl GgufBpeTokenizer {
                 self.encode_plain(&text[plain_start..], &mut out);
             }
         }
-        if self.add_eos_token
-            && let Some(eos) = self.eos_token_id
-        {
+        if let Some(eos) = self.active_eos() {
             out.push(eos);
         }
         out
@@ -1436,9 +1684,20 @@ impl AuxQwen3Config {
                 )));
             }
         };
+        if hf.head_dim == 0 || hf.head_dim > 128 || !hf.head_dim.is_multiple_of(2) {
+            return Err(ModelError::InvalidConfig(format!(
+                "aux Qwen3 unsupported head_dim={} (must be even and in 2..=128)",
+                hf.head_dim
+            )));
+        }
         let qk_norm = gguf.tensor("blk.0.attn_q_norm.weight").is_some()
             && gguf.tensor("blk.0.attn_k_norm.weight").is_some();
         let pooling_type = gguf.meta_u32(&format!("{arch}.pooling_type")).unwrap_or(3);
+        if !matches!(pooling_type, 3 | 4) {
+            return Err(ModelError::InvalidConfig(format!(
+                "aux Qwen3 unsupported pooling_type={pooling_type} (expected 3=LAST or 4=RANK)"
+            )));
+        }
         let model_id = gguf
             .meta_str("general.name")
             .map(ToOwned::to_owned)
@@ -1478,6 +1737,22 @@ impl AuxQwen3Config {
 
     pub fn qkv_dim(&self) -> usize {
         self.q_dim() + 2 * self.kv_dim()
+    }
+
+    pub(crate) fn validate_for_role(&self, want_cls_head: bool) -> Result<(), ModelError> {
+        if !want_cls_head && self.pooling_type != 3 {
+            return Err(ModelError::InvalidConfig(format!(
+                "embedder requires LAST pooling_type=3, got {}",
+                self.pooling_type
+            )));
+        }
+        if want_cls_head && !matches!(self.pooling_type, 3 | 4) {
+            return Err(ModelError::InvalidConfig(format!(
+                "reranker requires pooling_type 3 or 4, got {}",
+                self.pooling_type
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -1563,6 +1838,47 @@ fn read_tensor_into(
     Ok(())
 }
 
+fn read_row_as_f32(
+    file: &mut File,
+    file_offset: u64,
+    dtype: DType,
+    row_idx: usize,
+    cols: usize,
+) -> Result<Vec<f32>, ModelError> {
+    let elem_bytes = match dtype {
+        DType::F32 => 4usize,
+        DType::F16 | DType::Bf16 => 2usize,
+        other => {
+            return Err(ModelError::InvalidConfig(format!(
+                "unsupported head fallback tensor dtype {other:?}"
+            )));
+        }
+    };
+    let row_bytes = cols * elem_bytes;
+    let mut raw = vec![0u8; row_bytes];
+    file.seek(SeekFrom::Start(file_offset + (row_idx * row_bytes) as u64))?;
+    file.read_exact(&mut raw)?;
+    let mut out = vec![0.0f32; cols];
+    decode_embd_row(&raw, dtype, 0, cols, &mut out);
+    Ok(out)
+}
+
+fn encode_f32_row_to_half_bytes(row: &[f32], wd: DType, dst: &mut [u8]) {
+    match wd {
+        DType::F16 => {
+            for (i, &v) in row.iter().enumerate() {
+                dst[i * 2..(i + 1) * 2].copy_from_slice(&caldera_cpu::f32_to_f16(v).to_le_bytes());
+            }
+        }
+        DType::Bf16 => {
+            for (i, &v) in row.iter().enumerate() {
+                dst[i * 2..(i + 1) * 2].copy_from_slice(&caldera_cpu::f32_to_bf16(v).to_le_bytes());
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
 fn read_norm_f32_into(
     file: &mut File,
     gguf: &GgufFile,
@@ -1646,6 +1962,7 @@ impl<'a> AuxQwen3HostWeights<'a> {
         rt.bind_current_thread()?;
         let gguf = GgufFile::open(path)?;
         let config = AuxQwen3Config::from_gguf(&gguf, path)?;
+        config.validate_for_role(want_cls_head)?;
         let tokenizer = GgufBpeTokenizer::from_gguf(&gguf)?;
         let kernels = AuxQwen3Kernels::load(rt, None)?;
         let layout = LayerBlobLayout::for_config(&config);
@@ -1806,12 +2123,55 @@ impl<'a> AuxQwen3HostWeights<'a> {
                 let no_id = tokenizer.token_to_id("no").ok_or_else(|| {
                     ModelError::MissingTensor("cls.output.weight and 'no' token".into())
                 })? as usize;
+                if yes_id >= config.vocab_size || no_id >= config.vocab_size {
+                    return Err(ModelError::InvalidConfig(
+                        "yes/no token id out of vocab bounds".into(),
+                    ));
+                }
                 let row_bytes = h * 2;
                 let mut raw = vec![0u8; 2 * row_bytes];
-                let emb = embd_buf.as_slice();
-                raw[..row_bytes]
-                    .copy_from_slice(&emb[yes_id * row_bytes..(yes_id + 1) * row_bytes]);
-                raw[row_bytes..].copy_from_slice(&emb[no_id * row_bytes..(no_id + 1) * row_bytes]);
+                if let Some(out_desc) = gguf.tensor("output.weight") {
+                    let out_elems: usize = out_desc.shape.iter().product();
+                    if out_elems != config.vocab_size * h {
+                        return Err(ModelError::ShapeMismatch(format!(
+                            "output.weight elems {out_elems} != vocab_size * hidden_size ({})",
+                            config.vocab_size * h
+                        )));
+                    }
+                    if out_desc.dtype == wd {
+                        file.seek(SeekFrom::Start(
+                            out_desc.file_offset + (yes_id * row_bytes) as u64,
+                        ))?;
+                        file.read_exact(&mut raw[..row_bytes])?;
+                        file.seek(SeekFrom::Start(
+                            out_desc.file_offset + (no_id * row_bytes) as u64,
+                        ))?;
+                        file.read_exact(&mut raw[row_bytes..])?;
+                    } else {
+                        let yes_f32 = read_row_as_f32(
+                            &mut file,
+                            out_desc.file_offset,
+                            out_desc.dtype,
+                            yes_id,
+                            h,
+                        )?;
+                        let no_f32 = read_row_as_f32(
+                            &mut file,
+                            out_desc.file_offset,
+                            out_desc.dtype,
+                            no_id,
+                            h,
+                        )?;
+                        encode_f32_row_to_half_bytes(&yes_f32, wd, &mut raw[..row_bytes]);
+                        encode_f32_row_to_half_bytes(&no_f32, wd, &mut raw[row_bytes..]);
+                    }
+                } else {
+                    let emb = embd_buf.as_slice();
+                    raw[..row_bytes]
+                        .copy_from_slice(&emb[yes_id * row_bytes..(yes_id + 1) * row_bytes]);
+                    raw[row_bytes..]
+                        .copy_from_slice(&emb[no_id * row_bytes..(no_id + 1) * row_bytes]);
+                }
                 Some(raw)
             }
         } else {
@@ -1827,8 +2187,20 @@ impl<'a> AuxQwen3HostWeights<'a> {
         };
         let rt_static: &'static CudaRuntime = unsafe { &*(rt as *const CudaRuntime) };
         let staging_host = PinnedHostMmap::alloc_and_register(rt_static, stage_bytes, stage_bytes)?;
-        let copy_done_ev = [rt.create_blocking_event()?, rt.create_blocking_event()?];
-        let comp_done_ev = [rt.create_blocking_event()?, rt.create_blocking_event()?];
+        let mut created_evs = Vec::with_capacity(4);
+        for _ in 0..4 {
+            match rt.create_blocking_event() {
+                Ok(ev) => created_evs.push(ev),
+                Err(e) => {
+                    for prev in created_evs {
+                        let _ = rt.destroy_event(prev);
+                    }
+                    return Err(ModelError::Cuda(e));
+                }
+            }
+        }
+        let copy_done_ev = [created_evs[0], created_evs[1]];
+        let comp_done_ev = [created_evs[2], created_evs[3]];
         let pinned_host_bytes = token_embd.len() + layers_blob.len() + staging_host.len();
 
         let rope_half = config.head_dim / 2;
@@ -1913,9 +2285,19 @@ impl<'a> AuxQwen3HostWeights<'a> {
     ) -> Result<Vec<f32>, ModelError> {
         self.rt.bind_current_thread()?;
         let num_seqs = sequences.len();
-        let total_tokens: usize = sequences.iter().map(|s| s.len()).sum();
-        if num_seqs == 0 || total_tokens == 0 {
+        if num_seqs == 0 {
             return Ok(Vec::new());
+        }
+        if sequences.iter().any(|s| s.is_empty()) {
+            return Err(ModelError::InvalidConfig(
+                "empty token sequence in aux batch".into(),
+            ));
+        }
+        let total_tokens: usize = sequences.iter().map(|s| s.len()).sum();
+        if total_tokens == 0 {
+            return Err(ModelError::InvalidConfig(
+                "aux batch has total_tokens == 0".into(),
+            ));
         }
         let h = self.config.hidden_size;
         let qd = self.config.q_dim();
@@ -2269,17 +2651,46 @@ impl<'a> AuxQwen3HostWeights<'a> {
         if sequences.is_empty() {
             return Ok((Vec::new(), 0.0, 0.0, 0));
         }
+        if sequences.iter().any(|s| s.is_empty()) {
+            return Err(ModelError::InvalidConfig(
+                "empty token sequence in aux standalone batch".into(),
+            ));
+        }
         let max_ctx = self.config.max_context_len.max(1);
         let clamped: Vec<&[u32]> = sequences
             .iter()
             .map(|s| &s[..s.len().min(max_ctx)])
             .collect();
+        let total_tokens: usize = clamped.iter().map(|s| s.len()).sum();
+        if total_tokens == 0 {
+            return Err(ModelError::InvalidConfig(
+                "aux standalone batch has total_tokens == 0".into(),
+            ));
+        }
         let out_floats = if is_rerank {
             1
         } else {
             self.config.hidden_size
         };
-        let chunks = partition_microbatches(&clamped, MAX_AUX_MICROBATCH_TOKENS);
+
+        self.rt.bind_current_thread()?;
+        let (free_vram, _) = self.rt.free_vram()?;
+        let usable_vram = if free_vram > (64 << 20) {
+            free_vram - (64 << 20)
+        } else {
+            free_vram / 2
+        };
+        let max_single = clamped.iter().map(|s| s.len()).max().unwrap_or(1);
+        let mut token_cap = MAX_AUX_MICROBATCH_TOKENS;
+        while token_cap > 64
+            && self.slab_bytes_for_batch(token_cap, clamped.len().min(token_cap), out_floats)
+                > usable_vram
+        {
+            token_cap /= 2;
+        }
+        token_cap = token_cap.max(max_single);
+
+        let chunks = partition_microbatches(&clamped, token_cap);
         let peak_tokens = chunks
             .iter()
             .map(|c| c.iter().map(|s| s.len()).sum::<usize>())
@@ -2289,7 +2700,6 @@ impl<'a> AuxQwen3HostWeights<'a> {
         let slab_bytes = self.slab_bytes_for_batch(peak_tokens, peak_seqs, out_floats);
 
         let t_borrow = Instant::now();
-        self.rt.bind_current_thread()?;
         let slab_ptr = self.rt.alloc_bytes(slab_bytes)?;
         let borrow_ms = t_borrow.elapsed().as_secs_f64() * 1000.0;
 
@@ -2304,6 +2714,10 @@ impl<'a> AuxQwen3HostWeights<'a> {
             Ok(())
         })();
         let comp_ms = t_comp.elapsed().as_secs_f64() * 1000.0;
+        if res.is_err() {
+            let _ = self.rt.blocking_sync_compute();
+            let _ = self.rt.blocking_sync_copy();
+        }
         let _ = self.rt.free_bytes(slab_ptr);
         res?;
         Ok((all_out, borrow_ms, comp_ms, slab_bytes))
@@ -2324,11 +2738,22 @@ impl<'a> AuxQwen3HostWeights<'a> {
         if sequences.is_empty() {
             return Ok((Vec::new(), 0.0, 0.0, 0, false));
         }
+        if sequences.iter().any(|s| s.is_empty()) {
+            return Err(ModelError::InvalidConfig(
+                "empty token sequence in aux arena batch".into(),
+            ));
+        }
         let max_ctx = self.config.max_context_len.max(1);
         let clamped: Vec<&[u32]> = sequences
             .iter()
             .map(|s| &s[..s.len().min(max_ctx)])
             .collect();
+        let total_tokens: usize = clamped.iter().map(|s| s.len()).sum();
+        if total_tokens == 0 {
+            return Err(ModelError::InvalidConfig(
+                "aux arena batch has total_tokens == 0".into(),
+            ));
+        }
         let out_floats = if is_rerank {
             1
         } else {
@@ -2391,7 +2816,10 @@ impl<'a> AuxQwen3HostWeights<'a> {
             Ok(())
         })();
         let comp_ms = t_comp.elapsed().as_secs_f64() * 1000.0;
-
+        if res.is_err() {
+            let _ = self.rt.blocking_sync_compute();
+            let _ = self.rt.blocking_sync_copy();
+        }
         let shrunk = lease.shrunk_experts;
         release_arena_short_lease(arena, lease);
         if shrunk && allow_relend && !slot_weights.is_empty() {
@@ -2478,15 +2906,7 @@ impl<'a> EmbedderModel<'a> {
         let mut seqs = Vec::with_capacity(texts.len());
         let max_ctx = self.backbone.config.max_context_len.max(1);
         for &text in texts {
-            let mut ids = self.backbone.tokenizer.encode(text, false);
-            if ids.is_empty() {
-                return Err(ModelError::InvalidConfig(
-                    "input text tokenized to 0 tokens".into(),
-                ));
-            }
-            if ids.len() > max_ctx {
-                ids.truncate(max_ctx);
-            }
+            let ids = self.backbone.tokenizer.tokenize_for_embed(text, max_ctx)?;
             seqs.push(ids);
         }
         Ok(seqs)
@@ -2706,6 +3126,7 @@ impl CpuAuxQwen3Ref {
     pub(crate) fn open(path: &Path, want_cls_head: bool) -> Result<(Self, GgufFile), ModelError> {
         let gguf = GgufFile::open(path)?;
         let config = AuxQwen3Config::from_gguf(&gguf, path)?;
+        config.validate_for_role(want_cls_head)?;
         let tokenizer = GgufBpeTokenizer::from_gguf(&gguf)?;
         let emb_desc = gguf
             .tensor("token_embd.weight")
@@ -2755,21 +3176,46 @@ impl CpuAuxQwen3Ref {
                 let no_id = tokenizer.token_to_id("no").ok_or_else(|| {
                     ModelError::MissingTensor("cls.output.weight and 'no' token".into())
                 })? as usize;
+                if yes_id >= config.vocab_size || no_id >= config.vocab_size {
+                    return Err(ModelError::InvalidConfig(
+                        "yes/no token id out of vocab bounds".into(),
+                    ));
+                }
                 let mut cls = vec![0.0f32; 2 * config.hidden_size];
-                decode_embd_row(
-                    &token_embd_raw,
-                    token_embd_dtype,
-                    yes_id,
-                    config.hidden_size,
-                    &mut cls[..config.hidden_size],
-                );
-                decode_embd_row(
-                    &token_embd_raw,
-                    token_embd_dtype,
-                    no_id,
-                    config.hidden_size,
-                    &mut cls[config.hidden_size..],
-                );
+                if let Some(out_desc) = gguf.tensor("output.weight") {
+                    let mut f = File::open(path)?;
+                    let yes_f32 = read_row_as_f32(
+                        &mut f,
+                        out_desc.file_offset,
+                        out_desc.dtype,
+                        yes_id,
+                        config.hidden_size,
+                    )?;
+                    let no_f32 = read_row_as_f32(
+                        &mut f,
+                        out_desc.file_offset,
+                        out_desc.dtype,
+                        no_id,
+                        config.hidden_size,
+                    )?;
+                    cls[..config.hidden_size].copy_from_slice(&yes_f32);
+                    cls[config.hidden_size..].copy_from_slice(&no_f32);
+                } else {
+                    decode_embd_row(
+                        &token_embd_raw,
+                        token_embd_dtype,
+                        yes_id,
+                        config.hidden_size,
+                        &mut cls[..config.hidden_size],
+                    );
+                    decode_embd_row(
+                        &token_embd_raw,
+                        token_embd_dtype,
+                        no_id,
+                        config.hidden_size,
+                        &mut cls[config.hidden_size..],
+                    );
+                }
                 Some(cls)
             }
         } else {
@@ -2996,10 +3442,17 @@ impl CpuEmbedderRef {
         texts
             .iter()
             .map(|t| {
-                let mut ids = self.inner.tokenizer.encode(t, false);
-                if ids.len() > max_ctx {
-                    ids.truncate(max_ctx);
-                }
+                let ids = self
+                    .inner
+                    .tokenizer
+                    .tokenize_for_embed(t, max_ctx)
+                    .unwrap_or_else(|_| {
+                        let mut fallback = self.inner.tokenizer.encode(t, false);
+                        if fallback.len() > max_ctx {
+                            fallback.truncate(max_ctx);
+                        }
+                        fallback
+                    });
                 self.embed_tokens(&ids, true)
             })
             .collect()

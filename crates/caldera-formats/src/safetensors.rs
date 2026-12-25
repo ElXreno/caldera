@@ -7,6 +7,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
 const MAX_HEADER_BYTES: u64 = 256 << 20;
+const MAX_INDEX_BYTES: u64 = 64 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TensorDesc {
@@ -32,13 +33,41 @@ struct RawStEntry {
     data_offsets: [u64; 2],
 }
 
-fn parse_st_dtype(s: &str) -> Result<(DType, u64), FormatError> {
+fn is_valid_mxfp4_u8_tensor(
+    name: &str,
+    shape: &[usize],
+    metadata: &BTreeMap<String, String>,
+) -> bool {
+    if shape.is_empty() || shape.contains(&0) {
+        return false;
+    }
+    let last = *shape.last().unwrap();
+    if !last.is_multiple_of(17) && !last.is_multiple_of(16) {
+        return false;
+    }
+    let meta_mxfp4 = metadata.iter().any(|(k, v)| {
+        (k == "format" || k == "quant_method" || k == "dtype" || k == "caldera_dtype")
+            && v.to_ascii_lowercase().contains("mxfp4")
+    });
+    let lower_name = name.to_ascii_lowercase();
+    let name_mxfp4 = lower_name.contains("mxfp4")
+        || lower_name.ends_with("_blocks")
+        || lower_name.ends_with(".blocks");
+    meta_mxfp4 || name_mxfp4
+}
+
+fn parse_st_dtype(
+    s: &str,
+    name: &str,
+    shape: &[usize],
+    metadata: &BTreeMap<String, String>,
+) -> Result<(DType, u64), FormatError> {
     match s {
         "F32" => Ok((DType::F32, 4)),
         "F16" => Ok((DType::F16, 2)),
         "BF16" => Ok((DType::Bf16, 2)),
         "F8_E4M3" => Ok((DType::Fp8E4m3, 1)),
-        "U8" => Ok((DType::MxFp4, 1)),
+        "U8" if is_valid_mxfp4_u8_tensor(name, shape, metadata) => Ok((DType::MxFp4, 1)),
         other => Err(FormatError::UnsupportedDType(other.to_string())),
     }
 }
@@ -77,24 +106,23 @@ impl SafetensorsFile {
         }
         let mut hdr = vec![0u8; header_len as usize];
         r.read_exact(&mut hdr)?;
-        let raw_map: BTreeMap<String, serde_json::Value> = serde_json::from_slice(&hdr)?;
+        let mut raw_map: BTreeMap<String, serde_json::Value> = serde_json::from_slice(&hdr)?;
         let mut metadata = BTreeMap::new();
+        if let Some(val) = raw_map.remove("__metadata__")
+            && let Some(obj) = val.as_object()
+        {
+            for (k, v) in obj {
+                let s = match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                metadata.insert(k.clone(), s);
+            }
+        }
         let mut tensors = BTreeMap::new();
         for (name, val) in raw_map {
-            if name == "__metadata__" {
-                if let Some(obj) = val.as_object() {
-                    for (k, v) in obj {
-                        let s = match v {
-                            serde_json::Value::String(s) => s.clone(),
-                            other => other.to_string(),
-                        };
-                        metadata.insert(k.clone(), s);
-                    }
-                }
-                continue;
-            }
             let entry: RawStEntry = serde_json::from_value(val)?;
-            let (dtype, elem_bytes) = parse_st_dtype(&entry.dtype)?;
+            let (dtype, elem_bytes) = parse_st_dtype(&entry.dtype, &name, &entry.shape, &metadata)?;
             let start = entry.data_offsets[0];
             let end = entry.data_offsets[1];
             if end < start {
@@ -154,9 +182,11 @@ impl SafetensorsFile {
             .tensors
             .get(name)
             .ok_or_else(|| FormatError::Invalid(format!("tensor not found: {name}")))?;
+        let len = usize::try_from(desc.byte_len)
+            .map_err(|_| FormatError::Invalid(format!("tensor {name} too large to buffer")))?;
         let mut f = File::open(&self.path)?;
         f.seek(SeekFrom::Start(desc.file_offset))?;
-        let mut out = vec![0u8; desc.byte_len as usize];
+        let mut out = vec![0u8; len];
         f.read_exact(&mut out)?;
         Ok(out)
     }
@@ -288,7 +318,20 @@ impl SafetensorsModel {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
-        let raw = fs::read(index_path)?;
+        let f = File::open(index_path)?;
+        let file_len = f.metadata()?.len();
+        if file_len > MAX_INDEX_BYTES {
+            return Err(FormatError::Invalid(format!(
+                "safetensors index size {file_len} exceeds limit {MAX_INDEX_BYTES}"
+            )));
+        }
+        let mut raw = Vec::with_capacity(file_len as usize);
+        f.take(MAX_INDEX_BYTES + 1).read_to_end(&mut raw)?;
+        if raw.len() as u64 > MAX_INDEX_BYTES {
+            return Err(FormatError::Invalid(
+                "safetensors index exceeds maximum allowed size".into(),
+            ));
+        }
         let index: SafetensorsIndex = serde_json::from_slice(&raw)?;
         if index.weight_map.is_empty() {
             return Err(FormatError::Invalid(
@@ -537,11 +580,47 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
 
-        let real_st = Path::new("/mnt/models/mistral-5-nano-basalt/abliteration_edit.safetensors");
-        if real_st.is_file() {
-            let m = SafetensorsModel::open(real_st).unwrap();
-            assert_eq!(m.shard_count(), 1);
-            assert!(!m.is_empty());
+        if let Some(real_st_os) = std::env::var_os("CALDERA_TEST_MISTRAL5_SAFETENSORS_ABL") {
+            let real_st = Path::new(&real_st_os);
+            if real_st.is_file() {
+                let m = SafetensorsModel::open(real_st).unwrap();
+                assert_eq!(m.shard_count(), 1);
+                assert!(!m.is_empty());
+            }
         }
+    }
+
+    #[test]
+    fn safetensors_rejects_unvalidated_u8_and_oversized_index() {
+        let plain_u8 = build_st_bytes(&[("weight", "U8", &[64, 64], &[0u8; 4096])]);
+        let u8_path = std::env::temp_dir().join(format!(
+            "caldera_st_plain_u8_{}.safetensors",
+            std::process::id()
+        ));
+        fs::write(&u8_path, &plain_u8).unwrap();
+        let err = SafetensorsFile::open(&u8_path).unwrap_err();
+        let _ = fs::remove_file(&u8_path);
+        assert!(matches!(err, FormatError::UnsupportedDType(ref s) if s == "U8"));
+
+        let valid_mxfp4 = build_st_bytes(&[("blk.0.w_blocks", "U8", &[2, 16], &[0u8; 32])]);
+        let mx_path = std::env::temp_dir().join(format!(
+            "caldera_st_mxfp4_u8_{}.safetensors",
+            std::process::id()
+        ));
+        fs::write(&mx_path, &valid_mxfp4).unwrap();
+        let sf = SafetensorsFile::open(&mx_path).unwrap();
+        let _ = fs::remove_file(&mx_path);
+        assert_eq!(sf.get("blk.0.w_blocks").unwrap().dtype, DType::MxFp4);
+
+        let huge_idx =
+            std::env::temp_dir().join(format!("caldera_st_huge_{}.index.json", std::process::id()));
+        let f = File::create(&huge_idx).unwrap();
+        f.set_len(MAX_INDEX_BYTES + 4096).unwrap();
+        drop(f);
+        assert!(matches!(
+            SafetensorsModel::open_index(&huge_idx),
+            Err(FormatError::Invalid(_))
+        ));
+        let _ = fs::remove_file(&huge_idx);
     }
 }

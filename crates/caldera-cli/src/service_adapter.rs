@@ -1,26 +1,102 @@
 use crate::registry::ModelRegistryService;
 use caldera_codec::{
-    ChatCodec, ChatDialect, ChatRenderRequest, CodecError, GrammarEngine, LazyGrammarConfig,
-    LoopBreakerMode, MaskAction, ParseEvent, RecoveryAction, StreamingToolParser, ToolParserConfig,
-    apply_mask_to_logits, unclosed_think_close_tag,
+    ChatCodec, ChatDialect, ChatRenderRequest, CodecError, GrammarEngine, ImageAttachment,
+    LazyGrammarConfig, LoopBreakerMode, MaskAction, ParseEvent, RecoveryAction,
+    StreamingToolParser, ToolParserConfig, apply_mask_to_logits, unclosed_think_close_tag,
+    validate_image_bytes,
 };
-use caldera_core::{CalderaEngine, DebugTapSettings, RequestPriority, SamplingParams};
+use caldera_core::{
+    CalderaEngine, DebugTapSettings, EngineError, RequestPriority, SamplingParams,
+    TokenStepDecision,
+};
 use caldera_cuda::{CudaRuntime, NvrtcGemmBackend};
-use caldera_models::{EmbedderModel, RerankerModel, l2_normalize_f32};
+use caldera_hal::{DType, read_mem_snapshot};
+use caldera_models::{EmbedderModel, ModelError, RerankerModel, l2_normalize_f32};
 use caldera_server::{
     AbortReason, ControlAck, DebugTapConfig, DebugTapStatus, EmbeddingItem, EmbeddingsRequest,
     EmbeddingsResponse, GenerationEvent, GenerationMetrics, GenerationRequest, GenerationStop,
-    GenerationStream, GenerationSummary, IdleReleaseAck, InferenceService, ModelDescriptor,
-    RerankRequest, RerankResponse, RerankResultItem, ServerError, SwapAbl4Request, SwapLoraRequest,
+    GenerationStream, GenerationSummary, HardwareMemoryState, IdleReleaseAck, InferenceService,
+    ModelDescriptor, ModelResidency, ModelRuntimeState, RerankRequest, RerankResponse,
+    RerankResultItem, ServerError, ServiceUiSnapshot, SlotState, SwapAbl4Request, SwapLoraRequest,
     TelemetryMetadata, TokenUsage, ToolChoice,
 };
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
+
+static SEED_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn next_random_seed() -> u64 {
+    let t = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15);
+    let c = SEED_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut z = t ^ c.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+fn map_aux_model_error(e: ModelError) -> ServerError {
+    match e {
+        ModelError::InvalidConfig(msg) => ServerError::BadRequest(msg),
+        ModelError::Cuda(ref ce) => {
+            let msg = ce.to_string();
+            if msg.to_ascii_lowercase().contains("out of memory") || msg.contains("Driver(2)") {
+                ServerError::ServiceUnavailable(format!("insufficient VRAM for aux request: {msg}"))
+            } else {
+                ServerError::Internal(msg)
+            }
+        }
+        other => ServerError::Internal(other.to_string()),
+    }
+}
+
+fn map_aux_engine_error(e: EngineError) -> ServerError {
+    match e {
+        EngineError::Model(me) => map_aux_model_error(me),
+        EngineError::Invalid(msg) => ServerError::BadRequest(msg),
+        other => ServerError::Internal(other.to_string()),
+    }
+}
+
+fn aux_model_matches(requested: &str, model_id: &str, path: &Path) -> bool {
+    let req = requested.trim();
+    if req.is_empty() || req.eq_ignore_ascii_case(model_id) {
+        return true;
+    }
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        if req.eq_ignore_ascii_case(stem) {
+            return true;
+        }
+        let stem_lc = stem.to_ascii_lowercase();
+        for suffix in ["-f16", "-bf16", "-f32", "-q8_0", "-q4_k_m", "-q4_k"] {
+            if let Some(base) = stem_lc.strip_suffix(suffix)
+                && req.eq_ignore_ascii_case(base)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn kv_dtype_name(dt: DType) -> &'static str {
+    match dt {
+        DType::NvFp4 => "nvfp4",
+        DType::Q8_0 => "int8",
+        DType::F16 => "fp16",
+        DType::Fp8E4m3 => "fp8",
+        DType::Bf16 => "bf16",
+        _ => "other",
+    }
+}
 
 pub struct AuxModelsHost {
     rt_ptr: *mut CudaRuntime,
@@ -178,24 +254,78 @@ impl AuxModelsHost {
     }
 
     pub fn embeddings(&self, req: EmbeddingsRequest) -> Result<EmbeddingsResponse, ServerError> {
+        self.embeddings_with_engine(req, None)
+    }
+
+    pub fn embeddings_with_engine(
+        &self,
+        req: EmbeddingsRequest,
+        engine: Option<&CalderaEngine>,
+    ) -> Result<EmbeddingsResponse, ServerError> {
         let Some(ref emb) = *self.embedder else {
             return Err(ServerError::NotFound(
                 "embeddings model is not loaded".to_string(),
             ));
         };
-        let hidden = emb.config().hidden_size;
-        if let Some(dims) = req.dimensions
-            && dims > hidden
+        let loaded_id = emb.config().model_id.as_str();
+        if let Some(ref requested) = req.model
+            && !aux_model_matches(requested, loaded_id, &emb.config().path)
         {
-            return Err(ServerError::BadRequest(format!(
-                "dimensions {dims} exceeds model hidden_size {hidden}"
+            return Err(ServerError::NotFound(format!(
+                "embeddings model '{}' not found (loaded: '{loaded_id}')",
+                requested.trim()
             )));
         }
-        let refs: Vec<&str> = req.inputs.iter().map(String::as_str).collect();
-        let res = {
+        let hidden = emb.config().hidden_size;
+        if let Some(dims) = req.dimensions
+            && (dims == 0 || dims > hidden)
+        {
+            return Err(ServerError::BadRequest(format!(
+                "dimensions {dims} must be in 1..={hidden}"
+            )));
+        }
+        let seqs: Vec<Vec<u32>> = if !req.token_inputs.is_empty() {
+            let max_ctx = emb.config().max_context_len.max(1);
+            let mut out = Vec::with_capacity(req.token_inputs.len());
+            for toks in &req.token_inputs {
+                if toks.is_empty() {
+                    return Err(ServerError::BadRequest(
+                        "token input sequence must not be empty".to_string(),
+                    ));
+                }
+                let capped = if toks.len() > max_ctx {
+                    toks[..max_ctx].to_vec()
+                } else {
+                    toks.clone()
+                };
+                out.push(capped);
+            }
+            out
+        } else {
+            if req.inputs.is_empty() {
+                return Err(ServerError::BadRequest(
+                    "input must not be empty".to_string(),
+                ));
+            }
+            let refs: Vec<&str> = req.inputs.iter().map(String::as_str).collect();
+            emb.tokenize_texts(&refs).map_err(map_aux_model_error)?
+        };
+        let res = if let Some(eng) = engine {
+            eng.run_aux_coordinated(|arena_opt| {
+                let _guard = self.run_mu.lock().unwrap();
+                match arena_opt {
+                    Some((arena, cache, max_shrink, weights)) => emb
+                        .embed_token_batches_with_arena(
+                            &seqs, true, arena, cache, max_shrink, false, weights,
+                        ),
+                    None => emb.embed_token_batches(&seqs, true),
+                }
+            })
+            .map_err(map_aux_engine_error)?
+        } else {
             let _guard = self.run_mu.lock().unwrap();
-            emb.embed_texts(&refs)
-                .map_err(|e| ServerError::Internal(e.to_string()))?
+            emb.embed_token_batches(&seqs, true)
+                .map_err(map_aux_model_error)?
         };
         let data = res
             .embeddings
@@ -218,7 +348,7 @@ impl AuxModelsHost {
             model: req
                 .model
                 .filter(|m| !m.trim().is_empty())
-                .unwrap_or_else(|| emb.config().model_id.clone()),
+                .unwrap_or_else(|| loaded_id.to_string()),
             data,
             prompt_tokens: res.total_tokens as u32,
             borrow_ms: res.borrow_ms,
@@ -228,35 +358,86 @@ impl AuxModelsHost {
     }
 
     pub fn rerank(&self, req: RerankRequest) -> Result<RerankResponse, ServerError> {
+        self.rerank_with_engine(req, None)
+    }
+
+    pub fn rerank_with_engine(
+        &self,
+        req: RerankRequest,
+        engine: Option<&CalderaEngine>,
+    ) -> Result<RerankResponse, ServerError> {
         let Some(ref rr) = *self.reranker else {
             return Err(ServerError::NotFound(
                 "reranker model is not loaded".to_string(),
             ));
         };
+        let loaded_id = rr.config().model_id.as_str();
+        if let Some(ref requested) = req.model
+            && !aux_model_matches(requested, loaded_id, &rr.config().path)
+        {
+            return Err(ServerError::NotFound(format!(
+                "reranker model '{}' not found (loaded: '{loaded_id}')",
+                requested.trim()
+            )));
+        }
+        let model_label = req
+            .model
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| loaded_id.to_string());
+        if req.documents.is_empty() || req.top_n == Some(0) {
+            return Ok(RerankResponse {
+                model: model_label,
+                results: Vec::new(),
+                prompt_tokens: 0,
+                borrow_ms: 0.0,
+                compute_ms: 0.0,
+                total_ms: 0.0,
+            });
+        }
+        let t0 = Instant::now();
         let refs: Vec<&str> = req.documents.iter().map(String::as_str).collect();
-        let res = {
+        let seqs = rr
+            .tokenize_pairs(&req.query, &refs)
+            .map_err(map_aux_model_error)?;
+        let total_tokens: usize = seqs.iter().map(Vec::len).sum();
+        let (scores, borrow_ms, compute_ms, _borrowed) = if let Some(eng) = engine {
+            eng.run_aux_coordinated(|arena_opt| {
+                let _guard = self.run_mu.lock().unwrap();
+                match arena_opt {
+                    Some((arena, cache, max_shrink, weights)) => rr.score_token_batches_with_arena(
+                        &seqs, arena, cache, max_shrink, false, weights,
+                    ),
+                    None => rr.score_token_batches(&seqs),
+                }
+            })
+            .map_err(map_aux_engine_error)?
+        } else {
             let _guard = self.run_mu.lock().unwrap();
-            rr.rerank(&req.query, &refs, req.top_n)
-                .map_err(|e| ServerError::Internal(e.to_string()))?
+            rr.score_token_batches(&seqs).map_err(map_aux_model_error)?
         };
-        let results = res
-            .results
+        let mut indexed: Vec<RerankResultItem> = scores
             .into_iter()
-            .map(|r| RerankResultItem {
-                index: r.index,
-                relevance_score: r.relevance_score,
+            .enumerate()
+            .map(|(index, relevance_score)| RerankResultItem {
+                index,
+                relevance_score,
             })
             .collect();
+        indexed.sort_by(|a, b| {
+            b.relevance_score
+                .total_cmp(&a.relevance_score)
+                .then_with(|| a.index.cmp(&b.index))
+        });
+        if let Some(n) = req.top_n {
+            indexed.truncate(n);
+        }
         Ok(RerankResponse {
-            model: req
-                .model
-                .filter(|m| !m.trim().is_empty())
-                .unwrap_or_else(|| rr.config().model_id.clone()),
-            results,
-            prompt_tokens: res.total_tokens as u32,
-            borrow_ms: res.borrow_ms,
-            compute_ms: res.h2d_compute_ms,
-            total_ms: res.total_ms,
+            model: model_label,
+            results: indexed,
+            prompt_tokens: total_tokens as u32,
+            borrow_ms,
+            compute_ms,
+            total_ms: t0.elapsed().as_secs_f64() * 1000.0,
         })
     }
 }
@@ -400,11 +581,92 @@ impl CodecStreamDecoder {
     }
 }
 
-struct InFlightGuard(Arc<AtomicUsize>);
+struct InFlightGuard {
+    in_flight: Arc<AtomicUsize>,
+    active_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    request_id: String,
+    activity_clock: Option<(Instant, Arc<AtomicU64>)>,
+}
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        if !self.request_id.is_empty() {
+            self.active_cancels.lock().unwrap().remove(&self.request_id);
+        }
+        if let Some((epoch, ref last_ms)) = self.activity_clock {
+            last_ms.store(epoch.elapsed().as_millis() as u64, Ordering::Release);
+        }
+        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct StopSequenceFilter {
+    stops: Vec<String>,
+    holdback_bytes: usize,
+    buf: String,
+}
+
+impl StopSequenceFilter {
+    fn new(stop_sequences: &[String]) -> Self {
+        let stops: Vec<String> = stop_sequences
+            .iter()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect();
+        let max_len = stops.iter().map(String::len).max().unwrap_or(0);
+        Self {
+            stops,
+            holdback_bytes: max_len.saturating_sub(1),
+            buf: String::new(),
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        !self.stops.is_empty()
+    }
+
+    fn push(&mut self, delta: &str) -> (String, Option<String>) {
+        if self.stops.is_empty() {
+            return (delta.to_string(), None);
+        }
+        self.buf.push_str(delta);
+        let mut earliest: Option<(usize, &str)> = None;
+        for stop in &self.stops {
+            if let Some(pos) = self.buf.find(stop.as_str()) {
+                match earliest {
+                    None => earliest = Some((pos, stop.as_str())),
+                    Some((prev_pos, prev_s))
+                        if pos < prev_pos || (pos == prev_pos && stop.len() > prev_s.len()) =>
+                    {
+                        earliest = Some((pos, stop.as_str()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some((pos, stop_s)) = earliest {
+            let emit = self.buf[..pos].to_string();
+            let matched = stop_s.to_string();
+            self.buf.clear();
+            return (emit, Some(matched));
+        }
+        if self.buf.len() <= self.holdback_bytes {
+            return (String::new(), None);
+        }
+        let mut cut = self.buf.len() - self.holdback_bytes;
+        while cut > 0 && !self.buf.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if cut == 0 {
+            return (String::new(), None);
+        }
+        let emit = self.buf[..cut].to_string();
+        self.buf.drain(..cut);
+        (emit, None)
+    }
+
+    fn flush_remaining(&mut self) -> String {
+        std::mem::take(&mut self.buf)
     }
 }
 
@@ -416,6 +678,9 @@ pub struct EngineService {
     served_model_name: Option<String>,
     aux: Option<Arc<AuxModelsHost>>,
     in_flight: Arc<AtomicUsize>,
+    retired: AtomicBool,
+    active_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    activity_clock: Option<(Instant, Arc<AtomicU64>)>,
     created: u64,
 }
 
@@ -467,6 +732,9 @@ impl EngineService {
             served_model_name: served_model_name.filter(|s| !s.trim().is_empty()),
             aux: None,
             in_flight: Arc::new(AtomicUsize::new(0)),
+            retired: AtomicBool::new(false),
+            active_cancels: Arc::new(Mutex::new(HashMap::new())),
+            activity_clock: None,
             created,
         }
     }
@@ -475,8 +743,21 @@ impl EngineService {
         self.in_flight.load(Ordering::Acquire)
     }
 
+    pub fn mark_retired(&self) {
+        self.retired.store(true, Ordering::Release);
+        let cancels = self.active_cancels.lock().unwrap();
+        for c in cancels.values() {
+            c.store(true, Ordering::Release);
+        }
+    }
+
     pub fn with_aux(mut self, aux: Option<Arc<AuxModelsHost>>) -> Self {
         self.aux = aux;
+        self
+    }
+
+    pub fn with_activity_clock(mut self, epoch: Instant, last_used_ms: Arc<AtomicU64>) -> Self {
+        self.activity_clock = Some((epoch, last_used_ms));
         self
     }
 
@@ -636,6 +917,63 @@ impl InferenceService for DeferredEngineService {
             ReadyService::Registry(svc) => svc.rerank(req),
         }
     }
+
+    fn cancel_request(&self, request_id: &str) -> bool {
+        match self.inner.read().unwrap().as_ref() {
+            Some(ReadyService::Engine(svc)) => svc.cancel_request(request_id),
+            Some(ReadyService::AuxOnly(svc)) => svc.cancel_request(request_id),
+            Some(ReadyService::Registry(svc)) => svc.cancel_request(request_id),
+            None => false,
+        }
+    }
+
+    fn models_state(&self) -> Vec<ModelRuntimeState> {
+        match self.inner.read().unwrap().as_ref() {
+            Some(ReadyService::Engine(svc)) => svc.models_state(),
+            Some(ReadyService::AuxOnly(svc)) => svc.models_state(),
+            Some(ReadyService::Registry(svc)) => svc.models_state(),
+            None => Vec::new(),
+        }
+    }
+
+    fn ui_state(&self) -> ServiceUiSnapshot {
+        match self.inner.read().unwrap().as_ref() {
+            Some(ReadyService::Engine(svc)) => svc.ui_state(),
+            Some(ReadyService::AuxOnly(svc)) => svc.ui_state(),
+            Some(ReadyService::Registry(svc)) => svc.ui_state(),
+            None => {
+                let mem = read_mem_snapshot();
+                ServiceUiSnapshot {
+                    telemetry: self.telemetry(),
+                    models: Vec::new(),
+                    slots: Vec::new(),
+                    hardware: HardwareMemoryState {
+                        ram_total_mib: mem.mem_total_bytes / (1 << 20),
+                        ram_available_mib: mem.effective_available_bytes() / (1 << 20),
+                        cgroup_limit_mib: mem.cgroup_memory_max.map(|v| v / (1 << 20)),
+                        zfs_arc_mib: mem.zfs_arc_size_bytes.map(|v| v / (1 << 20)),
+                        ..HardwareMemoryState::default()
+                    },
+                }
+            }
+        }
+    }
+
+    fn load_model(&self, model_id: &str) -> Result<ModelRuntimeState, ServerError> {
+        match self.ready()? {
+            ReadyService::Engine(svc) => svc.load_model(model_id),
+            ReadyService::AuxOnly(svc) => svc.load_model(model_id),
+            ReadyService::Registry(svc) => svc.load_model(model_id),
+        }
+    }
+
+    fn unload_model(&self, model_id: &str) -> Result<IdleReleaseAck, ServerError> {
+        match self.ready()? {
+            ReadyService::Engine(svc) => svc.unload_model(model_id),
+            ReadyService::AuxOnly(svc) => svc.unload_model(model_id),
+            ReadyService::Registry(svc) => svc.unload_model(model_id),
+        }
+    }
 }
 
 impl InferenceService for EngineService {
@@ -669,6 +1007,11 @@ impl InferenceService for EngineService {
     }
 
     fn swap_abl4(&self, req: SwapAbl4Request) -> Result<ControlAck, ServerError> {
+        if self.retired.load(Ordering::Acquire) {
+            return Err(ServerError::ServiceUnavailable(
+                "model instance is unloading".to_string(),
+            ));
+        }
         let scale = req.scale.unwrap_or(1.0);
         let state = self
             .engine
@@ -682,6 +1025,11 @@ impl InferenceService for EngineService {
     }
 
     fn swap_lora(&self, req: SwapLoraRequest) -> Result<ControlAck, ServerError> {
+        if self.retired.load(Ordering::Acquire) {
+            return Err(ServerError::ServiceUnavailable(
+                "model instance is unloading".to_string(),
+            ));
+        }
         let scale = req.scale.unwrap_or(1.0);
         let state = self
             .engine
@@ -695,6 +1043,11 @@ impl InferenceService for EngineService {
     }
 
     fn set_debug_taps(&self, req: DebugTapConfig) -> Result<DebugTapStatus, ServerError> {
+        if self.retired.load(Ordering::Acquire) {
+            return Err(ServerError::ServiceUnavailable(
+                "model instance is unloading".to_string(),
+            ));
+        }
         let applied = self.engine.set_debug_taps(DebugTapSettings {
             enabled: req.enabled,
             layers: req.layers,
@@ -735,6 +1088,11 @@ impl InferenceService for EngineService {
     }
 
     fn generate(&self, req: GenerationRequest) -> Result<GenerationStream, ServerError> {
+        if self.retired.load(Ordering::Acquire) {
+            return Err(ServerError::ServiceUnavailable(
+                "model instance is unloading".to_string(),
+            ));
+        }
         let render_req = ChatRenderRequest {
             messages: req.messages.clone(),
             tools: req.prompt_tools.clone(),
@@ -743,14 +1101,26 @@ impl InferenceService for EngineService {
             reasoning_effort: req.reasoning_effort.clone(),
             json_schema: req.json_schema.clone(),
         };
-        let rendered_prompt = self
+        let encoded = self
             .codec
-            .render_chat(&render_req)
+            .encode_chat(&render_req)
             .map_err(|e| ServerError::BadRequest(e.to_string()))?;
-        let mut prompt_tokens = self
-            .codec
-            .encode(&rendered_prompt)
-            .map_err(|e| ServerError::BadRequest(e.to_string()))?;
+        let rendered_prompt = encoded.rendered;
+        let mut prompt_tokens = encoded.tokens;
+        let prompt_images: Vec<ImageAttachment> = if !encoded.images.is_empty() {
+            encoded.images.into_iter().map(|e| e.image).collect()
+        } else {
+            req.images.clone()
+        };
+        for img in &prompt_images {
+            validate_image_bytes(&img.bytes)
+                .map_err(|e| ServerError::BadRequest(format!("invalid image attachment: {e}")))?;
+        }
+        if !prompt_images.is_empty() && !self.engine.has_vision() {
+            return Err(ServerError::BadRequest(
+                "active model does not support image inputs".to_string(),
+            ));
+        }
         if prompt_tokens.is_empty() {
             let fallback = if self.codec.dialect() == ChatDialect::MistralTekken {
                 1
@@ -823,13 +1193,27 @@ impl InferenceService for EngineService {
             _ => None,
         };
 
-        let max_new_tokens = req.max_tokens.unwrap_or(256).max(1) as usize;
+        let ctx_size = self
+            .engine
+            .startup_info()
+            .ctx_size
+            .max(prompt_tokens.len() + 1);
+        let default_max_tokens = ctx_size.saturating_sub(prompt_tokens.len()).max(1);
+        let max_new_tokens = req
+            .max_tokens
+            .map(|m| (m as usize).max(1))
+            .unwrap_or(default_max_tokens);
         let initial_sampling = SamplingParams {
             temperature: req.temperature.unwrap_or(0.0),
             top_p: req.top_p.unwrap_or(1.0),
-            min_p: 0.0,
-            seed: 0,
+            top_k: req.top_k.unwrap_or(0) as usize,
+            min_p: req.min_p.unwrap_or(0.0),
+            repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
+            presence_penalty: req.presence_penalty.unwrap_or(0.0),
+            frequency_penalty: req.frequency_penalty.unwrap_or(0.0),
+            seed: req.seed.unwrap_or_else(next_random_seed),
             banned_tokens: Vec::new(),
+            eos_fallback_token: self.codec.eos_token_ids().first().copied(),
         };
 
         let (tx, rx) = mpsc::channel(64);
@@ -838,8 +1222,24 @@ impl InferenceService for EngineService {
         let grammar_engine = self.grammar_engine.clone();
         let loop_mode = self.loop_breaker_mode;
         let prompt_len = prompt_tokens.len() as u32;
+        let cancel_flag = Arc::clone(&req.cancel);
+        let request_id = req.request_id.clone();
+        if !request_id.is_empty() {
+            self.active_cancels
+                .lock()
+                .unwrap()
+                .insert(request_id.clone(), Arc::clone(&cancel_flag));
+        }
         self.in_flight.fetch_add(1, Ordering::AcqRel);
-        let in_flight_guard = InFlightGuard(Arc::clone(&self.in_flight));
+        let in_flight_guard = InFlightGuard {
+            in_flight: Arc::clone(&self.in_flight),
+            active_cancels: Arc::clone(&self.active_cancels),
+            request_id,
+            activity_clock: self
+                .activity_clock
+                .as_ref()
+                .map(|(e, a)| (*e, Arc::clone(a))),
+        };
 
         tokio::task::spawn_blocking(move || {
             let _in_flight = in_flight_guard;
@@ -849,15 +1249,18 @@ impl InferenceService for EngineService {
 
             let eos_ids = codec.eos_token_ids().to_vec();
             let mut sampling = initial_sampling;
-            let mut completion_tokens = 0u32;
+            let mut completion_tokens: u32;
             let mut saw_tool_calls = false;
             let mut aborted = false;
             let mut hit_eos = false;
             let mut hit_stop_seq: Option<String> = None;
             let mut emitted_any_client_event = false;
             let mut retry_used = false;
+            let mut stop_filter: StopSequenceFilter;
 
             let (mut parser, res) = loop {
+                completion_tokens = 0;
+                stop_filter = StopSequenceFilter::new(&req.stop_sequences);
                 let active_tools = match &req.tool_choice {
                     ToolChoice::None => Vec::new(),
                     ToolChoice::Tool(name) => req
@@ -872,6 +1275,7 @@ impl InferenceService for EngineService {
                 parser_cfg.tools = active_tools.clone();
                 parser_cfg.loop_breaker_mode = loop_mode;
                 parser_cfg.json_answer = req.json_schema.is_some();
+                parser_cfg.enable_thinking = req.enable_thinking && !disable_mistral_think;
                 parser_cfg.stop_on_tool_prefix = req.keep_tool_prefix
                     || (req.tool_choice == ToolChoice::None && !req.prompt_tools.is_empty());
                 let mut parser =
@@ -882,9 +1286,7 @@ impl InferenceService for EngineService {
                     && (start_think_close.is_some() || step0_allowed.is_some());
 
                 let grammar_ctrl = RefCell::new(if let Some(ref ge) = grammar_engine {
-                    let built = if !active_tools.is_empty()
-                        && codec.dialect() != ChatDialect::MuseGlimmer
-                    {
+                    let built = if !active_tools.is_empty() {
                         let cfg = match &req.tool_choice {
                             ToolChoice::Any | ToolChoice::Tool(_) => {
                                 LazyGrammarConfig::forced_tool_calls(
@@ -910,9 +1312,7 @@ impl InferenceService for EngineService {
                             }
                         };
                         ge.create_lazy_controller(cfg).ok()
-                    } else if active_tools.is_empty()
-                        && let Some(ref schema) = req.json_schema
-                    {
+                    } else if let Some(ref schema) = req.json_schema {
                         ge.create_lazy_controller(LazyGrammarConfig::json_schema_after_think(
                             codec.dialect(),
                             schema.clone(),
@@ -936,23 +1336,33 @@ impl InferenceService for EngineService {
                 let grammar_stopped: RefCell<bool> = RefCell::new(false);
                 let step_counter: RefCell<usize> = RefCell::new(0);
                 let mut decode_stream = CodecStreamDecoder::new(Arc::clone(&codec));
-                let mut text_tail = String::new();
                 let mut retry_temp: Option<f32> = None;
                 let mut failed_tool_token: Option<u32> = None;
+                let mut recent_tokens: Vec<u32> = Vec::new();
+                let tool_close_tok: Option<u32> = tags
+                    .tool_call_close
+                    .and_then(|t| codec.encode(t).ok())
+                    .and_then(|v| (v.len() == 1).then_some(v[0]));
 
                 let single_tok_triggers = matches!(codec.dialect(), ChatDialect::MistralTekken)
                     && codec.encode("[TOOL_CALLS]").is_ok_and(|v| v.len() == 1)
                     && codec.encode("[/THINK]").is_ok_and(|v| v.len() == 1);
                 let allow_paired_spec = step0_allowed.is_none()
                     && (grammar_ctrl.borrow().is_none() || single_tok_triggers);
-                let res = engine.run_generation_lazy_mask(
+                let mut prefill_cb = |done: u32, total: u32, tok_s: f64| {
+                    let _ = tx.try_send(GenerationEvent::PrefillProgress { done, total, tok_s });
+                };
+                let res = engine.run_generation_controlled(
                     &prompt_tokens,
+                    &prompt_images,
                     max_new_tokens,
                     sampling.clone(),
                     RequestPriority::Interactive,
                     false,
                     &persistent_banned,
                     allow_paired_spec,
+                    Some(Arc::clone(&cancel_flag)),
+                    Some(&mut prefill_cb),
                     || {
                         (*step_counter.borrow() == 0 && step0_allowed.is_some())
                             || !pending_banned_tokens.borrow().is_empty()
@@ -999,10 +1409,14 @@ impl InferenceService for EngineService {
                     },
                     |info| {
                         *step_counter.borrow_mut() += 1;
-                        completion_tokens += 1;
                         if *grammar_stopped.borrow() || eos_ids.contains(&info.token_id) {
                             hit_eos = true;
-                            return Ok(false);
+                            return Ok(TokenStepDecision::Stop);
+                        }
+                        completion_tokens += 1;
+                        recent_tokens.push(info.token_id);
+                        if recent_tokens.len() > 256 {
+                            recent_tokens.drain(..128);
                         }
                         let piece = match decode_stream.step(info.token_id) {
                             Ok(Some(text)) => text,
@@ -1034,6 +1448,18 @@ impl InferenceService for EngineService {
                                     let _ = ctrl.rollback(rollback_tokens);
                                 }
                                 decode_stream = CodecStreamDecoder::new(Arc::clone(&codec));
+                                let close_str = start_think_close.unwrap_or(tags.think_close);
+                                let inject_tokens = codec.encode(close_str).unwrap_or_default();
+                                if let Some(ref mut ctrl) = *grammar_ctrl.borrow_mut() {
+                                    for &itok in &inject_tokens {
+                                        let ipiece = codec.decode_raw(&[itok]).unwrap_or_default();
+                                        let _ = ctrl.commit_token(itok, &ipiece);
+                                    }
+                                }
+                                return Ok(TokenStepDecision::RollbackAndInject {
+                                    rollback_tokens,
+                                    inject_tokens,
+                                });
                             }
                             RecoveryAction::RollbackAndRetryTool {
                                 rollback_tokens,
@@ -1043,12 +1469,23 @@ impl InferenceService for EngineService {
                                     let _ = ctrl.rollback(rollback_tokens);
                                 }
                                 decode_stream = CodecStreamDecoder::new(Arc::clone(&codec));
+                                let offending = if tool_close_tok == Some(info.token_id) {
+                                    let back = rollback_tokens.min(recent_tokens.len());
+                                    recent_tokens
+                                        .get(recent_tokens.len().saturating_sub(back))
+                                        .copied()
+                                        .filter(|&t| Some(t) != tool_close_tok)
+                                } else {
+                                    Some(info.token_id)
+                                };
                                 if !retry_used && !emitted_any_client_event {
                                     retry_temp = Some(retry_temperature);
-                                    failed_tool_token = Some(info.token_id);
-                                    return Ok(false);
+                                    failed_tool_token = offending;
+                                    return Ok(TokenStepDecision::Stop);
                                 }
-                                pending_banned_tokens.borrow_mut().push(info.token_id);
+                                if let Some(tok) = offending {
+                                    pending_banned_tokens.borrow_mut().push(tok);
+                                }
                             }
                             RecoveryAction::AbortToolCall { .. } => {
                                 aborted = true;
@@ -1059,42 +1496,78 @@ impl InferenceService for EngineService {
                             completion_tokens,
                         };
                         for ev in step_out.events {
-                            match &ev {
+                            match ev {
                                 ParseEvent::TextDelta(t) => {
-                                    text_tail.push_str(t);
-                                    trim_text_tail(&mut text_tail, 256);
+                                    let (safe, matched) = stop_filter.push(&t);
+                                    if !safe.is_empty() {
+                                        emitted_any_client_event = true;
+                                        if tx
+                                            .blocking_send(GenerationEvent::TextDelta(safe))
+                                            .is_err()
+                                        {
+                                            cancel_flag.store(true, Ordering::Release);
+                                            return Ok(TokenStepDecision::Stop);
+                                        }
+                                    }
+                                    if let Some(stop_s) = matched {
+                                        hit_stop_seq = Some(stop_s);
+                                        return Ok(TokenStepDecision::Stop);
+                                    }
                                 }
-                                ParseEvent::ToolCallStart { .. }
-                                | ParseEvent::ToolCallComplete(_) => saw_tool_calls = true,
-                                ParseEvent::ToolCallAborted { .. } => aborted = true,
-                                ParseEvent::ThinkingDelta(_)
-                                | ParseEvent::ToolCallArgsDelta { .. } => {}
-                            }
-                            emitted_any_client_event = true;
-                            if tx
-                                .blocking_send(GenerationEvent::from_parse_event(ev, usage))
-                                .is_err()
-                            {
-                                return Ok(false);
-                            }
-                            if aborted {
-                                return Ok(false);
+                                ParseEvent::ThinkingDelta(t) => {
+                                    if req.enable_thinking && !disable_mistral_think {
+                                        emitted_any_client_event = true;
+                                    }
+                                    if tx.blocking_send(GenerationEvent::ThinkingDelta(t)).is_err()
+                                    {
+                                        cancel_flag.store(true, Ordering::Release);
+                                        return Ok(TokenStepDecision::Stop);
+                                    }
+                                }
+                                other => {
+                                    if stop_filter.is_active() {
+                                        let tail = stop_filter.flush_remaining();
+                                        if !tail.is_empty() {
+                                            emitted_any_client_event = true;
+                                            if tx
+                                                .blocking_send(GenerationEvent::TextDelta(tail))
+                                                .is_err()
+                                            {
+                                                cancel_flag.store(true, Ordering::Release);
+                                                return Ok(TokenStepDecision::Stop);
+                                            }
+                                        }
+                                    }
+                                    match &other {
+                                        ParseEvent::ToolCallStart { .. }
+                                        | ParseEvent::ToolCallComplete(_) => saw_tool_calls = true,
+                                        ParseEvent::ToolCallAborted { .. } => aborted = true,
+                                        _ => {}
+                                    }
+                                    emitted_any_client_event = true;
+                                    if tx
+                                        .blocking_send(GenerationEvent::from_parse_event(
+                                            other, usage,
+                                        ))
+                                        .is_err()
+                                    {
+                                        cancel_flag.store(true, Ordering::Release);
+                                        return Ok(TokenStepDecision::Stop);
+                                    }
+                                    if aborted {
+                                        return Ok(TokenStepDecision::Stop);
+                                    }
+                                }
                             }
                         }
                         if aborted {
-                            return Ok(false);
+                            return Ok(TokenStepDecision::Stop);
                         }
                         if hit_tool_prefix_stop {
                             hit_stop_seq = Some(tags.tool_call_open.to_string());
-                            return Ok(false);
+                            return Ok(TokenStepDecision::Stop);
                         }
-                        for stop_s in &req.stop_sequences {
-                            if !stop_s.is_empty() && text_tail.ends_with(stop_s) {
-                                hit_stop_seq = Some(stop_s.clone());
-                                return Ok(false);
-                            }
-                        }
-                        Ok(true)
+                        Ok(TokenStepDecision::Continue)
                     },
                 );
 
@@ -1123,6 +1596,12 @@ impl InferenceService for EngineService {
             };
             match res {
                 Ok(run) => {
+                    if !aborted && hit_stop_seq.is_none() {
+                        let tail = stop_filter.flush_remaining();
+                        if !tail.is_empty() {
+                            let _ = tx.blocking_send(GenerationEvent::TextDelta(tail));
+                        }
+                    }
                     if !aborted {
                         for ev in parser.finish() {
                             if matches!(ev, ParseEvent::ToolCallComplete(_)) {
@@ -1184,7 +1663,7 @@ impl InferenceService for EngineService {
                 "embeddings model is not loaded".to_string(),
             ));
         };
-        aux.embeddings(req)
+        aux.embeddings_with_engine(req, Some(&self.engine))
     }
 
     fn rerank(&self, req: RerankRequest) -> Result<RerankResponse, ServerError> {
@@ -1193,17 +1672,109 @@ impl InferenceService for EngineService {
                 "reranker model is not loaded".to_string(),
             ));
         };
-        aux.rerank(req)
+        aux.rerank_with_engine(req, Some(&self.engine))
     }
-}
 
-fn trim_text_tail(text_tail: &mut String, max_bytes: usize) {
-    if text_tail.len() > max_bytes {
-        let mut cut = text_tail.len() - max_bytes;
-        while cut < text_tail.len() && !text_tail.is_char_boundary(cut) {
-            cut += 1;
+    fn cancel_request(&self, request_id: &str) -> bool {
+        if let Some(flag) = self.active_cancels.lock().unwrap().get(request_id) {
+            flag.store(true, Ordering::Release);
+            true
+        } else {
+            false
         }
-        text_tail.drain(..cut);
+    }
+
+    fn models_state(&self) -> Vec<ModelRuntimeState> {
+        let snap = self.engine.ui_snapshot();
+        let active = self.engine.is_gpu_resident();
+        let mut out = vec![ModelRuntimeState {
+            id: self.effective_model_id(),
+            residency: if active {
+                ModelResidency::CoResidentVram
+            } else {
+                ModelResidency::Cold
+            },
+            active,
+            vram_mib: snap.telemetry.vram_used_mib,
+            ram_mib: snap.telemetry.ram_pool_mib,
+            ctx_size: Some(snap.ctx_size),
+            kv_dtype: Some(kv_dtype_name(snap.kv_dtype).to_string()),
+            active_requests: self.in_flight(),
+        }];
+        if let Some(ref aux) = self.aux {
+            let aux_ram = (aux.pinned_host_bytes() as u64) / (1 << 20);
+            for m in aux.list_models() {
+                out.push(ModelRuntimeState {
+                    id: m.id,
+                    residency: ModelResidency::WarmRam,
+                    active: true,
+                    vram_mib: 0,
+                    ram_mib: aux_ram,
+                    ctx_size: None,
+                    kv_dtype: None,
+                    active_requests: 0,
+                });
+            }
+        }
+        out
+    }
+
+    fn ui_state(&self) -> ServiceUiSnapshot {
+        let snap = self.engine.ui_snapshot();
+        let model_id = self.effective_model_id();
+        let mut telemetry = TelemetryMetadata {
+            active_model: model_id.clone(),
+            vram_used_mib: snap.telemetry.vram_used_mib,
+            vram_free_mib: snap.telemetry.vram_free_mib,
+            ram_pool_mib: snap.telemetry.ram_pool_mib,
+            expert_hit_pct: snap.telemetry.expert_hit_pct,
+            active_requests: snap.telemetry.active_requests,
+            loop_breaker_events: snap.telemetry.loop_breaker_events,
+        };
+        if !self.engine.is_gpu_resident() {
+            telemetry.active_model.clear();
+        }
+        let slots = snap
+            .slots
+            .into_iter()
+            .map(|s| SlotState {
+                id: s.id,
+                state: if s.in_decode {
+                    "decode".to_string()
+                } else if s.busy {
+                    "prefill".to_string()
+                } else if s.tokens > 0 {
+                    "cached".to_string()
+                } else {
+                    "idle".to_string()
+                },
+                request_id: None,
+                model: Some(model_id.clone()),
+                prompt_tokens: s.tokens as u32,
+                cached_tokens: if s.busy { 0 } else { s.tokens as u32 },
+                generated_tokens: 0,
+                ctx_size: Some(s.ctx_size),
+            })
+            .collect();
+        let hardware = HardwareMemoryState {
+            vram_total_mib: snap.vram_total_mib,
+            vram_used_mib: snap.telemetry.vram_used_mib,
+            vram_free_mib: snap.telemetry.vram_free_mib,
+            vram_weights_mib: snap.vram_weights_mib,
+            vram_experts_mib: snap.vram_experts_mib,
+            vram_kv_mib: snap.vram_kv_mib,
+            ram_total_mib: snap.ram_total_mib,
+            ram_available_mib: snap.ram_available_mib,
+            ram_pool_mib: snap.telemetry.ram_pool_mib,
+            cgroup_limit_mib: snap.cgroup_limit_mib,
+            zfs_arc_mib: snap.zfs_arc_mib,
+        };
+        ServiceUiSnapshot {
+            telemetry,
+            models: self.models_state(),
+            slots,
+            hardware,
+        }
     }
 }
 
@@ -1257,22 +1828,6 @@ mod tests {
             table[b as usize] = char::from_u32(c).unwrap();
         }
         table
-    }
-
-    #[test]
-    fn trim_text_tail_handles_multibyte_boundaries_without_growing() {
-        let mut tail = "\u{1F600}".repeat(64);
-        tail.push('a');
-        assert_eq!(tail.len(), 257);
-        trim_text_tail(&mut tail, 256);
-        assert_eq!(tail.len(), 253);
-        assert!(tail.ends_with('a'));
-
-        for _ in 0..100 {
-            tail.push('\u{1F600}');
-            trim_text_tail(&mut tail, 256);
-            assert!(tail.len() <= 256);
-        }
     }
 
     #[test]
@@ -1407,10 +1962,48 @@ mod tests {
         (status, serde_json::from_str(body_str).unwrap())
     }
 
+    #[test]
+    fn stop_sequence_filter_holds_back_without_leakage() {
+        let mut f = StopSequenceFilter::new(&["STOP".to_string(), "END!".to_string()]);
+        let mut emitted = String::new();
+        let mut matched = None;
+        for chunk in ["hel", "lo ST", "OP trailing"] {
+            let (out, m) = f.push(chunk);
+            emitted.push_str(&out);
+            if m.is_some() {
+                matched = m;
+                break;
+            }
+        }
+        assert_eq!(matched.as_deref(), Some("STOP"));
+        assert_eq!(emitted, "hello ");
+
+        let mut f2 = StopSequenceFilter::new(&["</done>".to_string()]);
+        let (o1, m1) = f2.push("abc</done>xyz");
+        assert_eq!(o1, "abc");
+        assert_eq!(m1.as_deref(), Some("</done>"));
+
+        let mut f3 = StopSequenceFilter::new(&["STOP".to_string()]);
+        let mut clean = String::new();
+        for chunk in ["привет ", "ST", " мир"] {
+            let (out, m) = f3.push(chunk);
+            assert!(m.is_none());
+            clean.push_str(&out);
+        }
+        clean.push_str(&f3.flush_remaining());
+        assert_eq!(clean, "привет ST мир");
+    }
+
     #[tokio::test]
     async fn aux_only_http_server_serves_real_embeddings_and_rerank() {
-        let emb_path = Path::new("/mnt/models/aux/v5-small-retrieval-F16.gguf");
-        let rr_path = Path::new("/mnt/models/aux/Qwen3-Reranker-0.6B-BF16.gguf");
+        let Ok(emb_env) = std::env::var("CALDERA_TEST_EMBED_MODEL") else {
+            return;
+        };
+        let Ok(rr_env) = std::env::var("CALDERA_TEST_RERANK_MODEL") else {
+            return;
+        };
+        let emb_path = Path::new(&emb_env);
+        let rr_path = Path::new(&rr_env);
         if !emb_path.exists() || !rr_path.exists() {
             return;
         }

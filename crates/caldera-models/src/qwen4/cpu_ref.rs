@@ -1917,8 +1917,10 @@ pub fn write_synthetic_qwen4_basalt(
             sec.extend_from_slice(&val.to_le_bytes());
         }
         let bytes = vals.len() * 4;
+        let d0 = ne0.max(1);
+        let d1 = ne1.max(1);
         lines.push(format!(
-            "{name} 0 2 {off} {bytes} {off} {bytes} {ne0} {ne1} 0 0 1 0 0 0 0 0 0 0"
+            "{name} 0 2 {off} {bytes} {off} {bytes} {d0} {d1} 0 0 1 0 0 0 0 0 0 0"
         ));
     }
     fn add_dense_bf16(
@@ -1934,8 +1936,10 @@ pub fn write_synthetic_qwen4_basalt(
             sec.extend_from_slice(&f32_to_bf16(val).to_le_bytes());
         }
         let bytes = vals.len() * 2;
+        let d0 = ne0.max(1);
+        let d1 = ne1.max(1);
         lines.push(format!(
-            "{name} 0 4 {off} {bytes} {off} {bytes} {ne0} {ne1} 0 0 1 0 0 0 0 0 0 0"
+            "{name} 0 4 {off} {bytes} {off} {bytes} {d0} {d1} 0 0 1 0 0 0 0 0 0 0"
         ));
     }
     fn add_dense_f16(
@@ -1951,8 +1955,10 @@ pub fn write_synthetic_qwen4_basalt(
             sec.extend_from_slice(&f32_to_f16(val).to_le_bytes());
         }
         let bytes = vals.len() * 2;
+        let d0 = ne0.max(1);
+        let d1 = ne1.max(1);
         lines.push(format!(
-            "{name} 0 5 {off} {bytes} {off} {bytes} {ne0} {ne1} 0 0 1 0 0 0 0 0 0 0"
+            "{name} 0 5 {off} {bytes} {off} {bytes} {d0} {d1} 0 0 1 0 0 0 0 0 0 0"
         ));
     }
 

@@ -127,20 +127,27 @@ fn read_u32_le<R: Read>(r: &mut R) -> Result<u32, FormatError> {
 }
 
 fn read_f32_vec<R: Read>(r: &mut R, count: usize) -> Result<Vec<f32>, FormatError> {
-    let byte_len = count
+    let _byte_len = count
         .checked_mul(4)
         .ok_or_else(|| FormatError::Invalid("ABL4 float buffer overflow".into()))?;
-    let mut raw = vec![0u8; byte_len];
-    r.read_exact(&mut raw)?;
-    let mut out = Vec::with_capacity(count);
-    for &chunk in raw.as_chunks::<4>().0 {
-        let v = f32::from_le_bytes(chunk);
-        if !v.is_finite() {
-            return Err(FormatError::Invalid(
-                "non-finite float in ABL4 sidecar".into(),
-            ));
+    const CHUNK_FLOATS: usize = 4096;
+    let mut out = Vec::with_capacity(count.min(CHUNK_FLOATS));
+    let mut buf = [0u8; CHUNK_FLOATS * 4];
+    let mut rem = count;
+    while rem > 0 {
+        let take = rem.min(CHUNK_FLOATS);
+        let slice = &mut buf[..take * 4];
+        r.read_exact(slice)?;
+        for &chunk in slice.as_chunks::<4>().0 {
+            let v = f32::from_le_bytes(chunk);
+            if !v.is_finite() {
+                return Err(FormatError::Invalid(
+                    "non-finite float in ABL4 sidecar".into(),
+                ));
+            }
+            out.push(v);
         }
-        out.push(v);
+        rem -= take;
     }
     Ok(out)
 }
@@ -150,19 +157,24 @@ impl Abl4File {
         let f = File::open(path.as_ref())?;
         let file_len = f.metadata()?.len();
         let mut r = BufReader::new(f);
-        let mut parsed = Self::read_from(&mut r)?;
-        if let Some(expected) = parsed.header.expected_file_bytes()
-            && file_len != expected
-        {
-            return Err(FormatError::Invalid(format!(
-                "ABL4 file size {file_len} does not match expected {expected}"
-            )));
-        }
+        let mut parsed = Self::read_from_with_len(&mut r, Some(file_len))?;
         parsed.path = Some(path.as_ref().to_path_buf());
         Ok(parsed)
     }
 
     pub fn read_from<R: Read>(r: &mut R) -> Result<Self, FormatError> {
+        Self::read_from_with_len(r, None)
+    }
+
+    fn read_from_with_len<R: Read>(
+        r: &mut R,
+        expected_len_check: Option<u64>,
+    ) -> Result<Self, FormatError> {
+        if let Some(flen) = expected_len_check
+            && flen < 16
+        {
+            return Err(FormatError::Invalid("ABL4 file shorter than header".into()));
+        }
         let mut magic = [0u8; 4];
         r.read_exact(&mut magic)?;
         if magic != ABL4_MAGIC {
@@ -186,6 +198,16 @@ impl Abl4File {
             num_layers,
             max_rank,
         };
+        let expected_bytes = header
+            .expected_file_bytes()
+            .ok_or_else(|| FormatError::Invalid("ABL4 expected file size overflow".into()))?;
+        if let Some(file_len) = expected_len_check
+            && file_len != expected_bytes
+        {
+            return Err(FormatError::Invalid(format!(
+                "ABL4 file size {file_len} does not match expected {expected_bytes}"
+            )));
+        }
         let mat_elems = max_rank
             .checked_mul(max_rank)
             .ok_or_else(|| FormatError::Invalid("ABL4 matrix size overflow".into()))?;
@@ -231,17 +253,41 @@ impl Abl4File {
 
     pub fn write_to<W: Write>(&self, w: &mut W) -> Result<(), FormatError> {
         let h = self.header;
+        if h.hidden_size == 0
+            || h.num_layers == 0
+            || h.num_layers > ABL4_MAX_LAYERS
+            || h.max_rank == 0
+            || h.max_rank > ABL4_MAX_RANK
+            || h.expected_file_bytes().is_none()
+        {
+            return Err(FormatError::Invalid(
+                "invalid ABL4 header for write_to".into(),
+            ));
+        }
         if self.layers.len() != h.num_layers {
             return Err(FormatError::Invalid(
                 "ABL4 layer count does not match header".into(),
             ));
         }
+        let hidden_u32 = u32::try_from(h.hidden_size)
+            .map_err(|_| FormatError::Invalid("ABL4 hidden_size overflows u32".into()))?;
+        let layers_u32 = u32::try_from(h.num_layers)
+            .map_err(|_| FormatError::Invalid("ABL4 num_layers overflows u32".into()))?;
+        let max_rank_u32 = u32::try_from(h.max_rank)
+            .map_err(|_| FormatError::Invalid("ABL4 max_rank overflows u32".into()))?;
+        let mat_elems = h
+            .max_rank
+            .checked_mul(h.max_rank)
+            .ok_or_else(|| FormatError::Invalid("ABL4 matrix size overflow".into()))?;
+        let basis_elems = h
+            .hidden_size
+            .checked_mul(h.max_rank)
+            .ok_or_else(|| FormatError::Invalid("ABL4 basis size overflow".into()))?;
+
         w.write_all(&ABL4_MAGIC)?;
-        w.write_all(&(h.hidden_size as u32).to_le_bytes())?;
-        w.write_all(&(h.num_layers as u32).to_le_bytes())?;
-        w.write_all(&(h.max_rank as u32).to_le_bytes())?;
-        let mat_elems = h.max_rank * h.max_rank;
-        let basis_elems = h.hidden_size * h.max_rank;
+        w.write_all(&hidden_u32.to_le_bytes())?;
+        w.write_all(&layers_u32.to_le_bytes())?;
+        w.write_all(&max_rank_u32.to_le_bytes())?;
         for layer in &self.layers {
             if layer.rank > h.max_rank
                 || layer.attn_matrix.len() != mat_elems
@@ -253,7 +299,9 @@ impl Abl4File {
                     layer.layer_index
                 )));
             }
-            w.write_all(&(layer.rank as u32).to_le_bytes())?;
+            let rank_u32 = u32::try_from(layer.rank)
+                .map_err(|_| FormatError::Invalid("ABL4 layer rank overflows u32".into()))?;
+            w.write_all(&rank_u32.to_le_bytes())?;
             for &v in &layer.attn_matrix {
                 w.write_all(&v.to_le_bytes())?;
             }
@@ -370,7 +418,10 @@ mod tests {
 
     #[test]
     fn reads_real_heretic_abl4_if_present() {
-        let p = Path::new("/mnt/models/mistral-5-nano-basalt/heretic-c7.abl4");
+        let Some(p_os) = std::env::var_os("CALDERA_TEST_MISTRAL5_ABL") else {
+            return;
+        };
+        let p = Path::new(&p_os);
         if !p.is_file() {
             return;
         }
@@ -445,5 +496,32 @@ mod tests {
         bad_nan.extend_from_slice(&0.0f32.to_le_bytes());
         bad_nan.extend_from_slice(&1.0f32.to_le_bytes());
         assert!(Abl4File::read_from(&mut Cursor::new(&bad_nan)).is_err());
+
+        let mut huge_hdr = Vec::new();
+        huge_hdr.extend_from_slice(&ABL4_MAGIC);
+        huge_hdr.extend_from_slice(&u32::MAX.to_le_bytes());
+        huge_hdr.extend_from_slice(&(ABL4_MAX_LAYERS as u32).to_le_bytes());
+        huge_hdr.extend_from_slice(&(ABL4_MAX_RANK as u32).to_le_bytes());
+        huge_hdr.extend_from_slice(&1u32.to_le_bytes());
+        let tmp = std::env::temp_dir().join(format!(
+            "caldera_abl4_malformed_{}.abl4",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, &huge_hdr).unwrap();
+        assert!(Abl4File::open(&tmp).is_err());
+        let _ = std::fs::remove_file(&tmp);
+        assert!(Abl4File::read_from(&mut Cursor::new(&huge_hdr)).is_err());
+
+        let overflow_abl = Abl4File {
+            path: None,
+            header: Abl4Header {
+                hidden_size: (u32::MAX as usize) + 1,
+                num_layers: 1,
+                max_rank: 1,
+            },
+            layers: vec![],
+        };
+        let mut sink = Vec::new();
+        assert!(overflow_abl.write_to(&mut sink).is_err());
     }
 }

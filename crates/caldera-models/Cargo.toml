@@ -12,5 +12,9 @@ caldera-formats.workspace = true
 caldera-hal.workspace = true
 caldera-io.workspace = true
 caldera-kv.workspace = true
+image.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

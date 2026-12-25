@@ -79,7 +79,8 @@ where
     match gdp_pool.alloc_slot_or_grow(arena, hash, token_pos) {
         Ok(h) => Ok(h),
         Err(KvError::Cuda(CudaError::OutOfArena)) => {
-            let need_sbs = ckpt_bytes.div_ceil(SUPERBLOCK_BYTES).max(2);
+            let sb_bytes = arena.superblock_bytes.max(1);
+            let need_sbs = ckpt_bytes.div_ceil(sb_bytes).max(2);
             if reclaim_sbs(arena, need_sbs)? == 0 {
                 return Err(ModelError::Kv(KvError::Cuda(CudaError::OutOfArena)));
             }
@@ -151,7 +152,7 @@ pub fn park_prefix_block_common(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn restore_prefix_block_common<F>(
+pub fn restore_prefix_block_common<F, M>(
     rt: &CudaRuntime,
     arena: &mut TwoSidedSuperblockArena,
     kv_allocator: &mut PagedKvAllocator,
@@ -161,9 +162,11 @@ pub fn restore_prefix_block_common<F>(
     bundle_path: &Path,
     hash: BlockHash,
     mut reclaim_sbs: F,
+    mut ensure_mapped: M,
 ) -> Result<RestoredPrefixBlock, ModelError>
 where
     F: FnMut(&mut TwoSidedSuperblockArena, usize) -> Result<usize, ModelError>,
+    M: FnMut(&TwoSidedSuperblockArena, usize) -> Result<(), ModelError>,
 {
     rt.bind_current_thread()?;
     let mut ring = DirectUringReader::new(32, 8 << 20)
@@ -175,52 +178,138 @@ where
         .copied()
         .ok_or(ModelError::Kv(KvError::MissingPrefixNode))?;
 
-    let mut kv_handles = Vec::new();
-    if rec.kv_bytes > 0 {
+    let kv_bytes_opt = if rec.kv_bytes > 0 {
+        if dims.page_bytes == 0 {
+            return Err(ModelError::InvalidConfig(
+                "restore_prefix_block requires nonzero dims.page_bytes".to_string(),
+            ));
+        }
         let kv_bytes = reader
             .restore_kv(&mut ring, &hash.0)
             .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
-        let n_pages = kv_bytes.len() / dims.page_bytes;
-        kv_handles = alloc_kv_pages_with_reclaim(arena, kv_allocator, n_pages, &mut reclaim_sbs)?;
-        for (idx, &h) in kv_handles.iter().enumerate() {
-            let ptr = kv_allocator.page_ptr(h)?;
-            let slice = &kv_bytes[idx * dims.page_bytes..(idx + 1) * dims.page_bytes];
-            rt.copy_htod_async(ptr, slice, rt.compute_stream)?;
+        if !kv_bytes.len().is_multiple_of(dims.page_bytes) {
+            return Err(ModelError::InvalidConfig(format!(
+                "restored KV payload {} is not a multiple of page_bytes {}",
+                kv_bytes.len(),
+                dims.page_bytes
+            )));
         }
-    }
-
-    let ckpt_handle = if rec.gdp_bytes > 0 {
-        let gdp_bytes = reader
-            .restore_gdp_checkpoint(&mut ring, &hash.0)
-            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
-        if prefix_dag.get(hash).is_none() {
-            prefix_dag.insert_sdsa(
-                hash,
-                BlockHash(rec.parent_hash),
-                rec.token_count as usize,
-                kv_handles.clone(),
-                None,
-            );
-        }
-        let h = alloc_gdp_slot_with_reclaim(
-            arena,
-            gdp_pool,
-            dims.ckpt_bytes,
-            hash,
-            rec.token_count as usize,
-            &mut reclaim_sbs,
-        )?;
-        let ptr = gdp_pool.slot_ptr(h)?;
-        rt.copy_htod_async(ptr, &gdp_bytes, rt.compute_stream)?;
-        if let Some(node) = prefix_dag.get_mut(hash) {
-            node.gdp_checkpoint = Some(h);
-        }
-        Some(h)
+        Some(kv_bytes)
     } else {
         None
     };
 
-    rt.blocking_sync_compute()?;
+    let gdp_bytes_opt = if rec.gdp_bytes > 0 {
+        if dims.ckpt_bytes == 0 {
+            return Err(ModelError::InvalidConfig(
+                "restore_prefix_block requires nonzero dims.ckpt_bytes".to_string(),
+            ));
+        }
+        let gdp_bytes = reader
+            .restore_gdp_checkpoint(&mut ring, &hash.0)
+            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+        if gdp_bytes.len() > dims.ckpt_bytes {
+            return Err(ModelError::InvalidConfig(format!(
+                "restored GDP payload {} exceeds ckpt_bytes {}",
+                gdp_bytes.len(),
+                dims.ckpt_bytes
+            )));
+        }
+        Some(gdp_bytes)
+    } else {
+        None
+    };
+
+    let sb_bytes = arena
+        .superblock_bytes
+        .max(SUPERBLOCK_BYTES.min(arena.superblock_bytes.max(1)));
+    let mut kv_handles: Vec<KvPageHandle> = Vec::new();
+    let mut ckpt_handle: Option<GdpCheckpointHandle> = None;
+
+    let stage_res: Result<(), ModelError> = (|| {
+        if let Some(ref kv_bytes) = kv_bytes_opt {
+            let n_pages = kv_bytes.len() / dims.page_bytes;
+            if n_pages > 0 {
+                let pages_per_sb = kv_allocator.pages_per_superblock().max(1);
+                let need_kv_sbs = n_pages.div_ceil(pages_per_sb);
+                ensure_mapped(arena, need_kv_sbs)?;
+                kv_handles =
+                    alloc_kv_pages_with_reclaim(arena, kv_allocator, n_pages, |ar, want| {
+                        let reclaimed = reclaim_sbs(ar, want)?;
+                        ensure_mapped(ar, need_kv_sbs)?;
+                        Ok(reclaimed)
+                    })?;
+                for (idx, &h) in kv_handles.iter().enumerate() {
+                    let ptr = kv_allocator.page_ptr(h)?;
+                    let slice = &kv_bytes[idx * dims.page_bytes..(idx + 1) * dims.page_bytes];
+                    rt.copy_htod_async(ptr, slice, rt.compute_stream)?;
+                }
+            }
+        }
+
+        if let Some(ref gdp_bytes) = gdp_bytes_opt {
+            let need_gdp_sbs = dims.ckpt_bytes.div_ceil(sb_bytes.max(1)).max(1);
+            if gdp_pool.free_slots() == 0 {
+                ensure_mapped(arena, need_gdp_sbs)?;
+            }
+            let h = alloc_gdp_slot_with_reclaim(
+                arena,
+                gdp_pool,
+                dims.ckpt_bytes,
+                hash,
+                rec.token_count as usize,
+                |ar, want| {
+                    let reclaimed = reclaim_sbs(ar, want)?;
+                    ensure_mapped(ar, need_gdp_sbs)?;
+                    Ok(reclaimed)
+                },
+            )?;
+            ckpt_handle = Some(h);
+            let ptr = gdp_pool.slot_ptr(h)?;
+            rt.copy_htod_async(ptr, gdp_bytes, rt.compute_stream)?;
+        }
+
+        rt.blocking_sync_compute()?;
+        Ok(())
+    })();
+
+    if let Err(e) = stage_res {
+        let _ = rt.blocking_sync_compute();
+        if let Some(ch) = ckpt_handle.take() {
+            let _ = gdp_pool.free_slot(ch);
+        }
+        for h in kv_handles.drain(..) {
+            let _ = kv_allocator.free_page(h);
+        }
+        loop {
+            let r = kv_allocator.reclaim_empty_superblocks(arena)
+                + gdp_pool.reclaim_empty_superblocks(arena);
+            if r == 0 {
+                break;
+            }
+        }
+        return Err(e);
+    }
+
+    if prefix_dag.get(hash).is_some() {
+        if !kv_handles.is_empty() {
+            prefix_dag.set_sdsa_pages(hash, kv_handles.clone())?;
+        }
+        if let Some(ch) = ckpt_handle
+            && let Some(node) = prefix_dag.get_mut(hash)
+        {
+            node.gdp_checkpoint = Some(ch);
+        }
+    } else {
+        prefix_dag.insert_sdsa(
+            hash,
+            BlockHash(rec.parent_hash),
+            rec.token_count as usize,
+            kv_handles.clone(),
+            ckpt_handle,
+        );
+    }
+
     Ok(RestoredPrefixBlock {
         kv_handles,
         ckpt_handle,

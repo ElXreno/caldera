@@ -46,8 +46,8 @@ Options:\n  \
 -V, --version   Print version and git revision and exit\n\n\
 Examples:\n  \
 caldera inspect\n  \
-caldera serve --model /mnt/models/model.basalt --port 8100\n  \
-caldera bench --model /mnt/models/model.basalt --prompt-len 128 --gen-len 64 --json",
+caldera serve --model /path/to/model.basalt --port 8100\n  \
+caldera bench --model /path/to/model.basalt --prompt-len 128 --gen-len 64 --json",
         version_string()
     )
 }
@@ -78,11 +78,11 @@ Options:
   --port <PORT>                Bind port (default: 8100)
   --served-model-name <NAME>   Public model identifier advertised on API endpoints
   --ctx-size <TOKENS>          Context window size (default: 1048576 for .basalt, 32768 otherwise)
-  --kv-dtype <fp8|nvfp4|int8|bf16> KV cache element dtype (default: model native for .basalt, bf16 otherwise)
+  --kv-dtype <fp8|nvfp4|int8|bf16|fp16> KV cache element dtype (default: model native for .basalt, bf16 otherwise)
   --abl-proj <PATH>            Runtime refusal projection sidecar (.abl4)
   --lora <PATH>                Dense LoRA adapter merged at load time (.lora)
   --loop-breaker <MODE>        Loop breaker mode: off|observe|nudge|full (default: nudge for .basalt, observe otherwise)
-  --spec <0..=4>               Speculative decode depth (default: 3 for .basalt, 0 otherwise)
+  --spec <0..=15>              Speculative decode depth (default: model native for .basalt, 0 otherwise)
   --no-mtp                     Disable multi-token prediction drafting
   --allow-bg-batch-2           Allow concurrent background batch-2 decoding (default)
   --no-bg-batch-2              Disable concurrent background batch-2 decoding
@@ -90,13 +90,15 @@ Options:
   --vram-headroom-mib <MIB>    Free VRAM headroom guarded by NVML watcher in MiB (default: 1331)
   --park-dir <PATH>            Directory for persistent FlatCake prefix parking bundles
   --idle-unload-secs <SECS>    Release GPU context after idle seconds for D3cold (default: 0 = off)
+  --web-dir <PATH>             Optional override directory for web monitoring UI static assets
+  --no-ui-monitor              Disable in-memory API request ring buffer under /api/ui/
   --log-level <warn|info|debug> Metadata-only log verbosity (default: info)
   -h, --help                   Print this help message and exit
 
 Examples:
-  caldera serve --model /mnt/models/Mistral-5-Nano-Preview-MXFP4.basalt --port 8100
-  caldera serve --model /mnt/models/model.basalt --embed-model /mnt/models/aux/v5-small-retrieval-F16.gguf --rerank-model /mnt/models/aux/Qwen3-Reranker-0.6B-BF16.gguf
-  caldera serve --embed-model /mnt/models/aux/v5-small-retrieval-F16.gguf --rerank-model /mnt/models/aux/Qwen3-Reranker-0.6B-BF16.gguf --port 8096";
+  caldera serve --model /path/to/Mistral-5-Nano-Preview-MXFP4.basalt --port 8100
+  caldera serve --model /path/to/model.basalt --embed-model /path/to/embed.gguf --rerank-model /path/to/rerank.gguf
+  caldera serve --embed-model /path/to/embed.gguf --rerank-model /path/to/rerank.gguf --port 8096";
 
 const BENCH_HELP: &str = "\
 Run synthetic prefill and decode throughput benchmarks on the active GPU.
@@ -124,7 +126,7 @@ Options:
   -h, --help                   Print this help message and exit
 
 Examples:
-  caldera bench --model /mnt/models/model.basalt --prompt-len 128 --gen-len 64 --json";
+  caldera bench --model /path/to/model.basalt --prompt-len 128 --gen-len 64 --json";
 
 const ORACLE_HELP: &str = "\
 Capture or verify numerical parity against a CPU or GPU golden trace.
@@ -147,7 +149,7 @@ Options:
   -h, --help                   Print this help message and exit
 
 Examples:
-  caldera oracle --model /mnt/models/model.basalt --tokens 1,1468,1504 --dump golden.bin --sequential";
+  caldera oracle --model /path/to/model.basalt --tokens 1,1468,1504 --dump golden.bin --sequential";
 
 const INSPECT_HELP: &str = "\
 Inspect detected host CPU topology, RAM, CUDA GPU capabilities, and optional .basalt file metadata.
@@ -162,7 +164,7 @@ Options:
 
 Examples:
   caldera inspect
-  caldera inspect --model /mnt/models/Mistral-5-Nano-Preview-MXFP4.basalt";
+  caldera inspect --model /path/to/model.basalt";
 
 fn has_help_flag(args: &[String]) -> bool {
     args.iter().any(|a| a == "-h" || a == "--help")
@@ -250,11 +252,12 @@ pub fn inspect_basalt(path: &Path) -> Result<Value, String> {
     let meta = bf.meta.as_ref().map(|m| {
         let m5 = m.mistral5_config().ok();
         let mg = m.muse_glimmer_config().ok();
+        let q4 = m.qwen4_config().ok();
         json!({
             "format": m.format,
             "version": m.version,
             "name": m.name,
-            "arch": m.arch,
+            "arch": m.architecture(),
             "tensors_count": m.tensors.len(),
             "mistral5": m5.map(|c| json!({
                 "block_count": c.block_count,
@@ -275,6 +278,17 @@ pub fn inspect_basalt(path: &Path) -> Result<Value, String> {
                 "sliding_window": c.sliding_window,
                 "has_dflash": c.dflash.is_some(),
                 "has_vision": c.vision.is_some(),
+            })),
+            "qwen4": q4.map(|c| json!({
+                "block_count": c.block_count,
+                "context_length": c.context_length,
+                "embedding_length": c.embedding_length,
+                "vocab_size": c.vocab_size,
+                "expert_count": c.expert_count,
+                "expert_used_count": c.expert_used_count,
+                "full_attention_interval": c.full_attention_interval,
+                "hc_count": c.hc_count,
+                "ple_layers": c.ple_layers.len(),
             })),
         })
     });
@@ -519,9 +533,11 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
     let mut max_ram_gib: Option<u64> = None;
     let mut vram_headroom_mib: Option<usize> = None;
     let mut park_dir: Option<PathBuf> = None;
-    let mut idle_unload_secs: u64 = 0;
+    let mut idle_unload_secs: Option<u64> = None;
     let mut log_level: Option<LogLevel> = None;
     let mut served_model_name: Option<String> = None;
+    let mut web_dir: Option<PathBuf> = None;
+    let mut ui_monitor_override: Option<bool> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -596,7 +612,14 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
                         v.parse::<u64>()
                             .map_err(|e| format!("bad --idle-unload-secs: {e}"))
                     })
-                    .map(|v| idle_unload_secs = v),
+                    .map(|v| idle_unload_secs = Some(v)),
+                "--web-dir" => {
+                    next_flag_val(args, &mut i, arg).map(|v| web_dir = Some(PathBuf::from(v)))
+                }
+                "--no-ui-monitor" => {
+                    ui_monitor_override = Some(false);
+                    Ok(())
+                }
                 "--log-level" => next_flag_val(args, &mut i, arg)
                     .and_then(|v| LogLevel::parse(&v))
                     .map(|v| log_level = Some(v)),
@@ -613,6 +636,59 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
     }
 
     if let Some(cfg_path) = config_path {
+        let mut bad_flags = Vec::new();
+        if model_path.is_some() {
+            bad_flags.push("--model");
+        }
+        if tokenizer_dir.is_some() {
+            bad_flags.push("--tokenizer");
+        }
+        if ctx_size.is_some() {
+            bad_flags.push("--ctx-size");
+        }
+        if kv_dtype.is_some() {
+            bad_flags.push("--kv-dtype");
+        }
+        if abl_proj.is_some() {
+            bad_flags.push("--abl-proj");
+        }
+        if lora.is_some() {
+            bad_flags.push("--lora");
+        }
+        if loop_breaker.is_some() {
+            bad_flags.push("--loop-breaker");
+        }
+        if spec_depth.is_some() {
+            bad_flags.push("--spec");
+        }
+        if no_mtp {
+            bad_flags.push("--no-mtp");
+        }
+        if allow_bg_batch_2.is_some() {
+            bad_flags.push("--allow-bg-batch-2/--no-bg-batch-2");
+        }
+        if max_ram_gib.is_some() {
+            bad_flags.push("--max-ram-gib");
+        }
+        if vram_headroom_mib.is_some() {
+            bad_flags.push("--vram-headroom-mib");
+        }
+        if park_dir.is_some() {
+            bad_flags.push("--park-dir");
+        }
+        if idle_unload_secs.is_some() {
+            bad_flags.push("--idle-unload-secs");
+        }
+        if served_model_name.is_some() {
+            bad_flags.push("--served-model-name");
+        }
+        if !bad_flags.is_empty() {
+            eprintln!(
+                "caldera serve: flags incompatible with --config: {}",
+                bad_flags.join(", ")
+            );
+            return ExitCode::from(2);
+        }
         let serve_cfg = match ServeConfig::from_file(&cfg_path) {
             Ok(c) => c,
             Err(e) => {
@@ -655,6 +731,11 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
             }
         };
 
+        let ui_monitor_enabled = ui_monitor_override.or(serve_cfg.ui_monitor).unwrap_or(true);
+        let server_cfg = caldera_server::ServerConfig {
+            web_dir,
+            ui_monitor_enabled,
+        };
         let deferred_svc = Arc::new(DeferredEngineService::new(None));
         let run_res: Result<(), String> = rt.block_on(async move {
             let listener = tokio::net::TcpListener::bind(addr)
@@ -663,7 +744,7 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
             let bound_addr = listener.local_addr().unwrap_or(addr);
             let serve_svc = Arc::clone(&deferred_svc);
             let mut server_task = tokio::spawn(async move {
-                caldera_server::serve_listener(listener, serve_svc).await
+                caldera_server::serve_listener_with_config(listener, serve_svc, server_cfg).await
             });
 
             let load_svc = Arc::clone(&deferred_svc);
@@ -781,7 +862,7 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
             policy.vram_headroom_mib = headroom;
         }
         policy.park_dir = park_dir;
-        policy.idle_unload_secs = idle_unload_secs;
+        policy.idle_unload_secs = idle_unload_secs.unwrap_or(0);
         Some((policy, codec, resolved_lb))
     } else {
         None
@@ -803,6 +884,10 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
         }
     };
 
+    let server_cfg = caldera_server::ServerConfig {
+        web_dir,
+        ui_monitor_enabled: ui_monitor_override.unwrap_or(true),
+    };
     let deferred_svc = Arc::new(DeferredEngineService::new(served_model_name.clone()));
     let run_res: Result<(), String> = rt.block_on(async move {
         let listener = tokio::net::TcpListener::bind(addr)
@@ -810,8 +895,9 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
             .map_err(|e| format!("failed to bind {addr}: {e}"))?;
         let bound_addr = listener.local_addr().unwrap_or(addr);
         let serve_svc = Arc::clone(&deferred_svc);
-        let mut server_task =
-            tokio::spawn(async move { caldera_server::serve_listener(listener, serve_svc).await });
+        let mut server_task = tokio::spawn(async move {
+            caldera_server::serve_listener_with_config(listener, serve_svc, server_cfg).await
+        });
 
         let load_svc = Arc::clone(&deferred_svc);
         let load_handle = tokio::task::spawn_blocking(move || {
@@ -1383,15 +1469,16 @@ mod tests {
             ParityThresholds::mistral5().max_abs_err
         );
 
-        let real_basalt =
-            Path::new("/mnt/models/mistral-5-nano-basalt/Mistral-5-Nano-Preview-MXFP4.basalt");
-        if real_basalt.is_file() {
-            assert!(is_basalt_path(real_basalt));
-            let val = inspect_basalt(real_basalt).unwrap();
-            assert_eq!(val["meta"]["arch"], "mistral5");
-            assert_eq!(val["experts_layout"]["n_expert"], 512);
-            let codec = load_chat_codec(real_basalt, None).unwrap();
-            assert_eq!(codec.dialect(), caldera_codec::ChatDialect::MistralTekken);
+        if let Some(real_basalt_os) = std::env::var_os("CALDERA_TEST_MISTRAL5_MODEL") {
+            let real_basalt = Path::new(&real_basalt_os);
+            if real_basalt.is_file() {
+                assert!(is_basalt_path(real_basalt));
+                let val = inspect_basalt(real_basalt).unwrap();
+                assert_eq!(val["meta"]["arch"], "mistral5");
+                assert_eq!(val["experts_layout"]["n_expert"], 512);
+                let codec = load_chat_codec(real_basalt, None).unwrap();
+                assert_eq!(codec.dialect(), caldera_codec::ChatDialect::MistralTekken);
+            }
         }
 
         assert!(version_string().starts_with("caldera "));

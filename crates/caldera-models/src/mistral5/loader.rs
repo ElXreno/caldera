@@ -866,6 +866,7 @@ impl<'a> Mistral5Model<'a> {
             s_off = align_up(union_end, TENSOR_ALIGN);
 
             let scratch_slab = rt.alloc_bytes(s_off)?;
+            rt.memset_async(scratch_slab, 0, s_off, rt.compute_stream)?;
             let scratch = ActivationScratch {
                 slab_ptr: scratch_slab,
                 chunk_cap: base_scratch_chunk,
@@ -1056,6 +1057,7 @@ impl<'a> Mistral5Model<'a> {
             let off_sp_dv_ids = sp_res(draft_vocab.v_sub() * 4);
 
             let sp_slab = rt.alloc_bytes(sp_off)?;
+            rt.memset_async(sp_slab, 0, sp_off, rt.compute_stream)?;
             let step_params = StepParamBuffers {
                 slab_ptr: sp_slab,
                 pos: sp_slab + off_sp_pos as u64,
@@ -1104,7 +1106,7 @@ impl<'a> Mistral5Model<'a> {
             rt.memset_async(
                 step_params.layer_seq,
                 0,
-                n_moe.max(1) * 4,
+                n_expert_layers.max(1) * 4,
                 rt.compute_stream,
             )?;
 
@@ -1329,8 +1331,7 @@ impl<'a> Mistral5Model<'a> {
             let mtp_promo_ev = rt.create_blocking_event()?;
             let host_pinned_ev = rt.create_blocking_event()?;
 
-            let all_on_card = (0..n_expert_layers)
-                .all(|l| expert_cache.layer_slots(l).unwrap_or(0) >= expert_count);
+            let all_on_card = (0..n_expert_layers).all(|l| expert_cache.is_layer_all_resident(l));
 
             let vision = if let Some(handle) = vision_weights_handle {
                 let weights = handle.join().map_err(|_| {
@@ -1373,7 +1374,7 @@ impl<'a> Mistral5Model<'a> {
                 dense_bytes,
                 scratch_bytes: s_off,
                 staging_bytes: n_staging_slots * expert_blob_bytes,
-                seq_states_bytes: (MAX_BATCH + 1) * seq_state_stride,
+                seq_states_bytes: (MAX_BATCH + MAX_BATCH) * seq_state_stride,
                 arena_bytes: vram_vmm.mapped_bytes(),
                 arena_total_blocks: arena.total_blocks,
                 expert_slots_total: total_expert_slots,
@@ -1566,7 +1567,6 @@ impl<'a> Mistral5Model<'a> {
     pub fn swap_abl4(&mut self, abl: Option<&Abl4File>, scale: f32) -> Result<(), ModelError> {
         self.adapters
             .swap_abl4(self.rt, self.m5_config.hidden_size, abl, scale)?;
-        self.adapters.identity_hash = compute_adapter_identity_hash(abl, scale, None, 0.0);
         Ok(())
     }
 
@@ -1577,7 +1577,6 @@ impl<'a> Mistral5Model<'a> {
     ) -> Result<(), ModelError> {
         self.adapters
             .swap_lora(self.rt, self.m5_config.block_count, lora, scale)?;
-        self.adapters.identity_hash = compute_adapter_identity_hash(None, 0.0, lora, scale);
         Ok(())
     }
 
@@ -1610,8 +1609,9 @@ impl<'a> Mistral5Model<'a> {
         self.last_bt_state = None;
         self.last_mtp_bt_state = None;
         self.verify_gdp_replay_lens = [0; MAX_BATCH];
-        self.kv_allocator.reclaim_empty_superblocks(&mut self.arena);
+        self.reclaim_empty_kv_and_gdp_sbs();
         let _ = self.maybe_lend_free_sbs_to_experts();
+        self.refresh_all_on_card();
         if self.ckpt_bytes > 0 {
             self.rt
                 .memset_async(s_state_buf, 0, self.ckpt_bytes, self.rt.compute_stream)?;
@@ -1632,11 +1632,12 @@ impl<'a> Mistral5Model<'a> {
         seq_slot: usize,
         dst_gdp_buf: CuDevicePtr,
     ) -> Result<usize, ModelError> {
+        self.rt.bind_current_thread()?;
         let seq = self
             .seq_states
             .get(seq_slot)
             .ok_or_else(|| ModelError::InvalidConfig("invalid seq_slot".into()))?;
-        if self.ckpt_bytes > 0 {
+        if self.ckpt_bytes > 0 && dst_gdp_buf != 0 {
             unsafe {
                 check_cu((self.rt.api.cu_memcpy_dtod_async)(
                     dst_gdp_buf,
@@ -1658,8 +1659,16 @@ impl<'a> Mistral5Model<'a> {
         if seq_slot >= MAX_BATCH {
             return Err(ModelError::InvalidConfig("invalid seq_slot".into()));
         }
-        self.pending_verify_routing = None;
-        if self.ckpt_bytes > 0 {
+        self.rt.bind_current_thread()?;
+        let should_flush = if let Some(ref mut p) = self.pending_verify_routing {
+            p.drop_slot(seq_slot)
+        } else {
+            false
+        };
+        if should_flush {
+            self.flush_pending_verify_routing()?;
+        }
+        if self.ckpt_bytes > 0 && src_gdp_buf != 0 {
             unsafe {
                 check_cu((self.rt.api.cu_memcpy_dtod_async)(
                     self.seq_states[seq_slot].s_state_buf,
@@ -1669,21 +1678,101 @@ impl<'a> Mistral5Model<'a> {
                 ))?;
             }
         }
-        let seq = &mut self.seq_states[seq_slot];
-        seq.pos = target_pos;
-        seq.truncate_ckpts_above(target_pos);
-        let needed_pages = target_pos.div_ceil(self.kv_layout.tokens_per_page);
-        for l in 0..self.n_sdsa {
-            while seq.page_handles[l].len() > needed_pages {
-                if let Some(h) = seq.page_handles[l].pop() {
+        let tokens_per_page = self.kv_layout.tokens_per_page;
+        let page_bytes = self.kv_layout.page_bytes;
+        let needed_pages = target_pos.div_ceil(tokens_per_page);
+        let new_mtp_pos = self.seq_states[seq_slot].mtp_pos.min(target_pos);
+        let needed_mtp_pages = new_mtp_pos.div_ceil(tokens_per_page);
+
+        {
+            let seq = &mut self.seq_states[seq_slot];
+            seq.pos = target_pos;
+            seq.mtp_pos = new_mtp_pos;
+            seq.has_last_h = false;
+            seq.truncate_ckpts_above(target_pos);
+            for l in 0..self.n_sdsa {
+                while seq.page_handles[l].len() > needed_pages {
+                    if let Some(h) = seq.page_handles[l].pop() {
+                        let _ = self.kv_allocator.free_page(h);
+                    }
+                    seq.block_tables[l].pop();
+                }
+            }
+            while seq.mtp_page_handles.len() > needed_mtp_pages {
+                if let Some(h) = seq.mtp_page_handles.pop() {
                     let _ = self.kv_allocator.free_page(h);
                 }
-                seq.block_tables[l].pop();
+                seq.mtp_block_table.pop();
             }
         }
-        self.kv_allocator.reclaim_empty_superblocks(&mut self.arena);
+
+        if needed_pages > 0 && !target_pos.is_multiple_of(tokens_per_page) {
+            let tail_idx = needed_pages - 1;
+            for l in 0..self.n_sdsa {
+                if let Some(&old_h) = self.seq_states[seq_slot].page_handles[l].get(tail_idx)
+                    && self.kv_allocator.page_refcount(old_h) > 1
+                {
+                    let new_h = self.alloc_kv_page_with_reclaim()?;
+                    let copy_res = (|| -> Result<(), ModelError> {
+                        let old_ptr = self.kv_allocator.page_ptr(old_h)?;
+                        let new_ptr = self.kv_allocator.page_ptr(new_h)?;
+                        unsafe {
+                            check_cu((self.rt.api.cu_memcpy_dtod_async)(
+                                new_ptr,
+                                old_ptr,
+                                page_bytes,
+                                self.rt.compute_stream,
+                            ))?;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = copy_res {
+                        let _ = self.rt.blocking_sync_compute();
+                        let _ = self.kv_allocator.free_page(new_h);
+                        return Err(e);
+                    }
+                    let _ = self.kv_allocator.free_page(old_h);
+                    self.seq_states[seq_slot].page_handles[l][tail_idx] = new_h;
+                    self.seq_states[seq_slot].block_tables[l][tail_idx] = new_h.0;
+                }
+            }
+        }
+
+        if needed_mtp_pages > 0 && !new_mtp_pos.is_multiple_of(tokens_per_page) {
+            let tail_mtp = needed_mtp_pages - 1;
+            if let Some(&old_h) = self.seq_states[seq_slot].mtp_page_handles.get(tail_mtp)
+                && self.kv_allocator.page_refcount(old_h) > 1
+            {
+                let new_h = self.alloc_kv_page_with_reclaim()?;
+                let copy_res = (|| -> Result<(), ModelError> {
+                    let old_ptr = self.kv_allocator.page_ptr(old_h)?;
+                    let new_ptr = self.kv_allocator.page_ptr(new_h)?;
+                    unsafe {
+                        check_cu((self.rt.api.cu_memcpy_dtod_async)(
+                            new_ptr,
+                            old_ptr,
+                            page_bytes,
+                            self.rt.compute_stream,
+                        ))?;
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = copy_res {
+                    let _ = self.rt.blocking_sync_compute();
+                    let _ = self.kv_allocator.free_page(new_h);
+                    return Err(e);
+                }
+                let _ = self.kv_allocator.free_page(old_h);
+                self.seq_states[seq_slot].mtp_page_handles[tail_mtp] = new_h;
+                self.seq_states[seq_slot].mtp_block_table[tail_mtp] = new_h.0;
+            }
+        }
+
+        self.reclaim_empty_kv_and_gdp_sbs();
         let _ = self.maybe_lend_free_sbs_to_experts();
+        self.refresh_all_on_card();
         self.last_bt_state = None;
+        self.last_mtp_bt_state = None;
         self.verify_gdp_replay_lens = [0; MAX_BATCH];
         Ok(())
     }
@@ -1722,13 +1811,11 @@ impl<'a> Mistral5Model<'a> {
         bundle_path: &Path,
         hash: BlockHash,
     ) -> Result<(Vec<KvPageHandle>, Option<GdpCheckpointHandle>), ModelError> {
-        self.poll_and_sync_promotions(true)?;
-        let _ = self.expert_cache.drain_pending_promotions();
-        self.rt.blocking_sync_compute()?;
+        self.quiesce_for_vram_reclaim()?;
         let rt = self.rt;
         let expert_cache = &mut self.expert_cache;
-        let n_expert_layers = self._n_expert_layers;
-        let expert_count = self.expert_count;
+        let vram_vmm = &mut self.vram_vmm;
+        let phase_arena_bytes = &mut self.phase_profile.arena_bytes;
         let mut reclaimed_any = false;
         let restored = restore_prefix_block_common(
             rt,
@@ -1749,10 +1836,10 @@ impl<'a> Mistral5Model<'a> {
                 }
                 Ok(freed)
             },
+            |arena, need_sbs| map_kv_sbs_in_vmm(vram_vmm, arena, need_sbs, phase_arena_bytes),
         )?;
         if reclaimed_any {
-            self.all_on_card = (0..n_expert_layers)
-                .all(|l| self.expert_cache.layer_slots(l).unwrap_or(0) >= expert_count);
+            self.refresh_all_on_card();
             self.refresh_expert_slot_profile();
             self.upload_vram_table_async(self.rt.compute_stream)?;
             self.mtp_tab_dirty = true;
@@ -2018,31 +2105,40 @@ impl<'a> Mistral5Model<'a> {
         }
 
         let mut kv_handles = Vec::with_capacity(expected_pages);
-        for idx in 0..expected_pages {
-            let h = match self.alloc_kv_page_with_reclaim() {
-                Ok(h) => h,
-                Err(e) => {
-                    for old in kv_handles {
-                        let _ = self.kv_allocator.free_page(old);
-                    }
-                    return Err(e);
-                }
-            };
-            let ptr = self.kv_allocator.page_ptr(h)?;
-            let slice = &kv_buf[idx * page_bytes..(idx + 1) * page_bytes];
-            self.rt
-                .copy_htod_async(ptr, slice, self.rt.compute_stream)?;
-            kv_handles.push(h);
+        let stage_res: Result<(), ModelError> = (|| {
+            for idx in 0..expected_pages {
+                let h = self.alloc_kv_page_with_reclaim()?;
+                kv_handles.push(h);
+                let ptr = self.kv_allocator.page_ptr(h)?;
+                let slice = &kv_buf[idx * page_bytes..(idx + 1) * page_bytes];
+                self.rt
+                    .copy_htod_async(ptr, slice, self.rt.compute_stream)?;
+            }
+
+            if self.ckpt_bytes > 0 {
+                let dst = self.seq_states[seq_slot].s_state_buf;
+                self.rt.copy_htod_sync(dst, gdp_buf)?;
+            }
+            self.rt.blocking_sync_compute()?;
+            Ok(())
+        })();
+
+        if let Err(e) = stage_res {
+            let _ = self.rt.blocking_sync_compute();
+            for old in kv_handles {
+                let _ = self.kv_allocator.free_page(old);
+            }
+            self.reclaim_empty_kv_and_gdp_sbs();
+            let _ = self.maybe_lend_free_sbs_to_experts();
+            self.refresh_all_on_card();
+            return Err(e);
         }
 
         if self.ckpt_bytes > 0 {
-            let dst = self.seq_states[seq_slot].s_state_buf;
-            self.rt.copy_htod_sync(dst, gdp_buf)?;
             self.seq_states[seq_slot].reset_ckpts(Some((token_count, gdp_buf.to_vec())));
         } else {
             self.seq_states[seq_slot].reset_ckpts(None);
         }
-        self.rt.blocking_sync_compute()?;
 
         let seq = &mut self.seq_states[seq_slot];
         for layer_pages in &mut seq.page_handles {
@@ -2230,6 +2326,45 @@ impl<'a> Mistral5Model<'a> {
             }
         }
 
+        let copy_res: Result<Option<Vec<u8>>, ModelError> = (|| {
+            if copy_s_from_gpu {
+                let src_s = self.seq_states[src_slot].s_state_buf;
+                let dst_s = self.seq_states[dst_slot].s_state_buf;
+                unsafe {
+                    check_cu((self.rt.api.cu_memcpy_dtod_async)(
+                        dst_s,
+                        src_s,
+                        self.ckpt_bytes,
+                        self.rt.compute_stream,
+                    ))?;
+                }
+                self.rt.blocking_sync_compute()?;
+                let mut gdp_buf = vec![0u8; self.ckpt_bytes];
+                self.rt.copy_dtoh_sync(&mut gdp_buf, dst_s)?;
+                Ok(Some(gdp_buf))
+            } else if let Some(ref buf) = gdp_arc {
+                let dst_s = self.seq_states[dst_slot].s_state_buf;
+                self.rt.copy_htod_sync(dst_s, buf)?;
+                Ok(None)
+            } else {
+                Ok(None)
+            }
+        })();
+
+        let copied_gdp = match copy_res {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = self.rt.blocking_sync_compute();
+                for &h in &src_pages {
+                    let _ = self.kv_allocator.free_page(h);
+                }
+                self.reclaim_empty_kv_and_gdp_sbs();
+                let _ = self.maybe_lend_free_sbs_to_experts();
+                self.refresh_all_on_card();
+                return Err(e);
+            }
+        };
+
         {
             let dst = &mut self.seq_states[dst_slot];
             for layer_pages in &mut dst.page_handles {
@@ -2249,27 +2384,13 @@ impl<'a> Mistral5Model<'a> {
             dst.has_last_h = false;
             dst.reset_ckpts(None);
         }
-        self.kv_allocator.reclaim_empty_superblocks(&mut self.arena);
+        self.reclaim_empty_kv_and_gdp_sbs();
         let _ = self.maybe_lend_free_sbs_to_experts();
+        self.refresh_all_on_card();
 
-        if copy_s_from_gpu {
-            let src_s = self.seq_states[src_slot].s_state_buf;
-            let dst_s = self.seq_states[dst_slot].s_state_buf;
-            unsafe {
-                check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                    dst_s,
-                    src_s,
-                    self.ckpt_bytes,
-                    self.rt.compute_stream,
-                ))?;
-            }
-            self.rt.blocking_sync_compute()?;
-            let mut gdp_buf = vec![0u8; self.ckpt_bytes];
-            self.rt.copy_dtoh_sync(&mut gdp_buf, dst_s)?;
+        if let Some(gdp_buf) = copied_gdp {
             self.seq_states[dst_slot].reset_ckpts(Some((target_pos, gdp_buf)));
         } else if let Some(buf) = gdp_arc {
-            let dst_s = self.seq_states[dst_slot].s_state_buf;
-            self.rt.copy_htod_sync(dst_s, &buf)?;
             let dst = &mut self.seq_states[dst_slot];
             dst.ckpt_ring.clear();
             dst.pinned_prefill_ckpt = None;
@@ -2424,40 +2545,47 @@ impl<'a> Mistral5Model<'a> {
         let mut layer_new: Vec<Vec<KvPageHandle>> = (0..self.n_sdsa)
             .map(|_| Vec::with_capacity(new_pages.len()))
             .collect();
-        for &page_blob in new_pages {
-            for (l, dst_vec) in layer_new.iter_mut().enumerate() {
-                let h = match self.alloc_kv_page_with_reclaim() {
-                    Ok(h) => h,
-                    Err(e) => {
-                        for v in &layer_new {
-                            for &old in v {
-                                let _ = self.kv_allocator.free_page(old);
-                            }
-                        }
-                        self.kv_allocator.reclaim_empty_superblocks(&mut self.arena);
-                        let _ = self.maybe_lend_free_sbs_to_experts();
-                        self.last_bt_state = None;
-                        self.last_mtp_bt_state = None;
-                        self.verify_gdp_replay_lens = [0; MAX_BATCH];
-                        return Err(e);
-                    }
-                };
-                let ptr = self.kv_allocator.page_ptr(h)?;
-                let slice = &page_blob[l * page_bytes..(l + 1) * page_bytes];
-                self.rt
-                    .copy_htod_async(ptr, slice, self.rt.compute_stream)?;
-                dst_vec.push(h);
+        let stage_res: Result<(), ModelError> = (|| {
+            for &page_blob in new_pages {
+                for l in 0..self.n_sdsa {
+                    let h = self.alloc_kv_page_with_reclaim()?;
+                    layer_new[l].push(h);
+                    let ptr = self.kv_allocator.page_ptr(h)?;
+                    let slice = &page_blob[l * page_bytes..(l + 1) * page_bytes];
+                    self.rt
+                        .copy_htod_async(ptr, slice, self.rt.compute_stream)?;
+                }
             }
+
+            if self.ckpt_bytes > 0 {
+                let dst = self.seq_states[seq_slot].s_state_buf;
+                self.rt.copy_htod_sync(dst, gdp_buf)?;
+            }
+            self.rt.blocking_sync_compute()?;
+            Ok(())
+        })();
+
+        if let Err(e) = stage_res {
+            let _ = self.rt.blocking_sync_compute();
+            for v in &layer_new {
+                for &old in v {
+                    let _ = self.kv_allocator.free_page(old);
+                }
+            }
+            self.reclaim_empty_kv_and_gdp_sbs();
+            let _ = self.maybe_lend_free_sbs_to_experts();
+            self.refresh_all_on_card();
+            self.last_bt_state = None;
+            self.last_mtp_bt_state = None;
+            self.verify_gdp_replay_lens = [0; MAX_BATCH];
+            return Err(e);
         }
 
         if self.ckpt_bytes > 0 {
-            let dst = self.seq_states[seq_slot].s_state_buf;
-            self.rt.copy_htod_sync(dst, gdp_buf)?;
             self.seq_states[seq_slot].reset_ckpts(Some((token_count, gdp_buf.to_vec())));
         } else {
             self.seq_states[seq_slot].reset_ckpts(None);
         }
-        self.rt.blocking_sync_compute()?;
 
         let seq = &mut self.seq_states[seq_slot];
         for (l, handles) in layer_new.into_iter().enumerate() {
@@ -2467,19 +2595,71 @@ impl<'a> Mistral5Model<'a> {
         seq.pos = token_count;
         seq.mtp_pos = 0;
         seq.has_last_h = false;
-        self.kv_allocator.reclaim_empty_superblocks(&mut self.arena);
+        self.reclaim_empty_kv_and_gdp_sbs();
         let _ = self.maybe_lend_free_sbs_to_experts();
+        self.refresh_all_on_card();
         self.last_bt_state = None;
         self.last_mtp_bt_state = None;
         self.verify_gdp_replay_lens = [0; MAX_BATCH];
         Ok(token_count)
     }
 
+    pub(super) fn invalidate_captured_graphs(&mut self) {
+        self.graphs.clear();
+        self.draft_chain_graphs.clear();
+        self.replay_graphs.clear();
+        self.last_bt_state = None;
+        self.last_mtp_bt_state = None;
+        self.last_s_ptrs_state = None;
+        self.last_seq_ids_shape = None;
+    }
+
+    pub(super) fn refresh_all_on_card(&mut self) -> bool {
+        let new_val =
+            (0..self._n_expert_layers).all(|l| self.expert_cache.is_layer_all_resident(l));
+        let changed = new_val != self.all_on_card;
+        self.all_on_card = new_val;
+        if changed {
+            self.invalidate_captured_graphs();
+        }
+        changed
+    }
+
+    pub(super) fn reclaim_empty_kv_and_gdp_sbs(&mut self) -> usize {
+        let mut total = 0usize;
+        loop {
+            let r = self.kv_allocator.reclaim_empty_superblocks(&mut self.arena)
+                + self.gdp_pool.reclaim_empty_superblocks(&mut self.arena);
+            if r == 0 {
+                break;
+            }
+            total += r;
+        }
+        total
+    }
+
+    pub(super) fn quiesce_for_vram_reclaim(&mut self) -> Result<(), ModelError> {
+        self.rt.bind_current_thread()?;
+        self.flush_pending_verify_routing()?;
+        self.wait_host_pinned_idle()?;
+        self.drain_prefill_banks()?;
+        self.poll_and_sync_promotions(true)?;
+        for op in self.expert_cache.drain_pending_promotions() {
+            self.expert_cache.abort_promotion(&op);
+        }
+        self.rt.blocking_sync_stream(self.promo_stream)?;
+        self.rt.blocking_sync_copy()?;
+        self.rt.blocking_sync_side()?;
+        self.rt.blocking_sync_compute()?;
+        Ok(())
+    }
+
     pub fn shrink_vram_vmm(&mut self, target_release_bytes: usize) -> Result<usize, ModelError> {
         if target_release_bytes == 0 {
             return Ok(0);
         }
-        self.rt.bind_current_thread()?;
+        self.quiesce_for_vram_reclaim()?;
+        self.reclaim_empty_kv_and_gdp_sbs();
         let slab_bytes = self.vram_vmm.slab_bytes();
         let sbs_per_slab = (slab_bytes / self.arena.superblock_bytes).max(1);
         let target_slabs = target_release_bytes.div_ceil(slab_bytes).max(1);
@@ -2523,9 +2703,7 @@ impl<'a> Mistral5Model<'a> {
             }
         }
 
-        self.poll_and_sync_promotions(true)?;
-        let _ = self.expert_cache.drain_pending_promotions();
-        self.rt.blocking_sync_compute()?;
+        self.quiesce_for_vram_reclaim()?;
 
         let expert_hi = self.arena.expert_hi;
         let kv_lo = self.arena.kv_lo;
@@ -2537,11 +2715,7 @@ impl<'a> Mistral5Model<'a> {
                 sb_lo < expert_hi || sb_hi > kv_lo
             })?;
         if released > 0 {
-            self.graphs.clear();
-            self.draft_chain_graphs.clear();
-            self.replay_graphs.clear();
-            self.last_bt_state = None;
-            self.last_mtp_bt_state = None;
+            self.invalidate_captured_graphs();
             self.phase_profile.arena_bytes = self.vram_vmm.mapped_bytes();
         }
         Ok(released)
@@ -2557,25 +2731,19 @@ impl<'a> Mistral5Model<'a> {
             self.phase_profile.arena_bytes = self.vram_vmm.mapped_bytes();
             if self.vram_vmm.mapped_bytes() == self.vram_vmm.reserved_bytes() {
                 let _ = self.maybe_lend_free_sbs_to_experts();
+                self.refresh_all_on_card();
             }
         }
         Ok(added)
     }
 
-    fn ensure_next_kv_slab_mapped(&mut self) -> Result<(), ModelError> {
-        if self.vram_vmm.mapped_bytes() == self.vram_vmm.reserved_bytes() {
-            return Ok(());
-        }
-        let sbs_per_slab = (self.vram_vmm.slab_bytes() / self.arena.superblock_bytes).max(1);
-        if self.arena.kv_lo > 0 {
-            let next_sb = self.arena.kv_lo - 1;
-            let slab_idx = next_sb / sbs_per_slab;
-            if !self.vram_vmm.is_slab_mapped(slab_idx) {
-                self.vram_vmm.map_slab(slab_idx)?;
-                self.phase_profile.arena_bytes = self.vram_vmm.mapped_bytes();
-            }
-        }
-        Ok(())
+    pub(super) fn ensure_kv_sbs_mapped(&mut self, n_sbs: usize) -> Result<(), ModelError> {
+        map_kv_sbs_in_vmm(
+            &mut self.vram_vmm,
+            &self.arena,
+            n_sbs,
+            &mut self.phase_profile.arena_bytes,
+        )
     }
 
     pub(super) fn refresh_expert_slot_profile(&mut self) {
@@ -2603,6 +2771,7 @@ impl<'a> Mistral5Model<'a> {
         )?;
         if added > 0 {
             self.refresh_expert_slot_profile();
+            self.refresh_all_on_card();
         }
         Ok(added)
     }
@@ -2611,13 +2780,10 @@ impl<'a> Mistral5Model<'a> {
         &mut self,
         blocks_to_free: usize,
     ) -> Result<usize, ModelError> {
-        self.poll_and_sync_promotions(true)?;
-        let _ = self.expert_cache.drain_pending_promotions();
-        self.rt.blocking_sync_compute()?;
+        self.quiesce_for_vram_reclaim()?;
         let freed = reclaim_expert_sbs(&mut self.arena, &mut self.expert_cache, blocks_to_free);
         if freed > 0 {
-            self.all_on_card = (0..self._n_expert_layers)
-                .all(|l| self.expert_cache.layer_slots(l).unwrap_or(0) >= self.expert_count);
+            self.refresh_all_on_card();
             self.refresh_expert_slot_profile();
             self.upload_vram_table_async(self.rt.compute_stream)?;
             self.mtp_tab_dirty = true;
@@ -2627,46 +2793,41 @@ impl<'a> Mistral5Model<'a> {
     }
 
     pub(super) fn alloc_kv_page_with_reclaim(&mut self) -> Result<KvPageHandle, ModelError> {
-        self.ensure_next_kv_slab_mapped()?;
-        let mut reclaimed = false;
-        let expert_cache = &mut self.expert_cache;
-        let mut need_sync = false;
-        let res = match self.kv_allocator.alloc_page(&mut self.arena) {
-            Ok(h) => Ok(h),
+        self.ensure_kv_sbs_mapped(1)?;
+        let h = match self.kv_allocator.alloc_page(&mut self.arena) {
+            Ok(h) => h,
             Err(caldera_kv::KvError::Cuda(caldera_cuda::CudaError::OutOfArena)) => {
-                need_sync = true;
-                Err(caldera_kv::KvError::Cuda(
-                    caldera_cuda::CudaError::OutOfArena,
-                ))
-            }
-            Err(e) => Err(e),
-        };
-        if !need_sync {
-            return Ok(res?);
-        }
-        let _ = expert_cache;
-        self.poll_and_sync_promotions(true)?;
-        let _ = self.expert_cache.drain_pending_promotions();
-        self.rt.blocking_sync_compute()?;
-        let expert_cache = &mut self.expert_cache;
-        let h = alloc_kv_page_with_reclaim(
-            &mut self.arena,
-            &mut self.kv_allocator,
-            |arena, blocks| {
-                let freed = reclaim_expert_sbs(arena, expert_cache, blocks);
-                if freed > 0 {
-                    reclaimed = true;
+                self.quiesce_for_vram_reclaim()?;
+                let mut reclaimed = false;
+                let expert_cache = &mut self.expert_cache;
+                let vram_vmm = &mut self.vram_vmm;
+                let phase_arena_bytes = &mut self.phase_profile.arena_bytes;
+                let h = alloc_kv_page_with_reclaim(
+                    &mut self.arena,
+                    &mut self.kv_allocator,
+                    |arena, blocks| {
+                        let freed = reclaim_expert_sbs(arena, expert_cache, blocks);
+                        if freed > 0 {
+                            reclaimed = true;
+                        }
+                        map_kv_sbs_in_vmm(vram_vmm, arena, 1, phase_arena_bytes)?;
+                        Ok(freed)
+                    },
+                )?;
+                if reclaimed {
+                    self.refresh_all_on_card();
+                    self.refresh_expert_slot_profile();
+                    self.upload_vram_table_async(self.rt.compute_stream)?;
+                    self.mtp_tab_dirty = true;
+                    self.rt.blocking_sync_compute()?;
                 }
-                Ok(freed)
-            },
-        )?;
-        if reclaimed {
-            self.all_on_card = (0..self._n_expert_layers)
-                .all(|l| self.expert_cache.layer_slots(l).unwrap_or(0) >= self.expert_count);
-            self.refresh_expert_slot_profile();
-            self.upload_vram_table_async(self.rt.compute_stream)?;
-            self.mtp_tab_dirty = true;
-            self.rt.blocking_sync_compute()?;
+                h
+            }
+            Err(e) => return Err(ModelError::Kv(e)),
+        };
+        if let Ok(ptr) = self.kv_allocator.page_ptr(h) {
+            self.rt
+                .memset_async(ptr, 0, self.kv_layout.page_bytes, self.rt.compute_stream)?;
         }
         Ok(h)
     }
@@ -2676,7 +2837,13 @@ impl<'a> Mistral5Model<'a> {
         hash: BlockHash,
         token_pos: usize,
     ) -> Result<GdpCheckpointHandle, ModelError> {
-        self.ensure_next_kv_slab_mapped()?;
+        let need_sbs = self
+            .ckpt_bytes
+            .div_ceil(self.arena.superblock_bytes.max(1))
+            .max(1);
+        if self.gdp_pool.free_slots() == 0 {
+            self.ensure_kv_sbs_mapped(need_sbs)?;
+        }
         match self
             .gdp_pool
             .alloc_slot_or_grow(&mut self.arena, hash, token_pos)
@@ -2685,11 +2852,11 @@ impl<'a> Mistral5Model<'a> {
             Err(caldera_kv::KvError::Cuda(caldera_cuda::CudaError::OutOfArena)) => {}
             Err(e) => return Err(ModelError::Kv(e)),
         }
-        self.poll_and_sync_promotions(true)?;
-        let _ = self.expert_cache.drain_pending_promotions();
-        self.rt.blocking_sync_compute()?;
+        self.quiesce_for_vram_reclaim()?;
         let mut reclaimed = false;
         let expert_cache = &mut self.expert_cache;
+        let vram_vmm = &mut self.vram_vmm;
+        let phase_arena_bytes = &mut self.phase_profile.arena_bytes;
         let h = alloc_gdp_slot_with_reclaim(
             &mut self.arena,
             &mut self.gdp_pool,
@@ -2701,12 +2868,12 @@ impl<'a> Mistral5Model<'a> {
                 if freed > 0 {
                     reclaimed = true;
                 }
+                map_kv_sbs_in_vmm(vram_vmm, arena, need_sbs, phase_arena_bytes)?;
                 Ok(freed)
             },
         )?;
         if reclaimed {
-            self.all_on_card = (0..self._n_expert_layers)
-                .all(|l| self.expert_cache.layer_slots(l).unwrap_or(0) >= self.expert_count);
+            self.refresh_all_on_card();
             self.refresh_expert_slot_profile();
             self.upload_vram_table_async(self.rt.compute_stream)?;
             self.mtp_tab_dirty = true;
@@ -2805,9 +2972,17 @@ impl<'a> Mistral5Model<'a> {
                     self.expert_store.unpin_chunk(cidx);
                 }
                 self.prefill_bank_in_use[b] = false;
-            } else if self.prefill_bank_comp_in_use[b] {
-                self.rt.synchronize_event(self.prefill_bank_comp_ev[b])?;
-                self.prefill_bank_comp_in_use[b] = false;
+            } else {
+                if self.prefill_bank_comp_in_use[b] {
+                    self.rt.synchronize_event(self.prefill_bank_comp_ev[b])?;
+                    self.prefill_bank_comp_in_use[b] = false;
+                }
+                if !self.prefill_bank_pins[b].is_empty() {
+                    self.rt.blocking_sync_copy()?;
+                    for cidx in self.prefill_bank_pins[b].drain(..) {
+                        self.expert_store.unpin_chunk(cidx);
+                    }
+                }
             }
             if self.bell_scatter_in_use[b] {
                 self.rt.synchronize_event(self.bell_scatter_ev[b])?;
@@ -2849,7 +3024,9 @@ impl<'a> Mistral5Model<'a> {
             sync_all,
         )?;
         if any_completed {
+            self.refresh_all_on_card();
             self.upload_vram_table_async(self.rt.compute_stream)?;
+            self.mtp_tab_dirty = true;
         }
         Ok(())
     }
@@ -2921,4 +3098,27 @@ impl<'a> Mistral5Model<'a> {
         }
         Ok(())
     }
+}
+
+fn map_kv_sbs_in_vmm(
+    vram_vmm: &mut caldera_cuda::CoarseVmmPool<'_>,
+    arena: &caldera_cuda::TwoSidedSuperblockArena,
+    n_sbs: usize,
+    phase_arena_bytes: &mut usize,
+) -> Result<(), ModelError> {
+    if n_sbs == 0 || arena.kv_lo == 0 || vram_vmm.mapped_bytes() == vram_vmm.reserved_bytes() {
+        return Ok(());
+    }
+    let sbs_per_slab = (vram_vmm.slab_bytes() / arena.superblock_bytes.max(1)).max(1);
+    let start_sb = arena.kv_lo.saturating_sub(n_sbs);
+    let end_sb = arena.kv_lo;
+    let first_slab = start_sb / sbs_per_slab;
+    let last_slab = (end_sb - 1) / sbs_per_slab;
+    for slab_idx in first_slab..=last_slab {
+        if !vram_vmm.is_slab_mapped(slab_idx) {
+            vram_vmm.map_slab(slab_idx)?;
+        }
+    }
+    *phase_arena_bytes = vram_vmm.mapped_bytes();
+    Ok(())
 }

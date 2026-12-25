@@ -1,11 +1,25 @@
-use caldera_cuda::CudaRuntime;
+use caldera_cuda::{CudaRuntime, KernelLibrary, NvrtcGemmBackend};
 use caldera_models::common::adapters::load_abliteration_adapter;
 use caldera_models::{
-    CpuQwen4Ref, Qwen4Config, Qwen4LoadOptions, Qwen4Model, cosine_similarity_f32,
-    write_synthetic_qwen4_abl2, write_synthetic_qwen4_basalt,
+    CpuQwen4Ref, ModelError, Qwen4Config, Qwen4ImageEmbedSpan, Qwen4LoadOptions, Qwen4Model,
+    cosine_similarity_f32, write_synthetic_qwen4_abl2, write_synthetic_qwen4_basalt,
 };
 use std::fs;
 use std::path::Path;
+
+fn softmax_pmax(xs: &[f32]) -> f32 {
+    let mut mx = f32::NEG_INFINITY;
+    for &v in xs {
+        if v > mx {
+            mx = v;
+        }
+    }
+    let mut sum = 0.0f64;
+    for &v in xs {
+        sum += ((v - mx) as f64).exp();
+    }
+    (1.0 / sum) as f32
+}
 
 fn argmax_f32(xs: &[f32]) -> u32 {
     let mut best_i = 0usize;
@@ -113,12 +127,36 @@ fn qwen4_synthetic_prefill_decode_dflash2_b2_and_abl2_parity() {
         model.reset_slot(0).expect("reset slot 0");
         let g0 = model.prefill(0, &prompt).expect("re-prefill slot 0");
         let mut anchor = argmax_f32(&g0);
+        let first_logits = model
+            .decode_one_logits(0, anchor)
+            .expect("ref logits for pmax");
+        let expected_first_pmax = softmax_pmax(&first_logits);
+
+        model.reset_slot(0).expect("reset slot 0 again");
+        let _ = model.prefill(0, &prompt).expect("re-prefill slot 0 again");
         let mut spec_tokens = Vec::new();
+        let mut checked_first_pmax = false;
         while spec_tokens.len() < 5 {
             let rem = 5 - spec_tokens.len();
             let step = model
                 .speculative_step_greedy(0, anchor, rem, &[])
                 .expect("speculative_step_greedy");
+            assert_eq!(step.emitted_tokens.len(), step.emitted_pmax.len());
+            for &pm in &step.emitted_pmax {
+                assert!(
+                    pm > 0.0 && pm < 1.0,
+                    "expected real softmax p_max, got {pm}"
+                );
+            }
+            if !checked_first_pmax {
+                assert!(
+                    (step.emitted_pmax[0] - expected_first_pmax).abs() < 1e-4,
+                    "p_max {} != expected {}",
+                    step.emitted_pmax[0],
+                    expected_first_pmax
+                );
+                checked_first_pmax = true;
+            }
             anchor = step.next_anchor;
             spec_tokens.extend_from_slice(&step.emitted_tokens);
         }
@@ -218,6 +256,81 @@ fn qwen4_synthetic_prefill_decode_dflash2_b2_and_abl2_parity() {
             unabl_vs_abl < 0.9999,
             "ABL2 projection had no effect on logits"
         );
+
+        let mut bad_abl = loaded_abl.abl4.clone();
+        bad_abl.header.max_rank = 65;
+        assert!(matches!(
+            model.swap_abl4(Some(&bad_abl), 1.0),
+            Err(ModelError::InvalidConfig(_))
+        ));
+        model.swap_abl4(None, 1.0).expect("clear abl4");
+
+        let img_span = Qwen4ImageEmbedSpan {
+            token_start: 2,
+            cols: 2,
+            rows: 2,
+            embeddings_f32: (0..(4 * cfg.hidden_size))
+                .map(|i| ((i % 17) as f32 - 8.0) * 0.03)
+                .collect(),
+        };
+        let mm_prompt: Vec<u32> = vec![1, 5, 9, 9, 9, 9, 21, 34, 55];
+        let txt_prompt: Vec<u32> = vec![1, 90, 81, 72, 63, 54, 45];
+
+        model.reset_slot(0).expect("reset slot 0 mm ref");
+        let mm_pf_ref = model
+            .prefill_with_images(0, &mm_prompt, std::slice::from_ref(&img_span))
+            .expect("prefill_with_images ref");
+        let mm_tok0 = argmax_f32(&mm_pf_ref);
+        let mm_dec1_ref = model
+            .decode_one_logits(0, mm_tok0)
+            .expect("mm single-slot decode 1");
+        let mut mm_ref_seq = vec![argmax_f32(&mm_dec1_ref)];
+        let mut mm_cur = mm_ref_seq[0];
+        for _ in 0..3 {
+            mm_cur = model
+                .decode_one_greedy(0, mm_cur)
+                .expect("mm single-slot t1");
+            mm_ref_seq.push(mm_cur);
+        }
+
+        model.reset_slot(0).expect("reset slot 0 mm b2");
+        model.reset_slot(1).expect("reset slot 1 txt b2");
+        let mm_pf_b2 = model
+            .prefill_with_images(0, &mm_prompt, &[img_span])
+            .expect("prefill_with_images b2");
+        let txt_pf_b2 = model.prefill(1, &txt_prompt).expect("prefill txt b2");
+        assert!(cosine_similarity_f32(&mm_pf_ref, &mm_pf_b2) >= 0.999999);
+        let (b2_mm_l0, _b2_txt_l1) = model
+            .decode_pair_b2_logits(argmax_f32(&mm_pf_b2), argmax_f32(&txt_pf_b2))
+            .expect("B=2 multimodal+text decode_pair_b2_logits");
+        let mm_b2_cos = cosine_similarity_f32(&mm_dec1_ref, &b2_mm_l0);
+        assert!(
+            mm_b2_cos >= 0.9999,
+            "B=2 multimodal+text slot 0 cos_sim {mm_b2_cos} < 0.9999"
+        );
+
+        let stop_tok0 = mm_ref_seq[1];
+        let (sp0, _sp1) = model
+            .speculative_pair_b2_greedy_with_stops(mm_ref_seq[0], 1, 4, 4, &[stop_tok0], &[])
+            .expect("speculative_pair_b2_greedy_with_stops");
+        assert_eq!(sp0.emitted_tokens, vec![stop_tok0]);
+        assert_eq!(model.slot_seq_len(0), mm_prompt.len() + 2);
+
+        let shared_kl = KernelLibrary::load(&rt, None).expect("shared kl");
+        let shared_gemm = NvrtcGemmBackend::new(&rt, None).expect("shared gemm");
+        let mut shared_model = Qwen4Model::open_with_shared(
+            &rt,
+            &shared_kl,
+            &shared_gemm,
+            &basalt_path,
+            Qwen4LoadOptions {
+                max_context_len: 512,
+                ..Default::default()
+            },
+        )
+        .expect("open_with_shared");
+        let shared_logits = shared_model.prefill(0, &prompt).expect("shared prefill");
+        assert!(cosine_similarity_f32(&gpu_logits, &shared_logits) >= 0.999999);
     }
 
     let _ = fs::remove_dir_all(&dir);
@@ -225,9 +338,11 @@ fn qwen4_synthetic_prefill_decode_dflash2_b2_and_abl2_parity() {
 
 #[test]
 fn qwen4_real_basalt_35b_a3b_stq_and_abl2_oracle_parity() {
-    let basalt_path =
-        Path::new("/mnt/models/qwen4-35b-a3b-stq-basalt/Qwen4-35B-A3B-STQ-4.000bpw-24GB.basalt");
-    let abl2_path = Path::new("/mnt/models/qwen4-35b-a3b-stq-basalt/Qwen4-35B-A3B-uncensor.abl2");
+    let Ok(raw_basalt) = std::env::var("CALDERA_TEST_QWEN4_MODEL") else {
+        eprintln!("skipping real Qwen4-35B-A3B-STQ oracle: CALDERA_TEST_QWEN4_MODEL unset");
+        return;
+    };
+    let basalt_path = Path::new(&raw_basalt);
     if !basalt_path.is_file() {
         eprintln!(
             "skipping real Qwen4-35B-A3B-STQ oracle: {} not present",
@@ -244,12 +359,17 @@ fn qwen4_real_basalt_35b_a3b_stq_and_abl2_oracle_parity() {
         return;
     }
 
-    let abl_opt = if abl2_path.is_file() {
-        let a = load_abliteration_adapter(abl2_path, None).expect("load real .abl2");
-        Some((a.abl4, 1.0f32))
-    } else {
-        None
-    };
+    let abl_opt = std::env::var("CALDERA_TEST_QWEN4_ABL")
+        .ok()
+        .and_then(|raw_abl| {
+            let p = Path::new(&raw_abl);
+            if p.is_file() {
+                let a = load_abliteration_adapter(p, None).expect("load real .abl2");
+                Some((a.abl4, 1.0f32))
+            } else {
+                None
+            }
+        });
 
     let prompt: Vec<u32> = vec![248045, 846, 198, 9419, 248046, 198, 248045, 74455];
     let mut cpu_ref = CpuQwen4Ref::open(basalt_path).expect("open real CpuQwen4Ref");

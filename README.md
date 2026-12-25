@@ -2,7 +2,7 @@
 
 [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
 
-Single-process pure-Rust CUDA inference engine targeting NVIDIA Blackwell SM120 (RTX 5090 Laptop 24 GiB) with zero C++, CMake, CUTLASS, or `libcublasLt` dependencies.
+Single-process pure-Rust CUDA inference engine targeting NVIDIA Blackwell SM120 (RTX 5090 Laptop 24 GiB) with zero C++, CMake, CUTLASS, or external BLAS dependencies.
 
 ## Features
 

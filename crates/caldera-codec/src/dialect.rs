@@ -160,6 +160,8 @@ pub struct ChatMessage {
     pub images: Vec<ImageAttachment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub content_parts: Vec<ChatContentPart>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_error: bool,
 }
 
 impl ChatMessage {
@@ -174,6 +176,7 @@ impl ChatMessage {
             deferred_tools: Vec::new(),
             images: Vec::new(),
             content_parts: Vec::new(),
+            is_error: false,
         }
     }
 
@@ -188,6 +191,7 @@ impl ChatMessage {
             deferred_tools: Vec::new(),
             images: Vec::new(),
             content_parts: Vec::new(),
+            is_error: false,
         }
     }
 
@@ -210,6 +214,7 @@ impl ChatMessage {
             deferred_tools: Vec::new(),
             images,
             content_parts,
+            is_error: false,
         }
     }
 
@@ -224,6 +229,7 @@ impl ChatMessage {
             deferred_tools: Vec::new(),
             images: Vec::new(),
             content_parts: Vec::new(),
+            is_error: false,
         }
     }
 
@@ -238,6 +244,7 @@ impl ChatMessage {
             deferred_tools: Vec::new(),
             images: Vec::new(),
             content_parts: Vec::new(),
+            is_error: false,
         }
     }
 
@@ -293,7 +300,19 @@ const QWEN_DEFAULT_TEMPLATE: &str = r#"{%- if tools %}
 {%- endfor %}
 {{- '<|im_end|>\n' }}
 {%- elif message.role == 'tool' %}
-{{- '<|im_start|>user\n<tool_response>\n' + message.content + '\n</tool_response><|im_end|>\n' }}
+{{- '<|im_start|>user\n' }}
+{%- if message.deferred_tools %}
+{{- '<tools>\n' }}
+{%- for dt in message.deferred_tools %}
+{{- (dt | tojson) + '\n' }}
+{%- endfor %}
+{{- '</tools>\n' }}
+{%- endif %}
+{%- if message.is_error %}
+{{- '<tool_response error="true">\n' + message.content + '\n</tool_response><|im_end|>\n' }}
+{%- else %}
+{{- '<tool_response>\n' + message.content + '\n</tool_response><|im_end|>\n' }}
+{%- endif %}
 {%- endif %}
 {%- endfor %}
 {%- if add_generation_prompt %}
@@ -327,7 +346,14 @@ const LLAMA_DEFAULT_TEMPLATE: &str = r#"{{- bos_token if bos_token else '<|begin
 {%- endfor %}
 {{- '<|eot_id|>' }}
 {%- elif message.role == 'tool' %}
-{{- '<|start_header_id|>ipython<|end_header_id|>\n\n' + message.content + '<|eot_id|>' }}
+{{- '<|start_header_id|>ipython<|end_header_id|>\n\n' }}
+{%- if message.deferred_tools %}
+{{- 'Available tools:\n' + (message.deferred_tools | tojson) + '\n\n' }}
+{%- endif %}
+{%- if message.is_error %}
+{{- '[ERROR] ' }}
+{%- endif %}
+{{- message.content + '<|eot_id|>' }}
 {%- endif %}
 {%- endfor %}
 {%- if add_generation_prompt %}
@@ -365,19 +391,35 @@ const MISTRAL_TEKKEN_DEFAULT_TEMPLATE: &str = r#"{{- bos_token if bos_token else
 {{- eos_token if eos_token else '</s>' }}
 {%- elif message.role == 'tool' %}
 {%- if message.deferred_tools %}{{- '[AVAILABLE_TOOLS]' + (message.deferred_tools | tojson) + '[/AVAILABLE_TOOLS]' }}{%- endif %}
+{%- if message.is_error %}
+{{- '[TOOL_RESULTS][ERROR] ' + message.content + '[/TOOL_RESULTS]' }}
+{%- else %}
 {{- '[TOOL_RESULTS]' + message.content + '[/TOOL_RESULTS]' }}
+{%- endif %}
 {%- endif %}
 {%- endfor %}"#;
 
 const MUSE_GLIMMER_DEFAULT_TEMPLATE: &str = r#"{{- bos_token if bos_token else '<|begin_of_text|>' }}
 {%- set eff = reasoning_effort if reasoning_effort else ('low' if (enable_thinking is defined and enable_thinking is sameas false) else 'xhigh') %}
 {%- set strength = 8 if eff == 'low' else (32 if eff == 'medium' else (256 if eff == 'high' else 512)) %}
-{{- '<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nReasoning strength: ' ~ strength ~ '.<|eot|>' }}
+{{- '<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nReasoning strength: ' ~ strength ~ '.' }}
+{%- if tools %}
+{{- '\n\nAvailable tools:\n' ~ (tools | tojson) }}
+{%- endif %}
+{{- '<|eot|>' }}
 {%- for message in messages %}
 {%- if message.role == 'system' %}
 {{- '<|start|>system<|message|>' ~ message.content ~ '<|eot|>' }}
 {%- elif message.role == 'user' %}
-{{- '<|start|>user<|message|>' ~ message.content ~ '<|eot|>' }}
+{{- '<|start|>user<|message|>' }}
+{%- if message.content is string %}
+{{- message.content }}
+{%- else %}
+{%- for part in message.content %}
+{%- if part.type == 'image' %}{{- '<|patch|>' }}{%- elif part.type == 'text' %}{{- part.text }}{%- endif %}
+{%- endfor %}
+{%- endif %}
+{{- '<|eot|>' }}
 {%- elif message.role == 'assistant' %}
 {%- if message.reasoning_content %}
 {{- '<|start|>assistant to=self<|message|>' ~ message.reasoning_content ~ '<|eom|>' }}
@@ -398,7 +440,15 @@ const MUSE_GLIMMER_DEFAULT_TEMPLATE: &str = r#"{{- bos_token if bos_token else '
 {%- endif %}
 {%- elif message.role == 'tool' %}
 {%- set tname = message.name if message.name else 'tool' %}
-{{- '<|start|>tool ' ~ tname ~ '<|message|><tool_output name="' ~ tname ~ '">\n' ~ message.content ~ '\n</tool_output><|eot|>' }}
+{{- '<|start|>tool ' ~ tname ~ '<|message|>' }}
+{%- if message.deferred_tools %}
+{{- '<available_tools>\n' ~ (message.deferred_tools | tojson) ~ '\n</available_tools>\n' }}
+{%- endif %}
+{%- if message.is_error %}
+{{- '<tool_output name="' ~ tname ~ '" is_error="true">\n' ~ message.content ~ '\n</tool_output><|eot|>' }}
+{%- else %}
+{{- '<tool_output name="' ~ tname ~ '">\n' ~ message.content ~ '\n</tool_output><|eot|>' }}
+{%- endif %}
 {%- endif %}
 {%- endfor %}
 {%- if add_generation_prompt %}

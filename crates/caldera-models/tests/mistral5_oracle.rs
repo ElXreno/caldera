@@ -24,9 +24,6 @@ fn shared_nvrtc_cache_dir() -> PathBuf {
     dir
 }
 
-const REAL_BASALT_PATH: &str =
-    "/mnt/models/mistral-5-nano-basalt/Mistral-5-Nano-Preview-MXFP4.basalt";
-const REAL_ABL4_PATH: &str = "/mnt/models/mistral-5-nano-basalt/heretic-c7.abl4";
 const GOLDEN_MAGIC: [u8; 8] = *b"CLDGOLD\0";
 const GOLDEN_VERSION: u32 = 1;
 
@@ -1381,22 +1378,26 @@ fn synthetic_mistral5_full_pipeline_sanitizer() {
 
 #[test]
 fn real_mistral5_golden_oracle_and_lifecycle_parity() {
-    if !Path::new(REAL_BASALT_PATH).exists() {
-        eprintln!(
-            "skipping real_mistral5_golden_oracle_and_lifecycle_parity: missing real basalt model at {REAL_BASALT_PATH}"
-        );
+    let Some(real_basalt_os) = std::env::var_os("CALDERA_TEST_MISTRAL5_MODEL") else {
+        return;
+    };
+    let real_basalt_path = PathBuf::from(real_basalt_os);
+    if !real_basalt_path.exists() {
         return;
     }
-    assert!(
-        Path::new(REAL_ABL4_PATH).exists(),
-        "missing real abl4 sidecar at {REAL_ABL4_PATH}"
-    );
+    let Some(real_abl4_os) = std::env::var_os("CALDERA_TEST_MISTRAL5_ABL") else {
+        return;
+    };
+    let real_abl4_path = PathBuf::from(real_abl4_os);
+    if !real_abl4_path.exists() {
+        return;
+    }
 
     let dir = TempDir::new("m5_real_oracle");
     let golden_path = dir.path.join("golden.bin");
-    let abl4 = Abl4File::open(REAL_ABL4_PATH).unwrap();
+    let abl4 = Abl4File::open(&real_abl4_path).unwrap();
     let cfg = {
-        let bf = BasaltFile::open(REAL_BASALT_PATH).unwrap();
+        let bf = BasaltFile::open(&real_basalt_path).unwrap();
         Mistral5Config::from_basalt(&bf).unwrap()
     };
     let lora = make_synthetic_lora(&cfg, 1.0);
@@ -1405,7 +1406,7 @@ fn real_mistral5_golden_oracle_and_lifecycle_parity() {
     let prompt1 = [1u32];
 
     let (mtp_ref, b1_warm_ref, b1_swap_ref) = {
-        let mut cpu = CpuMistral5Ref::open(REAL_BASALT_PATH).unwrap();
+        let mut cpu = CpuMistral5Ref::open(&real_basalt_path).unwrap();
         cpu.set_abl4(Some(abl4.clone()), 1.0);
         let trace = cpu.capture_trace(&prompt0).unwrap();
         assert_eq!(trace.layers.len(), 44);
@@ -1432,7 +1433,7 @@ fn real_mistral5_golden_oracle_and_lifecycle_parity() {
         rt,
         kernels,
         gemm,
-        REAL_BASALT_PATH,
+        &real_basalt_path,
         Mistral5LoadOptions {
             abl4: Some((abl4.clone(), 1.0)),
             nvrtc_cache_dir: Some(nvrtc_cache),
@@ -2171,4 +2172,417 @@ fn synthetic_mistral5_draft_chain_row_kept_and_decode_telemetry() {
         hybrid.expert_cache_decode_telemetry().total_lookups,
         expected_after_full
     );
+}
+
+#[test]
+fn synthetic_mistral5_nvml_shrink_storm_cow_restore_and_mtp_batch_parity() {
+    use caldera_models::common::adapters::compute_adapter_identity_hash;
+
+    let dir = TempDir::new("m5_shrink_storm_cow");
+    let basalt_path = build_synthetic_mistral5_basalt(&dir.path);
+    let nvrtc_cache = shared_nvrtc_cache_dir();
+    let gpu = GpuCtx::new(Some(&nvrtc_cache));
+    let (rt, kernels, gemm) = gpu.refs();
+
+    for (name, _regs, local, _smem) in kernels.kernel_resource_stats() {
+        assert_eq!(local, 0, "CUDA kernel {name} spilled {local}B local memory");
+    }
+
+    let cfg = {
+        let bf = BasaltFile::open(&basalt_path).unwrap();
+        Mistral5Config::from_basalt(&bf).unwrap()
+    };
+    let abl = Abl4File {
+        path: None,
+        header: Abl4Header {
+            hidden_size: cfg.hidden_size,
+            num_layers: 2,
+            max_rank: 1,
+        },
+        layers: (0..2)
+            .map(|layer_index| Abl4Layer {
+                layer_index,
+                rank: 1,
+                hidden_size: cfg.hidden_size,
+                max_rank: 1,
+                attn_matrix: vec![0.25],
+                mlp_matrix: vec![0.125],
+                basis: {
+                    let mut b = vec![0.0f32; cfg.hidden_size];
+                    b[0] = 1.0;
+                    b
+                },
+            })
+            .collect(),
+    };
+    let lora = make_synthetic_lora(&cfg, 0.75);
+
+    let prompt_a: Vec<u32> = (0..384).map(|i| ((i * 7 + 3) % 128) as u32).collect();
+    let prompt_b: Vec<u32> = (0..396).map(|i| ((i * 11 + 5) % 128) as u32).collect();
+    let step_toks = [17u32, 29, 41, 53, 67];
+
+    let mut tap = EagerDebugTap::disabled();
+
+    let ref_after_storm = {
+        let mut ref_m = Mistral5Model::open(
+            rt,
+            kernels,
+            gemm,
+            &basalt_path,
+            Mistral5LoadOptions {
+                nvrtc_cache_dir: Some(nvrtc_cache.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let _ = ref_m.prefill_seq_greedy(0, &prompt_b).unwrap();
+        for &t in &step_toks[..3] {
+            let _ = ref_m.decode_batch_greedy(&[(0, t)]).unwrap();
+        }
+        let _ = ref_m.prefill_seq_greedy(0, &prompt_a[..200]).unwrap();
+        let mut storm_ref_toks = Vec::new();
+        for &t in &step_toks[3..] {
+            storm_ref_toks.push(ref_m.decode_batch_greedy(&[(0, t)]).unwrap()[0].0);
+        }
+        storm_ref_toks
+    };
+
+    let mut model = Mistral5Model::open(
+        rt,
+        kernels,
+        gemm,
+        &basalt_path,
+        Mistral5LoadOptions {
+            expert_cache_slots: Some(8),
+            nvrtc_cache_dir: Some(nvrtc_cache.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    model.swap_abl4(Some(&abl), 0.5).unwrap();
+    model.swap_lora(Some(&lora), 1.25).unwrap();
+    assert_eq!(
+        model.adapter_identity_hash(),
+        compute_adapter_identity_hash(Some(&abl), 0.5, Some(&lora), 1.25)
+    );
+    model.swap_abl4(None, 0.0).unwrap();
+    assert_eq!(
+        model.adapter_identity_hash(),
+        compute_adapter_identity_hash(None, 0.0, Some(&lora), 1.25)
+    );
+    model.swap_lora(None, 0.0).unwrap();
+    assert_eq!(
+        model.adapter_identity_hash(),
+        compute_adapter_identity_hash(None, 0.0, None, 0.0)
+    );
+
+    let _ = model.prefill_seq_greedy(0, &prompt_b).unwrap();
+    let _ = model.decode_batch_greedy(&[(0, step_toks[0])]).unwrap();
+    let _ = model.shrink_vram_vmm(512 << 20).unwrap();
+    let _ = model.shrink_host_vmm(32 << 20).unwrap();
+    let _ = model.decode_batch_greedy(&[(0, step_toks[1])]).unwrap();
+    let _ = model.regrow_host_vmm(32 << 20).unwrap();
+    let _ = model.decode_batch_greedy(&[(0, step_toks[2])]).unwrap();
+    let _ = model.shrink_vram_vmm(512 << 20).unwrap();
+    let _ = model.prefill_seq_greedy(0, &prompt_a[..200]).unwrap();
+    let _ = model.regrow_vram_vmm(512 << 20).unwrap();
+    let mut storm_got_toks = Vec::new();
+    for &t in &step_toks[3..] {
+        let g = model.decode_batch_greedy(&[(0, t)]).unwrap()[0];
+        assert!(g.1.is_finite() && g.1 > 0.0 && g.1 <= 1.0);
+        storm_got_toks.push(g.0);
+    }
+    assert_eq!(storm_got_toks, ref_after_storm);
+
+    model.reset_state().unwrap();
+    let _ = model.prefill_seq_greedy(0, &prompt_a[..200]).unwrap();
+    let bak_mid = model.verify_backup_ptr_for(0);
+    let snap_mid = model.snapshot_seq_state(0, bak_mid).unwrap();
+    assert_eq!(snap_mid, 200);
+    let _ = model.prefill_seq_greedy(0, &prompt_a[200..]).unwrap();
+    assert!(model.clone_seq_prefix_from_slot(1, 0, 384).unwrap());
+
+    let _ = model
+        .verify_batch_greedy(&[(0, &[11u32, 12]), (1, &[21u32, 22])])
+        .unwrap();
+    let bak_1 = model.verify_backup_ptr_for(1);
+    model.restore_seq_state(0, bak_mid, snap_mid).unwrap();
+    model.restore_seq_state(1, bak_1, 384).unwrap();
+
+    for step_i in 0..16u32 {
+        let _ = model.decode_batch_greedy(&[(0, 100 + step_i)]).unwrap();
+    }
+    model.reset_seq(1).unwrap();
+    assert!(!model.clone_seq_prefix_from_slot(1, 0, 0).unwrap());
+
+    model.reset_state().unwrap();
+    let _ = model.prefill_seq_greedy(0, &prompt_a[..200]).unwrap();
+    let _ = model.prefill_seq_greedy(0, &prompt_a[200..]).unwrap();
+    assert!(model.clone_seq_prefix_from_slot(1, 0, 384).unwrap());
+    let ref_slot1_clean = model.decode_batch(&[(1, 99u32)], &mut tap).unwrap()[0]
+        .logits
+        .clone();
+
+    model.reset_state().unwrap();
+    let _ = model.prefill_seq_greedy(0, &prompt_a[..200]).unwrap();
+    let snap_mid2 = model.snapshot_seq_state(0, bak_mid).unwrap();
+    let _ = model.prefill_seq_greedy(0, &prompt_a[200..]).unwrap();
+    assert!(model.clone_seq_prefix_from_slot(1, 0, 384).unwrap());
+    model.restore_seq_state(0, bak_mid, snap_mid2).unwrap();
+    for step_i in 0..12u32 {
+        let _ = model
+            .decode_batch_greedy(&[(0, 77 + (step_i % 30))])
+            .unwrap();
+    }
+    let slot1_got = model.decode_batch(&[(1, 99u32)], &mut tap).unwrap();
+    let cow_cos = cosine_similarity(&slot1_got[0].logits, &ref_slot1_clean);
+    assert!(
+        cow_cos >= 0.999999,
+        "CoW partial tail restore corrupted shared page on slot 1: cos={cow_cos}"
+    );
+
+    model.reset_state().unwrap();
+    let short_p = [3u32, 9, 15, 27, 33, 45];
+    let ver_t = [51u32, 63, 75, 87];
+    let _ = model.prefill_seq_greedy_with_mtp(0, &short_p).unwrap();
+    let bak_m = model.verify_backup_ptr_for(0);
+    let snap_m = model.snapshot_seq_state(0, bak_m).unwrap();
+    let mtp_s = model.mtp_pos(0);
+    assert_eq!(mtp_s, short_p.len() - 1);
+    let _ = model.draft_mtp(0, ver_t[0], 1).unwrap();
+    let ref_v = model.verify_seq_tokens(0, &ver_t, &mut tap).unwrap();
+    let pairs: Vec<(u32, &[f32])> = (1..=3)
+        .map(|r| (ver_t[r], ref_v[r - 1].h_final.as_slice()))
+        .collect();
+    model.commit_mtp_synced(0, mtp_s + 4, &pairs).unwrap();
+    let ref_d = model.draft_mtp_greedy(0, ver_t[3], 3).unwrap();
+    assert_eq!(model.mtp_pos(0), mtp_s + 7);
+
+    model.restore_seq_state(0, bak_m, snap_m).unwrap();
+    assert_eq!(model.mtp_pos(0), snap_m);
+    assert!(model.draft_mtp_greedy(0, ver_t[0], 1).is_err());
+    model.commit_mtp(0, mtp_s + 1);
+    assert_eq!(model.mtp_pos(0), mtp_s + 1);
+
+    let _ = model.verify_seq_tokens_greedy(0, &ver_t).unwrap();
+    assert!(
+        model
+            .commit_mtp_from_verify_gpu(0, mtp_s + 4, mtp_s, &ver_t)
+            .unwrap()
+    );
+    let got_d = model.draft_mtp_greedy(0, ver_t[3], 3).unwrap();
+    assert_eq!(got_d, ref_d);
+}
+
+#[test]
+fn mx_vhead_soundness_and_unskewed_pmax_across_diverse_hidden_states() {
+    use caldera_cuda::{MxHeadProxyPackParams, MxVheadParams};
+
+    fn pow2_e8m0(amax: f32) -> (u8, f32) {
+        if amax <= 0.0 || !amax.is_finite() {
+            return (127, 1.0);
+        }
+        let need = amax / 448.0;
+        let mut exp = -126i32;
+        while exp < 127 {
+            let scale = f32::from_bits(((exp + 127) as u32) << 23);
+            if scale >= need {
+                return ((exp + 127) as u8, scale);
+            }
+            exp += 1;
+        }
+        (254, f32::from_bits(254u32 << 23))
+    }
+
+    fn fp8_e4m3_encode_decode(val: f32) -> (u8, f32) {
+        let sign = if val.is_sign_negative() { 0x80u8 } else { 0u8 };
+        let a = val.abs();
+        if a == 0.0 {
+            return (sign, 0.0);
+        }
+        let mut best_c = 0u8;
+        let mut best_v = 0.0f32;
+        let mut best_e = f32::INFINITY;
+        for c in 0u8..0x7f {
+            let e = ((c >> 3) & 0x0f) as i32;
+            let m = (c & 0x07) as f32;
+            let cand = if e == 0 {
+                (m / 8.0) * 2.0f32.powi(-6)
+            } else {
+                (1.0 + m / 8.0) * 2.0f32.powi(e - 7)
+            };
+            let err = (a - cand).abs();
+            if err < best_e {
+                best_e = err;
+                best_c = c;
+                best_v = cand;
+            }
+        }
+        let signed_v = if sign != 0 { -best_v } else { best_v };
+        (sign | best_c, signed_v)
+    }
+
+    let nvrtc_cache = shared_nvrtc_cache_dir();
+    let gpu = GpuCtx::new(Some(&nvrtc_cache));
+    let (rt, kernels, _) = gpu.refs();
+    if !rt.info.is_sm120() {
+        return;
+    }
+
+    let vocab = 8192usize;
+    let k = 512usize;
+    let n_chunks = k / 128;
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_f = || -> f32 {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((rng >> 40) as f32 / 16777216.0) * 2.0 - 1.0
+    };
+
+    let mut w_raw = Vec::with_capacity(vocab * n_chunks * 132);
+    let mut w_deq = vec![0.0f32; vocab * k];
+    for r in 0..vocab {
+        for ch in 0..n_chunks {
+            let mut raw_sub = [0.0f32; 128];
+            for (i, slot) in raw_sub.iter_mut().enumerate() {
+                let mut v = next_f() * 0.04;
+                if r == 4321 && ch == 2 && i < 32 {
+                    v = if i == 0 { 2.4 } else { 0.45 * next_f() };
+                }
+                *slot = v;
+            }
+            let mut scales = [127u8; 4];
+            let mut codes = [0u8; 128];
+            for g in 0..4 {
+                let sub = &raw_sub[g * 32..(g + 1) * 32];
+                let amax = sub.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                let (e8, sc) = pow2_e8m0(amax);
+                scales[g] = e8;
+                for j in 0..32 {
+                    let (code, dq) = fp8_e4m3_encode_decode(sub[j] / sc);
+                    codes[g * 32 + j] = code;
+                    w_deq[r * k + ch * 128 + g * 32 + j] = dq * sc;
+                }
+            }
+            w_raw.extend_from_slice(&scales);
+            w_raw.extend_from_slice(&codes);
+        }
+    }
+
+    let m = 6usize;
+    let mut x_host = vec![0.0f32; m * k];
+    for i in 0..k {
+        x_host[i] = next_f() * 0.4 + 14.0 * w_deq[123 * k + i];
+        x_host[k + i] = next_f() * 0.15 + 7.0 * w_deq[500 * k + i] + 6.98 * w_deq[6100 * k + i];
+        x_host[2 * k + i] = next_f() * 0.08;
+        x_host[4 * k + i] = next_f() * 1.2 + 55.0 * w_deq[7777 * k + i];
+        x_host[5 * k + i] = next_f() * 0.3 - 9.0 * w_deq[999 * k + i];
+    }
+    for i in (2 * 128)..(2 * 128 + 32) {
+        x_host[3 * k + i] = next_f() * 3.5;
+    }
+
+    let d_w = rt.alloc_bytes(w_raw.len()).unwrap();
+    rt.copy_htod_sync(d_w, &w_raw).unwrap();
+    let proxy_bytes = caldera_cuda::mx_head_proxy_bytes(vocab as u32, k as u32);
+    let d_proxy = rt.alloc_bytes(proxy_bytes).unwrap();
+    kernels
+        .mx_head_proxy_pack(
+            rt.compute_stream,
+            MxHeadProxyPackParams {
+                head_mxfp8: d_w,
+                proxy_buf: d_proxy,
+                vocab: vocab as u32,
+                k: k as u32,
+                enable_pdl: false,
+            },
+        )
+        .unwrap();
+
+    let d_x = rt.alloc_bytes(x_host.len() * 4).unwrap();
+    rt.copy_htod_sync(d_x, &x_host).unwrap();
+    let d_y = rt.alloc_bytes(m * vocab * 4).unwrap();
+    let scratch_bytes = KernelLibrary::mx_vhead_scratch_bytes(m as u32, k as u32);
+    let d_scratch = rt.alloc_bytes(scratch_bytes).unwrap();
+    let d_ids = rt.alloc_bytes(m * 4).unwrap();
+
+    kernels
+        .mx_vhead(
+            rt.compute_stream,
+            MxVheadParams {
+                w_mxfp8: d_w,
+                proxy_buf: d_proxy,
+                x: d_x,
+                y: d_y,
+                ld_y: vocab as u64,
+                scratch: d_scratch,
+                scratch_bytes,
+                out_token_ids: d_ids,
+                m: m as u32,
+                vocab: vocab as u32,
+                k: k as u32,
+                enable_pdl: true,
+            },
+        )
+        .unwrap();
+    rt.blocking_sync_compute().unwrap();
+
+    let mut got_ids = vec![0u32; m];
+    let mut got_y = vec![0.0f32; m * vocab];
+    rt.copy_dtoh_sync(&mut got_ids, d_ids).unwrap();
+    rt.copy_dtoh_sync(&mut got_y, d_y).unwrap();
+
+    let _ = rt.free_bytes(d_ids);
+    let _ = rt.free_bytes(d_scratch);
+    let _ = rt.free_bytes(d_y);
+    let _ = rt.free_bytes(d_x);
+    let _ = rt.free_bytes(d_proxy);
+    let _ = rt.free_bytes(d_w);
+
+    for c in 0..m {
+        let xc = &x_host[c * k..(c + 1) * k];
+        let mut ref_logits = vec![0.0f32; vocab];
+        let mut best_val = f32::NEG_INFINITY;
+        let mut best_id = 0u32;
+        for r in 0..vocab {
+            let wr = &w_deq[r * k..(r + 1) * k];
+            let mut dot = 0.0f64;
+            for i in 0..k {
+                dot += (wr[i] as f64) * (xc[i] as f64);
+            }
+            let v = dot as f32;
+            ref_logits[r] = v;
+            if v > best_val {
+                best_val = v;
+                best_id = r as u32;
+            }
+        }
+        assert_eq!(
+            got_ids[c], best_id,
+            "mx_vhead col={c} argmax mismatch: got={} ref={best_id}",
+            got_ids[c]
+        );
+
+        let yc = &got_y[c * vocab..(c + 1) * vocab];
+        let y_max = yc.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let got_denom: f64 = yc
+            .iter()
+            .filter(|&&v| v - y_max > -20.0)
+            .map(|&v| ((v - y_max) as f64).exp())
+            .sum();
+        let ref_denom: f64 = ref_logits
+            .iter()
+            .filter(|&&v| v - best_val > -20.0)
+            .map(|&v| ((v - best_val) as f64).exp())
+            .sum();
+        let got_pmax = (1.0 / got_denom) as f32;
+        let ref_pmax = (1.0 / ref_denom) as f32;
+        assert!(
+            (got_pmax - ref_pmax).abs() < 5e-3,
+            "mx_vhead col={c} pmax skewed: got={got_pmax} ref={ref_pmax}"
+        );
+    }
 }

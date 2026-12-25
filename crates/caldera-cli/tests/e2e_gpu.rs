@@ -915,8 +915,10 @@ async fn live_tcp_openai_and_anthropic_sse_backed_by_real_gpu_engine() {
 #[test]
 fn live_real_weight_qwen3_4b_bf16_layer0_parity_and_bench() {
     let _gpu_guard = GPU_TEST_MUTEX.blocking_lock();
-    let model_path =
-        Path::new("/mnt/models/comfyui/models/text_encoders/qwen3vl_4b_bf16.safetensors");
+    let Some(model_path_str) = std::env::var_os("CALDERA_TEST_QWEN3VL_4B_SAFETENSORS") else {
+        return;
+    };
+    let model_path = Path::new(&model_path_str);
     if !model_path.is_file() || CudaRuntime::new(0).is_err() {
         eprintln!(
             "SKIPPING live_real_weight_qwen3_4b_bf16_layer0_parity_and_bench: missing {} or CUDA GPU",

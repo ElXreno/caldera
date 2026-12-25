@@ -233,23 +233,45 @@ pub fn poll_and_sync_promotions_common(
     }
     let mut remaining = Vec::new();
     let mut any_completed = false;
-    let batches = std::mem::take(in_flight_promotions);
-    for batch in batches {
+    let mut iter = std::mem::take(in_flight_promotions).into_iter();
+    while let Some(batch) = iter.next() {
         let ready = if sync_all {
-            true
+            match rt.synchronize_event(batch.event) {
+                Ok(()) => true,
+                Err(e) => {
+                    remaining.push(batch);
+                    remaining.extend(iter);
+                    *in_flight_promotions = remaining;
+                    return Err(ModelError::Cuda(e));
+                }
+            }
         } else {
-            rt.event_is_ready(batch.event)?
+            match rt.event_is_ready(batch.event) {
+                Ok(r) => r,
+                Err(e) => {
+                    remaining.push(batch);
+                    remaining.extend(iter);
+                    *in_flight_promotions = remaining;
+                    return Err(ModelError::Cuda(e));
+                }
+            }
         };
         if ready {
-            if sync_all {
-                rt.synchronize_event(batch.event)?;
-            }
             let _ = rt.destroy_event(batch.event);
             for cidx in batch.pinned_chunks {
                 expert_store.unpin_chunk(cidx);
             }
-            for op in &batch.ops {
-                expert_cache.complete_promotion(op)?;
+            let mut ops_iter = batch.ops.into_iter();
+            while let Some(op) = ops_iter.next() {
+                if let Err(e) = expert_cache.complete_promotion(&op) {
+                    expert_cache.abort_promotion(&op);
+                    for rest_op in ops_iter {
+                        expert_cache.abort_promotion(&rest_op);
+                    }
+                    remaining.extend(iter);
+                    *in_flight_promotions = remaining;
+                    return Err(ModelError::Kv(e));
+                }
             }
             any_completed = true;
         } else {
@@ -258,6 +280,27 @@ pub fn poll_and_sync_promotions_common(
     }
     *in_flight_promotions = remaining;
     Ok(any_completed)
+}
+
+struct PromoBatchPinGuard<'a> {
+    rt: &'a CudaRuntime,
+    stream: CuStream,
+    store: &'a HostVmmExpertStore<'a>,
+    pins: Vec<usize>,
+    needs_sync: bool,
+}
+
+impl Drop for PromoBatchPinGuard<'_> {
+    fn drop(&mut self) {
+        if !self.pins.is_empty() {
+            if self.needs_sync {
+                let _ = self.rt.blocking_sync_stream(self.stream);
+            }
+            for cidx in self.pins.drain(..) {
+                self.store.unpin_chunk(cidx);
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -275,129 +318,145 @@ pub fn schedule_async_promotions_common(
     if queued.is_empty() {
         return Ok(false);
     }
-    rt.record_event(promo_comp_ev, rt.compute_stream)?;
-    rt.stream_wait_event(promo_stream, promo_comp_ev)?;
     const PROMO_SUB_BATCH: usize = 64;
-    let mut batch_ops = Vec::with_capacity(PROMO_SUB_BATCH);
-    let mut batch_pins = Vec::with_capacity(PROMO_SUB_BATCH);
-    let mut batch_dsts: Vec<CuDevicePtr> = Vec::with_capacity(PROMO_SUB_BATCH);
-    let mut batch_srcs: Vec<*const c_void> = Vec::with_capacity(PROMO_SUB_BATCH);
-    let mut batch_sizes: Vec<usize> = Vec::with_capacity(PROMO_SUB_BATCH);
-    let mut fb_tmp: Vec<u8> = Vec::new();
-    for op in queued {
-        if op.dst_device_ptr == 0 {
-            expert_cache.complete_promotion(&op)?;
-            continue;
-        }
-        if let Some(pinned) = expert_store.try_pin_expert(op.layer, op.expert_id)? {
-            batch_dsts.push(op.dst_device_ptr);
-            batch_srcs.push(pinned.as_ptr() as *const c_void);
-            batch_sizes.push(pinned.len());
-            let cidx = pinned.chunk_idx();
-            std::mem::forget(pinned);
-            batch_pins.push(cidx);
-            batch_ops.push(op);
-            if batch_ops.len() >= PROMO_SUB_BATCH {
-                if let Err(e) =
-                    rt.memcpy_htod_batch_async(&batch_dsts, &batch_srcs, &batch_sizes, promo_stream)
-                {
-                    for cidx in batch_pins.drain(..) {
-                        expert_store.unpin_chunk(cidx);
-                    }
-                    return Err(ModelError::Cuda(e));
-                }
-                batch_dsts.clear();
-                batch_srcs.clear();
-                batch_sizes.clear();
-                let ev = rt.create_blocking_event()?;
-                if let Err(e) = rt.record_event(ev, promo_stream) {
-                    let _ = rt.destroy_event(ev);
-                    for cidx in batch_pins.drain(..) {
-                        expert_store.unpin_chunk(cidx);
-                    }
-                    return Err(ModelError::Cuda(e));
-                }
-                in_flight_promotions.push(InFlightPromotionBatch {
-                    ops: std::mem::take(&mut batch_ops),
-                    pinned_chunks: std::mem::take(&mut batch_pins),
-                    event: ev,
-                });
+    let mut queued_iter = queued.into_iter();
+    let mut batch_ops: Vec<AsyncPromotionOp> = Vec::with_capacity(PROMO_SUB_BATCH);
+    let mut cur_op: Option<AsyncPromotionOp> = None;
+
+    let res: Result<(), ModelError> = (|| {
+        rt.record_event(promo_comp_ev, rt.compute_stream)?;
+        rt.stream_wait_event(promo_stream, promo_comp_ev)?;
+
+        let mut pin_guard = PromoBatchPinGuard {
+            rt,
+            stream: promo_stream,
+            store: expert_store,
+            pins: Vec::with_capacity(PROMO_SUB_BATCH),
+            needs_sync: false,
+        };
+        let mut batch_dsts: Vec<CuDevicePtr> = Vec::with_capacity(PROMO_SUB_BATCH);
+        let mut batch_srcs: Vec<*const c_void> = Vec::with_capacity(PROMO_SUB_BATCH);
+        let mut batch_sizes: Vec<usize> = Vec::with_capacity(PROMO_SUB_BATCH);
+        let mut fb_tmp: Vec<u8> = Vec::new();
+
+        let flush_sub_batch = |batch_ops: &mut Vec<AsyncPromotionOp>,
+                               pin_guard: &mut PromoBatchPinGuard<'_>,
+                               batch_dsts: &mut Vec<CuDevicePtr>,
+                               batch_srcs: &mut Vec<*const c_void>,
+                               batch_sizes: &mut Vec<usize>,
+                               in_flight: &mut Vec<InFlightPromotionBatch>|
+         -> Result<(), ModelError> {
+            if batch_ops.is_empty() {
+                return Ok(());
             }
-        } else {
-            if !batch_ops.is_empty() {
-                if let Err(e) =
-                    rt.memcpy_htod_batch_async(&batch_dsts, &batch_srcs, &batch_sizes, promo_stream)
-                {
-                    for cidx in batch_pins.drain(..) {
-                        expert_store.unpin_chunk(cidx);
-                    }
-                    return Err(ModelError::Cuda(e));
-                }
-                batch_dsts.clear();
-                batch_srcs.clear();
-                batch_sizes.clear();
-                let ev = rt.create_blocking_event()?;
-                if let Err(e) = rt.record_event(ev, promo_stream) {
-                    let _ = rt.destroy_event(ev);
-                    for cidx in batch_pins.drain(..) {
-                        expert_store.unpin_chunk(cidx);
-                    }
-                    return Err(ModelError::Cuda(e));
-                }
-                in_flight_promotions.push(InFlightPromotionBatch {
-                    ops: std::mem::take(&mut batch_ops),
-                    pinned_chunks: std::mem::take(&mut batch_pins),
-                    event: ev,
-                });
-            }
-            if fb_tmp.len() < expert_blob_bytes {
-                fb_tmp.resize(expert_blob_bytes, 0);
-            }
-            disk_fallback.read_expert(op.layer, op.expert_id, &mut fb_tmp)?;
+            pin_guard.needs_sync = true;
+            rt.memcpy_htod_batch_async(batch_dsts, batch_srcs, batch_sizes, promo_stream)?;
+            batch_dsts.clear();
+            batch_srcs.clear();
+            batch_sizes.clear();
             let ev = rt.create_blocking_event()?;
-            let copy_res = rt.copy_htod_async_raw(
-                op.dst_device_ptr,
-                fb_tmp.as_ptr() as *const c_void,
-                expert_blob_bytes,
-                promo_stream,
-            );
-            if let Err(e) = copy_res {
+            if let Err(e) = rt.record_event(ev, promo_stream) {
                 let _ = rt.destroy_event(ev);
                 return Err(ModelError::Cuda(e));
             }
-            let rec_res = rt.record_event(ev, promo_stream);
-            let sync_res = if rec_res.is_ok() {
-                rt.synchronize_event(ev)
+            let committed_pins = std::mem::take(&mut pin_guard.pins);
+            pin_guard.needs_sync = false;
+            in_flight.push(InFlightPromotionBatch {
+                ops: std::mem::take(batch_ops),
+                pinned_chunks: committed_pins,
+                event: ev,
+            });
+            Ok(())
+        };
+
+        for op in queued_iter.by_ref() {
+            if op.dst_device_ptr == 0 {
+                if let Err(e) = expert_cache.complete_promotion(&op) {
+                    cur_op = Some(op);
+                    return Err(ModelError::Kv(e));
+                }
+                continue;
+            }
+            cur_op = Some(op);
+            if let Some(pinned) = expert_store.try_pin_expert(op.layer, op.expert_id)? {
+                batch_dsts.push(op.dst_device_ptr);
+                batch_srcs.push(pinned.as_ptr() as *const c_void);
+                batch_sizes.push(pinned.len());
+                let cidx = pinned.chunk_idx();
+                std::mem::forget(pinned);
+                pin_guard.pins.push(cidx);
+                batch_ops.push(op);
+                cur_op = None;
+                if batch_ops.len() >= PROMO_SUB_BATCH {
+                    flush_sub_batch(
+                        &mut batch_ops,
+                        &mut pin_guard,
+                        &mut batch_dsts,
+                        &mut batch_srcs,
+                        &mut batch_sizes,
+                        in_flight_promotions,
+                    )?;
+                }
             } else {
-                rec_res
-            };
-            let _ = rt.destroy_event(ev);
-            sync_res?;
-            expert_cache.complete_promotion(&op)?;
-        }
-    }
-    if !batch_ops.is_empty() {
-        if let Err(e) =
-            rt.memcpy_htod_batch_async(&batch_dsts, &batch_srcs, &batch_sizes, promo_stream)
-        {
-            for cidx in batch_pins {
-                expert_store.unpin_chunk(cidx);
+                flush_sub_batch(
+                    &mut batch_ops,
+                    &mut pin_guard,
+                    &mut batch_dsts,
+                    &mut batch_srcs,
+                    &mut batch_sizes,
+                    in_flight_promotions,
+                )?;
+                if fb_tmp.len() < expert_blob_bytes {
+                    fb_tmp.resize(expert_blob_bytes, 0);
+                }
+                disk_fallback.read_expert(op.layer, op.expert_id, &mut fb_tmp)?;
+                let ev = rt.create_blocking_event()?;
+                let copy_res = rt.copy_htod_async_raw(
+                    op.dst_device_ptr,
+                    fb_tmp.as_ptr() as *const c_void,
+                    expert_blob_bytes,
+                    promo_stream,
+                );
+                if let Err(e) = copy_res {
+                    let _ = rt.blocking_sync_stream(promo_stream);
+                    let _ = rt.destroy_event(ev);
+                    return Err(ModelError::Cuda(e));
+                }
+                let rec_res = rt.record_event(ev, promo_stream);
+                let sync_res = if rec_res.is_ok() {
+                    rt.synchronize_event(ev)
+                } else {
+                    let _ = rt.blocking_sync_stream(promo_stream);
+                    rec_res
+                };
+                let _ = rt.destroy_event(ev);
+                sync_res?;
+                expert_cache.complete_promotion(&op)?;
+                cur_op = None;
             }
-            return Err(ModelError::Cuda(e));
         }
-        let ev = rt.create_blocking_event()?;
-        if let Err(e) = rt.record_event(ev, promo_stream) {
-            let _ = rt.destroy_event(ev);
-            for cidx in batch_pins {
-                expert_store.unpin_chunk(cidx);
-            }
-            return Err(ModelError::Cuda(e));
+        flush_sub_batch(
+            &mut batch_ops,
+            &mut pin_guard,
+            &mut batch_dsts,
+            &mut batch_srcs,
+            &mut batch_sizes,
+            in_flight_promotions,
+        )?;
+        Ok(())
+    })();
+
+    if let Err(e) = res {
+        for op in batch_ops.drain(..) {
+            expert_cache.abort_promotion(&op);
         }
-        in_flight_promotions.push(InFlightPromotionBatch {
-            ops: batch_ops,
-            pinned_chunks: batch_pins,
-            event: ev,
-        });
+        if let Some(op) = cur_op.take() {
+            expert_cache.abort_promotion(&op);
+        }
+        for op in queued_iter {
+            expert_cache.abort_promotion(&op);
+        }
+        return Err(e);
     }
     Ok(true)
 }
@@ -490,10 +549,10 @@ where
     F: FnOnce(CuStream) -> Result<(), CudaError>,
     G: FnOnce(CuStream) -> Result<(), CudaError>,
 {
-    let side = side_fj.fork(compute_stream)?;
-    on_side(side)?;
-    on_compute(compute_stream)?;
-    side_fj.join(compute_stream)
+    side_fj.fork_join(compute_stream, |main, side| {
+        on_side(side)?;
+        on_compute(main)
+    })
 }
 
 #[cfg(test)]

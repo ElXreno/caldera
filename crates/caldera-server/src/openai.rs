@@ -1,13 +1,16 @@
+use crate::monitor::{ApiMonitor, summarize_offered_tools};
+use crate::router::AppState;
 use crate::service::{
     AbortReason, GenerationEvent, GenerationMetrics, GenerationRequest, GenerationStop,
     InferenceService, TokenUsage, ToolChoice,
 };
 use crate::{
     OpenAiFinishReason, ServerError, log_client_disconnect, log_request_completion,
-    log_request_error, parse_keep_tool_prefix,
+    log_request_error, parse_keep_tool_prefix, resolve_request_id, with_request_id,
 };
 use axum::Json;
 use axum::extract::State;
+use axum::extract::rejection::JsonRejection;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -20,9 +23,9 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
 static NEXT_COMPLETION_ID: AtomicU64 = AtomicU64::new(1);
@@ -39,7 +42,33 @@ fn unix_timestamp_secs() -> u64 {
         .unwrap_or(0)
 }
 
-#[derive(Debug, Clone, Deserialize)]
+struct CancelOnDrop {
+    cancel: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    fn new(cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            cancel,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancel.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenAiChatRequest {
     pub model: String,
     pub messages: Vec<OpenAiInputMessage>,
@@ -56,6 +85,18 @@ pub struct OpenAiChatRequest {
     #[serde(default)]
     pub top_p: Option<f32>,
     #[serde(default)]
+    pub min_p: Option<f32>,
+    #[serde(default)]
+    pub top_k: Option<u32>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    #[serde(default)]
+    pub frequency_penalty: Option<f32>,
+    #[serde(default)]
+    pub repetition_penalty: Option<f32>,
+    #[serde(default)]
     pub stop: Option<OpenAiStopInput>,
     #[serde(default)]
     pub stream: Option<bool>,
@@ -65,29 +106,33 @@ pub struct OpenAiChatRequest {
     pub response_format: Option<Value>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub enable_thinking: Option<bool>,
+    #[serde(default)]
+    pub chat_template_kwargs: Option<Value>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenAiStreamOptions {
     #[serde(default)]
     pub include_usage: Option<bool>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum OpenAiStopInput {
     Single(String),
     Multiple(Vec<String>),
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum OpenAiMessageContent {
     Text(String),
     Parts(Vec<OpenAiContentPart>),
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum OpenAiImageUrl {
     Url(String),
@@ -107,7 +152,7 @@ impl OpenAiImageUrl {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenAiContentPart {
     #[serde(rename = "type")]
     pub kind: String,
@@ -117,11 +162,13 @@ pub struct OpenAiContentPart {
     pub image_url: Option<OpenAiImageUrl>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenAiInputMessage {
     pub role: String,
     #[serde(default)]
     pub content: Option<OpenAiMessageContent>,
+    #[serde(default)]
+    pub reasoning_content: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
@@ -130,14 +177,14 @@ pub struct OpenAiInputMessage {
     pub tool_calls: Vec<OpenAiToolCallWire>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenAiToolSpec {
     #[serde(rename = "type")]
     pub kind: String,
     pub function: OpenAiFunctionSpec,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenAiFunctionSpec {
     pub name: String,
     #[serde(default)]
@@ -161,10 +208,30 @@ pub struct OpenAiFunctionCallWire {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenAiPromptTokensDetails {
+    pub cached_tokens: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenAiUsage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
     pub total_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens_details: Option<OpenAiPromptTokensDetails>,
+}
+
+impl OpenAiUsage {
+    fn from_usage_and_metrics(u: TokenUsage, m: GenerationMetrics) -> Self {
+        Self {
+            prompt_tokens: u.prompt_tokens,
+            completion_tokens: u.completion_tokens,
+            total_tokens: u.prompt_tokens.saturating_add(u.completion_tokens),
+            prompt_tokens_details: Some(OpenAiPromptTokensDetails {
+                cached_tokens: m.cached_tokens,
+            }),
+        }
+    }
 }
 
 impl From<TokenUsage> for OpenAiUsage {
@@ -173,6 +240,7 @@ impl From<TokenUsage> for OpenAiUsage {
             prompt_tokens: u.prompt_tokens,
             completion_tokens: u.completion_tokens,
             total_tokens: u.prompt_tokens.saturating_add(u.completion_tokens),
+            prompt_tokens_details: None,
         }
     }
 }
@@ -181,6 +249,8 @@ impl From<TokenUsage> for OpenAiUsage {
 pub struct OpenAiResponseMessage {
     pub role: &'static str,
     pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub tool_calls: Vec<OpenAiToolCallWire>,
 }
@@ -226,6 +296,8 @@ pub struct OpenAiDelta {
     pub role: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<OpenAiDeltaToolCall>>,
 }
@@ -276,15 +348,23 @@ pub struct OpenAiModelList {
     pub data: Vec<OpenAiModelObject>,
 }
 
-pub async fn list_models<S: InferenceService>(State(service): State<Arc<S>>) -> Response {
-    if !service.is_loaded() {
-        return openai_error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "service_unavailable",
-            "model is still loading",
+pub async fn list_models<S: InferenceService>(
+    State(state): State<AppState<S>>,
+    headers: HeaderMap,
+) -> Response {
+    let req_id = resolve_request_id(&headers);
+    if !state.service.is_loaded() {
+        return with_request_id(
+            openai_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                "model is still loading",
+            ),
+            &req_id,
         );
     }
-    let data = service
+    let data = state
+        .service
         .list_models()
         .into_iter()
         .map(|m| OpenAiModelObject {
@@ -294,29 +374,71 @@ pub async fn list_models<S: InferenceService>(State(service): State<Arc<S>>) -> 
             owned_by: m.owned_by,
         })
         .collect();
-    (
-        StatusCode::OK,
-        Json(OpenAiModelList {
-            object: "list",
-            data,
-        }),
+    with_request_id(
+        (
+            StatusCode::OK,
+            Json(OpenAiModelList {
+                object: "list",
+                data,
+            }),
+        )
+            .into_response(),
+        &req_id,
     )
-        .into_response()
 }
 
 pub async fn chat_completions<S: InferenceService>(
-    State(service): State<Arc<S>>,
+    State(state): State<AppState<S>>,
     headers: HeaderMap,
-    Json(req): Json<OpenAiChatRequest>,
+    payload: Result<Json<OpenAiChatRequest>, JsonRejection>,
 ) -> Response {
+    let req_id = resolve_request_id(&headers);
+    let Json(req) = match payload {
+        Ok(j) => j,
+        Err(rej) => {
+            log_request_error(
+                Some(&state.monitor),
+                &req_id,
+                "POST",
+                "/v1/chat/completions",
+                400,
+                "invalid_request_error",
+            );
+            return with_request_id(
+                openai_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    &rej.body_text(),
+                ),
+                &req_id,
+            );
+        }
+    };
+
     if req.model.trim().is_empty() || req.messages.is_empty() {
-        log_request_error("POST", "/v1/chat/completions", 400, "invalid_request_error");
-        return openai_error_response(
-            StatusCode::BAD_REQUEST,
+        log_request_error(
+            Some(&state.monitor),
+            &req_id,
+            "POST",
+            "/v1/chat/completions",
+            400,
             "invalid_request_error",
-            "model and messages must be non-empty",
+        );
+        return with_request_id(
+            openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "model and messages must be non-empty",
+            ),
+            &req_id,
         );
     }
+
+    let input_snapshot = if state.monitor.is_enabled() {
+        serde_json::to_value(&req).unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
 
     let keep_tool_prefix = parse_keep_tool_prefix(&headers);
     let stream = req.stream.unwrap_or(false);
@@ -325,21 +447,72 @@ pub async fn chat_completions<S: InferenceService>(
         .as_ref()
         .and_then(|o| o.include_usage)
         .unwrap_or(false);
-    let model = service
+    let model = state
+        .service
         .served_model_name()
         .unwrap_or_else(|| req.model.clone());
 
-    let gen_req = match convert_openai_request(req, keep_tool_prefix) {
-        Ok(r) => r,
-        Err(msg) => {
-            log_request_error("POST", "/v1/chat/completions", 400, "invalid_request_error");
-            return openai_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", &msg);
-        }
-    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let gen_req =
+        match convert_openai_request(req, keep_tool_prefix, Arc::clone(&cancel), req_id.clone()) {
+            Ok(r) => r,
+            Err(msg) => {
+                log_request_error(
+                    Some(&state.monitor),
+                    &req_id,
+                    "POST",
+                    "/v1/chat/completions",
+                    400,
+                    "invalid_request_error",
+                );
+                return with_request_id(
+                    openai_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", &msg),
+                    &req_id,
+                );
+            }
+        };
 
-    let rx = match service.generate(gen_req) {
+    let offered_tools = summarize_offered_tools(&gen_req.tools);
+    state.monitor.start_request(
+        req_id.clone(),
+        "POST",
+        "/v1/chat/completions",
+        model.clone(),
+        stream,
+        input_snapshot,
+        offered_tools,
+        Arc::clone(&cancel),
+    );
+
+    let svc = Arc::clone(&state.service);
+    let gen_res = match tokio::task::spawn_blocking(move || svc.generate(gen_req)).await {
+        Ok(r) => r,
+        Err(e) => Err(ServerError::Internal(format!(
+            "generation worker failed: {e}"
+        ))),
+    };
+    let rx = match gen_res {
         Ok(rx) => rx,
-        Err(err) => return map_service_error(err),
+        Err(err) => {
+            let err_msg = err.to_string();
+            let code = match &err {
+                ServerError::BadRequest(_) => 400,
+                ServerError::NotFound(_) => 404,
+                ServerError::ServiceUnavailable(_) => 503,
+                ServerError::Internal(_) => 500,
+            };
+            state.monitor.finish_request(
+                &req_id,
+                "error",
+                code,
+                TokenUsage::default(),
+                GenerationMetrics::default(),
+                None,
+                Some(&err_msg),
+                None,
+            );
+            return with_request_id(map_service_error(&state.monitor, &req_id, err), &req_id);
+        }
     };
 
     let completion_id = next_completion_id();
@@ -347,14 +520,44 @@ pub async fn chat_completions<S: InferenceService>(
 
     if stream {
         let (tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+        let monitor = Arc::clone(&state.monitor);
+        let shutdown = Arc::clone(&state.shutdown);
+        let shutdown_flag = Arc::clone(&state.shutdown_flag);
+        let req_id_bg = req_id.clone();
         tokio::spawn(async move {
-            drive_openai_sse(rx, tx, completion_id, created, model, include_usage).await;
+            drive_openai_sse(
+                rx,
+                tx,
+                completion_id,
+                created,
+                model,
+                include_usage,
+                cancel,
+                monitor,
+                shutdown,
+                shutdown_flag,
+                req_id_bg,
+            )
+            .await;
         });
-        Sse::new(ReceiverStream::new(sse_rx))
+        let resp = Sse::new(ReceiverStream::new(sse_rx))
             .keep_alive(KeepAlive::default())
-            .into_response()
+            .into_response();
+        with_request_id(resp, &req_id)
     } else {
-        collect_openai_response(rx, completion_id, created, model).await
+        let resp = collect_openai_response(
+            rx,
+            completion_id,
+            created,
+            model,
+            cancel,
+            Arc::clone(&state.monitor),
+            Arc::clone(&state.shutdown),
+            Arc::clone(&state.shutdown_flag),
+            req_id.clone(),
+        )
+        .await;
+        with_request_id(resp, &req_id)
     }
 }
 
@@ -367,28 +570,94 @@ fn openai_finish_label(r: OpenAiFinishReason) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn collect_openai_response(
     mut rx: mpsc::Receiver<GenerationEvent>,
     id: String,
     created: u64,
     model: String,
+    cancel: Arc<AtomicBool>,
+    monitor: Arc<ApiMonitor>,
+    shutdown: Arc<Notify>,
+    shutdown_flag: Arc<AtomicBool>,
+    req_id: String,
 ) -> Response {
+    let mut drop_guard = CancelOnDrop::new(Arc::clone(&cancel));
     let mut text = String::new();
+    let mut reasoning = String::new();
     let mut tool_calls: Vec<OpenAiToolCallWire> = Vec::new();
     let mut final_stop = OpenAiFinishReason::Stop;
     let mut usage = TokenUsage::default();
     let mut metrics = GenerationMetrics::default();
+    let mut completed = false;
+    let mut saw_done = false;
 
-    while let Some(ev) = rx.recv().await {
+    if shutdown_flag.load(Ordering::Acquire) {
+        cancel.store(true, Ordering::Release);
+        monitor.finish_request(
+            &req_id,
+            "cancelled",
+            503,
+            usage,
+            metrics,
+            None,
+            Some("server shutting down"),
+            None,
+        );
+        return openai_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable",
+            "server shutting down",
+        );
+    }
+
+    loop {
+        let ev = tokio::select! {
+            biased;
+            _ = shutdown.notified() => {
+                cancel.store(true, Ordering::Release);
+                drop_guard.disarm();
+                monitor.finish_request(
+                    &req_id,
+                    "cancelled",
+                    503,
+                    usage,
+                    metrics,
+                    None,
+                    Some("server shutting down"),
+                    None,
+                );
+                return openai_error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "service_unavailable",
+                    "server shutting down",
+                );
+            }
+            maybe = rx.recv() => match maybe {
+                Some(ev) => ev,
+                None => break,
+            }
+        };
+
         match ev {
             GenerationEvent::PromptUsage { prompt_tokens } => {
                 usage.prompt_tokens = prompt_tokens;
+                monitor.record_prompt_usage(&req_id, prompt_tokens);
             }
-            GenerationEvent::ThinkingDelta(_)
-            | GenerationEvent::ToolCallStart { .. }
-            | GenerationEvent::ToolCallArgsDelta { .. } => {}
-            GenerationEvent::TextDelta(t) => text.push_str(&t),
+            GenerationEvent::PrefillProgress { done, total, tok_s } => {
+                monitor.record_prefill_progress(&req_id, done, total, tok_s);
+            }
+            GenerationEvent::ThinkingDelta(t) => {
+                monitor.record_text_delta(&req_id, "reasoning", &t);
+                reasoning.push_str(&t);
+            }
+            GenerationEvent::ToolCallStart { .. } | GenerationEvent::ToolCallArgsDelta { .. } => {}
+            GenerationEvent::TextDelta(t) => {
+                monitor.record_text_delta(&req_id, "output", &t);
+                text.push_str(&t);
+            }
             GenerationEvent::ToolCallComplete(tc) => {
+                monitor.record_tool_call(&req_id, &tc);
                 let args =
                     serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".to_string());
                 tool_calls.push(OpenAiToolCallWire {
@@ -404,6 +673,8 @@ async fn collect_openai_response(
                 usage = summary.usage;
                 metrics = summary.metrics;
                 final_stop = map_openai_finish(summary.stop, !tool_calls.is_empty());
+                completed = true;
+                saw_done = true;
                 break;
             }
             GenerationEvent::Abort {
@@ -411,8 +682,56 @@ async fn collect_openai_response(
                 usage: abort_usage,
             } => {
                 usage = abort_usage;
-                if reason != AbortReason::MaxTokens && text.is_empty() && tool_calls.is_empty() {
-                    log_request_error("POST", "/v1/chat/completions", 500, "api_error");
+                if reason == AbortReason::InternalError {
+                    drop_guard.disarm();
+                    log_request_error(
+                        Some(&monitor),
+                        &req_id,
+                        "POST",
+                        "/v1/chat/completions",
+                        500,
+                        "api_error",
+                    );
+                    monitor.finish_request(
+                        &req_id,
+                        "error",
+                        500,
+                        usage,
+                        metrics,
+                        None,
+                        Some("internal generation error"),
+                        None,
+                    );
+                    return openai_error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "api_error",
+                        "internal generation error",
+                    );
+                }
+                if reason != AbortReason::MaxTokens
+                    && text.is_empty()
+                    && reasoning.is_empty()
+                    && tool_calls.is_empty()
+                {
+                    drop_guard.disarm();
+                    log_request_error(
+                        Some(&monitor),
+                        &req_id,
+                        "POST",
+                        "/v1/chat/completions",
+                        500,
+                        "api_error",
+                    );
+                    monitor.finish_request(
+                        &req_id,
+                        "error",
+                        500,
+                        usage,
+                        metrics,
+                        None,
+                        Some("generation aborted before output"),
+                        None,
+                    );
                     return openai_error_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "api_error",
@@ -420,24 +739,64 @@ async fn collect_openai_response(
                     );
                 }
                 final_stop = OpenAiFinishReason::Length;
+                completed = true;
                 break;
             }
         }
     }
 
+    drop_guard.disarm();
+
+    if !completed {
+        let was_cancelled = cancel.load(Ordering::Acquire);
+        let msg = if was_cancelled {
+            "generation cancelled"
+        } else {
+            "generation stream closed unexpectedly"
+        };
+        let status_label = if was_cancelled { "cancelled" } else { "error" };
+        log_request_error(
+            Some(&monitor),
+            &req_id,
+            "POST",
+            "/v1/chat/completions",
+            500,
+            "api_error",
+        );
+        monitor.finish_request(
+            &req_id,
+            status_label,
+            500,
+            usage,
+            metrics,
+            None,
+            Some(msg),
+            None,
+        );
+        return openai_error_response(StatusCode::INTERNAL_SERVER_ERROR, "api_error", msg);
+    }
+
+    let finish_lbl = openai_finish_label(final_stop);
     log_request_completion(
+        Some(&monitor),
+        &req_id,
         "POST",
         "/v1/chat/completions",
         200,
         usage,
         metrics,
-        openai_finish_label(final_stop),
+        finish_lbl,
     );
 
     let content = if text.is_empty() && !tool_calls.is_empty() {
         None
     } else {
         Some(text)
+    };
+    let reasoning_content = if reasoning.is_empty() {
+        None
+    } else {
+        Some(reasoning)
     };
 
     let body = OpenAiChatResponse {
@@ -450,16 +809,33 @@ async fn collect_openai_response(
             message: OpenAiResponseMessage {
                 role: "assistant",
                 content,
+                reasoning_content,
                 tool_calls,
             },
             finish_reason: final_stop,
         }],
-        usage: OpenAiUsage::from(usage),
+        usage: if saw_done {
+            OpenAiUsage::from_usage_and_metrics(usage, metrics)
+        } else {
+            OpenAiUsage::from(usage)
+        },
     };
+    let raw_json = serde_json::to_string(&body).ok();
+    monitor.finish_request(
+        &req_id,
+        "done",
+        200,
+        usage,
+        metrics,
+        Some(finish_lbl),
+        None,
+        raw_json.as_deref(),
+    );
 
     (StatusCode::OK, Json(body)).into_response()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drive_openai_sse(
     mut rx: mpsc::Receiver<GenerationEvent>,
     tx: mpsc::Sender<Result<Event, Infallible>>,
@@ -467,6 +843,11 @@ async fn drive_openai_sse(
     created: u64,
     model: String,
     include_usage: bool,
+    cancel: Arc<AtomicBool>,
+    monitor: Arc<ApiMonitor>,
+    shutdown: Arc<Notify>,
+    shutdown_flag: Arc<AtomicBool>,
+    req_id: String,
 ) {
     let mut sent_any_chunk = false;
     let mut emitted_any_tool = false;
@@ -474,14 +855,186 @@ async fn drive_openai_sse(
     let mut streamed_tool_indices: HashMap<String, usize> = HashMap::new();
     let mut streamed_chunks = 0u32;
     let mut finished = false;
+    let mut last_usage = TokenUsage::default();
 
-    while let Some(ev) = rx.recv().await {
+    if shutdown_flag.load(Ordering::Acquire) {
+        cancel.store(true, Ordering::Release);
+        let err_env = OpenAiErrorEnvelope {
+            error: OpenAiErrorBody {
+                message: "server shutting down".to_string(),
+                kind: "service_unavailable",
+                param: None,
+                code: None,
+            },
+        };
+        let _ = send_json_event(&tx, &err_env).await;
+        let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+        monitor.finish_request(
+            &req_id,
+            "cancelled",
+            503,
+            last_usage,
+            GenerationMetrics::default(),
+            None,
+            Some("server shutting down"),
+            None,
+        );
+        return;
+    }
+
+    loop {
+        let ev = tokio::select! {
+            biased;
+            _ = tx.closed() => {
+                cancel.store(true, Ordering::Release);
+                log_client_disconnect(
+                    Some(&monitor),
+                    &req_id,
+                    "POST",
+                    "/v1/chat/completions",
+                    streamed_chunks,
+                );
+                monitor.finish_request(
+                    &req_id,
+                    "cancelled",
+                    499,
+                    last_usage,
+                    GenerationMetrics::default(),
+                    None,
+                    Some("client_disconnected"),
+                    None,
+                );
+                return;
+            }
+            _ = shutdown.notified() => {
+                cancel.store(true, Ordering::Release);
+                let err_env = OpenAiErrorEnvelope {
+                    error: OpenAiErrorBody {
+                        message: "server shutting down".to_string(),
+                        kind: "service_unavailable",
+                        param: None,
+                        code: None,
+                    },
+                };
+                let _ = send_json_event(&tx, &err_env).await;
+                let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+                monitor.finish_request(
+                    &req_id,
+                    "cancelled",
+                    503,
+                    last_usage,
+                    GenerationMetrics::default(),
+                    None,
+                    Some("server_shutdown"),
+                    None,
+                );
+                return;
+            }
+            maybe = rx.recv() => match maybe {
+                Some(ev) => ev,
+                None => break,
+            }
+        };
+
         match ev {
-            GenerationEvent::PromptUsage { .. } | GenerationEvent::ThinkingDelta(_) => {}
+            GenerationEvent::PromptUsage { prompt_tokens } => {
+                last_usage.prompt_tokens = prompt_tokens;
+                monitor.record_prompt_usage(&req_id, prompt_tokens);
+            }
+            GenerationEvent::PrefillProgress { done, total, tok_s } => {
+                monitor.record_prefill_progress(&req_id, done, total, tok_s);
+            }
+            GenerationEvent::ThinkingDelta(t) => {
+                if t.is_empty() {
+                    continue;
+                }
+                monitor.record_text_delta(&req_id, "reasoning", &t);
+                streamed_chunks = streamed_chunks.saturating_add(1);
+                if !sent_any_chunk {
+                    let role_chunk = OpenAiChatChunk {
+                        id: id.clone(),
+                        object: "chat.completion.chunk",
+                        created,
+                        model: model.clone(),
+                        choices: vec![OpenAiChunkChoice {
+                            index: 0,
+                            delta: OpenAiDelta {
+                                role: Some("assistant"),
+                                content: None,
+                                reasoning_content: None,
+                                tool_calls: None,
+                            },
+                            finish_reason: None,
+                        }],
+                        usage: None,
+                    };
+                    if send_json_event(&tx, &role_chunk).await.is_err() {
+                        cancel.store(true, Ordering::Release);
+                        log_client_disconnect(
+                            Some(&monitor),
+                            &req_id,
+                            "POST",
+                            "/v1/chat/completions",
+                            streamed_chunks,
+                        );
+                        monitor.finish_request(
+                            &req_id,
+                            "cancelled",
+                            499,
+                            last_usage,
+                            GenerationMetrics::default(),
+                            None,
+                            Some("client_disconnected"),
+                            None,
+                        );
+                        return;
+                    }
+                    sent_any_chunk = true;
+                }
+                let think_chunk = OpenAiChatChunk {
+                    id: id.clone(),
+                    object: "chat.completion.chunk",
+                    created,
+                    model: model.clone(),
+                    choices: vec![OpenAiChunkChoice {
+                        index: 0,
+                        delta: OpenAiDelta {
+                            role: None,
+                            content: None,
+                            reasoning_content: Some(t),
+                            tool_calls: None,
+                        },
+                        finish_reason: None,
+                    }],
+                    usage: None,
+                };
+                if send_json_event(&tx, &think_chunk).await.is_err() {
+                    cancel.store(true, Ordering::Release);
+                    log_client_disconnect(
+                        Some(&monitor),
+                        &req_id,
+                        "POST",
+                        "/v1/chat/completions",
+                        streamed_chunks,
+                    );
+                    monitor.finish_request(
+                        &req_id,
+                        "cancelled",
+                        499,
+                        last_usage,
+                        GenerationMetrics::default(),
+                        None,
+                        Some("client_disconnected"),
+                        None,
+                    );
+                    return;
+                }
+            }
             GenerationEvent::TextDelta(t) => {
                 if t.is_empty() {
                     continue;
                 }
+                monitor.record_text_delta(&req_id, "output", &t);
                 streamed_chunks = streamed_chunks.saturating_add(1);
                 if !sent_any_chunk {
                     let role_chunk = OpenAiChatChunk {
@@ -494,6 +1047,7 @@ async fn drive_openai_sse(
                             delta: OpenAiDelta {
                                 role: Some("assistant"),
                                 content: Some(String::new()),
+                                reasoning_content: None,
                                 tool_calls: None,
                             },
                             finish_reason: None,
@@ -501,7 +1055,24 @@ async fn drive_openai_sse(
                         usage: None,
                     };
                     if send_json_event(&tx, &role_chunk).await.is_err() {
-                        log_client_disconnect("POST", "/v1/chat/completions", streamed_chunks);
+                        cancel.store(true, Ordering::Release);
+                        log_client_disconnect(
+                            Some(&monitor),
+                            &req_id,
+                            "POST",
+                            "/v1/chat/completions",
+                            streamed_chunks,
+                        );
+                        monitor.finish_request(
+                            &req_id,
+                            "cancelled",
+                            499,
+                            last_usage,
+                            GenerationMetrics::default(),
+                            None,
+                            Some("client_disconnected"),
+                            None,
+                        );
                         return;
                     }
                     sent_any_chunk = true;
@@ -516,6 +1087,7 @@ async fn drive_openai_sse(
                         delta: OpenAiDelta {
                             role: None,
                             content: Some(t),
+                            reasoning_content: None,
                             tool_calls: None,
                         },
                         finish_reason: None,
@@ -523,7 +1095,24 @@ async fn drive_openai_sse(
                     usage: None,
                 };
                 if send_json_event(&tx, &text_chunk).await.is_err() {
-                    log_client_disconnect("POST", "/v1/chat/completions", streamed_chunks);
+                    cancel.store(true, Ordering::Release);
+                    log_client_disconnect(
+                        Some(&monitor),
+                        &req_id,
+                        "POST",
+                        "/v1/chat/completions",
+                        streamed_chunks,
+                    );
+                    monitor.finish_request(
+                        &req_id,
+                        "cancelled",
+                        499,
+                        last_usage,
+                        GenerationMetrics::default(),
+                        None,
+                        Some("client_disconnected"),
+                        None,
+                    );
                     return;
                 }
             }
@@ -542,6 +1131,7 @@ async fn drive_openai_sse(
                             delta: OpenAiDelta {
                                 role: Some("assistant"),
                                 content: None,
+                                reasoning_content: None,
                                 tool_calls: None,
                             },
                             finish_reason: None,
@@ -549,7 +1139,24 @@ async fn drive_openai_sse(
                         usage: None,
                     };
                     if send_json_event(&tx, &role_chunk).await.is_err() {
-                        log_client_disconnect("POST", "/v1/chat/completions", streamed_chunks);
+                        cancel.store(true, Ordering::Release);
+                        log_client_disconnect(
+                            Some(&monitor),
+                            &req_id,
+                            "POST",
+                            "/v1/chat/completions",
+                            streamed_chunks,
+                        );
+                        monitor.finish_request(
+                            &req_id,
+                            "cancelled",
+                            499,
+                            last_usage,
+                            GenerationMetrics::default(),
+                            None,
+                            Some("client_disconnected"),
+                            None,
+                        );
                         return;
                     }
                     sent_any_chunk = true;
@@ -568,6 +1175,7 @@ async fn drive_openai_sse(
                         delta: OpenAiDelta {
                             role: None,
                             content: None,
+                            reasoning_content: None,
                             tool_calls: Some(vec![OpenAiDeltaToolCall {
                                 index: idx,
                                 id: Some(tc_id),
@@ -583,7 +1191,24 @@ async fn drive_openai_sse(
                     usage: None,
                 };
                 if send_json_event(&tx, &head_chunk).await.is_err() {
-                    log_client_disconnect("POST", "/v1/chat/completions", streamed_chunks);
+                    cancel.store(true, Ordering::Release);
+                    log_client_disconnect(
+                        Some(&monitor),
+                        &req_id,
+                        "POST",
+                        "/v1/chat/completions",
+                        streamed_chunks,
+                    );
+                    monitor.finish_request(
+                        &req_id,
+                        "cancelled",
+                        499,
+                        last_usage,
+                        GenerationMetrics::default(),
+                        None,
+                        Some("client_disconnected"),
+                        None,
+                    );
                     return;
                 }
             }
@@ -607,6 +1232,7 @@ async fn drive_openai_sse(
                         delta: OpenAiDelta {
                             role: None,
                             content: None,
+                            reasoning_content: None,
                             tool_calls: Some(vec![OpenAiDeltaToolCall {
                                 index: idx,
                                 id: None,
@@ -622,11 +1248,29 @@ async fn drive_openai_sse(
                     usage: None,
                 };
                 if send_json_event(&tx, &args_chunk).await.is_err() {
-                    log_client_disconnect("POST", "/v1/chat/completions", streamed_chunks);
+                    cancel.store(true, Ordering::Release);
+                    log_client_disconnect(
+                        Some(&monitor),
+                        &req_id,
+                        "POST",
+                        "/v1/chat/completions",
+                        streamed_chunks,
+                    );
+                    monitor.finish_request(
+                        &req_id,
+                        "cancelled",
+                        499,
+                        last_usage,
+                        GenerationMetrics::default(),
+                        None,
+                        Some("client_disconnected"),
+                        None,
+                    );
                     return;
                 }
             }
             GenerationEvent::ToolCallComplete(tc) => {
+                monitor.record_tool_call(&req_id, &tc);
                 if streamed_tool_indices.contains_key(&tc.id) {
                     emitted_any_tool = true;
                     continue;
@@ -643,6 +1287,7 @@ async fn drive_openai_sse(
                             delta: OpenAiDelta {
                                 role: Some("assistant"),
                                 content: None,
+                                reasoning_content: None,
                                 tool_calls: None,
                             },
                             finish_reason: None,
@@ -650,7 +1295,24 @@ async fn drive_openai_sse(
                         usage: None,
                     };
                     if send_json_event(&tx, &role_chunk).await.is_err() {
-                        log_client_disconnect("POST", "/v1/chat/completions", streamed_chunks);
+                        cancel.store(true, Ordering::Release);
+                        log_client_disconnect(
+                            Some(&monitor),
+                            &req_id,
+                            "POST",
+                            "/v1/chat/completions",
+                            streamed_chunks,
+                        );
+                        monitor.finish_request(
+                            &req_id,
+                            "cancelled",
+                            499,
+                            last_usage,
+                            GenerationMetrics::default(),
+                            None,
+                            Some("client_disconnected"),
+                            None,
+                        );
                         return;
                     }
                     sent_any_chunk = true;
@@ -672,6 +1334,7 @@ async fn drive_openai_sse(
                         delta: OpenAiDelta {
                             role: None,
                             content: None,
+                            reasoning_content: None,
                             tool_calls: Some(vec![OpenAiDeltaToolCall {
                                 index: idx,
                                 id: Some(tc.id),
@@ -687,7 +1350,24 @@ async fn drive_openai_sse(
                     usage: None,
                 };
                 if send_json_event(&tx, &head_chunk).await.is_err() {
-                    log_client_disconnect("POST", "/v1/chat/completions", streamed_chunks);
+                    cancel.store(true, Ordering::Release);
+                    log_client_disconnect(
+                        Some(&monitor),
+                        &req_id,
+                        "POST",
+                        "/v1/chat/completions",
+                        streamed_chunks,
+                    );
+                    monitor.finish_request(
+                        &req_id,
+                        "cancelled",
+                        499,
+                        last_usage,
+                        GenerationMetrics::default(),
+                        None,
+                        Some("client_disconnected"),
+                        None,
+                    );
                     return;
                 }
 
@@ -701,6 +1381,7 @@ async fn drive_openai_sse(
                         delta: OpenAiDelta {
                             role: None,
                             content: None,
+                            reasoning_content: None,
                             tool_calls: Some(vec![OpenAiDeltaToolCall {
                                 index: idx,
                                 id: None,
@@ -716,11 +1397,29 @@ async fn drive_openai_sse(
                     usage: None,
                 };
                 if send_json_event(&tx, &args_chunk).await.is_err() {
-                    log_client_disconnect("POST", "/v1/chat/completions", streamed_chunks);
+                    cancel.store(true, Ordering::Release);
+                    log_client_disconnect(
+                        Some(&monitor),
+                        &req_id,
+                        "POST",
+                        "/v1/chat/completions",
+                        streamed_chunks,
+                    );
+                    monitor.finish_request(
+                        &req_id,
+                        "cancelled",
+                        499,
+                        last_usage,
+                        GenerationMetrics::default(),
+                        None,
+                        Some("client_disconnected"),
+                        None,
+                    );
                     return;
                 }
             }
             GenerationEvent::Done(summary) => {
+                last_usage = summary.usage;
                 if !sent_any_chunk {
                     let role_chunk = OpenAiChatChunk {
                         id: id.clone(),
@@ -732,6 +1431,7 @@ async fn drive_openai_sse(
                             delta: OpenAiDelta {
                                 role: Some("assistant"),
                                 content: Some(String::new()),
+                                reasoning_content: None,
                                 tool_calls: None,
                             },
                             finish_reason: None,
@@ -739,10 +1439,23 @@ async fn drive_openai_sse(
                         usage: None,
                     };
                     if send_json_event(&tx, &role_chunk).await.is_err() {
+                        cancel.store(true, Ordering::Release);
                         log_client_disconnect(
+                            Some(&monitor),
+                            &req_id,
                             "POST",
                             "/v1/chat/completions",
                             summary.usage.completion_tokens,
+                        );
+                        monitor.finish_request(
+                            &req_id,
+                            "cancelled",
+                            499,
+                            summary.usage,
+                            summary.metrics,
+                            None,
+                            Some("client_disconnected"),
+                            None,
                         );
                         return;
                     }
@@ -761,10 +1474,23 @@ async fn drive_openai_sse(
                     usage: None,
                 };
                 if send_json_event(&tx, &final_chunk).await.is_err() {
+                    cancel.store(true, Ordering::Release);
                     log_client_disconnect(
+                        Some(&monitor),
+                        &req_id,
                         "POST",
                         "/v1/chat/completions",
                         summary.usage.completion_tokens,
+                    );
+                    monitor.finish_request(
+                        &req_id,
+                        "cancelled",
+                        499,
+                        summary.usage,
+                        summary.metrics,
+                        None,
+                        Some("client_disconnected"),
+                        None,
                     );
                     return;
                 }
@@ -775,35 +1501,79 @@ async fn drive_openai_sse(
                         created,
                         model: model.clone(),
                         choices: Vec::new(),
-                        usage: Some(OpenAiUsage::from(summary.usage)),
+                        usage: Some(OpenAiUsage::from_usage_and_metrics(
+                            summary.usage,
+                            summary.metrics,
+                        )),
                     };
                     if send_json_event(&tx, &usage_chunk).await.is_err() {
+                        cancel.store(true, Ordering::Release);
                         log_client_disconnect(
+                            Some(&monitor),
+                            &req_id,
                             "POST",
                             "/v1/chat/completions",
                             summary.usage.completion_tokens,
+                        );
+                        monitor.finish_request(
+                            &req_id,
+                            "cancelled",
+                            499,
+                            summary.usage,
+                            summary.metrics,
+                            None,
+                            Some("client_disconnected"),
+                            None,
                         );
                         return;
                     }
                 }
                 let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+                let finish_lbl = openai_finish_label(finish_reason);
                 log_request_completion(
+                    Some(&monitor),
+                    &req_id,
                     "POST",
                     "/v1/chat/completions",
                     200,
                     summary.usage,
                     summary.metrics,
-                    openai_finish_label(finish_reason),
+                    finish_lbl,
+                );
+                monitor.finish_request(
+                    &req_id,
+                    "done",
+                    200,
+                    summary.usage,
+                    summary.metrics,
+                    Some(finish_lbl),
+                    None,
+                    None,
                 );
                 finished = true;
                 break;
             }
             GenerationEvent::Abort { reason, usage } => {
-                if reason != AbortReason::MaxTokens && !sent_any_chunk {
-                    log_request_error("POST", "/v1/chat/completions", 500, "api_error");
+                last_usage = usage;
+                if reason == AbortReason::InternalError
+                    || (reason != AbortReason::MaxTokens && !sent_any_chunk)
+                {
+                    let msg = if reason == AbortReason::InternalError {
+                        "internal generation error"
+                    } else {
+                        "generation aborted before output"
+                    };
+                    log_request_error(
+                        Some(&monitor),
+                        &req_id,
+                        "POST",
+                        "/v1/chat/completions",
+                        500,
+                        "api_error",
+                    );
                     let err_env = OpenAiErrorEnvelope {
                         error: OpenAiErrorBody {
-                            message: "generation aborted before output".to_string(),
+                            message: msg.to_string(),
                             kind: "api_error",
                             param: None,
                             code: None,
@@ -811,6 +1581,16 @@ async fn drive_openai_sse(
                     };
                     let _ = send_json_event(&tx, &err_env).await;
                     let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+                    monitor.finish_request(
+                        &req_id,
+                        "error",
+                        500,
+                        usage,
+                        GenerationMetrics::default(),
+                        None,
+                        Some(msg),
+                        None,
+                    );
                     finished = true;
                     break;
                 }
@@ -825,6 +1605,7 @@ async fn drive_openai_sse(
                             delta: OpenAiDelta {
                                 role: Some("assistant"),
                                 content: Some(String::new()),
+                                reasoning_content: None,
                                 tool_calls: None,
                             },
                             finish_reason: None,
@@ -832,10 +1613,23 @@ async fn drive_openai_sse(
                         usage: None,
                     };
                     if send_json_event(&tx, &role_chunk).await.is_err() {
+                        cancel.store(true, Ordering::Release);
                         log_client_disconnect(
+                            Some(&monitor),
+                            &req_id,
                             "POST",
                             "/v1/chat/completions",
                             usage.completion_tokens,
+                        );
+                        monitor.finish_request(
+                            &req_id,
+                            "cancelled",
+                            499,
+                            usage,
+                            GenerationMetrics::default(),
+                            None,
+                            Some("client_disconnected"),
+                            None,
                         );
                         return;
                     }
@@ -866,12 +1660,24 @@ async fn drive_openai_sse(
                 }
                 let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
                 log_request_completion(
+                    Some(&monitor),
+                    &req_id,
                     "POST",
                     "/v1/chat/completions",
                     200,
                     usage,
                     GenerationMetrics::default(),
                     "length",
+                );
+                monitor.finish_request(
+                    &req_id,
+                    "done",
+                    200,
+                    usage,
+                    GenerationMetrics::default(),
+                    Some("length"),
+                    None,
+                    None,
                 );
                 finished = true;
                 break;
@@ -880,7 +1686,41 @@ async fn drive_openai_sse(
     }
 
     if !finished {
+        let was_cancelled = cancel.load(Ordering::Acquire);
+        let msg = if was_cancelled {
+            "generation cancelled"
+        } else {
+            "generation stream closed unexpectedly"
+        };
+        let status_label = if was_cancelled { "cancelled" } else { "error" };
+        log_request_error(
+            Some(&monitor),
+            &req_id,
+            "POST",
+            "/v1/chat/completions",
+            500,
+            "api_error",
+        );
+        let err_env = OpenAiErrorEnvelope {
+            error: OpenAiErrorBody {
+                message: msg.to_string(),
+                kind: "api_error",
+                param: None,
+                code: None,
+            },
+        };
+        let _ = send_json_event(&tx, &err_env).await;
         let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+        monitor.finish_request(
+            &req_id,
+            status_label,
+            500,
+            last_usage,
+            GenerationMetrics::default(),
+            None,
+            Some(msg),
+            None,
+        );
     }
 }
 
@@ -943,11 +1783,32 @@ fn parse_openai_tool_choice(raw: Option<&Value>) -> Result<ToolChoice, String> {
     }
 }
 
+fn derive_openai_enable_thinking(req: &OpenAiChatRequest) -> bool {
+    let explicit = req.enable_thinking.or_else(|| {
+        req.chat_template_kwargs
+            .as_ref()
+            .and_then(|v| v.get("enable_thinking"))
+            .and_then(Value::as_bool)
+    });
+    match explicit {
+        Some(v) => v,
+        None => req.reasoning_effort.as_deref().is_some_and(|e| {
+            !matches!(
+                e.trim().to_ascii_lowercase().as_str(),
+                "" | "none" | "off" | "0" | "false"
+            )
+        }),
+    }
+}
+
 fn convert_openai_request(
     req: OpenAiChatRequest,
     keep_tool_prefix: bool,
+    cancel: Arc<AtomicBool>,
+    request_id: String,
 ) -> Result<GenerationRequest, String> {
     let tool_choice = parse_openai_tool_choice(req.tool_choice.as_ref())?;
+    let enable_thinking = derive_openai_enable_thinking(&req);
     let mut messages = Vec::with_capacity(req.messages.len());
     let mut all_images: Vec<ImageAttachment> = Vec::new();
     for m in req.messages {
@@ -1015,10 +1876,11 @@ fn convert_openai_request(
             tool_calls,
             tool_call_id: m.tool_call_id,
             name: m.name,
-            reasoning_content: None,
+            reasoning_content: m.reasoning_content.filter(|s| !s.is_empty()),
             deferred_tools: Vec::new(),
             images: msg_images,
             content_parts,
+            is_error: false,
         });
     }
 
@@ -1035,6 +1897,10 @@ fn convert_openai_request(
                 .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}})),
         })
         .collect();
+
+    if matches!(tool_choice, ToolChoice::Any) && declared_tools.is_empty() {
+        return Err("tool_choice 'required'/'any' requires at least one tool".to_string());
+    }
 
     if let ToolChoice::Tool(ref name) = tool_choice
         && !declared_tools.iter().any(|t| &t.name == name)
@@ -1073,11 +1939,19 @@ fn convert_openai_request(
         max_tokens: req.max_completion_tokens.or(req.max_tokens),
         temperature: req.temperature,
         top_p: req.top_p,
+        min_p: req.min_p,
+        top_k: req.top_k,
+        seed: req.seed,
+        presence_penalty: req.presence_penalty,
+        frequency_penalty: req.frequency_penalty,
+        repetition_penalty: req.repetition_penalty,
         stop_sequences,
-        enable_thinking: false,
+        enable_thinking,
         reasoning_effort: req.reasoning_effort,
         json_schema,
         stream: req.stream.unwrap_or(false),
+        cancel,
+        request_id,
     })
 }
 
@@ -1094,22 +1968,50 @@ fn extract_response_format_schema(rf: Option<&Value>) -> Option<Value> {
     }
 }
 
-fn map_service_error(err: ServerError) -> Response {
+fn map_service_error(monitor: &ApiMonitor, req_id: &str, err: ServerError) -> Response {
     match err {
         ServerError::BadRequest(msg) => {
-            log_request_error("POST", "/v1/chat/completions", 400, "invalid_request_error");
+            log_request_error(
+                Some(monitor),
+                req_id,
+                "POST",
+                "/v1/chat/completions",
+                400,
+                "invalid_request_error",
+            );
             openai_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", &msg)
         }
         ServerError::NotFound(msg) => {
-            log_request_error("POST", "/v1/chat/completions", 404, "not_found_error");
+            log_request_error(
+                Some(monitor),
+                req_id,
+                "POST",
+                "/v1/chat/completions",
+                404,
+                "not_found_error",
+            );
             openai_error_response(StatusCode::NOT_FOUND, "not_found_error", &msg)
         }
         ServerError::ServiceUnavailable(msg) => {
-            log_request_error("POST", "/v1/chat/completions", 503, "service_unavailable");
+            log_request_error(
+                Some(monitor),
+                req_id,
+                "POST",
+                "/v1/chat/completions",
+                503,
+                "service_unavailable",
+            );
             openai_error_response(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable", &msg)
         }
         ServerError::Internal(msg) => {
-            log_request_error("POST", "/v1/chat/completions", 500, "api_error");
+            log_request_error(
+                Some(monitor),
+                req_id,
+                "POST",
+                "/v1/chat/completions",
+                500,
+                "api_error",
+            );
             openai_error_response(StatusCode::INTERNAL_SERVER_ERROR, "api_error", &msg)
         }
     }

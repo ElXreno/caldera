@@ -10,3 +10,6 @@ caldera-cuda.workspace = true
 caldera-hal.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

@@ -10,6 +10,8 @@ const MAX_STRING_BYTES: u64 = 64 << 20;
 const MAX_ARRAY_LEN: u64 = 16_777_216;
 const MAX_ARRAY_DEPTH: usize = 16;
 const MAX_TENSOR_DIMS: u32 = 8;
+const MAX_KV_COUNT: u64 = 1_048_576;
+const MAX_TENSOR_COUNT: u64 = 1_048_576;
 const DEFAULT_GGUF_ALIGNMENT: u64 = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +41,16 @@ impl GgufHeader {
         }
         let tensor_count = read_u64(r)?;
         let kv_count = read_u64(r)?;
+        if tensor_count > MAX_TENSOR_COUNT {
+            return Err(FormatError::Invalid(format!(
+                "GGUF tensor_count {tensor_count} exceeds limit {MAX_TENSOR_COUNT}"
+            )));
+        }
+        if kv_count > MAX_KV_COUNT {
+            return Err(FormatError::Invalid(format!(
+                "GGUF kv_count {kv_count} exceeds limit {MAX_KV_COUNT}"
+            )));
+        }
         Ok(Self {
             version,
             tensor_count,
@@ -285,6 +297,7 @@ pub fn parse_ggml_dtype(raw: u32) -> Result<DType, FormatError> {
         8 => Ok(DType::Q8_0),
         30 => Ok(DType::Bf16),
         39 => Ok(DType::MxFp4),
+        40 => Ok(DType::NvFp4),
         46 => Ok(DType::MxFp8),
         other => Err(FormatError::UnsupportedDType(format!(
             "GGML {} (type_id={other}) is not supported in v0",
@@ -350,62 +363,128 @@ fn read_u64<R: Read>(r: &mut R) -> Result<u64, FormatError> {
     Ok(u64::from_le_bytes(b))
 }
 
-fn read_string<R: Read>(r: &mut R) -> Result<String, FormatError> {
+fn consume_rem(rem: &mut u64, n: u64) -> Result<(), FormatError> {
+    if *rem < n {
+        return Err(FormatError::Invalid(
+            "GGUF metadata extends past remaining file length".into(),
+        ));
+    }
+    *rem -= n;
+    Ok(())
+}
+
+fn min_value_wire_bytes(vtype: GgufValueType) -> u64 {
+    match vtype {
+        GgufValueType::U8 | GgufValueType::I8 | GgufValueType::Bool => 1,
+        GgufValueType::U16 | GgufValueType::I16 => 2,
+        GgufValueType::U32 | GgufValueType::I32 | GgufValueType::F32 => 4,
+        GgufValueType::U64 | GgufValueType::I64 | GgufValueType::F64 | GgufValueType::String => 8,
+        GgufValueType::Array => 12,
+    }
+}
+
+fn read_string_bounded<R: Read>(r: &mut R, rem: &mut u64) -> Result<String, FormatError> {
+    consume_rem(rem, 8)?;
     let len = read_u64(r)?;
-    if len > MAX_STRING_BYTES {
+    if len > MAX_STRING_BYTES || len > *rem {
         return Err(FormatError::Invalid(format!(
-            "GGUF string length {len} exceeds safety limit"
+            "GGUF string length {len} exceeds bounds (remaining {})",
+            *rem
         )));
     }
-    let mut buf = vec![0u8; len as usize];
+    *rem -= len;
+    let len_usize = usize::try_from(len)
+        .map_err(|_| FormatError::Invalid("GGUF string length overflows usize".into()))?;
+    let mut buf = vec![0u8; len_usize];
     r.read_exact(&mut buf)?;
     String::from_utf8(buf)
         .map_err(|e| FormatError::Invalid(format!("invalid UTF-8 in GGUF string: {e}")))
 }
 
-fn read_value<R: Read>(
+fn read_value_bounded<R: Read>(
     r: &mut R,
+    rem: &mut u64,
     vtype: GgufValueType,
     depth: usize,
 ) -> Result<GgufValue, FormatError> {
     match vtype {
-        GgufValueType::U8 => Ok(GgufValue::U8(read_u8(r)?)),
-        GgufValueType::I8 => Ok(GgufValue::I8(read_u8(r)? as i8)),
-        GgufValueType::U16 => Ok(GgufValue::U16(read_u16(r)?)),
-        GgufValueType::I16 => Ok(GgufValue::I16(read_u16(r)? as i16)),
-        GgufValueType::U32 => Ok(GgufValue::U32(read_u32(r)?)),
-        GgufValueType::I32 => Ok(GgufValue::I32(read_u32(r)? as i32)),
-        GgufValueType::F32 => Ok(GgufValue::F32(f32::from_bits(read_u32(r)?))),
-        GgufValueType::Bool => match read_u8(r)? {
-            0 => Ok(GgufValue::Bool(false)),
-            1 => Ok(GgufValue::Bool(true)),
-            other => Err(FormatError::Invalid(format!(
-                "invalid GGUF bool byte {other}"
-            ))),
-        },
-        GgufValueType::String => Ok(GgufValue::String(read_string(r)?)),
+        GgufValueType::U8 => {
+            consume_rem(rem, 1)?;
+            Ok(GgufValue::U8(read_u8(r)?))
+        }
+        GgufValueType::I8 => {
+            consume_rem(rem, 1)?;
+            Ok(GgufValue::I8(read_u8(r)? as i8))
+        }
+        GgufValueType::U16 => {
+            consume_rem(rem, 2)?;
+            Ok(GgufValue::U16(read_u16(r)?))
+        }
+        GgufValueType::I16 => {
+            consume_rem(rem, 2)?;
+            Ok(GgufValue::I16(read_u16(r)? as i16))
+        }
+        GgufValueType::U32 => {
+            consume_rem(rem, 4)?;
+            Ok(GgufValue::U32(read_u32(r)?))
+        }
+        GgufValueType::I32 => {
+            consume_rem(rem, 4)?;
+            Ok(GgufValue::I32(read_u32(r)? as i32))
+        }
+        GgufValueType::F32 => {
+            consume_rem(rem, 4)?;
+            Ok(GgufValue::F32(f32::from_bits(read_u32(r)?)))
+        }
+        GgufValueType::Bool => {
+            consume_rem(rem, 1)?;
+            match read_u8(r)? {
+                0 => Ok(GgufValue::Bool(false)),
+                1 => Ok(GgufValue::Bool(true)),
+                other => Err(FormatError::Invalid(format!(
+                    "invalid GGUF bool byte {other}"
+                ))),
+            }
+        }
+        GgufValueType::String => Ok(GgufValue::String(read_string_bounded(r, rem)?)),
         GgufValueType::Array => {
             if depth >= MAX_ARRAY_DEPTH {
                 return Err(FormatError::Invalid(
                     "GGUF nested array depth exceeded".into(),
                 ));
             }
+            consume_rem(rem, 12)?;
             let elem_type = GgufValueType::from_u32(read_u32(r)?)?;
             let count = read_u64(r)?;
-            if count > MAX_ARRAY_LEN {
+            let min_elem = min_value_wire_bytes(elem_type);
+            let min_total = count
+                .checked_mul(min_elem)
+                .ok_or_else(|| FormatError::Invalid("GGUF array byte length overflow".into()))?;
+            if count > MAX_ARRAY_LEN || min_total > *rem {
                 return Err(FormatError::Invalid(format!(
-                    "GGUF array length {count} exceeds safety limit"
+                    "GGUF array length {count} exceeds bounds (remaining {})",
+                    *rem
                 )));
             }
-            let mut values = Vec::with_capacity(count.min(4096) as usize);
+            let cap = usize::try_from(count).unwrap_or(4096).min(4096);
+            let mut values = Vec::with_capacity(cap);
             for _ in 0..count {
-                values.push(read_value(r, elem_type, depth + 1)?);
+                values.push(read_value_bounded(r, rem, elem_type, depth + 1)?);
             }
             Ok(GgufValue::Array(GgufArray { elem_type, values }))
         }
-        GgufValueType::U64 => Ok(GgufValue::U64(read_u64(r)?)),
-        GgufValueType::I64 => Ok(GgufValue::I64(read_u64(r)? as i64)),
-        GgufValueType::F64 => Ok(GgufValue::F64(f64::from_bits(read_u64(r)?))),
+        GgufValueType::U64 => {
+            consume_rem(rem, 8)?;
+            Ok(GgufValue::U64(read_u64(r)?))
+        }
+        GgufValueType::I64 => {
+            consume_rem(rem, 8)?;
+            Ok(GgufValue::I64(read_u64(r)? as i64))
+        }
+        GgufValueType::F64 => {
+            consume_rem(rem, 8)?;
+            Ok(GgufValue::F64(f64::from_bits(read_u64(r)?)))
+        }
     }
 }
 
@@ -450,14 +529,28 @@ impl GgufFile {
 
     pub fn read_from<R: Read + Seek>(r: &mut R) -> Result<Self, FormatError> {
         let file_len = r.seek(SeekFrom::End(0))?;
+        if file_len < 24 {
+            return Err(FormatError::Invalid(
+                "GGUF file shorter than 24-byte header".into(),
+            ));
+        }
         r.seek(SeekFrom::Start(0))?;
         let header = GgufHeader::read_from_current(r)?;
+        let mut rem = file_len - 24;
+
+        if header.kv_count > rem / 13 {
+            return Err(FormatError::Invalid(format!(
+                "GGUF kv_count {} exceeds remaining file length {rem}",
+                header.kv_count
+            )));
+        }
 
         let mut metadata = BTreeMap::new();
         for _ in 0..header.kv_count {
-            let key = read_string(r)?;
+            let key = read_string_bounded(r, &mut rem)?;
+            consume_rem(&mut rem, 4)?;
             let vtype = GgufValueType::from_u32(read_u32(r)?)?;
-            let val = read_value(r, vtype, 0)?;
+            let val = read_value_bounded(r, &mut rem, vtype, 0)?;
             metadata.insert(key, val);
         }
 
@@ -476,15 +569,24 @@ impl GgufFile {
             None => DEFAULT_GGUF_ALIGNMENT,
         };
 
+        if header.tensor_count > rem / 32 {
+            return Err(FormatError::Invalid(format!(
+                "GGUF tensor_count {} exceeds remaining file length {rem}",
+                header.tensor_count
+            )));
+        }
+
         let mut raw_tensors = Vec::with_capacity(header.tensor_count.min(4096) as usize);
         for _ in 0..header.tensor_count {
-            let name = read_string(r)?;
+            let name = read_string_bounded(r, &mut rem)?;
+            consume_rem(&mut rem, 4)?;
             let n_dims = read_u32(r)?;
             if n_dims == 0 || n_dims > MAX_TENSOR_DIMS {
                 return Err(FormatError::Invalid(format!(
                     "tensor {name} has invalid rank {n_dims}"
                 )));
             }
+            consume_rem(&mut rem, (n_dims as u64) * 8 + 12)?;
             let mut shape = Vec::with_capacity(n_dims as usize);
             for _ in 0..n_dims {
                 let d = read_u64(r)?;
@@ -913,18 +1015,20 @@ mod tests {
         assert_eq!(gguf.tensor("v2_w").unwrap().dtype, DType::MxFp4);
         assert_eq!(gguf.tensor("v2_w").unwrap().byte_len, 17);
 
-        let real_bf16 = Path::new("/mnt/models/deepseek-v4.1-flash-1214-xolotl/mmproj-BF16.gguf");
-        if real_bf16.is_file() {
-            let f = GgufFile::open(real_bf16).unwrap();
-            assert!(f.header.tensor_count > 0);
-            assert!(!f.tensors.is_empty());
+        if let Some(bf16_os) = std::env::var_os("CALDERA_TEST_GGUF_BF16") {
+            let real_bf16 = Path::new(&bf16_os);
+            if real_bf16.is_file() {
+                let f = GgufFile::open(real_bf16).unwrap();
+                assert!(f.header.tensor_count > 0);
+                assert!(!f.tensors.is_empty());
+            }
         }
-        let real_kquant = Path::new(
-            "/mnt/models/deepseek-v4.1-flash-1017-unsloth-ud-q2kxl/DeepSeek-V4.1-Flash-1017-UD-Q2_K_XL-dense.gguf",
-        );
-        if real_kquant.is_file() {
-            let err = GgufFile::open(real_kquant).unwrap_err();
-            assert!(matches!(err, FormatError::UnsupportedDType(_)));
+        if let Some(q2k_os) = std::env::var_os("CALDERA_TEST_GGUF_Q2K") {
+            let real_kquant = Path::new(&q2k_os);
+            if real_kquant.is_file() {
+                let err = GgufFile::open(real_kquant).unwrap_err();
+                assert!(matches!(err, FormatError::UnsupportedDType(_)));
+            }
         }
     }
 
@@ -1033,5 +1137,49 @@ mod tests {
         assert_eq!(hf.vocab_size, 151_936);
         assert!(hf.tie_word_embeddings);
         assert!(hf.qk_norm);
+    }
+
+    #[test]
+    fn gguf_nvfp4_dtype_and_malformed_oom_bounds() {
+        assert_eq!(parse_ggml_dtype(40).unwrap(), DType::NvFp4);
+        let mut nv = Vec::new();
+        nv.extend_from_slice(b"GGUF");
+        nv.extend_from_slice(&3u32.to_le_bytes());
+        nv.extend_from_slice(&1u64.to_le_bytes());
+        nv.extend_from_slice(&0u64.to_le_bytes());
+        push_tensor_info(&mut nv, "w_nvfp4", &[32, 2], 40, 0);
+        let pad = (32 - (nv.len() % 32)) % 32;
+        nv.resize(nv.len() + pad + 36, 0);
+        let parsed_nv = GgufFile::read_from(&mut Cursor::new(&nv)).unwrap();
+        assert_eq!(parsed_nv.tensor("w_nvfp4").unwrap().dtype, DType::NvFp4);
+        assert_eq!(parsed_nv.tensor("w_nvfp4").unwrap().byte_len, 36);
+
+        let mut bad_kv_cnt = Vec::new();
+        bad_kv_cnt.extend_from_slice(b"GGUF");
+        bad_kv_cnt.extend_from_slice(&3u32.to_le_bytes());
+        bad_kv_cnt.extend_from_slice(&0u64.to_le_bytes());
+        bad_kv_cnt.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(GgufHeader::read_from(Cursor::new(&bad_kv_cnt)).is_err());
+        assert!(GgufFile::read_from(&mut Cursor::new(&bad_kv_cnt)).is_err());
+
+        let mut bad_str = Vec::new();
+        bad_str.extend_from_slice(b"GGUF");
+        bad_str.extend_from_slice(&3u32.to_le_bytes());
+        bad_str.extend_from_slice(&0u64.to_le_bytes());
+        bad_str.extend_from_slice(&1u64.to_le_bytes());
+        bad_str.extend_from_slice(&(32u64 << 20).to_le_bytes());
+        bad_str.extend_from_slice(&[b'a'; 16]);
+        assert!(GgufFile::read_from(&mut Cursor::new(&bad_str)).is_err());
+
+        let mut bad_arr = Vec::new();
+        bad_arr.extend_from_slice(b"GGUF");
+        bad_arr.extend_from_slice(&3u32.to_le_bytes());
+        bad_arr.extend_from_slice(&0u64.to_le_bytes());
+        bad_arr.extend_from_slice(&1u64.to_le_bytes());
+        push_str(&mut bad_arr, "a");
+        bad_arr.extend_from_slice(&(GgufValueType::Array as u32).to_le_bytes());
+        bad_arr.extend_from_slice(&(GgufValueType::U64 as u32).to_le_bytes());
+        bad_arr.extend_from_slice(&1_000_000u64.to_le_bytes());
+        assert!(GgufFile::read_from(&mut Cursor::new(&bad_arr)).is_err());
     }
 }

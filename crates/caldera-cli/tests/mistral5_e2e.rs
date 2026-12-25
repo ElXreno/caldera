@@ -18,10 +18,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-const REAL_BASALT_PATH: &str =
-    "/mnt/models/mistral-5-nano-basalt/Mistral-5-Nano-Preview-MXFP4.basalt";
-const REAL_ABL4_PATH: &str = "/mnt/models/mistral-5-nano-basalt/heretic-c7.abl4";
 const BASALT_GREEDY_REF_TOKENS: [u32; 8] = [128949, 8209, 11701, 100453, 1010, 1468, 10449, 93579];
+
+fn test_mistral5_paths() -> Option<(PathBuf, PathBuf)> {
+    let model = PathBuf::from(std::env::var_os("CALDERA_TEST_MISTRAL5_MODEL")?);
+    let abl = PathBuf::from(std::env::var_os("CALDERA_TEST_MISTRAL5_ABL")?);
+    (model.is_file() && abl.is_file()).then_some((model, abl))
+}
 
 struct TempDir {
     path: PathBuf,
@@ -141,7 +144,7 @@ fn assert_only_keys(obj: &Value, allowed: &[&str]) {
     }
 }
 
-fn verify_cli_oracle_sequential() {
+fn verify_cli_oracle_sequential(model_path: &Path, abl_path: &Path) {
     let dir = TempDir::new("m5_cli_oracle");
     let golden_path = dir.path.join("golden_cli.bin");
     let bin = caldera_bin_path();
@@ -150,9 +153,9 @@ fn verify_cli_oracle_sequential() {
         .args([
             "oracle",
             "--model",
-            REAL_BASALT_PATH,
+            model_path.to_str().unwrap(),
             "--abl-proj",
-            REAL_ABL4_PATH,
+            abl_path.to_str().unwrap(),
             "--kv-dtype",
             "fp8",
             "--tokens",
@@ -219,6 +222,7 @@ fn verify_basalt_greedy_reference(engine: &CalderaEngine) {
 async fn verify_tekken_http_en_ru_tools_thinking_and_hotswap(
     engine: Arc<CalderaEngine>,
     codec: Arc<MistralTekkenCodec>,
+    abl_path: &Path,
 ) {
     let model_id = engine.config().model_id.clone();
     let svc = Arc::new(EngineService::new(
@@ -500,7 +504,7 @@ async fn verify_tekken_http_en_ru_tools_thinking_and_hotswap(
         addr,
         "POST",
         "/v1/control/adapters/abl4",
-        Some(json!({"path": REAL_ABL4_PATH, "scale": 1.0}).to_string()),
+        Some(json!({"path": abl_path.to_str().unwrap(), "scale": 1.0}).to_string()),
     )
     .await;
     assert_eq!(st_on, 200);
@@ -637,33 +641,40 @@ fn cli_help_and_version_exit_zero_for_all_subcommands() {
 
 #[tokio::test]
 async fn mistral5_e2e_oracle_tekken_hotswap_recall_parking_and_bench() {
-    if !Path::new(REAL_BASALT_PATH).is_file()
-        || !Path::new(REAL_ABL4_PATH).is_file()
-        || CudaRuntime::new(0).is_err()
-    {
-        eprintln!(
-            "SKIPPING mistral5_e2e_oracle_tekken_hotswap_recall_parking_and_bench: missing model files ({REAL_BASALT_PATH}, {REAL_ABL4_PATH}) or CUDA GPU"
-        );
+    let Some((model_path, abl_path)) = test_mistral5_paths() else {
+        return;
+    };
+    if CudaRuntime::new(0).is_err() {
         return;
     }
 
-    verify_cli_oracle_sequential();
+    verify_cli_oracle_sequential(&model_path, &abl_path);
 
-    let codec_handle =
-        std::thread::spawn(|| MistralTekkenCodec::from_basalt_file(REAL_BASALT_PATH).unwrap());
+    let codec_model_path = model_path.clone();
+    let codec_handle = std::thread::spawn(move || {
+        MistralTekkenCodec::from_basalt_file(&codec_model_path).unwrap()
+    });
 
-    let mut policy = PolicyConfig::default_for(PathBuf::from(REAL_BASALT_PATH));
+    let mut policy = PolicyConfig::default_for(model_path);
     assert_eq!(policy.ctx_size, 1_048_576);
     assert_eq!(policy.kv_dtype, DType::Fp8E4m3);
     assert_eq!(policy.loop_breaker, LoopBreakerMode::Nudge);
-    policy.abl_proj = Some(PathBuf::from(REAL_ABL4_PATH));
+    let e2e_park_dir =
+        std::env::temp_dir().join(format!("caldera_mistral5_e2e_park_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&e2e_park_dir);
+    policy.park_dir = Some(e2e_park_dir.clone());
+    policy.abl_proj = Some(abl_path.clone());
     let engine = Arc::new(CalderaEngine::load(policy).unwrap());
     let codec = Arc::new(codec_handle.join().unwrap());
     assert_eq!(codec.dialect(), ChatDialect::MistralTekken);
 
     verify_basalt_greedy_reference(&engine);
-    verify_tekken_http_en_ru_tools_thinking_and_hotswap(Arc::clone(&engine), Arc::clone(&codec))
-        .await;
+    verify_tekken_http_en_ru_tools_thinking_and_hotswap(
+        Arc::clone(&engine),
+        Arc::clone(&codec),
+        &abl_path,
+    )
+    .await;
     verify_long_context_recall_1m_capacity_parking_and_bench(&engine, &codec);
 
     drop(codec);
@@ -674,4 +685,5 @@ async fn mistral5_e2e_oracle_tekken_hotswap_recall_parking_and_bench() {
     }
     assert_eq!(Arc::strong_count(&engine), 1);
     drop(engine);
+    let _ = std::fs::remove_dir_all(&e2e_park_dir);
 }

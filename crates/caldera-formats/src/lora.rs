@@ -2,7 +2,7 @@ use crate::{FormatError, SafetensorsFile};
 use caldera_hal::DType;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -20,6 +20,7 @@ pub enum DenseLoraTarget {
     GdpOut,
     ShexpUp,
     ShexpDown,
+    FfnGate,
     FfnUp,
     FfnDown,
     MoeLatDown,
@@ -42,7 +43,8 @@ impl DenseLoraTarget {
             "gdp_out" | "out_proj" => Some(Self::GdpOut),
             "shexp_up" => Some(Self::ShexpUp),
             "shexp_down" => Some(Self::ShexpDown),
-            "ffn_up" | "up_proj" | "gate_proj" | "w1" | "w3" => Some(Self::FfnUp),
+            "ffn_gate" | "gate_proj" | "w1" => Some(Self::FfnGate),
+            "ffn_up" | "up_proj" | "w3" => Some(Self::FfnUp),
             "ffn_down" | "down_proj" | "w2" => Some(Self::FfnDown),
             "moe_lat_down" => Some(Self::MoeLatDown),
             "moe_lat_up" => Some(Self::MoeLatUp),
@@ -428,10 +430,17 @@ impl DenseLoraFile {
         }
 
         let mut layers = Vec::with_capacity(slots.len());
+        let mut seen_targets: BTreeSet<(usize, DenseLoraTarget)> = BTreeSet::new();
         let mut max_rank = 0usize;
         let mut first_alpha: Option<f32> = meta_alpha;
 
         for (prefix, slot) in slots {
+            if !seen_targets.insert((slot.layer_index, slot.target)) {
+                return Err(FormatError::Invalid(format!(
+                    "duplicate dense LoRA target {:?} at layer {} ({prefix})",
+                    slot.target, slot.layer_index
+                )));
+            }
             let a_name = slot.a_name.ok_or_else(|| {
                 FormatError::Invalid(format!("missing lora_A for LoRA prefix {prefix}"))
             })?;
@@ -720,6 +729,86 @@ mod tests {
                 "expected routed-expert LoRA key {bad_prefix} to be rejected"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn splits_ffn_gate_from_ffn_up_and_rejects_duplicate_layer_target() {
+        let dir = std::env::temp_dir().join(format!(
+            "caldera_dense_lora_gate_dup_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let swiglu = build_st_bytes(
+            BTreeMap::new(),
+            &[
+                (
+                    "model.layers.3.mlp.gate_proj.lora_A.weight",
+                    "F32",
+                    &[2, 4],
+                    &f32_bytes(&[1.0; 8]),
+                ),
+                (
+                    "model.layers.3.mlp.gate_proj.lora_B.weight",
+                    "F32",
+                    &[4, 2],
+                    &f32_bytes(&[0.5; 8]),
+                ),
+                (
+                    "model.layers.3.mlp.up_proj.lora_A.weight",
+                    "F32",
+                    &[2, 4],
+                    &f32_bytes(&[2.0; 8]),
+                ),
+                (
+                    "model.layers.3.mlp.up_proj.lora_B.weight",
+                    "F32",
+                    &[4, 2],
+                    &f32_bytes(&[0.25; 8]),
+                ),
+            ],
+        );
+        let p_ok = dir.join("swiglu.safetensors");
+        fs::write(&p_ok, &swiglu).unwrap();
+        let parsed = DenseLoraFile::open(&p_ok).unwrap();
+        assert!(parsed.layer(3, DenseLoraTarget::FfnGate).is_some());
+        assert!(parsed.layer(3, DenseLoraTarget::FfnUp).is_some());
+
+        let dup = build_st_bytes(
+            BTreeMap::new(),
+            &[
+                (
+                    "blk.3.ffn_up.lora_A.weight",
+                    "F32",
+                    &[2, 4],
+                    &f32_bytes(&[1.0; 8]),
+                ),
+                (
+                    "blk.3.ffn_up.lora_B.weight",
+                    "F32",
+                    &[4, 2],
+                    &f32_bytes(&[1.0; 8]),
+                ),
+                (
+                    "model.layers.3.mlp.up_proj.lora_A.weight",
+                    "F32",
+                    &[2, 4],
+                    &f32_bytes(&[1.0; 8]),
+                ),
+                (
+                    "model.layers.3.mlp.up_proj.lora_B.weight",
+                    "F32",
+                    &[4, 2],
+                    &f32_bytes(&[1.0; 8]),
+                ),
+            ],
+        );
+        let p_dup = dir.join("dup.safetensors");
+        fs::write(&p_dup, &dup).unwrap();
+        assert!(DenseLoraFile::open(&p_dup).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

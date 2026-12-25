@@ -2251,6 +2251,7 @@ fn load_module_fn(rt: &CudaRuntime, module: CuModule, name: &str) -> Result<CuFu
 
 impl<'a> KernelLibrary<'a> {
     pub fn load(rt: &'a CudaRuntime, cache_dir: Option<&Path>) -> Result<Self, CudaError> {
+        rt.bind_current_thread()?;
         let nvrtc = NvrtcApi::load()?;
         let default_cache = if cache_dir.is_none() {
             crate::default_nvrtc_cache_dir()
@@ -2410,206 +2411,149 @@ impl<'a> KernelLibrary<'a> {
         let sm120_dflash2_prog = sm120_dflash2_prog?;
         let sm120_qwen4_prog = sm120_qwen4_prog?;
 
-        let mut general_module: CuModule = std::ptr::null_mut();
-        unsafe {
-            cu_ok((rt.api.cu_module_load_data)(
-                &mut general_module,
-                general_prog.image.as_ptr() as *const c_void,
-            ))?;
+        struct LoadedModulesCleanup<'b> {
+            rt: &'b CudaRuntime,
+            modules: Vec<CuModule>,
+            armed: bool,
+        }
+        impl Drop for LoadedModulesCleanup<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = self.rt.bind_current_thread();
+                    for &m in self.modules.iter().rev() {
+                        if !m.is_null() {
+                            unsafe {
+                                let _ = (self.rt.api.cu_module_unload)(m);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
-        let (mma_module, mma_cache_hit, mma_is_cubin) = if let Some(ref prog) = mma_prog {
-            let mut m: CuModule = std::ptr::null_mut();
-            let rc = unsafe {
-                (rt.api.cu_module_load_data)(&mut m, prog.image.as_ptr() as *const c_void)
-            };
-            if let Err(e) = cu_ok(rc) {
-                unsafe {
-                    let _ = (rt.api.cu_module_unload)(general_module);
-                }
-                return Err(e);
-            }
-            (Some(m), prog.cache_hit, prog.is_cubin)
+        let mut cleanup = LoadedModulesCleanup {
+            rt,
+            modules: Vec::with_capacity(9),
+            armed: true,
+        };
+
+        let (general_module, general_prog) = nvrtc.load_module_with_cache_fallback(
+            rt,
+            general_prog,
+            SM120_GENERAL_KERNELS_SRC,
+            &arch_family,
+            eff_cache,
+        )?;
+        cleanup.modules.push(general_module);
+
+        let (mma_module, mma_cache_hit, mma_is_cubin) = if let Some(prog) = mma_prog {
+            let (m, loaded) = nvrtc.load_module_with_cache_fallback(
+                rt,
+                prog,
+                SM120_MMA_KERNELS_SRC,
+                &arch_acc,
+                eff_cache,
+            )?;
+            cleanup.modules.push(m);
+            (Some(m), loaded.cache_hit, loaded.is_cubin)
         } else {
             (None, false, false)
         };
 
-        let mut mistral5_general_module: CuModule = std::ptr::null_mut();
-        if let Err(e) = cu_ok(unsafe {
-            (rt.api.cu_module_load_data)(
-                &mut mistral5_general_module,
-                m5_gen_prog.image.as_ptr() as *const c_void,
-            )
-        }) {
-            unsafe {
-                if let Some(m) = mma_module {
-                    let _ = (rt.api.cu_module_unload)(m);
-                }
-                let _ = (rt.api.cu_module_unload)(general_module);
-            }
-            return Err(e);
-        }
+        let (mistral5_general_module, m5_gen_prog) = nvrtc.load_module_with_cache_fallback(
+            rt,
+            m5_gen_prog,
+            MISTRAL5_GENERAL_KERNELS_SRC,
+            &arch_family,
+            eff_cache,
+        )?;
+        cleanup.modules.push(mistral5_general_module);
 
-        let (mistral5_mma_module, mistral5_mma_cache_hit) = if let Some(ref prog) = m5_mma_prog {
-            let mut m: CuModule = std::ptr::null_mut();
-            if let Err(e) = cu_ok(unsafe {
-                (rt.api.cu_module_load_data)(&mut m, prog.image.as_ptr() as *const c_void)
-            }) {
-                unsafe {
-                    let _ = (rt.api.cu_module_unload)(mistral5_general_module);
-                    if let Some(m) = mma_module {
-                        let _ = (rt.api.cu_module_unload)(m);
-                    }
-                    let _ = (rt.api.cu_module_unload)(general_module);
-                }
-                return Err(e);
-            }
-            (Some(m), prog.cache_hit)
+        let (mistral5_mma_module, mistral5_mma_cache_hit) = if let Some(prog) = m5_mma_prog {
+            let (m, loaded) = nvrtc.load_module_with_cache_fallback(
+                rt,
+                prog,
+                MISTRAL5_MMA_KERNELS_SRC,
+                &arch_acc,
+                eff_cache,
+            )?;
+            cleanup.modules.push(m);
+            (Some(m), loaded.cache_hit)
         } else {
             (None, false)
         };
 
-        let (sm120_prefill_module, sm120_prefill_cache_hit) = if let Some(ref prog) = sm120_pf_prog
+        let (sm120_prefill_module, sm120_prefill_cache_hit) = if let Some(prog) = sm120_pf_prog {
+            let (m, loaded) = nvrtc.load_module_with_cache_fallback(
+                rt,
+                prog,
+                SM120_PREFILL_KERNELS_SRC,
+                &arch_acc,
+                eff_cache,
+            )?;
+            cleanup.modules.push(m);
+            (Some(m), loaded.cache_hit)
+        } else {
+            (None, false)
+        };
+
+        let (sm120_nvfp4_module, sm120_nvfp4_cache_hit) = if let Some(prog) = sm120_nvfp4_prog {
+            let (m, loaded) = nvrtc.load_module_with_cache_fallback(
+                rt,
+                prog,
+                SM120_NVFP4_KERNELS_SRC,
+                &arch_acc,
+                eff_cache,
+            )?;
+            cleanup.modules.push(m);
+            (Some(m), loaded.cache_hit)
+        } else {
+            (None, false)
+        };
+
+        let (sm120_farkv_module, sm120_farkv_cache_hit) = if let Some(prog) = sm120_farkv_prog {
+            let (m, loaded) = nvrtc.load_module_with_cache_fallback(
+                rt,
+                prog,
+                SM120_FARKV_KERNELS_SRC,
+                &arch_acc,
+                eff_cache,
+            )?;
+            cleanup.modules.push(m);
+            (Some(m), loaded.cache_hit)
+        } else {
+            (None, false)
+        };
+
+        let (sm120_dflash2_module, sm120_dflash2_cache_hit) = if let Some(prog) = sm120_dflash2_prog
         {
-            let mut m: CuModule = std::ptr::null_mut();
-            if let Err(e) = cu_ok(unsafe {
-                (rt.api.cu_module_load_data)(&mut m, prog.image.as_ptr() as *const c_void)
-            }) {
-                unsafe {
-                    if let Some(mm) = mistral5_mma_module {
-                        let _ = (rt.api.cu_module_unload)(mm);
-                    }
-                    let _ = (rt.api.cu_module_unload)(mistral5_general_module);
-                    if let Some(mm) = mma_module {
-                        let _ = (rt.api.cu_module_unload)(mm);
-                    }
-                    let _ = (rt.api.cu_module_unload)(general_module);
-                }
-                return Err(e);
-            }
-            (Some(m), prog.cache_hit)
+            let (m, loaded) = nvrtc.load_module_with_cache_fallback(
+                rt,
+                prog,
+                SM120_DFLASH2_KERNELS_SRC,
+                &arch_acc,
+                eff_cache,
+            )?;
+            cleanup.modules.push(m);
+            (Some(m), loaded.cache_hit)
         } else {
             (None, false)
         };
 
-        let (sm120_nvfp4_module, sm120_nvfp4_cache_hit) = if let Some(ref prog) = sm120_nvfp4_prog {
-            let mut m: CuModule = std::ptr::null_mut();
-            if let Err(e) = cu_ok(unsafe {
-                (rt.api.cu_module_load_data)(&mut m, prog.image.as_ptr() as *const c_void)
-            }) {
-                unsafe {
-                    if let Some(mm) = sm120_prefill_module {
-                        let _ = (rt.api.cu_module_unload)(mm);
-                    }
-                    if let Some(mm) = mistral5_mma_module {
-                        let _ = (rt.api.cu_module_unload)(mm);
-                    }
-                    let _ = (rt.api.cu_module_unload)(mistral5_general_module);
-                    if let Some(mm) = mma_module {
-                        let _ = (rt.api.cu_module_unload)(mm);
-                    }
-                    let _ = (rt.api.cu_module_unload)(general_module);
-                }
-                return Err(e);
-            }
-            (Some(m), prog.cache_hit)
+        let (sm120_qwen4_module, sm120_qwen4_cache_hit) = if let Some(prog) = sm120_qwen4_prog {
+            let (m, loaded) = nvrtc.load_module_with_cache_fallback(
+                rt,
+                prog,
+                SM120_QWEN4_STQ_KERNELS_SRC,
+                &arch_acc,
+                eff_cache,
+            )?;
+            cleanup.modules.push(m);
+            (Some(m), loaded.cache_hit)
         } else {
             (None, false)
         };
-
-        let (sm120_farkv_module, sm120_farkv_cache_hit) = if let Some(ref prog) = sm120_farkv_prog {
-            let mut m: CuModule = std::ptr::null_mut();
-            if let Err(e) = cu_ok(unsafe {
-                (rt.api.cu_module_load_data)(&mut m, prog.image.as_ptr() as *const c_void)
-            }) {
-                unsafe {
-                    if let Some(mm) = sm120_nvfp4_module {
-                        let _ = (rt.api.cu_module_unload)(mm);
-                    }
-                    if let Some(mm) = sm120_prefill_module {
-                        let _ = (rt.api.cu_module_unload)(mm);
-                    }
-                    if let Some(mm) = mistral5_mma_module {
-                        let _ = (rt.api.cu_module_unload)(mm);
-                    }
-                    let _ = (rt.api.cu_module_unload)(mistral5_general_module);
-                    if let Some(mm) = mma_module {
-                        let _ = (rt.api.cu_module_unload)(mm);
-                    }
-                    let _ = (rt.api.cu_module_unload)(general_module);
-                }
-                return Err(e);
-            }
-            (Some(m), prog.cache_hit)
-        } else {
-            (None, false)
-        };
-
-        let (sm120_dflash2_module, sm120_dflash2_cache_hit) =
-            if let Some(ref prog) = sm120_dflash2_prog {
-                let mut m: CuModule = std::ptr::null_mut();
-                if let Err(e) = cu_ok(unsafe {
-                    (rt.api.cu_module_load_data)(&mut m, prog.image.as_ptr() as *const c_void)
-                }) {
-                    unsafe {
-                        if let Some(mm) = sm120_farkv_module {
-                            let _ = (rt.api.cu_module_unload)(mm);
-                        }
-                        if let Some(mm) = sm120_nvfp4_module {
-                            let _ = (rt.api.cu_module_unload)(mm);
-                        }
-                        if let Some(mm) = sm120_prefill_module {
-                            let _ = (rt.api.cu_module_unload)(mm);
-                        }
-                        if let Some(mm) = mistral5_mma_module {
-                            let _ = (rt.api.cu_module_unload)(mm);
-                        }
-                        let _ = (rt.api.cu_module_unload)(mistral5_general_module);
-                        if let Some(mm) = mma_module {
-                            let _ = (rt.api.cu_module_unload)(mm);
-                        }
-                        let _ = (rt.api.cu_module_unload)(general_module);
-                    }
-                    return Err(e);
-                }
-                (Some(m), prog.cache_hit)
-            } else {
-                (None, false)
-            };
-
-        let (sm120_qwen4_module, sm120_qwen4_cache_hit) = if let Some(ref prog) = sm120_qwen4_prog {
-            let mut m: CuModule = std::ptr::null_mut();
-            if let Err(e) = cu_ok(unsafe {
-                (rt.api.cu_module_load_data)(&mut m, prog.image.as_ptr() as *const c_void)
-            }) {
-                unsafe {
-                    if let Some(mm) = sm120_dflash2_module {
-                        let _ = (rt.api.cu_module_unload)(mm);
-                    }
-                    if let Some(mm) = sm120_farkv_module {
-                        let _ = (rt.api.cu_module_unload)(mm);
-                    }
-                    if let Some(mm) = sm120_nvfp4_module {
-                        let _ = (rt.api.cu_module_unload)(mm);
-                    }
-                    if let Some(mm) = sm120_prefill_module {
-                        let _ = (rt.api.cu_module_unload)(mm);
-                    }
-                    if let Some(mm) = mistral5_mma_module {
-                        let _ = (rt.api.cu_module_unload)(mm);
-                    }
-                    let _ = (rt.api.cu_module_unload)(mistral5_general_module);
-                    if let Some(mm) = mma_module {
-                        let _ = (rt.api.cu_module_unload)(mm);
-                    }
-                    let _ = (rt.api.cu_module_unload)(general_module);
-                }
-                return Err(e);
-            }
-            (Some(m), prog.cache_hit)
-        } else {
-            (None, false)
-        };
+        cleanup.armed = false;
 
         let result = (|| -> Result<Self, CudaError> {
             let rmsnorm_f32 = load_module_fn(rt, general_module, "rmsnorm_f32")?;
@@ -11277,6 +11221,7 @@ impl<'a> KernelLibrary<'a> {
 
 impl Drop for KernelLibrary<'_> {
     fn drop(&mut self) {
+        let _ = self.rt.bind_current_thread();
         unsafe {
             if let Some(m) = self.sm120_qwen4_module {
                 let _ = (self.rt.api.cu_module_unload)(m);

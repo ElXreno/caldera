@@ -3,7 +3,7 @@ use crate::common::adapters::{RuntimeAdapterSlots, compute_adapter_identity_hash
 use crate::common::{TENSOR_ALIGN, align_up};
 use crate::qwen4::cpu_ref::Qwen4Config;
 use caldera_cuda::{
-    CuDevicePtr, CudaRuntime, HYBRID_ATTN_PASS_SINGLE, HostMmapBuffer, HybridKvFormat,
+    CuDevicePtr, CuEvent, CudaRuntime, HYBRID_ATTN_PASS_SINGLE, HostMmapBuffer, HybridKvFormat,
     PinnedHostMmap, hybrid_decode_attn_scratch_bytes, hybrid_kv_cell_bytes, hybrid_swa_ring_cells,
     qwen4_hc_read_scratch_bytes, qwen4_i8_quant_scratch_bytes, qwen4_stq_moe_decode_scratch_bytes,
     qwen4_stq_moe_prefill_scratch_bytes,
@@ -165,6 +165,7 @@ pub struct Qwen4QsaSlotKv<'a> {
     pub k_vram: CuDevicePtr,
     pub v_vram: CuDevicePtr,
     pub idx_pooled_vram: CuDevicePtr,
+    pub idx_pooled_bytes: usize,
     pub vram_cap_cells: usize,
     pub host_k: Option<PinnedHostMmap<'a>>,
     pub host_v: Option<PinnedHostMmap<'a>>,
@@ -175,6 +176,9 @@ pub struct Qwen4QsaSlotKv<'a> {
 pub struct Qwen4SeqSlot<'a> {
     pub seq_len: usize,
     pub rope_delta: i32,
+    pub mrope_pos3_dev: CuDevicePtr,
+    pub mrope_cap_cells: usize,
+    pub mrope_filled_cells: usize,
     pub host_prev_tokens: [i32; 2],
     pub r_streams: CuDevicePtr,
     pub recurrent_blob: CuDevicePtr,
@@ -195,6 +199,45 @@ pub struct Qwen4SeqSlot<'a> {
     pub graph_generation: u64,
 }
 
+impl Qwen4SeqSlot<'_> {
+    fn free_vram(&mut self, rt: &CudaRuntime) {
+        for qkv in &mut self.qsa_kv {
+            if qkv.k_vram != 0 {
+                let _ = rt.free_bytes(qkv.k_vram);
+                qkv.k_vram = 0;
+            }
+            if qkv.v_vram != 0 {
+                let _ = rt.free_bytes(qkv.v_vram);
+                qkv.v_vram = 0;
+            }
+            if qkv.idx_pooled_vram != 0 {
+                let _ = rt.free_bytes(qkv.idx_pooled_vram);
+                qkv.idx_pooled_vram = 0;
+            }
+        }
+        if self.dflash2_ring_blob != 0 {
+            let _ = rt.free_bytes(self.dflash2_ring_blob);
+            self.dflash2_ring_blob = 0;
+        }
+        if self.mrope_pos3_dev != 0 {
+            let _ = rt.free_bytes(self.mrope_pos3_dev);
+            self.mrope_pos3_dev = 0;
+        }
+        if self.recurrent_blob != 0 {
+            let _ = rt.free_bytes(self.recurrent_blob);
+            self.recurrent_blob = 0;
+        }
+        if self.recurrent_snap_blob != 0 {
+            let _ = rt.free_bytes(self.recurrent_snap_blob);
+            self.recurrent_snap_blob = 0;
+        }
+        if self.r_streams != 0 {
+            let _ = rt.free_bytes(self.r_streams);
+            self.r_streams = 0;
+        }
+    }
+}
+
 pub struct Qwen4Scratch<'a> {
     pub base: CuDevicePtr,
     pub total_bytes: usize,
@@ -206,6 +249,7 @@ pub struct Qwen4Scratch<'a> {
     pub mrope_pos3_dev: CuDevicePtr,
     pub out_token_ids_dev: CuDevicePtr,
     pub out_token_vals_dev: CuDevicePtr,
+    pub lp_greedy_dev: CuDevicePtr,
     pub logits_dev: CuDevicePtr,
     pub dflash2_taps_dev: CuDevicePtr,
     pub dflash2_draft_ids_dev: CuDevicePtr,
@@ -249,6 +293,7 @@ pub struct Qwen4Scratch<'a> {
     pub pinned_host_io: CuDevicePtr,
     pub pinned_host_ptr: *mut u8,
     pub pinned_host_bytes: usize,
+    pub pinned_logits_buf: PinnedHostMmap<'a>,
 }
 
 unsafe impl Send for Qwen4Scratch<'_> {}
@@ -438,7 +483,26 @@ fn stream_spans_to_vram(
         PinnedHostMmap::alloc_and_register(rt, stage_bytes, 2 * stage_bytes)?,
         PinnedHostMmap::alloc_and_register(rt, stage_bytes, stage_bytes)?,
     ];
-    let evs = [rt.create_blocking_event()?, rt.create_blocking_event()?];
+    struct CopyEventGuard<'a> {
+        rt: &'a CudaRuntime,
+        evs: [Option<CuEvent>; 2],
+    }
+    impl Drop for CopyEventGuard<'_> {
+        fn drop(&mut self) {
+            for ev in self.evs.iter_mut() {
+                if let Some(e) = ev.take() {
+                    let _ = self.rt.destroy_event(e);
+                }
+            }
+        }
+    }
+    let mut ev_guard = CopyEventGuard {
+        rt,
+        evs: [None, None],
+    };
+    ev_guard.evs[0] = Some(rt.create_blocking_event()?);
+    ev_guard.evs[1] = Some(rt.create_blocking_event()?);
+    let evs = [ev_guard.evs[0].unwrap(), ev_guard.evs[1].unwrap()];
     let mut busy = [false, false];
 
     let res = (|| -> Result<(), ModelError> {
@@ -488,10 +552,79 @@ fn stream_spans_to_vram(
         Ok(())
     })();
 
-    let _ = rt.destroy_event(evs[0]);
-    let _ = rt.destroy_event(evs[1]);
+    if res.is_err() {
+        let _ = rt.blocking_sync_copy();
+    }
+    drop(ev_guard);
     res?;
     Ok(total_bytes as u64)
+}
+
+pub(crate) fn validate_qwen4_abl4(
+    cfg: &Qwen4Config,
+    abl4: Option<&Abl4File>,
+) -> Result<(), ModelError> {
+    if let Some(abl) = abl4 {
+        if abl.header.max_rank > 64 {
+            return Err(ModelError::InvalidConfig(format!(
+                "Qwen4 ABL4 max_rank={} exceeds kernel limit 64",
+                abl.header.max_rank
+            )));
+        }
+        if abl.header.hidden_size != cfg.hidden_size {
+            return Err(ModelError::InvalidConfig(format!(
+                "Qwen4 ABL4 hidden_size={} does not match model hidden_size={}",
+                abl.header.hidden_size, cfg.hidden_size
+            )));
+        }
+        if abl.header.num_layers != cfg.num_layers {
+            return Err(ModelError::InvalidConfig(format!(
+                "Qwen4 ABL4 num_layers={} does not match model num_layers={}",
+                abl.header.num_layers, cfg.num_layers
+            )));
+        }
+    }
+    Ok(())
+}
+
+struct VramPtrVecGuard<'a> {
+    rt: &'a CudaRuntime,
+    ptrs: Vec<CuDevicePtr>,
+    armed: bool,
+}
+
+impl<'a> VramPtrVecGuard<'a> {
+    fn new(rt: &'a CudaRuntime) -> Self {
+        Self {
+            rt,
+            ptrs: Vec::new(),
+            armed: true,
+        }
+    }
+
+    fn push(&mut self, ptr: CuDevicePtr) {
+        if ptr != 0 {
+            self.ptrs.push(ptr);
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for VramPtrVecGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed && !self.ptrs.is_empty() {
+            let _ = self.rt.blocking_sync_compute();
+            let _ = self.rt.blocking_sync_copy();
+            for &ptr in self.ptrs.iter().rev() {
+                if ptr != 0 {
+                    let _ = self.rt.free_bytes(ptr);
+                }
+            }
+        }
+    }
 }
 
 #[allow(clippy::type_complexity)]
@@ -1299,18 +1432,19 @@ pub fn load_qwen4_storage<'a>(
         None
     };
 
+    if let Some((ref abl, _)) = opts.abl4 {
+        validate_qwen4_abl4(cfg, Some(abl))?;
+    }
+
+    let mut vram_guard = VramPtrVecGuard::new(rt);
     let weights_vram_bytes = align_up(w_cursor, 4096);
     let weights_vram = rt.alloc_bytes(weights_vram_bytes)?;
+    vram_guard.push(weights_vram);
 
     let experts_vram_bytes = usize::try_from(exp_sec.bytes)
         .map_err(|_| ModelError::InvalidConfig("experts section overflow".into()))?;
-    let experts_vram = match rt.alloc_bytes(experts_vram_bytes) {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = rt.free_bytes(weights_vram);
-            return Err(ModelError::Cuda(e));
-        }
-    };
+    let experts_vram = rt.alloc_bytes(experts_vram_bytes)?;
+    vram_guard.push(experts_vram);
 
     let mut all_vram_spans: Vec<VramCopySpan> = w_spans
         .into_iter()
@@ -1328,46 +1462,39 @@ pub fn load_qwen4_storage<'a>(
         len: experts_vram_bytes,
     });
 
-    if let Err(e) = (|| -> Result<(), ModelError> {
-        total_disk_bytes += stream_spans_to_vram(rt, &mut ring, &part_files, all_vram_spans)?;
-        if let Some((m_off, hv_off, ho_off)) = ple_consts_offs {
-            let mut mb = Vec::with_capacity(24);
-            for &m in &cfg.ple_multipliers {
-                mb.extend_from_slice(&m.to_le_bytes());
-            }
-            let mut hvb = Vec::with_capacity(cfg.ple_head_vocab_sizes.len() * 8);
-            for &v in &cfg.ple_head_vocab_sizes {
-                hvb.extend_from_slice(&v.to_le_bytes());
-            }
-            let mut hob = Vec::with_capacity(cfg.ple_head_offsets.len() * 8);
-            for &o in &cfg.ple_head_offsets {
-                hob.extend_from_slice(&o.to_le_bytes());
-            }
-            rt.copy_htod_async(weights_vram + m_off as u64, &mb, rt.compute_stream)?;
-            rt.copy_htod_async(weights_vram + hv_off as u64, &hvb, rt.compute_stream)?;
-            rt.copy_htod_async(weights_vram + ho_off as u64, &hob, rt.compute_stream)?;
+    total_disk_bytes += stream_spans_to_vram(rt, &mut ring, &part_files, all_vram_spans)?;
+    if let Some((m_off, hv_off, ho_off)) = ple_consts_offs {
+        let mut mb = Vec::with_capacity(24);
+        for &m in &cfg.ple_multipliers {
+            mb.extend_from_slice(&m.to_le_bytes());
         }
-        if let Some((_, df_part, ref widen_jobs)) = df_plan {
-            let df_file = &part_files[&df_part];
-            for &(f_off, src_len, dst_rel) in widen_jobs {
-                let raw_buf = stream_file_span_to_host_mmap(&mut ring, df_file, f_off, src_len, 0)?;
-                let raw = unsafe { std::slice::from_raw_parts(raw_buf.as_ptr(), src_len) };
-                let mut f32_bytes = Vec::with_capacity(src_len * 2);
-                for c in raw.as_chunks::<2>().0 {
-                    let v = caldera_cpu::bf16_to_f32(u16::from_le_bytes(*c));
-                    f32_bytes.extend_from_slice(&v.to_le_bytes());
-                }
-                rt.copy_htod_async(weights_vram + dst_rel as u64, &f32_bytes, rt.compute_stream)?;
-                total_disk_bytes += src_len as u64;
-            }
+        let mut hvb = Vec::with_capacity(cfg.ple_head_vocab_sizes.len() * 8);
+        for &v in &cfg.ple_head_vocab_sizes {
+            hvb.extend_from_slice(&v.to_le_bytes());
         }
-        rt.blocking_sync_compute()?;
-        Ok(())
-    })() {
-        let _ = rt.free_bytes(experts_vram);
-        let _ = rt.free_bytes(weights_vram);
-        return Err(e);
+        let mut hob = Vec::with_capacity(cfg.ple_head_offsets.len() * 8);
+        for &o in &cfg.ple_head_offsets {
+            hob.extend_from_slice(&o.to_le_bytes());
+        }
+        rt.copy_htod_async(weights_vram + m_off as u64, &mb, rt.compute_stream)?;
+        rt.copy_htod_async(weights_vram + hv_off as u64, &hvb, rt.compute_stream)?;
+        rt.copy_htod_async(weights_vram + ho_off as u64, &hob, rt.compute_stream)?;
     }
+    if let Some((_, df_part, ref widen_jobs)) = df_plan {
+        let df_file = &part_files[&df_part];
+        for &(f_off, src_len, dst_rel) in widen_jobs {
+            let raw_buf = stream_file_span_to_host_mmap(&mut ring, df_file, f_off, src_len, 0)?;
+            let raw = unsafe { std::slice::from_raw_parts(raw_buf.as_ptr(), src_len) };
+            let mut f32_bytes = Vec::with_capacity(src_len * 2);
+            for c in raw.as_chunks::<2>().0 {
+                let v = caldera_cpu::bf16_to_f32(u16::from_le_bytes(*c));
+                f32_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            rt.copy_htod_async(weights_vram + dst_rel as u64, &f32_bytes, rt.compute_stream)?;
+            total_disk_bytes += src_len as u64;
+        }
+    }
+    rt.blocking_sync_compute()?;
 
     let resolve_hc = |t: (usize, usize, usize, usize, usize, Option<usize>)| -> Qwen4HcPtr {
         Qwen4HcPtr {
@@ -1489,26 +1616,57 @@ pub fn load_qwen4_storage<'a>(
             .collect(),
     });
 
-    let mut adapters = RuntimeAdapterSlots::alloc(rt, cfg.num_layers, 1 << 20)?;
-    let adapter_hash = if let Some((ref abl, sc)) = opts.abl4 {
-        adapters.swap_abl4(rt, cfg.hidden_size, Some(abl), sc)?;
-        compute_adapter_identity_hash(Some(abl), sc, None, 1.0).0
-    } else {
-        adapters.swap_abl4(rt, cfg.hidden_size, None, 1.0)?;
-        compute_adapter_identity_hash(None, 1.0, None, 1.0).0
-    };
+    let mut adapters = RuntimeAdapterSlots::alloc_abl4_only(rt, 1 << 20)?;
+    let tail_res = (|| -> Result<([u8; 32], [Qwen4SeqSlot<'a>; QWEN4_MAX_SLOTS], Qwen4Scratch<'a>, usize), ModelError> {
+        let adapter_hash = if let Some((ref abl, sc)) = opts.abl4 {
+            adapters.swap_abl4(rt, cfg.hidden_size, Some(abl), sc)?;
+            compute_adapter_identity_hash(Some(abl), sc, None, 1.0).0
+        } else {
+            adapters.swap_abl4(rt, cfg.hidden_size, None, 1.0)?;
+            compute_adapter_identity_hash(None, 1.0, None, 1.0).0
+        };
 
-    let mut seq_states_bytes = 0usize;
-    let init_kv_cap = cfg
-        .context_length
-        .min(opts.max_context_len)
-        .clamp(256, QWEN4_INITIAL_KV_CAP);
-    let slots = [
-        alloc_seq_slot(rt, cfg, init_kv_cap, &mut seq_states_bytes)?,
-        alloc_seq_slot(rt, cfg, init_kv_cap, &mut seq_states_bytes)?,
-    ];
-    let scratch = alloc_qwen4_scratch(rt, cfg)?;
-    rt.blocking_sync_compute()?;
+        let mut seq_states_bytes = 0usize;
+        let init_kv_cap = cfg
+            .context_length
+            .min(opts.max_context_len)
+            .clamp(256, QWEN4_INITIAL_KV_CAP);
+        let mut slot0 = alloc_seq_slot(rt, cfg, init_kv_cap, &mut seq_states_bytes)?;
+        let mut slot1 = match alloc_seq_slot(rt, cfg, init_kv_cap, &mut seq_states_bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = rt.blocking_sync_compute();
+                slot0.free_vram(rt);
+                return Err(e);
+            }
+        };
+        let scratch = match alloc_qwen4_scratch(rt, cfg) {
+            Ok(sc) => sc,
+            Err(e) => {
+                let _ = rt.blocking_sync_compute();
+                slot1.free_vram(rt);
+                slot0.free_vram(rt);
+                return Err(e);
+            }
+        };
+        if let Err(e) = rt.blocking_sync_compute() {
+            let _ = rt.free_bytes(scratch.base);
+            slot1.free_vram(rt);
+            slot0.free_vram(rt);
+            return Err(ModelError::Cuda(e));
+        }
+        Ok((adapter_hash, [slot0, slot1], scratch, seq_states_bytes))
+    })();
+    let (adapter_hash, slots, scratch, seq_states_bytes) = match tail_res {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = rt.blocking_sync_compute();
+            adapters.free(rt);
+            return Err(e);
+        }
+    };
+    host_pinned_bytes += scratch.pinned_host_bytes + scratch.pinned_logits_buf.len();
+    vram_guard.disarm();
 
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let load_gb_s = if load_ms > 0.0 {
@@ -1555,11 +1713,18 @@ fn alloc_seq_slot<'a>(
     init_kv_cap: usize,
     total_bytes_acc: &mut usize,
 ) -> Result<Qwen4SeqSlot<'a>, ModelError> {
+    let mut guard = VramPtrVecGuard::new(rt);
     let hc_dim = cfg.hc_dim();
     let r_bytes = align_up(QWEN4_MAX_DECODE_TOKENS * hc_dim * 4, TENSOR_ALIGN);
     let r_streams = rt.alloc_bytes(r_bytes)?;
+    guard.push(r_streams);
     rt.memset_async(r_streams, 0, r_bytes, rt.compute_stream)?;
-    *total_bytes_acc += r_bytes;
+
+    let mrope_cap_cells = init_kv_cap.clamp(256, 4096);
+    let mrope_bytes = align_up(16 + mrope_cap_cells * 3 * 4, TENSOR_ALIGN);
+    let mrope_pos3_dev = rt.alloc_bytes(mrope_bytes)?;
+    guard.push(mrope_pos3_dev);
+    rt.memset_async(mrope_pos3_dev, 0, mrope_bytes, rt.compute_stream)?;
 
     let mut rec_cur = 0usize;
     let ple_prev_off = rec_cur;
@@ -1594,7 +1759,9 @@ fn alloc_seq_slot<'a>(
     }
     let recurrent_bytes = align_up(rec_cur, 4096);
     let recurrent_blob = rt.alloc_bytes(recurrent_bytes)?;
+    guard.push(recurrent_blob);
     let recurrent_snap_blob = rt.alloc_bytes(recurrent_bytes)?;
+    guard.push(recurrent_snap_blob);
     rt.memset_async(recurrent_blob, 0, recurrent_bytes, rt.compute_stream)?;
     rt.memset_async(recurrent_snap_blob, 0, recurrent_bytes, rt.compute_stream)?;
     let neg1 = [-1i32, -1i32];
@@ -1613,7 +1780,7 @@ fn alloc_seq_slot<'a>(
         &neg1_bytes,
         rt.compute_stream,
     )?;
-    *total_bytes_acc += 2 * recurrent_bytes;
+    let mut slot_bytes = r_bytes + mrope_bytes + 2 * recurrent_bytes;
 
     let kv_cell_bytes = hybrid_kv_cell_bytes(
         HybridKvFormat::Int8,
@@ -1625,14 +1792,18 @@ fn alloc_seq_slot<'a>(
         let kv_b = align_up(init_kv_cap * kv_cell_bytes, 4096);
         let pooled_b = align_up((init_kv_cap.div_ceil(4) + 2) * cfg.qsa_idx_dim * 4, 4096);
         let k_vram = rt.alloc_bytes(kv_b)?;
+        guard.push(k_vram);
         let v_vram = rt.alloc_bytes(kv_b)?;
+        guard.push(v_vram);
         let idx_pooled_vram = rt.alloc_bytes(pooled_b)?;
+        guard.push(idx_pooled_vram);
         rt.memset_async(idx_pooled_vram, 0, pooled_b, rt.compute_stream)?;
-        *total_bytes_acc += 2 * kv_b + pooled_b;
+        slot_bytes += 2 * kv_b + pooled_b;
         qsa_kv.push(Qwen4QsaSlotKv {
             k_vram,
             v_vram,
             idx_pooled_vram,
+            idx_pooled_bytes: pooled_b,
             vram_cap_cells: init_kv_cap,
             host_k: None,
             host_v: None,
@@ -1650,8 +1821,9 @@ fn alloc_seq_slot<'a>(
             );
             let tot = df.layers * 2 * one_ring;
             let blob = rt.alloc_bytes(tot)?;
+            guard.push(blob);
             rt.memset_async(blob, 0, tot, rt.compute_stream)?;
-            *total_bytes_acc += tot;
+            slot_bytes += tot;
             let mut ks = Vec::with_capacity(df.layers);
             let mut vs = Vec::with_capacity(df.layers);
             for dl in 0..df.layers {
@@ -1663,9 +1835,14 @@ fn alloc_seq_slot<'a>(
             (0, 0, Vec::new(), Vec::new())
         };
 
+    guard.disarm();
+    *total_bytes_acc += slot_bytes;
     Ok(Qwen4SeqSlot {
         seq_len: 0,
         rope_delta: 0,
+        mrope_pos3_dev,
+        mrope_cap_cells,
+        mrope_filled_cells: 0,
         host_prev_tokens: [-1, -1],
         r_streams,
         recurrent_blob,
@@ -1722,9 +1899,10 @@ fn alloc_qwen4_scratch<'a>(
     let token_ids_off = take(chunk * 4);
     let positions_off = take(max_dec * 4);
     let pos_meta_off = take(64 * 4);
-    let mrope_pos3_off = take(QWEN4_MAX_ELASTIC_KV_CAP.min(cfg.context_length.max(4096)) * 3 * 4);
+    let mrope_pos3_off = take(TENSOR_ALIGN);
     let out_tok_ids_off = take(max_dec * 4);
     let out_tok_vals_off = take(max_dec * 4);
+    let lp_greedy_off = take(max_dec * 4 * 4);
     let logits_off = take(max_dec * v * 4);
 
     let df_tap_cols = cfg
@@ -1761,7 +1939,8 @@ fn alloc_qwen4_scratch<'a>(
     let max_i8_k = h
         .max(cfg.gdn_inner_size())
         .max(cfg.qsa_q_heads * cfg.qsa_head_dim);
-    let i8_scratch_bytes = qwen4_i8_quant_scratch_bytes(chunk as u32, max_i8_k as u32);
+    let i8_scratch_bytes =
+        qwen4_i8_quant_scratch_bytes(chunk as u32, max_i8_k as u32).max(max_dec * 64 * 34 * 4);
     let i8_scr_off = take(i8_scratch_bytes);
 
     let gdn_in_rows = cfg.gdn_conv_channels() + cfg.gdn_inner_size();
@@ -1863,7 +2042,9 @@ fn alloc_qwen4_scratch<'a>(
     }
 
     let total_bytes = align_up(cur, 4096);
+    let mut base_guard = VramPtrVecGuard::new(rt);
     let base = rt.alloc_bytes(total_bytes)?;
+    base_guard.push(base);
     rt.memset_async(base, 0, total_bytes, rt.compute_stream)?;
 
     let pinned_host_bytes = 64 * 1024;
@@ -1873,6 +2054,9 @@ fn alloc_qwen4_scratch<'a>(
         std::ptr::write_bytes(pinned_host_ptr, 0, pinned_host_bytes);
     }
     let pinned_host_io = pinned_host_buf.dev_ptr().unwrap_or(0);
+    let pinned_logits_bytes = align_up((max_dec * v * 4).max(DIRECT_IO_ALIGN), DIRECT_IO_ALIGN);
+    let pinned_logits_buf = PinnedHostMmap::alloc_and_register(rt, pinned_logits_bytes, 0)?;
+    base_guard.disarm();
 
     let _ = HYBRID_ATTN_PASS_SINGLE;
     Ok(Qwen4Scratch {
@@ -1886,6 +2070,7 @@ fn alloc_qwen4_scratch<'a>(
         mrope_pos3_dev: base + mrope_pos3_off as u64,
         out_token_ids_dev: base + out_tok_ids_off as u64,
         out_token_vals_dev: base + out_tok_vals_off as u64,
+        lp_greedy_dev: base + lp_greedy_off as u64,
         logits_dev: base + logits_off as u64,
         dflash2_taps_dev: base + dflash2_taps_off as u64,
         dflash2_draft_ids_dev: base + dflash2_ids_off as u64,
@@ -1950,6 +2135,7 @@ fn alloc_qwen4_scratch<'a>(
         pinned_host_io,
         pinned_host_ptr,
         pinned_host_bytes,
+        pinned_logits_buf,
     })
 }
 
@@ -1958,11 +2144,16 @@ impl<'a> Qwen4LoadedStorage<'a> {
         let s = &mut self.slots[slot_idx];
         s.seq_len = 0;
         s.rope_delta = 0;
+        s.mrope_filled_cells = 0;
         s.host_prev_tokens = [-1, -1];
         s.dflash2_min_pos = 0;
         if s.qsa_graph_cap_cells > 4096 {
             s.qsa_graph_cap_cells = 0;
             s.graph_generation += 1;
+        }
+        if s.mrope_pos3_dev != 0 {
+            self.rt
+                .memset_async(s.mrope_pos3_dev, 0, 16, self.rt.compute_stream)?;
         }
         self.rt.memset_async(
             s.recurrent_blob,
@@ -1974,10 +2165,57 @@ impl<'a> Qwen4LoadedStorage<'a> {
         self.rt
             .copy_htod_async(s.ple_prev, &neg1_bytes, self.rt.compute_stream)?;
         for qkv in &s.qsa_kv {
-            let pb = (qkv.vram_cap_cells.div_ceil(4) + 2) * 128 * 4;
-            self.rt
-                .memset_async(qkv.idx_pooled_vram, 0, pb, self.rt.compute_stream)?;
+            self.rt.memset_async(
+                qkv.idx_pooled_vram,
+                0,
+                qkv.idx_pooled_bytes,
+                self.rt.compute_stream,
+            )?;
         }
+        Ok(())
+    }
+
+    pub fn ensure_slot_mrope_capacity(
+        &mut self,
+        slot_idx: usize,
+        needed_cells: usize,
+    ) -> Result<(), ModelError> {
+        let cur_cap = self.slots[slot_idx].mrope_cap_cells;
+        if needed_cells <= cur_cap {
+            return Ok(());
+        }
+        let target_cap = needed_cells
+            .next_power_of_two()
+            .clamp(4096, QWEN4_MAX_ELASTIC_KV_CAP);
+        let new_bytes = align_up(16 + target_cap * 3 * 4, TENSOR_ALIGN);
+        let old_bytes = align_up(16 + cur_cap * 3 * 4, TENSOR_ALIGN);
+        let new_ptr = self.rt.alloc_bytes(new_bytes)?;
+        let filled = self.slots[slot_idx].mrope_filled_cells.min(cur_cap);
+        let copy_bytes = 16 + filled * 3 * 4;
+        let old_ptr = self.slots[slot_idx].mrope_pos3_dev;
+        let res = (|| -> Result<(), ModelError> {
+            self.rt
+                .memset_async(new_ptr, 0, new_bytes, self.rt.compute_stream)?;
+            if old_ptr != 0 && copy_bytes > 0 {
+                self.rt
+                    .copy_dtod_async(new_ptr, old_ptr, copy_bytes, self.rt.compute_stream)?;
+            }
+            self.rt.blocking_sync_compute()?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            let _ = self.rt.blocking_sync_compute();
+            let _ = self.rt.free_bytes(new_ptr);
+            return Err(e);
+        }
+        if old_ptr != 0 {
+            let _ = self.rt.free_bytes(old_ptr);
+        }
+        self.slots[slot_idx].mrope_pos3_dev = new_ptr;
+        self.slots[slot_idx].mrope_cap_cells = target_cap;
+        self.slots[slot_idx].graph_generation += 1;
+        self.profile.seq_states_bytes =
+            self.profile.seq_states_bytes.saturating_sub(old_bytes) + new_bytes;
         Ok(())
     }
 
@@ -2026,137 +2264,219 @@ impl<'a> Qwen4LoadedStorage<'a> {
                 "requested context {needed_cells} exceeds elastic ceiling {QWEN4_MAX_ELASTIC_KV_CAP}"
             )));
         }
-        let cur_vram_cap = self.slots[slot_idx]
-            .qsa_kv
-            .first()
-            .map(|q| q.vram_cap_cells)
-            .unwrap_or(needed_cells);
-        if needed_cells <= cur_vram_cap {
+        let n_qsa = cfg.num_qsa_layers();
+        if n_qsa == 0 || self.slots[slot_idx].qsa_kv.is_empty() {
+            return Ok(());
+        }
+        let cur_host_cap = self.slots[slot_idx].qsa_kv[0].host_cap_cells;
+        let cur_vram_cap = self.slots[slot_idx].qsa_kv[0].vram_cap_cells;
+        let cur_active_cap = cur_host_cap.max(cur_vram_cap);
+        if needed_cells <= cur_active_cap {
             return Ok(());
         }
 
-        let target_vram = needed_cells
-            .next_power_of_two()
-            .clamp(QWEN4_INITIAL_KV_CAP, QWEN4_MAX_VRAM_KV_CAP);
-        if target_vram > cur_vram_cap {
-            let (free_vram, _) = self.rt.free_vram()?;
-            let extra_per_layer =
-                2 * (target_vram - cur_vram_cap) * self.slots[slot_idx].qsa_kv[0].kv_cell_bytes
-                    + (target_vram.div_ceil(4) - cur_vram_cap.div_ceil(4)) * cfg.qsa_idx_dim * 4;
-            let extra_total = extra_per_layer * cfg.num_qsa_layers();
-            if free_vram > extra_total + (1536 << 20) {
-                let seq_len = self.slots[slot_idx].seq_len;
-                for qkv in &mut self.slots[slot_idx].qsa_kv {
-                    let new_kv_b = align_up(target_vram * qkv.kv_cell_bytes, 4096);
-                    let new_pool_b =
-                        align_up((target_vram.div_ceil(4) + 2) * cfg.qsa_idx_dim * 4, 4096);
-                    let nk = self.rt.alloc_bytes(new_kv_b)?;
-                    let nv = self.rt.alloc_bytes(new_kv_b)?;
-                    let np = self.rt.alloc_bytes(new_pool_b)?;
-                    self.rt
-                        .memset_async(np, 0, new_pool_b, self.rt.compute_stream)?;
-                    if seq_len > 0 {
-                        let copy_kv = seq_len.min(qkv.vram_cap_cells) * qkv.kv_cell_bytes;
-                        let copy_p = (seq_len.div_ceil(4) + 1) * cfg.qsa_idx_dim * 4;
-                        self.rt
-                            .copy_dtod_async(nk, qkv.k_vram, copy_kv, self.rt.compute_stream)?;
-                        self.rt
-                            .copy_dtod_async(nv, qkv.v_vram, copy_kv, self.rt.compute_stream)?;
-                        self.rt.copy_dtod_async(
-                            np,
-                            qkv.idx_pooled_vram,
-                            copy_p,
-                            self.rt.compute_stream,
-                        )?;
-                    }
-                    self.rt.blocking_sync_compute()?;
-                    let _ = self.rt.free_bytes(qkv.k_vram);
-                    let _ = self.rt.free_bytes(qkv.v_vram);
-                    let _ = self.rt.free_bytes(qkv.idx_pooled_vram);
-                    qkv.k_vram = nk;
-                    qkv.v_vram = nv;
-                    qkv.idx_pooled_vram = np;
-                    qkv.vram_cap_cells = target_vram;
-                    self.profile.seq_states_bytes += extra_per_layer;
-                }
-                self.slots[slot_idx].graph_generation += 1;
-            }
-        }
-
-        let after_vram_cap = self.slots[slot_idx].qsa_kv[0].vram_cap_cells;
-        if needed_cells > after_vram_cap {
-            let cur_host_cap = self.slots[slot_idx].qsa_kv[0].host_cap_cells;
-            if needed_cells > cur_host_cap {
-                let target_host = needed_cells
-                    .next_power_of_two()
-                    .clamp(after_vram_cap * 2, QWEN4_MAX_ELASTIC_KV_CAP);
-                let seq_len = self.slots[slot_idx].seq_len;
-                for qkv in &mut self.slots[slot_idx].qsa_kv {
-                    let hb = align_up(target_host * qkv.kv_cell_bytes, 4096);
-                    let hk_buf = HostMmapBuffer::alloc(hb, hb)?;
-                    let hv_buf = HostMmapBuffer::alloc(hb, 0)?;
-                    let hk = PinnedHostMmap::register_existing_mapped(self.rt, hk_buf)?;
-                    let hv = PinnedHostMmap::register_existing_mapped(self.rt, hv_buf)?;
-                    let new_pool_b =
-                        align_up((target_host.div_ceil(4) + 2) * cfg.qsa_idx_dim * 4, 4096);
-                    let np = self.rt.alloc_bytes(new_pool_b)?;
-                    self.rt
-                        .memset_async(np, 0, new_pool_b, self.rt.compute_stream)?;
-                    if seq_len > 0 {
-                        let copy_p = (seq_len.div_ceil(4) + 1) * cfg.qsa_idx_dim * 4;
-                        self.rt.copy_dtod_async(
-                            np,
-                            qkv.idx_pooled_vram,
-                            copy_p,
-                            self.rt.compute_stream,
-                        )?;
-                        if let (Some(old_hk), Some(old_hv)) = (&qkv.host_k, &qkv.host_v) {
-                            let cb = seq_len.min(qkv.host_cap_cells) * qkv.kv_cell_bytes;
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(
-                                    old_hk.as_ptr(),
-                                    hk.dev_ptr().unwrap() as *mut u8,
-                                    0,
-                                );
+        if cur_host_cap == 0 && needed_cells <= QWEN4_MAX_VRAM_KV_CAP {
+            let target_vram = needed_cells
+                .next_power_of_two()
+                .clamp(QWEN4_INITIAL_KV_CAP, QWEN4_MAX_VRAM_KV_CAP);
+            if target_vram > cur_vram_cap {
+                let (free_vram, _) = self.rt.free_vram()?;
+                let kv_cell_bytes = self.slots[slot_idx].qsa_kv[0].kv_cell_bytes;
+                let old_kv_b = align_up(cur_vram_cap * kv_cell_bytes, 4096);
+                let new_kv_b = align_up(target_vram * kv_cell_bytes, 4096);
+                let old_pool_b = self.slots[slot_idx].qsa_kv[0].idx_pooled_bytes;
+                let new_pool_b =
+                    align_up((target_vram.div_ceil(4) + 2) * cfg.qsa_idx_dim * 4, 4096);
+                let alloc_total = (2 * new_kv_b + new_pool_b) * n_qsa;
+                if free_vram > alloc_total + (1536 << 20) {
+                    let seq_len = self.slots[slot_idx].seq_len;
+                    let mut staged: Vec<(CuDevicePtr, CuDevicePtr, CuDevicePtr)> =
+                        Vec::with_capacity(n_qsa);
+                    let res = (|| -> Result<(), ModelError> {
+                        for qkv in &self.slots[slot_idx].qsa_kv {
+                            let nk = self.rt.alloc_bytes(new_kv_b)?;
+                            let nv = match self.rt.alloc_bytes(new_kv_b) {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    let _ = self.rt.free_bytes(nk);
+                                    return Err(ModelError::Cuda(e));
+                                }
+                            };
+                            let np = match self.rt.alloc_bytes(new_pool_b) {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    let _ = self.rt.free_bytes(nv);
+                                    let _ = self.rt.free_bytes(nk);
+                                    return Err(ModelError::Cuda(e));
+                                }
+                            };
+                            staged.push((nk, nv, np));
+                            self.rt
+                                .memset_async(np, 0, new_pool_b, self.rt.compute_stream)?;
+                            if seq_len > 0 {
+                                let copy_kv = seq_len.min(qkv.vram_cap_cells) * qkv.kv_cell_bytes;
+                                let copy_p = ((seq_len.div_ceil(4) + 1) * cfg.qsa_idx_dim * 4)
+                                    .min(qkv.idx_pooled_bytes);
                                 self.rt.copy_dtod_async(
-                                    hk.dev_ptr().unwrap(),
-                                    old_hk.dev_ptr().unwrap(),
-                                    cb,
+                                    nk,
+                                    qkv.k_vram,
+                                    copy_kv,
                                     self.rt.compute_stream,
                                 )?;
                                 self.rt.copy_dtod_async(
-                                    hv.dev_ptr().unwrap(),
-                                    old_hv.dev_ptr().unwrap(),
-                                    cb,
+                                    nv,
+                                    qkv.v_vram,
+                                    copy_kv,
+                                    self.rt.compute_stream,
+                                )?;
+                                self.rt.copy_dtod_async(
+                                    np,
+                                    qkv.idx_pooled_vram,
+                                    copy_p,
                                     self.rt.compute_stream,
                                 )?;
                             }
-                        } else {
-                            let cb = seq_len.min(qkv.vram_cap_cells) * qkv.kv_cell_bytes;
-                            self.rt.copy_dtod_async(
-                                hk.dev_ptr().unwrap(),
-                                qkv.k_vram,
-                                cb,
-                                self.rt.compute_stream,
-                            )?;
-                            self.rt.copy_dtod_async(
-                                hv.dev_ptr().unwrap(),
-                                qkv.v_vram,
-                                cb,
-                                self.rt.compute_stream,
-                            )?;
                         }
+                        self.rt.blocking_sync_compute()?;
+                        Ok(())
+                    })();
+                    if let Err(e) = res {
+                        let _ = self.rt.blocking_sync_compute();
+                        for (nk, nv, np) in staged {
+                            let _ = self.rt.free_bytes(np);
+                            let _ = self.rt.free_bytes(nv);
+                            let _ = self.rt.free_bytes(nk);
+                        }
+                        return Err(e);
                     }
-                    self.rt.blocking_sync_compute()?;
-                    let _ = self.rt.free_bytes(qkv.idx_pooled_vram);
-                    qkv.idx_pooled_vram = np;
-                    qkv.host_k = Some(hk);
-                    qkv.host_v = Some(hv);
-                    qkv.host_cap_cells = target_host;
+                    for (qkv, (nk, nv, np)) in self.slots[slot_idx].qsa_kv.iter_mut().zip(staged) {
+                        if qkv.k_vram != 0 {
+                            let _ = self.rt.free_bytes(qkv.k_vram);
+                        }
+                        if qkv.v_vram != 0 {
+                            let _ = self.rt.free_bytes(qkv.v_vram);
+                        }
+                        let _ = self.rt.free_bytes(qkv.idx_pooled_vram);
+                        qkv.k_vram = nk;
+                        qkv.v_vram = nv;
+                        qkv.idx_pooled_vram = np;
+                        qkv.idx_pooled_bytes = new_pool_b;
+                        qkv.vram_cap_cells = target_vram;
+                        self.profile.seq_states_bytes = self
+                            .profile
+                            .seq_states_bytes
+                            .saturating_sub(2 * old_kv_b + old_pool_b)
+                            + 2 * new_kv_b
+                            + new_pool_b;
+                    }
+                    self.slots[slot_idx].graph_generation += 1;
+                    return Ok(());
                 }
-                self.slots[slot_idx].graph_generation += 1;
             }
         }
+
+        let target_host = needed_cells.next_power_of_two().clamp(
+            (cur_active_cap * 2).max(QWEN4_INITIAL_KV_CAP),
+            QWEN4_MAX_ELASTIC_KV_CAP,
+        );
+        let seq_len = self.slots[slot_idx].seq_len;
+        let new_pool_b = align_up((target_host.div_ceil(4) + 2) * cfg.qsa_idx_dim * 4, 4096);
+        let mut staged_host: Vec<(PinnedHostMmap<'a>, PinnedHostMmap<'a>, CuDevicePtr)> =
+            Vec::with_capacity(n_qsa);
+        let res = (|| -> Result<(), ModelError> {
+            for qkv in &self.slots[slot_idx].qsa_kv {
+                let hb = align_up(target_host * qkv.kv_cell_bytes, 4096);
+                let hk_buf = HostMmapBuffer::alloc(hb, hb)?;
+                let hv_buf = HostMmapBuffer::alloc(hb, 0)?;
+                let hk = PinnedHostMmap::register_existing_mapped(self.rt, hk_buf)?;
+                let hv = PinnedHostMmap::register_existing_mapped(self.rt, hv_buf)?;
+                let hk_dev = hk
+                    .dev_ptr()
+                    .ok_or_else(|| ModelError::InvalidConfig("host_k device map failed".into()))?;
+                let hv_dev = hv
+                    .dev_ptr()
+                    .ok_or_else(|| ModelError::InvalidConfig("host_v device map failed".into()))?;
+                let np = self.rt.alloc_bytes(new_pool_b)?;
+                staged_host.push((hk, hv, np));
+                self.rt
+                    .memset_async(np, 0, new_pool_b, self.rt.compute_stream)?;
+                if seq_len > 0 {
+                    let copy_p =
+                        ((seq_len.div_ceil(4) + 1) * cfg.qsa_idx_dim * 4).min(qkv.idx_pooled_bytes);
+                    self.rt.copy_dtod_async(
+                        np,
+                        qkv.idx_pooled_vram,
+                        copy_p,
+                        self.rt.compute_stream,
+                    )?;
+                    if let (Some(old_hk), Some(old_hv)) = (&qkv.host_k, &qkv.host_v) {
+                        let cb = seq_len.min(qkv.host_cap_cells) * qkv.kv_cell_bytes;
+                        let old_hk_dev = old_hk.dev_ptr().ok_or_else(|| {
+                            ModelError::InvalidConfig("old host_k device map missing".into())
+                        })?;
+                        let old_hv_dev = old_hv.dev_ptr().ok_or_else(|| {
+                            ModelError::InvalidConfig("old host_v device map missing".into())
+                        })?;
+                        self.rt
+                            .copy_dtod_async(hk_dev, old_hk_dev, cb, self.rt.compute_stream)?;
+                        self.rt
+                            .copy_dtod_async(hv_dev, old_hv_dev, cb, self.rt.compute_stream)?;
+                    } else if qkv.k_vram != 0 && qkv.v_vram != 0 {
+                        let cb = seq_len.min(qkv.vram_cap_cells) * qkv.kv_cell_bytes;
+                        self.rt
+                            .copy_dtod_async(hk_dev, qkv.k_vram, cb, self.rt.compute_stream)?;
+                        self.rt
+                            .copy_dtod_async(hv_dev, qkv.v_vram, cb, self.rt.compute_stream)?;
+                    }
+                }
+            }
+            self.rt.blocking_sync_compute()?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            let _ = self.rt.blocking_sync_compute();
+            for (_, _, np) in &staged_host {
+                let _ = self.rt.free_bytes(*np);
+            }
+            drop(staged_host);
+            return Err(e);
+        }
+        for (qkv, (hk, hv, np)) in self.slots[slot_idx].qsa_kv.iter_mut().zip(staged_host) {
+            if qkv.k_vram != 0 {
+                let old_kv_b = align_up(qkv.vram_cap_cells * qkv.kv_cell_bytes, 4096);
+                let _ = self.rt.free_bytes(qkv.k_vram);
+                qkv.k_vram = 0;
+                self.profile.seq_states_bytes =
+                    self.profile.seq_states_bytes.saturating_sub(old_kv_b);
+            }
+            if qkv.v_vram != 0 {
+                let old_kv_b = align_up(qkv.vram_cap_cells * qkv.kv_cell_bytes, 4096);
+                let _ = self.rt.free_bytes(qkv.v_vram);
+                qkv.v_vram = 0;
+                self.profile.seq_states_bytes =
+                    self.profile.seq_states_bytes.saturating_sub(old_kv_b);
+            }
+            qkv.vram_cap_cells = 0;
+            if let (Some(old_hk), Some(old_hv)) = (&qkv.host_k, &qkv.host_v) {
+                self.profile.host_pinned_bytes = self
+                    .profile
+                    .host_pinned_bytes
+                    .saturating_sub(old_hk.len() + old_hv.len());
+            }
+            self.profile.host_pinned_bytes += hk.len() + hv.len();
+            let _ = self.rt.free_bytes(qkv.idx_pooled_vram);
+            self.profile.seq_states_bytes = self
+                .profile
+                .seq_states_bytes
+                .saturating_sub(qkv.idx_pooled_bytes)
+                + new_pool_b;
+            qkv.idx_pooled_vram = np;
+            qkv.idx_pooled_bytes = new_pool_b;
+            qkv.host_k = Some(hk);
+            qkv.host_v = Some(hv);
+            qkv.host_cap_cells = target_host;
+        }
+        self.slots[slot_idx].graph_generation += 1;
         Ok(())
     }
 
@@ -2178,23 +2498,20 @@ impl Drop for Qwen4LoadedStorage<'_> {
     fn drop(&mut self) {
         let _ = self.rt.bind_current_thread();
         let _ = self.rt.blocking_sync_compute();
+        let _ = self.rt.blocking_sync_copy();
         for s in &mut self.slots {
-            for qkv in &mut s.qsa_kv {
-                let _ = self.rt.free_bytes(qkv.k_vram);
-                let _ = self.rt.free_bytes(qkv.v_vram);
-                let _ = self.rt.free_bytes(qkv.idx_pooled_vram);
-            }
-            if s.dflash2_ring_blob != 0 {
-                let _ = self.rt.free_bytes(s.dflash2_ring_blob);
-            }
-            let _ = self.rt.free_bytes(s.recurrent_blob);
-            let _ = self.rt.free_bytes(s.recurrent_snap_blob);
-            let _ = self.rt.free_bytes(s.r_streams);
+            s.free_vram(self.rt);
         }
         self.scratch.pinned_host_ptr = std::ptr::null_mut();
-        let _ = self.rt.free_bytes(self.scratch.base);
+        if self.scratch.base != 0 {
+            let _ = self.rt.free_bytes(self.scratch.base);
+        }
         self.adapters.free(self.rt);
-        let _ = self.rt.free_bytes(self.experts_vram);
-        let _ = self.rt.free_bytes(self.weights_vram);
+        if self.experts_vram != 0 {
+            let _ = self.rt.free_bytes(self.experts_vram);
+        }
+        if self.weights_vram != 0 {
+            let _ = self.rt.free_bytes(self.weights_vram);
+        }
     }
 }

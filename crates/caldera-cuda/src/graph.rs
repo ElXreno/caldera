@@ -122,6 +122,7 @@ impl<'a> SideStreamForkJoin<'a> {
     }
 
     pub fn new_dedicated(rt: &'a CudaRuntime) -> Result<Self, CudaError> {
+        rt.bind_current_thread()?;
         let stream = rt.create_stream()?;
         match Self::with_stream(rt, stream, true) {
             Ok(s) => Ok(s),
@@ -137,6 +138,7 @@ impl<'a> SideStreamForkJoin<'a> {
         side_stream: CuStream,
         owns_stream: bool,
     ) -> Result<Self, CudaError> {
+        rt.bind_current_thread()?;
         let fork_ev = rt.create_event_disable_timing()?;
         let join_ev = match rt.create_event_disable_timing() {
             Ok(ev) => ev,
@@ -191,10 +193,32 @@ impl<'a> SideStreamForkJoin<'a> {
 
 impl Drop for SideStreamForkJoin<'_> {
     fn drop(&mut self) {
+        let _ = self.rt.bind_current_thread();
         let _ = self.rt.destroy_event(self.join_ev);
         let _ = self.rt.destroy_event(self.fork_ev);
         if self.owns_stream {
             let _ = self.rt.destroy_stream(self.side_stream);
+        }
+    }
+}
+
+struct StreamCaptureGuard<'a> {
+    rt: &'a CudaRuntime,
+    stream: CuStream,
+    active: bool,
+}
+
+impl Drop for StreamCaptureGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.rt.bind_current_thread();
+            unsafe {
+                let mut partial: CuGraph = std::ptr::null_mut();
+                let rc = (self.rt.api.cu_stream_end_capture)(self.stream, &mut partial);
+                if rc == CUDA_SUCCESS && !partial.is_null() {
+                    let _ = (self.rt.api.cu_graph_destroy)(partial);
+                }
+            }
         }
     }
 }
@@ -215,9 +239,16 @@ impl<'a> CapturedGraph<'a> {
     where
         F: FnOnce(CuStream) -> Result<(), CudaError>,
     {
+        rt.bind_current_thread()?;
         unsafe {
             cu_ok((rt.api.cu_stream_begin_capture)(stream, mode))?;
+            let mut cap_guard = StreamCaptureGuard {
+                rt,
+                stream,
+                active: true,
+            };
             let rec_res = record_fn(stream);
+            cap_guard.active = false;
             let mut graph: CuGraph = std::ptr::null_mut();
             let end_rc = (rt.api.cu_stream_end_capture)(stream, &mut graph);
             if let Err(err) = rec_res {
@@ -265,6 +296,7 @@ impl<'a> CapturedGraph<'a> {
 
 impl Drop for CapturedGraph<'_> {
     fn drop(&mut self) {
+        let _ = self.rt.bind_current_thread();
         unsafe {
             let _ = (self.rt.api.cu_graph_exec_destroy)(self.exec);
             let _ = (self.rt.api.cu_graph_destroy)(self.graph);

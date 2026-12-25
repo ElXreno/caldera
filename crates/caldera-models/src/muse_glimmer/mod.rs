@@ -21,7 +21,7 @@ pub use prefill::{PrefillOutput, find_glimmer_patch_runs};
 use crate::ModelError;
 use crate::common::check_cu;
 use caldera_cuda::{
-    CuDevicePtr, CuFunction, CuModule, CuStream, CudaError, CudaRuntime, KernelLibrary,
+    CuDevicePtr, CuEvent, CuFunction, CuModule, CuStream, CudaError, CudaRuntime, KernelLibrary,
     NvFp4DecodeGemvParams, NvFp4Epilogue, NvrtcApi, PdlLaunchConfig,
 };
 use caldera_hal::DType;
@@ -491,7 +491,7 @@ extern "C" __global__ __launch_bounds__(256) void glimmer_softcap_rows(
 extern "C" __global__ __launch_bounds__(256) void glimmer_greedy_chunk(
     const float* __restrict__ hraw,
     const u32* __restrict__ banned,
-    u32 num_banned,
+    u32 banned_meta,
     float* __restrict__ part_max,
     float* __restrict__ part_sum,
     u32* __restrict__ part_id,
@@ -512,6 +512,12 @@ extern "C" __global__ __launch_bounds__(256) void glimmer_greedy_chunk(
     u32 r = blockIdx.y;
     if (r >= rows || c >= num_chunks) return;
 
+    u32 nb0 = banned_meta & 0xffu;
+    u32 nb1 = (banned_meta >> 8) & 0xffu;
+    u32 seg0_rows = banned_meta >> 16;
+    const u32* row_banned = (r < seg0_rows) ? banned : (banned + 16u);
+    u32 num_banned = (r < seg0_rows) ? nb0 : nb1;
+
     u32 base = c * 1024u;
     u32 tid = threadIdx.x;
     const float* row = hraw + (u64)r * (u64)ld_hraw;
@@ -519,7 +525,7 @@ extern "C" __global__ __launch_bounds__(256) void glimmer_greedy_chunk(
     auto read_logit = [&](u32 idx) -> float {
         if (idx >= vocab_size) return NEG_INF;
         for (u32 b = 0u; b < num_banned; ++b) {
-            if (banned[b] == idx) return NEG_INF;
+            if (row_banned[b] == idx) return NEG_INF;
         }
         float raw = row[idx] * mult;
         return (softcap > 0.0f) ? (softcap * tanhf(raw / softcap)) : raw;
@@ -719,13 +725,20 @@ extern "C" __global__ __launch_bounds__(256) void glimmer_dflash_top16_merge(
 
     const float* pm = part_max + (u64)r * (u64)num_chunks;
     const float* ps = part_sum + (u64)r * (u64)num_chunks;
-    float bv = (tid < num_chunks) ? pm[tid] : NEG_INF;
+    float bv = NEG_INF;
+    for (u32 c = tid; c < num_chunks; c += 256u) {
+        bv = fmaxf(bv, pm[c]);
+    }
     u32 dummy = tid;
     block_best_256(bv, dummy, sv, si);
     float mx = bv;
     float es = 0.0f;
-    if (tid < num_chunks && mx > NEG_INF && pm[tid] > NEG_INF) {
-        es = ps[tid] * expf(pm[tid] - mx);
+    if (mx > NEG_INF) {
+        for (u32 c = tid; c < num_chunks; c += 256u) {
+            if (pm[c] > NEG_INF) {
+                es += ps[c] * expf(pm[c] - mx);
+            }
+        }
     }
     float tot = block_sum_256(es, sred);
     float lse = (mx > NEG_INF && tot > 0.0f) ? (mx + logf(tot)) : 0.0f;
@@ -959,6 +972,32 @@ extern "C" __global__ __launch_bounds__(256) void glimmer_vis_pos_ln_pre(
     }
 }
 
+extern "C" __global__ __launch_bounds__(256) void glimmer_vis_bias_res_ln_bf16(
+    float* __restrict__ x,
+    const float* __restrict__ g,
+    const float* __restrict__ res_bias,
+    const float* __restrict__ ln_w,
+    const float* __restrict__ ln_b,
+    u16* __restrict__ out_bf16,
+    u32 w_dim,
+    float eps
+) {
+    __shared__ float red[8];
+    u32 r = blockIdx.x;
+    float* xr = x + (u64)r * (u64)w_dim;
+    const float* gr = g + (u64)r * (u64)w_dim;
+    u16* yr = out_bf16 + (u64)r * (u64)w_dim;
+    for (u32 c = threadIdx.x; c < w_dim; c += 256u) {
+        xr[c] = __fadd_rn(xr[c], __fadd_rn(gr[c], res_bias[c]));
+    }
+    __syncthreads();
+    float mean, inv;
+    vis_ln_stats_256(xr, w_dim, eps, mean, inv, red);
+    for (u32 c = threadIdx.x; c < w_dim; c += 256u) {
+        yr[c] = f32_to_bf16((xr[c] - mean) * inv * ln_w[c] + ln_b[c]);
+    }
+}
+
 extern "C" __global__ __launch_bounds__(256) void glimmer_vis_ln_bf16(
     const float* __restrict__ x,
     const float* __restrict__ ln_w,
@@ -1005,6 +1044,39 @@ extern "C" __global__ __launch_bounds__(256) void glimmer_vis_nvfp4_to_bf16(
     u32 rows,
     u32 cols
 ) {
+    if ((cols & 63u) == 0u && ((((u64)planes) | ((u64)dst_bf16)) & 15ull) == 0ull) {
+        u32 groups_per_row = cols >> 4;
+        u64 total_groups = (u64)rows * (u64)groups_per_row;
+        u64 g_idx = (u64)blockIdx.x * 256ull + (u64)threadIdx.x;
+        if (g_idx >= total_groups) return;
+        u32 r = (u32)(g_idx / (u64)groups_per_row);
+        u32 g16 = (u32)(g_idx - (u64)r * (u64)groups_per_row);
+        u32 n_k64 = cols >> 6;
+        const u8* sc_base = planes + (((u64)rows * (u64)cols) >> 1);
+        float s = e4m3_to_f32(sc_base[nvfp4_scale_off(r, g16 >> 2, n_k64) + (u64)(g16 & 3u)]);
+        uint2 raw = *(const uint2*)(planes + (g_idx << 3));
+        u32 raw_arr[2] = { raw.x, raw.y };
+        u32 out_u32[8];
+#pragma unroll
+        for (u32 w = 0u; w < 2u; ++w) {
+            u32 word = raw_arr[w];
+#pragma unroll
+            for (u32 b = 0u; b < 4u; ++b) {
+                u8 byte_v = (u8)((word >> (b * 8u)) & 0xffu);
+                float lo, hi;
+                e2m1x2_to_f32x2(byte_v, lo, hi);
+                u32 packed;
+                float p0 = __fmul_rn(lo, s);
+                float p1 = __fmul_rn(hi, s);
+                asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(packed) : "f"(p1), "f"(p0));
+                out_u32[w * 4u + b] = packed;
+            }
+        }
+        uint4* dst4 = (uint4*)(dst_bf16 + (g_idx << 4));
+        dst4[0] = make_uint4(out_u32[0], out_u32[1], out_u32[2], out_u32[3]);
+        dst4[1] = make_uint4(out_u32[4], out_u32[5], out_u32[6], out_u32[7]);
+        return;
+    }
     u64 total_pairs = ((u64)rows * (u64)cols) >> 1;
     u64 j = (u64)blockIdx.x * 256ull + (u64)threadIdx.x;
     if (j >= total_pairs) return;
@@ -1142,6 +1214,807 @@ extern "C" __global__ __launch_bounds__(96) void glimmer_vis_attn_hd96(
         float out_v = (l > 0.0f) ? (acc / l) : 0.0f;
         out_bf16[(u64)qr * (u64)w_dim + (u64)h * 96ull + (u64)d] = f32_to_bf16(out_v);
         __syncthreads();
+    }
+}
+
+__device__ __forceinline__ u32 gl_vis_smem_u32(const void* ptr) {
+    return (u32)__cvta_generic_to_shared(ptr);
+}
+
+__device__ __forceinline__ float gl_vis_f16_to_f32(u16 x) {
+    float out;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(out) : "h"(x));
+    return out;
+}
+
+__device__ __forceinline__ u16 gl_vis_f32_to_f16(float x) {
+    u16 out;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(out) : "f"(x));
+    return out;
+}
+
+__device__ __forceinline__ u32 gl_vis_f32x2_to_f16x2(float lo, float hi) {
+    u32 out;
+    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(out) : "f"(hi), "f"(lo));
+    return out;
+}
+
+__device__ __forceinline__ u32 gl_vis_f32x2_to_bf16x2(float lo, float hi) {
+    u32 out;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(out) : "f"(hi), "f"(lo));
+    return out;
+}
+
+__device__ __forceinline__ void gl_vis_ldmatrix_x4(u32& r0, u32& r1, u32& r2, u32& r3, u32 addr) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+}
+
+__device__ __forceinline__ void gl_vis_ldmatrix_x2(u32& r0, u32& r1, u32 addr) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                 : "=r"(r0), "=r"(r1) : "r"(addr));
+}
+
+__device__ __forceinline__ void gl_vis_ldmatrix_x2_trans(u32& r0, u32& r1, u32 addr) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n"
+                 : "=r"(r0), "=r"(r1) : "r"(addr));
+}
+
+__device__ __forceinline__ void gl_vis_mma_f16_16816(
+    float (&c)[4], const u32 (&a)[4], u32 b0, u32 b1
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void gl_vis_mma_bf16_16816(
+    float (&c)[4], const u32 (&a)[4], u32 b0, u32 b1
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ u32 gl_vis_sw64_byte(u32 row, u32 col_byte) {
+    return (row << 6) | (col_byte ^ (((row >> 1) & 3u) << 4));
+}
+
+__device__ __forceinline__ float gl_vis_ex2_ftz(float x) {
+    float out;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(out) : "f"(x));
+    return out;
+}
+
+__device__ __forceinline__ float gl_vis_gelu_erf_fast(float x) {
+    float u = x * 0.7071067811865475f;
+    float au = fminf(fabsf(u), 4.0f);
+    float t = 1.0f / (1.0f + 0.3275911f * au);
+    float poly = (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t;
+    float e2 = gl_vis_ex2_ftz(-au * au * 1.4426950408889634f);
+    float erf_abs = 1.0f - poly * e2;
+    float erf_v = (u >= 0.0f) ? erf_abs : -erf_abs;
+    return 0.5f * x * (1.0f + erf_v);
+}
+
+__device__ __forceinline__ void gl_vis_cp_async16(void* dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(gl_vis_smem_u32(dst)), "l"(src));
+}
+
+__device__ __forceinline__ void gl_vis_cp_async16_zero(void* dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 0;\n" :: "r"(gl_vis_smem_u32(dst)), "l"(src));
+}
+
+__device__ __forceinline__ void gl_vis_cp_commit() {
+    asm volatile("cp.async.commit_group;\n" ::);
+}
+
+template <int N_WAIT>
+__device__ __forceinline__ void gl_vis_cp_wait() {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N_WAIT));
+}
+
+__device__ __forceinline__ u16 gl_vis_f32x2_to_e4m3x2(float lo, float hi) {
+    u16 out;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(out) : "f"(hi), "f"(lo));
+    return out;
+}
+
+__device__ __forceinline__ void gl_vis_e4m3x2_to_f32x2(u16 pair, float& f0, float& f1) {
+    u32 h2;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(pair));
+    u16 h0 = (u16)(h2 & 0xffffu);
+    u16 h1 = (u16)(h2 >> 16);
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f0) : "h"(h0));
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f1) : "h"(h1));
+}
+
+__device__ __forceinline__ u8 gl_vis_block_scale_e4m3(float amax, float& sc, float& inv) {
+    u8 sb = 0u;
+    sc = 0.0f;
+    inv = 0.0f;
+    if (amax > 0.0f) {
+        float ratio = amax * (1.0f / 448.0f);
+        u32 bits = __float_as_uint(ratio);
+        i32 e = (i32)((bits >> 23) & 0xffu) - 127 + ((bits & 0x7fffffu) != 0u ? 1 : 0);
+        if (e < -127) e = -127;
+        if (e > 127) e = 127;
+        sb = (u8)(e + 127);
+        sc = (sb == 0u) ? __uint_as_float(0x00400000u) : __uint_as_float((u32)sb << 23);
+        inv = (sb == 0u) ? __uint_as_float(0x7f000000u) : __uint_as_float((u32)(254u - (u32)sb) << 23);
+    }
+    return sb;
+}
+
+extern "C" __global__ __launch_bounds__(256) void glimmer_vis_bf16_up_gelu_mx8(
+    const u16* __restrict__ A,
+    const u16* __restrict__ B,
+    const float* __restrict__ up_b,
+    u8* __restrict__ out_codes,
+    u8* __restrict__ out_scales,
+    u32 M,
+    u32 N,
+    u32 K,
+    u32 pad_cols,
+    float alpha
+) {
+    constexpr u32 BM = 128u;
+    constexpr u32 BN = 128u;
+    constexpr u32 BK = 32u;
+    constexpr u32 NS = 3u;
+    __shared__ __align__(128) u8 smem[NS * (BM * BK * 2u + BN * BK * 2u)];
+    u8* sA_base = smem;
+    u8* sB_base = smem + NS * BM * BK * 2u;
+
+    u32 m_tiles = (M + BM - 1u) >> 7;
+    u32 n_tiles = N >> 7;
+    u32 grp_span = 8u * n_tiles;
+    u32 grp = blockIdx.x / grp_span;
+    u32 m0_t = grp * 8u;
+    u32 gm_t = (m_tiles - m0_t < 8u) ? (m_tiles - m0_t) : 8u;
+    u32 in_g = blockIdx.x - grp * grp_span;
+    u32 m0 = (m0_t + (in_g % gm_t)) << 7;
+    u32 n0 = (in_g / gm_t) << 7;
+
+    u32 tid = threadIdx.x;
+    u32 warp = tid >> 5;
+    u32 lane = tid & 31u;
+    u32 wm = warp >> 1;
+    u32 wn = warp & 1u;
+
+    u32 a_row_off = (lane & 7u) + (((lane >> 3) & 1u) << 3);
+    u32 a_col_byte = ((lane >> 4) & 1u) << 4;
+    u32 b_row_off = lane & 7u;
+    u32 b_col_byte = ((lane >> 3) & 1u) << 4;
+
+    float acc[2][8][4];
+#pragma unroll
+    for (u32 i = 0u; i < 2u; ++i) {
+#pragma unroll
+        for (u32 j = 0u; j < 8u; ++j) {
+            acc[i][j][0] = 0.0f;
+            acc[i][j][1] = 0.0f;
+            acc[i][j][2] = 0.0f;
+            acc[i][j][3] = 0.0f;
+        }
+    }
+
+    u32 nkt = K >> 5;
+
+    auto load_stage = [&](u32 st, u32 kt) {
+        u8* sA = sA_base + st * (BM * BK * 2u);
+        u8* sB = sB_base + st * (BN * BK * 2u);
+        u32 k0 = kt << 5;
+#pragma unroll
+        for (u32 step = 0u; step < 2u; ++step) {
+            u32 idx = tid + step * 256u;
+            u32 r = idx >> 2;
+            u32 seg = idx & 3u;
+            u32 gm = m0 + r;
+            u32 gn = n0 + r;
+            u32 gk = k0 + (seg << 3);
+            u8* da = sA + gl_vis_sw64_byte(r, seg << 4);
+            u8* db = sB + gl_vis_sw64_byte(r, seg << 4);
+            if (gm < M) {
+                gl_vis_cp_async16(da, A + (u64)gm * (u64)K + (u64)gk);
+            } else {
+                gl_vis_cp_async16_zero(da, A);
+            }
+            gl_vis_cp_async16(db, B + (u64)gn * (u64)K + (u64)gk);
+        }
+        gl_vis_cp_commit();
+    };
+
+    if (nkt > 0u) load_stage(0u, 0u);
+    if (nkt > 1u) load_stage(1u, 1u);
+
+    for (u32 kt = 0u; kt < nkt; ++kt) {
+        u32 st = kt % NS;
+        if (kt + 1u < nkt) {
+            gl_vis_cp_wait<1>();
+        } else {
+            gl_vis_cp_wait<0>();
+        }
+        __syncthreads();
+        if (kt + 2u < nkt) load_stage((kt + 2u) % NS, kt + 2u);
+
+        const u8* sA = sA_base + st * (BM * BK * 2u);
+        const u8* sB = sB_base + st * (BN * BK * 2u);
+
+        u32 af[2][2][4];
+        u32 bf[2][8][2];
+        auto ld_k = [&](u32 ks, u32 (&a_f)[2][4], u32 (&b_f)[8][2]) {
+            u32 kb = ks << 5;
+#pragma unroll
+            for (u32 mi = 0u; mi < 2u; ++mi) {
+                u32 rr = wm * 32u + mi * 16u + a_row_off;
+                gl_vis_ldmatrix_x4(
+                    a_f[mi][0], a_f[mi][1], a_f[mi][2], a_f[mi][3],
+                    gl_vis_smem_u32(sA + gl_vis_sw64_byte(rr, kb + a_col_byte))
+                );
+            }
+#pragma unroll
+            for (u32 ni = 0u; ni < 8u; ++ni) {
+                u32 rr = wn * 64u + ni * 8u + b_row_off;
+                gl_vis_ldmatrix_x2(
+                    b_f[ni][0], b_f[ni][1],
+                    gl_vis_smem_u32(sB + gl_vis_sw64_byte(rr, kb + b_col_byte))
+                );
+            }
+        };
+
+        ld_k(0u, af[0], bf[0]);
+#pragma unroll
+        for (u32 ks = 0u; ks < 2u; ++ks) {
+            if (ks == 0u) ld_k(1u, af[1], bf[1]);
+#pragma unroll
+            for (u32 mi = 0u; mi < 2u; ++mi) {
+#pragma unroll
+                for (u32 ni = 0u; ni < 8u; ++ni) {
+                    gl_vis_mma_bf16_16816(acc[mi][ni], af[ks][mi], bf[ks][ni][0], bf[ks][ni][1]);
+                }
+            }
+        }
+    }
+
+    u32 g = lane >> 2;
+    u32 q = lane & 3u;
+#pragma unroll
+    for (u32 mi = 0u; mi < 2u; ++mi) {
+#pragma unroll
+        for (u32 h = 0u; h < 2u; ++h) {
+            u32 row = m0 + wm * 32u + mi * 16u + g + h * 8u;
+            if (row >= M) continue;
+#pragma unroll
+            for (u32 hb = 0u; hb < 2u; ++hb) {
+                u32 ni0 = hb * 4u;
+                u32 col_blk = n0 + wn * 64u + hb * 32u;
+                float v[8];
+                float amax = 0.0f;
+#pragma unroll
+                for (u32 ri = 0u; ri < 4u; ++ri) {
+                    u32 col = col_blk + ri * 8u + (q << 1);
+                    float2 b2 = *(const float2*)(up_b + col);
+                    float g0 = gl_vis_gelu_erf_fast(__fadd_rn(__fmul_rn(alpha, acc[mi][ni0 + ri][2u * h]), b2.x));
+                    float g1 = gl_vis_gelu_erf_fast(__fadd_rn(__fmul_rn(alpha, acc[mi][ni0 + ri][2u * h + 1u]), b2.y));
+                    v[2u * ri] = g0;
+                    v[2u * ri + 1u] = g1;
+                    amax = fmaxf(amax, fmaxf(fabsf(g0), fabsf(g1)));
+                }
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                float sc, inv_s;
+                u8 sb = gl_vis_block_scale_e4m3(amax, sc, inv_s);
+                u32 pp[4];
+#pragma unroll
+                for (u32 ri = 0u; ri < 4u; ++ri) {
+                    pp[ri] = (u32)gl_vis_f32x2_to_e4m3x2(v[2u * ri] * inv_s, v[2u * ri + 1u] * inv_s);
+                }
+                u32 odd_q = q & 1u;
+                u32 y01 = __shfl_xor_sync(0xffffffffu, odd_q ? pp[0] : pp[1], 1);
+                u32 r01 = odd_q ? (y01 | (pp[1] << 16)) : (pp[0] | (y01 << 16));
+                u32 y23 = __shfl_xor_sync(0xffffffffu, odd_q ? pp[2] : pp[3], 1);
+                u32 r23 = odd_q ? (y23 | (pp[3] << 16)) : (pp[2] | (y23 << 16));
+                bool hi_q = (q & 2u) != 0u;
+                u32 got = __shfl_xor_sync(0xffffffffu, hi_q ? r01 : r23, 2);
+                uint2 packed = hi_q ? make_uint2(got, r23) : make_uint2(r01, got);
+                *(uint2*)(out_codes + (u64)row * (u64)pad_cols + (u64)(col_blk + q * 8u)) = packed;
+                if (q == 0u) {
+                    out_scales[(u64)row * (u64)(pad_cols >> 5) + (u64)(col_blk >> 5)] = sb;
+                }
+            }
+        }
+    }
+
+    if (pad_cols > N && n0 + 128u == N) {
+        u32 pad_len = pad_cols - N;
+        u32 pad_u4 = pad_len >> 4;
+        for (u32 idx = tid; idx < 128u * pad_u4; idx += 256u) {
+            u32 rr = m0 + idx / pad_u4;
+            u32 cc = N + ((idx % pad_u4) << 4);
+            if (rr < M) {
+                *(uint4*)(out_codes + (u64)rr * (u64)pad_cols + (u64)cc) =
+                    make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        u32 sc_n = N >> 5;
+        u32 sc_pad = pad_len >> 5;
+        for (u32 idx = tid; idx < 128u * sc_pad; idx += 256u) {
+            u32 rr = m0 + idx / sc_pad;
+            u32 ss = sc_n + (idx % sc_pad);
+            if (rr < M) {
+                out_scales[(u64)rr * (u64)(pad_cols >> 5) + (u64)ss] = 0u;
+            }
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256) void glimmer_vis_lanczos_h(
+    const u8* __restrict__ src,
+    u8* __restrict__ dst,
+    const u32* __restrict__ start,
+    const u32* __restrict__ cnt,
+    const i32* __restrict__ weights,
+    u32 sw,
+    u32 sh,
+    u32 ow,
+    u32 taps,
+    u32 precision
+) {
+    u32 x = blockIdx.x * 256u + threadIdx.x;
+    u32 y = blockIdx.y;
+    if (x >= ow || y >= sh) return;
+    i64 init = (precision > 0u) ? (1ll << (precision - 1u)) : 0ll;
+    u32 x0 = start[x];
+    u32 n = cnt[x];
+    const i32* w_row = weights + (u64)x * (u64)taps;
+    const u8* src_row = src + (u64)y * (u64)sw * 3ull;
+    i64 s0 = init;
+    i64 s1 = init;
+    i64 s2 = init;
+    for (u32 k = 0u; k < n; ++k) {
+        i64 wk = (i64)w_row[k];
+        const u8* p = src_row + (u64)(x0 + k) * 3ull;
+        s0 += (i64)p[0] * wk;
+        s1 += (i64)p[1] * wk;
+        s2 += (i64)p[2] * wk;
+    }
+    i64 v0 = s0 >> precision;
+    i64 v1 = s1 >> precision;
+    i64 v2 = s2 >> precision;
+    u8* d = dst + ((u64)y * (u64)ow + (u64)x) * 3ull;
+    d[0] = (u8)(v0 < 0ll ? 0ll : (v0 > 255ll ? 255ll : v0));
+    d[1] = (u8)(v1 < 0ll ? 0ll : (v1 > 255ll ? 255ll : v1));
+    d[2] = (u8)(v2 < 0ll ? 0ll : (v2 > 255ll ? 255ll : v2));
+}
+
+extern "C" __global__ __launch_bounds__(256) void glimmer_vis_lanczos_v(
+    const u8* __restrict__ src,
+    u8* __restrict__ dst,
+    const u32* __restrict__ start,
+    const u32* __restrict__ cnt,
+    const i32* __restrict__ weights,
+    u32 row_stride,
+    u32 oh,
+    u32 taps,
+    u32 precision
+) {
+    u32 col = blockIdx.x * 256u + threadIdx.x;
+    u32 y = blockIdx.y;
+    if (col >= row_stride || y >= oh) return;
+    i64 acc = (precision > 0u) ? (1ll << (precision - 1u)) : 0ll;
+    u32 y0 = start[y];
+    u32 n = cnt[y];
+    const i32* w_row = weights + (u64)y * (u64)taps;
+    for (u32 k = 0u; k < n; ++k) {
+        acc += (i64)src[(u64)(y0 + k) * (u64)row_stride + (u64)col] * (i64)w_row[k];
+    }
+    i64 v = acc >> precision;
+    dst[(u64)y * (u64)row_stride + (u64)col] = (u8)(v < 0ll ? 0ll : (v > 255ll ? 255ll : v));
+}
+
+extern "C" __global__ __launch_bounds__(256) void glimmer_vis_ln_mx8(
+    const float* __restrict__ x,
+    const float* __restrict__ ln_w,
+    const float* __restrict__ ln_b,
+    u8* __restrict__ codes,
+    u8* __restrict__ scales,
+    u32 w_dim,
+    float eps
+) {
+    __shared__ float red[8];
+    u32 r = blockIdx.x;
+    const float* xr = x + (u64)r * (u64)w_dim;
+    float mean, inv;
+    vis_ln_stats_256(xr, w_dim, eps, mean, inv, red);
+
+    u32 warp = threadIdx.x >> 5;
+    u32 lane = threadIdx.x & 31u;
+    u32 gpr = w_dim >> 7;
+    for (u32 g = warp; g < gpr; g += 8u) {
+        u32 col = (g << 7) + (lane << 2);
+        float4 x4 = *(const float4*)(xr + col);
+        float4 w4 = *(const float4*)(ln_w + col);
+        float4 b4 = *(const float4*)(ln_b + col);
+        float4 v = make_float4(
+            (x4.x - mean) * inv * w4.x + b4.x,
+            (x4.y - mean) * inv * w4.y + b4.y,
+            (x4.z - mean) * inv * w4.z + b4.z,
+            (x4.w - mean) * inv * w4.w + b4.w
+        );
+        float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+        for (i32 m = 4; m >= 1; m >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
+        }
+        float sc, inv_s;
+        u8 sb = gl_vis_block_scale_e4m3(amax, sc, inv_s);
+        u16 p0 = gl_vis_f32x2_to_e4m3x2(v.x * inv_s, v.y * inv_s);
+        u16 p1 = gl_vis_f32x2_to_e4m3x2(v.z * inv_s, v.w * inv_s);
+        *(u32*)(codes + (u64)r * (u64)w_dim + (u64)col) = (u32)p0 | ((u32)p1 << 16);
+        u32 s0 = __shfl_sync(0xffffffffu, (u32)sb, 0);
+        u32 s1 = __shfl_sync(0xffffffffu, (u32)sb, 8);
+        u32 s2 = __shfl_sync(0xffffffffu, (u32)sb, 16);
+        u32 s3 = __shfl_sync(0xffffffffu, (u32)sb, 24);
+        if (lane == 0u) {
+            *(u32*)(scales + (u64)r * (u64)(w_dim >> 5) + (u64)(g << 2)) =
+                s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256) void glimmer_vis_quant_mx8_1term(
+    const float* __restrict__ x,
+    const float* __restrict__ bias,
+    u8* __restrict__ codes,
+    u8* __restrict__ scales,
+    u32 rows,
+    u32 valid_cols,
+    u32 pad_cols,
+    u32 apply_gelu
+) {
+    u32 gpr = pad_cols >> 7;
+    u32 g = blockIdx.x * 8u + (threadIdx.x >> 5);
+    u32 r = blockIdx.y;
+    if (r >= rows || g >= gpr) return;
+    u32 lane = threadIdx.x & 31u;
+    u32 col = (g << 7) + (lane << 2);
+
+    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (col < valid_cols) {
+        v = *(const float4*)(x + (u64)r * (u64)valid_cols + (u64)col);
+        if (bias != nullptr) {
+            float4 b4 = *(const float4*)(bias + col);
+            v.x += b4.x;
+            v.y += b4.y;
+            v.z += b4.z;
+            v.w += b4.w;
+        }
+        if (apply_gelu != 0u) {
+            v.x = gl_vis_gelu_erf_fast(v.x);
+            v.y = gl_vis_gelu_erf_fast(v.y);
+            v.z = gl_vis_gelu_erf_fast(v.z);
+            v.w = gl_vis_gelu_erf_fast(v.w);
+        }
+    }
+
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+    for (i32 m = 4; m >= 1; m >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
+    }
+    float sc, inv_s;
+    u8 sb = gl_vis_block_scale_e4m3(amax, sc, inv_s);
+    u16 p0 = gl_vis_f32x2_to_e4m3x2(v.x * inv_s, v.y * inv_s);
+    u16 p1 = gl_vis_f32x2_to_e4m3x2(v.z * inv_s, v.w * inv_s);
+    *(u32*)(codes + (u64)r * (u64)pad_cols + (u64)col) = (u32)p0 | ((u32)p1 << 16);
+    u32 s0 = __shfl_sync(0xffffffffu, (u32)sb, 0);
+    u32 s1 = __shfl_sync(0xffffffffu, (u32)sb, 8);
+    u32 s2 = __shfl_sync(0xffffffffu, (u32)sb, 16);
+    u32 s3 = __shfl_sync(0xffffffffu, (u32)sb, 24);
+    if (lane == 0u) {
+        *(u32*)(scales + (u64)r * (u64)(pad_cols >> 5) + (u64)(g << 2)) =
+            s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256) void glimmer_vis_qkv_rope2d_bf16(
+    const float* __restrict__ qkv,
+    const float* __restrict__ bias,
+    const u32* __restrict__ order,
+    const float* __restrict__ inv_freq,
+    u16* __restrict__ q_out,
+    u16* __restrict__ k_out,
+    u16* __restrict__ v_out,
+    u32 gw,
+    u32 r0,
+    u32 n_total,
+    u32 heads
+) {
+    u32 t = blockIdx.x;
+    u32 i = r0 + t;
+    u32 w_dim = heads * 96u;
+    u32 r = order[i];
+    u32 prow = r / gw;
+    u32 pcol = r % gw;
+    const float* xr = qkv + (u64)t * 3ull * (u64)w_dim;
+
+    for (u32 j = threadIdx.x; j < 2u * heads * 48u; j += 256u) {
+        u32 part = j / (heads * 48u);
+        u32 rem = j - part * (heads * 48u);
+        u32 h = rem / 48u;
+        u32 p = rem - h * 48u;
+        u32 base = part * w_dim + h * 96u;
+        float a = xr[base + p] + bias[base + p];
+        float bb = xr[base + p + 48u] + bias[base + p + 48u];
+        float coord = (p < 24u) ? (float)(pcol + 1u) : (float)(prow + 1u);
+        float ang = coord * inv_freq[p % 24u];
+        float sn, cs;
+        sincosf(ang, &sn, &cs);
+        u16* dst = ((part == 0u) ? q_out : k_out) + ((u64)h * (u64)n_total + (u64)i) * 96ull;
+        dst[p] = gl_vis_f32_to_f16(a * cs - bb * sn);
+        dst[p + 48u] = gl_vis_f32_to_f16(bb * cs + a * sn);
+    }
+    for (u32 j = threadIdx.x; j < w_dim; j += 256u) {
+        u32 h = j / 96u;
+        u32 d = j - h * 96u;
+        u32 vidx = 2u * w_dim + j;
+        v_out[((u64)h * (u64)n_total + (u64)i) * 96ull + (u64)d] =
+            gl_vis_f32_to_f16(xr[vidx] + bias[vidx]);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128, 2) void glimmer_vis_attn_hd96_tc(
+    const u16* __restrict__ Q,
+    const u16* __restrict__ K,
+    const u16* __restrict__ V,
+    const u32* __restrict__ block_tab,
+    float* __restrict__ O,
+    u32 n_total,
+    u32 heads,
+    float scale
+) {
+    constexpr u32 BC = 64u;
+    constexpr u32 HD = 96u;
+    constexpr u32 STRIDE = 104u;
+    __shared__ __align__(128) u16 sBuf[2u * BC * STRIDE];
+
+    u32 blk = blockIdx.x;
+    u32 head = blockIdx.y;
+    if (head >= heads) return;
+
+    u32 q0 = block_tab[blk * 4u];
+    u32 q1 = block_tab[blk * 4u + 1u];
+    u32 k0 = block_tab[blk * 4u + 2u];
+    u32 k1 = block_tab[blk * 4u + 3u];
+    if (q0 >= q1 || k0 >= k1) return;
+
+    u32 tid = threadIdx.x;
+    u32 warp = tid >> 5;
+    u32 lane = tid & 31u;
+    u32 g = lane >> 2;
+    u32 ql = lane & 3u;
+
+    u32 width = heads * HD;
+    u64 head_off = (u64)head * (u64)n_total * (u64)HD;
+    const u16* qh = Q + head_off;
+    const u16* kh = K + head_off;
+    const u16* vh = V + head_off;
+
+    u32 wm_row = warp * 16u;
+    u32 a_row_off = (lane & 7u) + (((lane >> 3) & 1u) << 3);
+    u32 a_col_off = ((lane >> 4) & 1u) << 3;
+    u32 b_row_off = lane & 7u;
+    u32 b_col_off = ((lane >> 3) & 1u) << 3;
+    u32 vt_row_off = lane & 15u;
+
+#pragma unroll
+    for (u32 step = 0u; step < 6u; ++step) {
+        u32 idx = tid + step * 128u;
+        u32 r = idx / 12u;
+        u32 seg = idx - r * 12u;
+        u32 gr = q0 + r;
+        u16* dq = sBuf + r * STRIDE + (seg << 3);
+        if (gr < q1) {
+            gl_vis_cp_async16(dq, qh + (u64)gr * (u64)HD + (seg << 3));
+        } else {
+            gl_vis_cp_async16_zero(dq, qh);
+        }
+    }
+    gl_vis_cp_commit();
+    gl_vis_cp_wait<0>();
+    __syncthreads();
+
+    u32 qa[6][4];
+#pragma unroll
+    for (u32 ks = 0u; ks < 6u; ++ks) {
+        gl_vis_ldmatrix_x4(
+            qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3],
+            gl_vis_smem_u32(sBuf + (wm_row + a_row_off) * STRIDE + ks * 16u + a_col_off)
+        );
+    }
+    __syncthreads();
+
+    u16* sK = sBuf;
+    u16* sV = sBuf + BC * STRIDE;
+
+    auto stage_tile = [&](const u16* src_h, u16* dst_s, u32 kv_base) {
+#pragma unroll
+        for (u32 step = 0u; step < 6u; ++step) {
+            u32 idx = tid + step * 128u;
+            u32 r = idx / 12u;
+            u32 seg = idx - r * 12u;
+            u32 gr = kv_base + r;
+            u16* d = dst_s + r * STRIDE + (seg << 3);
+            if (gr < k1) {
+                gl_vis_cp_async16(d, src_h + (u64)gr * (u64)HD + (seg << 3));
+            } else {
+                gl_vis_cp_async16_zero(d, src_h);
+            }
+        }
+        gl_vis_cp_commit();
+    };
+
+    float acc_o[12][4];
+#pragma unroll
+    for (u32 d = 0u; d < 12u; ++d) {
+#pragma unroll
+        for (u32 l = 0u; l < 4u; ++l) {
+            acc_o[d][l] = 0.0f;
+        }
+    }
+    float m0 = -1e30f;
+    float m1 = -1e30f;
+    float l0 = 0.0f;
+    float l1 = 0.0f;
+    float scale_log2 = scale * 1.4426950408889634f;
+
+    stage_tile(kh, sK, k0);
+
+    for (u32 kv0 = k0; kv0 < k1; kv0 += BC) {
+        stage_tile(vh, sV, kv0);
+        gl_vis_cp_wait<1>();
+        __syncthreads();
+
+        float acc_s[8][4];
+#pragma unroll
+        for (u32 tj = 0u; tj < 8u; ++tj) {
+            acc_s[tj][0] = 0.0f;
+            acc_s[tj][1] = 0.0f;
+            acc_s[tj][2] = 0.0f;
+            acc_s[tj][3] = 0.0f;
+        }
+
+#pragma unroll
+        for (u32 ks = 0u; ks < 6u; ++ks) {
+            u32 kd = ks * 16u;
+#pragma unroll
+            for (u32 tj = 0u; tj < 8u; ++tj) {
+                u32 kb0, kb1;
+                gl_vis_ldmatrix_x2(
+                    kb0, kb1,
+                    gl_vis_smem_u32(sK + (tj * 8u + b_row_off) * STRIDE + kd + b_col_off)
+                );
+                gl_vis_mma_f16_16816(acc_s[tj], qa[ks], kb0, kb1);
+            }
+        }
+
+        float rm0 = -1e30f;
+        float rm1 = -1e30f;
+#pragma unroll
+        for (u32 tj = 0u; tj < 8u; ++tj) {
+            u32 c0 = kv0 + tj * 8u + (ql << 1);
+            u32 c1 = c0 + 1u;
+            acc_s[tj][0] = (c0 < k1) ? (acc_s[tj][0] * scale_log2) : -1e30f;
+            acc_s[tj][1] = (c1 < k1) ? (acc_s[tj][1] * scale_log2) : -1e30f;
+            acc_s[tj][2] = (c0 < k1) ? (acc_s[tj][2] * scale_log2) : -1e30f;
+            acc_s[tj][3] = (c1 < k1) ? (acc_s[tj][3] * scale_log2) : -1e30f;
+            rm0 = fmaxf(rm0, fmaxf(acc_s[tj][0], acc_s[tj][1]));
+            rm1 = fmaxf(rm1, fmaxf(acc_s[tj][2], acc_s[tj][3]));
+        }
+        rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 1));
+        rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 2));
+        rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 1));
+        rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 2));
+
+        float m0_new = fmaxf(m0, rm0);
+        float m1_new = fmaxf(m1, rm1);
+        float a0 = (m0 > -1e29f) ? gl_vis_ex2_ftz(m0 - m0_new) : 0.0f;
+        float a1 = (m1 > -1e29f) ? gl_vis_ex2_ftz(m1 - m1_new) : 0.0f;
+        l0 *= a0;
+        l1 *= a1;
+#pragma unroll
+        for (u32 d = 0u; d < 12u; ++d) {
+            acc_o[d][0] *= a0;
+            acc_o[d][1] *= a0;
+            acc_o[d][2] *= a1;
+            acc_o[d][3] *= a1;
+        }
+
+        __syncthreads();
+        if (kv0 + BC < k1) {
+            stage_tile(kh, sK, kv0 + BC);
+            gl_vis_cp_wait<1>();
+        } else {
+            gl_vis_cp_wait<0>();
+        }
+        __syncthreads();
+
+        float ps0 = 0.0f;
+        float ps1 = 0.0f;
+#pragma unroll
+        for (u32 kt = 0u; kt < 4u; ++kt) {
+            u32 t0 = kt * 2u;
+            u32 t1 = t0 + 1u;
+            u32 c00 = kv0 + t0 * 8u + (ql << 1);
+            u32 c01 = c00 + 1u;
+            u32 c10 = kv0 + t1 * 8u + (ql << 1);
+            u32 c11 = c10 + 1u;
+
+            float p00 = (c00 < k1) ? gl_vis_ex2_ftz(acc_s[t0][0] - m0_new) : 0.0f;
+            float p01 = (c01 < k1) ? gl_vis_ex2_ftz(acc_s[t0][1] - m0_new) : 0.0f;
+            float p02 = (c00 < k1) ? gl_vis_ex2_ftz(acc_s[t0][2] - m1_new) : 0.0f;
+            float p03 = (c01 < k1) ? gl_vis_ex2_ftz(acc_s[t0][3] - m1_new) : 0.0f;
+
+            float p10 = (c10 < k1) ? gl_vis_ex2_ftz(acc_s[t1][0] - m0_new) : 0.0f;
+            float p11 = (c11 < k1) ? gl_vis_ex2_ftz(acc_s[t1][1] - m0_new) : 0.0f;
+            float p12 = (c10 < k1) ? gl_vis_ex2_ftz(acc_s[t1][2] - m1_new) : 0.0f;
+            float p13 = (c11 < k1) ? gl_vis_ex2_ftz(acc_s[t1][3] - m1_new) : 0.0f;
+
+            ps0 += (p00 + p01) + (p10 + p11);
+            ps1 += (p02 + p03) + (p12 + p13);
+
+            u32 ap[4] = {
+                gl_vis_f32x2_to_f16x2(p00, p01),
+                gl_vis_f32x2_to_f16x2(p02, p03),
+                gl_vis_f32x2_to_f16x2(p10, p11),
+                gl_vis_f32x2_to_f16x2(p12, p13)
+            };
+            u32 v_row = kt * 16u + vt_row_off;
+#pragma unroll
+            for (u32 dt = 0u; dt < 12u; ++dt) {
+                u32 vb0, vb1;
+                gl_vis_ldmatrix_x2_trans(
+                    vb0, vb1,
+                    gl_vis_smem_u32(sV + v_row * STRIDE + dt * 8u)
+                );
+                gl_vis_mma_f16_16816(acc_o[dt], ap, vb0, vb1);
+            }
+        }
+        __syncthreads();
+        ps0 += __shfl_xor_sync(0xffffffffu, ps0, 1);
+        ps0 += __shfl_xor_sync(0xffffffffu, ps0, 2);
+        ps1 += __shfl_xor_sync(0xffffffffu, ps1, 1);
+        ps1 += __shfl_xor_sync(0xffffffffu, ps1, 2);
+        l0 += ps0;
+        l1 += ps1;
+        m0 = m0_new;
+        m1 = m1_new;
+    }
+
+    float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+    float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+    u32 row0 = q0 + wm_row + g;
+    u32 row1 = row0 + 8u;
+    if (row0 < q1) {
+        float* dst0 = O + (u64)row0 * (u64)width + (u64)head * (u64)HD;
+#pragma unroll
+        for (u32 dt = 0u; dt < 12u; ++dt) {
+            *(float2*)(dst0 + dt * 8u + (ql << 1)) =
+                make_float2(acc_o[dt][0] * inv0, acc_o[dt][1] * inv0);
+        }
+    }
+    if (row1 < q1) {
+        float* dst1 = O + (u64)row1 * (u64)width + (u64)head * (u64)HD;
+#pragma unroll
+        for (u32 dt = 0u; dt < 12u; ++dt) {
+            *(float2*)(dst1 + dt * 8u + (ql << 1)) =
+                make_float2(acc_o[dt][2] * inv1, acc_o[dt][3] * inv1);
+        }
     }
 }
 
@@ -2226,14 +3099,22 @@ pub struct GlimmerKernels<'a> {
     dflash_top16_merge: CuFunction,
     dflash_selector_walk: CuFunction,
     pub(crate) vis_patch_rows: CuFunction,
+    pub(crate) vis_lanczos_h: CuFunction,
+    pub(crate) vis_lanczos_v: CuFunction,
     pub(crate) vis_pos_ln_pre: CuFunction,
     pub(crate) vis_ln_bf16: CuFunction,
+    pub(crate) vis_bias_res_ln_bf16: CuFunction,
+    pub(crate) vis_ln_mx8: CuFunction,
     pub(crate) vis_mxfp8_to_bf16: CuFunction,
     pub(crate) vis_nvfp4_to_bf16: CuFunction,
+    pub(crate) vis_bf16_up_gelu_mx8: CuFunction,
     pub(crate) vis_qkv_rope2d: CuFunction,
+    pub(crate) vis_qkv_rope2d_bf16: CuFunction,
     pub(crate) vis_attn_hd96: CuFunction,
+    pub(crate) vis_attn_hd96_tc: CuFunction,
     pub(crate) vis_bias_res: CuFunction,
     pub(crate) vis_bias_gelu_bf16: CuFunction,
+    pub(crate) vis_quant_mx8_1term: CuFunction,
     pub(crate) vis_post_shuffle: CuFunction,
     pub(crate) vis_rms_inplace: CuFunction,
     nvfp4_quantize_act_decode: CuFunction,
@@ -2245,6 +3126,8 @@ pub struct GlimmerKernels<'a> {
     nvfp4_abl4_residual_epilogue: CuFunction,
     pub(crate) tree: tree_kernels::GlimmerTreeFuncs,
     pub(crate) d_wgemm_tickets: CuDevicePtr,
+    pub(crate) farkv_copy_done: [CuEvent; 2],
+    pub(crate) farkv_stage_free: [CuEvent; 2],
 }
 
 unsafe impl Send for GlimmerKernels<'_> {}
@@ -2322,6 +3205,24 @@ impl<'a> GlimmerKernels<'a> {
                 return Err(ModelError::Cuda(e));
             }
         };
+        let mut farkv_evs: [CuEvent; 4] = [std::ptr::null_mut(); 4];
+        for slot in &mut farkv_evs {
+            match rt.create_event_disable_timing() {
+                Ok(ev) => *slot = ev,
+                Err(e) => {
+                    for &prev in &farkv_evs {
+                        if !prev.is_null() {
+                            let _ = rt.destroy_event(prev);
+                        }
+                    }
+                    let _ = rt.free_bytes(d_wgemm_tickets);
+                    unsafe {
+                        let _ = (rt.api.cu_module_unload)(module);
+                    }
+                    return Err(ModelError::Cuda(e));
+                }
+            }
+        }
         let res = (|| -> Result<Self, ModelError> {
             let tree = tree_kernels::GlimmerTreeFuncs::load(rt, module)?;
             Ok(Self {
@@ -2341,14 +3242,22 @@ impl<'a> GlimmerKernels<'a> {
                 dflash_top16_merge: load_glimmer_fn(rt, module, "glimmer_dflash_top16_merge")?,
                 dflash_selector_walk: load_glimmer_fn(rt, module, "glimmer_dflash_selector_walk")?,
                 vis_patch_rows: load_glimmer_fn(rt, module, "glimmer_vis_patch_rows")?,
+                vis_lanczos_h: load_glimmer_fn(rt, module, "glimmer_vis_lanczos_h")?,
+                vis_lanczos_v: load_glimmer_fn(rt, module, "glimmer_vis_lanczos_v")?,
                 vis_pos_ln_pre: load_glimmer_fn(rt, module, "glimmer_vis_pos_ln_pre")?,
                 vis_ln_bf16: load_glimmer_fn(rt, module, "glimmer_vis_ln_bf16")?,
+                vis_bias_res_ln_bf16: load_glimmer_fn(rt, module, "glimmer_vis_bias_res_ln_bf16")?,
+                vis_ln_mx8: load_glimmer_fn(rt, module, "glimmer_vis_ln_mx8")?,
                 vis_mxfp8_to_bf16: load_glimmer_fn(rt, module, "glimmer_vis_mxfp8_to_bf16")?,
                 vis_nvfp4_to_bf16: load_glimmer_fn(rt, module, "glimmer_vis_nvfp4_to_bf16")?,
+                vis_bf16_up_gelu_mx8: load_glimmer_fn(rt, module, "glimmer_vis_bf16_up_gelu_mx8")?,
                 vis_qkv_rope2d: load_glimmer_fn(rt, module, "glimmer_vis_qkv_rope2d")?,
+                vis_qkv_rope2d_bf16: load_glimmer_fn(rt, module, "glimmer_vis_qkv_rope2d_bf16")?,
                 vis_attn_hd96: load_glimmer_fn(rt, module, "glimmer_vis_attn_hd96")?,
+                vis_attn_hd96_tc: load_glimmer_fn(rt, module, "glimmer_vis_attn_hd96_tc")?,
                 vis_bias_res: load_glimmer_fn(rt, module, "glimmer_vis_bias_res")?,
                 vis_bias_gelu_bf16: load_glimmer_fn(rt, module, "glimmer_vis_bias_gelu_bf16")?,
+                vis_quant_mx8_1term: load_glimmer_fn(rt, module, "glimmer_vis_quant_mx8_1term")?,
                 vis_post_shuffle: load_glimmer_fn(rt, module, "glimmer_vis_post_shuffle")?,
                 vis_rms_inplace: load_glimmer_fn(rt, module, "glimmer_vis_rms_inplace")?,
                 nvfp4_quantize_act_decode: load_glimmer_fn(
@@ -2384,9 +3293,16 @@ impl<'a> GlimmerKernels<'a> {
                 )?,
                 tree,
                 d_wgemm_tickets,
+                farkv_copy_done: [farkv_evs[0], farkv_evs[1]],
+                farkv_stage_free: [farkv_evs[2], farkv_evs[3]],
             })
         })();
         if res.is_err() {
+            for &ev in &farkv_evs {
+                if !ev.is_null() {
+                    let _ = rt.destroy_event(ev);
+                }
+            }
             let _ = rt.free_bytes(d_wgemm_tickets);
             unsafe {
                 let _ = (rt.api.cu_module_unload)(module);
@@ -2411,14 +3327,22 @@ impl<'a> GlimmerKernels<'a> {
             ("glimmer_dflash_top16_merge", self.dflash_top16_merge),
             ("glimmer_dflash_selector_walk", self.dflash_selector_walk),
             ("glimmer_vis_patch_rows", self.vis_patch_rows),
+            ("glimmer_vis_lanczos_h", self.vis_lanczos_h),
+            ("glimmer_vis_lanczos_v", self.vis_lanczos_v),
             ("glimmer_vis_pos_ln_pre", self.vis_pos_ln_pre),
             ("glimmer_vis_ln_bf16", self.vis_ln_bf16),
+            ("glimmer_vis_bias_res_ln_bf16", self.vis_bias_res_ln_bf16),
+            ("glimmer_vis_ln_mx8", self.vis_ln_mx8),
             ("glimmer_vis_mxfp8_to_bf16", self.vis_mxfp8_to_bf16),
             ("glimmer_vis_nvfp4_to_bf16", self.vis_nvfp4_to_bf16),
+            ("glimmer_vis_bf16_up_gelu_mx8", self.vis_bf16_up_gelu_mx8),
             ("glimmer_vis_qkv_rope2d", self.vis_qkv_rope2d),
+            ("glimmer_vis_qkv_rope2d_bf16", self.vis_qkv_rope2d_bf16),
             ("glimmer_vis_attn_hd96", self.vis_attn_hd96),
+            ("glimmer_vis_attn_hd96_tc", self.vis_attn_hd96_tc),
             ("glimmer_vis_bias_res", self.vis_bias_res),
             ("glimmer_vis_bias_gelu_bf16", self.vis_bias_gelu_bf16),
+            ("glimmer_vis_quant_mx8_1term", self.vis_quant_mx8_1term),
             ("glimmer_vis_post_shuffle", self.vis_post_shuffle),
             ("glimmer_vis_rms_inplace", self.vis_rms_inplace),
             (
@@ -2749,9 +3673,35 @@ impl<'a> GlimmerKernels<'a> {
     pub fn launch_greedy_rows(
         &self,
         stream: CuStream,
+        hraw: CuDevicePtr,
+        banned: CuDevicePtr,
+        num_banned: u32,
+        part_max: CuDevicePtr,
+        part_sum: CuDevicePtr,
+        part_id: CuDevicePtr,
+        out_ids: CuDevicePtr,
+        out_pmax: CuDevicePtr,
+        rows: u32,
+        vocab_size: u32,
+        ld_hraw: u32,
+        mult: f32,
+        softcap: f32,
+    ) -> Result<(), CudaError> {
+        self.launch_greedy_rows_per_seg(
+            stream, hraw, banned, num_banned, 0, rows, part_max, part_sum, part_id, out_ids,
+            out_pmax, rows, vocab_size, ld_hraw, mult, softcap,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_greedy_rows_per_seg(
+        &self,
+        stream: CuStream,
         mut hraw: CuDevicePtr,
         mut banned: CuDevicePtr,
-        mut num_banned: u32,
+        num_banned0: u32,
+        num_banned1: u32,
+        seg0_rows: u32,
         mut part_max: CuDevicePtr,
         mut part_sum: CuDevicePtr,
         mut part_id: CuDevicePtr,
@@ -2766,11 +3716,20 @@ impl<'a> GlimmerKernels<'a> {
         if rows == 0 || vocab_size == 0 {
             return Ok(());
         }
-        let mut num_chunks = vocab_size.div_ceil(GLIMMER_LOGPROB_CHUNK as u32);
+        let chunks_usize = (vocab_size as usize).div_ceil(GLIMMER_LOGPROB_CHUNK);
+        if chunks_usize > GLIMMER_MAX_LOGPROB_CHUNKS {
+            return Err(CudaError::InvalidArg(format!(
+                "vocab_size {vocab_size} requires {chunks_usize} chunks > max {}",
+                GLIMMER_MAX_LOGPROB_CHUNKS
+            )));
+        }
+        let mut num_chunks = chunks_usize as u32;
+        let mut banned_meta =
+            (num_banned0.min(16) & 0xff) | ((num_banned1.min(16) & 0xff) << 8) | (seg0_rows << 16);
         let mut c_args: [*mut c_void; 12] = [
             &mut hraw as *mut CuDevicePtr as *mut c_void,
             &mut banned as *mut CuDevicePtr as *mut c_void,
-            &mut num_banned as *mut u32 as *mut c_void,
+            &mut banned_meta as *mut u32 as *mut c_void,
             &mut part_max as *mut CuDevicePtr as *mut c_void,
             &mut part_sum as *mut CuDevicePtr as *mut c_void,
             &mut part_id as *mut CuDevicePtr as *mut c_void,
@@ -2817,7 +3776,14 @@ impl<'a> GlimmerKernels<'a> {
         if rows == 0 || vocab_size == 0 {
             return Ok(());
         }
-        let mut num_chunks = vocab_size.div_ceil(GLIMMER_LOGPROB_CHUNK as u32);
+        let chunks_usize = (vocab_size as usize).div_ceil(GLIMMER_LOGPROB_CHUNK);
+        if chunks_usize > GLIMMER_MAX_LOGPROB_CHUNKS {
+            return Err(CudaError::InvalidArg(format!(
+                "dflash vocab_size {vocab_size} requires {chunks_usize} chunks > max {}",
+                GLIMMER_MAX_LOGPROB_CHUNKS
+            )));
+        }
+        let mut num_chunks = chunks_usize as u32;
         let mut c_args: [*mut c_void; 10] = [
             &mut hraw as *mut CuDevicePtr as *mut c_void,
             &mut part_max as *mut CuDevicePtr as *mut c_void,
@@ -3259,6 +4225,16 @@ impl<'a> GlimmerKernels<'a> {
 
 impl Drop for GlimmerKernels<'_> {
     fn drop(&mut self) {
+        for ev in self.farkv_copy_done {
+            if !ev.is_null() {
+                let _ = self.rt.destroy_event(ev);
+            }
+        }
+        for ev in self.farkv_stage_free {
+            if !ev.is_null() {
+                let _ = self.rt.destroy_event(ev);
+            }
+        }
         if self.d_wgemm_tickets != 0 {
             let _ = self.rt.free_bytes(self.d_wgemm_tickets);
         }

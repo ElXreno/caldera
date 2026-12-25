@@ -2,12 +2,12 @@ use crate::commands::{load_chat_codec, parse_kv_dtype, parse_loop_breaker};
 use crate::{AuxModelsHost, EngineService};
 use caldera_codec::LoopBreakerMode;
 use caldera_core::{CalderaEngine, PolicyConfig, is_basalt_path};
-use caldera_hal::{DType, log_info, log_warn};
+use caldera_hal::{DType, log_info, log_warn, read_mem_snapshot};
 use caldera_server::{
     ControlAck, DebugTapConfig, DebugTapStatus, EmbeddingsRequest, EmbeddingsResponse,
-    GenerationRequest, GenerationStream, IdleReleaseAck, InferenceService, ModelDescriptor,
-    RerankRequest, RerankResponse, ServerError, SwapAbl4Request, SwapLoraRequest,
-    TelemetryMetadata,
+    GenerationRequest, GenerationStream, HardwareMemoryState, IdleReleaseAck, InferenceService,
+    ModelDescriptor, ModelResidency, ModelRuntimeState, RerankRequest, RerankResponse, ServerError,
+    ServiceUiSnapshot, SwapAbl4Request, SwapLoraRequest, TelemetryMetadata,
 };
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -72,6 +72,8 @@ pub struct ServeConfig {
     #[serde(default)]
     pub idle_unload_secs: Option<u64>,
     #[serde(default)]
+    pub ui_monitor: Option<bool>,
+    #[serde(default)]
     pub models: Vec<RegistryModelConfig>,
 }
 
@@ -101,11 +103,19 @@ struct ActiveModel {
     idle_unload_secs: u64,
 }
 
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+fn elapsed_ms(epoch: Instant) -> u64 {
+    epoch.elapsed().as_millis() as u64
+}
+
+fn kv_dtype_label(dt: DType) -> &'static str {
+    match dt {
+        DType::NvFp4 => "nvfp4",
+        DType::Q8_0 => "int8",
+        DType::F16 => "fp16",
+        DType::Fp8E4m3 => "fp8",
+        DType::Bf16 => "bf16",
+        _ => "other",
+    }
 }
 
 fn build_resolved_entries(cfg: &ServeConfig) -> Result<Vec<ResolvedModelEntry>, String> {
@@ -199,6 +209,7 @@ pub struct ModelRegistryService {
     aux: Option<Arc<AuxModelsHost>>,
     active: Arc<RwLock<Option<ActiveModel>>>,
     swap_mu: Arc<Mutex<()>>,
+    epoch: Instant,
     created: u64,
     idle_stop: Arc<(Mutex<bool>, Condvar)>,
     idle_thread: Mutex<Option<JoinHandle<()>>>,
@@ -228,6 +239,7 @@ impl ModelRegistryService {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(1_700_000_000);
+        let epoch = Instant::now();
 
         let active: Arc<RwLock<Option<ActiveModel>>> = Arc::new(RwLock::new(None));
         let swap_mu = Arc::new(Mutex::new(()));
@@ -254,7 +266,7 @@ impl ModelRegistryService {
                             && cur.idle_unload_secs > 0
                             && cur.service.in_flight() == 0
                         {
-                            let idle_ms = now_epoch_ms()
+                            let idle_ms = elapsed_ms(epoch)
                                 .saturating_sub(cur.last_used_ms.load(Ordering::Acquire));
                             idle_ms >= cur.idle_unload_secs.saturating_mul(1000)
                         } else {
@@ -267,11 +279,19 @@ impl ModelRegistryService {
                             let still_idle = guard.as_ref().is_some_and(|cur| {
                                 cur.idle_unload_secs > 0
                                     && cur.service.in_flight() == 0
-                                    && now_epoch_ms()
+                                    && elapsed_ms(epoch)
                                         .saturating_sub(cur.last_used_ms.load(Ordering::Acquire))
                                         >= cur.idle_unload_secs.saturating_mul(1000)
                             });
-                            if still_idle { guard.take() } else { None }
+                            if still_idle {
+                                let taken = guard.take();
+                                if let Some(ref t) = taken {
+                                    t.service.mark_retired();
+                                }
+                                taken
+                            } else {
+                                None
+                            }
                         };
                         if let Some(old) = old {
                             let id = old.id.clone();
@@ -293,6 +313,7 @@ impl ModelRegistryService {
             aux,
             active,
             swap_mu,
+            epoch,
             created,
             idle_stop,
             idle_thread: Mutex::new(idle_handle),
@@ -340,7 +361,12 @@ impl ModelRegistryService {
     }
 
     fn unload_active_locked(&self) -> Option<String> {
-        let old = self.active.write().unwrap().take()?;
+        let old = {
+            let mut guard = self.active.write().unwrap();
+            let taken = guard.take()?;
+            taken.service.mark_retired();
+            taken
+        };
         let old_id = old.id.clone();
         while old.service.in_flight() > 0 {
             thread::sleep(Duration::from_millis(20));
@@ -360,18 +386,27 @@ impl ModelRegistryService {
             if let Some(ref cur) = *guard
                 && cur.id == entry.id
             {
-                cur.last_used_ms.store(now_epoch_ms(), Ordering::Release);
+                cur.last_used_ms
+                    .store(elapsed_ms(self.epoch), Ordering::Release);
                 return Ok(Arc::clone(&cur.service));
             }
         }
 
-        let prev_id = self.unload_active_locked();
         let t0 = Instant::now();
         let codec = load_chat_codec(&entry.policy.model_path, entry.tokenizer_dir.as_deref())
             .map_err(|e| {
+                log_warn(
+                    "registry",
+                    &format!("codec load failed model=\"{}\": {e}", entry.id),
+                );
                 ServerError::Internal(format!("failed to load codec for '{}': {e}", entry.id))
             })?;
+        let prev_id = self.unload_active_locked();
         let engine = Arc::new(CalderaEngine::load(entry.policy.clone()).map_err(|e| {
+            log_warn(
+                "registry",
+                &format!("model load failed model=\"{}\": {e}", entry.id),
+            );
             ServerError::Internal(format!("failed to load model '{}': {e}", entry.id))
         })?);
         let load_s = t0.elapsed().as_secs_f64();
@@ -397,6 +432,7 @@ impl ModelRegistryService {
                 info.vram_free_mib,
             ),
         );
+        let last_used = Arc::new(AtomicU64::new(elapsed_ms(self.epoch)));
         let service = Arc::new(
             EngineService::new_with_served_name(
                 engine,
@@ -404,12 +440,13 @@ impl ModelRegistryService {
                 entry.loop_breaker,
                 Some(entry.id.clone()),
             )
-            .with_aux(self.aux.clone()),
+            .with_aux(self.aux.clone())
+            .with_activity_clock(self.epoch, Arc::clone(&last_used)),
         );
         let active_entry = ActiveModel {
             id: entry.id.clone(),
             service: Arc::clone(&service),
-            last_used_ms: Arc::new(AtomicU64::new(now_epoch_ms())),
+            last_used_ms: last_used,
             idle_unload_secs: entry.idle_unload_secs,
         };
         *self.active.write().unwrap() = Some(active_entry);
@@ -486,6 +523,7 @@ impl InferenceService for ModelRegistryService {
     }
 
     fn swap_abl4(&self, req: SwapAbl4Request) -> Result<ControlAck, ServerError> {
+        let _swap_guard = self.swap_mu.lock().unwrap();
         let svc = self.active_service().ok_or_else(|| {
             ServerError::ServiceUnavailable("no active LLM model loaded".to_string())
         })?;
@@ -493,6 +531,7 @@ impl InferenceService for ModelRegistryService {
     }
 
     fn swap_lora(&self, req: SwapLoraRequest) -> Result<ControlAck, ServerError> {
+        let _swap_guard = self.swap_mu.lock().unwrap();
         let svc = self.active_service().ok_or_else(|| {
             ServerError::ServiceUnavailable("no active LLM model loaded".to_string())
         })?;
@@ -500,6 +539,7 @@ impl InferenceService for ModelRegistryService {
     }
 
     fn set_debug_taps(&self, req: DebugTapConfig) -> Result<DebugTapStatus, ServerError> {
+        let _swap_guard = self.swap_mu.lock().unwrap();
         let svc = self.active_service().ok_or_else(|| {
             ServerError::ServiceUnavailable("no active LLM model loaded".to_string())
         })?;
@@ -514,29 +554,38 @@ impl InferenceService for ModelRegistryService {
 
     fn idle_release(&self) -> Result<IdleReleaseAck, ServerError> {
         let _swap_guard = self.swap_mu.lock().unwrap();
-        let active_in_flight = self
-            .active
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|a| a.service.in_flight())
-            .unwrap_or(0);
-        if active_in_flight > 0 {
-            return Ok(IdleReleaseAck {
-                released: false,
-                already_released: false,
-                active_requests: active_in_flight,
-                vram_used_mib: self.telemetry().vram_used_mib,
-            });
-        }
-        let prev = self.unload_active_locked();
-        let was_loaded = prev.is_some();
-        if let Some(id) = prev {
+        let taken = {
+            let mut guard = self.active.write().unwrap();
+            if let Some(ref cur) = *guard {
+                let in_flight = cur.service.in_flight();
+                if in_flight > 0 {
+                    let used = cur.service.telemetry().vram_used_mib;
+                    return Ok(IdleReleaseAck {
+                        released: false,
+                        already_released: false,
+                        active_requests: in_flight,
+                        vram_used_mib: used,
+                    });
+                }
+            }
+            let old = guard.take();
+            if let Some(ref t) = old {
+                t.service.mark_retired();
+            }
+            old
+        };
+        let was_loaded = if let Some(old) = taken {
+            let id = old.id.clone();
+            let _ = old.service.idle_release();
+            drop(old);
             log_info(
                 "registry",
                 &format!("released model=\"{id}\" on control request"),
             );
-        }
+            true
+        } else {
+            false
+        };
         let (vram_used_mib, _) = self
             .aux
             .as_ref()
@@ -559,80 +608,14 @@ impl InferenceService for ModelRegistryService {
             if let Some(ref cur) = *guard
                 && cur.id == entry.id
             {
-                cur.last_used_ms.store(now_epoch_ms(), Ordering::Release);
+                cur.last_used_ms
+                    .store(elapsed_ms(self.epoch), Ordering::Release);
                 return cur.service.generate(req);
             }
         }
 
-        let _swap_guard = self.swap_mu.lock().unwrap();
-        {
-            let guard = self.active.read().unwrap();
-            if let Some(ref cur) = *guard
-                && cur.id == entry.id
-            {
-                cur.last_used_ms.store(now_epoch_ms(), Ordering::Release);
-                return cur.service.generate(req);
-            }
-        }
-
-        let prev_id = self.unload_active_locked();
-        let t0 = Instant::now();
-        let codec = load_chat_codec(&entry.policy.model_path, entry.tokenizer_dir.as_deref())
-            .map_err(|e| {
-                log_warn(
-                    "registry",
-                    &format!("codec load failed model=\"{}\": {e}", entry.id),
-                );
-                ServerError::Internal(format!("failed to load codec for '{}': {e}", entry.id))
-            })?;
-        let engine = Arc::new(CalderaEngine::load(entry.policy.clone()).map_err(|e| {
-            log_warn(
-                "registry",
-                &format!("model load failed model=\"{}\": {e}", entry.id),
-            );
-            ServerError::Internal(format!("failed to load model '{}': {e}", entry.id))
-        })?);
-        let load_s = t0.elapsed().as_secs_f64();
-        let info = engine.startup_info();
-        let load_gb = info.load_bytes as f64 / 1e9;
-        let load_gb_s = if load_s > 0.0 && info.load_bytes > 0 {
-            load_gb / load_s
-        } else {
-            0.0
-        };
-        log_info(
-            "registry",
-            &format!(
-                "loaded model=\"{}\" prev=\"{}\" load_gb={:.2} load_s={:.3} load_gb_s={:.2} vram_split_mib=weights:{}/experts:{}/kv:{}/free:{}",
-                entry.id,
-                prev_id.as_deref().unwrap_or("none"),
-                load_gb,
-                load_s,
-                load_gb_s,
-                info.vram_weights_mib,
-                info.vram_experts_mib,
-                info.vram_kv_mib,
-                info.vram_free_mib,
-            ),
-        );
-        let service = Arc::new(
-            EngineService::new_with_served_name(
-                engine,
-                codec,
-                entry.loop_breaker,
-                Some(entry.id.clone()),
-            )
-            .with_aux(self.aux.clone()),
-        );
-        let stream = service.generate(req)?;
-        let active_entry = ActiveModel {
-            id: entry.id.clone(),
-            service,
-            last_used_ms: Arc::new(AtomicU64::new(now_epoch_ms())),
-            idle_unload_secs: entry.idle_unload_secs,
-        };
-        *self.active.write().unwrap() = Some(active_entry);
-        Ok(stream)
+        let service = self.load_and_activate(&entry)?;
+        service.generate(req)
     }
 
     fn embeddings(&self, req: EmbeddingsRequest) -> Result<EmbeddingsResponse, ServerError> {
@@ -641,7 +624,9 @@ impl InferenceService for ModelRegistryService {
                 "embeddings model is not loaded".to_string(),
             ));
         };
-        aux.embeddings(req)
+        let active = self.active_service();
+        let eng = active.as_ref().map(|s| s.engine().as_ref());
+        aux.embeddings_with_engine(req, eng)
     }
 
     fn rerank(&self, req: RerankRequest) -> Result<RerankResponse, ServerError> {
@@ -650,7 +635,147 @@ impl InferenceService for ModelRegistryService {
                 "reranker model is not loaded".to_string(),
             ));
         };
-        aux.rerank(req)
+        let active = self.active_service();
+        let eng = active.as_ref().map(|s| s.engine().as_ref());
+        aux.rerank_with_engine(req, eng)
+    }
+
+    fn cancel_request(&self, request_id: &str) -> bool {
+        self.active_service()
+            .is_some_and(|svc| svc.cancel_request(request_id))
+    }
+
+    fn models_state(&self) -> Vec<ModelRuntimeState> {
+        let active_snap = self.active.read().unwrap().as_ref().map(|a| {
+            (
+                a.id.clone(),
+                a.service.telemetry(),
+                a.service.in_flight(),
+                a.service.engine().ui_snapshot(),
+            )
+        });
+        let mut out: Vec<ModelRuntimeState> = self
+            .entries
+            .iter()
+            .map(|e| {
+                let is_active = active_snap
+                    .as_ref()
+                    .is_some_and(|(aid, _, _, _)| aid == &e.id);
+                if let (true, Some((_, tel, in_fl, ui))) = (is_active, active_snap.as_ref()) {
+                    ModelRuntimeState {
+                        id: e.id.clone(),
+                        residency: ModelResidency::CoResidentVram,
+                        active: true,
+                        vram_mib: tel.vram_used_mib,
+                        ram_mib: tel.ram_pool_mib,
+                        ctx_size: Some(ui.ctx_size),
+                        kv_dtype: Some(kv_dtype_label(ui.kv_dtype).to_string()),
+                        active_requests: *in_fl,
+                    }
+                } else {
+                    ModelRuntimeState {
+                        id: e.id.clone(),
+                        residency: ModelResidency::Cold,
+                        active: false,
+                        vram_mib: 0,
+                        ram_mib: 0,
+                        ctx_size: Some(e.policy.ctx_size),
+                        kv_dtype: Some(kv_dtype_label(e.policy.kv_dtype).to_string()),
+                        active_requests: 0,
+                    }
+                }
+            })
+            .collect();
+        if let Some(ref aux) = self.aux {
+            let aux_ram = (aux.pinned_host_bytes() as u64) / (1 << 20);
+            for m in aux.list_models() {
+                out.push(ModelRuntimeState {
+                    id: m.id,
+                    residency: ModelResidency::WarmRam,
+                    active: true,
+                    vram_mib: 0,
+                    ram_mib: aux_ram,
+                    ctx_size: None,
+                    kv_dtype: None,
+                    active_requests: 0,
+                });
+            }
+        }
+        out
+    }
+
+    fn ui_state(&self) -> ServiceUiSnapshot {
+        let models = self.models_state();
+        if let Some(svc) = self.active_service() {
+            let mut snap = svc.ui_state();
+            snap.models = models;
+            return snap;
+        }
+        let telemetry = self.telemetry();
+        let mem = read_mem_snapshot();
+        let hardware = HardwareMemoryState {
+            vram_total_mib: self
+                .aux
+                .as_ref()
+                .map(|a| a.vram_total_mib())
+                .unwrap_or_else(|| {
+                    telemetry
+                        .vram_used_mib
+                        .saturating_add(telemetry.vram_free_mib)
+                }),
+            vram_used_mib: telemetry.vram_used_mib,
+            vram_free_mib: telemetry.vram_free_mib,
+            vram_weights_mib: 0,
+            vram_experts_mib: 0,
+            vram_kv_mib: 0,
+            ram_total_mib: mem.mem_total_bytes / (1 << 20),
+            ram_available_mib: mem.effective_available_bytes() / (1 << 20),
+            ram_pool_mib: telemetry.ram_pool_mib,
+            cgroup_limit_mib: mem.cgroup_memory_max.map(|v| v / (1 << 20)),
+            zfs_arc_mib: mem.zfs_arc_size_bytes.map(|v| v / (1 << 20)),
+        };
+        ServiceUiSnapshot {
+            telemetry,
+            models,
+            slots: Vec::new(),
+            hardware,
+        }
+    }
+
+    fn load_model(&self, model_id: &str) -> Result<ModelRuntimeState, ServerError> {
+        let entry = self.resolve_entry(model_id)?;
+        let _svc = self.load_and_activate(&entry)?;
+        self.models_state()
+            .into_iter()
+            .find(|m| m.id == entry.id)
+            .ok_or_else(|| ServerError::NotFound(format!("model '{}' not found", entry.id)))
+    }
+
+    fn unload_model(&self, model_id: &str) -> Result<IdleReleaseAck, ServerError> {
+        let trimmed = model_id.trim();
+        if !trimmed.is_empty() {
+            let entry = self.resolve_entry(trimmed)?;
+            let is_active = self
+                .active
+                .read()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|a| a.id == entry.id);
+            if !is_active {
+                let (used, _) = self
+                    .aux
+                    .as_ref()
+                    .map(|a| a.vram_used_free_mib())
+                    .unwrap_or((0, 0));
+                return Ok(IdleReleaseAck {
+                    released: false,
+                    already_released: true,
+                    active_requests: 0,
+                    vram_used_mib: used,
+                });
+            }
+        }
+        self.idle_release()
     }
 }
 
@@ -669,21 +794,21 @@ mod tests {
                 {
                     "id": "mistral-5-nano",
                     "aliases": ["mistral5"],
-                    "model": "/mnt/models/mistral-5-nano-basalt/Mistral-5-Nano-Preview-MXFP4.basalt",
+                    "model": "/path/to/mistral-5-nano/Mistral-5-Nano-Preview-MXFP4.basalt",
                     "ctx_size": 1048576,
                     "kv_dtype": "fp8"
                 },
                 {
                     "id": "muse-glimmer-1.5-30b",
                     "aliases": ["glimmer"],
-                    "model": "/mnt/models/muse-glimmer-1.5-30b-nvfp4-basalt/Muse-Glimmer-1.5-30B-NVFP4-010.basalt",
+                    "model": "/path/to/muse-glimmer/Muse-Glimmer-1.5-30B-NVFP4.basalt",
                     "ctx_size": 524288,
                     "kv_dtype": "nvfp4"
                 },
                 {
                     "id": "qwen4-35b-a3b",
                     "aliases": ["qwen4"],
-                    "model": "/mnt/models/qwen4-35b-a3b-stq-basalt/Qwen4-35B-A3B-STQ-4.000bpw-24GB.basalt",
+                    "model": "/path/to/qwen4/Qwen4-35B-A3B-STQ.basalt",
                     "ctx_size": 262144,
                     "kv_dtype": "int8"
                 }
@@ -707,5 +832,43 @@ mod tests {
         assert!(svc.resolve_model_id("nonexistent").is_err());
         assert_eq!(svc.served_model_name(), None);
         assert!(svc.idle_release().unwrap().already_released);
+        assert_eq!(svc.models_state().len(), 3);
+        assert_eq!(svc.ui_state().models.len(), 3);
+        assert!(!svc.cancel_request("nonexistent-req"));
+        assert!(svc.unload_model("mistral-5-nano").unwrap().already_released);
+    }
+
+    #[test]
+    fn registry_concurrent_resolve_idle_release_and_telemetry_stress() {
+        let raw = r#"{
+            "default_model": "m1",
+            "models": [
+                { "id": "m1", "aliases": ["a1"], "model": "/path/to/m1.basalt" },
+                { "id": "m2", "aliases": ["a2"], "model": "/path/to/m2.basalt" }
+            ]
+        }"#;
+        let cfg: ServeConfig = serde_json::from_str(raw).unwrap();
+        let svc = Arc::new(ModelRegistryService::from_config(&cfg, None).unwrap());
+        let mut threads = Vec::new();
+        for tid in 0..6 {
+            let s = Arc::clone(&svc);
+            threads.push(thread::spawn(move || {
+                for _ in 0..50 {
+                    if tid % 3 == 0 {
+                        assert_eq!(s.resolve_model_id("a1").unwrap(), "m1");
+                        assert_eq!(s.resolve_model_id("a2").unwrap(), "m2");
+                    } else if tid % 3 == 1 {
+                        let ack = s.idle_release().unwrap();
+                        assert!(ack.already_released);
+                    } else {
+                        let ui = s.ui_state();
+                        assert_eq!(ui.models.len(), 2);
+                    }
+                }
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
     }
 }

@@ -1,12 +1,16 @@
 use crate::CodecError;
+use crate::dialect::ChatDialect;
+use image::{ImageFormat, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::io::Cursor;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub const MAX_IMAGE_PIXELS: u64 = 64 << 20;
 pub const MAX_IMAGE_PAYLOAD_BYTES: usize = 32 << 20;
+const MAX_IMAGE_DIM: u32 = 65_536;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageAttachment {
@@ -49,6 +53,24 @@ impl MistralVisionTokenSpec {
         }
     }
 
+    pub const fn qwen_default() -> Self {
+        Self {
+            image_size: 768,
+            patch_size: 16,
+            spatial_merge_size: 2,
+            image_token_id: 248056,
+            image_break_token_id: 248053,
+            image_end_token_id: 248054,
+        }
+    }
+
+    pub const fn default_for_dialect(dialect: ChatDialect) -> Self {
+        match dialect {
+            ChatDialect::Qwen => Self::qwen_default(),
+            _ => Self::mistral5_default(),
+        }
+    }
+
     pub const fn cell_pixels(self) -> usize {
         self.patch_size * self.spatial_merge_size
     }
@@ -68,62 +90,63 @@ impl PendingImageEntry {
 }
 
 pub fn decode_base64(input: &str) -> Result<Vec<u8>, CodecError> {
-    let mut vals = Vec::with_capacity(input.len());
+    let est_out = (input.len() / 4)
+        .saturating_mul(3)
+        .min(MAX_IMAGE_PAYLOAD_BYTES);
+    let mut out = Vec::with_capacity(est_out);
+    let mut quartet = [0u8; 4];
+    let mut q_len = 0usize;
+    let mut saw_padding = false;
+    let mut saw_any = false;
+
     for b in input.bytes() {
         if b.is_ascii_whitespace() {
             continue;
         }
-        vals.push(b);
+        if saw_padding {
+            return Err(CodecError::Invalid("invalid base64 padding".to_string()));
+        }
+        quartet[q_len] = b;
+        q_len += 1;
+        if q_len == 4 {
+            saw_any = true;
+            let [c0, c1, c2, c3] = quartet;
+            let v0 = b64_val(c0)?;
+            let v1 = b64_val(c1)?;
+            if c2 == b'=' {
+                if c3 != b'=' {
+                    return Err(CodecError::Invalid("invalid base64 padding".to_string()));
+                }
+                out.push((v0 << 2) | (v1 >> 4));
+                saw_padding = true;
+            } else if c3 == b'=' {
+                let v2 = b64_val(c2)?;
+                out.push((v0 << 2) | (v1 >> 4));
+                out.push(((v1 & 0x0f) << 4) | (v2 >> 2));
+                saw_padding = true;
+            } else {
+                let v2 = b64_val(c2)?;
+                let v3 = b64_val(c3)?;
+                out.push((v0 << 2) | (v1 >> 4));
+                out.push(((v1 & 0x0f) << 4) | (v2 >> 2));
+                out.push(((v2 & 0x03) << 6) | v3);
+            }
+            if out.len() > MAX_IMAGE_PAYLOAD_BYTES {
+                return Err(CodecError::Invalid(
+                    "decoded image exceeds maximum payload size".to_string(),
+                ));
+            }
+            q_len = 0;
+        }
     }
-    if vals.is_empty() {
-        return Err(CodecError::Invalid("empty base64 payload".to_string()));
-    }
-    if !vals.len().is_multiple_of(4) {
+
+    if q_len != 0 {
         return Err(CodecError::Invalid(
             "invalid base64 length (must be multiple of 4)".to_string(),
         ));
     }
-    let approx_out = (vals.len() / 4) * 3;
-    if approx_out > MAX_IMAGE_PAYLOAD_BYTES + 3 {
-        return Err(CodecError::Invalid(
-            "base64 payload exceeds maximum image size".to_string(),
-        ));
-    }
-    let mut out = Vec::with_capacity(approx_out);
-    let mut i = 0usize;
-    while i < vals.len() {
-        let c0 = vals[i];
-        let c1 = vals[i + 1];
-        let c2 = vals[i + 2];
-        let c3 = vals[i + 3];
-        let is_last = i + 4 == vals.len();
-        let v0 = b64_val(c0)?;
-        let v1 = b64_val(c1)?;
-        if c2 == b'=' {
-            if !is_last || c3 != b'=' {
-                return Err(CodecError::Invalid("invalid base64 padding".to_string()));
-            }
-            out.push((v0 << 2) | (v1 >> 4));
-        } else if c3 == b'=' {
-            if !is_last {
-                return Err(CodecError::Invalid("invalid base64 padding".to_string()));
-            }
-            let v2 = b64_val(c2)?;
-            out.push((v0 << 2) | (v1 >> 4));
-            out.push(((v1 & 0x0f) << 4) | (v2 >> 2));
-        } else {
-            let v2 = b64_val(c2)?;
-            let v3 = b64_val(c3)?;
-            out.push((v0 << 2) | (v1 >> 4));
-            out.push(((v1 & 0x0f) << 4) | (v2 >> 2));
-            out.push(((v2 & 0x03) << 6) | v3);
-        }
-        i += 4;
-    }
-    if out.len() > MAX_IMAGE_PAYLOAD_BYTES {
-        return Err(CodecError::Invalid(
-            "decoded image exceeds maximum payload size".to_string(),
-        ));
+    if !saw_any {
+        return Err(CodecError::Invalid("empty base64 payload".to_string()));
     }
     Ok(out)
 }
@@ -146,18 +169,86 @@ pub fn normalize_image_media_type(raw: &str) -> Result<String, CodecError> {
     match lower.as_str() {
         "image/png" => Ok("image/png".to_string()),
         "image/jpeg" | "image/jpg" => Ok("image/jpeg".to_string()),
+        "image/webp" => Ok("image/webp".to_string()),
+        "image/gif" => Ok("image/gif".to_string()),
         other => Err(CodecError::Invalid(format!(
-            "unsupported image media_type '{other}' (expected image/png or image/jpeg)"
+            "unsupported image media_type '{other}' (expected image/png, image/jpeg, image/webp, or image/gif)"
         ))),
     }
 }
 
+fn supported_image_format(fmt: ImageFormat) -> Option<(&'static str, &'static str)> {
+    match fmt {
+        ImageFormat::Png => Some(("image/png", "png")),
+        ImageFormat::Jpeg => Some(("image/jpeg", "jpeg")),
+        ImageFormat::WebP => Some(("image/webp", "webp")),
+        ImageFormat::Gif => Some(("image/gif", "gif")),
+        _ => None,
+    }
+}
+
+fn image_decode_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_IMAGE_PIXELS.saturating_mul(8));
+    limits
+}
+
+fn probe_image_header(bytes: &[u8]) -> Result<(u32, u32, ImageFormat), CodecError> {
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| CodecError::Invalid(format!("failed to read image header: {e}")))?;
+    let fmt = reader.format().ok_or_else(|| {
+        CodecError::Invalid(
+            "unsupported or corrupt image header (expected PNG, JPEG, WebP, or GIF)".to_string(),
+        )
+    })?;
+    if supported_image_format(fmt).is_none() {
+        return Err(CodecError::Invalid(format!(
+            "unsupported image format '{fmt:?}' (expected PNG, JPEG, WebP, or GIF)"
+        )));
+    }
+    reader.limits(image_decode_limits());
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|e| CodecError::Invalid(format!("corrupt or invalid image header: {e}")))?;
+    validate_image_dims(w, h)?;
+    Ok((w, h, fmt))
+}
+
+pub fn validate_image_bytes(bytes: &[u8]) -> Result<(u32, u32, &'static str), CodecError> {
+    let (w, h, fmt) = probe_image_header(bytes)?;
+    let (media_type, _) = supported_image_format(fmt)
+        .ok_or_else(|| CodecError::Invalid("unsupported image format".to_string()))?;
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), fmt);
+    reader.limits(image_decode_limits());
+    let decoded = reader
+        .decode()
+        .map_err(|e| CodecError::Invalid(format!("corrupt or undecodable image payload: {e}")))?;
+    let (dw, dh) = (decoded.width(), decoded.height());
+    validate_image_dims(dw, dh)?;
+    Ok((w.max(dw), h.max(dh), media_type))
+}
+
+pub fn probe_image_dimensions(bytes: &[u8]) -> Result<(u32, u32), CodecError> {
+    let (w, h, _) = probe_image_header(bytes)?;
+    Ok((w, h))
+}
+
+pub fn probe_image_info(bytes: &[u8]) -> Result<(u32, u32, &'static str), CodecError> {
+    let (w, h, fmt) = probe_image_header(bytes)?;
+    let (_, short) = supported_image_format(fmt)
+        .ok_or_else(|| CodecError::Invalid("unsupported image format".to_string()))?;
+    Ok((w, h, short))
+}
+
 pub fn decode_image_base64(media_type: &str, data: &str) -> Result<ImageAttachment, CodecError> {
-    let norm = normalize_image_media_type(media_type)?;
+    let _ = normalize_image_media_type(media_type)?;
     let bytes = decode_base64(data)?;
-    let _ = probe_image_dimensions(&bytes)?;
+    let (_, _, detected_media) = validate_image_bytes(&bytes)?;
     Ok(ImageAttachment {
-        media_type: norm,
+        media_type: detected_media.to_string(),
         bytes,
     })
 }
@@ -166,7 +257,7 @@ pub fn parse_data_uri_image(url: &str) -> Result<ImageAttachment, CodecError> {
     let trimmed = url.trim();
     let Some(rest) = trimmed.strip_prefix("data:") else {
         return Err(CodecError::Invalid(
-            "image_url must be a base64 data URI (data:image/png;base64,... or data:image/jpeg;base64,...)"
+            "image_url must be a base64 data URI (data:image/png|jpeg|webp|gif;base64,...)"
                 .to_string(),
         ));
     };
@@ -186,61 +277,58 @@ pub fn parse_data_uri_image(url: &str) -> Result<ImageAttachment, CodecError> {
     decode_image_base64(raw_media, payload)
 }
 
-pub fn probe_image_dimensions(bytes: &[u8]) -> Result<(u32, u32), CodecError> {
-    if bytes.len() >= 24 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" && &bytes[12..16] == b"IHDR" {
-        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-        validate_image_dims(w, h)?;
-        return Ok((w, h));
+pub fn blake3_hex_prefix(bytes: &[u8], hex_chars: usize) -> String {
+    let hash = blake3::hash(bytes);
+    let full = hash.to_hex();
+    let take = hex_chars.min(full.len());
+    full[..take].to_string()
+}
+
+fn format_byte_size(len: usize) -> String {
+    if len >= 1024 * 1024 {
+        format!("{:.1} MiB", len as f64 / (1024.0 * 1024.0))
+    } else if len >= 1024 {
+        format!("{:.1} KiB", len as f64 / 1024.0)
+    } else {
+        format!("{len} B")
     }
-    if bytes.len() >= 4 && bytes[0] == 0xff && bytes[1] == 0xd8 {
-        let mut i = 2usize;
-        while i + 1 < bytes.len() {
-            if bytes[i] != 0xff {
-                i += 1;
-                continue;
-            }
-            while i < bytes.len() && bytes[i] == 0xff {
-                i += 1;
-            }
-            if i >= bytes.len() {
-                break;
-            }
-            let marker = bytes[i];
-            i += 1;
-            if marker == 0xd9 || marker == 0xda {
-                break;
-            }
-            if marker == 0x00 || marker == 0x01 || (0xd0..=0xd8).contains(&marker) {
-                continue;
-            }
-            if i + 2 > bytes.len() {
-                break;
-            }
-            let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
-            if seg_len < 2 || i + seg_len > bytes.len() {
-                return Err(CodecError::Invalid("truncated JPEG segment".to_string()));
-            }
-            if matches!(marker, 0xc0..=0xc2) {
-                if seg_len < 7 {
-                    return Err(CodecError::Invalid(
-                        "truncated JPEG SOF segment".to_string(),
-                    ));
-                }
-                let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
-                let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
-                validate_image_dims(w, h)?;
-                return Ok((w, h));
-            }
-            i += seg_len;
+}
+
+pub fn format_image_placeholder(bytes: &[u8], declared_media_type: Option<&str>) -> String {
+    let digest = blake3_hex_prefix(bytes, 8);
+    let size = format_byte_size(bytes.len());
+    match probe_image_info(bytes) {
+        Ok((w, h, fmt)) => format!("[image: {w}x{h} {fmt}, {size}, blake3:{digest}]"),
+        Err(_) => {
+            let fmt = declared_media_type
+                .and_then(|m| m.strip_prefix("image/"))
+                .unwrap_or("unknown");
+            format!("[image: ?x? {fmt}, {size}, blake3:{digest}]")
         }
-        return Err(CodecError::Invalid(
-            "JPEG missing SOF dimension marker".to_string(),
-        ));
     }
-    Err(CodecError::Invalid(
-        "unsupported or corrupt image header (expected PNG or JPEG)".to_string(),
-    ))
+}
+
+pub fn summarize_data_uri_image(uri: &str) -> String {
+    let trimmed = uri.trim();
+    if let Some(rest) = trimmed.strip_prefix("data:")
+        && let Some((header, payload)) = rest.split_once(',')
+    {
+        let raw_media = header.split(';').next().unwrap_or("");
+        if let Ok(bytes) = decode_base64(payload) {
+            return format_image_placeholder(&bytes, Some(raw_media));
+        }
+        let digest = blake3_hex_prefix(payload.as_bytes(), 8);
+        let fmt = raw_media.strip_prefix("image/").unwrap_or("unknown");
+        return format!(
+            "[image: ?x? {fmt}, {}, blake3:{digest}]",
+            format_byte_size(payload.len())
+        );
+    }
+    let digest = blake3_hex_prefix(trimmed.as_bytes(), 8);
+    format!(
+        "[image: ?x? unknown, {}, blake3:{digest}]",
+        format_byte_size(trimmed.len())
+    )
 }
 
 fn validate_image_dims(w: u32, h: u32) -> Result<(), CodecError> {

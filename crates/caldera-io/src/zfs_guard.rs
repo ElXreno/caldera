@@ -118,7 +118,9 @@ pub fn check_zfs_mmap_allowed(path: impl AsRef<Path>) -> Result<(), IoError> {
         return Ok(());
     }
     let id = stat_path(p)?;
-    let guard = active_zfs_direct().lock().unwrap();
+    let guard = active_zfs_direct()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if guard.get(&id).copied().unwrap_or(0) > 0 {
         return Err(IoError::ZfsMmapConflict(p.to_path_buf()));
     }
@@ -156,15 +158,15 @@ impl DirectFile {
         let cstr = CString::new(p.as_os_str().as_bytes())
             .map_err(|_| IoError::InvalidArg("path contains interior NUL byte".into()))?;
         let flags = if direct_io {
-            libc::O_RDONLY | libc::O_DIRECT
+            libc::O_RDONLY | libc::O_DIRECT | libc::O_CLOEXEC
         } else {
-            libc::O_RDONLY
+            libc::O_RDONLY | libc::O_CLOEXEC
         };
         let fd = unsafe { libc::open(cstr.as_ptr(), flags) };
         if fd < 0 {
             return Err(IoError::Os(std::io::Error::last_os_error()));
         }
-        Self::finish_open(fd, p.to_path_buf(), fs_kind, direct_io)
+        Self::finish_open(fd, p.to_path_buf(), fs_kind, direct_io, false)
     }
 
     pub fn create_write_once(path: impl AsRef<Path>) -> Result<Self, IoError> {
@@ -173,7 +175,7 @@ impl DirectFile {
         let direct_io = fs_kind != FsKind::Tmpfs;
         let cstr = CString::new(p.as_os_str().as_bytes())
             .map_err(|_| IoError::InvalidArg("path contains interior NUL byte".into()))?;
-        let mut flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL;
+        let mut flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC;
         if direct_io {
             flags |= libc::O_DIRECT;
         }
@@ -181,7 +183,7 @@ impl DirectFile {
         if fd < 0 {
             return Err(IoError::Os(std::io::Error::last_os_error()));
         }
-        Self::finish_open(fd, p.to_path_buf(), fs_kind, direct_io)
+        Self::finish_open(fd, p.to_path_buf(), fs_kind, direct_io, true)
     }
 
     fn finish_open(
@@ -189,11 +191,18 @@ impl DirectFile {
         path: PathBuf,
         fs_kind: FsKind,
         direct_io: bool,
+        unlink_on_err: bool,
     ) -> Result<Self, IoError> {
+        let fail_cleanup = |path_ref: &Path| {
+            unsafe { libc::close(fd) };
+            if unlink_on_err {
+                let _ = fs::remove_file(path_ref);
+            }
+        };
         let identity = match stat_fd(fd) {
             Ok(id) => id,
             Err(e) => {
-                unsafe { libc::close(fd) };
+                fail_cleanup(&path);
                 return Err(e);
             }
         };
@@ -201,15 +210,17 @@ impl DirectFile {
             let proc_maps = match fs::read_to_string("/proc/self/maps") {
                 Ok(s) => s,
                 Err(e) => {
-                    unsafe { libc::close(fd) };
+                    fail_cleanup(&path);
                     return Err(IoError::Os(e));
                 }
             };
             if let Err(e) = enforce_no_zfs_mmap_with_direct(fs_kind, identity, &path, &proc_maps) {
-                unsafe { libc::close(fd) };
+                fail_cleanup(&path);
                 return Err(e);
             }
-            let mut guard = active_zfs_direct().lock().unwrap();
+            let mut guard = active_zfs_direct()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             *guard.entry(identity).or_insert(0) += 1;
         }
         Ok(Self {
@@ -286,7 +297,9 @@ impl Drop for DirectFile {
     fn drop(&mut self) {
         unsafe { libc::close(self.fd) };
         if self.fs_kind == FsKind::Zfs && self.direct_io {
-            let mut guard = active_zfs_direct().lock().unwrap();
+            let mut guard = active_zfs_direct()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(count) = guard.get_mut(&self.identity) {
                 if *count <= 1 {
                     guard.remove(&self.identity);
@@ -402,16 +415,44 @@ mod tests {
 
             let id = FileIdentity { dev, ino: 987_654 };
             let maps = format!(
-                "7f0000000000-7f0000001000 r--p 00000000 {maj:02x}:{min:02x} 987654 /mnt/models-mirror/model.bin\n"
+                "7f0000000000-7f0000001000 r--p 00000000 {maj:02x}:{min:02x} 987654 /tmp/caldera-mirror/model.bin\n"
             );
             assert!(is_file_mapped_in_proc_maps(id, &maps));
             let res = enforce_no_zfs_mmap_with_direct(
                 FsKind::Zfs,
                 id,
-                Path::new("/mnt/models-mirror/model.bin"),
+                Path::new("/tmp/caldera-mirror/model.bin"),
                 &maps,
             );
             assert!(matches!(res, Err(IoError::ZfsMmapConflict(_))));
         }
+    }
+
+    #[test]
+    fn direct_file_sets_cloexec_and_unlinks_on_failed_create_finish() {
+        let path =
+            std::env::temp_dir().join(format!("caldera_cloexec_test_{}.bin", std::process::id()));
+        let _ = fs::remove_file(&path);
+        {
+            let created = DirectFile::create_write_once(&path).unwrap();
+            let fd_flags = unsafe { libc::fcntl(created.fd(), libc::F_GETFD) };
+            assert!(fd_flags >= 0);
+            assert_ne!(fd_flags & libc::FD_CLOEXEC, 0);
+        }
+        {
+            let ro = DirectFile::open_readonly(&path).unwrap();
+            let fd_flags = unsafe { libc::fcntl(ro.fd(), libc::F_GETFD) };
+            assert!(fd_flags >= 0);
+            assert_ne!(fd_flags & libc::FD_CLOEXEC, 0);
+        }
+        let _ = fs::remove_file(&path);
+
+        let fail_path =
+            std::env::temp_dir().join(format!("caldera_unlink_on_err_{}.bin", std::process::id()));
+        fs::write(&fail_path, b"temp").unwrap();
+        assert!(fail_path.exists());
+        let res = DirectFile::finish_open(-1, fail_path.clone(), FsKind::Other, false, true);
+        assert!(res.is_err());
+        assert!(!fail_path.exists());
     }
 }
