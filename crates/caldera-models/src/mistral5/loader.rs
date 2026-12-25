@@ -12,14 +12,11 @@ use crate::backend::{ModelTopology, PosEncodingKind, SideTableSchema};
 use crate::common::adapters::{RuntimeAdapterSlots, compute_adapter_identity_hash};
 use crate::common::arena_host::{
     BasaltUringDiskFallback, DensePlanner, HostTokenEmbd, capture_mem_audit,
-    init_brokered_vram_arena, lend_free_sbs_to_experts,
+    ensure_two_sided_kv_sbs_mapped, init_brokered_vram_arena, lend_free_sbs_to_experts,
     load_host_vmm_experts_from_basalt_with_fallback, reclaim_expert_sbs,
     upload_dense_slab_from_basalt,
 };
-use crate::common::kv::{
-    PrefixBundleDims, alloc_gdp_slot_with_reclaim, alloc_kv_page_with_reclaim,
-    park_prefix_block_common, restore_prefix_block_common,
-};
+use crate::common::kv::{PrefixBundleDims, park_prefix_block_common, restore_prefix_block_common};
 use crate::common::moe::{
     create_moe_bell_for_store, detect_mxfp4_down_colmajor, poll_and_sync_promotions_common,
     register_store_on_shared_bell, schedule_async_promotions_common, seed_expert_cache_to_vram,
@@ -34,11 +31,11 @@ use crate::mistral5_profile::MISTRAL5_RANKED_EXPERTS;
 use crate::{Mistral5BlockKind, Mistral5BlockSpec, Mistral5Config, ModelConfig, ModelError};
 use caldera_cpu::BellControlBlock;
 use caldera_cuda::{
-    ArenaOwnerId, BrokeredVmmArena, CuDevicePtr, CuStream, CudaRuntimeRef, GpuBuffer,
-    HostVmmExpertStore, KernelLibrary, MISTRAL5_HOST_CHUNK_BYTES, MXFP4_QUANT3_BLOCK_BYTES,
-    MappedBellBuffer, MxHeadProxyPackParams, NvrtcGemmBackend, OwnedCuEvent, OwnedCuStream,
-    PinnedHostMmap, SideStreamForkJoin, TwoSidedSuperblockArena, VramBroker, WarmGpuSlice,
-    WarmRamBundle, mx_head_proxy_bytes,
+    ArenaOwnerId, CuDevicePtr, CuStream, CudaError, CudaRuntimeRef, GpuBuffer, HostVmmExpertStore,
+    KernelLibrary, MISTRAL5_HOST_CHUNK_BYTES, MXFP4_QUANT3_BLOCK_BYTES, MappedBellBuffer,
+    MxHeadProxyPackParams, NvrtcGemmBackend, OwnedCuEvent, OwnedCuStream, PinnedHostMmap,
+    SideStreamForkJoin, TwoSidedSuperblockArena, VramBroker, WarmGpuSlice, WarmRamBundle,
+    mx_head_proxy_bytes,
 };
 use caldera_formats::{Abl4File, BasaltFile, DenseLoraFile, ExpertLayoutTable, WeightFormat};
 use caldera_hal::{
@@ -2201,10 +2198,11 @@ impl Mistral5Model {
         self.ensure_not_demoted()?;
         self.quiesce_for_vram_reclaim()?;
         let rt = Arc::clone(&self.rt);
-        let expert_cache = &mut self.expert_cache;
+        let expert_cache = std::cell::RefCell::new(&mut self.expert_cache);
         let vram_vmm = &mut self.vram_vmm;
         let phase_arena_bytes = &mut self.phase_profile.arena_bytes;
-        let mut reclaimed_any = false;
+        let reclaimed_any = std::cell::Cell::new(false);
+        let migrated_any = std::cell::Cell::new(false);
         let restored = restore_prefix_block_common(
             &rt,
             &mut self.arena,
@@ -2218,15 +2216,35 @@ impl Mistral5Model {
             bundle_path,
             hash,
             |arena, need_sbs| {
-                let freed = reclaim_expert_sbs(arena, expert_cache, need_sbs);
+                let freed = reclaim_expert_sbs(arena, *expert_cache.borrow_mut(), need_sbs);
                 if freed > 0 {
-                    reclaimed_any = true;
+                    reclaimed_any.set(true);
                 }
                 Ok(freed)
             },
-            |arena, need_sbs| map_kv_sbs_in_vmm(vram_vmm, arena, need_sbs, phase_arena_bytes),
+            |arena, need_sbs| {
+                let outcome = ensure_two_sided_kv_sbs_mapped(
+                    &rt,
+                    vram_vmm,
+                    arena,
+                    *expert_cache.borrow_mut(),
+                    need_sbs,
+                    phase_arena_bytes,
+                    || Ok(()),
+                )?;
+                if outcome.reclaimed_experts {
+                    reclaimed_any.set(true);
+                }
+                if outcome.remapped_slabs > 0 {
+                    migrated_any.set(true);
+                }
+                Ok(())
+            },
         )?;
-        if reclaimed_any {
+        if migrated_any.get() {
+            self.invalidate_captured_graphs();
+        }
+        if reclaimed_any.get() {
             self.refresh_all_on_card();
             self.refresh_expert_slot_profile();
             self.upload_vram_table_async(self.rt.compute_stream)?;
@@ -3112,12 +3130,42 @@ impl Mistral5Model {
     }
 
     pub(super) fn ensure_kv_sbs_mapped(&mut self, n_sbs: usize) -> Result<(), ModelError> {
-        map_kv_sbs_in_vmm(
+        if n_sbs == 0
+            || self.arena.kv_lo == 0
+            || self.vram_vmm.mapped_bytes() == self.vram_vmm.reserved_bytes()
+        {
+            return Ok(());
+        }
+        let sbs_per_slab = (self.vram_vmm.slab_bytes() / self.arena.superblock_bytes.max(1)).max(1);
+        let start_sb = self.arena.kv_lo.saturating_sub(n_sbs);
+        let end_sb = self.arena.kv_lo;
+        let first_slab = start_sb / sbs_per_slab;
+        let last_slab = (end_sb - 1) / sbs_per_slab;
+        let needs_map = (first_slab..=last_slab).any(|s| !self.vram_vmm.is_slab_mapped(s));
+        if !needs_map {
+            return Ok(());
+        }
+        self.quiesce_for_vram_reclaim()?;
+        let outcome = ensure_two_sided_kv_sbs_mapped(
+            &self.rt,
             &mut self.vram_vmm,
-            &self.arena,
+            &mut self.arena,
+            &mut self.expert_cache,
             n_sbs,
             &mut self.phase_profile.arena_bytes,
-        )
+            || Ok(()),
+        )?;
+        if outcome.remapped_slabs > 0 {
+            self.invalidate_captured_graphs();
+        }
+        if outcome.reclaimed_experts {
+            self.refresh_all_on_card();
+            self.refresh_expert_slot_profile();
+            self.upload_vram_table_async(self.rt.compute_stream)?;
+            self.mtp_tab_dirty = true;
+            self.rt.blocking_sync_compute()?;
+        }
+        Ok(())
     }
 
     pub(super) fn refresh_expert_slot_profile(&mut self) {
@@ -3171,31 +3219,13 @@ impl Mistral5Model {
         let h = match self.kv_allocator.alloc_page(&mut self.arena) {
             Ok(h) => h,
             Err(caldera_kv::KvError::Cuda(caldera_cuda::CudaError::OutOfArena)) => {
-                self.quiesce_for_vram_reclaim()?;
-                let mut reclaimed = false;
-                let expert_cache = &mut self.expert_cache;
-                let vram_vmm = &mut self.vram_vmm;
-                let phase_arena_bytes = &mut self.phase_profile.arena_bytes;
-                let h = alloc_kv_page_with_reclaim(
-                    &mut self.arena,
-                    &mut self.kv_allocator,
-                    |arena, blocks| {
-                        let freed = reclaim_expert_sbs(arena, expert_cache, blocks);
-                        if freed > 0 {
-                            reclaimed = true;
-                        }
-                        map_kv_sbs_in_vmm(vram_vmm, arena, 1, phase_arena_bytes)?;
-                        Ok(freed)
-                    },
-                )?;
-                if reclaimed {
-                    self.refresh_all_on_card();
-                    self.refresh_expert_slot_profile();
-                    self.upload_vram_table_async(self.rt.compute_stream)?;
-                    self.mtp_tab_dirty = true;
-                    self.rt.blocking_sync_compute()?;
+                if self.reclaim_expert_sbs_for_kv(16)? == 0 {
+                    return Err(ModelError::Kv(caldera_kv::KvError::Cuda(
+                        CudaError::OutOfArena,
+                    )));
                 }
-                h
+                self.ensure_kv_sbs_mapped(1)?;
+                self.kv_allocator.alloc_page(&mut self.arena)?
             }
             Err(e) => return Err(ModelError::Kv(e)),
         };
@@ -3226,34 +3256,16 @@ impl Mistral5Model {
             Err(caldera_kv::KvError::Cuda(caldera_cuda::CudaError::OutOfArena)) => {}
             Err(e) => return Err(ModelError::Kv(e)),
         }
-        self.quiesce_for_vram_reclaim()?;
-        let mut reclaimed = false;
-        let expert_cache = &mut self.expert_cache;
-        let vram_vmm = &mut self.vram_vmm;
-        let phase_arena_bytes = &mut self.phase_profile.arena_bytes;
-        let h = alloc_gdp_slot_with_reclaim(
-            &mut self.arena,
-            &mut self.gdp_pool,
-            self.ckpt_bytes,
-            hash,
-            token_pos,
-            |arena, blocks| {
-                let freed = reclaim_expert_sbs(arena, expert_cache, blocks);
-                if freed > 0 {
-                    reclaimed = true;
-                }
-                map_kv_sbs_in_vmm(vram_vmm, arena, need_sbs, phase_arena_bytes)?;
-                Ok(freed)
-            },
-        )?;
-        if reclaimed {
-            self.refresh_all_on_card();
-            self.refresh_expert_slot_profile();
-            self.upload_vram_table_async(self.rt.compute_stream)?;
-            self.mtp_tab_dirty = true;
-            self.rt.blocking_sync_compute()?;
+        let req_sbs = need_sbs.max(2);
+        if self.reclaim_expert_sbs_for_kv(req_sbs)? == 0 {
+            return Err(ModelError::Kv(caldera_kv::KvError::Cuda(
+                CudaError::OutOfArena,
+            )));
         }
-        Ok(h)
+        self.ensure_kv_sbs_mapped(need_sbs)?;
+        Ok(self
+            .gdp_pool
+            .alloc_slot_or_grow(&mut self.arena, hash, token_pos)?)
     }
 
     pub(super) fn ensure_seq_pages(
@@ -4078,27 +4090,4 @@ impl Mistral5Model {
         self.is_demoted.store(false, Ordering::Release);
         Ok(self.static_vram_bytes() + self.vram_vmm.mapped_bytes())
     }
-}
-
-fn map_kv_sbs_in_vmm(
-    vram_vmm: &mut BrokeredVmmArena,
-    arena: &TwoSidedSuperblockArena,
-    n_sbs: usize,
-    phase_arena_bytes: &mut usize,
-) -> Result<(), ModelError> {
-    if n_sbs == 0 || arena.kv_lo == 0 || vram_vmm.mapped_bytes() == vram_vmm.reserved_bytes() {
-        return Ok(());
-    }
-    let sbs_per_slab = (vram_vmm.slab_bytes() / arena.superblock_bytes.max(1)).max(1);
-    let start_sb = arena.kv_lo.saturating_sub(n_sbs);
-    let end_sb = arena.kv_lo;
-    let first_slab = start_sb / sbs_per_slab;
-    let last_slab = (end_sb - 1) / sbs_per_slab;
-    for slab_idx in first_slab..=last_slab {
-        if !vram_vmm.is_slab_mapped(slab_idx) {
-            vram_vmm.map_slab(slab_idx)?;
-        }
-    }
-    *phase_arena_bytes = vram_vmm.mapped_bytes();
-    Ok(())
 }

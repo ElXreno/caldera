@@ -193,7 +193,7 @@ pub fn restore_prefix_block_common<F, M>(
 ) -> Result<RestoredPrefixBlock, ModelError>
 where
     F: FnMut(&mut TwoSidedSuperblockArena, usize) -> Result<usize, ModelError>,
-    M: FnMut(&TwoSidedSuperblockArena, usize) -> Result<(), ModelError>,
+    M: FnMut(&mut TwoSidedSuperblockArena, usize) -> Result<(), ModelError>,
 {
     rt.bind_current_thread()?;
     let mut ring = DirectUringReader::new(32, 8 << 20)

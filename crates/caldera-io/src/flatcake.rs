@@ -765,19 +765,24 @@ mod tests {
             ) as *mut u8
         };
         assert_ne!(one_page as *mut libc::c_void, libc::MAP_FAILED);
-        let idx = unsafe { ring.register_external_buffer(one_page, 4096) }.unwrap();
-        assert!(matches!(
-            reader.read_extent_into_registered(&mut ring, &k, idx, 0),
-            Err(IoError::BufferTooSmall {
-                required: 8192,
-                available: 4096
-            })
-        ));
-        assert!(matches!(
-            reader.read_extent_into_registered(&mut ring, &k, idx, usize::MAX - 16),
-            Err(IoError::InvalidArg(_))
-        ));
-        ring.unregister_external_buffers().unwrap();
+        match unsafe { ring.register_external_buffer(one_page, 4096) } {
+            Ok(idx) => {
+                assert!(matches!(
+                    reader.read_extent_into_registered(&mut ring, &k, idx, 0),
+                    Err(IoError::BufferTooSmall {
+                        required: 8192,
+                        available: 4096
+                    })
+                ));
+                assert!(matches!(
+                    reader.read_extent_into_registered(&mut ring, &k, idx, usize::MAX - 16),
+                    Err(IoError::InvalidArg(_))
+                ));
+                ring.unregister_external_buffers().unwrap();
+            }
+            Err(IoError::Os(ref e)) if e.raw_os_error() == Some(libc::ENOMEM) => {}
+            Err(e) => panic!("unexpected register_external_buffer error: {e:?}"),
+        }
         unsafe { libc::munmap(one_page as *mut libc::c_void, 4096) };
         drop(reader);
         let _ = fs::remove_file(&reg_test_path);

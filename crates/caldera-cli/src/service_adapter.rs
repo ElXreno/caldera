@@ -10,7 +10,7 @@ use caldera_core::{
     RequestPriority, SamplingParams, TokenStepDecision,
 };
 use caldera_cuda::{CudaRuntime, NvrtcGemmBackend, VramBroker};
-use caldera_hal::{DType, EvictionTier, read_mem_snapshot};
+use caldera_hal::{DType, EvictionTier, log_warn, read_mem_snapshot};
 use caldera_models::{EmbedderModel, ModelError, RerankerModel, l2_normalize_f32};
 use caldera_server::{
     AbortReason, ControlAck, ControlTelemetryResponse, DebugTapConfig, DebugTapStatus,
@@ -1904,7 +1904,8 @@ impl InferenceService for EngineService {
                         }));
                     }
                 }
-                Err(_) => {
+                Err(e) => {
+                    log_warn("engine", &format!("generation failed: {e}"));
                     let _ = tx.blocking_send(GenerationEvent::Abort {
                         reason: AbortReason::InternalError,
                         usage,

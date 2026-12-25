@@ -776,6 +776,49 @@ impl BrokeredVmmArena {
         Ok(())
     }
 
+    pub fn remap_slab(
+        &mut self,
+        donor_idx: usize,
+        dst_idx: usize,
+    ) -> Result<CuDevicePtr, CudaError> {
+        if donor_idx >= self.handles.len() || dst_idx >= self.handles.len() {
+            return Err(CudaError::OutOfArena);
+        }
+        let dst_addr = self.va_base + (dst_idx * self.slab_bytes) as u64;
+        if donor_idx == dst_idx {
+            if self.handles[dst_idx].is_some() {
+                return Ok(dst_addr);
+            }
+            return Err(CudaError::OutOfArena);
+        }
+        if self.handles[dst_idx].is_some() {
+            return Ok(dst_addr);
+        }
+        let Some(handle) = self.handles[donor_idx] else {
+            return Err(CudaError::OutOfArena);
+        };
+        let donor_addr = self.va_base + (donor_idx * self.slab_bytes) as u64;
+        self.broker.rt.bind_current_thread()?;
+        unsafe {
+            cu_ok((self.broker.rt.api.cu_mem_unmap)(
+                donor_addr,
+                self.slab_bytes,
+            ))?;
+        }
+        self.handles[donor_idx] = None;
+        if let Err(e) = self.broker.map_handle_at(dst_addr, handle) {
+            if self.broker.map_handle_at(donor_addr, handle).is_ok() {
+                self.handles[donor_idx] = Some(handle);
+            } else {
+                self.broker
+                    .return_slab_to_free_pool(handle, Some(self.owner_id));
+            }
+            return Err(e);
+        }
+        self.handles[dst_idx] = Some(handle);
+        Ok(dst_addr)
+    }
+
     pub fn unmap_all(&mut self) -> Result<usize, CudaError> {
         let mut count = 0usize;
         for idx in (0..self.handles.len()).rev() {

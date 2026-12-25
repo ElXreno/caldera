@@ -53,6 +53,9 @@
           "--workspace"
           "--lib"
         ];
+        checkFlags = [
+          "--test-threads=1"
+        ];
         postFixup = ''
           wrapProgram "$out/bin/caldera" \
             --prefix LD_LIBRARY_PATH : "${nvrtcLib}:/run/opengl-driver/lib" \
