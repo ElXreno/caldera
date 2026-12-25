@@ -28,6 +28,9 @@ Read the relevant guide before editing kernels, adding architectures, or running
 
 ## Hard Rules
 
+- **Fix shared infrastructure globally; patch a model only when 100% model-specific**: patch inside a model crate/directory only when you are 100% certain the bug is specific to that model architecture and cannot occur on other models. Whenever there is any doubt, or the bug affects or can recur on other models (VMM/slabs `BrokeredVmmArena`, memory brokers `VramBroker`/`HostMemoryBroker`, two-sided arena management `caldera-models/src/common/arena_host.rs`, KV/prefix parking, scheduler/driver, codec/server), fix it once in the shared layer and delegate from model files.
+- **Keep `#![forbid(unsafe_code)]` on all 7 upper crates**: `caldera-formats`, `caldera-kv`, `caldera-codec`, `caldera-models`, `caldera-core`, `caldera-server`, `caldera-cli`. `unsafe` stays quarantined inside the 4 lower crates (`caldera-hal`, `caldera-io`, `caldera-cpu`, `caldera-cuda`).
+- **Zero silent error swallowing**: never match `Err(_)` on engine/CUDA/IO failures without logging the concrete error string (metadata only, no prompt/output text).
 - **Zero code comments** in `.rs` and `.nix` files (`//`, `/*`, `#` outside Nix directives/shebangs).
 - **Zero local paths or hostnames** in the repository: test fixtures come only from `CALDERA_TEST_*` environment variables (skip cleanly if unset).
 - **Zero runtime tuning environment variables**: hardware self-configures via `HardwareCaps`; policy flags use `--kebab-case` or JSON config.

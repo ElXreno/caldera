@@ -1535,7 +1535,7 @@ impl SharedMoeBell {
                         st.umwait_max_tsc,
                     );
                     match outcome {
-                        WaitOutcome::Umwait => {
+                        WaitOutcome::Umwait | WaitOutcome::Mwaitx => {
                             st.umwait_wakes.fetch_add(1, Ordering::Relaxed);
                         }
                         WaitOutcome::Futex => {

@@ -5,12 +5,15 @@ use std::time::{Duration, Instant};
 
 pub const MAX_UMWAIT_US: u64 = 20;
 pub const UMWAIT_CTRL_C02: u32 = 0;
+pub const MWAITX_ECX_TIMER_ENABLE: u32 = 0x2;
+const MWAITX_EAX_HINT_C1: u32 = 0x0;
 const MAX_ACTIVE_FUTEX_TIMEOUT_NS: u64 = 5_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitOutcome {
     Immediate,
     Umwait,
+    Mwaitx,
     Futex,
 }
 
@@ -37,6 +40,25 @@ pub fn has_waitpkg() -> bool {
             }
             let leaf7 = std::arch::x86_64::__cpuid_count(7, 0);
             (leaf7.ecx & (1 << 5)) != 0
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    })
+}
+
+pub fn has_mwaitx() -> bool {
+    static MWAITX: OnceLock<bool> = OnceLock::new();
+    *MWAITX.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let max_ext = std::arch::x86_64::__cpuid(0x8000_0000).eax;
+            if max_ext < 0x8000_0001 {
+                return false;
+            }
+            let ext1 = std::arch::x86_64::__cpuid(0x8000_0001);
+            (ext1.ecx & (1 << 29)) != 0
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
@@ -122,6 +144,36 @@ unsafe fn umwait_c02_deadline(deadline: u64) -> bool {
     timed_out != 0
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn monitorx_ptr(addr: *const u8) {
+    unsafe {
+        std::arch::asm!(
+            ".byte 0x0f, 0x01, 0xfa",
+            in("rax") addr,
+            in("ecx") 0u32,
+            in("edx") 0u32,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn mwaitx_timed(timeout_tsc: u32) {
+    unsafe {
+        std::arch::asm!(
+            "xchg rbx, {tmp}",
+            ".byte 0x0f, 0x01, 0xfb",
+            "xchg rbx, {tmp}",
+            tmp = inout(reg) (timeout_tsc as u64) => _,
+            in("eax") MWAITX_EAX_HINT_C1,
+            in("ecx") MWAITX_ECX_TIMER_ENABLE,
+            options(nostack),
+        );
+    }
+}
+
 struct SleepCounterGuard<'a>(&'a AtomicU32);
 
 impl Drop for SleepCounterGuard<'_> {
@@ -174,6 +226,71 @@ fn try_umwait_c02(
     false
 }
 
+#[inline]
+fn try_mwaitx(
+    atom: &AtomicU32,
+    expected: u32,
+    max_umwait_us: u64,
+    umwait_max_tsc: Option<u32>,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let clamped_us = max_umwait_us.min(MAX_UMWAIT_US);
+        if clamped_us > 0 && !has_waitpkg() && has_mwaitx() {
+            let budget_tsc = clamped_us.saturating_mul(tsc_ticks_per_us());
+            let step_cap = umwait_max_tsc
+                .map(|v| v as u64)
+                .filter(|&v| v > 0)
+                .unwrap_or(budget_tsc)
+                .min(budget_tsc)
+                .min(u32::MAX as u64);
+            let end_tsc = rdtsc().wrapping_add(budget_tsc);
+            loop {
+                let now = rdtsc();
+                let remaining = end_tsc.wrapping_sub(now) as i64;
+                if remaining <= 0 {
+                    break;
+                }
+                unsafe {
+                    monitorx_ptr(atom as *const AtomicU32 as *const u8);
+                }
+                if atom.load(Ordering::Acquire) != expected {
+                    return true;
+                }
+                let step = (remaining as u64).min(step_cap).min(u32::MAX as u64) as u32;
+                if step == 0 {
+                    break;
+                }
+                unsafe {
+                    mwaitx_timed(step);
+                }
+                if atom.load(Ordering::Acquire) != expected {
+                    return true;
+                }
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (atom, expected, max_umwait_us, umwait_max_tsc);
+    false
+}
+
+#[inline]
+fn try_user_wait(
+    atom: &AtomicU32,
+    expected: u32,
+    max_umwait_us: u64,
+    umwait_max_tsc: Option<u32>,
+) -> Option<WaitOutcome> {
+    if try_umwait_c02(atom, expected, max_umwait_us, umwait_max_tsc) {
+        return Some(WaitOutcome::Umwait);
+    }
+    if try_mwaitx(atom, expected, max_umwait_us, umwait_max_tsc) {
+        return Some(WaitOutcome::Mwaitx);
+    }
+    None
+}
+
 pub fn wait_until_ne_umwait_futex(
     atom: &AtomicU32,
     expected: u32,
@@ -185,8 +302,8 @@ pub fn wait_until_ne_umwait_futex(
         return WaitOutcome::Immediate;
     }
 
-    if try_umwait_c02(atom, expected, max_umwait_us, umwait_max_tsc) {
-        return WaitOutcome::Umwait;
+    if let Some(outcome) = try_user_wait(atom, expected, max_umwait_us, umwait_max_tsc) {
+        return outcome;
     }
 
     if let Some(counter) = sleeping_counter {
@@ -197,8 +314,8 @@ pub fn wait_until_ne_umwait_futex(
             if atom.load(Ordering::Acquire) != expected {
                 return WaitOutcome::Futex;
             }
-            if try_umwait_c02(atom, expected, max_umwait_us, umwait_max_tsc) {
-                return WaitOutcome::Umwait;
+            if let Some(outcome) = try_user_wait(atom, expected, max_umwait_us, umwait_max_tsc) {
+                return outcome;
             }
         }
     } else {
@@ -207,8 +324,8 @@ pub fn wait_until_ne_umwait_futex(
             if atom.load(Ordering::Acquire) != expected {
                 return WaitOutcome::Futex;
             }
-            if try_umwait_c02(atom, expected, max_umwait_us, umwait_max_tsc) {
-                return WaitOutcome::Umwait;
+            if let Some(outcome) = try_user_wait(atom, expected, max_umwait_us, umwait_max_tsc) {
+                return outcome;
             }
         }
     }
@@ -231,8 +348,8 @@ pub fn wait_until_ne_umwait_futex_active(
         return WaitOutcome::Immediate;
     }
 
-    if try_umwait_c02(atom, expected, max_umwait_us, umwait_max_tsc) {
-        return WaitOutcome::Umwait;
+    if let Some(outcome) = try_user_wait(atom, expected, max_umwait_us, umwait_max_tsc) {
+        return outcome;
     }
 
     let base_timeout_ns = active_futex_timeout_ns.max(10_000);
@@ -262,9 +379,9 @@ pub fn wait_until_ne_umwait_futex_active(
                 return WaitOutcome::Futex;
             }
             if cur_timeout_ns <= 160_000
-                && try_umwait_c02(atom, expected, max_umwait_us, umwait_max_tsc)
+                && let Some(outcome) = try_user_wait(atom, expected, max_umwait_us, umwait_max_tsc)
             {
-                return WaitOutcome::Umwait;
+                return outcome;
             }
         }
     } else {
@@ -289,9 +406,9 @@ pub fn wait_until_ne_umwait_futex_active(
                 return WaitOutcome::Futex;
             }
             if cur_timeout_ns <= 160_000
-                && try_umwait_c02(atom, expected, max_umwait_us, umwait_max_tsc)
+                && let Some(outcome) = try_user_wait(atom, expected, max_umwait_us, umwait_max_tsc)
             {
-                return WaitOutcome::Umwait;
+                return outcome;
             }
         }
     }

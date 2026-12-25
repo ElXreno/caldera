@@ -4,20 +4,25 @@ use crate::backend::{
 };
 use crate::common::readback::PinnedReadbackBuf;
 use crate::common::{COARSE_VRAM_SLAB_BYTES, SUPERBLOCK_BYTES, TENSOR_ALIGN, align_up};
+use crate::cpu_backend::{dequantize_row_to_f32, gguf_dense_model_config};
 use crate::{CapturedLayerOutput, ForwardOutput, Model, ModelConfig, ModelError};
 use caldera_cpu::{bf16_to_f32, f16_to_f32, f32_to_bf16};
 use caldera_cuda::{
     AddBiasParams, BrokeredVmmArena, CoarseVmmPool, CuDevicePtr, CudaError, CudaRuntime,
     CudaRuntimeRef, DecodeGemvParams, EagerDebugTap, EmbedLookupParams, GemmOp, GpuBuffer,
     KernelLibrary, KvAppendParams, NvrtcGemmBackend, PagedAttentionParams, PinnedHostMmap,
-    RmsNormParams, RopeParams, SwigluParams, TapRequest, TwoSidedSuperblockArena, VramBroker,
+    RmsNormParams, RopeParams, Sm89EmbedLookupParams, Sm89FlashAttnParams, Sm89GemvParams,
+    Sm89Kernels, Sm89KvAppendParams, Sm89PerHeadRmsNormParams, Sm89RmsNormParams,
+    Sm89RopeNeoxParams, SwigluParams, TapRequest, TwoSidedSuperblockArena, VramBroker,
+    default_vram_headroom_mib_for_total, recommended_sm89_vram_budget_bytes,
 };
-use caldera_formats::{Abl4File, SafetensorsModel};
+use caldera_formats::{Abl4File, GgufFile, SafetensorsModel, WeightFormat};
 use caldera_hal::DType;
 use caldera_kv::{
     KvPageHandle, KvSlotKind, KvSlotSchema, MAX_KV_PAGE_BYTES, MIN_KV_PAGE_BYTES, PagedKvAllocator,
     RunningStateSchema,
 };
+use std::path::Path;
 use std::sync::Arc;
 
 fn elem_bytes(dtype: DType) -> Result<usize, ModelError> {
@@ -158,6 +163,86 @@ fn convert_bytes_for_compute(
         (s, d) => Err(ModelError::InvalidConfig(format!(
             "unsupported tensor conversion {s:?} -> {d:?}"
         ))),
+    }
+}
+
+fn convert_gguf_tensor_for_compute(
+    raw: &[u8],
+    format: WeightFormat,
+    rows: usize,
+    cols: usize,
+    dst_dtype: DType,
+) -> Result<Vec<u8>, ModelError> {
+    if let Some(src_dt) = format.to_dtype()
+        && matches!(src_dt, DType::F32 | DType::F16 | DType::Bf16)
+    {
+        return convert_bytes_for_compute(raw, src_dt, dst_dtype);
+    }
+    let row_bytes = format.checked_row_bytes(cols)?;
+    let expected = rows
+        .checked_mul(row_bytes)
+        .ok_or_else(|| ModelError::ShapeMismatch("GGUF tensor byte overflow".into()))?;
+    if raw.len() != expected {
+        return Err(ModelError::ShapeMismatch(format!(
+            "GGUF tensor bytes {} != expected {expected}",
+            raw.len()
+        )));
+    }
+    let eb = elem_bytes(dst_dtype)?;
+    let total_elems = rows
+        .checked_mul(cols)
+        .ok_or_else(|| ModelError::ShapeMismatch("GGUF tensor element overflow".into()))?;
+    let mut out = Vec::with_capacity(total_elems * eb);
+    let mut row_f32 = vec![0.0f32; cols];
+    for r in 0..rows {
+        let src_row = &raw[r * row_bytes..(r + 1) * row_bytes];
+        dequantize_row_to_f32(format, src_row, cols, &mut row_f32)?;
+        match dst_dtype {
+            DType::Bf16 => {
+                for &v in &row_f32 {
+                    out.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+                }
+            }
+            DType::F32 => {
+                for &v in &row_f32 {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            other => {
+                return Err(ModelError::InvalidConfig(format!(
+                    "unsupported destination compute dtype {other:?}"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn permute_interleaved_to_neox_bf16_rows(
+    buf: &mut [u8],
+    num_heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    cols: usize,
+) {
+    let half = rotary_dim / 2;
+    if half == 0 || rotary_dim > head_dim {
+        return;
+    }
+    let row_bytes = cols * 2;
+    let head_bytes = head_dim * row_bytes;
+    let mut tmp = vec![0u8; rotary_dim * row_bytes];
+    for h in 0..num_heads {
+        let h_base = h * head_bytes;
+        for i in 0..half {
+            let src0 = h_base + (2 * i) * row_bytes;
+            let src1 = h_base + (2 * i + 1) * row_bytes;
+            let dst0 = i * row_bytes;
+            let dst1 = (i + half) * row_bytes;
+            tmp[dst0..dst0 + row_bytes].copy_from_slice(&buf[src0..src0 + row_bytes]);
+            tmp[dst1..dst1 + row_bytes].copy_from_slice(&buf[src1..src1 + row_bytes]);
+        }
+        buf[h_base..h_base + rotary_dim * row_bytes].copy_from_slice(&tmp);
     }
 }
 
@@ -381,10 +466,13 @@ impl DenseGqaBackendState {
     ) -> Result<Self, ModelError> {
         let (kv_page_bytes, kv_page_tokens) =
             choose_dense_kv_page_geometry(config, config.kv_dtype)?;
-        let slab_bytes = broker
-            .map(VramBroker::slab_bytes)
-            .unwrap_or(COARSE_VRAM_SLAB_BYTES)
-            .max(COARSE_VRAM_SLAB_BYTES);
+        let slab_bytes = if let Some(b) = broker {
+            b.slab_bytes().max(SUPERBLOCK_BYTES)
+        } else if kv_vram_budget_bytes.is_some_and(|b| b < 2 * COARSE_VRAM_SLAB_BYTES) {
+            SUPERBLOCK_BYTES
+        } else {
+            COARSE_VRAM_SLAB_BYTES
+        };
         let desired_pages = config
             .max_context_len
             .max(kv_page_tokens)
@@ -393,6 +481,12 @@ impl DenseGqaBackendState {
         let desired_half_bytes = desired_pages.saturating_mul(kv_page_bytes);
         let desired_half_slabs = desired_half_bytes.div_ceil(slab_bytes).max(1);
 
+        let is_compact_gpu = rt.info.vram_total <= (9usize << 30);
+        let sm89_cap_slabs = if is_compact_gpu {
+            (recommended_sm89_vram_budget_bytes(rt.info.vram_total) / (2 * slab_bytes)).max(1)
+        } else {
+            usize::MAX
+        };
         let max_half_slabs = if let Some(budget) = kv_vram_budget_bytes {
             (budget / (2 * slab_bytes)).max(1)
         } else if let Some(b) = broker {
@@ -400,15 +494,18 @@ impl DenseGqaBackendState {
             let avail_slabs = b
                 .max_slabs()
                 .saturating_sub(snap.total_leased_slabs() + snap.transient_slabs);
-            (avail_slabs / 2).max(1)
+            (avail_slabs / 2).max(1).min(sm89_cap_slabs)
         } else {
             let (free_vram, _) = rt.free_vram()?;
-            let headroom = if free_vram > (4 << 30) {
-                1536 << 20
+            let headroom = default_vram_headroom_mib_for_total(rt.info.vram_total) << 20;
+            let usable = if is_compact_gpu {
+                free_vram
+                    .saturating_sub(headroom)
+                    .min(recommended_sm89_vram_budget_bytes(rt.info.vram_total))
             } else {
-                256 << 20
+                free_vram.saturating_sub(headroom)
             };
-            (free_vram.saturating_sub(headroom) / (2 * slab_bytes)).max(1)
+            (usable / (2 * slab_bytes)).max(1)
         };
         let half_slabs = desired_half_slabs.min(max_half_slabs).clamp(1, 8);
         let total_vmm_bytes = half_slabs * 2 * slab_bytes;
@@ -503,10 +600,13 @@ impl DenseGqaBackendState {
 pub struct DenseGqaModel {
     rt: Arc<CudaRuntime>,
     kernels: Option<Arc<KernelLibrary>>,
+    sm89_kernels: Option<Arc<Sm89Kernels>>,
     gemm: Option<Arc<NvrtcGemmBackend>>,
     config: ModelConfig,
     topology: ModelTopology,
     compute_dtype: DType,
+    rope_interleaved: bool,
+    rotary_dim: usize,
     weights_buf: GpuBuffer,
     weights_bytes: u64,
     embed_tokens: CuDevicePtr,
@@ -532,13 +632,37 @@ impl DenseGqaModel {
         config: ModelConfig,
     ) -> Result<Self, ModelError> {
         let rt = rt.into_runtime_arc();
-        let compute_dtype = match config.weight_dtype {
-            DType::F32 => DType::F32,
-            DType::Bf16 | DType::F16 => DType::Bf16,
-            other => {
-                return Err(ModelError::InvalidConfig(format!(
-                    "DenseGqaModel requires F32/F16/BF16 weights, got {other:?}"
-                )));
+        let force_bf16 = !rt.info.is_sm120();
+        Self::load_safetensors_inner(rt, st, config, force_bf16)
+    }
+
+    fn load_safetensors_inner(
+        rt: Arc<CudaRuntime>,
+        st: &SafetensorsModel,
+        mut config: ModelConfig,
+        force_bf16: bool,
+    ) -> Result<Self, ModelError> {
+        let compute_dtype = if force_bf16 {
+            match config.weight_dtype {
+                DType::F32 | DType::Bf16 | DType::F16 => {
+                    config.kv_dtype = DType::Bf16;
+                    DType::Bf16
+                }
+                other => {
+                    return Err(ModelError::InvalidConfig(format!(
+                        "DenseGqaModel requires F32/F16/BF16 weights, got {other:?}"
+                    )));
+                }
+            }
+        } else {
+            match config.weight_dtype {
+                DType::F32 => DType::F32,
+                DType::Bf16 | DType::F16 => DType::Bf16,
+                other => {
+                    return Err(ModelError::InvalidConfig(format!(
+                        "DenseGqaModel requires F32/F16/BF16 weights, got {other:?}"
+                    )));
+                }
             }
         };
         let eb = elem_bytes(compute_dtype)?;
@@ -724,14 +848,18 @@ impl DenseGqaModel {
         let (_, page_tokens) = choose_dense_kv_page_geometry(&config, config.kv_dtype)?;
         let topology = build_dense_topology(&config, 2, page_tokens);
         let num_layers = config.num_layers;
+        let rotary_dim = config.head_dim;
         let abl4_buf = GpuBuffer::empty(&rt);
         Ok(Self {
             rt,
             kernels: None,
+            sm89_kernels: None,
             gemm: None,
             config,
             topology,
             compute_dtype,
+            rope_interleaved: false,
+            rotary_dim,
             weights_buf,
             weights_bytes: total_bytes as u64,
             embed_tokens: ptr_of(off_embed),
@@ -742,6 +870,431 @@ impl DenseGqaModel {
             abl4_layers: vec![Abl4LayerPtrs::default(); num_layers],
             backend: None,
         })
+    }
+
+    pub fn load_gguf_path(
+        rt: impl CudaRuntimeRef,
+        path: impl AsRef<Path>,
+        ctx_size: usize,
+    ) -> Result<Self, ModelError> {
+        let gguf = GgufFile::open(path)?;
+        Self::load_gguf(rt, &gguf, ctx_size)
+    }
+
+    pub fn load_gguf(
+        rt: impl CudaRuntimeRef,
+        gguf: &GgufFile,
+        ctx_size: usize,
+    ) -> Result<Self, ModelError> {
+        let rt = rt.into_runtime_arc();
+        let for_sm89 = !rt.info.is_sm120();
+        Self::load_gguf_inner(rt, gguf, ctx_size, for_sm89)
+    }
+
+    fn load_gguf_inner(
+        rt: Arc<CudaRuntime>,
+        gguf: &GgufFile,
+        ctx_size: usize,
+        for_sm89: bool,
+    ) -> Result<Self, ModelError> {
+        let (mut config, primary_wf, rotary_dim, raw_rope_interleaved) =
+            gguf_dense_model_config(gguf, ctx_size)?;
+        let compute_dtype = if for_sm89 {
+            match primary_wf {
+                WeightFormat::F32
+                | WeightFormat::F16
+                | WeightFormat::Bf16
+                | WeightFormat::Q8_0
+                | WeightFormat::Q4K
+                | WeightFormat::Q5K
+                | WeightFormat::Q6K
+                | WeightFormat::Iq4Nl => DType::Bf16,
+                other => {
+                    return Err(ModelError::InvalidConfig(format!(
+                        "DenseGqaModel::load_gguf unsupported primary format {other:?}"
+                    )));
+                }
+            }
+        } else {
+            match primary_wf {
+                WeightFormat::F32 => DType::F32,
+                WeightFormat::F16
+                | WeightFormat::Bf16
+                | WeightFormat::Q8_0
+                | WeightFormat::Q4K
+                | WeightFormat::Q5K
+                | WeightFormat::Q6K
+                | WeightFormat::Iq4Nl => DType::Bf16,
+                other => {
+                    return Err(ModelError::InvalidConfig(format!(
+                        "DenseGqaModel::load_gguf unsupported primary format {other:?}"
+                    )));
+                }
+            }
+        };
+        let permute_qk_for_sm89 = for_sm89 && raw_rope_interleaved;
+        let rope_interleaved = if permute_qk_for_sm89 {
+            false
+        } else {
+            raw_rope_interleaved
+        };
+        config.weight_dtype = compute_dtype;
+        config.kv_dtype = compute_dtype;
+        let eb = elem_bytes(compute_dtype)?;
+        let h = config.hidden_size;
+        let qd = config.q_dim();
+        let kvd = config.kv_dim();
+        let inter = config.intermediate_size;
+        let hd = config.head_dim;
+
+        struct PlannedGgufTensor {
+            name: String,
+            rows: usize,
+            cols: usize,
+            offset: usize,
+            dst_bytes: usize,
+        }
+
+        struct GgufPlanner<'a> {
+            gguf: &'a GgufFile,
+            eb: usize,
+            cursor: usize,
+            planned: Vec<PlannedGgufTensor>,
+        }
+
+        impl<'a> GgufPlanner<'a> {
+            fn plan_mat(
+                &mut self,
+                name: String,
+                rows: usize,
+                cols: usize,
+            ) -> Result<usize, ModelError> {
+                let meta = self
+                    .gguf
+                    .tensor_meta(&name)
+                    .ok_or_else(|| ModelError::MissingTensor(name.clone()))?;
+                if meta.shape != [cols, rows] {
+                    return Err(ModelError::ShapeMismatch(format!(
+                        "GGUF tensor {name} expected shape [{cols}, {rows}], got {:?}",
+                        meta.shape
+                    )));
+                }
+                let dst_bytes = rows * cols * self.eb;
+                let off = align_up(self.cursor, TENSOR_ALIGN);
+                self.cursor = off + dst_bytes;
+                self.planned.push(PlannedGgufTensor {
+                    name,
+                    rows,
+                    cols,
+                    offset: off,
+                    dst_bytes,
+                });
+                Ok(off)
+            }
+
+            fn plan_vec(&mut self, name: String, len: usize) -> Result<usize, ModelError> {
+                let meta = self
+                    .gguf
+                    .tensor_meta(&name)
+                    .ok_or_else(|| ModelError::MissingTensor(name.clone()))?;
+                let elems: usize = meta.shape.iter().product();
+                if elems != len {
+                    return Err(ModelError::ShapeMismatch(format!(
+                        "GGUF vector {name} expected {len} elems, got {:?}",
+                        meta.shape
+                    )));
+                }
+                let dst_bytes = len * self.eb;
+                let off = align_up(self.cursor, TENSOR_ALIGN);
+                self.cursor = off + dst_bytes;
+                self.planned.push(PlannedGgufTensor {
+                    name,
+                    rows: 1,
+                    cols: len,
+                    offset: off,
+                    dst_bytes,
+                });
+                Ok(off)
+            }
+        }
+
+        let mut planner = GgufPlanner {
+            gguf,
+            eb,
+            cursor: 0,
+            planned: Vec::new(),
+        };
+
+        let off_embed = planner.plan_mat("token_embd.weight".to_string(), config.vocab_size, h)?;
+        let off_final_norm = planner.plan_vec("output_norm.weight".to_string(), h)?;
+        let off_lm_head = if config.tie_word_embeddings {
+            off_embed
+        } else {
+            planner.plan_mat("output.weight".to_string(), config.vocab_size, h)?
+        };
+
+        struct GgufLayerOffsets {
+            input_norm: usize,
+            post_attn_norm: usize,
+            q_proj: usize,
+            k_proj: usize,
+            v_proj: usize,
+            o_proj: usize,
+            q_bias: Option<usize>,
+            k_bias: Option<usize>,
+            v_bias: Option<usize>,
+            q_norm: Option<usize>,
+            k_norm: Option<usize>,
+            gate_proj: usize,
+            up_proj: usize,
+            down_proj: usize,
+        }
+
+        let mut layer_offs = Vec::with_capacity(config.num_layers);
+        for l in 0..config.num_layers {
+            let lp = format!("blk.{l}");
+            let input_norm = planner.plan_vec(format!("{lp}.attn_norm.weight"), h)?;
+            let post_attn_norm = planner.plan_vec(format!("{lp}.ffn_norm.weight"), h)?;
+            let q_proj = planner.plan_mat(format!("{lp}.attn_q.weight"), qd, h)?;
+            let k_proj = planner.plan_mat(format!("{lp}.attn_k.weight"), kvd, h)?;
+            let v_proj = planner.plan_mat(format!("{lp}.attn_v.weight"), kvd, h)?;
+            let o_proj = planner.plan_mat(format!("{lp}.attn_output.weight"), h, qd)?;
+            let (q_bias, k_bias, v_bias) = if config.attention_bias {
+                (
+                    Some(planner.plan_vec(format!("{lp}.attn_q.bias"), qd)?),
+                    Some(planner.plan_vec(format!("{lp}.attn_k.bias"), kvd)?),
+                    Some(planner.plan_vec(format!("{lp}.attn_v.bias"), kvd)?),
+                )
+            } else {
+                (None, None, None)
+            };
+            let (q_norm, k_norm) = if config.qk_norm {
+                (
+                    Some(planner.plan_vec(format!("{lp}.attn_q_norm.weight"), hd)?),
+                    Some(planner.plan_vec(format!("{lp}.attn_k_norm.weight"), hd)?),
+                )
+            } else {
+                (None, None)
+            };
+            let gate_proj = planner.plan_mat(format!("{lp}.ffn_gate.weight"), inter, h)?;
+            let up_proj = planner.plan_mat(format!("{lp}.ffn_up.weight"), inter, h)?;
+            let down_proj = planner.plan_mat(format!("{lp}.ffn_down.weight"), h, inter)?;
+            layer_offs.push(GgufLayerOffsets {
+                input_norm,
+                post_attn_norm,
+                q_proj,
+                k_proj,
+                v_proj,
+                o_proj,
+                q_bias,
+                k_bias,
+                v_bias,
+                q_norm,
+                k_norm,
+                gate_proj,
+                up_proj,
+                down_proj,
+            });
+        }
+
+        let total_bytes = align_up(planner.cursor, TENSOR_ALIGN);
+        let planned = planner.planned;
+        let weights_buf = GpuBuffer::alloc(&rt, total_bytes)?;
+        let weights_slab = weights_buf.dev_ptr();
+        let max_tensor_bytes = planned
+            .iter()
+            .map(|p| p.dst_bytes)
+            .max()
+            .unwrap_or(4096)
+            .clamp(4096, 64 << 20);
+        let mut stage_pinned =
+            PinnedHostMmap::alloc_and_register(&rt, max_tensor_bytes, max_tensor_bytes)?;
+
+        for pt in &planned {
+            let meta = gguf.tensor_meta(&pt.name).expect("checked during plan");
+            let raw = gguf.read_tensor_bytes(&pt.name)?;
+            let mut ready = convert_gguf_tensor_for_compute(
+                &raw,
+                meta.weight_format,
+                pt.rows,
+                pt.cols,
+                compute_dtype,
+            )?;
+            if permute_qk_for_sm89 {
+                if pt.name.ends_with(".attn_q.weight") {
+                    permute_interleaved_to_neox_bf16_rows(
+                        &mut ready,
+                        config.num_q_heads,
+                        hd,
+                        rotary_dim,
+                        h,
+                    );
+                } else if pt.name.ends_with(".attn_k.weight") {
+                    permute_interleaved_to_neox_bf16_rows(
+                        &mut ready,
+                        config.num_kv_heads,
+                        hd,
+                        rotary_dim,
+                        h,
+                    );
+                } else if pt.name.ends_with(".attn_q.bias") {
+                    permute_interleaved_to_neox_bf16_rows(
+                        &mut ready,
+                        config.num_q_heads,
+                        hd,
+                        rotary_dim,
+                        1,
+                    );
+                } else if pt.name.ends_with(".attn_k.bias") {
+                    permute_interleaved_to_neox_bf16_rows(
+                        &mut ready,
+                        config.num_kv_heads,
+                        hd,
+                        rotary_dim,
+                        1,
+                    );
+                } else if pt.name.ends_with(".attn_q_norm.weight")
+                    || pt.name.ends_with(".attn_k_norm.weight")
+                {
+                    permute_interleaved_to_neox_bf16_rows(&mut ready, 1, hd, rotary_dim, 1);
+                }
+            }
+            if ready.len() != pt.dst_bytes {
+                return Err(ModelError::ShapeMismatch(format!(
+                    "converted GGUF byte len mismatch for {}",
+                    pt.name
+                )));
+            }
+            let mut copied = 0usize;
+            while copied < ready.len() {
+                let take = (ready.len() - copied).min(stage_pinned.len());
+                stage_pinned.copy_from_slice_at(0, &ready[copied..copied + take])?;
+                rt.copy_htod_pinned_async(
+                    weights_slab + (pt.offset + copied) as u64,
+                    &stage_pinned,
+                    0,
+                    take,
+                    rt.copy_stream,
+                )?;
+                rt.blocking_sync_copy()?;
+                copied += take;
+            }
+        }
+        drop(stage_pinned);
+
+        let ptr_of = |off: usize| weights_slab + off as u64;
+        let layers = layer_offs
+            .into_iter()
+            .map(|lo| DenseGqaLayerPtrs {
+                input_norm: ptr_of(lo.input_norm),
+                post_attn_norm: ptr_of(lo.post_attn_norm),
+                q_proj: ptr_of(lo.q_proj),
+                k_proj: ptr_of(lo.k_proj),
+                v_proj: ptr_of(lo.v_proj),
+                o_proj: ptr_of(lo.o_proj),
+                q_bias: lo.q_bias.map(ptr_of),
+                k_bias: lo.k_bias.map(ptr_of),
+                v_bias: lo.v_bias.map(ptr_of),
+                q_norm: lo.q_norm.map(ptr_of),
+                k_norm: lo.k_norm.map(ptr_of),
+                gate_proj: ptr_of(lo.gate_proj),
+                up_proj: ptr_of(lo.up_proj),
+                down_proj: ptr_of(lo.down_proj),
+            })
+            .collect();
+
+        let (_, page_tokens) = choose_dense_kv_page_geometry(&config, config.kv_dtype)?;
+        let topology = build_dense_topology(&config, 2, page_tokens);
+        let num_layers = config.num_layers;
+        let abl4_buf = GpuBuffer::empty(&rt);
+        Ok(Self {
+            rt,
+            kernels: None,
+            sm89_kernels: None,
+            gemm: None,
+            config,
+            topology,
+            compute_dtype,
+            rope_interleaved,
+            rotary_dim,
+            weights_buf,
+            weights_bytes: total_bytes as u64,
+            embed_tokens: ptr_of(off_embed),
+            final_norm: ptr_of(off_final_norm),
+            lm_head: ptr_of(off_lm_head),
+            layers,
+            abl4_buf,
+            abl4_layers: vec![Abl4LayerPtrs::default(); num_layers],
+            backend: None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_backend_gguf(
+        rt: impl CudaRuntimeRef,
+        kernels: Arc<KernelLibrary>,
+        gemm: Arc<NvrtcGemmBackend>,
+        broker: Option<&VramBroker>,
+        gguf: &GgufFile,
+        ctx_size: usize,
+        max_batch_slots: usize,
+        kv_vram_budget_bytes: Option<usize>,
+    ) -> Result<Self, ModelError> {
+        let mut model = Self::load_gguf(rt, gguf, ctx_size)?;
+        model.attach_runtime_backends(
+            kernels,
+            gemm,
+            broker,
+            max_batch_slots,
+            kv_vram_budget_bytes,
+        )?;
+        Ok(model)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_backend_sm89_gguf(
+        rt: impl CudaRuntimeRef,
+        sm89_kernels: Arc<Sm89Kernels>,
+        gemm: Arc<NvrtcGemmBackend>,
+        broker: Option<&VramBroker>,
+        gguf: &GgufFile,
+        ctx_size: usize,
+        max_batch_slots: usize,
+        kv_vram_budget_bytes: Option<usize>,
+    ) -> Result<Self, ModelError> {
+        let rt = rt.into_runtime_arc();
+        let mut model = Self::load_gguf_inner(rt, gguf, ctx_size, true)?;
+        model.attach_sm89_runtime_backends(
+            sm89_kernels,
+            gemm,
+            broker,
+            max_batch_slots,
+            kv_vram_budget_bytes,
+        )?;
+        Ok(model)
+    }
+
+    pub fn open_backend_gguf_sm89_ptx(
+        rt: impl CudaRuntimeRef,
+        broker: Option<&VramBroker>,
+        gguf: &GgufFile,
+        ctx_size: usize,
+        max_batch_slots: usize,
+        kv_vram_budget_bytes: Option<usize>,
+    ) -> Result<Self, ModelError> {
+        let rt = rt.into_runtime_arc();
+        let sm89 = Sm89Kernels::load_ptx_compute89(&rt, None)?;
+        let gemm = Arc::new(NvrtcGemmBackend::new_sm89_ptx(&rt, None)?);
+        Self::open_backend_sm89_gguf(
+            rt,
+            sm89,
+            gemm,
+            broker,
+            gguf,
+            ctx_size,
+            max_batch_slots,
+            kv_vram_budget_bytes,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -758,6 +1311,29 @@ impl DenseGqaModel {
         let mut model = Self::load_safetensors(rt, st, config)?;
         model.attach_runtime_backends(
             kernels,
+            gemm,
+            broker,
+            max_batch_slots,
+            kv_vram_budget_bytes,
+        )?;
+        Ok(model)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_backend_sm89(
+        rt: impl CudaRuntimeRef,
+        sm89_kernels: Arc<Sm89Kernels>,
+        gemm: Arc<NvrtcGemmBackend>,
+        broker: Option<&VramBroker>,
+        st: &SafetensorsModel,
+        config: ModelConfig,
+        max_batch_slots: usize,
+        kv_vram_budget_bytes: Option<usize>,
+    ) -> Result<Self, ModelError> {
+        let rt = rt.into_runtime_arc();
+        let mut model = Self::load_safetensors_inner(rt, st, config, true)?;
+        model.attach_sm89_runtime_backends(
+            sm89_kernels,
             gemm,
             broker,
             max_batch_slots,
@@ -785,13 +1361,51 @@ impl DenseGqaModel {
         self.topology =
             build_dense_topology(&self.config, max_batch_slots.max(1), state.kv_page_tokens);
         self.kernels = Some(kernels);
+        self.sm89_kernels = None;
+        self.gemm = Some(gemm);
+        self.backend = Some(state);
+        Ok(())
+    }
+
+    pub fn attach_sm89_runtime_backends(
+        &mut self,
+        sm89_kernels: Arc<Sm89Kernels>,
+        gemm: Arc<NvrtcGemmBackend>,
+        broker: Option<&VramBroker>,
+        max_batch_slots: usize,
+        kv_vram_budget_bytes: Option<usize>,
+    ) -> Result<(), ModelError> {
+        if self.compute_dtype != DType::Bf16 {
+            return Err(ModelError::InvalidConfig(format!(
+                "DenseGqa SM89 backend requires BF16 compute_dtype, got {:?}",
+                self.compute_dtype
+            )));
+        }
+        self.config.kv_dtype = DType::Bf16;
+        let state = DenseGqaBackendState::new(
+            &self.rt,
+            broker,
+            &self.config,
+            DType::Bf16,
+            max_batch_slots,
+            kv_vram_budget_bytes,
+        )?;
+        self.topology =
+            build_dense_topology(&self.config, max_batch_slots.max(1), state.kv_page_tokens);
+        self.kernels = None;
+        self.sm89_kernels = Some(sm89_kernels);
         self.gemm = Some(gemm);
         self.backend = Some(state);
         Ok(())
     }
 
     fn ensure_backend_ready(&mut self) -> Result<(), ModelError> {
-        if self.kernels.is_none() {
+        if !self.rt.info.is_sm120() {
+            if self.sm89_kernels.is_none() {
+                self.sm89_kernels = Some(Sm89Kernels::load(&self.rt, None)?);
+            }
+            self.config.kv_dtype = DType::Bf16;
+        } else if self.sm89_kernels.is_none() && self.kernels.is_none() {
             self.kernels = Some(Arc::new(KernelLibrary::load(&self.rt, None)?));
         }
         if self.gemm.is_none() {
@@ -819,6 +1433,14 @@ impl DenseGqaModel {
 
     pub fn kernels(&self) -> Option<&Arc<KernelLibrary>> {
         self.kernels.as_ref()
+    }
+
+    pub fn sm89_kernels(&self) -> Option<&Arc<Sm89Kernels>> {
+        self.sm89_kernels.as_ref()
+    }
+
+    pub fn is_sm89_backend(&self) -> bool {
+        self.sm89_kernels.is_some()
     }
 
     pub fn gemm(&self) -> Option<&Arc<NvrtcGemmBackend>> {
@@ -1261,10 +1883,10 @@ impl DenseGqaModel {
                         num_q_heads: self.config.num_q_heads as u32,
                         num_kv_heads: self.config.num_kv_heads as u32,
                         head_dim: self.config.head_dim as u32,
-                        rotary_dim: self.config.head_dim as u32,
+                        rotary_dim: self.rotary_dim as u32,
                         pos_offset: cur_past as i32,
                         rope_theta,
-                        interleaved: false,
+                        interleaved: self.rope_interleaved,
                         dtype: self.compute_dtype,
                         enable_pdl,
                     },
@@ -1478,6 +2100,523 @@ impl DenseGqaModel {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn linear_proj_sm89(
+        &self,
+        rt: &CudaRuntime,
+        sm89: &Sm89Kernels,
+        gemm: &NvrtcGemmBackend,
+        x: CuDevicePtr,
+        w: CuDevicePtr,
+        y: CuDevicePtr,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(), ModelError> {
+        if m <= 8 {
+            sm89.launch_gemv_bf16(
+                rt.compute_stream,
+                Sm89GemvParams {
+                    x,
+                    w,
+                    y,
+                    m: m as u32,
+                    n: n as u32,
+                    k: k as u32,
+                    x_dtype: DType::Bf16,
+                    y_dtype: DType::Bf16,
+                },
+            )?;
+        } else {
+            gemm.matmul_nt(
+                rt.compute_stream,
+                GemmOp {
+                    m,
+                    n,
+                    k,
+                    a: x,
+                    b: w,
+                    c: y,
+                    dtype: DType::Bf16,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_forward_chunks_sm89(
+        &self,
+        rt: &CudaRuntime,
+        sm89: &Sm89Kernels,
+        gemm: &NvrtcGemmBackend,
+        scratch: &DenseGqaScratch,
+        tokens: &[u32],
+        past_len: usize,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        layer_block_tables: &[Vec<u32>],
+        kv_page_tokens: usize,
+        kv_dtype: DType,
+        tap: &mut EagerDebugTap,
+    ) -> Result<(), ModelError> {
+        if self.compute_dtype != DType::Bf16 || kv_dtype != DType::Bf16 {
+            return Err(ModelError::InvalidConfig(format!(
+                "DenseGqa SM89 path requires BF16 compute/kv dtypes, got {:?}/{kv_dtype:?}",
+                self.compute_dtype
+            )));
+        }
+        if self.rope_interleaved {
+            return Err(ModelError::InvalidConfig(
+                "DenseGqa SM89 RoPE kernel requires NeoX weight layout".to_string(),
+            ));
+        }
+        if tokens.is_empty() {
+            return Err(ModelError::InvalidConfig(
+                "forward_tokens requires at least 1 token".to_string(),
+            ));
+        }
+        if layer_block_tables.len() != self.config.num_layers {
+            return Err(ModelError::InvalidConfig(format!(
+                "layer_block_tables len {} != num_layers {}",
+                layer_block_tables.len(),
+                self.config.num_layers
+            )));
+        }
+        let needed_pages = (past_len + tokens.len()).div_ceil(kv_page_tokens);
+        if needed_pages > scratch.max_pages_per_layer {
+            return Err(ModelError::InvalidConfig(format!(
+                "needed_pages {needed_pages} exceeds scratch capacity {}",
+                scratch.max_pages_per_layer
+            )));
+        }
+
+        let mut flat_bt = vec![0u32; self.config.num_layers * scratch.max_pages_per_layer];
+        for (l, bt) in layer_block_tables.iter().enumerate() {
+            if bt.len() < needed_pages {
+                return Err(ModelError::InvalidConfig(format!(
+                    "layer {l} block_table len {} < needed_pages {needed_pages}",
+                    bt.len()
+                )));
+            }
+            let dst_off = l * scratch.max_pages_per_layer;
+            flat_bt[dst_off..dst_off + needed_pages].copy_from_slice(&bt[..needed_pages]);
+        }
+        rt.copy_htod_slice_async(scratch.block_tables, &flat_bt, rt.compute_stream)?;
+
+        let eb = 2usize;
+        let h = self.config.hidden_size;
+        let qd = self.config.q_dim();
+        let kvd = self.config.kv_dim();
+        let inter = self.config.intermediate_size;
+        let eps = self.config.rms_norm_eps as f32;
+        let rope_theta = self.config.rope_theta as f32;
+        let attn_scale = 1.0f32 / (self.config.head_dim as f32).sqrt();
+
+        if tap.is_enabled() {
+            tap.clear();
+        }
+
+        let mut cur_past = past_len;
+        let total_tokens = tokens.len();
+        let mut offset = 0usize;
+        while offset < total_tokens {
+            let chunk_len = (total_tokens - offset).min(scratch.max_tokens);
+            let is_last_chunk = offset + chunk_len == total_tokens;
+            let chunk = &tokens[offset..offset + chunk_len];
+            rt.copy_htod_slice_async(scratch.token_ids, chunk, rt.compute_stream)?;
+
+            sm89.launch_embed_lookup_bf16(
+                rt.compute_stream,
+                Sm89EmbedLookupParams {
+                    table: self.embed_tokens,
+                    token_ids: scratch.token_ids,
+                    out: scratch.hidden_a,
+                    num_tokens: chunk_len as u32,
+                    hidden_size: h as u32,
+                    vocab_size: self.config.vocab_size as u32,
+                },
+            )?;
+
+            sm89.launch_rmsnorm_f32_bf16(
+                rt.compute_stream,
+                Sm89RmsNormParams {
+                    x: scratch.hidden_a,
+                    weight: self.layers[0].input_norm,
+                    out: scratch.norm_x,
+                    rows: chunk_len as u32,
+                    hidden_size: h as u32,
+                    x_is_bf16: true,
+                    w_is_bf16: true,
+                    eps,
+                },
+            )?;
+
+            for l in 0..self.config.num_layers {
+                let lp = &self.layers[l];
+                let abl = &self.abl4_layers[l];
+                if abl.attn_rank > 0 || abl.mlp_rank > 0 {
+                    return Err(ModelError::InvalidConfig(
+                        "ABL4 projection is not supported on SM89 DenseGqa path".to_string(),
+                    ));
+                }
+                let bt_ptr = scratch.block_tables + (l * scratch.max_pages_per_layer * 4) as u64;
+
+                self.linear_proj_sm89(
+                    rt,
+                    sm89,
+                    gemm,
+                    scratch.norm_x,
+                    lp.q_proj,
+                    scratch.q,
+                    chunk_len,
+                    qd,
+                    h,
+                )?;
+                self.linear_proj_sm89(
+                    rt,
+                    sm89,
+                    gemm,
+                    scratch.norm_x,
+                    lp.k_proj,
+                    scratch.k,
+                    chunk_len,
+                    kvd,
+                    h,
+                )?;
+                self.linear_proj_sm89(
+                    rt,
+                    sm89,
+                    gemm,
+                    scratch.norm_x,
+                    lp.v_proj,
+                    scratch.v,
+                    chunk_len,
+                    kvd,
+                    h,
+                )?;
+
+                if let Some(qb) = lp.q_bias {
+                    for t in 0..chunk_len {
+                        let row_ptr = scratch.q + (t * qd * eb) as u64;
+                        sm89.launch_add_residual_bf16(
+                            rt.compute_stream,
+                            row_ptr,
+                            row_ptr,
+                            qb,
+                            1.0,
+                            qd as u32,
+                        )?;
+                    }
+                }
+                if let Some(kb) = lp.k_bias {
+                    for t in 0..chunk_len {
+                        let row_ptr = scratch.k + (t * kvd * eb) as u64;
+                        sm89.launch_add_residual_bf16(
+                            rt.compute_stream,
+                            row_ptr,
+                            row_ptr,
+                            kb,
+                            1.0,
+                            kvd as u32,
+                        )?;
+                    }
+                }
+                if let Some(vb) = lp.v_bias {
+                    for t in 0..chunk_len {
+                        let row_ptr = scratch.v + (t * kvd * eb) as u64;
+                        sm89.launch_add_residual_bf16(
+                            rt.compute_stream,
+                            row_ptr,
+                            row_ptr,
+                            vb,
+                            1.0,
+                            kvd as u32,
+                        )?;
+                    }
+                }
+
+                if let (Some(qn), Some(kn)) = (lp.q_norm, lp.k_norm) {
+                    sm89.launch_rmsnorm_per_head_bf16(
+                        rt.compute_stream,
+                        Sm89PerHeadRmsNormParams {
+                            x: scratch.q,
+                            weight: qn,
+                            num_tokens: chunk_len as u32,
+                            num_heads: self.config.num_q_heads as u32,
+                            head_dim: self.config.head_dim as u32,
+                            w_is_bf16: true,
+                            eps,
+                        },
+                    )?;
+                    sm89.launch_rmsnorm_per_head_bf16(
+                        rt.compute_stream,
+                        Sm89PerHeadRmsNormParams {
+                            x: scratch.k,
+                            weight: kn,
+                            num_tokens: chunk_len as u32,
+                            num_heads: self.config.num_kv_heads as u32,
+                            head_dim: self.config.head_dim as u32,
+                            w_is_bf16: true,
+                            eps,
+                        },
+                    )?;
+                }
+
+                sm89.launch_rope_neox_bf16(
+                    rt.compute_stream,
+                    Sm89RopeNeoxParams {
+                        q: scratch.q,
+                        k: Some(scratch.k),
+                        positions: None,
+                        num_tokens: chunk_len as u32,
+                        num_q_heads: self.config.num_q_heads as u32,
+                        num_kv_heads: self.config.num_kv_heads as u32,
+                        head_dim: self.config.head_dim as u32,
+                        rotary_dim: self.rotary_dim as u32,
+                        pos_offset: cur_past as i32,
+                        rope_theta,
+                    },
+                )?;
+
+                sm89.launch_kv_append_bf16(
+                    rt.compute_stream,
+                    Sm89KvAppendParams {
+                        k_in: scratch.k,
+                        v_in: scratch.v,
+                        k_cache,
+                        v_cache,
+                        block_table: Some(bt_ptr),
+                        num_tokens: chunk_len as u32,
+                        num_kv_heads: self.config.num_kv_heads as u32,
+                        head_dim: self.config.head_dim as u32,
+                        page_size: kv_page_tokens as u32,
+                        start_pos: cur_past as u32,
+                    },
+                )?;
+
+                let attn_params = Sm89FlashAttnParams {
+                    q: scratch.q,
+                    k_cache,
+                    v_cache,
+                    block_table: Some(bt_ptr),
+                    out: scratch.attn_out,
+                    q_len: chunk_len as u32,
+                    past_len: cur_past as u32,
+                    total_kv_len: (cur_past + chunk_len) as u32,
+                    num_q_heads: self.config.num_q_heads as u32,
+                    num_kv_heads: self.config.num_kv_heads as u32,
+                    head_dim: self.config.head_dim as u32,
+                    page_size: kv_page_tokens as u32,
+                    scale: attn_scale,
+                    causal: true,
+                };
+                if chunk_len == 1 {
+                    sm89.launch_flash_attn_decode_bf16(rt.compute_stream, attn_params)?;
+                } else {
+                    sm89.launch_flash_attn_prefill_bf16(rt.compute_stream, attn_params)?;
+                }
+
+                self.linear_proj_sm89(
+                    rt,
+                    sm89,
+                    gemm,
+                    scratch.attn_out,
+                    lp.o_proj,
+                    scratch.attn_proj,
+                    chunk_len,
+                    h,
+                    qd,
+                )?;
+
+                sm89.launch_add_residual_bf16(
+                    rt.compute_stream,
+                    scratch.hidden_b,
+                    scratch.hidden_a,
+                    scratch.attn_proj,
+                    1.0,
+                    (chunk_len * h) as u32,
+                )?;
+
+                sm89.launch_rmsnorm_f32_bf16(
+                    rt.compute_stream,
+                    Sm89RmsNormParams {
+                        x: scratch.hidden_b,
+                        weight: lp.post_attn_norm,
+                        out: scratch.norm_x,
+                        rows: chunk_len as u32,
+                        hidden_size: h as u32,
+                        x_is_bf16: true,
+                        w_is_bf16: true,
+                        eps,
+                    },
+                )?;
+
+                self.linear_proj_sm89(
+                    rt,
+                    sm89,
+                    gemm,
+                    scratch.norm_x,
+                    lp.gate_proj,
+                    scratch.gate,
+                    chunk_len,
+                    inter,
+                    h,
+                )?;
+                self.linear_proj_sm89(
+                    rt,
+                    sm89,
+                    gemm,
+                    scratch.norm_x,
+                    lp.up_proj,
+                    scratch.up,
+                    chunk_len,
+                    inter,
+                    h,
+                )?;
+
+                sm89.launch_swiglu_bf16(
+                    rt.compute_stream,
+                    scratch.gate,
+                    scratch.up,
+                    scratch.gate,
+                    (chunk_len * inter) as u32,
+                )?;
+
+                self.linear_proj_sm89(
+                    rt,
+                    sm89,
+                    gemm,
+                    scratch.gate,
+                    lp.down_proj,
+                    scratch.mlp_out,
+                    chunk_len,
+                    h,
+                    inter,
+                )?;
+
+                sm89.launch_add_residual_bf16(
+                    rt.compute_stream,
+                    scratch.hidden_a,
+                    scratch.hidden_b,
+                    scratch.mlp_out,
+                    1.0,
+                    (chunk_len * h) as u32,
+                )?;
+
+                let next_norm_w = if l + 1 < self.config.num_layers {
+                    self.layers[l + 1].input_norm
+                } else {
+                    self.final_norm
+                };
+                sm89.launch_rmsnorm_f32_bf16(
+                    rt.compute_stream,
+                    Sm89RmsNormParams {
+                        x: scratch.hidden_a,
+                        weight: next_norm_w,
+                        out: scratch.norm_x,
+                        rows: chunk_len as u32,
+                        hidden_size: h as u32,
+                        x_is_bf16: true,
+                        w_is_bf16: true,
+                        eps,
+                    },
+                )?;
+
+                if is_last_chunk {
+                    let last_row_ptr = scratch.hidden_a + ((chunk_len - 1) * h * eb) as u64;
+                    tap.tap_if_enabled(
+                        rt,
+                        rt.compute_stream,
+                        TapRequest {
+                            layer: l,
+                            label: "hidden",
+                            dtype: DType::Bf16,
+                            shape: &[h],
+                            ptr: last_row_ptr,
+                            byte_len: h * eb,
+                        },
+                    )?;
+                }
+            }
+
+            if is_last_chunk {
+                let last_norm_ptr = scratch.norm_x + ((chunk_len - 1) * h * eb) as u64;
+                sm89.launch_gemv_bf16(
+                    rt.compute_stream,
+                    Sm89GemvParams {
+                        x: last_norm_ptr,
+                        w: self.lm_head,
+                        y: scratch.logits_f32,
+                        m: 1,
+                        n: self.config.vocab_size as u32,
+                        k: h as u32,
+                        x_dtype: DType::Bf16,
+                        y_dtype: DType::F32,
+                    },
+                )?;
+            }
+
+            cur_past += chunk_len;
+            offset += chunk_len;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_tokens_sm89(
+        &self,
+        rt: &CudaRuntime,
+        sm89: &Sm89Kernels,
+        gemm: &NvrtcGemmBackend,
+        scratch: &DenseGqaScratch,
+        tokens: &[u32],
+        past_len: usize,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        layer_block_tables: &[Vec<u32>],
+        kv_page_tokens: usize,
+        kv_dtype: DType,
+        tap: &mut EagerDebugTap,
+    ) -> Result<ForwardOutput, ModelError> {
+        self.enqueue_forward_chunks_sm89(
+            rt,
+            sm89,
+            gemm,
+            scratch,
+            tokens,
+            past_len,
+            k_cache,
+            v_cache,
+            layer_block_tables,
+            kv_page_tokens,
+            kv_dtype,
+            tap,
+        )?;
+
+        let mut logits = vec![0.0f32; self.config.vocab_size];
+        rt.copy_dtoh_sync(&mut logits, scratch.logits_f32)?;
+
+        let mut layers_out = Vec::new();
+        if tap.is_enabled() {
+            for rec in tap.records() {
+                if rec.label == "hidden" {
+                    layers_out.push(CapturedLayerOutput {
+                        layer_idx: rec.layer as u32,
+                        hidden_state: rec.as_f32_vec()?,
+                        router_logits: None,
+                        topk_ids: None,
+                    });
+                }
+            }
+        }
+
+        Ok(ForwardOutput {
+            logits,
+            layers: layers_out,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn forward_tokens(
         &self,
         rt: &CudaRuntime,
@@ -1549,7 +2688,8 @@ impl DenseGqaModel {
         let kv_dtype = self.config.kv_dtype;
         let vocab_size = self.config.vocab_size;
         let rt = Arc::clone(&self.rt);
-        let kernels = Arc::clone(self.kernels.as_ref().expect("ensured above"));
+        let sm89 = self.sm89_kernels.as_ref().map(Arc::clone);
+        let kernels = self.kernels.as_ref().map(Arc::clone);
         let gemm = Arc::clone(self.gemm.as_ref().expect("ensured above"));
 
         let (past_len, k_cache, v_cache, kv_page_tokens, block_tables, logits_dev_ptr) = {
@@ -1614,20 +2754,38 @@ impl DenseGqaModel {
         let mut tap = EagerDebugTap::disabled();
         {
             let state = self.backend.as_ref().expect("ensured above");
-            self.enqueue_forward_chunks(
-                &rt,
-                &kernels,
-                &gemm,
-                &state.scratch,
-                tokens,
-                past_len,
-                k_cache,
-                v_cache,
-                &block_tables,
-                kv_page_tokens,
-                kv_dtype,
-                &mut tap,
-            )?;
+            if let Some(ref sm89_k) = sm89 {
+                self.enqueue_forward_chunks_sm89(
+                    &rt,
+                    sm89_k,
+                    &gemm,
+                    &state.scratch,
+                    tokens,
+                    past_len,
+                    k_cache,
+                    v_cache,
+                    &block_tables,
+                    kv_page_tokens,
+                    kv_dtype,
+                    &mut tap,
+                )?;
+            } else {
+                let kl = kernels.as_ref().expect("ensured above");
+                self.enqueue_forward_chunks(
+                    &rt,
+                    kl,
+                    &gemm,
+                    &state.scratch,
+                    tokens,
+                    past_len,
+                    k_cache,
+                    v_cache,
+                    &block_tables,
+                    kv_page_tokens,
+                    kv_dtype,
+                    &mut tap,
+                )?;
+            }
         }
 
         let state = self.backend.as_mut().expect("ensured above");

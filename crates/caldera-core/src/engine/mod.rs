@@ -18,17 +18,21 @@ pub use slots::{
 pub use vram_pressure::{VramPressureState, poll_vram_pressure_for_model, vram_exceeds_quota};
 
 use crate::daemon::{DaemonEngineHook, DaemonRuntime, SchedulerClass};
-use crate::engine::driver::{DenseGqaHost, MuseGlimmerHost, Qwen4Host, park_mistral5_slot_v3};
+use crate::engine::driver::{
+    CpuDenseGqaHost, DenseGqaHost, MuseGlimmerHost, Qwen4Host, park_mistral5_slot_v3,
+};
 use crate::engine::prefix_store::scan_park_dir;
 use crate::engine::slots::{ActiveRequestGuard, is_cancelled};
 use crate::sampler::SamplingParams;
-use crate::{CascadeUtilityGate, EngineError, PolicyConfig, RequestPriority, is_basalt_path};
+use crate::{
+    CascadeUtilityGate, EngineError, PolicyConfig, RequestPriority, is_basalt_path, is_gguf_path,
+};
 use caldera_codec::{ImageAttachment, LoopAction, Ngram4Index};
 use caldera_cuda::{
-    CudaRuntime, DeviceRuntimeLease, EagerDebugTap, KernelLibrary, NvrtcGemmBackend,
+    CudaRuntime, DeviceRuntimeLease, EagerDebugTap, KernelLibrary, NvrtcGemmBackend, Sm89Kernels,
     TwoSidedSuperblockArena, VramBroker,
 };
-use caldera_formats::{Abl4File, BasaltFile, DenseLoraFile, SafetensorsModel};
+use caldera_formats::{Abl4File, BasaltFile, DenseLoraFile, GgufFile, SafetensorsModel};
 use caldera_hal::{
     DType, HardwareCaps, RamAction, RamBudgetController, VramAction, VramSnapshot, log_info,
     log_warn, read_mem_snapshot,
@@ -37,10 +41,11 @@ use caldera_io::{DirectUringReader, MISTRAL5_GDP_CHECKPOINT_BYTES, PrefixParkRea
 use caldera_kv::{BlockHash, ExpertCacheBank, MISTRAL5_SDSA_TOKENS_PER_PAGE};
 use caldera_models::common::adapters::load_abliteration_adapter;
 use caldera_models::{
-    CapturedTrace, CpuDenseGqaRef, CpuMistral5Ref, CpuMuseGlimmerRef, CpuQwen4Ref, DenseGqaModel,
-    MemAuditSnapshot, Mistral5LoadOptions, Mistral5Model, Mistral5PhaseProfile, Model, ModelArch,
-    ModelBackend, ModelConfig, ModelError, ModelTopology, MuseGlimmerLoadOptions, MuseGlimmerModel,
-    PrefixParkable, Qwen4LoadOptions, Qwen4Model, WarmRamStandby, capture_mem_audit,
+    CapturedTrace, CpuDenseGqaBackend, CpuDenseGqaRef, CpuMistral5Ref, CpuMuseGlimmerRef,
+    CpuQwen4Ref, DenseGqaModel, MemAuditSnapshot, Mistral5LoadOptions, Mistral5Model,
+    Mistral5PhaseProfile, Model, ModelArch, ModelBackend, ModelConfig, ModelError, ModelTopology,
+    MuseGlimmerLoadOptions, MuseGlimmerModel, PrefixParkable, Qwen4LoadOptions, Qwen4Model,
+    WarmRamStandby, capture_mem_audit,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -208,6 +213,14 @@ pub struct RunResult {
     pub batch_size: usize,
 }
 
+pub(crate) struct CpuDenseGqaRuntime {
+    pub(crate) model: CpuDenseGqaBackend,
+    pub(crate) seq_trackers: [SeqSlotTracker; 2],
+    pub(crate) ema_decode1_ms: f64,
+    pub(crate) b2_batches_executed: u64,
+    pub(crate) mtp_stats: MtpBenchStats,
+}
+
 pub(crate) struct DenseGqaRuntime {
     pub(crate) model: DenseGqaModel,
     pub(crate) seq_trackers: [SeqSlotTracker; 2],
@@ -248,6 +261,7 @@ pub(crate) struct Qwen4Runtime {
 }
 
 pub(crate) enum LoadedModel {
+    CpuDenseGqa(Box<CpuDenseGqaRuntime>),
     DenseGqa(Box<DenseGqaRuntime>),
     Mistral5(Box<Mistral5Runtime>),
     MuseGlimmer(Box<MuseGlimmerRuntime>),
@@ -257,6 +271,7 @@ pub(crate) enum LoadedModel {
 impl LoadedModel {
     fn as_backend(&self) -> &dyn ModelBackend {
         match self {
+            Self::CpuDenseGqa(cpu) => &cpu.model,
             Self::DenseGqa(dg) => &dg.model,
             Self::Mistral5(m5) => &m5.model,
             Self::MuseGlimmer(mg) => &mg.model,
@@ -266,6 +281,7 @@ impl LoadedModel {
 
     fn as_backend_mut(&mut self) -> &mut dyn ModelBackend {
         match self {
+            Self::CpuDenseGqa(cpu) => &mut cpu.model,
             Self::DenseGqa(dg) => &mut dg.model,
             Self::Mistral5(m5) => &mut m5.model,
             Self::MuseGlimmer(mg) => &mut mg.model,
@@ -275,7 +291,7 @@ impl LoadedModel {
 
     fn v3_store(&self) -> Option<&V3PagedPrefixStore> {
         match self {
-            Self::DenseGqa(_) => None,
+            Self::CpuDenseGqa(_) | Self::DenseGqa(_) => None,
             Self::Mistral5(m5) => Some(&m5.v3_store),
             Self::MuseGlimmer(mg) => Some(&mg.v3_store),
             Self::Qwen4(q4) => Some(&q4.v3_store),
@@ -284,7 +300,7 @@ impl LoadedModel {
 
     fn park_slot_to_v3(&mut self, slot: usize, force_disk: bool) {
         match self {
-            Self::DenseGqa(_) => {}
+            Self::CpuDenseGqa(_) | Self::DenseGqa(_) => {}
             Self::Mistral5(m5) => {
                 if m5.model.seq_len(slot) > 0 {
                     let _ = park_mistral5_slot_v3(m5, slot, force_disk);
@@ -341,6 +357,12 @@ impl LoadedModel {
             }
             self.park_slot_to_v3(slot, true);
             match self {
+                Self::CpuDenseGqa(cpu) => {
+                    if cpu.model.seq_len(slot) > 0 {
+                        cpu.model.reset_seq(slot)?;
+                    }
+                    cpu.seq_trackers[slot] = SeqSlotTracker::default();
+                }
                 Self::DenseGqa(dg) => {
                     if dg.model.seq_len(slot) > 0 {
                         dg.model.reset_seq(slot)?;
@@ -378,7 +400,9 @@ pub(crate) struct GpuContext {
     #[allow(dead_code)]
     pub(crate) gemm: Arc<NvrtcGemmBackend>,
     #[allow(dead_code)]
-    pub(crate) kernels: Arc<KernelLibrary>,
+    pub(crate) kernels: Option<Arc<KernelLibrary>>,
+    #[allow(dead_code)]
+    pub(crate) sm89_kernels: Option<Arc<Sm89Kernels>>,
     pub(crate) rt: Arc<CudaRuntime>,
     pub(crate) _device_lease: DeviceRuntimeLease,
 }
@@ -413,11 +437,16 @@ impl Drop for GpuContext {
     }
 }
 
+pub(crate) enum ActiveModelContext {
+    Gpu(GpuContext),
+    Cpu(LoadedModel),
+}
+
 pub(crate) struct EngineInner {
     pub(crate) daemon: Arc<DaemonRuntime>,
     pub(crate) policy: PolicyConfig,
     pub(crate) caps: HardwareCaps,
-    pub(crate) gpu: Option<GpuContext>,
+    pub(crate) active: Option<ActiveModelContext>,
     pub(crate) startup_info: EngineStartupInfo,
     pub(crate) cached_topology: Option<ModelTopology>,
     pub(crate) ram_budget: RamBudgetController,
@@ -435,36 +464,79 @@ pub(crate) struct EngineInner {
 }
 
 impl EngineInner {
+    pub(crate) fn gpu_ref(&self) -> Option<&GpuContext> {
+        match self.active {
+            Some(ActiveModelContext::Gpu(ref g)) => Some(g),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn gpu_mut(&mut self) -> Option<&mut GpuContext> {
+        match self.active {
+            Some(ActiveModelContext::Gpu(ref mut g)) => Some(g),
+            _ => None,
+        }
+    }
+
     pub(crate) fn rt(&self) -> Result<&CudaRuntime, EngineError> {
-        self.gpu
-            .as_ref()
+        self.gpu_ref()
             .map(GpuContext::rt)
             .ok_or_else(|| EngineError::Invalid("gpu context is released".to_string()))
     }
 
     pub(crate) fn bind_ctx(&self) -> Result<(), EngineError> {
-        self.gpu
-            .as_ref()
-            .ok_or_else(|| EngineError::Invalid("gpu context is released".to_string()))?
-            .bind_ctx()
+        match self.active {
+            Some(ActiveModelContext::Gpu(ref g)) => g.bind_ctx(),
+            Some(ActiveModelContext::Cpu(_)) => Ok(()),
+            None => Err(EngineError::Invalid(
+                "model context is released".to_string(),
+            )),
+        }
     }
 
     pub(crate) fn loaded_ref(&self) -> Option<&LoadedModel> {
-        self.gpu.as_ref().map(|g| &g.loaded)
+        match self.active {
+            Some(ActiveModelContext::Gpu(ref g)) => Some(&g.loaded),
+            Some(ActiveModelContext::Cpu(ref c)) => Some(c),
+            None => None,
+        }
     }
 
     pub(crate) fn loaded_mut(&mut self) -> Option<&mut LoadedModel> {
-        self.gpu.as_mut().map(|g| &mut g.loaded)
+        match self.active {
+            Some(ActiveModelContext::Gpu(ref mut g)) => Some(&mut g.loaded),
+            Some(ActiveModelContext::Cpu(ref mut c)) => Some(c),
+            None => None,
+        }
     }
 
-    pub(crate) fn ensure_gpu_loaded(&mut self) -> Result<(), EngineError> {
-        if let Some(ref mut gpu) = self.gpu {
-            if let Some(standby) = gpu.loaded.as_backend_mut().as_warm_ram_standby()
-                && standby.is_demoted()
-            {
-                let _ = standby.promote_from_warm_ram()?;
-                self.update_vram_peak();
+    pub(crate) fn ensure_loaded(&mut self) -> Result<(), EngineError> {
+        match self.active {
+            Some(ActiveModelContext::Cpu(_)) => return Ok(()),
+            Some(ActiveModelContext::Gpu(ref mut gpu)) => {
+                if let Some(standby) = gpu.loaded.as_backend_mut().as_warm_ram_standby()
+                    && standby.is_demoted()
+                {
+                    let _ = standby.promote_from_warm_ram()?;
+                    self.update_vram_peak();
+                }
+                return Ok(());
             }
+            None => {}
+        }
+        if self.daemon.is_cpu_only() {
+            let (cpu_ctx, _cfg, info, topo) = load_cpu_context(&self.policy)?;
+            self.startup_info = info;
+            self.cached_topology = Some(topo);
+            self.active = Some(cpu_ctx);
+            log_info(
+                "elastic",
+                &format!(
+                    "cpu model reloaded model={} load_s={:.2}",
+                    self.startup_info.model_id,
+                    self.startup_info.load_ms / 1000.0
+                ),
+            );
             return Ok(());
         }
         let (gpu, _cfg, info, topo) = load_gpu_context(
@@ -477,7 +549,7 @@ impl EngineInner {
         )?;
         self.startup_info = info;
         self.cached_topology = Some(topo);
-        self.gpu = Some(gpu);
+        self.active = Some(ActiveModelContext::Gpu(gpu));
         self.vram_pressure.reset_backoff();
         self.update_vram_peak();
         log_info(
@@ -493,7 +565,7 @@ impl EngineInner {
     }
 
     pub(crate) fn update_vram_peak(&mut self) {
-        if let Some(ref gpu) = self.gpu {
+        if let Some(ActiveModelContext::Gpu(ref gpu)) = self.active {
             self.vram_pressure.update_peak(gpu.rt());
         }
     }
@@ -520,11 +592,11 @@ impl EngineInner {
                 target_release_bytes: broker_freed as u64,
             });
         }
-        if self.gpu.is_none() {
+        if self.gpu_ref().is_none() {
             return Ok(RamAction::Hold);
         }
         self.bind_ctx()?;
-        let Some(ref mut gpu) = self.gpu else {
+        let Some(ActiveModelContext::Gpu(gpu)) = self.active.as_mut() else {
             return Ok(RamAction::Hold);
         };
         let LoadedModel::Mistral5(ref mut m5) = gpu.loaded else {
@@ -559,14 +631,11 @@ impl EngineInner {
         &mut self,
         protected_slots: [bool; 2],
     ) -> Result<(), EngineError> {
-        let exceeds = self
-            .gpu
-            .as_ref()
-            .is_some_and(|g| vram_exceeds_quota(g.rt()));
+        let exceeds = self.gpu_ref().is_some_and(|g| vram_exceeds_quota(g.rt()));
         if !exceeds {
             return Ok(());
         }
-        if let Some(ref mut gpu) = self.gpu {
+        if let Some(gpu) = self.gpu_mut() {
             let _ = gpu.bind_ctx();
             gpu.loaded
                 .park_and_reset_unprotected_slots(protected_slots)?;
@@ -580,6 +649,9 @@ impl EngineInner {
         pending_vram: &Mutex<Option<(VramAction, VramSnapshot)>>,
         daemon: &DaemonRuntime,
     ) {
+        if daemon.is_cpu_only() {
+            return;
+        }
         let mut action_opt = pending_vram
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -599,7 +671,7 @@ impl EngineInner {
         let Some((action, snap)) = action_opt else {
             return;
         };
-        let Some(ref mut gpu) = self.gpu else {
+        let Some(ActiveModelContext::Gpu(ref mut gpu)) = self.active else {
             return;
         };
         let _ = gpu.bind_ctx();
@@ -622,13 +694,20 @@ impl EngineInner {
         }
     }
 
-    pub(crate) fn release_gpu_context(&mut self) -> bool {
-        if self.gpu.is_none() {
+    pub(crate) fn release_model_context(&mut self) -> bool {
+        let Some(taken) = self.active.take() else {
             return false;
-        }
-        let _ = self.gpu.take();
-        if let Ok(broker) = self.daemon.vram_broker() {
-            let _ = broker.release_all_free_slabs();
+        };
+        match taken {
+            ActiveModelContext::Gpu(gpu) => {
+                drop(gpu);
+                if let Ok(broker) = self.daemon.vram_broker() {
+                    let _ = broker.release_all_free_slabs();
+                }
+            }
+            ActiveModelContext::Cpu(cpu) => {
+                drop(cpu);
+            }
         }
         true
     }
@@ -694,6 +773,20 @@ pub fn capture_cpu_golden_trace(
         return Ok(cpu.capture_trace(tokens)?);
     }
 
+    if is_gguf_path(model_path) {
+        let mut cpu = CpuDenseGqaBackend::load_gguf(model_path, tokens.len().max(64))?;
+        let cfg = cpu.config().clone();
+        let logits = cpu.forward_tokens_logits(0, tokens)?;
+        return Ok(CapturedTrace {
+            model_id: cfg.model_id,
+            prompt_tokens: tokens.to_vec(),
+            hidden_size: cfg.hidden_size as u32,
+            vocab_size: cfg.vocab_size as u32,
+            layers: Vec::new(),
+            final_logits: logits,
+        });
+    }
+
     let st = SafetensorsModel::open(model_path)?;
     let cfg = ModelConfig::load_for_path(model_path, &st, DType::Bf16)?;
     let mut cpu = CpuDenseGqaRef::load(&st, cfg.clone(), None)?;
@@ -712,6 +805,74 @@ pub fn capture_cpu_golden_trace(
     })
 }
 
+fn load_cpu_context(
+    policy: &PolicyConfig,
+) -> Result<
+    (
+        ActiveModelContext,
+        ModelConfig,
+        EngineStartupInfo,
+        ModelTopology,
+    ),
+    EngineError,
+> {
+    if is_basalt_path(&policy.model_path) {
+        return Err(EngineError::Invalid(
+            "CPU backend supports GGUF and Safetensors dense GQA models; .basalt requires CUDA"
+                .to_string(),
+        ));
+    }
+    let t_load = Instant::now();
+    let model = if is_gguf_path(&policy.model_path) {
+        CpuDenseGqaBackend::load_gguf(&policy.model_path, policy.ctx_size.max(64))?
+    } else {
+        let st = SafetensorsModel::open(&policy.model_path)?;
+        let cfg = ModelConfig::load_for_path(&policy.model_path, &st, DType::F32)?;
+        CpuDenseGqaBackend::load_safetensors(&st, cfg, policy.ctx_size.max(64))?
+    };
+    let config = model.config().clone();
+    let topology = model.topology().clone();
+    let load_bytes = model.host_ram_used_bytes() as u64;
+    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+    let load_gb_s = if load_ms > 0.0 {
+        (load_bytes as f64) / (load_ms * 1e6)
+    } else {
+        0.0
+    };
+    let info = EngineStartupInfo {
+        device_name: "CPU".to_string(),
+        device_cc: "cpu".to_string(),
+        vram_total_mib: 0,
+        vram_weights_mib: 0,
+        vram_experts_mib: 0,
+        vram_kv_mib: 0,
+        vram_free_mib: 0,
+        load_ms,
+        load_gb_s,
+        load_bytes,
+        model_id: config.model_id.clone(),
+        model_path: policy.model_path.clone(),
+        abl4: None,
+        lora: None,
+        ctx_size: config.max_context_len,
+        kv_dtype: DType::F32,
+        allow_bg_batch_2: policy.allow_bg_batch_2,
+    };
+    let cpu_rt = CpuDenseGqaRuntime {
+        model,
+        seq_trackers: [SeqSlotTracker::default(), SeqSlotTracker::default()],
+        ema_decode1_ms: 0.0,
+        b2_batches_executed: 0,
+        mtp_stats: MtpBenchStats::default(),
+    };
+    Ok((
+        ActiveModelContext::Cpu(LoadedModel::CpuDenseGqa(Box::new(cpu_rt))),
+        config,
+        info,
+        topology,
+    ))
+}
+
 fn load_gpu_context(
     daemon: &Arc<DaemonRuntime>,
     policy: &PolicyConfig,
@@ -728,13 +889,24 @@ fn load_gpu_context(
         _ => DType::Bf16,
     };
     let is_basalt = is_basalt_path(&policy.model_path);
+    let is_gguf = is_gguf_path(&policy.model_path);
 
-    let device_lease = daemon.device.acquire_client_lease()?;
+    let device_lease = daemon.acquire_device_lease()?;
     let rt = daemon.device.runtime()?;
     rt.bind_current_thread()?;
     let device_name = rt.info.name.clone();
     let device_cc = format!("{}.{}", rt.info.cc_major, rt.info.cc_minor);
-    let kernels = daemon.device.kernel_library()?;
+    let use_sm89_dense = !is_basalt && !is_qwen4 && !rt.info.is_sm120();
+    let kernels = if use_sm89_dense {
+        None
+    } else {
+        Some(daemon.device.kernel_library()?)
+    };
+    let sm89_kernels = if use_sm89_dense {
+        Some(daemon.device.sm89_kernels()?)
+    } else {
+        None
+    };
     let gemm = daemon.device.gemm_backend()?;
     let cache_dir = daemon.nvrtc_cache_dir().map(Path::to_path_buf);
 
@@ -779,7 +951,7 @@ fn load_gpu_context(
         };
         let model = Qwen4Model::open_with_shared(
             &rt,
-            Arc::clone(&kernels),
+            Arc::clone(kernels.as_ref().expect("kernel library loaded")),
             Arc::clone(&gemm),
             &policy.model_path,
             opts,
@@ -844,7 +1016,7 @@ fn load_gpu_context(
             };
             let model = MuseGlimmerModel::open(
                 &rt,
-                Arc::clone(&kernels),
+                Arc::clone(kernels.as_ref().expect("kernel library loaded")),
                 Arc::clone(&gemm),
                 &policy.model_path,
                 opts,
@@ -912,7 +1084,7 @@ fn load_gpu_context(
             };
             let model = Mistral5Model::open(
                 &rt,
-                Arc::clone(&kernels),
+                Arc::clone(kernels.as_ref().expect("kernel library loaded")),
                 Arc::clone(&gemm),
                 &policy.model_path,
                 opts,
@@ -990,24 +1162,96 @@ fn load_gpu_context(
                 l_gbs,
             )
         }
+    } else if is_gguf {
+        let gguf = GgufFile::open(&policy.model_path)?;
+        let broker = daemon.vram_broker()?;
+        let mut model = if let Some(ref sm89) = sm89_kernels {
+            DenseGqaModel::open_backend_sm89_gguf(
+                &rt,
+                Arc::clone(sm89),
+                Arc::clone(&gemm),
+                Some(&broker),
+                &gguf,
+                policy.ctx_size.max(64),
+                2,
+                None,
+            )?
+        } else {
+            DenseGqaModel::open_backend_gguf(
+                &rt,
+                Arc::clone(kernels.as_ref().expect("kernel library loaded")),
+                Arc::clone(&gemm),
+                Some(&broker),
+                &gguf,
+                policy.ctx_size.max(64),
+                2,
+                None,
+            )?
+        };
+        if let Some((ref abl, scale)) = abl_file {
+            model.load_abl4(&rt, abl, scale)?;
+        }
+        let config = model.config().clone();
+        let topology = model.topology().clone();
+        let weights_mib = model.weights_bytes() / (1 << 20);
+        let kv_mib = (model.vram_used_bytes() as u64 / (1 << 20)).saturating_sub(weights_mib);
+        let l_bytes = model.weights_bytes();
+        let l_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+        let l_gbs = if l_ms > 0.0 {
+            (l_bytes as f64) / (l_ms * 1e6)
+        } else {
+            0.0
+        };
+        let dg_rt = DenseGqaRuntime {
+            model,
+            seq_trackers: [SeqSlotTracker::default(), SeqSlotTracker::default()],
+            ema_decode1_ms: 0.0,
+            b2_batches_executed: 0,
+            mtp_stats: MtpBenchStats::default(),
+        };
+        (
+            LoadedModel::DenseGqa(Box::new(dg_rt)),
+            config,
+            topology,
+            weights_mib,
+            0u64,
+            kv_mib,
+            l_bytes,
+            l_ms,
+            l_gbs,
+        )
     } else {
         let st = SafetensorsModel::open(&policy.model_path)?;
         let mut config = ModelConfig::load_for_path(&policy.model_path, &st, kv_dtype)?;
         config.max_context_len = policy.ctx_size.max(64);
         let broker = daemon.vram_broker()?;
-        let mut model = DenseGqaModel::open_backend(
-            &rt,
-            Arc::clone(&kernels),
-            Arc::clone(&gemm),
-            Some(&broker),
-            &st,
-            config.clone(),
-            2,
-            None,
-        )?;
+        let mut model = if let Some(ref sm89) = sm89_kernels {
+            DenseGqaModel::open_backend_sm89(
+                &rt,
+                Arc::clone(sm89),
+                Arc::clone(&gemm),
+                Some(&broker),
+                &st,
+                config.clone(),
+                2,
+                None,
+            )?
+        } else {
+            DenseGqaModel::open_backend(
+                &rt,
+                Arc::clone(kernels.as_ref().expect("kernel library loaded")),
+                Arc::clone(&gemm),
+                Some(&broker),
+                &st,
+                config.clone(),
+                2,
+                None,
+            )?
+        };
         if let Some((ref abl, scale)) = abl_file {
             model.load_abl4(&rt, abl, scale)?;
         }
+        let config = model.config().clone();
         let topology = model.topology().clone();
         let weights_mib = model.weights_bytes() / (1 << 20);
         let kv_mib = (model.vram_used_bytes() as u64 / (1 << 20)).saturating_sub(weights_mib);
@@ -1062,6 +1306,7 @@ fn load_gpu_context(
         loaded,
         gemm,
         kernels,
+        sm89_kernels,
         rt,
         _device_lease: device_lease,
     };
@@ -1103,7 +1348,7 @@ impl DaemonEngineHook for EngineDaemonHookImpl {
         if going_to_sleep {
             let _lease = self.gate.acquire(RequestPriority::Interactive);
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref mut gpu) = guard.gpu {
+            if let Some(gpu) = guard.gpu_mut() {
                 gpu.sync_all_streams();
                 for slot in 0..2 {
                     gpu.loaded.park_slot_to_v3(slot, true);
@@ -1115,7 +1360,7 @@ impl DaemonEngineHook for EngineDaemonHookImpl {
         } else {
             let _lease = self.gate.acquire(RequestPriority::Interactive);
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref gpu) = guard.gpu {
+            if let Some(gpu) = guard.gpu_ref() {
                 let healthy = gpu.bind_ctx().is_ok()
                     && gpu.rt().blocking_sync_compute().is_ok()
                     && gpu.rt().free_vram().is_ok();
@@ -1124,8 +1369,8 @@ impl DaemonEngineHook for EngineDaemonHookImpl {
                         "sleep",
                         "PrepareForSleep(false): CUDA context unhealthy after wake, reloading",
                     );
-                    let _ = guard.gpu.take();
-                    if let Err(e) = guard.ensure_gpu_loaded() {
+                    let _ = guard.active.take();
+                    if let Err(e) = guard.ensure_loaded() {
                         log_warn("sleep", &format!("CUDA reload after wake failed: {e}"));
                     }
                 }
@@ -1149,7 +1394,7 @@ impl DaemonEngineHook for EngineDaemonHookImpl {
         let Ok(mut guard) = self.inner.try_lock() else {
             return 0;
         };
-        let Some(ref mut gpu) = guard.gpu else {
+        let Some(gpu) = guard.gpu_mut() else {
             return 0;
         };
         let _ = gpu.bind_ctx();
@@ -1181,6 +1426,7 @@ pub struct CalderaEngine {
     caps: HardwareCaps,
     device_name: String,
     device_cc: String,
+    is_cpu_only: bool,
     is_mistral5: bool,
     is_muse_glimmer: bool,
     is_qwen4: bool,
@@ -1198,6 +1444,13 @@ impl CalderaEngine {
         Self::load_with_daemon(policy, daemon)
     }
 
+    pub fn open_with_daemon(
+        policy: PolicyConfig,
+        daemon: Arc<DaemonRuntime>,
+    ) -> Result<Self, EngineError> {
+        Self::load_with_daemon(policy, daemon)
+    }
+
     pub fn load_with_daemon(
         policy: PolicyConfig,
         daemon: Arc<DaemonRuntime>,
@@ -1206,6 +1459,7 @@ impl CalderaEngine {
         let ram_budget = RamBudgetController::new(policy.max_ram_gib.map(|g| g << 30));
         let is_basalt = is_basalt_path(&policy.model_path);
         let is_qwen4 = is_qwen4_basalt(&policy.model_path);
+        let is_cpu_only = daemon.is_cpu_only();
 
         let mut abl4_state = Abl4State::default();
         let mut abl4_hash = [0u8; 32];
@@ -1227,14 +1481,19 @@ impl CalderaEngine {
             adapter_hash = hash_adapter_key(lora_path, 1.0);
         }
 
-        let (gpu, config, startup_info, topology) = load_gpu_context(
-            &daemon,
-            &policy,
-            &caps,
-            &ram_budget,
-            &abl4_state,
-            &lora_state,
-        )?;
+        let (active, config, startup_info, topology) = if is_cpu_only {
+            load_cpu_context(&policy)?
+        } else {
+            let (gpu, cfg, info, topo) = load_gpu_context(
+                &daemon,
+                &policy,
+                &caps,
+                &ram_budget,
+                &abl4_state,
+                &lora_state,
+            )?;
+            (ActiveModelContext::Gpu(gpu), cfg, info, topo)
+        };
         let device_name = startup_info.device_name.clone();
         let device_cc = startup_info.device_cc.clone();
         let vram_peak_mib = startup_info
@@ -1246,7 +1505,7 @@ impl CalderaEngine {
             daemon: Arc::clone(&daemon),
             policy,
             caps: caps.clone(),
-            gpu: Some(gpu),
+            active: Some(active),
             startup_info,
             cached_topology: Some(topology),
             ram_budget,
@@ -1311,6 +1570,7 @@ impl CalderaEngine {
                         }
                         drop(guard);
 
+                        let mut did_idle_release = false;
                         if gate_clone.active_requests.load(Ordering::Acquire) == 0
                             && let Ok(mut inner_guard) = inner_clone.try_lock()
                         {
@@ -1319,21 +1579,25 @@ impl CalderaEngine {
                                 &pending_clone,
                                 &daemon_clone,
                             );
-                            if inner_guard.gpu.is_some() {
+                            if inner_guard.active.is_some() {
                                 let now_ms = epoch.elapsed().as_millis() as u64;
                                 let last_ms = last_act_clone.load(Ordering::Acquire);
                                 let idle_ms = now_ms.saturating_sub(last_ms);
                                 if idle_ms >= idle_unload_secs.saturating_mul(1000)
-                                    && inner_guard.release_gpu_context()
+                                    && inner_guard.release_model_context()
                                 {
+                                    did_idle_release = true;
                                     log_info(
                                         "elastic",
                                         &format!(
-                                            "idle unload after {idle_unload_secs}s: released gpu context and host weight mappings"
+                                            "idle unload after {idle_unload_secs}s: released model context and host weight mappings"
                                         ),
                                     );
                                 }
                             }
+                        }
+                        if did_idle_release {
+                            let _ = daemon_clone.release_device_if_idle();
                         }
                     }
                 })
@@ -1343,8 +1607,8 @@ impl CalderaEngine {
             None
         };
 
-        let is_muse_glimmer = config.arch == ModelArch::MuseGlimmerHybrid;
-        let is_m5_only = is_basalt && !is_muse_glimmer && !is_qwen4;
+        let is_muse_glimmer = !is_cpu_only && config.arch == ModelArch::MuseGlimmerHybrid;
+        let is_m5_only = !is_cpu_only && is_basalt && !is_muse_glimmer && !is_qwen4;
         Ok(Self {
             daemon,
             daemon_hook_id,
@@ -1360,9 +1624,10 @@ impl CalderaEngine {
             caps,
             device_name,
             device_cc,
+            is_cpu_only,
             is_mistral5: is_m5_only,
             is_muse_glimmer,
-            is_qwen4,
+            is_qwen4: !is_cpu_only && is_qwen4,
         })
     }
 
@@ -1371,6 +1636,12 @@ impl CalderaEngine {
     }
 
     pub fn demote_to_warm_ram(&self) -> Result<usize, EngineError> {
+        if self.is_cpu_only {
+            return Err(EngineError::Invalid(format!(
+                "model {} runs on CPU backend and does not support warm RAM demote",
+                self.model_config.model_id
+            )));
+        }
         self.daemon.sleep_gate.wait_while_sleeping();
         let _quantum = self.daemon.gpu_scheduler.acquire_quantum(
             SchedulerClass::Interactive {
@@ -1380,7 +1651,7 @@ impl CalderaEngine {
         )?;
         let _lease = self.gate.acquire(RequestPriority::Interactive);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(ref mut gpu) = guard.gpu else {
+        let Some(gpu) = guard.gpu_mut() else {
             return Ok(0);
         };
         gpu.bind_ctx()?;
@@ -1413,16 +1684,19 @@ impl CalderaEngine {
         let _lease = self.gate.acquire(RequestPriority::Interactive);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let inner = &mut *guard;
-        if inner.gpu.is_none() {
-            inner.ensure_gpu_loaded()?;
+        if inner.active.is_none() {
+            inner.ensure_loaded()?;
             let used = inner
                 .loaded_ref()
                 .map_or(0, |m| m.as_backend().vram_used_bytes());
             return Ok(used);
         }
+        if matches!(inner.active, Some(ActiveModelContext::Cpu(_))) {
+            return Ok(0);
+        }
         inner.bind_ctx()?;
         let restored = {
-            let gpu = inner.gpu.as_mut().unwrap();
+            let gpu = inner.gpu_mut().unwrap();
             let Some(standby) = gpu.loaded.as_backend_mut().as_warm_ram_standby() else {
                 return Err(EngineError::Invalid(format!(
                     "model {} does not support warm RAM standby",
@@ -1459,7 +1733,7 @@ impl CalderaEngine {
     }
 
     pub fn shrink_vram_for_peer(&self, target_bytes: usize) -> Result<usize, EngineError> {
-        if target_bytes == 0 {
+        if target_bytes == 0 || self.is_cpu_only {
             return Ok(0);
         }
         self.daemon.sleep_gate.wait_while_sleeping();
@@ -1472,7 +1746,7 @@ impl CalderaEngine {
         let _lease = self.gate.acquire(RequestPriority::Interactive);
         let protected = self.batch_coord.slot_busy_flags();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(ref mut gpu) = guard.gpu else {
+        let Some(gpu) = guard.gpu_mut() else {
             return Ok(0);
         };
         gpu.bind_ctx()?;
@@ -1489,20 +1763,19 @@ impl CalderaEngine {
 
     pub fn vram_used_bytes(&self) -> usize {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(ref gpu) = guard.gpu else {
+        let Some(loaded) = guard.loaded_ref() else {
             return 0;
         };
-        gpu.loaded.as_backend().vram_used_bytes()
+        loaded.as_backend().vram_used_bytes()
     }
 
     pub fn host_ram_used_bytes(&self) -> usize {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(ref gpu) = guard.gpu else {
+        let Some(loaded) = guard.loaded_ref() else {
             return 0;
         };
-        let model_ram = gpu.loaded.as_backend().host_ram_used_bytes();
-        let prefix_ram = gpu
-            .loaded
+        let model_ram = loaded.as_backend().host_ram_used_bytes();
+        let prefix_ram = loaded
             .v3_store()
             .map_or(0, V3PagedPrefixStore::current_ram_bytes);
         model_ram.saturating_add(prefix_ram)
@@ -1510,8 +1783,8 @@ impl CalderaEngine {
 
     pub fn model_topology(&self) -> Option<ModelTopology> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref gpu) = guard.gpu {
-            return Some(gpu.loaded.as_backend().topology().clone());
+        if let Some(loaded) = guard.loaded_ref() {
+            return Some(loaded.as_backend().topology().clone());
         }
         guard.cached_topology.clone()
     }
@@ -1521,6 +1794,9 @@ impl CalderaEngine {
         protected_slots: [bool; 2],
         priority: RequestPriority,
     ) {
+        if self.is_cpu_only {
+            return;
+        }
         let has_local = self
             .pending_vram
             .lock()
@@ -1547,9 +1823,22 @@ impl CalderaEngine {
             .clone()
     }
 
+    pub fn is_cpu_only(&self) -> bool {
+        self.is_cpu_only
+    }
+
+    pub fn is_cpu_resident(&self) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(guard.active, Some(ActiveModelContext::Cpu(_)))
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.is_gpu_resident() || self.is_cpu_resident()
+    }
+
     pub fn is_gpu_resident(&self) -> bool {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(ref mut gpu) = guard.gpu else {
+        let Some(gpu) = guard.gpu_mut() else {
             return false;
         };
         !gpu.loaded
@@ -1590,20 +1879,25 @@ impl CalderaEngine {
                 vram_used_mib: used_mib,
             };
         }
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.gpu.is_none() {
-            return IdleReleaseResult {
-                released: false,
-                already_released: true,
-                active_requests: 0,
-                vram_used_mib: 0,
-            };
-        }
-        let released = guard.release_gpu_context();
+        let released = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.active.is_none() {
+                drop(guard);
+                let _ = self.daemon.release_device_if_idle();
+                return IdleReleaseResult {
+                    released: false,
+                    already_released: true,
+                    active_requests: 0,
+                    vram_used_mib: 0,
+                };
+            }
+            guard.release_model_context()
+        };
         if released {
+            let _ = self.daemon.release_device_if_idle();
             log_info(
                 "elastic",
-                "idle-release completed: gpu context and host weight mappings released",
+                "idle-release completed: model context and host weight mappings released",
             );
         }
         IdleReleaseResult {
@@ -1669,6 +1963,9 @@ impl CalderaEngine {
     pub fn prefix_cache_len(&self) -> usize {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match guard.loaded_ref() {
+            Some(LoadedModel::CpuDenseGqa(cpu)) => {
+                cpu.seq_trackers.iter().map(|t| t.tokens.len()).sum()
+            }
             Some(LoadedModel::DenseGqa(dg)) => {
                 let page_tokens = dg
                     .model
@@ -1707,6 +2004,7 @@ impl CalderaEngine {
     pub fn host_vmm_mapped_bytes(&self) -> usize {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match guard.loaded_ref() {
+            Some(LoadedModel::CpuDenseGqa(cpu)) => cpu.model.host_ram_used_bytes(),
             Some(LoadedModel::Mistral5(m5)) => m5.model.host_vmm_mapped_bytes(),
             Some(LoadedModel::MuseGlimmer(mg)) => mg.model.pinned_embed_bytes(),
             Some(LoadedModel::Qwen4(q4)) => q4.model.host_pinned_bytes(),
@@ -1717,6 +2015,7 @@ impl CalderaEngine {
     pub fn b2_batch_count(&self) -> u64 {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match guard.loaded_ref() {
+            Some(LoadedModel::CpuDenseGqa(cpu)) => cpu.b2_batches_executed,
             Some(LoadedModel::DenseGqa(dg)) => dg.b2_batches_executed,
             Some(LoadedModel::Mistral5(m5)) => m5.b2_batches_executed,
             Some(LoadedModel::MuseGlimmer(mg)) => mg.b2_batches_executed,
@@ -1735,6 +2034,9 @@ impl CalderaEngine {
     pub fn reset_profile(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match guard.loaded_mut() {
+            Some(LoadedModel::CpuDenseGqa(cpu)) => {
+                cpu.mtp_stats = MtpBenchStats::default();
+            }
             Some(LoadedModel::DenseGqa(dg)) => {
                 dg.mtp_stats = MtpBenchStats::default();
             }
@@ -1759,7 +2061,7 @@ impl CalderaEngine {
         let _ = inner.bind_ctx();
         let utility_acc = inner.utility_gate.ema_accepted;
         let utility_ratio = inner.utility_gate.ema_verify_cost_ratio;
-        let gpu = inner.gpu.as_ref()?;
+        let gpu = inner.gpu_ref()?;
         let rt = gpu.rt();
         let LoadedModel::Mistral5(ref m5) = gpu.loaded else {
             return None;
@@ -1809,7 +2111,7 @@ impl CalderaEngine {
         )?;
         let _lease = self.gate.acquire(RequestPriority::Interactive);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(ref mut gpu) = guard.gpu else {
+        let Some(gpu) = guard.gpu_mut() else {
             return Ok(0);
         };
         gpu.bind_ctx()?;
@@ -1841,7 +2143,7 @@ impl CalderaEngine {
                 q4.v3_store.flush();
                 Ok(q4.v3_store.disk_ckpt_count())
             }
-            LoadedModel::DenseGqa(_) => Ok(0),
+            LoadedModel::CpuDenseGqa(_) | LoadedModel::DenseGqa(_) => Ok(0),
         }
     }
 
@@ -1861,7 +2163,7 @@ impl CalderaEngine {
         let _lease = self.gate.acquire(RequestPriority::Interactive);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let inner = &mut *guard;
-        inner.ensure_gpu_loaded()?;
+        inner.ensure_loaded()?;
         inner.bind_ctx()?;
         let is_ckpt_file = bundle_path.extension().and_then(|e| e.to_str()) == Some("ckpt");
 
@@ -1996,7 +2298,7 @@ impl CalderaEngine {
         let _lease = self.gate.acquire(RequestPriority::Interactive);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let inner = &mut *guard;
-        inner.ensure_gpu_loaded()?;
+        inner.ensure_loaded()?;
         inner.bind_ctx()?;
         let mut ring = DirectUringReader::new(32, 8 << 20)?;
         let reader = PrefixParkReader::open(bundle_path, &mut ring)?;
@@ -2072,15 +2374,25 @@ impl CalderaEngine {
         let busy_slots = self.batch_coord.slot_busy_flags();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let inner = &mut *guard;
-        inner.ensure_gpu_loaded()?;
+        inner.ensure_loaded()?;
+        if matches!(inner.active, Some(ActiveModelContext::Cpu(_))) {
+            return Err(EngineError::Invalid(
+                "ABL4 hot-swap is not supported on CPU backend".to_string(),
+            ));
+        }
         inner.bind_ctx()?;
-        let gpu = inner.gpu.as_mut().unwrap();
+        let gpu = inner.gpu_mut().unwrap();
         let rt = Arc::clone(&gpu.rt);
 
         match path {
             Some(p) => {
                 let abl = load_abliteration_adapter(p, None)?.abl4;
                 match gpu.loaded {
+                    LoadedModel::CpuDenseGqa(_) => {
+                        return Err(EngineError::Invalid(
+                            "ABL4 hot-swap is not supported on CPU backend".to_string(),
+                        ));
+                    }
                     LoadedModel::DenseGqa(ref mut dg) => dg.model.load_abl4(&rt, &abl, scale)?,
                     LoadedModel::Mistral5(ref mut m5) => m5.model.swap_abl4(Some(&abl), scale)?,
                     LoadedModel::MuseGlimmer(ref mut mg) => {
@@ -2098,6 +2410,7 @@ impl CalderaEngine {
             }
             None => {
                 match gpu.loaded {
+                    LoadedModel::CpuDenseGqa(_) => {}
                     LoadedModel::DenseGqa(ref mut dg) => dg.model.clear_abl4(&rt),
                     LoadedModel::Mistral5(ref mut m5) => m5.model.swap_abl4(None, scale)?,
                     LoadedModel::MuseGlimmer(ref mut mg) => mg.model.swap_abl4(None, scale)?,
@@ -2135,7 +2448,7 @@ impl CalderaEngine {
         let _lease = self.gate.acquire(RequestPriority::Interactive);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let inner = &mut *guard;
-        inner.ensure_gpu_loaded()?;
+        inner.ensure_loaded()?;
         inner.bind_ctx()?;
 
         match path {
@@ -2195,11 +2508,25 @@ impl CalderaEngine {
     pub fn telemetry(&self) -> EngineTelemetry {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let inner = &mut *guard;
+        if let Some(ActiveModelContext::Cpu(LoadedModel::CpuDenseGqa(ref cpu))) = inner.active {
+            return EngineTelemetry {
+                active_model: cpu.model.config().model_id.clone(),
+                device: self.device_name.clone(),
+                cc: self.device_cc.clone(),
+                vram_used_mib: 0,
+                vram_free_mib: 0,
+                vram_peak_mib: 0,
+                ram_pool_mib: (cpu.model.host_ram_used_bytes() as u64) / (1 << 20),
+                expert_hit_pct: 100.0,
+                active_requests: self.gate.active_requests.load(Ordering::Acquire),
+                loop_breaker_events: inner.loop_breaker_events,
+            };
+        }
         let is_demoted = inner
             .loaded_mut()
             .and_then(|m| m.as_backend_mut().as_warm_ram_standby())
             .is_some_and(|s| s.is_demoted());
-        if inner.gpu.is_none() || is_demoted {
+        if inner.gpu_ref().is_none() || is_demoted {
             let free_mib = self
                 .daemon
                 .latest_vram_snapshot()
@@ -2229,6 +2556,11 @@ impl CalderaEngine {
         let free_mib = free as u64 / (1 << 20);
         let mem = read_mem_snapshot();
         let (active_model, ram_pool_mib, expert_hit_pct) = match inner.loaded_ref() {
+            Some(LoadedModel::CpuDenseGqa(cpu)) => (
+                cpu.model.config().model_id.clone(),
+                (cpu.model.host_ram_used_bytes() as u64) / (1 << 20),
+                100.0f32,
+            ),
             Some(LoadedModel::DenseGqa(dg)) => (
                 dg.model.config().model_id.clone(),
                 inner
@@ -2285,6 +2617,15 @@ impl CalderaEngine {
         let ctx_size = guard.policy.ctx_size;
         let kv_dtype = info.kv_dtype;
         let slots = match guard.loaded_ref() {
+            Some(LoadedModel::CpuDenseGqa(cpu)) => (0..2)
+                .map(|id| EngineSlotSnapshot {
+                    id,
+                    busy: slot_owners[id].is_some(),
+                    in_decode: in_decode[id],
+                    tokens: cpu.seq_trackers[id].tokens.len(),
+                    ctx_size,
+                })
+                .collect(),
             Some(LoadedModel::Mistral5(m5)) => (0..2)
                 .map(|id| EngineSlotSnapshot {
                     id,
@@ -2358,7 +2699,7 @@ impl CalderaEngine {
         let _lease = self.gate.acquire(RequestPriority::Interactive);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let inner = &mut *guard;
-        if let Some(ref mut gpu) = inner.gpu {
+        if let Some(gpu) = inner.gpu_mut() {
             let _ = gpu.bind_ctx();
             gpu.sync_all_streams();
             if let LoadedModel::Mistral5(ref mut m5) = gpu.loaded
@@ -2595,10 +2936,28 @@ impl CalderaEngine {
         {
             let _lease = self.gate.acquire(priority);
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.ensure_gpu_loaded()?;
+            guard.ensure_loaded()?;
         }
 
-        let res = if self.is_qwen4 {
+        let res = if self.is_cpu_only {
+            let host = CpuDenseGqaHost(self);
+            run_generation_generic(
+                &host,
+                prompt_tokens,
+                images,
+                max_new_tokens,
+                sampling,
+                priority,
+                capture_trace,
+                persistent_banned_tokens,
+                allow_paired_spec,
+                cancel.as_ref(),
+                on_prefill_progress,
+                is_mask_active,
+                mask_logits,
+                on_token,
+            )
+        } else if self.is_qwen4 {
             let host = Qwen4Host(self);
             run_generation_generic(
                 &host,

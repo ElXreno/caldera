@@ -22,10 +22,10 @@ use caldera_cuda::{EagerDebugTap, GpuBuffer};
 use caldera_hal::{log_info, log_warn};
 use caldera_kv::MISTRAL5_SDSA_TOKENS_PER_PAGE;
 use caldera_models::{
-    CapturedTrace, DenseGqaModel, DenseGqaScratch, DraftProposal, EncodedMediaSpan,
-    ForwardStepOutput, MediaInput, Mistral5Model, Model, ModelBackend, ModelError,
-    MuseGlimmerModel, Qwen4ImageEmbedSpan, Qwen4Model, StepBatchItem, compute_argmax_and_pmax,
-    find_media_spans,
+    CapturedTrace, CpuDenseGqaBackend, DenseGqaModel, DenseGqaScratch, DraftProposal,
+    EncodedMediaSpan, ForwardStepOutput, MediaInput, Mistral5Model, Model, ModelBackend,
+    ModelError, MuseGlimmerModel, Qwen4ImageEmbedSpan, Qwen4Model, StepBatchItem,
+    compute_argmax_and_pmax, find_media_spans,
 };
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -69,6 +69,14 @@ pub trait BackendSlotHost<B: ModelBackend> {
 
     fn interactive_pair_window(&self) -> Duration {
         INTERACTIVE_PAIR_WINDOW
+    }
+
+    fn prefill_quantum_tokens(&self) -> usize {
+        GENERIC_PREFILL_QUANTUM_TOKENS
+    }
+
+    fn prefill_max_solo_chunk_tokens(&self) -> usize {
+        2048
     }
 
     fn min_utility_ratio(&self) -> f64 {
@@ -313,7 +321,7 @@ fn generic_preempt_bg_slot<'a, B: ModelBackend, H: BackendSlotHost<B>>(
         };
 
         while pos < synced_tokens.len() {
-            let raw_end = (pos + GENERIC_PREFILL_QUANTUM_TOKENS).min(synced_tokens.len());
+            let raw_end = (pos + host.prefill_quantum_tokens()).min(synced_tokens.len());
             let end = extend_chunk_past_images(raw_end, req_image_hashes).min(synced_tokens.len());
             let slice = &synced_tokens[pos..end];
             let chunk_media = slice_media_for_chunk(encoded_media, pos, end);
@@ -720,7 +728,7 @@ fn generic_resync_after_rollback<B: ModelBackend, H: BackendSlotHost<B>>(
 
     let mut out_logits = Vec::new();
     while cursor < context_tokens.len() {
-        let raw_end = (cursor + GENERIC_PREFILL_QUANTUM_TOKENS).min(context_tokens.len());
+        let raw_end = (cursor + host.prefill_quantum_tokens()).min(context_tokens.len());
         let end = extend_chunk_past_images(raw_end, req_image_hashes).min(context_tokens.len());
         let slice = &context_tokens[cursor..end];
         let chunk_media = slice_media_for_chunk(encoded_media, cursor, end);
@@ -779,6 +787,13 @@ where
     let policy = host.policy();
     let sched_cls = scheduler_class_for(host.model_id(), priority);
 
+    if policy.ctx_size > 0 && prompt_tokens.len() > policy.ctx_size {
+        return Err(EngineError::Invalid(format!(
+            "prompt length {} exceeds configured ctx_size {}",
+            prompt_tokens.len(),
+            policy.ctx_size
+        )));
+    }
     let (
         spec_depth,
         use_mtp,
@@ -1180,12 +1195,11 @@ where
             let co_resident_active = host.daemon().gpu_scheduler.has_waiters()
                 || host.daemon().active_engine_count() > 1
                 || host.batch_coord().other_slot_busy(seq_slot)
-                || priority == RequestPriority::Background
-                || cancel.is_some();
+                || priority == RequestPriority::Background;
             let step_chunk = if co_resident_active {
-                GENERIC_PREFILL_QUANTUM_TOKENS
+                host.prefill_quantum_tokens()
             } else {
-                2048
+                host.prefill_max_solo_chunk_tokens()
             };
             let mut raw_end = (cursor + step_chunk).min(prompt_tokens.len());
             if let Some(park_pos) = final_park_boundary
@@ -2003,6 +2017,115 @@ macro_rules! impl_engine_host_common {
     };
 }
 
+pub(crate) struct CpuDenseGqaHost<'a>(pub(crate) &'a CalderaEngine);
+
+impl BackendSlotHost<CpuDenseGqaBackend> for CpuDenseGqaHost<'_> {
+    fn model_id(&self) -> &str {
+        &self.0.model_config.model_id
+    }
+
+    fn daemon(&self) -> &Arc<DaemonRuntime> {
+        &self.0.daemon
+    }
+
+    fn batch_coord(&self) -> &BatchCoordinator {
+        &self.0.batch_coord
+    }
+
+    fn policy(&self) -> PolicyConfig {
+        self.0
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .policy
+            .clone()
+    }
+
+    fn acquire_gate(&self, priority: RequestPriority) -> PriorityLease<'_> {
+        self.0.gate.acquire(priority)
+    }
+
+    fn should_yield_bg(&self, priority: RequestPriority) -> bool {
+        self.0.gate.should_yield(priority)
+            || (priority == RequestPriority::Background
+                && self.0.daemon.gpu_scheduler.should_yield_background())
+    }
+
+    fn wait_no_interactive(&self, cancel: Option<&AtomicBool>) {
+        self.0.gate.wait_until_no_interactive();
+        self.0
+            .daemon
+            .gpu_scheduler
+            .wait_until_no_interactive_or_aux(cancel);
+    }
+
+    fn poll_vram_pressure(&self, _protected_slots: [bool; 2], _priority: RequestPriority) {}
+
+    fn finish_vram_quota(&self, _protected_slots: [bool; 2]) {}
+
+    fn prefill_quantum_tokens(&self) -> usize {
+        32
+    }
+
+    fn prefill_max_solo_chunk_tokens(&self) -> usize {
+        64
+    }
+
+    fn with_runtime<R>(
+        &self,
+        f: impl FnOnce(BackendRuntimeView<'_, CpuDenseGqaBackend>) -> Result<R, EngineError>,
+    ) -> Result<R, EngineError> {
+        let mut guard = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = &mut *guard;
+        let abl4_hash = inner.abl4_hash;
+        let adapter_hash = inner.adapter_hash;
+        let tap_enabled = inner.debug_taps.enabled;
+        let debug_taps = inner.debug_taps.clone();
+        let burst_stop_tokens = inner.paired_burst_stop_tokens.clone();
+        let Some(LoadedModel::CpuDenseGqa(cpu)) = inner.active.as_mut().map(|a| match a {
+            crate::engine::ActiveModelContext::Gpu(g) => &mut g.loaded,
+            crate::engine::ActiveModelContext::Cpu(c) => c,
+        }) else {
+            return Err(EngineError::Invalid(
+                "cpu model context is released".to_string(),
+            ));
+        };
+        f(BackendRuntimeView {
+            backend: &mut cpu.model,
+            trackers: &mut cpu.seq_trackers,
+            v3_store: None,
+            mtp_stats: &mut cpu.mtp_stats,
+            b2_batches_executed: &mut cpu.b2_batches_executed,
+            ema_decode1_ms: &mut cpu.ema_decode1_ms,
+            abl4_hash,
+            adapter_hash,
+            tap_enabled,
+            debug_taps,
+            burst_stop_tokens,
+            loop_breaker_events: &mut inner.loop_breaker_events,
+            utility_gate: &mut inner.utility_gate,
+        })
+    }
+
+    fn retain_on_complete(
+        &self,
+        view: &mut BackendRuntimeView<'_, CpuDenseGqaBackend>,
+        seq_slot: usize,
+        _prompt_len: usize,
+        hashes_unchanged: bool,
+        capture_trace: bool,
+        decode_ok: bool,
+    ) {
+        if decode_ok && hashes_unchanged && !capture_trace && !view.tap_enabled {
+            let cur = view.backend.seq_len(seq_slot);
+            view.trackers[seq_slot].truncate(cur);
+            return;
+        }
+        let _ = view.backend.reset_seq(seq_slot);
+        view.trackers[seq_slot] = SeqSlotTracker::default();
+    }
+}
+
 pub(crate) struct DenseGqaHost<'a>(pub(crate) &'a CalderaEngine);
 
 impl BackendSlotHost<DenseGqaModel> for DenseGqaHost<'_> {
@@ -2019,7 +2142,7 @@ impl BackendSlotHost<DenseGqaModel> for DenseGqaHost<'_> {
         let tap_enabled = inner.debug_taps.enabled;
         let debug_taps = inner.debug_taps.clone();
         let burst_stop_tokens = inner.paired_burst_stop_tokens.clone();
-        let Some(ref mut gpu) = inner.gpu else {
+        let Some(crate::engine::ActiveModelContext::Gpu(ref mut gpu)) = inner.active else {
             return Err(EngineError::Invalid("gpu context is released".to_string()));
         };
         let LoadedModel::DenseGqa(ref mut dg) = gpu.loaded else {
@@ -2065,9 +2188,8 @@ impl BackendSlotHost<DenseGqaModel> for DenseGqaHost<'_> {
             (|| -> Result<(ForwardStepOutput, Option<CapturedTrace>), EngineError> {
                 view.backend.reset_seq(seq_slot)?;
                 let rt = Arc::clone(view.backend.runtime());
-                let kernels = Arc::clone(view.backend.kernels().ok_or_else(|| {
-                    EngineError::Invalid("DenseGqa missing kernel library".to_string())
-                })?);
+                let sm89 = view.backend.sm89_kernels().map(Arc::clone);
+                let kernels = view.backend.kernels().map(Arc::clone);
                 let gemm = Arc::clone(view.backend.gemm().ok_or_else(|| {
                     EngineError::Invalid("DenseGqa missing gemm backend".to_string())
                 })?);
@@ -2101,20 +2223,40 @@ impl BackendSlotHost<DenseGqaModel> for DenseGqaHost<'_> {
                     pages_per_layer,
                 )?;
                 let mut tap = build_tap_from_settings(&view.debug_taps, capture_trace);
-                let fwd = view.backend.forward_tokens(
-                    &rt,
-                    &kernels,
-                    &gemm,
-                    &scratch,
-                    prompt_tokens,
-                    0,
-                    k_base,
-                    v_base,
-                    &layer_tables,
-                    page_tokens,
-                    cfg.kv_dtype,
-                    &mut tap,
-                )?;
+                let fwd = if let Some(ref sm89_k) = sm89 {
+                    view.backend.forward_tokens_sm89(
+                        &rt,
+                        sm89_k,
+                        &gemm,
+                        &scratch,
+                        prompt_tokens,
+                        0,
+                        k_base,
+                        v_base,
+                        &layer_tables,
+                        page_tokens,
+                        cfg.kv_dtype,
+                        &mut tap,
+                    )?
+                } else {
+                    let kl = kernels.as_ref().ok_or_else(|| {
+                        EngineError::Invalid("DenseGqa missing kernel library".to_string())
+                    })?;
+                    view.backend.forward_tokens(
+                        &rt,
+                        kl,
+                        &gemm,
+                        &scratch,
+                        prompt_tokens,
+                        0,
+                        k_base,
+                        v_base,
+                        &layer_tables,
+                        page_tokens,
+                        cfg.kv_dtype,
+                        &mut tap,
+                    )?
+                };
                 drop(scratch);
                 drop(kv_tmp);
                 let step = view.backend.prefill_chunk(seq_slot, prompt_tokens, &[])?;
@@ -2197,7 +2339,7 @@ impl BackendSlotHost<Qwen4Model> for Qwen4Host<'_> {
         let tap_enabled = inner.debug_taps.enabled;
         let debug_taps = inner.debug_taps.clone();
         let burst_stop_tokens = inner.paired_burst_stop_tokens.clone();
-        let Some(ref mut gpu) = inner.gpu else {
+        let Some(crate::engine::ActiveModelContext::Gpu(ref mut gpu)) = inner.active else {
             return Err(EngineError::Invalid("gpu context is released".to_string()));
         };
         let LoadedModel::Qwen4(ref mut q4) = gpu.loaded else {
@@ -2428,7 +2570,7 @@ impl BackendSlotHost<MuseGlimmerModel> for MuseGlimmerHost<'_> {
         let tap_enabled = inner.debug_taps.enabled;
         let debug_taps = inner.debug_taps.clone();
         let burst_stop_tokens = inner.paired_burst_stop_tokens.clone();
-        let Some(ref mut gpu) = inner.gpu else {
+        let Some(crate::engine::ActiveModelContext::Gpu(ref mut gpu)) = inner.active else {
             return Err(EngineError::Invalid("gpu context is released".to_string()));
         };
         let LoadedModel::MuseGlimmer(ref mut mg) = gpu.loaded else {
@@ -3401,6 +3543,13 @@ impl CalderaEngine {
             start_b2,
         ) = {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.policy.ctx_size > 0 && prompt_tokens.len() > guard.policy.ctx_size {
+                return Err(EngineError::Invalid(format!(
+                    "prompt length {} exceeds configured ctx_size {}",
+                    prompt_tokens.len(),
+                    guard.policy.ctx_size
+                )));
+            }
             let (exp_s, ma, md, b2) = if let Some(LoadedModel::Mistral5(m5)) = guard.loaded_ref() {
                 if !images.is_empty() && !m5.model.has_vision() {
                     return Err(EngineError::Invalid(
@@ -3719,7 +3868,7 @@ impl CalderaEngine {
                     } else if other_busy && !capture_trace {
                         B2_PREFILL_INTERLEAVE_CHUNK
                     } else if cancel.is_some() && !capture_trace {
-                        2048
+                        8192
                     } else {
                         prompt_tokens.len() - cursor
                     };

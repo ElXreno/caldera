@@ -4,6 +4,8 @@ use crate::farkv_src::SM120_FARKV_KERNELS_SRC;
 use crate::mistral5_src::{MISTRAL5_GENERAL_KERNELS_SRC, MISTRAL5_MMA_KERNELS_SRC};
 use crate::nvfp4_src::SM120_NVFP4_KERNELS_SRC;
 use crate::qwen4_stq_src::SM120_QWEN4_STQ_KERNELS_SRC;
+use crate::sm89::Sm89Kernels;
+use crate::sm89_src::SM89_KERNELS_SRC;
 use crate::sm120_prefill_src::SM120_PREFILL_KERNELS_SRC;
 use crate::{
     CudaError, CudaRuntime, CudaRuntimeRef, KernelLibrary, NvrtcGemmBackend, OwnedCuModule,
@@ -55,16 +57,18 @@ pub enum KernelPackId {
     MuseGlimmer = 3,
     Vision = 4,
     Aux = 5,
+    Sm89 = 6,
 }
 
 impl KernelPackId {
-    pub const ALL: [KernelPackId; 6] = [
+    pub const ALL: [KernelPackId; 7] = [
         KernelPackId::CoreDense,
         KernelPackId::Mistral5,
         KernelPackId::Qwen4,
         KernelPackId::MuseGlimmer,
         KernelPackId::Vision,
         KernelPackId::Aux,
+        KernelPackId::Sm89,
     ];
 
     pub const fn as_index(self) -> usize {
@@ -79,6 +83,7 @@ impl KernelPackId {
             KernelPackId::MuseGlimmer => "muse_glimmer",
             KernelPackId::Vision => "vision",
             KernelPackId::Aux => "aux",
+            KernelPackId::Sm89 => "sm89",
         }
     }
 }
@@ -121,8 +126,8 @@ impl KernelPack {
 pub struct KernelPackRegistry {
     rt: Arc<CudaRuntime>,
     cache_dir: Option<PathBuf>,
-    packs: [OnceLock<Arc<KernelPack>>; 6],
-    init_locks: [Mutex<()>; 6],
+    packs: [OnceLock<Arc<KernelPack>>; 7],
+    init_locks: [Mutex<()>; 7],
     custom_modules: Mutex<HashMap<(KernelPackId, String), Arc<OwnedCuModule>>>,
 }
 
@@ -138,8 +143,10 @@ impl KernelPackRegistry {
                 OnceLock::new(),
                 OnceLock::new(),
                 OnceLock::new(),
+                OnceLock::new(),
             ],
             init_locks: [
+                Mutex::new(()),
                 Mutex::new(()),
                 Mutex::new(()),
                 Mutex::new(()),
@@ -342,6 +349,20 @@ impl KernelPackRegistry {
                     cache,
                 )?);
             }
+            KernelPackId::Sm89 => {
+                let sm89_opt = if self.rt.info.is_sm89() {
+                    "--gpu-architecture=sm_89"
+                } else {
+                    "--gpu-architecture=compute_89"
+                };
+                modules.push(OwnedCuModule::compile_and_load(
+                    &self.rt,
+                    "caldera_sm89_builtin",
+                    SM89_KERNELS_SRC,
+                    &[sm89_opt],
+                    cache,
+                )?);
+            }
         }
 
         Ok(KernelPack { id, modules })
@@ -382,6 +403,8 @@ struct ActiveDeviceSession {
     kl_init_lock: Mutex<()>,
     gemm_backend: OnceLock<Arc<NvrtcGemmBackend>>,
     gemm_init_lock: Mutex<()>,
+    sm89_kernels: OnceLock<Arc<Sm89Kernels>>,
+    sm89_init_lock: Mutex<()>,
     pack_registry: Arc<KernelPackRegistry>,
     vram_broker: Arc<VramBroker>,
     active_clients: AtomicUsize,
@@ -402,6 +425,8 @@ impl ActiveDeviceSession {
             kl_init_lock: Mutex::new(()),
             gemm_backend: OnceLock::new(),
             gemm_init_lock: Mutex::new(()),
+            sm89_kernels: OnceLock::new(),
+            sm89_init_lock: Mutex::new(()),
             pack_registry,
             vram_broker,
             active_clients: AtomicUsize::new(0),
@@ -443,6 +468,25 @@ impl ActiveDeviceSession {
         Ok(loaded)
     }
 
+    fn get_or_load_sm89_kernels(
+        &self,
+        cache_dir: Option<&Path>,
+    ) -> Result<Arc<Sm89Kernels>, CudaError> {
+        if let Some(k) = self.sm89_kernels.get() {
+            return Ok(Arc::clone(k));
+        }
+        let _guard = self
+            .sm89_init_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(k) = self.sm89_kernels.get() {
+            return Ok(Arc::clone(k));
+        }
+        let loaded = Sm89Kernels::load(&self.rt, cache_dir)?;
+        let _ = self.sm89_kernels.set(Arc::clone(&loaded));
+        Ok(loaded)
+    }
+
     fn can_release_for_d3cold(&self) -> bool {
         if self.active_clients.load(Ordering::Acquire) > 0 {
             return false;
@@ -472,6 +516,12 @@ impl ActiveDeviceSession {
                 return false;
             }
             expected_rt_refs += 1;
+        }
+        if let Some(sm89) = self.sm89_kernels.get() {
+            if Arc::strong_count(sm89) > 1 || sm89.has_external_module_refs() {
+                return false;
+            }
+            expected_rt_refs += sm89.runtime_ref_count();
         }
         Arc::strong_count(&self.rt) == expected_rt_refs
     }
@@ -507,6 +557,19 @@ impl SharedDeviceRuntime {
             cache_dir,
             session: Mutex::new(Some(initial)),
         }))
+    }
+
+    pub fn new_lazy(
+        device_id: i32,
+        vram_config: VramBrokerConfig,
+        cache_dir: Option<PathBuf>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            device_id,
+            vram_config,
+            cache_dir,
+            session: Mutex::new(None),
+        })
     }
 
     pub fn global(device_id: i32) -> Result<Arc<Self>, CudaError> {
@@ -614,6 +677,18 @@ impl SharedDeviceRuntime {
         guard
             .as_ref()
             .is_some_and(|s| s.gemm_backend.get().is_some())
+    }
+
+    pub fn sm89_kernels(&self) -> Result<Arc<Sm89Kernels>, CudaError> {
+        let session = self.ensure_session()?;
+        session.get_or_load_sm89_kernels(self.cache_dir.as_deref())
+    }
+
+    pub fn is_sm89_kernels_loaded(&self) -> bool {
+        let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .is_some_and(|s| s.sm89_kernels.get().is_some())
     }
 
     pub fn release_if_idle(&self) -> Result<bool, CudaError> {

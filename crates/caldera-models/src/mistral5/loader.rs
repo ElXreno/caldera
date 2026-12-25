@@ -14,7 +14,7 @@ use crate::common::arena_host::{
     BasaltUringDiskFallback, DensePlanner, HostTokenEmbd, capture_mem_audit,
     ensure_two_sided_kv_sbs_mapped, init_brokered_vram_arena, lend_free_sbs_to_experts,
     load_host_vmm_experts_from_basalt_with_fallback, reclaim_expert_sbs,
-    upload_dense_slab_from_basalt,
+    two_sided_kv_sbs_need_mapping, upload_dense_slab_from_basalt,
 };
 use crate::common::kv::{PrefixBundleDims, park_prefix_block_common, restore_prefix_block_common};
 use crate::common::moe::{
@@ -46,6 +46,7 @@ use caldera_kv::{
     GdpCheckpointPool, K_VICTIM_HALF_LIFE, KvPageHandle, KvPageLayout, KvSlotKind, KvSlotSchema,
     PagedKvAllocator, PrefixDag, RunningStateRegion, RunningStateSchema,
 };
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -2198,12 +2199,12 @@ impl Mistral5Model {
         self.ensure_not_demoted()?;
         self.quiesce_for_vram_reclaim()?;
         let rt = Arc::clone(&self.rt);
-        let expert_cache = std::cell::RefCell::new(&mut self.expert_cache);
+        let expert_cache = RefCell::new(&mut self.expert_cache);
         let vram_vmm = &mut self.vram_vmm;
         let phase_arena_bytes = &mut self.phase_profile.arena_bytes;
-        let reclaimed_any = std::cell::Cell::new(false);
-        let migrated_any = std::cell::Cell::new(false);
-        let restored = restore_prefix_block_common(
+        let reclaimed_any = Cell::new(false);
+        let mapped_any = Cell::new(false);
+        let restored_res = restore_prefix_block_common(
             &rt,
             &mut self.arena,
             &mut self.kv_allocator,
@@ -2223,34 +2224,39 @@ impl Mistral5Model {
                 Ok(freed)
             },
             |arena, need_sbs| {
-                let outcome = ensure_two_sided_kv_sbs_mapped(
+                let mut outcome = crate::common::arena_host::KvSlabMapOutcome::default();
+                let res = ensure_two_sided_kv_sbs_mapped(
                     &rt,
                     vram_vmm,
                     arena,
                     *expert_cache.borrow_mut(),
                     need_sbs,
-                    phase_arena_bytes,
-                    || Ok(()),
-                )?;
+                    &mut outcome,
+                );
                 if outcome.reclaimed_experts {
                     reclaimed_any.set(true);
                 }
-                if outcome.remapped_slabs > 0 {
-                    migrated_any.set(true);
+                if outcome.mapped_any {
+                    *phase_arena_bytes = vram_vmm.mapped_bytes();
+                    mapped_any.set(true);
                 }
-                Ok(())
+                res
             },
-        )?;
-        if migrated_any.get() {
-            self.invalidate_captured_graphs();
-        }
-        if reclaimed_any.get() {
+        );
+        let upload_res = if reclaimed_any.get() {
             self.refresh_all_on_card();
             self.refresh_expert_slot_profile();
-            self.upload_vram_table_async(self.rt.compute_stream)?;
             self.mtp_tab_dirty = true;
-            self.rt.blocking_sync_compute()?;
+            self.upload_vram_table_async(self.rt.compute_stream)
+                .and_then(|()| self.rt.blocking_sync_compute().map_err(ModelError::Cuda))
+        } else {
+            Ok(())
+        };
+        if mapped_any.get() {
+            self.invalidate_captured_graphs();
         }
+        let restored = restored_res?;
+        upload_res?;
         Ok((restored.kv_handles, restored.ckpt_handle))
     }
 
@@ -3130,42 +3136,34 @@ impl Mistral5Model {
     }
 
     pub(super) fn ensure_kv_sbs_mapped(&mut self, n_sbs: usize) -> Result<(), ModelError> {
-        if n_sbs == 0
-            || self.arena.kv_lo == 0
-            || self.vram_vmm.mapped_bytes() == self.vram_vmm.reserved_bytes()
-        {
-            return Ok(());
-        }
-        let sbs_per_slab = (self.vram_vmm.slab_bytes() / self.arena.superblock_bytes.max(1)).max(1);
-        let start_sb = self.arena.kv_lo.saturating_sub(n_sbs);
-        let end_sb = self.arena.kv_lo;
-        let first_slab = start_sb / sbs_per_slab;
-        let last_slab = (end_sb - 1) / sbs_per_slab;
-        let needs_map = (first_slab..=last_slab).any(|s| !self.vram_vmm.is_slab_mapped(s));
-        if !needs_map {
+        if !two_sided_kv_sbs_need_mapping(&self.vram_vmm, &self.arena, n_sbs) {
             return Ok(());
         }
         self.quiesce_for_vram_reclaim()?;
-        let outcome = ensure_two_sided_kv_sbs_mapped(
+        let mut outcome = crate::common::arena_host::KvSlabMapOutcome::default();
+        let res = ensure_two_sided_kv_sbs_mapped(
             &self.rt,
             &mut self.vram_vmm,
             &mut self.arena,
             &mut self.expert_cache,
             n_sbs,
-            &mut self.phase_profile.arena_bytes,
-            || Ok(()),
-        )?;
-        if outcome.remapped_slabs > 0 {
-            self.invalidate_captured_graphs();
-        }
-        if outcome.reclaimed_experts {
+            &mut outcome,
+        );
+        let upload_res = if outcome.reclaimed_experts {
             self.refresh_all_on_card();
             self.refresh_expert_slot_profile();
-            self.upload_vram_table_async(self.rt.compute_stream)?;
             self.mtp_tab_dirty = true;
-            self.rt.blocking_sync_compute()?;
+            self.upload_vram_table_async(self.rt.compute_stream)
+                .and_then(|()| self.rt.blocking_sync_compute().map_err(ModelError::Cuda))
+        } else {
+            Ok(())
+        };
+        if outcome.mapped_any {
+            self.invalidate_captured_graphs();
+            self.phase_profile.arena_bytes = self.vram_vmm.mapped_bytes();
         }
-        Ok(())
+        res?;
+        upload_res
     }
 
     pub(super) fn refresh_expert_slot_profile(&mut self) {
@@ -3215,10 +3213,12 @@ impl Mistral5Model {
     }
 
     pub(super) fn alloc_kv_page_with_reclaim(&mut self) -> Result<KvPageHandle, ModelError> {
-        self.ensure_kv_sbs_mapped(1)?;
+        if !self.kv_allocator.has_free_page() {
+            self.ensure_kv_sbs_mapped(1)?;
+        }
         let h = match self.kv_allocator.alloc_page(&mut self.arena) {
             Ok(h) => h,
-            Err(caldera_kv::KvError::Cuda(caldera_cuda::CudaError::OutOfArena)) => {
+            Err(caldera_kv::KvError::Cuda(CudaError::OutOfArena)) => {
                 if self.reclaim_expert_sbs_for_kv(16)? == 0 {
                     return Err(ModelError::Kv(caldera_kv::KvError::Cuda(
                         CudaError::OutOfArena,
@@ -3252,20 +3252,21 @@ impl Mistral5Model {
             .gdp_pool
             .alloc_slot_or_grow(&mut self.arena, hash, token_pos)
         {
-            Ok(h) => return Ok(h),
-            Err(caldera_kv::KvError::Cuda(caldera_cuda::CudaError::OutOfArena)) => {}
-            Err(e) => return Err(ModelError::Kv(e)),
+            Ok(h) => Ok(h),
+            Err(caldera_kv::KvError::Cuda(CudaError::OutOfArena)) => {
+                let reclaim_sbs = need_sbs.max(2);
+                if self.reclaim_expert_sbs_for_kv(reclaim_sbs)? == 0 {
+                    return Err(ModelError::Kv(caldera_kv::KvError::Cuda(
+                        CudaError::OutOfArena,
+                    )));
+                }
+                self.ensure_kv_sbs_mapped(need_sbs)?;
+                Ok(self
+                    .gdp_pool
+                    .alloc_slot_or_grow(&mut self.arena, hash, token_pos)?)
+            }
+            Err(e) => Err(ModelError::Kv(e)),
         }
-        let req_sbs = need_sbs.max(2);
-        if self.reclaim_expert_sbs_for_kv(req_sbs)? == 0 {
-            return Err(ModelError::Kv(caldera_kv::KvError::Cuda(
-                CudaError::OutOfArena,
-            )));
-        }
-        self.ensure_kv_sbs_mapped(need_sbs)?;
-        Ok(self
-            .gdp_pool
-            .alloc_slot_or_grow(&mut self.arena, hash, token_pos)?)
     }
 
     pub(super) fn ensure_seq_pages(

@@ -1,7 +1,7 @@
 use crate::HalError;
 use serde::{Deserialize, Serialize};
 use std::ffi::CString;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -43,6 +43,10 @@ impl VramPressureController {
 
     pub fn pressure_active(&self) -> bool {
         self.pressure_active
+    }
+
+    pub fn reset_hysteresis(&mut self) {
+        self.high_since = None;
     }
 
     pub fn evaluate(&mut self, snap: VramSnapshot, shrunk_bytes: u64, now: Instant) -> VramAction {
@@ -222,15 +226,24 @@ impl Drop for NvmlMemoryReader {
     }
 }
 
+struct WatcherState {
+    stop: bool,
+    epoch: u64,
+    acked_epoch: u64,
+    watcher_tid: Option<thread::ThreadId>,
+}
+
 struct WatcherSignal {
-    stop: Mutex<bool>,
+    state: Mutex<WatcherState>,
     cv: Condvar,
+    ack_cv: Condvar,
 }
 
 pub struct NvmlVramWatcher {
     signal: Arc<WatcherSignal>,
     latest: Arc<Mutex<VramSnapshot>>,
     shrunk_bytes: Arc<AtomicU64>,
+    paused: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -263,14 +276,53 @@ impl NvmlVramWatcher {
     where
         F: FnMut(VramAction, VramSnapshot) + Send + 'static,
     {
-        let reader = NvmlMemoryReader::open(device_index)?;
+        Self::start_with_shared_shrunk_and_pause(
+            device_index,
+            headroom_bytes,
+            poll_interval,
+            shrunk_bytes,
+            Arc::new(AtomicBool::new(false)),
+            on_event,
+        )
+    }
+
+    pub fn start_with_shared_shrunk_and_pause<F>(
+        device_index: u32,
+        headroom_bytes: u64,
+        poll_interval: Duration,
+        shrunk_bytes: Arc<AtomicU64>,
+        paused: Arc<AtomicBool>,
+        on_event: F,
+    ) -> Result<Self, HalError>
+    where
+        F: FnMut(VramAction, VramSnapshot) + Send + 'static,
+    {
+        let initial_reader = if paused.load(Ordering::Acquire) {
+            None
+        } else {
+            Some(NvmlMemoryReader::open(device_index)?)
+        };
+        let reader_slot = Arc::new(Mutex::new(initial_reader));
+        let reader_sample = Arc::clone(&reader_slot);
+        let reader_pause = Arc::clone(&reader_slot);
         let ctrl = VramPressureController::new(headroom_bytes);
         let interval = poll_interval.clamp(Duration::from_millis(250), Duration::from_millis(500));
-        Ok(Self::start_with_sampler_and_shrunk(
-            move || reader.memory_info().ok(),
+        Ok(Self::start_with_sampler_shrunk_and_pause(
+            move || {
+                let mut guard = reader_sample.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.is_none() {
+                    *guard = NvmlMemoryReader::open(device_index).ok();
+                }
+                guard.as_ref().and_then(|r| r.memory_info().ok())
+            },
+            move || {
+                let mut guard = reader_pause.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = None;
+            },
             ctrl,
             interval,
             shrunk_bytes,
+            paused,
             on_event,
         ))
     }
@@ -295,47 +347,128 @@ impl NvmlVramWatcher {
     }
 
     pub fn start_with_sampler_and_shrunk<S, F>(
-        mut sampler: S,
-        mut controller: VramPressureController,
+        sampler: S,
+        controller: VramPressureController,
         poll_interval: Duration,
         shrunk_bytes: Arc<AtomicU64>,
-        mut on_event: F,
+        on_event: F,
     ) -> Self
     where
         S: FnMut() -> Option<VramSnapshot> + Send + 'static,
         F: FnMut(VramAction, VramSnapshot) + Send + 'static,
     {
+        Self::start_with_sampler_shrunk_and_pause(
+            sampler,
+            || {},
+            controller,
+            poll_interval,
+            shrunk_bytes,
+            Arc::new(AtomicBool::new(false)),
+            on_event,
+        )
+    }
+
+    pub fn start_with_sampler_shrunk_and_pause<S, P, F>(
+        mut sampler: S,
+        mut on_pause: P,
+        mut controller: VramPressureController,
+        poll_interval: Duration,
+        shrunk_bytes: Arc<AtomicU64>,
+        paused: Arc<AtomicBool>,
+        mut on_event: F,
+    ) -> Self
+    where
+        S: FnMut() -> Option<VramSnapshot> + Send + 'static,
+        P: FnMut() + Send + 'static,
+        F: FnMut(VramAction, VramSnapshot) + Send + 'static,
+    {
         let signal = Arc::new(WatcherSignal {
-            stop: Mutex::new(false),
+            state: Mutex::new(WatcherState {
+                stop: false,
+                epoch: 0,
+                acked_epoch: 0,
+                watcher_tid: None,
+            }),
             cv: Condvar::new(),
+            ack_cv: Condvar::new(),
         });
         let latest = Arc::new(Mutex::new(VramSnapshot::default()));
 
         let sig_t = Arc::clone(&signal);
         let latest_t = Arc::clone(&latest);
         let shrunk_t = Arc::clone(&shrunk_bytes);
+        let paused_t = Arc::clone(&paused);
 
         let handle = thread::Builder::new()
             .name("caldera-vram-watch".to_string())
             .spawn(move || {
+                {
+                    let mut st = sig_t.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.watcher_tid = Some(thread::current().id());
+                    sig_t.ack_cv.notify_all();
+                }
+                let mut was_paused = false;
+                struct WatcherExitGuard<'a>(&'a WatcherSignal);
+                impl Drop for WatcherExitGuard<'_> {
+                    fn drop(&mut self) {
+                        let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.stop = true;
+                        st.acked_epoch = st.epoch;
+                        self.0.ack_cv.notify_all();
+                    }
+                }
+                let _exit_guard = WatcherExitGuard(&sig_t);
                 loop {
-                    if let Some(snap) = sampler() {
-                        *latest_t.lock().unwrap() = snap;
-                        let shrunk = shrunk_t.load(Ordering::Acquire);
-                        let action = controller.evaluate(snap, shrunk, Instant::now());
-                        if action != VramAction::Hold {
-                            on_event(action, snap);
+                    let seen_epoch = {
+                        let st = sig_t.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.stop {
+                            break;
+                        }
+                        st.epoch
+                    };
+
+                    if paused_t.load(Ordering::Acquire) {
+                        if !was_paused {
+                            on_pause();
+                            controller.reset_hysteresis();
+                            was_paused = true;
+                        }
+                    } else {
+                        was_paused = false;
+                        if let Some(snap) = sampler() {
+                            *latest_t.lock().unwrap_or_else(|e| e.into_inner()) = snap;
+                            let shrunk = shrunk_t.load(Ordering::Acquire);
+                            let action = controller.evaluate(snap, shrunk, Instant::now());
+                            if action != VramAction::Hold {
+                                on_event(action, snap);
+                            }
                         }
                     }
-                    let guard = sig_t.stop.lock().unwrap();
-                    if *guard {
+
+                    let mut st = sig_t.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if seen_epoch > st.acked_epoch {
+                        st.acked_epoch = seen_epoch;
+                        sig_t.ack_cv.notify_all();
+                    }
+                    if st.stop {
                         break;
                     }
-                    let (guard, _) = sig_t.cv.wait_timeout(guard, poll_interval).unwrap();
-                    if *guard {
+                    if st.epoch > seen_epoch {
+                        continue;
+                    }
+                    let (st_after, _) = sig_t
+                        .cv
+                        .wait_timeout(st, poll_interval)
+                        .unwrap_or_else(|e| e.into_inner());
+                    if st_after.stop {
                         break;
                     }
                 }
+                on_pause();
+                let mut st = sig_t.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.stop = true;
+                st.acked_epoch = st.epoch;
+                sig_t.ack_cv.notify_all();
             })
             .ok();
 
@@ -343,8 +476,35 @@ impl NvmlVramWatcher {
             signal,
             latest,
             shrunk_bytes,
+            paused,
             handle,
         }
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        let mut st = self.signal.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.paused.store(paused, Ordering::Release);
+        st.epoch = st.epoch.wrapping_add(1);
+        let target = st.epoch;
+        self.signal.cv.notify_all();
+        let is_self = st.watcher_tid == Some(thread::current().id());
+        if self.handle.is_some() && !is_self {
+            while !st.stop && st.acked_epoch < target {
+                st = self
+                    .signal
+                    .ack_cv
+                    .wait(st)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    pub fn paused_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.paused)
     }
 
     pub fn set_shrunk_bytes(&self, bytes: u64) {
@@ -352,16 +512,17 @@ impl NvmlVramWatcher {
     }
 
     pub fn latest_snapshot(&self) -> VramSnapshot {
-        *self.latest.lock().unwrap()
+        *self.latest.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
 impl Drop for NvmlVramWatcher {
     fn drop(&mut self) {
         {
-            let mut stop = self.signal.stop.lock().unwrap();
-            *stop = true;
+            let mut st = self.signal.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.stop = true;
             self.signal.cv.notify_all();
+            self.signal.ack_cv.notify_all();
         }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -557,5 +718,76 @@ mod tests {
             assert!(snap.used_bytes <= snap.total_bytes);
             assert!(snap.free_bytes <= snap.total_bytes);
         }
+    }
+
+    #[test]
+    fn vram_watcher_d3cold_pause_drops_handle_and_suppresses_polls_until_resume() {
+        let total = 8 * (1 << 30);
+        let sample_calls = Arc::new(AtomicU64::new(0));
+        let pause_drops = Arc::new(AtomicU64::new(0));
+        let handle_open = Arc::new(AtomicBool::new(false));
+
+        let sample_calls_c = Arc::clone(&sample_calls);
+        let pause_drops_c = Arc::clone(&pause_drops);
+        let handle_open_s = Arc::clone(&handle_open);
+        let handle_open_p = Arc::clone(&handle_open);
+
+        let paused = Arc::new(AtomicBool::new(true));
+        let ctrl = VramPressureController::new(512 * (1 << 20));
+        let (tx, rx) = mpsc::channel();
+
+        let watcher = NvmlVramWatcher::start_with_sampler_shrunk_and_pause(
+            move || {
+                handle_open_s.store(true, Ordering::Release);
+                sample_calls_c.fetch_add(1, Ordering::AcqRel);
+                Some(VramSnapshot {
+                    total_bytes: total,
+                    used_bytes: total - (256 * (1 << 20)),
+                    free_bytes: 256 * (1 << 20),
+                })
+            },
+            move || {
+                handle_open_p.store(false, Ordering::Release);
+                pause_drops_c.fetch_add(1, Ordering::AcqRel);
+            },
+            ctrl,
+            Duration::from_millis(10),
+            Arc::new(AtomicU64::new(0)),
+            Arc::clone(&paused),
+            move |act, _| {
+                let _ = tx.send(act);
+            },
+        );
+
+        assert!(watcher.is_paused());
+        thread::sleep(Duration::from_millis(45));
+        assert_eq!(sample_calls.load(Ordering::Acquire), 0);
+        assert!(!handle_open.load(Ordering::Acquire));
+
+        watcher.set_paused(false);
+        assert!(!watcher.is_paused());
+        let act = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(act, VramAction::Shrink { .. }));
+        assert!(sample_calls.load(Ordering::Acquire) >= 1);
+        assert!(handle_open.load(Ordering::Acquire));
+
+        let drops_before = pause_drops.load(Ordering::Acquire);
+        watcher.set_paused(true);
+        assert!(watcher.is_paused());
+        assert!(!handle_open.load(Ordering::Acquire));
+        assert!(pause_drops.load(Ordering::Acquire) > drops_before);
+
+        let calls_at_pause = sample_calls.load(Ordering::Acquire);
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(sample_calls.load(Ordering::Acquire), calls_at_pause);
+        assert!(!handle_open.load(Ordering::Acquire));
+
+        watcher.set_paused(false);
+        let _ = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(sample_calls.load(Ordering::Acquire) > calls_at_pause);
+        assert!(handle_open.load(Ordering::Acquire));
+
+        drop(watcher);
+        assert!(!handle_open.load(Ordering::Acquire));
     }
 }

@@ -20,22 +20,28 @@ pub use bell::{
 pub use kernels::{
     MISTRAL5_EXPERT_BLOB_BYTES, MISTRAL5_EXPERT_DOWN_BYTES, MISTRAL5_EXPERT_UP_BYTES,
     MISTRAL5_MOE_CLAMP, MISTRAL5_MOE_HIDDEN_DIM, MISTRAL5_MOE_LATENT_DIM, MXFP4_BLOCK_BYTES,
-    MXFP4_BLOCK_ELEMS, MXFP4_SPARSE_DOWN_MAX_DIM, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMS, bf16_dot,
-    bf16_dot_scalar, bf16_to_f32, e8m0_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, has_avxvnni,
-    matvec_bf16_scalar, matvec_mxfp4_scalar, matvec_q8_0_scalar, mxfp4_dot, mxfp4_dot_avx2,
+    MXFP4_BLOCK_ELEMS, MXFP4_SPARSE_DOWN_MAX_DIM, Q4_K_BLOCK_BYTES, Q4_K_BLOCK_ELEMS,
+    Q5_K_BLOCK_BYTES, Q5_K_BLOCK_ELEMS, Q6_K_BLOCK_BYTES, Q6_K_BLOCK_ELEMS, Q8_0_BLOCK_BYTES,
+    Q8_0_BLOCK_ELEMS, bf16_dot, bf16_dot_avx2, bf16_dot_avx512, bf16_dot_scalar, bf16_to_f32,
+    cpu_matvec_parallel, dequant_q4_k_row, dequant_q5_k_row, dequant_q6_k_row, dequant_q8_0_row,
+    e8m0_to_f32, f16_dot, f16_dot_avx2, f16_dot_avx512, f16_dot_scalar, f16_to_f32, f32_to_bf16,
+    f32_to_f16, has_avx512_bf16, has_avx512_vnni, has_avx512f, has_avxvnni, matvec_bf16_scalar,
+    matvec_mxfp4_scalar, matvec_q8_0_scalar, mxfp4_dot, mxfp4_dot_avx2, mxfp4_dot_avx512,
     mxfp4_dot_avxvnni, mxfp4_dot_scalar, mxfp4_moe_expert_blob_colmajor_f32,
     mxfp4_moe_expert_blob_f32, mxfp4_moe_expert_colmajor_batch_f32, mxfp4_moe_expert_colmajor_f32,
     mxfp4_moe_expert_f32, mxfp4_moe_expert_f32_scalar, mxfp4_permute_down_colmajor,
     mxfp4_permute_down_colmajor_into, mxfp4_sparse_down_fits, mxfp4_unpermute_down_rowmajor,
-    q8_0_dot, q8_0_dot_avx2, q8_0_dot_avxvnni, q8_0_dot_scalar, relu2_clamped,
+    q4_k_dot, q4_k_dot_avx2, q4_k_dot_avx512, q4_k_dot_scalar, q5_k_dot, q5_k_dot_avx2,
+    q5_k_dot_avx512, q5_k_dot_scalar, q6_k_dot, q6_k_dot_avx2, q6_k_dot_avx512, q6_k_dot_scalar,
+    q8_0_dot, q8_0_dot_avx2, q8_0_dot_avx512, q8_0_dot_avxvnni, q8_0_dot_scalar, relu2_clamped,
 };
 pub use shared_bell::{
     BellSourceId, BellSourceLayout, ExpertHostSource, FallbackExpertHostSource,
     SharedBellActiveWindowGuard, SharedBellClient, SharedMoeBell,
 };
 pub use wait::{
-    MAX_UMWAIT_US, UMWAIT_CTRL_C02, WaitOutcome, has_waitpkg, rdtsc, tsc_ticks_per_us,
-    wait_until_ne_umwait_futex,
+    MAX_UMWAIT_US, MWAITX_ECX_TIMER_ENABLE, UMWAIT_CTRL_C02, WaitOutcome, has_mwaitx, has_waitpkg,
+    rdtsc, tsc_ticks_per_us, wait_until_ne_umwait_futex,
 };
 
 #[derive(Debug, Error)]
@@ -239,7 +245,7 @@ impl CpuExpertPool {
                             st.umwait_max_tsc,
                         );
                         match outcome {
-                            WaitOutcome::Umwait => {
+                            WaitOutcome::Umwait | WaitOutcome::Mwaitx => {
                                 st.umwait_wakes.fetch_add(1, Ordering::Relaxed);
                             }
                             WaitOutcome::Futex => {
@@ -2917,5 +2923,243 @@ mod tests {
             );
         }));
         assert!(bad_bounds.is_err());
+    }
+
+    fn make_f16_matrix(rows: usize, cols: usize, seed: usize) -> Vec<u8> {
+        let mut weights = vec![0u8; rows * cols * 2];
+        for r in 0..rows {
+            for c in 0..cols {
+                let v = (((r * 13 + c * 7 + seed) % 37) as f32 - 18.0) * 0.03125;
+                let b = f32_to_f16(v).to_le_bytes();
+                let idx = (r * cols + c) * 2;
+                weights[idx] = b[0];
+                weights[idx + 1] = b[1];
+            }
+        }
+        weights
+    }
+
+    fn pack_k4_scales(sc: [u8; 8], m: [u8; 8]) -> [u8; 12] {
+        let mut out = [0u8; 12];
+        for j in 0..4 {
+            out[j] = (sc[j] & 63) | ((sc[j + 4] & 0x30) << 2);
+            out[j + 4] = (m[j] & 63) | ((m[j + 4] & 0x30) << 2);
+            out[j + 8] = (sc[j + 4] & 0x0f) | ((m[j + 4] & 0x0f) << 4);
+        }
+        out
+    }
+
+    fn make_q4_k_matrix(rows: usize, cols: usize, seed: usize) -> Vec<u8> {
+        let n_blocks = cols / Q4_K_BLOCK_ELEMS;
+        let row_bytes = n_blocks * Q4_K_BLOCK_BYTES;
+        let mut weights = vec![0u8; rows * row_bytes];
+        for r in 0..rows {
+            for b in 0..n_blocks {
+                let base = r * row_bytes + b * Q4_K_BLOCK_BYTES;
+                let d = f32_to_f16(0.02 + ((r + b + seed) % 5) as f32 * 0.005).to_le_bytes();
+                let dm = f32_to_f16(0.01 + ((r * 3 + b + seed) % 4) as f32 * 0.004).to_le_bytes();
+                weights[base] = d[0];
+                weights[base + 1] = d[1];
+                weights[base + 2] = dm[0];
+                weights[base + 3] = dm[1];
+                let mut sc = [0u8; 8];
+                let mut m = [0u8; 8];
+                for j in 0..8 {
+                    sc[j] = ((r * 7 + b * 5 + j * 11 + seed) % 63 + 1) as u8;
+                    m[j] = ((r * 13 + b * 3 + j * 17 + seed) % 63) as u8;
+                }
+                weights[base + 4..base + 16].copy_from_slice(&pack_k4_scales(sc, m));
+                for i in 0..128 {
+                    let lo = ((r * 11 + b * 19 + i * 7 + seed) & 0x0f) as u8;
+                    let hi = ((r * 5 + b * 23 + i * 13 + seed) & 0x0f) as u8;
+                    weights[base + 16 + i] = lo | (hi << 4);
+                }
+            }
+        }
+        weights
+    }
+
+    fn make_q5_k_matrix(rows: usize, cols: usize, seed: usize) -> Vec<u8> {
+        let n_blocks = cols / Q5_K_BLOCK_ELEMS;
+        let row_bytes = n_blocks * Q5_K_BLOCK_BYTES;
+        let mut weights = vec![0u8; rows * row_bytes];
+        for r in 0..rows {
+            for b in 0..n_blocks {
+                let base = r * row_bytes + b * Q5_K_BLOCK_BYTES;
+                let d = f32_to_f16(0.015 + ((r + b + seed) % 5) as f32 * 0.004).to_le_bytes();
+                let dm = f32_to_f16(0.008 + ((r * 2 + b + seed) % 4) as f32 * 0.003).to_le_bytes();
+                weights[base] = d[0];
+                weights[base + 1] = d[1];
+                weights[base + 2] = dm[0];
+                weights[base + 3] = dm[1];
+                let mut sc = [0u8; 8];
+                let mut m = [0u8; 8];
+                for j in 0..8 {
+                    sc[j] = ((r * 9 + b * 7 + j * 13 + seed) % 63 + 1) as u8;
+                    m[j] = ((r * 5 + b * 11 + j * 19 + seed) % 63) as u8;
+                }
+                weights[base + 4..base + 16].copy_from_slice(&pack_k4_scales(sc, m));
+                for i in 0..32 {
+                    weights[base + 16 + i] = ((r * 17 + b * 31 + i * 29 + seed) & 0xff) as u8;
+                }
+                for i in 0..128 {
+                    let lo = ((r * 13 + b * 17 + i * 9 + seed) & 0x0f) as u8;
+                    let hi = ((r * 7 + b * 29 + i * 5 + seed) & 0x0f) as u8;
+                    weights[base + 48 + i] = lo | (hi << 4);
+                }
+            }
+        }
+        weights
+    }
+
+    fn make_q6_k_matrix(rows: usize, cols: usize, seed: usize) -> Vec<u8> {
+        let n_blocks = cols / Q6_K_BLOCK_ELEMS;
+        let row_bytes = n_blocks * Q6_K_BLOCK_BYTES;
+        let mut weights = vec![0u8; rows * row_bytes];
+        for r in 0..rows {
+            for b in 0..n_blocks {
+                let base = r * row_bytes + b * Q6_K_BLOCK_BYTES;
+                for i in 0..128 {
+                    let lo = ((r * 11 + b * 7 + i * 5 + seed) & 0x0f) as u8;
+                    let hi = ((r * 3 + b * 13 + i * 17 + seed) & 0x0f) as u8;
+                    weights[base + i] = lo | (hi << 4);
+                }
+                for i in 0..64 {
+                    weights[base + 128 + i] = ((r * 23 + b * 19 + i * 31 + seed) & 0xff) as u8;
+                }
+                for i in 0..16 {
+                    let sv = (((r * 7 + b * 11 + i * 13 + seed) % 61) as i32) - 30;
+                    weights[base + 192 + i] = (sv as i8) as u8;
+                }
+                let d = f32_to_f16(0.012 + ((r + b + seed) % 6) as f32 * 0.003).to_le_bytes();
+                weights[base + 208] = d[0];
+                weights[base + 209] = d[1];
+            }
+        }
+        weights
+    }
+
+    #[test]
+    fn k_quants_f16_bf16_q8_mxfp4_dispatch_dequant_and_mwaitx_checks() {
+        let caps = HardwareCaps::detect();
+        assert_eq!(has_mwaitx(), caps.cpu.has_mwaitx);
+        assert_eq!(has_avx512f(), caps.cpu.has_avx512f);
+        let _ = (has_avx512_vnni(), has_avx512_bf16());
+
+        let atom_imm = AtomicU32::new(7);
+        assert_eq!(
+            wait_until_ne_umwait_futex(&atom_imm, 0, None, MAX_UMWAIT_US, None),
+            WaitOutcome::Immediate
+        );
+
+        let atom_f = Arc::new(AtomicU32::new(0));
+        let a_clone = Arc::clone(&atom_f);
+        let th = thread::spawn(move || wait_until_ne_umwait_futex(&a_clone, 0, None, 1, Some(500)));
+        thread::sleep(Duration::from_millis(5));
+        atom_f.store(1, Ordering::SeqCst);
+        futex_wake_all(&atom_f);
+        assert!(matches!(
+            th.join().unwrap(),
+            WaitOutcome::Futex | WaitOutcome::Umwait | WaitOutcome::Mwaitx
+        ));
+
+        for cols in [13usize, 16, 31, 32, 64, 517] {
+            let wf16 = make_f16_matrix(1, cols, 3);
+            let wbf16 = make_bf16_matrix(1, cols, 5);
+            let x = make_input(cols, 9);
+
+            let f16_ref = f16_dot_scalar(&wf16, &x);
+            assert!((f16_ref - f16_dot(&wf16, &x)).abs() < 1e-4);
+            if let Some(v) = f16_dot_avx2(&wf16, &x) {
+                assert!((f16_ref - v).abs() < 1e-4);
+            }
+            if let Some(v) = f16_dot_avx512(&wf16, &x) {
+                assert!((f16_ref - v).abs() < 1e-4);
+            }
+
+            let bf16_ref = bf16_dot_scalar(&wbf16, &x);
+            assert!((bf16_ref - bf16_dot(&wbf16, &x)).abs() < 1e-4);
+            if let Some(v) = bf16_dot_avx2(&wbf16, &x) {
+                assert!((bf16_ref - v).abs() < 1e-4);
+            }
+            if let Some(v) = bf16_dot_avx512(&wbf16, &x) {
+                assert!((bf16_ref - v).abs() < 1e-4);
+            }
+        }
+
+        let kcols = 1024usize;
+        let xk = make_input(kcols, 21);
+
+        let w_q8 = make_q8_0_matrix(1, kcols, 11);
+        let q8_ref = q8_0_dot_scalar(&w_q8, &xk);
+        assert!((q8_ref - q8_0_dot(&w_q8, &xk)).abs() < 1e-3);
+        if let Some(v) = q8_0_dot_avx512(&w_q8, &xk) {
+            assert!((q8_ref - v).abs() < 1e-3);
+        }
+        let mut deq_q8 = vec![0.0f32; kcols];
+        dequant_q8_0_row(&w_q8, &mut deq_q8).unwrap();
+        let q8_from_deq: f32 = deq_q8.iter().zip(xk.iter()).map(|(a, b)| a * b).sum();
+        assert!((q8_ref - q8_from_deq).abs() < 1e-3);
+
+        let w_mx = make_mxfp4_matrix(1, kcols, 15);
+        let mx_ref = mxfp4_dot_scalar(&w_mx, &xk);
+        assert!((mx_ref - mxfp4_dot(&w_mx, &xk)).abs() < 1e-3);
+        if let Some(v) = mxfp4_dot_avx512(&w_mx, &xk) {
+            assert!((mx_ref - v).abs() < 1e-3);
+        }
+
+        let w_q4k = make_q4_k_matrix(1, kcols, 17);
+        let q4_ref = q4_k_dot_scalar(&w_q4k, &xk);
+        assert!((q4_ref - q4_k_dot(&w_q4k, &xk)).abs() < 1e-3);
+        if let Some(v) = q4_k_dot_avx2(&w_q4k, &xk) {
+            assert!((q4_ref - v).abs() < 1e-3);
+        }
+        if let Some(v) = q4_k_dot_avx512(&w_q4k, &xk) {
+            assert!((q4_ref - v).abs() < 1e-3);
+        }
+        let mut deq_q4 = vec![0.0f32; kcols];
+        dequant_q4_k_row(&w_q4k, &mut deq_q4).unwrap();
+        let q4_from_deq: f32 = deq_q4.iter().zip(xk.iter()).map(|(a, b)| a * b).sum();
+        assert!((q4_ref - q4_from_deq).abs() < 1e-3);
+
+        let w_q5k = make_q5_k_matrix(1, kcols, 23);
+        let q5_ref = q5_k_dot_scalar(&w_q5k, &xk);
+        assert!((q5_ref - q5_k_dot(&w_q5k, &xk)).abs() < 1e-3);
+        if let Some(v) = q5_k_dot_avx2(&w_q5k, &xk) {
+            assert!((q5_ref - v).abs() < 1e-3);
+        }
+        if let Some(v) = q5_k_dot_avx512(&w_q5k, &xk) {
+            assert!((q5_ref - v).abs() < 1e-3);
+        }
+        let mut deq_q5 = vec![0.0f32; kcols];
+        dequant_q5_k_row(&w_q5k, &mut deq_q5).unwrap();
+        let q5_from_deq: f32 = deq_q5.iter().zip(xk.iter()).map(|(a, b)| a * b).sum();
+        assert!((q5_ref - q5_from_deq).abs() < 1e-3);
+
+        let w_q6k = make_q6_k_matrix(1, kcols, 29);
+        let q6_ref = q6_k_dot_scalar(&w_q6k, &xk);
+        assert!((q6_ref - q6_k_dot(&w_q6k, &xk)).abs() < 1e-3);
+        if let Some(v) = q6_k_dot_avx2(&w_q6k, &xk) {
+            assert!((q6_ref - v).abs() < 1e-3);
+        }
+        if let Some(v) = q6_k_dot_avx512(&w_q6k, &xk) {
+            assert!((q6_ref - v).abs() < 1e-3);
+        }
+        let mut deq_q6 = vec![0.0f32; kcols];
+        dequant_q6_k_row(&w_q6k, &mut deq_q6).unwrap();
+        let q6_from_deq: f32 = deq_q6.iter().zip(xk.iter()).map(|(a, b)| a * b).sum();
+        assert!((q6_ref - q6_from_deq).abs() < 1e-3);
+
+        let rows_p = 96usize;
+        let cols_p = 512usize;
+        let row_bytes_q4 = (cols_p / Q4_K_BLOCK_ELEMS) * Q4_K_BLOCK_BYTES;
+        let mat_q4 = make_q4_k_matrix(rows_p, cols_p, 41);
+        let xp = make_input(cols_p, 43);
+        let mut out_par = vec![0.0f32; rows_p];
+        cpu_matvec_parallel(&mat_q4, row_bytes_q4, &xp, &mut out_par, rows_p, q4_k_dot).unwrap();
+        for (r, &got) in out_par.iter().enumerate() {
+            let exp = q4_k_dot_scalar(&mat_q4[r * row_bytes_q4..(r + 1) * row_bytes_q4], &xp);
+            assert!((got - exp).abs() < 1e-3, "row {r}: got={got} exp={exp}");
+        }
     }
 }

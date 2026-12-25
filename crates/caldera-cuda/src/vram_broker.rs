@@ -784,21 +784,20 @@ impl BrokeredVmmArena {
         if donor_idx >= self.handles.len() || dst_idx >= self.handles.len() {
             return Err(CudaError::OutOfArena);
         }
-        let dst_addr = self.va_base + (dst_idx * self.slab_bytes) as u64;
         if donor_idx == dst_idx {
-            if self.handles[dst_idx].is_some() {
-                return Ok(dst_addr);
-            }
-            return Err(CudaError::OutOfArena);
+            return self.checked_slab_ptr(dst_idx);
         }
         if self.handles[dst_idx].is_some() {
-            return Ok(dst_addr);
+            return Err(CudaError::InvalidArg(format!(
+                "remap_slab dst_idx {dst_idx} is already mapped"
+            )));
         }
         let Some(handle) = self.handles[donor_idx] else {
             return Err(CudaError::OutOfArena);
         };
-        let donor_addr = self.va_base + (donor_idx * self.slab_bytes) as u64;
         self.broker.rt.bind_current_thread()?;
+        let donor_addr = self.va_base + (donor_idx * self.slab_bytes) as u64;
+        let dst_addr = self.va_base + (dst_idx * self.slab_bytes) as u64;
         unsafe {
             cu_ok((self.broker.rt.api.cu_mem_unmap)(
                 donor_addr,

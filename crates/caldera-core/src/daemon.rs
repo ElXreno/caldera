@@ -1,7 +1,8 @@
 use crate::{EngineError, PolicyConfig};
 use caldera_cpu::SharedMoeBell;
 use caldera_cuda::{
-    SharedDeviceRuntime, VRAM_BROKER_SLAB_BYTES, VramBroker, VramBrokerConfig, VramBrokerSnapshot,
+    CudaRuntime, DeviceRuntimeLease, SharedDeviceRuntime, VRAM_BROKER_SLAB_BYTES, VramBroker,
+    VramBrokerConfig, VramBrokerSnapshot, default_vram_headroom_mib_for_total,
 };
 use caldera_hal::{
     HardwareCaps, HostMemoryBroker, HostMemoryBrokerConfig, HostMemoryBrokerSnapshot,
@@ -451,10 +452,42 @@ pub fn default_nvrtc_cache_dir() -> Option<PathBuf> {
         .map(|p| p.join("caldera").join("cubin"))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackendMode {
+    #[default]
+    Auto,
+    Cuda,
+    Cpu,
+}
+
+impl BackendMode {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "cuda" | "gpu" => Ok(Self::Cuda),
+            "cpu" => Ok(Self::Cpu),
+            other => Err(format!(
+                "unsupported --backend '{other}' (use auto|cuda|cpu)"
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Cuda => "cuda",
+            Self::Cpu => "cpu",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DaemonRuntimeConfig {
     pub device_id: i32,
+    pub backend: BackendMode,
     pub vram_broker: VramBrokerConfig,
+    pub vram_headroom_explicit: bool,
     pub host_memory_broker: HostMemoryBrokerConfig,
     pub nvrtc_cache_dir: Option<PathBuf>,
     pub bell_cores: Option<Vec<usize>>,
@@ -469,7 +502,9 @@ impl Default for DaemonRuntimeConfig {
     fn default() -> Self {
         Self {
             device_id: 0,
+            backend: BackendMode::Auto,
             vram_broker: VramBrokerConfig::default(),
+            vram_headroom_explicit: false,
             host_memory_broker: HostMemoryBrokerConfig::default(),
             nvrtc_cache_dir: default_nvrtc_cache_dir(),
             bell_cores: None,
@@ -486,16 +521,18 @@ impl DaemonRuntimeConfig {
     pub fn from_policy(policy: &PolicyConfig) -> Self {
         let headroom_bytes = policy.vram_headroom_mib.saturating_mul(1 << 20);
         Self {
+            backend: policy.backend,
             vram_broker: VramBrokerConfig {
                 budget_bytes: None,
                 headroom_bytes,
                 slab_bytes: VRAM_BROKER_SLAB_BYTES,
                 enforce_live_headroom: headroom_bytes > 0,
             },
+            vram_headroom_explicit: policy.vram_headroom_explicit,
             host_memory_broker: HostMemoryBrokerConfig::with_max_ram(
                 policy.max_ram_gib.map(|g| g << 30),
             ),
-            spawn_nvml_watcher: headroom_bytes > 0,
+            spawn_nvml_watcher: policy.backend != BackendMode::Cpu && headroom_bytes > 0,
             ..Self::default()
         }
     }
@@ -559,6 +596,8 @@ pub struct DaemonRuntime {
     pub sleep_gate: Arc<SleepGate>,
     pub gpu_scheduler: Arc<GpuScheduler>,
     pub nvml_pending_shrink_bytes: Arc<AtomicUsize>,
+    requested_backend: BackendMode,
+    resolved_backend: BackendMode,
     nvrtc_cache_dir: Option<PathBuf>,
     nvml_shrunk_bytes: Arc<AtomicU64>,
     nvml_watcher: Option<NvmlVramWatcher>,
@@ -592,11 +631,68 @@ impl DaemonRuntime {
             config.uring_staging_bytes,
         )?);
 
-        let device = SharedDeviceRuntime::new(
-            config.device_id,
-            config.vram_broker,
-            config.nvrtc_cache_dir.clone(),
-        )?;
+        let mut vram_broker_cfg = config.vram_broker;
+        let (device, resolved_backend) = match config.backend {
+            BackendMode::Cpu => (
+                SharedDeviceRuntime::new_lazy(
+                    config.device_id,
+                    vram_broker_cfg,
+                    config.nvrtc_cache_dir.clone(),
+                ),
+                BackendMode::Cpu,
+            ),
+            BackendMode::Cuda => {
+                let probe = CudaRuntime::new(config.device_id)?;
+                let vram_total = probe.info.vram_total;
+                drop(probe);
+                if !config.vram_headroom_explicit
+                    && vram_broker_cfg.enforce_live_headroom
+                    && vram_total <= (9usize << 30)
+                {
+                    vram_broker_cfg.headroom_bytes =
+                        default_vram_headroom_mib_for_total(vram_total) << 20;
+                }
+                let dev = SharedDeviceRuntime::new(
+                    config.device_id,
+                    vram_broker_cfg,
+                    config.nvrtc_cache_dir.clone(),
+                )?;
+                (dev, BackendMode::Cuda)
+            }
+            BackendMode::Auto => match CudaRuntime::new(config.device_id) {
+                Ok(probe) => {
+                    let vram_total = probe.info.vram_total;
+                    drop(probe);
+                    if !config.vram_headroom_explicit
+                        && vram_broker_cfg.enforce_live_headroom
+                        && vram_total <= (9usize << 30)
+                    {
+                        vram_broker_cfg.headroom_bytes =
+                            default_vram_headroom_mib_for_total(vram_total) << 20;
+                    }
+                    let dev = SharedDeviceRuntime::new(
+                        config.device_id,
+                        vram_broker_cfg,
+                        config.nvrtc_cache_dir.clone(),
+                    )?;
+                    (dev, BackendMode::Cuda)
+                }
+                Err(e) => {
+                    log_info(
+                        "daemon",
+                        &format!("CUDA unavailable ({e}); using CPU backend"),
+                    );
+                    (
+                        SharedDeviceRuntime::new_lazy(
+                            config.device_id,
+                            vram_broker_cfg,
+                            config.nvrtc_cache_dir.clone(),
+                        ),
+                        BackendMode::Cpu,
+                    )
+                }
+            },
+        };
         let host_memory_broker = HostMemoryBroker::new(config.host_memory_broker);
         let sleep_gate = Arc::new(SleepGate::new());
         let gpu_scheduler = GpuScheduler::new_arc();
@@ -604,13 +700,16 @@ impl DaemonRuntime {
         let nvml_shrunk_bytes = Arc::new(AtomicU64::new(0));
         let hooks: Arc<Mutex<RegisteredHooks>> = Arc::new(Mutex::new(Vec::new()));
 
-        let nvml_watcher = if config.spawn_nvml_watcher && config.vram_broker.headroom_bytes > 0 {
+        let nvml_watcher = if resolved_backend == BackendMode::Cuda
+            && config.spawn_nvml_watcher
+            && vram_broker_cfg.headroom_bytes > 0
+        {
             let pending_ref = Arc::clone(&nvml_pending_shrink_bytes);
             let hooks_ref = Arc::clone(&hooks);
             let dev_idx = u32::try_from(config.device_id.max(0)).unwrap_or(0);
             match NvmlVramWatcher::start_with_shared_shrunk(
                 dev_idx,
-                config.vram_broker.headroom_bytes as u64,
+                vram_broker_cfg.headroom_bytes as u64,
                 config.nvml_poll_interval,
                 Arc::clone(&nvml_shrunk_bytes),
                 move |action, snap| {
@@ -668,6 +767,8 @@ impl DaemonRuntime {
             sleep_gate,
             gpu_scheduler,
             nvml_pending_shrink_bytes,
+            requested_backend: config.backend,
+            resolved_backend,
             nvrtc_cache_dir: config.nvrtc_cache_dir,
             nvml_shrunk_bytes,
             nvml_watcher,
@@ -681,11 +782,50 @@ impl DaemonRuntime {
         Self::new(DaemonRuntimeConfig::default())
     }
 
+    pub fn requested_backend(&self) -> BackendMode {
+        self.requested_backend
+    }
+
+    pub fn resolved_backend(&self) -> BackendMode {
+        self.resolved_backend
+    }
+
+    pub fn is_cpu_only(&self) -> bool {
+        self.resolved_backend == BackendMode::Cpu
+    }
+
+    pub fn is_nvml_watcher_paused(&self) -> bool {
+        self.nvml_watcher
+            .as_ref()
+            .is_some_and(NvmlVramWatcher::is_paused)
+    }
+
+    pub fn resume_nvml_watcher(&self) {
+        if let Some(ref watcher) = self.nvml_watcher
+            && watcher.is_paused()
+        {
+            watcher.set_paused(false);
+        }
+    }
+
+    pub fn acquire_device_lease(&self) -> Result<DeviceRuntimeLease, EngineError> {
+        if self.is_cpu_only() {
+            return Err(EngineError::Invalid(
+                "CUDA device lease unavailable in CPU backend mode".to_string(),
+            ));
+        }
+        let lease = self.device.acquire_client_lease()?;
+        self.resume_nvml_watcher();
+        Ok(lease)
+    }
+
     pub(crate) fn shared_for_policy(policy: &PolicyConfig) -> Result<Arc<Self>, EngineError> {
         static SHARED: OnceLock<Mutex<Weak<DaemonRuntime>>> = OnceLock::new();
         let lock = SHARED.get_or_init(|| Mutex::new(Weak::new()));
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = guard.upgrade() {
+        if let Some(existing) = guard.upgrade()
+            && existing.requested_backend == policy.backend
+        {
             return Ok(existing);
         }
         let created = Self::new(DaemonRuntimeConfig::from_policy(policy))?;
@@ -769,11 +909,17 @@ impl DaemonRuntime {
     where
         F: FnOnce(&VramBroker) -> Result<T, caldera_models::ModelError>,
     {
+        if self.is_cpu_only() {
+            return Err(EngineError::Invalid(
+                "GPU aux broker unavailable in CPU backend mode".to_string(),
+            ));
+        }
         self.sleep_gate.wait_while_sleeping();
         let _quantum = self
             .gpu_scheduler
             .acquire_quantum(SchedulerClass::Aux, cancel)?;
         let broker = self.device.vram_broker()?;
+        self.resume_nvml_watcher();
         let snap = broker.snapshot();
         if snap.free_physical_slabs == 0 && snap.total_physical_slabs >= broker.max_slabs() {
             let _ = self.request_peer_vram_shrink(broker.slab_bytes(), None);
@@ -784,11 +930,25 @@ impl DaemonRuntime {
     }
 
     pub fn vram_broker(&self) -> Result<Arc<VramBroker>, EngineError> {
-        Ok(self.device.vram_broker()?)
+        if self.is_cpu_only() {
+            return Err(EngineError::Invalid(
+                "VRAM broker unavailable in CPU backend mode".to_string(),
+            ));
+        }
+        let broker = self.device.vram_broker()?;
+        self.resume_nvml_watcher();
+        Ok(broker)
     }
 
     pub fn release_device_if_idle(&self) -> Result<bool, EngineError> {
-        Ok(self.device.release_if_idle()?)
+        if self.is_cpu_only() {
+            return Ok(false);
+        }
+        let released = self.device.release_if_idle()?;
+        if released && let Some(ref watcher) = self.nvml_watcher {
+            watcher.set_paused(true);
+        }
+        Ok(released)
     }
 
     pub fn host_memory_broker(&self) -> &Arc<HostMemoryBroker> {
@@ -983,5 +1143,51 @@ mod tests {
                 .acquire_quantum(SchedulerClass::Aux, Some(&cancel_flag))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn daemon_cpu_mode_never_retains_cuda_context_or_nvml() {
+        let cfg = DaemonRuntimeConfig {
+            backend: BackendMode::Cpu,
+            spawn_nvml_watcher: true,
+            spawn_sleep_monitor: false,
+            ..DaemonRuntimeConfig::default()
+        };
+        let daemon = DaemonRuntime::new(cfg).unwrap();
+        assert_eq!(daemon.requested_backend(), BackendMode::Cpu);
+        assert_eq!(daemon.resolved_backend(), BackendMode::Cpu);
+        assert!(daemon.is_cpu_only());
+        assert!(!daemon.device().is_context_retained());
+        assert!(!daemon.snapshot().cuda_context_retained);
+        assert!(daemon.latest_vram_snapshot().is_none());
+        assert!(daemon.vram_broker().is_err());
+        assert!(daemon.acquire_device_lease().is_err());
+        assert!(!daemon.release_device_if_idle().unwrap());
+    }
+
+    #[test]
+    fn daemon_d3cold_release_pauses_nvml_watcher_and_reacquire_resumes() {
+        let cfg = DaemonRuntimeConfig {
+            backend: BackendMode::Auto,
+            spawn_nvml_watcher: true,
+            spawn_sleep_monitor: false,
+            ..DaemonRuntimeConfig::default()
+        };
+        let daemon = DaemonRuntime::new(cfg).unwrap();
+        if daemon.is_cpu_only() {
+            return;
+        }
+        assert!(daemon.device().is_context_retained());
+        assert!(!daemon.is_nvml_watcher_paused());
+        assert!(daemon.release_device_if_idle().unwrap());
+        assert!(!daemon.device().is_context_retained());
+        if daemon.latest_vram_snapshot().is_some() {
+            assert!(daemon.is_nvml_watcher_paused());
+        }
+        let lease = daemon.acquire_device_lease().unwrap();
+        assert!(daemon.device().is_context_retained());
+        assert!(!daemon.is_nvml_watcher_paused());
+        drop(lease);
+        assert!(daemon.release_device_if_idle().unwrap());
     }
 }

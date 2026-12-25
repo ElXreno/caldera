@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-const DEFAULT_QWEN3_RERANK_TEMPLATE: &str = "<|im_start|>system\nJudge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be \"yes\" or \"no\".<|im_end|>\n<|im_start|>user\n<Instruct>: Given a web search query, retrieve relevant passages that answer the query\n<Query>: {query}\n<Document>: {document}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+pub(crate) const DEFAULT_QWEN3_RERANK_TEMPLATE: &str = "<|im_start|>system\nJudge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be \"yes\" or \"no\".<|im_end|>\n<|im_start|>user\n<Instruct>: Given a web search query, retrieve relevant passages that answer the query\n<Query>: {query}\n<Document>: {document}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
 
 #[derive(Clone, Copy)]
 enum RerankTemplateSeg<'a> {
@@ -69,7 +69,7 @@ fn leading_newline_bytes(s: &str) -> usize {
     n
 }
 
-fn tokenize_rerank_pair(
+pub(crate) fn tokenize_rerank_pair(
     tokenizer: &GgufBpeTokenizer,
     template: &str,
     query: &str,
@@ -309,7 +309,7 @@ pub fn format_rerank_template(template: &str, query: &str, document: &str) -> St
     out
 }
 
-fn sort_and_truncate_scores(scores: Vec<f32>, top_n: Option<usize>) -> Vec<RerankScore> {
+pub(crate) fn sort_and_truncate_scores(scores: Vec<f32>, top_n: Option<usize>) -> Vec<RerankScore> {
     let mut results: Vec<RerankScore> = scores
         .into_iter()
         .enumerate()

@@ -2,15 +2,17 @@
 
 ## 1. Memory Architecture
 
-### Two-Sided Superblock VRAM Arena (`256 MiB` VMM Slabs)
-- `CoarseVmmPool` reserves a contiguous virtual address (VA) range via `cuMemAddressReserve` and maps physical `256 MiB` slabs on demand (`cuMemCreate` + `cuMemMap` + `cuMemSetAccess`).
+### Two-Sided Superblock VRAM Arena (`256 MiB` VMM Slabs via `VramBroker`)
+- `VramBroker` owns the global VRAM slab budget and physical `CuMemHandle` pool (`VRAM_BROKER_SLAB_BYTES = 256 MiB` in production; `BrokeredVmmArena` reserves per-model VA ranges via `cuMemAddressReserve` and maps physical slabs on demand).
 - Allocation granularity is queried from `cuMemGetAllocationGranularity(MINIMUM)` and checked against `slab_bytes > 0` before any mapping.
 - `TwoSidedSuperblockArena` grows resident weights and expert cache upward (`expert_hi`) from the low end and KV / state checkpoints downward (`kv_lo`) from the high end.
 - **Hard invariant**: `expert_hi <= kv_lo` at all times, and every device pointer handed to a kernel or CUDA graph MUST lie inside a currently mapped slab. Multi-slab allocations (such as 31.65 MiB GDP checkpoints needing 2 superblocks) must map all required slabs before writing.
-- Any VMM unmap (`shrink_vram_vmm` or slab handoff) MUST:
+- **KV priority and atomic in-arena slab remapping (`BrokeredVmmArena::remap_slab`)**: when KV/checkpoint growth crosses into a slab that was unmapped by `nvml shrink` and `VramBroker::map_slab` returns `OutOfArena` (saturated budget or `enforce_live_headroom`), shared helper `caldera_models::common::arena_host::ensure_two_sided_kv_sbs_mapped` reclaims resident experts from the highest mapped donor slab `< dst_slab` and atomically remaps that physical handle via `BrokeredVmmArena::remap_slab(donor, dst)` (`cuMemUnmap` + `cuMemMap` with rollback on failure, zero `free_slabs` bounce, zero net VRAM allocation). Any future two-sided MoE/hybrid model MUST reuse this shared primitive instead of re-implementing VMM mapping locally.
+- Any VMM unmap (`shrink_vram_vmm`, `remap_slab`, or slab handoff) MUST:
   1. Flush pending verification routing and invalidate captured CUDA graphs.
   2. Synchronize `compute_stream`, `side_stream`, `copy_stream`, and `promo_stream`.
-  3. Only then call `cuMemUnmap` and `cuMemRelease` (or return the physical `CuMemHandle` to the broker).
+  3. Only then call `cuMemUnmap` and `cuMemRelease` (or return/remap the physical `CuMemHandle` in `VramBroker`).
+- **Layering rule**: patch inside a single model file only when 100% certain the bug is model-specific and cannot manifest on other models; whenever unsure or reproducible across models (VMM, broker, KV/prefix, scheduler, driver, codec, server), fix it globally in the shared crate (`caldera-cuda`, `caldera-kv`, `caldera-models/src/common/`, `caldera-core`, `caldera-codec`, `caldera-server`).
 
 ### Chunked `128 MiB` Host Expert Store
 - Cold experts live in chunked `128 MiB` anonymous `mmap` regions marked `MADV_DONTDUMP | MADV_DONTFORK`, with `MADV_HUGEPAGE` gated by `/proc/buddyinfo` high-order page availability.

@@ -1169,27 +1169,38 @@ pub fn reclaim_expert_sbs(
     expert_cache.shrink_top_superblocks(arena, blocks_to_free)
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct KvSlabMapOutcome {
+    pub mapped_any: bool,
     pub reclaimed_experts: bool,
-    pub remapped_slabs: usize,
 }
 
-pub fn ensure_two_sided_kv_sbs_mapped<Q>(
+pub fn two_sided_kv_sbs_need_mapping(
+    vram_vmm: &BrokeredVmmArena,
+    arena: &TwoSidedSuperblockArena,
+    n_sbs: usize,
+) -> bool {
+    if n_sbs == 0 || arena.kv_lo == 0 || vram_vmm.mapped_bytes() == vram_vmm.reserved_bytes() {
+        return false;
+    }
+    let sbs_per_slab = (vram_vmm.slab_bytes() / arena.superblock_bytes.max(1)).max(1);
+    let start_sb = arena.kv_lo.saturating_sub(n_sbs);
+    let end_sb = arena.kv_lo;
+    let first_slab = start_sb / sbs_per_slab;
+    let last_slab = (end_sb - 1) / sbs_per_slab;
+    (first_slab..=last_slab).any(|s| !vram_vmm.is_slab_mapped(s))
+}
+
+pub fn ensure_two_sided_kv_sbs_mapped(
     rt: &CudaRuntime,
     vram_vmm: &mut BrokeredVmmArena,
     arena: &mut TwoSidedSuperblockArena,
     expert_cache: &mut ExpertCacheBank,
     n_sbs: usize,
-    phase_arena_bytes: &mut usize,
-    mut quiesce: Q,
-) -> Result<KvSlabMapOutcome, ModelError>
-where
-    Q: FnMut() -> Result<(), ModelError>,
-{
-    let mut outcome = KvSlabMapOutcome::default();
+    outcome: &mut KvSlabMapOutcome,
+) -> Result<(), ModelError> {
     if n_sbs == 0 || arena.kv_lo == 0 || vram_vmm.mapped_bytes() == vram_vmm.reserved_bytes() {
-        return Ok(outcome);
+        return Ok(());
     }
     let slab_bytes = vram_vmm.slab_bytes();
     let sbs_per_slab = (slab_bytes / arena.superblock_bytes.max(1)).max(1);
@@ -1197,45 +1208,43 @@ where
     let end_sb = arena.kv_lo;
     let first_slab = start_sb / sbs_per_slab;
     let last_slab = (end_sb - 1) / sbs_per_slab;
-    let mut quiesced = false;
     for slab_idx in (first_slab..=last_slab).rev() {
         if vram_vmm.is_slab_mapped(slab_idx) {
             continue;
         }
-        rt.bind_current_thread()?;
-        match vram_vmm.map_slab(slab_idx) {
-            Ok(addr) => {
-                rt.memset_async(addr, 0, slab_bytes, rt.compute_stream)?;
-            }
+        let addr = match vram_vmm.map_slab(slab_idx) {
+            Ok(addr) => addr,
             Err(CudaError::OutOfArena) => {
-                let Some(donor_slab) = (0..slab_idx).rev().find(|&s| vram_vmm.is_slab_mapped(s))
+                let Some(donor_slab) = (0..first_slab).rev().find(|&s| vram_vmm.is_slab_mapped(s))
                 else {
                     return Err(ModelError::Cuda(CudaError::OutOfArena));
                 };
+                rt.bind_current_thread()?;
+                rt.blocking_sync_compute()?;
+                rt.blocking_sync_copy()?;
+                rt.blocking_sync_side()?;
                 let donor_sb_lo = donor_slab * sbs_per_slab;
-                if !quiesced {
-                    quiesce()?;
-                    quiesced = true;
-                }
                 if arena.expert_hi > donor_sb_lo {
-                    let need = arena.expert_hi - donor_sb_lo;
-                    let freed = reclaim_expert_sbs(arena, expert_cache, need);
+                    let need_reclaim = arena.expert_hi - donor_sb_lo;
+                    let freed = reclaim_expert_sbs(arena, expert_cache, need_reclaim);
                     if freed > 0 {
                         outcome.reclaimed_experts = true;
                     }
+                    if arena.expert_hi > donor_sb_lo {
+                        return Err(ModelError::Cuda(CudaError::OutOfArena));
+                    }
                 }
-                if arena.expert_hi > donor_sb_lo {
-                    return Err(ModelError::Cuda(CudaError::OutOfArena));
-                }
-                let addr = vram_vmm.remap_slab(donor_slab, slab_idx)?;
-                rt.memset_async(addr, 0, slab_bytes, rt.compute_stream)?;
-                outcome.remapped_slabs += 1;
+                let remapped = vram_vmm.remap_slab(donor_slab, slab_idx)?;
+                outcome.mapped_any = true;
+                remapped
             }
             Err(e) => return Err(ModelError::Cuda(e)),
-        }
+        };
+        outcome.mapped_any = true;
+        rt.memset_async(addr, 0, slab_bytes, rt.compute_stream)?;
+        rt.blocking_sync_compute()?;
     }
-    *phase_arena_bytes = vram_vmm.mapped_bytes();
-    Ok(outcome)
+    Ok(())
 }
 
 pub fn borrow_arena_short_lease(

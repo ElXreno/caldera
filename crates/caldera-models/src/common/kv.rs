@@ -271,6 +271,7 @@ where
                     let slice = &kv_bytes[idx * dims.page_bytes..(idx + 1) * dims.page_bytes];
                     rt.copy_htod_slice_async(ptr, slice, rt.compute_stream)?;
                 }
+                rt.blocking_sync_compute()?;
             }
         }
 

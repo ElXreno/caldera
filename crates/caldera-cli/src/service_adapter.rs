@@ -11,7 +11,10 @@ use caldera_core::{
 };
 use caldera_cuda::{CudaRuntime, NvrtcGemmBackend, VramBroker};
 use caldera_hal::{DType, EvictionTier, log_warn, read_mem_snapshot};
-use caldera_models::{EmbedderModel, ModelError, RerankerModel, l2_normalize_f32};
+use caldera_models::{
+    AuxQwen3Config, CpuEmbedderModel, CpuRerankerModel, EmbedderModel, ModelError, RerankerModel,
+    l2_normalize_f32,
+};
 use caldera_server::{
     AbortReason, ControlAck, ControlTelemetryResponse, DebugTapConfig, DebugTapStatus,
     EmbeddingItem, EmbeddingsRequest, EmbeddingsResponse, GenerationEvent, GenerationMetrics,
@@ -23,10 +26,11 @@ use caldera_server::{
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 
 static SEED_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -143,19 +147,162 @@ pub(crate) fn daemon_snapshot_to_telemetry(
     (vb, hb, gs)
 }
 
-pub struct AuxModelsHost {
-    reranker: Option<RerankerModel>,
-    embedder: Option<EmbedderModel>,
+enum AuxEmbedder {
+    Cuda(Box<EmbedderModel>),
+    Cpu(Box<CpuEmbedderModel>),
+}
+
+impl AuxEmbedder {
+    fn config(&self) -> &AuxQwen3Config {
+        match self {
+            Self::Cuda(m) => m.config(),
+            Self::Cpu(m) => m.config(),
+        }
+    }
+
+    fn host_bytes(&self) -> usize {
+        match self {
+            Self::Cuda(m) => m.pinned_host_bytes(),
+            Self::Cpu(m) => m.host_ram_used_bytes(),
+        }
+    }
+}
+
+enum AuxReranker {
+    Cuda(Box<RerankerModel>),
+    Cpu(Box<CpuRerankerModel>),
+}
+
+impl AuxReranker {
+    fn config(&self) -> &AuxQwen3Config {
+        match self {
+            Self::Cuda(m) => m.config(),
+            Self::Cpu(m) => m.config(),
+        }
+    }
+
+    fn host_bytes(&self) -> usize {
+        match self {
+            Self::Cuda(m) => m.pinned_host_bytes(),
+            Self::Cpu(m) => m.host_ram_used_bytes(),
+        }
+    }
+}
+
+struct AuxCudaState {
     #[allow(dead_code)]
     gemm: Arc<NvrtcGemmBackend>,
     vram_broker: Arc<VramBroker>,
     rt: Arc<CudaRuntime>,
+}
+
+struct AuxModelMeta {
+    model_id: String,
+    path: PathBuf,
+    hidden_size: usize,
+    max_context_len: usize,
+}
+
+struct AuxLoadedState {
+    reranker: Option<AuxReranker>,
+    embedder: Option<AuxEmbedder>,
+    cuda: Option<AuxCudaState>,
+    tracked_host_bytes: usize,
+}
+
+pub struct AuxModelsHost {
+    embed_meta: Option<AuxModelMeta>,
+    rerank_meta: Option<AuxModelMeta>,
+    state: Mutex<AuxLoadedState>,
     daemon: Option<Arc<DaemonRuntime>>,
     run_mu: Mutex<()>,
+    epoch: Instant,
+    last_used_ms: AtomicU64,
+    in_flight: AtomicUsize,
     created: u64,
     device_name: String,
     device_cc: String,
     vram_total_mib: u64,
+}
+
+struct AuxActivityGuard<'a>(&'a AuxModelsHost);
+
+impl<'a> AuxActivityGuard<'a> {
+    fn new(host: &'a AuxModelsHost) -> Self {
+        host.in_flight.fetch_add(1, Ordering::AcqRel);
+        host.touch_activity();
+        Self(host)
+    }
+}
+
+impl Drop for AuxActivityGuard<'_> {
+    fn drop(&mut self) {
+        self.0.touch_activity();
+        self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct AuxIdleWatcherGuard {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl AuxIdleWatcherGuard {
+    fn start(
+        aux: Arc<AuxModelsHost>,
+        engine: Option<Arc<CalderaEngine>>,
+        idle_unload_secs: u64,
+    ) -> Option<Self> {
+        if idle_unload_secs == 0 {
+            return None;
+        }
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let stop_c = Arc::clone(&stop);
+        let threshold_ms = idle_unload_secs.saturating_mul(1000);
+        let handle = thread::Builder::new()
+            .name("caldera-aux-idle".to_string())
+            .spawn(move || {
+                let (lock, cv) = &*stop_c;
+                let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*stopped {
+                    let (g, _) = cv
+                        .wait_timeout(stopped, Duration::from_secs(1))
+                        .unwrap_or_else(|e| e.into_inner());
+                    stopped = g;
+                    if *stopped {
+                        break;
+                    }
+                    drop(stopped);
+                    let llm_idle = engine.as_ref().is_none_or(|e| !e.is_gpu_resident());
+                    if llm_idle && aux.has_gpu_handles() && aux.idle_ms() >= threshold_ms {
+                        let _ = aux.release_gpu_handles();
+                        if let Some(daemon) = aux.daemon() {
+                            let _ = daemon.release_device_if_idle();
+                        }
+                    }
+                    stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                }
+            })
+            .ok()?;
+        Some(Self {
+            stop,
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for AuxIdleWatcherGuard {
+    fn drop(&mut self) {
+        {
+            let (lock, cv) = &*self.stop;
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl AuxModelsHost {
@@ -176,6 +323,70 @@ impl AuxModelsHost {
         if embed_path.is_none() && rerank_path.is_none() {
             return Err("at least one of --embed-model or --rerank-model is required".to_string());
         }
+        let created = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(1_700_000_000);
+
+        if daemon.is_cpu_only() {
+            let embedder = match embed_path {
+                Some(p) => Some(AuxEmbedder::Cpu(Box::new(
+                    CpuEmbedderModel::open(p).map_err(|e| {
+                        format!("failed to load CPU embed model {}: {e}", p.display())
+                    })?,
+                ))),
+                None => None,
+            };
+            let reranker = match rerank_path {
+                Some(p) => Some(AuxReranker::Cpu(Box::new(
+                    CpuRerankerModel::open(p).map_err(|e| {
+                        format!("failed to load CPU rerank model {}: {e}", p.display())
+                    })?,
+                ))),
+                None => None,
+            };
+            let embed_meta = embedder.as_ref().map(|m| AuxModelMeta {
+                model_id: m.config().model_id.clone(),
+                path: m.config().path.clone(),
+                hidden_size: m.config().hidden_size,
+                max_context_len: m.config().max_context_len,
+            });
+            let rerank_meta = reranker.as_ref().map(|m| AuxModelMeta {
+                model_id: m.config().model_id.clone(),
+                path: m.config().path.clone(),
+                hidden_size: m.config().hidden_size,
+                max_context_len: m.config().max_context_len,
+            });
+            let host_bytes = embedder
+                .as_ref()
+                .map_or(0, AuxEmbedder::host_bytes)
+                .saturating_add(reranker.as_ref().map_or(0, AuxReranker::host_bytes));
+            if host_bytes > 0 {
+                daemon
+                    .host_memory_broker()
+                    .record_accounted_bytes(EvictionTier::AccountedPinned, host_bytes as isize);
+            }
+            return Ok(Self {
+                embed_meta,
+                rerank_meta,
+                state: Mutex::new(AuxLoadedState {
+                    reranker,
+                    embedder,
+                    cuda: None,
+                    tracked_host_bytes: host_bytes,
+                }),
+                daemon: Some(daemon),
+                run_mu: Mutex::new(()),
+                epoch: Instant::now(),
+                last_used_ms: AtomicU64::new(0),
+                in_flight: AtomicUsize::new(0),
+                created,
+                device_name: "CPU".to_string(),
+                device_cc: "cpu".to_string(),
+                vram_total_mib: 0,
+            });
+        }
+
         let rt = daemon
             .device()
             .runtime()
@@ -194,48 +405,62 @@ impl AuxModelsHost {
             .map_err(|e| format!("vram broker init failed: {e}"))?;
 
         let embedder = match embed_path {
-            Some(p) => Some(
+            Some(p) => Some(AuxEmbedder::Cuda(Box::new(
                 EmbedderModel::open(&rt, &gemm, p)
                     .map_err(|e| format!("failed to load embed model {}: {e}", p.display()))?,
-            ),
+            ))),
             None => None,
         };
 
         let reranker = match rerank_path {
-            Some(p) => Some(
+            Some(p) => Some(AuxReranker::Cuda(Box::new(
                 RerankerModel::open(&rt, &gemm, p)
                     .map_err(|e| format!("failed to load rerank model {}: {e}", p.display()))?,
-            ),
+            ))),
             None => None,
         };
 
+        let embed_meta = embedder.as_ref().map(|m| AuxModelMeta {
+            model_id: m.config().model_id.clone(),
+            path: m.config().path.clone(),
+            hidden_size: m.config().hidden_size,
+            max_context_len: m.config().max_context_len,
+        });
+        let rerank_meta = reranker.as_ref().map(|m| AuxModelMeta {
+            model_id: m.config().model_id.clone(),
+            path: m.config().path.clone(),
+            hidden_size: m.config().hidden_size,
+            max_context_len: m.config().max_context_len,
+        });
+
         let pinned = embedder
             .as_ref()
-            .map_or(0, EmbedderModel::pinned_host_bytes)
-            .saturating_add(
-                reranker
-                    .as_ref()
-                    .map_or(0, RerankerModel::pinned_host_bytes),
-            );
+            .map_or(0, AuxEmbedder::host_bytes)
+            .saturating_add(reranker.as_ref().map_or(0, AuxReranker::host_bytes));
         if pinned > 0 {
             daemon
                 .host_memory_broker()
                 .record_accounted_bytes(EvictionTier::AccountedPinned, pinned as isize);
         }
 
-        let created = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(1_700_000_000);
-
         Ok(Self {
-            reranker,
-            embedder,
-            gemm,
-            vram_broker,
-            rt,
+            embed_meta,
+            rerank_meta,
+            state: Mutex::new(AuxLoadedState {
+                reranker,
+                embedder,
+                cuda: Some(AuxCudaState {
+                    gemm,
+                    vram_broker,
+                    rt,
+                }),
+                tracked_host_bytes: pinned,
+            }),
             daemon: Some(daemon),
             run_mu: Mutex::new(()),
+            epoch: Instant::now(),
+            last_used_ms: AtomicU64::new(0),
+            in_flight: AtomicUsize::new(0),
             created,
             device_name,
             device_cc,
@@ -243,12 +468,122 @@ impl AuxModelsHost {
         })
     }
 
-    pub fn daemon(&self) -> Option<&Arc<DaemonRuntime>> {
-        self.daemon.as_ref()
+    pub fn has_gpu_handles(&self) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.cuda.is_some()
+            || matches!(st.embedder, Some(AuxEmbedder::Cuda(_)))
+            || matches!(st.reranker, Some(AuxReranker::Cuda(_)))
     }
 
-    fn rt(&self) -> &CudaRuntime {
-        &self.rt
+    pub fn idle_ms(&self) -> u64 {
+        if self.in_flight.load(Ordering::Acquire) > 0 {
+            return 0;
+        }
+        let now = self.epoch.elapsed().as_millis() as u64;
+        now.saturating_sub(self.last_used_ms.load(Ordering::Acquire))
+    }
+
+    fn touch_activity(&self) {
+        let now = self.epoch.elapsed().as_millis() as u64;
+        self.last_used_ms.store(now, Ordering::Release);
+    }
+
+    pub fn release_gpu_handles(&self) -> bool {
+        let Some(ref daemon) = self.daemon else {
+            return false;
+        };
+        if daemon.is_cpu_only() {
+            return false;
+        }
+        let _run = self.run_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let had_any = st.cuda.is_some()
+            || matches!(st.embedder, Some(AuxEmbedder::Cuda(_)))
+            || matches!(st.reranker, Some(AuxReranker::Cuda(_)));
+        if !had_any {
+            return false;
+        }
+        if let Some(ref cuda) = st.cuda {
+            let _ = cuda.rt.bind_current_thread();
+            let _ = cuda.rt.blocking_sync_compute();
+            let _ = cuda.rt.blocking_sync_copy();
+        }
+        if matches!(st.embedder, Some(AuxEmbedder::Cuda(_))) {
+            st.embedder = None;
+        }
+        if matches!(st.reranker, Some(AuxReranker::Cuda(_))) {
+            st.reranker = None;
+        }
+        st.cuda = None;
+        if st.tracked_host_bytes > 0 {
+            let prev = st.tracked_host_bytes;
+            st.tracked_host_bytes = 0;
+            daemon
+                .host_memory_broker()
+                .record_accounted_bytes(EvictionTier::AccountedPinned, -(prev as isize));
+        }
+        true
+    }
+
+    fn ensure_cuda_loaded_locked(&self, st: &mut AuxLoadedState) -> Result<(), ModelError> {
+        let need_embed = self.embed_meta.is_some() && st.embedder.is_none();
+        let need_rerank = self.rerank_meta.is_some() && st.reranker.is_none();
+        if !need_embed && !need_rerank && st.cuda.is_some() {
+            return Ok(());
+        }
+        let Some(ref daemon) = self.daemon else {
+            return Err(ModelError::InvalidConfig(
+                "missing daemon runtime to reload GPU aux models".to_string(),
+            ));
+        };
+        let rt = daemon.device().runtime().map_err(ModelError::Cuda)?;
+        rt.bind_current_thread().map_err(ModelError::Cuda)?;
+        let gemm = daemon.device().gemm_backend().map_err(ModelError::Cuda)?;
+        let vram_broker = daemon
+            .vram_broker()
+            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+        let new_embedder = if need_embed && let Some(ref meta) = self.embed_meta {
+            Some(AuxEmbedder::Cuda(Box::new(EmbedderModel::open(
+                &rt, &gemm, &meta.path,
+            )?)))
+        } else {
+            None
+        };
+        let new_reranker = if need_rerank && let Some(ref meta) = self.rerank_meta {
+            Some(AuxReranker::Cuda(Box::new(RerankerModel::open(
+                &rt, &gemm, &meta.path,
+            )?)))
+        } else {
+            None
+        };
+        if let Some(emb) = new_embedder {
+            st.embedder = Some(emb);
+        }
+        if let Some(rr) = new_reranker {
+            st.reranker = Some(rr);
+        }
+        st.cuda = Some(AuxCudaState {
+            gemm,
+            vram_broker,
+            rt,
+        });
+        let new_pinned = st
+            .embedder
+            .as_ref()
+            .map_or(0, AuxEmbedder::host_bytes)
+            .saturating_add(st.reranker.as_ref().map_or(0, AuxReranker::host_bytes));
+        let delta = (new_pinned as isize) - (st.tracked_host_bytes as isize);
+        if delta != 0 {
+            daemon
+                .host_memory_broker()
+                .record_accounted_bytes(EvictionTier::AccountedPinned, delta);
+            st.tracked_host_bytes = new_pinned;
+        }
+        Ok(())
+    }
+
+    pub fn daemon(&self) -> Option<&Arc<DaemonRuntime>> {
+        self.daemon.as_ref()
     }
 
     pub fn device_name(&self) -> &str {
@@ -264,31 +599,35 @@ impl AuxModelsHost {
     }
 
     pub fn embed_model_id(&self) -> Option<&str> {
-        self.embedder.as_ref().map(|m| m.config().model_id.as_str())
+        self.embed_meta.as_ref().map(|m| m.model_id.as_str())
     }
 
     pub fn rerank_model_id(&self) -> Option<&str> {
-        self.reranker.as_ref().map(|m| m.config().model_id.as_str())
+        self.rerank_meta.as_ref().map(|m| m.model_id.as_str())
     }
 
     pub fn pinned_host_bytes(&self) -> usize {
-        let e = self
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let e = st
             .embedder
             .as_ref()
-            .map(EmbedderModel::pinned_host_bytes)
+            .map(AuxEmbedder::host_bytes)
             .unwrap_or(0);
-        let r = self
+        let r = st
             .reranker
             .as_ref()
-            .map(RerankerModel::pinned_host_bytes)
+            .map(AuxReranker::host_bytes)
             .unwrap_or(0);
         e + r
     }
 
     pub fn vram_used_free_mib(&self) -> (u64, u64) {
-        let rt = self.rt();
-        let _ = rt.bind_current_thread();
-        match rt.free_vram() {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref cuda) = st.cuda else {
+            return (0, 0);
+        };
+        let _ = cuda.rt.bind_current_thread();
+        match cuda.rt.free_vram() {
             Ok((free, total)) => (
                 total.saturating_sub(free) as u64 / (1 << 20),
                 free as u64 / (1 << 20),
@@ -299,16 +638,16 @@ impl AuxModelsHost {
 
     pub fn list_models(&self) -> Vec<ModelDescriptor> {
         let mut out = Vec::new();
-        if let Some(ref emb) = self.embedder {
+        if let Some(ref emb) = self.embed_meta {
             out.push(ModelDescriptor {
-                id: emb.config().model_id.clone(),
+                id: emb.model_id.clone(),
                 created: self.created,
                 owned_by: "caldera".to_string(),
             });
         }
-        if let Some(ref rr) = self.reranker {
+        if let Some(ref rr) = self.rerank_meta {
             out.push(ModelDescriptor {
-                id: rr.config().model_id.clone(),
+                id: rr.model_id.clone(),
                 created: self.created,
                 owned_by: "caldera".to_string(),
             });
@@ -325,21 +664,21 @@ impl AuxModelsHost {
         req: EmbeddingsRequest,
         engine: Option<&CalderaEngine>,
     ) -> Result<EmbeddingsResponse, ServerError> {
-        let Some(ref emb) = self.embedder else {
+        let Some(ref meta) = self.embed_meta else {
             return Err(ServerError::NotFound(
                 "embeddings model is not loaded".to_string(),
             ));
         };
-        let loaded_id = emb.config().model_id.as_str();
+        let loaded_id = meta.model_id.as_str();
         if let Some(ref requested) = req.model
-            && !aux_model_matches(requested, loaded_id, &emb.config().path)
+            && !aux_model_matches(requested, loaded_id, &meta.path)
         {
             return Err(ServerError::NotFound(format!(
                 "embeddings model '{}' not found (loaded: '{loaded_id}')",
                 requested.trim()
             )));
         }
-        let hidden = emb.config().hidden_size;
+        let hidden = meta.hidden_size;
         if let Some(dims) = req.dimensions
             && (dims == 0 || dims > hidden)
         {
@@ -347,8 +686,8 @@ impl AuxModelsHost {
                 "dimensions {dims} must be in 1..={hidden}"
             )));
         }
-        let seqs: Vec<Vec<u32>> = if !req.token_inputs.is_empty() {
-            let max_ctx = emb.config().max_context_len.max(1);
+        let pre_tokenized: Option<Vec<Vec<u32>>> = if !req.token_inputs.is_empty() {
+            let max_ctx = meta.max_context_len.max(1);
             let mut out = Vec::with_capacity(req.token_inputs.len());
             for toks in &req.token_inputs {
                 if toks.is_empty() {
@@ -363,32 +702,95 @@ impl AuxModelsHost {
                 };
                 out.push(capped);
             }
-            out
+            Some(out)
         } else {
             if req.inputs.is_empty() {
                 return Err(ServerError::BadRequest(
                     "input must not be empty".to_string(),
                 ));
             }
-            let refs: Vec<&str> = req.inputs.iter().map(String::as_str).collect();
-            emb.tokenize_texts(&refs).map_err(map_aux_model_error)?
+            None
         };
-        let res = if let Some(ref daemon) = self.daemon {
+        let is_cpu = self.daemon.as_ref().is_some_and(|d| d.is_cpu_only());
+        let _activity = AuxActivityGuard::new(self);
+        let res = if is_cpu {
+            let _run = self.run_mu.lock().unwrap_or_else(|e| e.into_inner());
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(AuxEmbedder::Cpu(ref cpu_emb)) = st.embedder else {
+                return Err(ServerError::NotFound(
+                    "embeddings model is not loaded".to_string(),
+                ));
+            };
+            let seqs = match pre_tokenized {
+                Some(s) => s,
+                None => {
+                    let refs: Vec<&str> = req.inputs.iter().map(String::as_str).collect();
+                    cpu_emb.tokenize_texts(&refs).map_err(map_aux_model_error)?
+                }
+            };
+            cpu_emb
+                .embed_token_batches(&seqs, true)
+                .map_err(map_aux_model_error)?
+        } else if let Some(ref daemon) = self.daemon {
             daemon
                 .run_aux_with_broker(None, |broker| {
-                    let _guard = self.run_mu.lock().unwrap();
-                    emb.embed_token_batches_with_broker(broker, &seqs, true)
+                    let _run = self.run_mu.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    self.ensure_cuda_loaded_locked(&mut st)?;
+                    let Some(AuxEmbedder::Cuda(ref gpu_emb)) = st.embedder else {
+                        return Err(ModelError::InvalidConfig(
+                            "embeddings model is not loaded".to_string(),
+                        ));
+                    };
+                    let seqs = match &pre_tokenized {
+                        Some(s) => s.clone(),
+                        None => {
+                            let refs: Vec<&str> = req.inputs.iter().map(String::as_str).collect();
+                            gpu_emb.tokenize_texts(&refs)?
+                        }
+                    };
+                    gpu_emb.embed_token_batches_with_broker(broker, &seqs, true)
                 })
                 .map_err(map_aux_engine_error)?
         } else if let Some(eng) = engine {
             eng.run_aux_with_broker(None, |broker| {
-                let _guard = self.run_mu.lock().unwrap();
-                emb.embed_token_batches_with_broker(broker, &seqs, true)
+                let _run = self.run_mu.lock().unwrap_or_else(|e| e.into_inner());
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(AuxEmbedder::Cuda(ref gpu_emb)) = st.embedder else {
+                    return Err(ModelError::InvalidConfig(
+                        "embeddings model is not loaded".to_string(),
+                    ));
+                };
+                let seqs = match &pre_tokenized {
+                    Some(s) => s.clone(),
+                    None => {
+                        let refs: Vec<&str> = req.inputs.iter().map(String::as_str).collect();
+                        gpu_emb.tokenize_texts(&refs)?
+                    }
+                };
+                gpu_emb.embed_token_batches_with_broker(broker, &seqs, true)
             })
             .map_err(map_aux_engine_error)?
         } else {
-            let _guard = self.run_mu.lock().unwrap();
-            emb.embed_token_batches_with_broker(&self.vram_broker, &seqs, true)
+            let _run = self.run_mu.lock().unwrap_or_else(|e| e.into_inner());
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let cuda = st.cuda.as_ref().ok_or_else(|| {
+                ServerError::Internal("missing CUDA state for GPU embedder".to_string())
+            })?;
+            let Some(AuxEmbedder::Cuda(ref gpu_emb)) = st.embedder else {
+                return Err(ServerError::NotFound(
+                    "embeddings model is not loaded".to_string(),
+                ));
+            };
+            let seqs = match pre_tokenized {
+                Some(s) => s,
+                None => {
+                    let refs: Vec<&str> = req.inputs.iter().map(String::as_str).collect();
+                    gpu_emb.tokenize_texts(&refs).map_err(map_aux_model_error)?
+                }
+            };
+            gpu_emb
+                .embed_token_batches_with_broker(&cuda.vram_broker, &seqs, true)
                 .map_err(map_aux_model_error)?
         };
         let data = res
@@ -430,14 +832,14 @@ impl AuxModelsHost {
         req: RerankRequest,
         engine: Option<&CalderaEngine>,
     ) -> Result<RerankResponse, ServerError> {
-        let Some(ref rr) = self.reranker else {
+        let Some(ref meta) = self.rerank_meta else {
             return Err(ServerError::NotFound(
                 "reranker model is not loaded".to_string(),
             ));
         };
-        let loaded_id = rr.config().model_id.as_str();
+        let loaded_id = meta.model_id.as_str();
         if let Some(ref requested) = req.model
-            && !aux_model_matches(requested, loaded_id, &rr.config().path)
+            && !aux_model_matches(requested, loaded_id, &meta.path)
         {
             return Err(ServerError::NotFound(format!(
                 "reranker model '{}' not found (loaded: '{loaded_id}')",
@@ -459,28 +861,84 @@ impl AuxModelsHost {
             });
         }
         let t0 = Instant::now();
+        let _activity = AuxActivityGuard::new(self);
         let refs: Vec<&str> = req.documents.iter().map(String::as_str).collect();
-        let seqs = rr
-            .tokenize_pairs(&req.query, &refs)
-            .map_err(map_aux_model_error)?;
-        let total_tokens: usize = seqs.iter().map(Vec::len).sum();
-        let (scores, borrow_ms, compute_ms, _borrowed) = if let Some(ref daemon) = self.daemon {
+        let is_cpu = self.daemon.as_ref().is_some_and(|d| d.is_cpu_only());
+        let (scores, borrow_ms, compute_ms, total_tokens) = if is_cpu {
+            let t_comp = Instant::now();
+            let _run = self.run_mu.lock().unwrap_or_else(|e| e.into_inner());
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(AuxReranker::Cpu(ref cpu_rr)) = st.reranker else {
+                return Err(ServerError::NotFound(
+                    "reranker model is not loaded".to_string(),
+                ));
+            };
+            let seqs = cpu_rr
+                .tokenize_pairs(&req.query, &refs)
+                .map_err(map_aux_model_error)?;
+            let total_tokens: usize = seqs.iter().map(Vec::len).sum();
+            let scores = cpu_rr
+                .score_token_batches(&seqs)
+                .map_err(map_aux_model_error)?;
+            (
+                scores,
+                0.0,
+                t_comp.elapsed().as_secs_f64() * 1000.0,
+                total_tokens,
+            )
+        } else if let Some(ref daemon) = self.daemon {
             daemon
                 .run_aux_with_broker(None, |broker| {
-                    let _guard = self.run_mu.lock().unwrap();
-                    rr.score_token_batches_with_broker(broker, &seqs)
+                    let _run = self.run_mu.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    self.ensure_cuda_loaded_locked(&mut st)?;
+                    let Some(AuxReranker::Cuda(ref gpu_rr)) = st.reranker else {
+                        return Err(ModelError::InvalidConfig(
+                            "reranker model is not loaded".to_string(),
+                        ));
+                    };
+                    let seqs = gpu_rr.tokenize_pairs(&req.query, &refs)?;
+                    let total_tokens: usize = seqs.iter().map(Vec::len).sum();
+                    let (scores, b_ms, c_ms, _) =
+                        gpu_rr.score_token_batches_with_broker(broker, &seqs)?;
+                    Ok((scores, b_ms, c_ms, total_tokens))
                 })
                 .map_err(map_aux_engine_error)?
         } else if let Some(eng) = engine {
             eng.run_aux_with_broker(None, |broker| {
-                let _guard = self.run_mu.lock().unwrap();
-                rr.score_token_batches_with_broker(broker, &seqs)
+                let _run = self.run_mu.lock().unwrap_or_else(|e| e.into_inner());
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(AuxReranker::Cuda(ref gpu_rr)) = st.reranker else {
+                    return Err(ModelError::InvalidConfig(
+                        "reranker model is not loaded".to_string(),
+                    ));
+                };
+                let seqs = gpu_rr.tokenize_pairs(&req.query, &refs)?;
+                let total_tokens: usize = seqs.iter().map(Vec::len).sum();
+                let (scores, b_ms, c_ms, _) =
+                    gpu_rr.score_token_batches_with_broker(broker, &seqs)?;
+                Ok((scores, b_ms, c_ms, total_tokens))
             })
             .map_err(map_aux_engine_error)?
         } else {
-            let _guard = self.run_mu.lock().unwrap();
-            rr.score_token_batches_with_broker(&self.vram_broker, &seqs)
-                .map_err(map_aux_model_error)?
+            let _run = self.run_mu.lock().unwrap_or_else(|e| e.into_inner());
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let cuda = st.cuda.as_ref().ok_or_else(|| {
+                ServerError::Internal("missing CUDA state for GPU reranker".to_string())
+            })?;
+            let Some(AuxReranker::Cuda(ref gpu_rr)) = st.reranker else {
+                return Err(ServerError::NotFound(
+                    "reranker model is not loaded".to_string(),
+                ));
+            };
+            let seqs = gpu_rr
+                .tokenize_pairs(&req.query, &refs)
+                .map_err(map_aux_model_error)?;
+            let total_tokens: usize = seqs.iter().map(Vec::len).sum();
+            let (scores, b_ms, c_ms, _) = gpu_rr
+                .score_token_batches_with_broker(&cuda.vram_broker, &seqs)
+                .map_err(map_aux_model_error)?;
+            (scores, b_ms, c_ms, total_tokens)
         };
         let mut indexed: Vec<RerankResultItem> = scores
             .into_iter()
@@ -511,16 +969,23 @@ impl AuxModelsHost {
 
 impl Drop for AuxModelsHost {
     fn drop(&mut self) {
-        let _ = self.rt.bind_current_thread();
-        let _ = self.rt.blocking_sync_compute();
-        let _ = self.rt.blocking_sync_copy();
-        if let Some(ref daemon) = self.daemon {
-            let pinned = self.pinned_host_bytes();
-            if pinned > 0 {
-                daemon
-                    .host_memory_broker()
-                    .record_accounted_bytes(EvictionTier::AccountedPinned, -(pinned as isize));
-            }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref cuda) = st.cuda {
+            let _ = cuda.rt.bind_current_thread();
+            let _ = cuda.rt.blocking_sync_compute();
+            let _ = cuda.rt.blocking_sync_copy();
+        }
+        st.embedder = None;
+        st.reranker = None;
+        st.cuda = None;
+        if let Some(ref daemon) = self.daemon
+            && st.tracked_host_bytes > 0
+        {
+            let prev = st.tracked_host_bytes;
+            st.tracked_host_bytes = 0;
+            daemon
+                .host_memory_broker()
+                .record_accounted_bytes(EvictionTier::AccountedPinned, -(prev as isize));
         }
     }
 }
@@ -528,6 +993,7 @@ impl Drop for AuxModelsHost {
 pub struct AuxOnlyService {
     aux: Arc<AuxModelsHost>,
     served_model_name: Option<String>,
+    _idle_watcher: Option<AuxIdleWatcherGuard>,
 }
 
 impl AuxOnlyService {
@@ -535,7 +1001,14 @@ impl AuxOnlyService {
         Self {
             aux,
             served_model_name: served_model_name.filter(|s| !s.trim().is_empty()),
+            _idle_watcher: None,
         }
+    }
+
+    pub fn with_idle_unload_secs(mut self, idle_unload_secs: u64) -> Self {
+        self._idle_watcher =
+            AuxIdleWatcherGuard::start(Arc::clone(&self.aux), None, idle_unload_secs);
+        self
     }
 }
 
@@ -657,6 +1130,23 @@ impl InferenceService for AuxOnlyService {
 
     fn rerank(&self, req: RerankRequest) -> Result<RerankResponse, ServerError> {
         self.aux.rerank(req)
+    }
+
+    fn idle_release(&self) -> Result<IdleReleaseAck, ServerError> {
+        let aux_released = self.aux.release_gpu_handles();
+        let dev_released = self
+            .aux
+            .daemon()
+            .and_then(|d| d.release_device_if_idle().ok())
+            .unwrap_or(false);
+        let released = aux_released || dev_released;
+        let (vram_used_mib, _) = self.aux.vram_used_free_mib();
+        Ok(IdleReleaseAck {
+            released,
+            already_released: !released,
+            active_requests: 0,
+            vram_used_mib,
+        })
     }
 }
 
@@ -809,6 +1299,7 @@ pub struct EngineService {
     loop_breaker_mode: LoopBreakerMode,
     served_model_name: Option<String>,
     aux: Option<Arc<AuxModelsHost>>,
+    _aux_idle_watcher: Option<AuxIdleWatcherGuard>,
     in_flight: Arc<AtomicUsize>,
     retired: AtomicBool,
     active_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
@@ -863,6 +1354,7 @@ impl EngineService {
             loop_breaker_mode,
             served_model_name: served_model_name.filter(|s| !s.trim().is_empty()),
             aux: None,
+            _aux_idle_watcher: None,
             in_flight: Arc::new(AtomicUsize::new(0)),
             retired: AtomicBool::new(false),
             active_cancels: Arc::new(Mutex::new(HashMap::new())),
@@ -885,6 +1377,17 @@ impl EngineService {
 
     pub fn with_aux(mut self, aux: Option<Arc<AuxModelsHost>>) -> Self {
         self.aux = aux;
+        self
+    }
+
+    pub fn with_aux_idle_unload_secs(mut self, idle_unload_secs: u64) -> Self {
+        self._aux_idle_watcher = self.aux.as_ref().and_then(|aux| {
+            AuxIdleWatcherGuard::start(
+                Arc::clone(aux),
+                Some(Arc::clone(&self.engine)),
+                idle_unload_secs,
+            )
+        });
         self
     }
 
@@ -1299,11 +1802,33 @@ impl InferenceService for EngineService {
 
     fn idle_release(&self) -> Result<IdleReleaseAck, ServerError> {
         let res = self.engine.idle_release();
+        let mut aux_or_dev_released = false;
+        if res.active_requests == 0 {
+            if let Some(ref aux) = self.aux
+                && aux.release_gpu_handles()
+            {
+                aux_or_dev_released = true;
+            }
+            if self
+                .engine
+                .daemon()
+                .release_device_if_idle()
+                .unwrap_or(false)
+            {
+                aux_or_dev_released = true;
+            }
+        }
+        let vram_used_mib =
+            if res.active_requests == 0 && !self.engine.daemon().device().is_context_retained() {
+                0
+            } else {
+                res.vram_used_mib
+            };
         Ok(IdleReleaseAck {
-            released: res.released,
-            already_released: res.already_released,
+            released: res.released || aux_or_dev_released,
+            already_released: res.already_released && !aux_or_dev_released,
             active_requests: res.active_requests,
-            vram_used_mib: res.vram_used_mib,
+            vram_used_mib,
         })
     }
 
@@ -1947,17 +2472,19 @@ impl InferenceService for EngineService {
     fn models_state(&self) -> Vec<ModelRuntimeState> {
         let snap = self.engine.ui_snapshot();
         let demoted = self.engine.is_demoted();
-        let active = self.engine.is_gpu_resident();
-        let residency = if active {
+        let gpu_active = self.engine.is_gpu_resident();
+        let cpu_active = self.engine.is_cpu_resident();
+        let active = gpu_active || cpu_active;
+        let residency = if gpu_active {
             ModelResidency::CoResidentVram
-        } else if demoted {
+        } else if cpu_active || demoted {
             ModelResidency::WarmRam
         } else {
             ModelResidency::Cold
         };
         let host_ram_mib = (self.engine.host_ram_used_bytes() as u64) / (1 << 20);
         let ram_mib = host_ram_mib.max(snap.telemetry.ram_pool_mib);
-        let vram_mib = if active {
+        let vram_mib = if gpu_active {
             let model_vram = (self.engine.vram_used_bytes() as u64) / (1 << 20);
             if model_vram > 0 {
                 model_vram
@@ -2020,7 +2547,7 @@ impl InferenceService for EngineService {
             active_requests: snap.telemetry.active_requests,
             loop_breaker_events: snap.telemetry.loop_breaker_events,
         };
-        if !self.engine.is_gpu_resident() {
+        if !self.engine.is_loaded() {
             telemetry.active_model.clear();
         }
         let slots = snap

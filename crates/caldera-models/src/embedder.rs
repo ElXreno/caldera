@@ -1590,19 +1590,41 @@ pub struct AuxQwen3Config {
 
 impl AuxQwen3Config {
     pub fn from_gguf(gguf: &GgufFile, path: &Path) -> Result<Self, ModelError> {
+        Self::from_gguf_inner(gguf, path, false)
+    }
+
+    pub fn from_gguf_cpu(gguf: &GgufFile, path: &Path) -> Result<Self, ModelError> {
+        Self::from_gguf_inner(gguf, path, true)
+    }
+
+    fn from_gguf_inner(
+        gguf: &GgufFile,
+        path: &Path,
+        allow_cpu_formats: bool,
+    ) -> Result<Self, ModelError> {
         let arch = gguf
             .architecture()
             .ok_or_else(|| ModelError::InvalidConfig("GGUF missing general.architecture".into()))?;
         let hf = gguf.to_hf_config()?;
-        let q0 = gguf
-            .tensor("blk.0.attn_q.weight")
+        let q0_meta = gguf
+            .tensor_meta("blk.0.attn_q.weight")
             .ok_or_else(|| ModelError::MissingTensor("blk.0.attn_q.weight".into()))?;
-        let weight_dtype = match q0.dtype {
-            DType::F16 | DType::Bf16 => q0.dtype,
-            other => {
+        let weight_dtype = if allow_cpu_formats {
+            if !crate::cpu_backend::is_supported_cpu_weight_format(q0_meta.weight_format) {
                 return Err(ModelError::InvalidConfig(format!(
-                    "aux Qwen3 requires F16 or BF16 weights, got {other:?}"
+                    "CPU aux Qwen3 unsupported weight format {:?}",
+                    q0_meta.weight_format
                 )));
+            }
+            q0_meta.dtype
+        } else {
+            match q0_meta.dtype {
+                DType::F16 | DType::Bf16 => q0_meta.dtype,
+                other => {
+                    return Err(ModelError::InvalidConfig(format!(
+                        "aux Qwen3 requires F16 or BF16 weights, got {other:?}"
+                    )));
+                }
             }
         };
         if hf.head_dim == 0 || hf.head_dim > 128 || !hf.head_dim.is_multiple_of(2) {

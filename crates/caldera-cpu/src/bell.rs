@@ -1281,7 +1281,7 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
             )
         };
         match outcome {
-            WaitOutcome::Umwait => {
+            WaitOutcome::Umwait | WaitOutcome::Mwaitx => {
                 st.umwait_wakes.fetch_add(1, Ordering::Relaxed);
             }
             WaitOutcome::Futex => {
@@ -1874,7 +1874,7 @@ impl MoeBell {
                             st.umwait_max_tsc,
                         );
                         match outcome {
-                            WaitOutcome::Umwait => {
+                            WaitOutcome::Umwait | WaitOutcome::Mwaitx => {
                                 st.umwait_wakes.fetch_add(1, Ordering::Relaxed);
                             }
                             WaitOutcome::Futex => {

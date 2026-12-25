@@ -3,7 +3,8 @@ use crate::service_adapter::daemon_snapshot_to_telemetry;
 use crate::{AuxModelsHost, EngineService};
 use caldera_codec::LoopBreakerMode;
 use caldera_core::{
-    CalderaEngine, DaemonRuntime, DaemonRuntimeConfig, EngineError, PolicyConfig, is_basalt_path,
+    BackendMode, CalderaEngine, DaemonRuntime, DaemonRuntimeConfig, EngineError, PolicyConfig,
+    is_basalt_path,
 };
 use caldera_cuda::{VRAM_BROKER_SLAB_BYTES, VramBrokerConfig};
 use caldera_formats::BasaltFile;
@@ -131,6 +132,8 @@ pub struct ServeConfig {
     #[serde(default)]
     pub port: Option<u16>,
     #[serde(default)]
+    pub backend: BackendMode,
+    #[serde(default)]
     pub log_level: Option<String>,
     #[serde(default)]
     pub default_model: Option<String>,
@@ -235,39 +238,46 @@ impl ModelSlot {
                 self.effective_last_used_ms(&inner),
             )
         };
-        let (vram_mib, host_ram_mib, ctx_size, kv_dtype, in_flight) = if let Some(ref svc) = svc_opt
-        {
-            let eng = svc.engine();
-            let vram = if state == ModelSlotState::CoResidentVram {
-                (eng.vram_used_bytes() as u64) / (1 << 20)
+        let (vram_mib, host_ram_mib, ctx_size, kv_dtype, in_flight, residency) =
+            if let Some(ref svc) = svc_opt {
+                let eng = svc.engine();
+                let vram = if state == ModelSlotState::CoResidentVram {
+                    (eng.vram_used_bytes() as u64) / (1 << 20)
+                } else {
+                    0
+                };
+                let host_ram = if state != ModelSlotState::Cold {
+                    (eng.host_ram_used_bytes() as u64) / (1 << 20)
+                } else {
+                    0
+                };
+                let startup = eng.startup_info();
+                let res = if state == ModelSlotState::CoResidentVram && eng.is_cpu_only() {
+                    ModelResidency::WarmRam
+                } else {
+                    state.to_residency()
+                };
+                (
+                    vram,
+                    host_ram,
+                    Some(startup.ctx_size),
+                    Some(kv_dtype_label(startup.kv_dtype).to_string()),
+                    svc.in_flight(),
+                    res,
+                )
             } else {
-                0
+                (
+                    0,
+                    0,
+                    Some(self.entry.policy.ctx_size),
+                    Some(kv_dtype_label(self.entry.policy.kv_dtype).to_string()),
+                    0,
+                    state.to_residency(),
+                )
             };
-            let host_ram = if state != ModelSlotState::Cold {
-                (eng.host_ram_used_bytes() as u64) / (1 << 20)
-            } else {
-                0
-            };
-            let startup = eng.startup_info();
-            (
-                vram,
-                host_ram,
-                Some(startup.ctx_size),
-                Some(kv_dtype_label(startup.kv_dtype).to_string()),
-                svc.in_flight(),
-            )
-        } else {
-            (
-                0,
-                0,
-                Some(self.entry.policy.ctx_size),
-                Some(kv_dtype_label(self.entry.policy.kv_dtype).to_string()),
-                0,
-            )
-        };
         ModelRuntimeState {
             id: self.entry.id.clone(),
-            residency: state.to_residency(),
+            residency,
             active: state == ModelSlotState::CoResidentVram,
             vram_mib,
             ram_mib: host_ram_mib,
@@ -425,7 +435,7 @@ fn host_ram_is_tight_for_warm_ram(snap: &HostMemoryBrokerSnapshot, extra_bytes: 
 }
 
 fn driver_free_vram_bytes(daemon: &DaemonRuntime) -> Option<usize> {
-    if !daemon.device().is_context_retained() {
+    if daemon.is_cpu_only() || !daemon.device().is_context_retained() {
         return None;
     }
     let rt = daemon.device().runtime().ok()?;
@@ -498,8 +508,10 @@ fn build_resolved_entries(cfg: &ServeConfig) -> Result<Vec<ResolvedModelEntry>, 
             policy.allow_bg_batch_2 = bg;
         }
         policy.max_ram_gib = m.max_ram_gib;
+        policy.backend = cfg.backend;
         if let Some(headroom) = m.vram_headroom_mib.or(cfg.vram_headroom_mib) {
             policy.vram_headroom_mib = headroom;
+            policy.vram_headroom_explicit = true;
         }
         policy.park_dir = m.park_dir.clone();
         policy.idle_unload_secs = 0;
@@ -592,7 +604,7 @@ fn demote_slot_inner(
                 };
                 if let Some(old_svc) = old {
                     old_svc.mark_retired();
-                    let _ = old_svc.idle_release();
+                    let _ = old_svc.engine().idle_release();
                     drop(old_svc);
                 }
                 log_info(
@@ -605,7 +617,7 @@ fn demote_slot_inner(
                 Ok(true)
             } else {
                 let mut inner = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
-                inner.state = if svc.engine().is_gpu_resident() {
+                inner.state = if svc.engine().is_gpu_resident() || svc.engine().is_cpu_resident() {
                     ModelSlotState::CoResidentVram
                 } else if svc.engine().is_demoted() {
                     ModelSlotState::WarmRam
@@ -642,7 +654,7 @@ fn unload_slot_inner(slot: &Arc<ModelSlot>, wait_for_in_flight: bool) -> (bool, 
                 thread::sleep(Duration::from_millis(20));
             }
         }
-        let _ = svc.idle_release();
+        let _ = svc.engine().idle_release();
         drop(svc);
         return (true, 0);
     }
@@ -659,17 +671,20 @@ fn all_slots_cold(slots: &HashMap<String, Arc<ModelSlot>>) -> bool {
 fn release_device_if_all_cold(
     slots: &HashMap<String, Arc<ModelSlot>>,
     daemon_slot: &Mutex<Option<Arc<DaemonRuntime>>>,
-) {
+    aux: Option<&Arc<AuxModelsHost>>,
+) -> bool {
     if !all_slots_cold(slots) {
-        return;
+        return false;
     }
+    let aux_released = aux.is_some_and(|a| a.release_gpu_handles());
     let daemon_opt = daemon_slot
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    if let Some(daemon) = daemon_opt {
-        let _ = daemon.release_device_if_idle();
-    }
+    let dev_released = daemon_opt
+        .and_then(|daemon| daemon.release_device_if_idle().ok())
+        .unwrap_or(false);
+    aux_released || dev_released
 }
 
 pub struct ModelRegistryService {
@@ -688,21 +703,23 @@ pub struct ModelRegistryService {
 
 impl ModelRegistryService {
     pub fn daemon_config_for(cfg: &ServeConfig) -> DaemonRuntimeConfig {
-        let headroom_mib = cfg
+        let explicit_headroom = cfg
             .vram_headroom_mib
-            .or_else(|| cfg.models.iter().find_map(|m| m.vram_headroom_mib))
-            .unwrap_or(DEFAULT_VRAM_HEADROOM_MIB);
+            .or_else(|| cfg.models.iter().find_map(|m| m.vram_headroom_mib));
+        let headroom_mib = explicit_headroom.unwrap_or(DEFAULT_VRAM_HEADROOM_MIB);
         let headroom_bytes = headroom_mib.saturating_mul(1 << 20);
         let max_ram_gib = cfg.models.iter().filter_map(|m| m.max_ram_gib).max();
         DaemonRuntimeConfig {
+            backend: cfg.backend,
             vram_broker: VramBrokerConfig {
                 budget_bytes: None,
                 headroom_bytes,
                 slab_bytes: VRAM_BROKER_SLAB_BYTES,
                 enforce_live_headroom: headroom_bytes > 0,
             },
+            vram_headroom_explicit: explicit_headroom.is_some(),
             host_memory_broker: HostMemoryBrokerConfig::with_max_ram(max_ram_gib.map(|g| g << 30)),
-            spawn_nvml_watcher: headroom_bytes > 0,
+            spawn_nvml_watcher: cfg.backend != BackendMode::Cpu && headroom_bytes > 0,
             ..DaemonRuntimeConfig::default()
         }
     }
@@ -753,14 +770,24 @@ impl ModelRegistryService {
         let lifecycle_mu = Arc::new(Mutex::new(()));
         let idle_stop = Arc::new((Mutex::new(false), Condvar::new()));
 
+        let aux_idle_unload_secs = cfg.idle_unload_secs.unwrap_or_else(|| {
+            entries
+                .iter()
+                .filter(|e| e.idle_unload_secs > 0)
+                .map(|e| e.idle_unload_secs)
+                .min()
+                .unwrap_or(0)
+        });
         let any_idle = entries
             .iter()
-            .any(|e| e.idle_unload_secs > 0 || e.idle_demote_secs > 0);
+            .any(|e| e.idle_unload_secs > 0 || e.idle_demote_secs > 0)
+            || (aux.is_some() && aux_idle_unload_secs > 0);
         let idle_handle = if any_idle {
             let stop_c = Arc::clone(&idle_stop);
             let slots_c = Arc::clone(&slots);
             let lifecycle_c = Arc::clone(&lifecycle_mu);
             let daemon_c = Arc::clone(&daemon_slot);
+            let aux_c = aux.clone();
             Some(thread::spawn(move || {
                 let (lock, cv) = &*stop_c;
                 let mut stop = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -801,7 +828,14 @@ impl ModelRegistryService {
                         }
                     }
 
-                    if (!to_unload.is_empty() || !to_demote.is_empty())
+                    let aux_idle_due = aux_idle_unload_secs > 0
+                        && aux_c.as_ref().is_some_and(|a| {
+                            a.has_gpu_handles()
+                                && a.idle_ms() >= aux_idle_unload_secs.saturating_mul(1000)
+                        })
+                        && all_slots_cold(&slots_c);
+
+                    if (!to_unload.is_empty() || !to_demote.is_empty() || aux_idle_due)
                         && let Ok(_life_guard) = lifecycle_c.try_lock()
                     {
                         let mut any_unloaded = false;
@@ -846,8 +880,15 @@ impl ModelRegistryService {
                                 );
                             }
                         }
-                        if any_unloaded {
-                            release_device_if_all_cold(&slots_c, &daemon_c);
+                        let aux_still_due = aux_idle_unload_secs > 0
+                            && aux_c.as_ref().is_some_and(|a| {
+                                a.has_gpu_handles()
+                                    && a.idle_ms() >= aux_idle_unload_secs.saturating_mul(1000)
+                            })
+                            && all_slots_cold(&slots_c);
+                        if any_unloaded || aux_still_due {
+                            let release_aux = if aux_still_due { aux_c.as_ref() } else { None };
+                            let _ = release_device_if_all_cold(&slots_c, &daemon_c, release_aux);
                         }
                     }
 
@@ -1008,6 +1049,9 @@ impl ModelRegistryService {
         target_id: &str,
         needed_bytes: usize,
     ) {
+        if daemon.is_cpu_only() {
+            return;
+        }
         let Ok(broker) = daemon.vram_broker() else {
             return;
         };
@@ -1253,13 +1297,16 @@ impl ModelRegistryService {
             })?;
 
         let daemon = self.get_or_init_daemon()?;
-        let min_vram_bytes = estimate_model_min_vram_bytes(entry);
-        self.ensure_vram_headroom_locked(&daemon, &entry.id, min_vram_bytes);
+        if !daemon.is_cpu_only() {
+            let min_vram_bytes = estimate_model_min_vram_bytes(entry);
+            self.ensure_vram_headroom_locked(&daemon, &entry.id, min_vram_bytes);
+        }
 
         let mut engine_res =
             CalderaEngine::load_with_daemon(entry.policy.clone(), Arc::clone(&daemon));
         let mut oom_retries = 0usize;
-        while let Err(ref err) = engine_res
+        while !daemon.is_cpu_only()
+            && let Err(ref err) = engine_res
             && is_oom_engine_error(err)
             && oom_retries < self.slots.len()
         {
@@ -1431,16 +1478,20 @@ impl ModelRegistryService {
     }
 
     fn current_vram_used_free_mib(&self) -> (u64, u64) {
-        if let Some(daemon) = self.daemon()
-            && daemon.device().is_context_retained()
-            && let Ok(rt) = daemon.device().runtime()
-        {
-            let _ = rt.bind_current_thread();
-            if let Ok((free, total)) = rt.free_vram() {
-                return (
-                    (total.saturating_sub(free) as u64) / (1 << 20),
-                    (free as u64) / (1 << 20),
-                );
+        if let Some(daemon) = self.daemon() {
+            if daemon.is_cpu_only() {
+                return (0, 0);
+            }
+            if daemon.device().is_context_retained()
+                && let Ok(rt) = daemon.device().runtime()
+            {
+                let _ = rt.bind_current_thread();
+                if let Ok((free, total)) = rt.free_vram() {
+                    return (
+                        (total.saturating_sub(free) as u64) / (1 << 20),
+                        (free as u64) / (1 << 20),
+                    );
+                }
             }
         }
         self.aux
@@ -1450,11 +1501,15 @@ impl ModelRegistryService {
     }
 
     fn current_vram_total_mib(&self) -> u64 {
-        if let Some(daemon) = self.daemon()
-            && daemon.device().is_context_retained()
-            && let Ok(rt) = daemon.device().runtime()
-        {
-            return (rt.info.vram_total as u64) / (1 << 20);
+        if let Some(daemon) = self.daemon() {
+            if daemon.is_cpu_only() {
+                return 0;
+            }
+            if daemon.device().is_context_retained()
+                && let Ok(rt) = daemon.device().runtime()
+            {
+                return (rt.info.vram_total as u64) / (1 << 20);
+            }
         }
         self.aux.as_ref().map(|a| a.vram_total_mib()).unwrap_or(0)
     }
@@ -1487,7 +1542,7 @@ impl Drop for ModelRegistryService {
         for slot in self.slots.values() {
             let _ = unload_slot_inner(slot, true);
         }
-        release_device_if_all_cold(&self.slots, &self.daemon);
+        let _ = release_device_if_all_cold(&self.slots, &self.daemon, self.aux.as_ref());
     }
 }
 
@@ -1663,13 +1718,15 @@ impl InferenceService for ModelRegistryService {
             }
             total_busy = total_busy.saturating_add(busy);
         }
-        if any_released {
-            release_device_if_all_cold(&self.slots, &self.daemon);
-        }
+        let dev_released = if total_busy == 0 {
+            release_device_if_all_cold(&self.slots, &self.daemon, self.aux.as_ref())
+        } else {
+            false
+        };
         let (vram_used_mib, _) = self.current_vram_used_free_mib();
         Ok(IdleReleaseAck {
-            released: any_released,
-            already_released: !any_was_loaded && total_busy == 0,
+            released: any_released || dev_released,
+            already_released: !any_was_loaded && !dev_released && total_busy == 0,
             active_requests: total_busy,
             vram_used_mib,
         })
@@ -1851,7 +1908,7 @@ impl InferenceService for ModelRegistryService {
                 "registry",
                 &format!("unloaded model=\"{}\" on control request", entry.id),
             );
-            release_device_if_all_cold(&self.slots, &self.daemon);
+            let _ = release_device_if_all_cold(&self.slots, &self.daemon, self.aux.as_ref());
         }
         let (used, _) = self.current_vram_used_free_mib();
         Ok(IdleReleaseAck {

@@ -1,6 +1,7 @@
 use caldera_cpu::SharedMoeBell;
 use caldera_cuda::{
     CudaRuntime, EagerDebugTap, GpuBuffer, KernelLibrary, NvrtcGemmBackend, VramBroker,
+    VramBrokerConfig,
 };
 use caldera_formats::{
     Abl4File, Abl4Header, Abl4Layer, BASALT_FILE_HEADER_BYTES, BASALT_MAGIC, BASALT_SECTION_ALIGN,
@@ -2731,17 +2732,17 @@ fn synthetic_mistral5_backend_traits_park_shrink_and_warm_ram_standby() {
 
 #[test]
 fn mistral5_kv_growth_migrates_expert_slab_after_nvml_shrink() {
-    let dir = TempDir::new("m5_kv_slab_migrate");
+    let dir = TempDir::new("m5_kv_self_donor_after_shrink");
     let basalt_path = build_synthetic_mistral5_basalt_with_ctx(&dir.path, 16_384);
     let nvrtc_cache = shared_nvrtc_cache_dir();
     let gpu = GpuCtx::new(Some(&nvrtc_cache));
     let (rt, kernels, gemm) = gpu.refs();
 
-    let slab_bytes = 16usize << 20;
+    let slab_bytes = caldera_models::common::SUPERBLOCK_BYTES;
     let vram_broker = VramBroker::new(
         &rt,
-        caldera_cuda::VramBrokerConfig {
-            budget_bytes: Some(4 * slab_bytes),
+        VramBrokerConfig {
+            budget_bytes: Some(3 * slab_bytes),
             headroom_bytes: 0,
             slab_bytes,
             enforce_live_headroom: false,
@@ -2759,8 +2760,8 @@ fn mistral5_kv_growth_migrates_expert_slab_after_nvml_shrink() {
         gemm,
         &basalt_path,
         Mistral5LoadOptions {
-            expert_cache_slots: Some(6),
-            max_vram_arena_bytes: Some(4 * slab_bytes),
+            expert_cache_slots: Some(8),
+            max_vram_arena_bytes: Some(3 * slab_bytes),
             nvrtc_cache_dir: Some(nvrtc_cache),
             vram_broker: Some(Arc::clone(&vram_broker)),
             shared_bell: Some(Arc::clone(&shared_bell)),
@@ -2771,28 +2772,52 @@ fn mistral5_kv_growth_migrates_expert_slab_after_nvml_shrink() {
     )
     .unwrap();
 
-    assert_eq!(vram_broker.snapshot().total_leased_slabs(), 4);
+    assert_eq!(vram_broker.snapshot().total_leased_slabs(), 3);
+    let probe_prompt: Vec<u32> = (0..16).map(|i| ((i * 5 + 1) % 64) as u32).collect();
+    let baseline = ModelBackend::prefill_chunk(&mut model, 0, &probe_prompt, &[]).unwrap();
+    let baseline_logits = baseline.logits_f32.clone().unwrap();
+    ModelBackend::reset_seq(&mut model, 0).unwrap();
+
     let shrunk = VramShrinkable::shrink_vram_bytes(&mut model, slab_bytes).unwrap();
     assert_eq!(shrunk, slab_bytes);
-    let _pin_free = vram_broker.borrow_transient(1).unwrap();
+    vram_broker.release_all_free_slabs().unwrap();
+    assert_eq!(vram_broker.snapshot().total_leased_slabs(), 2);
+    assert_eq!(vram_broker.snapshot().free_physical_slabs, 0);
+
+    let blocker = vram_broker.borrow_transient(1).unwrap();
     let snap_before = vram_broker.snapshot();
-    assert_eq!(snap_before.total_leased_slabs(), 3);
+    assert_eq!(snap_before.total_physical_slabs, vram_broker.max_slabs());
     assert_eq!(snap_before.free_physical_slabs, 0);
-    assert_eq!(snap_before.total_physical_slabs, 4);
 
-    let chunk: Vec<u32> = (0..512u32).map(|i| (i * 7 + 3) % 64).collect();
     for slot in 0..2 {
-        for _ in 0..16 {
-            let out = ModelBackend::prefill_chunk(&mut model, slot, &chunk, &[]).unwrap();
-            assert!(out.argmax_token < model.mistral5_config().vocab_size as u32);
+        for ch in 0..16usize {
+            let chunk: Vec<u32> = (0..512)
+                .map(|i| ((slot * 37 + ch * 19 + i * 7 + 1) % 64) as u32)
+                .collect();
+            let step = ModelBackend::prefill_chunk(&mut model, slot, &chunk, &[]).unwrap();
+            assert!(step.argmax_token < model.mistral5_config().vocab_size as u32);
         }
+        assert_eq!(ModelBackend::seq_len(&model, slot), 8192);
     }
-    let dec = ModelBackend::decode_one(&mut model, 0, 11, true).unwrap();
-    assert!(dec.argmax_token < model.mistral5_config().vocab_size as u32);
-    assert_eq!(vram_broker.snapshot().total_leased_slabs(), 3);
-    assert_eq!(vram_broker.snapshot().total_physical_slabs, 4);
 
-    drop(_pin_free);
+    let snap_after = vram_broker.snapshot();
+    assert_eq!(snap_after.total_leased_slabs(), 2);
+    assert_eq!(
+        snap_after.total_physical_slabs,
+        snap_before.total_physical_slabs
+    );
+
+    ModelBackend::reset_seq(&mut model, 0).unwrap();
+    ModelBackend::reset_seq(&mut model, 1).unwrap();
+    let after_shrink = ModelBackend::prefill_chunk(&mut model, 0, &probe_prompt, &[]).unwrap();
+    assert_eq!(after_shrink.argmax_token, baseline.argmax_token);
+    assert_logits_parity(
+        &baseline_logits,
+        after_shrink.logits_f32.as_ref().unwrap(),
+        "kv_self_donor_prefill",
+    );
+
+    drop(blocker);
     drop(model);
     assert_eq!(vram_broker.snapshot().total_leased_slabs(), 0);
 }

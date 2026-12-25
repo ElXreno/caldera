@@ -207,6 +207,12 @@ impl PagedKvAllocator {
         Ok(())
     }
 
+    pub fn has_free_page(&self) -> bool {
+        self.superblocks
+            .values()
+            .any(|state| !state.free_subpages.is_empty())
+    }
+
     pub fn alloc_page(
         &mut self,
         arena: &mut TwoSidedSuperblockArena,

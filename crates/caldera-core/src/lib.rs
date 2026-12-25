@@ -13,8 +13,9 @@ use thiserror::Error;
 pub use caldera_hal::{LogLevel, log_debug, log_info, log_warn, set_log_level};
 pub use caldera_models::{CapturedTrace, ModelTopology};
 pub use daemon::{
-    AUX_PROMOTION_WAIT, DaemonRuntime, DaemonRuntimeConfig, DaemonRuntimeSnapshot, GpuQuantumLease,
-    GpuScheduler, GpuSchedulerSnapshot, SchedulerClass, SleepGate, default_nvrtc_cache_dir,
+    AUX_PROMOTION_WAIT, BackendMode, DaemonRuntime, DaemonRuntimeConfig, DaemonRuntimeSnapshot,
+    GpuQuantumLease, GpuScheduler, GpuSchedulerSnapshot, SchedulerClass, SleepGate,
+    default_nvrtc_cache_dir,
 };
 pub use engine::{
     Abl4State, BackendRuntimeView, BackendSlotHost, BatchCoordinator, CalderaEngine,
@@ -74,6 +75,26 @@ pub fn is_basalt_path(path: &Path) -> bool {
     false
 }
 
+pub fn is_gguf_path(path: &Path) -> bool {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+    {
+        return true;
+    }
+    if path.is_file()
+        && let Ok(mut f) = std::fs::File::open(path)
+    {
+        use std::io::Read;
+        let mut magic = [0u8; 4];
+        if f.read_exact(&mut magic).is_ok() && &magic == b"GGUF" {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolicyConfig {
     pub model_path: PathBuf,
@@ -89,7 +110,11 @@ pub struct PolicyConfig {
     pub max_ram_gib: Option<u64>,
     pub vram_headroom_mib: usize,
     #[serde(default)]
+    pub vram_headroom_explicit: bool,
+    #[serde(default)]
     pub idle_unload_secs: u64,
+    #[serde(default)]
+    pub backend: BackendMode,
 }
 
 impl PolicyConfig {
@@ -143,7 +168,9 @@ impl PolicyConfig {
             park_dir: None,
             max_ram_gib: None,
             vram_headroom_mib: 1331,
+            vram_headroom_explicit: false,
             idle_unload_secs: 0,
+            backend: BackendMode::Auto,
         }
     }
 }

@@ -623,7 +623,7 @@ fn parity_swiglu_f32_and_bf16() {
 fn parity_nvrtc_gemm_f32_f16_bf16_fp8() {
     let rt = CudaRuntime::new(0).expect("live GPU required");
     let backend = NvrtcGemmBackend::new(&rt, None).unwrap();
-    assert_eq!(backend.name(), "nvrtc-sm120");
+    assert!(matches!(backend.name(), "nvrtc-sm120" | "nvrtc-sm89"));
     let mut rng = 0x5555_6666_7777_8888u64;
 
     let (m, n, k) = (64usize, 128usize, 96usize);
@@ -1786,7 +1786,7 @@ fn parity_nvrtc_gemm_backend() {
         return;
     }
     let backend = NvrtcGemmBackend::new(&rt, None).unwrap();
-    assert_eq!(backend.name(), "nvrtc-sm120");
+    assert!(matches!(backend.name(), "nvrtc-sm120" | "nvrtc-sm89"));
     for (name, regs, local, smem) in backend.kernel_resource_stats() {
         println!("nvrtc_gemm {name}: regs={regs} local={local}B smem={smem}B");
         assert_eq!(local, 0, "nvrtc_gemm {name} spilled {local}B local memory");

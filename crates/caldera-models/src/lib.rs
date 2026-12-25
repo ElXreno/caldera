@@ -2,6 +2,8 @@
 
 pub mod backend;
 pub mod common;
+pub mod cpu_aux;
+pub mod cpu_backend;
 pub mod dense_gqa;
 pub mod embedder;
 pub mod mistral5;
@@ -27,6 +29,8 @@ pub use backend::{
     VisionBackend, VramShrinkable, WarmRamStandby, compute_argmax_and_pmax,
     find_delimited_media_spans, find_media_spans,
 };
+pub use cpu_aux::{CpuEmbedderModel, CpuRerankerModel};
+pub use cpu_backend::{CpuDenseGqaBackend, dequantize_row_to_f32, dot_row_f32};
 pub use dense_gqa::{DenseGqaModel, DenseGqaScratch};
 pub use embedder::{
     AuxQwen3Config, CpuEmbedderRef, EmbedBatchResult, EmbedderModel, GgufBpeTokenizer,

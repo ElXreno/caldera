@@ -1,4 +1,4 @@
-use crate::{FormatError, HfModelConfig, HfModelFamily, TensorDesc};
+use crate::{FormatError, HfModelConfig, HfModelFamily, TensorDesc, WeightFormat};
 use caldera_hal::DType;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -306,41 +306,32 @@ pub fn parse_ggml_dtype(raw: u32) -> Result<DType, FormatError> {
     }
 }
 
-pub fn parse_ggml_weight_format(raw: u32) -> Result<crate::WeightFormat, FormatError> {
-    crate::WeightFormat::from_ggml_type_id(raw)
+pub fn parse_ggml_weight_format(raw: u32) -> Result<WeightFormat, FormatError> {
+    WeightFormat::from_ggml_type_id(raw)
 }
 
-fn ggml_tensor_byte_len(dtype: DType, dims: &[usize]) -> Result<u64, FormatError> {
-    if dims.is_empty() {
-        return Err(FormatError::Invalid("tensor has 0 dimensions".into()));
+pub fn ggml_weight_format_byte_len(wf: WeightFormat, dims: &[usize]) -> Result<u64, FormatError> {
+    wf.checked_tensor_bytes(dims)
+}
+
+fn parse_gguf_tensor_format(raw: u32) -> Result<(WeightFormat, DType), FormatError> {
+    match raw {
+        0 => Ok((WeightFormat::F32, DType::F32)),
+        1 => Ok((WeightFormat::F16, DType::F16)),
+        8 => Ok((WeightFormat::Q8_0, DType::Q8_0)),
+        12 => Ok((WeightFormat::Q4K, DType::Q8_0)),
+        13 => Ok((WeightFormat::Q5K, DType::Q8_0)),
+        14 => Ok((WeightFormat::Q6K, DType::Q8_0)),
+        20 => Ok((WeightFormat::Iq4Nl, DType::Q8_0)),
+        30 => Ok((WeightFormat::Bf16, DType::Bf16)),
+        39 => Ok((WeightFormat::MxFp4, DType::MxFp4)),
+        40 => Ok((WeightFormat::NvFp4, DType::NvFp4)),
+        46 => Ok((WeightFormat::MxFp8, DType::MxFp8)),
+        other => Err(FormatError::UnsupportedDType(format!(
+            "GGML {} (type_id={other}) is not supported",
+            ggml_type_name(other)
+        ))),
     }
-    let ne0 = dims[0] as u64;
-    let mut outer = 1u64;
-    for &d in &dims[1..] {
-        outer = outer
-            .checked_mul(d as u64)
-            .ok_or_else(|| FormatError::Invalid("tensor shape overflow".into()))?;
-    }
-    let (block_elems, block_bytes): (u64, u64) = match dtype {
-        DType::F32 => (1, 4),
-        DType::F16 | DType::Bf16 => (1, 2),
-        DType::Q8_0 => (32, 34),
-        DType::MxFp4 => (32, 17),
-        DType::MxFp8 => (128, 132),
-        DType::Fp8E4m3 => (1, 1),
-        DType::NvFp4 => (16, 9),
-    };
-    if !ne0.is_multiple_of(block_elems) {
-        return Err(FormatError::Invalid(format!(
-            "innermost dim {ne0} is not a multiple of block size {block_elems} for {dtype:?}"
-        )));
-    }
-    let row_bytes = (ne0 / block_elems)
-        .checked_mul(block_bytes)
-        .ok_or_else(|| FormatError::Invalid("tensor row byte length overflow".into()))?;
-    row_bytes
-        .checked_mul(outer)
-        .ok_or_else(|| FormatError::Invalid("tensor byte length overflow".into()))
 }
 
 fn read_u8<R: Read>(r: &mut R) -> Result<u8, FormatError> {
@@ -507,8 +498,41 @@ struct RawGgufTensor {
     name: String,
     shape: Vec<usize>,
     dtype: DType,
+    weight_format: WeightFormat,
+    ggml_type: u32,
     rel_offset: u64,
     byte_len: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GgufTensorMeta {
+    pub name: String,
+    pub dtype: DType,
+    pub weight_format: WeightFormat,
+    pub ggml_type: u32,
+    pub shape: Vec<usize>,
+    pub file_offset: u64,
+    pub byte_len: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GgufTokenizerMeta {
+    pub model: String,
+    pub pre: Option<String>,
+    pub tokens: Vec<String>,
+    pub scores: Vec<f32>,
+    pub token_type: Vec<i32>,
+    pub merges: Vec<String>,
+    pub bos_token_id: Option<u32>,
+    pub eos_token_id: Option<u32>,
+    pub unk_token_id: Option<u32>,
+    pub pad_token_id: Option<u32>,
+    pub add_bos_token: Option<bool>,
+    pub add_eos_token: Option<bool>,
+    pub add_space_prefix: Option<bool>,
+    pub chat_template: Option<String>,
+    pub architecture: Option<String>,
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -519,6 +543,7 @@ pub struct GgufFile {
     pub data_offset: u64,
     pub metadata: BTreeMap<String, GgufValue>,
     pub tensors: BTreeMap<String, TensorDesc>,
+    pub tensor_meta: BTreeMap<String, GgufTensorMeta>,
     pub tensor_order: Vec<String>,
 }
 
@@ -605,13 +630,15 @@ impl GgufFile {
                 shape.push(d_usize);
             }
             let raw_type = read_u32(r)?;
-            let dtype = parse_ggml_dtype(raw_type)?;
+            let (weight_format, dtype) = parse_gguf_tensor_format(raw_type)?;
             let rel_offset = read_u64(r)?;
-            let byte_len = ggml_tensor_byte_len(dtype, &shape)?;
+            let byte_len = ggml_weight_format_byte_len(weight_format, &shape)?;
             raw_tensors.push(RawGgufTensor {
                 name,
                 shape,
                 dtype,
+                weight_format,
+                ggml_type: raw_type,
                 rel_offset,
                 byte_len,
             });
@@ -626,6 +653,7 @@ impl GgufFile {
         }
 
         let mut tensors = BTreeMap::new();
+        let mut tensor_meta = BTreeMap::new();
         let mut tensor_order = Vec::with_capacity(raw_tensors.len());
         for t in raw_tensors {
             let file_offset = data_offset
@@ -646,7 +674,7 @@ impl GgufFile {
                     TensorDesc {
                         name: t.name.clone(),
                         dtype: t.dtype,
-                        shape: t.shape,
+                        shape: t.shape.clone(),
                         file_offset,
                         byte_len: t.byte_len,
                     },
@@ -658,6 +686,18 @@ impl GgufFile {
                     t.name
                 )));
             }
+            tensor_meta.insert(
+                t.name.clone(),
+                GgufTensorMeta {
+                    name: t.name.clone(),
+                    dtype: t.dtype,
+                    weight_format: t.weight_format,
+                    ggml_type: t.ggml_type,
+                    shape: t.shape,
+                    file_offset,
+                    byte_len: t.byte_len,
+                },
+            );
             tensor_order.push(t.name);
         }
 
@@ -668,6 +708,7 @@ impl GgufFile {
             data_offset,
             metadata,
             tensors,
+            tensor_meta,
             tensor_order,
         })
     }
@@ -708,6 +749,14 @@ impl GgufFile {
         self.tensors.get(name)
     }
 
+    pub fn tensor_meta(&self, name: &str) -> Option<&GgufTensorMeta> {
+        self.tensor_meta.get(name)
+    }
+
+    pub fn tensor_weight_format(&self, name: &str) -> Option<WeightFormat> {
+        self.tensor_meta.get(name).map(|m| m.weight_format)
+    }
+
     pub fn total_tensor_bytes(&self) -> u64 {
         self.tensors.values().map(|t| t.byte_len).sum()
     }
@@ -717,15 +766,116 @@ impl GgufFile {
             .path
             .as_ref()
             .ok_or_else(|| FormatError::Invalid("GGUF was not opened from a file path".into()))?;
-        let desc = self
-            .tensors
+        let meta = self
+            .tensor_meta
             .get(name)
             .ok_or_else(|| FormatError::Invalid(format!("tensor not found: {name}")))?;
+        let expected_len = ggml_weight_format_byte_len(meta.weight_format, &meta.shape)?;
+        if expected_len != meta.byte_len {
+            return Err(FormatError::Invalid(format!(
+                "GGUF tensor {name} byte_len {} does not match format {:?} expectation {expected_len}",
+                meta.byte_len, meta.weight_format
+            )));
+        }
+        let alloc_len = usize::try_from(expected_len)
+            .map_err(|_| FormatError::Invalid(format!("tensor {name} byte_len overflows usize")))?;
         let mut f = File::open(path)?;
-        f.seek(SeekFrom::Start(desc.file_offset))?;
-        let mut out = vec![0u8; desc.byte_len as usize];
+        f.seek(SeekFrom::Start(meta.file_offset))?;
+        let mut out = vec![0u8; alloc_len];
         f.read_exact(&mut out)?;
         Ok(out)
+    }
+
+    pub fn extract_tokenizer_meta(&self) -> Result<GgufTokenizerMeta, FormatError> {
+        let tokens_arr = self
+            .meta("tokenizer.ggml.tokens")
+            .and_then(GgufValue::as_array)
+            .ok_or_else(|| FormatError::Invalid("missing tokenizer.ggml.tokens in GGUF".into()))?;
+        if tokens_arr.values.is_empty() {
+            return Err(FormatError::Invalid(
+                "tokenizer.ggml.tokens is empty in GGUF".into(),
+            ));
+        }
+        let mut tokens = Vec::with_capacity(tokens_arr.values.len());
+        for v in &tokens_arr.values {
+            let s = v.as_str().ok_or_else(|| {
+                FormatError::Invalid("non-string entry in tokenizer.ggml.tokens".into())
+            })?;
+            tokens.push(s.to_string());
+        }
+
+        let mut scores = Vec::new();
+        if let Some(arr) = self
+            .meta("tokenizer.ggml.scores")
+            .and_then(GgufValue::as_array)
+        {
+            scores.reserve(arr.values.len());
+            for v in &arr.values {
+                let f = v.as_f64().ok_or_else(|| {
+                    FormatError::Invalid("non-float entry in tokenizer.ggml.scores".into())
+                })?;
+                scores.push(f as f32);
+            }
+        }
+
+        let mut token_type = Vec::new();
+        if let Some(arr) = self
+            .meta("tokenizer.ggml.token_type")
+            .and_then(GgufValue::as_array)
+        {
+            token_type.reserve(arr.values.len());
+            for v in &arr.values {
+                let t = v
+                    .as_i32()
+                    .or_else(|| v.as_u32().map(|u| u as i32))
+                    .ok_or_else(|| {
+                        FormatError::Invalid(
+                            "non-integer entry in tokenizer.ggml.token_type".into(),
+                        )
+                    })?;
+                token_type.push(t);
+            }
+        }
+
+        let mut merges = Vec::new();
+        if let Some(arr) = self
+            .meta("tokenizer.ggml.merges")
+            .and_then(GgufValue::as_array)
+        {
+            merges.reserve(arr.values.len());
+            for v in &arr.values {
+                let s = v.as_str().ok_or_else(|| {
+                    FormatError::Invalid("non-string entry in tokenizer.ggml.merges".into())
+                })?;
+                merges.push(s.to_string());
+            }
+        }
+
+        let model = self
+            .meta_str("tokenizer.ggml.model")
+            .unwrap_or("")
+            .to_string();
+
+        Ok(GgufTokenizerMeta {
+            model,
+            pre: self.meta_str("tokenizer.ggml.pre").map(ToOwned::to_owned),
+            tokens,
+            scores,
+            token_type,
+            merges,
+            bos_token_id: self.meta_u32("tokenizer.ggml.bos_token_id"),
+            eos_token_id: self.meta_u32("tokenizer.ggml.eos_token_id"),
+            unk_token_id: self.meta_u32("tokenizer.ggml.unknown_token_id"),
+            pad_token_id: self.meta_u32("tokenizer.ggml.padding_token_id"),
+            add_bos_token: self.meta_bool("tokenizer.ggml.add_bos_token"),
+            add_eos_token: self.meta_bool("tokenizer.ggml.add_eos_token"),
+            add_space_prefix: self.meta_bool("tokenizer.ggml.add_space_prefix"),
+            chat_template: self
+                .meta_str("tokenizer.chat_template")
+                .map(ToOwned::to_owned),
+            architecture: self.architecture().map(ToOwned::to_owned),
+            name: self.meta_str("general.name").map(ToOwned::to_owned),
+        })
     }
 
     pub fn to_hf_config(&self) -> Result<HfModelConfig, FormatError> {
@@ -795,6 +945,19 @@ impl GgufFile {
         let num_experts_per_tok = opt_usize("expert_used_count").unwrap_or(0);
         let tie_word_embeddings = !self.tensors.contains_key("output.weight");
 
+        let has_blk0 = self.tensors.contains_key("blk.0.attn_q.weight");
+        let attention_bias = if has_blk0 {
+            self.tensors.contains_key("blk.0.attn_q.bias")
+        } else {
+            matches!(family, HfModelFamily::Qwen2)
+        };
+        let qk_norm = if has_blk0 {
+            self.tensors.contains_key("blk.0.attn_q_norm.weight")
+                && self.tensors.contains_key("blk.0.attn_k_norm.weight")
+        } else {
+            matches!(family, HfModelFamily::Qwen3)
+        };
+
         Ok(HfModelConfig {
             model_family: family,
             model_type: arch.to_string(),
@@ -814,8 +977,8 @@ impl GgufFile {
             num_local_experts,
             num_experts_per_tok,
             sliding_window: opt_usize("attention.sliding_window"),
-            attention_bias: matches!(family, HfModelFamily::Qwen2),
-            qk_norm: matches!(family, HfModelFamily::Qwen3),
+            attention_bias,
+            qk_norm,
         })
     }
 }
@@ -985,10 +1148,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_k_quants_and_iq_quants() {
-        for bad_id in [
-            2u32, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 29,
-        ] {
+    fn rejects_unsupported_quants() {
+        for bad_id in [2u32, 10, 11, 15, 16, 17, 18, 19, 21, 22, 23, 29] {
             let mut buf = Vec::new();
             buf.extend_from_slice(b"GGUF");
             buf.extend_from_slice(&3u32.to_le_bytes());
@@ -1002,6 +1163,239 @@ mod tests {
                 "expected UnsupportedDType for ggml type {bad_id}, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn parses_k_quants_and_iq4_nl_with_exact_byte_lengths() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&4u64.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+
+        let q4k_len = ggml_weight_format_byte_len(WeightFormat::Q4K, &[256, 3]).unwrap();
+        let q5k_len = ggml_weight_format_byte_len(WeightFormat::Q5K, &[512, 2]).unwrap();
+        let q6k_len = ggml_weight_format_byte_len(WeightFormat::Q6K, &[256, 4]).unwrap();
+        let iq4_len = ggml_weight_format_byte_len(WeightFormat::Iq4Nl, &[64, 5]).unwrap();
+        assert_eq!(q4k_len, 144 * 3);
+        assert_eq!(q5k_len, 176 * 4);
+        assert_eq!(q6k_len, 210 * 4);
+        assert_eq!(iq4_len, 18 * 10);
+
+        let off0 = 0u64;
+        let off1 = align_up(off0 + q4k_len, 32).unwrap();
+        let off2 = align_up(off1 + q5k_len, 32).unwrap();
+        let off3 = align_up(off2 + q6k_len, 32).unwrap();
+        let total_data = align_up(off3 + iq4_len, 32).unwrap();
+
+        push_tensor_info(&mut buf, "w_q4k", &[256, 3], 12, off0);
+        push_tensor_info(&mut buf, "w_q5k", &[512, 2], 13, off1);
+        push_tensor_info(&mut buf, "w_q6k", &[256, 4], 14, off2);
+        push_tensor_info(&mut buf, "w_iq4", &[64, 5], 20, off3);
+
+        let pad = (32 - (buf.len() % 32)) % 32;
+        buf.resize(buf.len() + pad, 0);
+        let data_start = buf.len();
+        buf.resize(data_start + total_data as usize, 0);
+
+        for (off, len, seed) in [
+            (off0, q4k_len, 0x11u8),
+            (off1, q5k_len, 0x22u8),
+            (off2, q6k_len, 0x33u8),
+            (off3, iq4_len, 0x44u8),
+        ] {
+            for i in 0..(len as usize) {
+                buf[data_start + off as usize + i] = seed.wrapping_add((i % 251) as u8);
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "caldera_gguf_kquant_test_{}.gguf",
+            std::process::id()
+        ));
+        std::fs::write(&path, &buf).unwrap();
+        let gguf = GgufFile::open(&path).unwrap();
+
+        assert_eq!(gguf.tensor_weight_format("w_q4k"), Some(WeightFormat::Q4K));
+        assert_eq!(gguf.tensor_weight_format("w_q5k"), Some(WeightFormat::Q5K));
+        assert_eq!(gguf.tensor_weight_format("w_q6k"), Some(WeightFormat::Q6K));
+        assert_eq!(
+            gguf.tensor_weight_format("w_iq4"),
+            Some(WeightFormat::Iq4Nl)
+        );
+        assert_eq!(gguf.tensor_meta("w_q4k").unwrap().ggml_type, 12);
+        assert_eq!(gguf.tensor_meta("w_q5k").unwrap().ggml_type, 13);
+        assert_eq!(gguf.tensor_meta("w_q6k").unwrap().ggml_type, 14);
+        assert_eq!(gguf.tensor_meta("w_iq4").unwrap().ggml_type, 20);
+        assert_eq!(gguf.tensor("w_q4k").unwrap().byte_len, q4k_len);
+        assert_eq!(gguf.tensor("w_q5k").unwrap().byte_len, q5k_len);
+        assert_eq!(gguf.tensor("w_q6k").unwrap().byte_len, q6k_len);
+        assert_eq!(gguf.tensor("w_iq4").unwrap().byte_len, iq4_len);
+
+        let b_q4 = gguf.read_tensor_bytes("w_q4k").unwrap();
+        let b_q5 = gguf.read_tensor_bytes("w_q5k").unwrap();
+        let b_q6 = gguf.read_tensor_bytes("w_q6k").unwrap();
+        let b_iq = gguf.read_tensor_bytes("w_iq4").unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(b_q4.len(), q4k_len as usize);
+        assert_eq!(b_q4[0], 0x11);
+        assert_eq!(b_q5.len(), q5k_len as usize);
+        assert_eq!(b_q5[0], 0x22);
+        assert_eq!(b_q6.len(), q6k_len as usize);
+        assert_eq!(b_q6[0], 0x33);
+        assert_eq!(b_iq.len(), iq4_len as usize);
+        assert_eq!(b_iq[0], 0x44);
+    }
+
+    #[test]
+    fn extract_tokenizer_meta_reads_all_fields() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&11u64.to_le_bytes());
+
+        let push_s = |out: &mut Vec<u8>, k: &str, v: &str| {
+            let mut p = Vec::new();
+            push_str(&mut p, v);
+            push_kv_raw(out, k, GgufValueType::String, &p);
+        };
+        push_s(&mut buf, "general.architecture", "qwen3");
+        push_s(&mut buf, "general.name", "qwen3-test");
+        push_s(&mut buf, "tokenizer.ggml.model", "gpt2");
+        push_s(
+            &mut buf,
+            "tokenizer.chat_template",
+            "{{ messages[0].content }}",
+        );
+        push_kv_raw(
+            &mut buf,
+            "tokenizer.ggml.bos_token_id",
+            GgufValueType::U32,
+            &0u32.to_le_bytes(),
+        );
+        push_kv_raw(
+            &mut buf,
+            "tokenizer.ggml.eos_token_id",
+            GgufValueType::U32,
+            &1u32.to_le_bytes(),
+        );
+        push_kv_raw(
+            &mut buf,
+            "tokenizer.ggml.add_bos_token",
+            GgufValueType::Bool,
+            &[0u8],
+        );
+
+        let mut tok_arr = Vec::new();
+        tok_arr.extend_from_slice(&(GgufValueType::String as u32).to_le_bytes());
+        tok_arr.extend_from_slice(&3u64.to_le_bytes());
+        push_str(&mut tok_arr, "<|im_start|>");
+        push_str(&mut tok_arr, "<|im_end|>");
+        push_str(&mut tok_arr, "hi");
+        push_kv_raw(
+            &mut buf,
+            "tokenizer.ggml.tokens",
+            GgufValueType::Array,
+            &tok_arr,
+        );
+
+        let mut score_arr = Vec::new();
+        score_arr.extend_from_slice(&(GgufValueType::F32 as u32).to_le_bytes());
+        score_arr.extend_from_slice(&3u64.to_le_bytes());
+        for s in [-1.0f32, -2.0, -0.5] {
+            score_arr.extend_from_slice(&s.to_le_bytes());
+        }
+        push_kv_raw(
+            &mut buf,
+            "tokenizer.ggml.scores",
+            GgufValueType::Array,
+            &score_arr,
+        );
+
+        let mut type_arr = Vec::new();
+        type_arr.extend_from_slice(&(GgufValueType::I32 as u32).to_le_bytes());
+        type_arr.extend_from_slice(&3u64.to_le_bytes());
+        for t in [3i32, 3, 1] {
+            type_arr.extend_from_slice(&t.to_le_bytes());
+        }
+        push_kv_raw(
+            &mut buf,
+            "tokenizer.ggml.token_type",
+            GgufValueType::Array,
+            &type_arr,
+        );
+
+        let mut merge_arr = Vec::new();
+        merge_arr.extend_from_slice(&(GgufValueType::String as u32).to_le_bytes());
+        merge_arr.extend_from_slice(&1u64.to_le_bytes());
+        push_str(&mut merge_arr, "h i");
+        push_kv_raw(
+            &mut buf,
+            "tokenizer.ggml.merges",
+            GgufValueType::Array,
+            &merge_arr,
+        );
+
+        let gguf = GgufFile::read_from(&mut Cursor::new(&buf)).unwrap();
+        let meta = gguf.extract_tokenizer_meta().unwrap();
+        assert_eq!(meta.model, "gpt2");
+        assert_eq!(meta.architecture.as_deref(), Some("qwen3"));
+        assert_eq!(meta.name.as_deref(), Some("qwen3-test"));
+        assert_eq!(meta.tokens, vec!["<|im_start|>", "<|im_end|>", "hi"]);
+        assert_eq!(meta.scores, vec![-1.0, -2.0, -0.5]);
+        assert_eq!(meta.token_type, vec![3, 3, 1]);
+        assert_eq!(meta.merges, vec!["h i"]);
+        assert_eq!(meta.bos_token_id, Some(0));
+        assert_eq!(meta.eos_token_id, Some(1));
+        assert_eq!(meta.add_bos_token, Some(false));
+        assert_eq!(
+            meta.chat_template.as_deref(),
+            Some("{{ messages[0].content }}")
+        );
+    }
+
+    #[test]
+    fn malformed_kquant_and_overflow_gguf_cases_fail_cleanly() {
+        for (ggml_id, bad_dim) in [(12u32, 128u64), (13, 64), (14, 255), (20, 16)] {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"GGUF");
+            buf.extend_from_slice(&3u32.to_le_bytes());
+            buf.extend_from_slice(&1u64.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            push_tensor_info(&mut buf, "misaligned_k", &[bad_dim, 2], ggml_id, 0);
+            buf.resize(buf.len() + 4096, 0);
+            assert!(GgufFile::read_from(&mut Cursor::new(&buf)).is_err());
+        }
+
+        let mut ovf = Vec::new();
+        ovf.extend_from_slice(b"GGUF");
+        ovf.extend_from_slice(&3u32.to_le_bytes());
+        ovf.extend_from_slice(&1u64.to_le_bytes());
+        ovf.extend_from_slice(&0u64.to_le_bytes());
+        push_tensor_info(&mut ovf, "ovf_dim", &[256, u64::MAX / 2], 14, 0);
+        ovf.resize(ovf.len() + 4096, 0);
+        assert!(GgufFile::read_from(&mut Cursor::new(&ovf)).is_err());
+
+        let mut rel_ovf = Vec::new();
+        rel_ovf.extend_from_slice(b"GGUF");
+        rel_ovf.extend_from_slice(&3u32.to_le_bytes());
+        rel_ovf.extend_from_slice(&1u64.to_le_bytes());
+        rel_ovf.extend_from_slice(&0u64.to_le_bytes());
+        push_tensor_info(&mut rel_ovf, "ovf_rel", &[256, 1], 12, u64::MAX - 8);
+        rel_ovf.resize(rel_ovf.len() + 4096, 0);
+        assert!(GgufFile::read_from(&mut Cursor::new(&rel_ovf)).is_err());
+
+        let mut trunc = Vec::new();
+        trunc.extend_from_slice(b"GGUF");
+        trunc.extend_from_slice(&3u32.to_le_bytes());
+        trunc.extend_from_slice(&1u64.to_le_bytes());
+        trunc.extend_from_slice(&0u64.to_le_bytes());
+        push_tensor_info(&mut trunc, "trunc_q6k", &[256, 1], 14, 0);
+        let pad = (32 - (trunc.len() % 32)) % 32;
+        trunc.resize(trunc.len() + pad + 209, 0);
+        assert!(GgufFile::read_from(&mut Cursor::new(&trunc)).is_err());
     }
 
     #[test]

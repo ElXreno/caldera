@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod dialect;
+pub mod gguf_tok;
 pub mod glimmer;
 pub mod grammar;
 pub mod hf;
@@ -14,6 +15,7 @@ pub mod vision;
 pub use dialect::{
     ChatDialect, ChatMessage, ChatRenderRequest, ChatRole, DialectTags, ToolCall, ToolDefinition,
 };
+pub use gguf_tok::{GgufChatCodec, LLAMA3_BPE_PATTERN, QWEN2_BPE_PATTERN};
 pub use glimmer::{
     BARE_HEADER_MAX, GLIMMER_BOS, GLIMMER_CALLS_CLOSE, GLIMMER_CALLS_OPEN, GLIMMER_END_TEXT,
     GLIMMER_EOM, GLIMMER_EOT, GLIMMER_IMAGE_END, GLIMMER_IMAGE_PAD, GLIMMER_IMAGE_START,

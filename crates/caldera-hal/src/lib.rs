@@ -77,7 +77,15 @@ pub struct CpuTopology {
     pub has_avx2: bool,
     pub has_fma: bool,
     pub has_avx512f: bool,
+    #[serde(default)]
+    pub has_avx512bw: bool,
+    #[serde(default)]
+    pub has_avx512vl: bool,
+    #[serde(default)]
+    pub has_avx512vnni: bool,
     pub has_avx512bf16: bool,
+    #[serde(default)]
+    pub has_mwaitx: bool,
     pub umwait_max_time: Option<u32>,
     pub umwait_c02_enabled: bool,
 }
@@ -483,19 +491,38 @@ impl HardwareCaps {
                 .map(|s| s.trim() == "1")
                 .unwrap_or(false);
 
-        let (has_avx2, has_fma, has_avx512f, has_avx512bf16) = {
+        let (
+            has_avx2,
+            has_fma,
+            has_avx512f,
+            has_avx512bw,
+            has_avx512vl,
+            has_avx512vnni,
+            has_avx512bf16,
+            has_mwaitx,
+        ) = {
             #[cfg(target_arch = "x86_64")]
             {
+                let max_ext = std::arch::x86_64::__cpuid(0x8000_0000).eax;
+                let mwaitx = if max_ext >= 0x8000_0001 {
+                    (std::arch::x86_64::__cpuid(0x8000_0001).ecx & (1 << 29)) != 0
+                } else {
+                    false
+                };
                 (
                     std::arch::is_x86_feature_detected!("avx2"),
                     std::arch::is_x86_feature_detected!("fma"),
                     std::arch::is_x86_feature_detected!("avx512f"),
+                    std::arch::is_x86_feature_detected!("avx512bw"),
+                    std::arch::is_x86_feature_detected!("avx512vl"),
+                    std::arch::is_x86_feature_detected!("avx512vnni"),
                     std::arch::is_x86_feature_detected!("avx512bf16"),
+                    mwaitx,
                 )
             }
             #[cfg(not(target_arch = "x86_64"))]
             {
-                (false, false, false, false)
+                (false, false, false, false, false, false, false, false)
             }
         };
 
@@ -507,7 +534,11 @@ impl HardwareCaps {
                 has_avx2,
                 has_fma,
                 has_avx512f,
+                has_avx512bw,
+                has_avx512vl,
+                has_avx512vnni,
                 has_avx512bf16,
+                has_mwaitx,
                 umwait_max_time,
                 umwait_c02_enabled,
             },
@@ -1419,6 +1450,25 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_millis(50));
         assert!(caps.cpu.total_logical >= 1);
         assert!(caps.mem.mem_total_bytes > 0);
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(
+                caps.cpu.has_avx512bw,
+                std::arch::is_x86_feature_detected!("avx512bw")
+            );
+            assert_eq!(
+                caps.cpu.has_avx512vl,
+                std::arch::is_x86_feature_detected!("avx512vl")
+            );
+            assert_eq!(
+                caps.cpu.has_avx512vnni,
+                std::arch::is_x86_feature_detected!("avx512vnni")
+            );
+            let max_ext = std::arch::x86_64::__cpuid(0x8000_0000).eax;
+            let expected_mwaitx = max_ext >= 0x8000_0001
+                && (std::arch::x86_64::__cpuid(0x8000_0001).ecx & (1 << 29)) != 0;
+            assert_eq!(caps.cpu.has_mwaitx, expected_mwaitx);
+        }
     }
 
     #[test]

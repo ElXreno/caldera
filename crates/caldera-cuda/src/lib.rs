@@ -12,6 +12,8 @@ mod qwen4_stq_src;
 pub mod raii;
 pub mod shared_runtime;
 mod sm120_prefill_src;
+pub mod sm89;
+mod sm89_src;
 pub mod virtual_headers;
 pub mod vram_broker;
 
@@ -65,6 +67,13 @@ pub use raii::{
 };
 pub use shared_runtime::{
     DeviceRuntimeLease, KernelPack, KernelPackId, KernelPackRegistry, SharedDeviceRuntime,
+};
+pub use sm89::{
+    Sm89DequantParams, Sm89EmbedLookupParams, Sm89FlashAttnParams, Sm89Fp8GemmParams,
+    Sm89GemmParams, Sm89GemvParams, Sm89Kernels, Sm89KvAppendParams, Sm89NvFp4DequantParams,
+    Sm89NvFp4GemvParams, Sm89PerHeadRmsNormParams, Sm89RmsNormParams, Sm89RopeNeoxParams,
+    compile_sm89_ptx_and_cubin, default_vram_headroom_mib_for_total,
+    recommended_sm89_vram_budget_bytes,
 };
 pub use virtual_headers::{
     FP_CVT_CUH, PDL_CUH, PTX_COMMON_CUH, REDUCE_CUH, ROPE_MATH_CUH, TMA_MBAR_CUH, VIRTUAL_HEADERS,
@@ -1670,6 +1679,7 @@ impl Drop for CudaRuntime {
             let _ = (self.api.cu_stream_destroy)(self.side_stream);
             let _ = (self.api.cu_stream_destroy)(self.copy_stream);
             let _ = (self.api.cu_stream_destroy)(self.compute_stream);
+            let _ = (self.api.cu_ctx_set_current)(std::ptr::null_mut());
             let _ = (self.api.cu_device_primary_ctx_release)(self.device);
         }
     }

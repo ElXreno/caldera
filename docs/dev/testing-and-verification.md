@@ -30,6 +30,8 @@ for tool in memcheck racecheck initcheck synccheck; do
 done
 ```
 - **Why `--skip synthetic_mistral5_mtp_1m_context_over_12k`?** Under `racecheck` instrumentation, simulating a 1M context table expands shadow memory beyond 80 GiB host RAM; the regular release test exercises it outside `racecheck`.
+- **Running `racecheck` on large oracle binaries (`muse_glimmer_oracle`)**: NVIDIA `racecheck` buffers shared-memory tracking state across all tests in a process and can spike host RAM (`> 80 GiB`) when run across a full test binary at once; invoke `racecheck` per test with `-- --exact <test_name>` to keep host RAM bounded.
+- **Saturated-broker KV slab crossing tests**: never test `VramShrinkable` only against an under-subscribed `VramBroker`. Always include a regression test that shrinks at least one slab, saturates the broker (`free_physical_slabs == 0`, e.g., holding a `TransientVramLease`), and grows KV across the unmapped slab boundary so `BrokeredVmmArena::remap_slab` and `ensure_two_sided_kv_sbs_mapped` are exercised end-to-end under both release tests and `initcheck`/`memcheck`.
 - **For `qwen4_oracle`**: pass `--force-blocking-launches` to `compute-sanitizer` so concurrent stream launches are checked deterministically:
   ```bash
   nix develop -c compute-sanitizer --tool racecheck --force-blocking-launches --error-exitcode 1 \
@@ -74,6 +76,7 @@ Or against an already running server (`--url http://127.0.0.1:18090`), or in CPU
 Before declaring any stage complete, an independent verifier audits the diff and command outputs:
 1. `nix build .#checks.x86_64-linux.hygiene` passes with zero local filesystem paths, hostnames, or external cuBLAS references across source, tests, scripts, and docs.
 2. Zero comments in `.rs` and `.nix` files.
-3. No weakened test assertions, no skipped safety checks, no fake `released_bytes`, no silent error swallowing.
-4. All 4 `compute-sanitizer` tools (`memcheck`, `racecheck`, `initcheck`, `synccheck`) passed with 0 errors/hazards on the final commit's binaries (not stale pre-edit binaries).
-5. `model_matrix.py` passed all 12 scenarios on real weights with baseline comparison recorded.
+3. No weakened test assertions, no skipped safety checks, no fake `released_bytes`, no silent error swallowing (`Err(_)` without logging the underlying error).
+4. Shared-layer hygiene: model-local fixes are allowed only when 100% proven model-specific and non-reproducible on other models; if uncertain or cross-model (VMM, broker, KV/prefix, scheduler, driver, codec, server), the fix MUST live globally in the shared crate/module (e.g., `BrokeredVmmArena::remap_slab`, `common/arena_host.rs`).
+5. All 4 `compute-sanitizer` tools (`memcheck`, `racecheck`, `initcheck`, `synccheck`) passed with 0 errors/hazards on the final commit's binaries (not stale pre-edit binaries).
+6. `model_matrix.py` passed all 12 scenarios on real weights with baseline comparison recorded.

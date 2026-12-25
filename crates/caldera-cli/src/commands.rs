@@ -2,12 +2,12 @@ use crate::{
     AuxModelsHost, AuxOnlyService, DeferredEngineService, EngineService, ModelRegistryService,
     ServeConfig,
 };
-use caldera_codec::{ChatCodec, HfChatCodec, LoopBreakerMode, MistralTekkenCodec};
+use caldera_codec::{ChatCodec, GgufChatCodec, HfChatCodec, LoopBreakerMode, MistralTekkenCodec};
 use caldera_core::{
-    CalderaEngine, CapturedTrace, PolicyConfig, RequestPriority, SamplingParams,
-    capture_cpu_golden_trace, is_basalt_path,
+    BackendMode, CalderaEngine, CapturedTrace, DaemonRuntime, DaemonRuntimeConfig, PolicyConfig,
+    RequestPriority, SamplingParams, capture_cpu_golden_trace, is_basalt_path, is_gguf_path,
 };
-use caldera_cuda::CudaRuntime;
+use caldera_cuda::{CudaRuntime, VRAM_BROKER_SLAB_BYTES, VramBrokerConfig};
 use caldera_formats::BasaltFile;
 use caldera_hal::{DType, HardwareCaps, LogLevel, log_info, set_log_level};
 use caldera_oracle::{
@@ -70,10 +70,11 @@ Usage:
 
 Options:
   --config <PATH>              Path to JSON multi-model registry configuration
-  --model <PATH>               Path to .basalt file or safetensors directory
-  --embed-model <PATH>         Path to GGUF embedding model kept in pinned host RAM (0 MiB idle VRAM)
-  --rerank-model <PATH>        Path to GGUF reranker model kept in pinned host RAM (0 MiB idle VRAM)
-  --tokenizer <PATH>           Override tokenizer directory or .basalt path
+  --model <PATH>               Path to .basalt, .gguf file, or safetensors directory
+  --embed-model <PATH>         Path to GGUF embedding model kept in host RAM (0 MiB idle VRAM)
+  --rerank-model <PATH>        Path to GGUF reranker model kept in host RAM (0 MiB idle VRAM)
+  --tokenizer <PATH>           Override tokenizer directory, .gguf, or .basalt path
+  --backend <auto|cuda|cpu>    Execution backend (default: auto)
   --host <ADDR>                Bind address (default: 127.0.0.1)
   --port <PORT>                Bind port (default: 8100)
   --served-model-name <NAME>   Public model identifier advertised on API endpoints
@@ -107,7 +108,8 @@ Usage:
   caldera bench --model <PATH> [OPTIONS]
 
 Options:
-  --model <PATH>               Path to .basalt file or safetensors directory (required)
+  --model <PATH>               Path to .basalt, .gguf file, or safetensors directory (required)
+  --backend <auto|cuda|cpu>    Execution backend (default: auto)
   --prompt-len <TOKENS>        Prompt length in tokens (default: 16)
   --gen-len <TOKENS>           Generated tokens per run (default: 16)
   --ctx-size <TOKENS>          Context window size (default: 4096)
@@ -322,11 +324,23 @@ pub fn load_chat_codec(
         if is_basalt_path(dir) {
             return load_basalt_chat_codec(dir);
         }
-        let c = HfChatCodec::from_dir(dir).map_err(|e| e.to_string())?;
+        if is_gguf_path(dir) {
+            let c = GgufChatCodec::from_gguf_path(dir).map_err(|e| e.to_string())?;
+            return Ok(Arc::new(c));
+        }
+        if dir.join("tokenizer.json").is_file() || !is_gguf_path(model_path) {
+            let c = HfChatCodec::from_dir(dir).map_err(|e| e.to_string())?;
+            return Ok(Arc::new(c));
+        }
+        let c = GgufChatCodec::from_gguf_path(model_path).map_err(|e| e.to_string())?;
         return Ok(Arc::new(c));
     }
     if is_basalt_path(model_path) {
         return load_basalt_chat_codec(model_path);
+    }
+    if is_gguf_path(model_path) {
+        let c = GgufChatCodec::from_gguf_path(model_path).map_err(|e| e.to_string())?;
+        return Ok(Arc::new(c));
     }
     let tok_dir = if model_path.is_dir() {
         model_path.to_path_buf()
@@ -386,19 +400,22 @@ pub fn cmd_inspect_args(tail: &[String]) -> ExitCode {
     }
 
     let caps = HardwareCaps::detect();
-    let gpu = match CudaRuntime::new(0) {
-        Ok(rt) => json!({
-            "name": rt.info.name,
-            "cc": format!("{}.{}", rt.info.cc_major, rt.info.cc_minor),
-            "sm_count": rt.info.sm_count,
-            "l2_mib": rt.info.l2_bytes as f64 / 1_048_576.0,
-            "smem_per_sm_kb": rt.info.smem_per_sm / 1024,
-            "smem_per_cta_kb": rt.info.smem_per_cta / 1024,
-            "vram_free_gib": rt.info.vram_free as f64 / 1_073_741_824.0,
-            "vram_total_gib": rt.info.vram_total as f64 / 1_073_741_824.0,
-            "stream_mem_ops": rt.info.can_stream_mem_ops,
-        }),
-        Err(e) => json!({ "error": e.to_string() }),
+    let (resolved_backend, gpu) = match CudaRuntime::new(0) {
+        Ok(rt) => (
+            "cuda",
+            json!({
+                "name": rt.info.name,
+                "cc": format!("{}.{}", rt.info.cc_major, rt.info.cc_minor),
+                "sm_count": rt.info.sm_count,
+                "l2_mib": rt.info.l2_bytes as f64 / 1_048_576.0,
+                "smem_per_sm_kb": rt.info.smem_per_sm / 1024,
+                "smem_per_cta_kb": rt.info.smem_per_cta / 1024,
+                "vram_free_gib": rt.info.vram_free as f64 / 1_073_741_824.0,
+                "vram_total_gib": rt.info.vram_total as f64 / 1_073_741_824.0,
+                "stream_mem_ops": rt.info.can_stream_mem_ops,
+            }),
+        ),
+        Err(e) => ("cpu", json!({ "error": e.to_string() })),
     };
 
     let basalt = match basalt_path {
@@ -417,6 +434,16 @@ pub fn cmd_inspect_args(tail: &[String]) -> ExitCode {
     };
 
     let mut report = json!({
+        "backend": resolved_backend,
+        "cpu": {
+            "total_logical": caps.cpu.total_logical,
+            "has_avx2": caps.cpu.has_avx2,
+            "has_fma": caps.cpu.has_fma,
+            "has_avx512f": caps.cpu.has_avx512f,
+            "has_avx512vnni": caps.cpu.has_avx512vnni,
+            "has_avx512bf16": caps.cpu.has_avx512bf16,
+            "has_mwaitx": caps.cpu.has_mwaitx,
+        },
         "hardware": caps,
         "recommended_host_core": caps.cpu.host_core(),
         "recommended_moe_workers": caps.cpu.moe_worker_cores(),
@@ -538,6 +565,7 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
     let mut served_model_name: Option<String> = None;
     let mut web_dir: Option<PathBuf> = None;
     let mut ui_monitor_override: Option<bool> = None;
+    let mut backend_override: Option<BackendMode> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -557,6 +585,9 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
                 "--tokenizer" => {
                     next_flag_val(args, &mut i, arg).map(|v| tokenizer_dir = Some(PathBuf::from(v)))
                 }
+                "--backend" => next_flag_val(args, &mut i, arg)
+                    .and_then(|v| BackendMode::parse(&v))
+                    .map(|v| backend_override = Some(v)),
                 "--host" => next_flag_val(args, &mut i, arg).map(|v| host = Some(v)),
                 "--port" => next_flag_val(args, &mut i, arg)
                     .and_then(|v| v.parse::<u16>().map_err(|e| format!("bad --port: {e}")))
@@ -689,13 +720,16 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
             );
             return ExitCode::from(2);
         }
-        let serve_cfg = match ServeConfig::from_file(&cfg_path) {
+        let mut serve_cfg = match ServeConfig::from_file(&cfg_path) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("caldera serve: {e}");
                 return ExitCode::from(2);
             }
         };
+        if let Some(b) = backend_override {
+            serve_cfg.backend = b;
+        }
         let resolved_log = match log_level {
             Some(l) => l,
             None => match serve_cfg.log_level.as_deref() {
@@ -752,13 +786,14 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
                 let load_t0 = Instant::now();
                 let eff_embed = embed_model_path.or_else(|| serve_cfg.embed_model.clone());
                 let eff_rerank = rerank_model_path.or_else(|| serve_cfg.rerank_model.clone());
-                let shared_daemon = if eff_embed.is_some()
+                let shared_daemon = if serve_cfg.backend == BackendMode::Cpu
+                    || eff_embed.is_some()
                     || eff_rerank.is_some()
                     || !serve_cfg.preload.is_empty()
                 {
                     let dcfg = ModelRegistryService::daemon_config_for(&serve_cfg);
                     Some(
-                        caldera_core::DaemonRuntime::new(dcfg)
+                        DaemonRuntime::new(dcfg)
                             .map_err(|e| format!("daemon runtime init failed: {e}"))?,
                     )
                 } else {
@@ -800,11 +835,16 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
                     .as_ref()
                     .map(|a| (a.pinned_host_bytes() as u64) / (1 << 20))
                     .unwrap_or(0);
+                let resolved_backend_str = registry
+                    .daemon()
+                    .map(|d| d.resolved_backend().as_str())
+                    .unwrap_or(serve_cfg.backend.as_str());
                 log_info(
                     "serve",
                     &format!(
-                        "{} mode=registry models=\"{}\" preload=\"{}\" embed_model=\"{}\" rerank_model=\"{}\" aux_ram_mib={} load_s={:.3} listen={bound_addr}",
+                        "{} mode=registry backend={} models=\"{}\" preload=\"{}\" embed_model=\"{}\" rerank_model=\"{}\" aux_ram_mib={} load_s={:.3} listen={bound_addr}",
                         version_string(),
+                        resolved_backend_str,
                         models_csv,
                         preload_label,
                         embed_label,
@@ -849,6 +889,7 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
 
+    let resolved_backend = backend_override.unwrap_or(BackendMode::Auto);
     let llm_setup = if let Some(model_path) = model_path {
         let is_basalt = is_basalt_path(&model_path);
         let codec = match load_chat_codec(&model_path, tokenizer_dir.as_deref()) {
@@ -859,6 +900,7 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
             }
         };
         let mut policy = PolicyConfig::default_for(model_path);
+        policy.backend = resolved_backend;
         policy.ctx_size = ctx_size.unwrap_or(if is_basalt { policy.ctx_size } else { 32_768 });
         policy.kv_dtype = kv_dtype.unwrap_or(if is_basalt {
             policy.kv_dtype
@@ -885,6 +927,7 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
         policy.max_ram_gib = max_ram_gib;
         if let Some(headroom) = vram_headroom_mib {
             policy.vram_headroom_mib = headroom;
+            policy.vram_headroom_explicit = true;
         }
         policy.park_dir = park_dir;
         policy.idle_unload_secs = idle_unload_secs.unwrap_or(0);
@@ -928,8 +971,12 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
         let load_handle = tokio::task::spawn_blocking(move || {
             let load_t0 = Instant::now();
             if let Some((policy, codec, resolved_lb)) = llm_setup {
+                let single_idle_unload_secs = policy.idle_unload_secs;
+                let dcfg = DaemonRuntimeConfig::from_policy(&policy);
+                let daemon = DaemonRuntime::new(dcfg)
+                    .map_err(|e| format!("daemon runtime init failed: {e}"))?;
                 let engine = Arc::new(
-                    CalderaEngine::load(policy)
+                    CalderaEngine::load_with_daemon(policy, daemon)
                         .map_err(|e| format!("failed to load model: {e}"))?,
                 );
                 let aux = if embed_model_path.is_some() || rerank_model_path.is_some() {
@@ -1010,10 +1057,27 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
                         resolved_lb,
                         served_model_name,
                     )
-                    .with_aux(aux),
+                    .with_aux(aux)
+                    .with_aux_idle_unload_secs(single_idle_unload_secs),
                 ));
             } else {
-                let aux = Arc::new(AuxModelsHost::load(
+                let headroom_bytes = vram_headroom_mib.unwrap_or(1331).saturating_mul(1 << 20);
+                let dcfg = DaemonRuntimeConfig {
+                    backend: resolved_backend,
+                    vram_broker: VramBrokerConfig {
+                        budget_bytes: None,
+                        headroom_bytes,
+                        slab_bytes: VRAM_BROKER_SLAB_BYTES,
+                        enforce_live_headroom: headroom_bytes > 0,
+                    },
+                    vram_headroom_explicit: vram_headroom_mib.is_some(),
+                    spawn_nvml_watcher: resolved_backend != BackendMode::Cpu && headroom_bytes > 0,
+                    ..DaemonRuntimeConfig::default()
+                };
+                let daemon = DaemonRuntime::new(dcfg)
+                    .map_err(|e| format!("daemon runtime init failed: {e}"))?;
+                let aux = Arc::new(AuxModelsHost::load_with_daemon(
+                    daemon,
                     embed_model_path.as_deref(),
                     rerank_model_path.as_deref(),
                 )?);
@@ -1036,10 +1100,10 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
                         wall_load_s,
                     ),
                 );
-                load_svc.set_ready_aux_only(Arc::new(AuxOnlyService::new(
-                    aux,
-                    served_model_name,
-                )));
+                load_svc.set_ready_aux_only(Arc::new(
+                    AuxOnlyService::new(aux, served_model_name)
+                        .with_idle_unload_secs(idle_unload_secs.unwrap_or(0)),
+                ));
             }
             Ok::<(), String>(())
         });
@@ -1082,6 +1146,7 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
     let mut no_mtp = false;
     let mut allow_bg_batch_2: Option<bool> = None;
     let mut max_ram_gib: Option<u64> = None;
+    let mut backend_override: Option<BackendMode> = None;
     let mut json_out = false;
     let mut profile = false;
 
@@ -1092,6 +1157,9 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
             "--model" => {
                 next_flag_val(args, &mut i, arg).map(|v| model_path = Some(PathBuf::from(v)))
             }
+            "--backend" => next_flag_val(args, &mut i, arg)
+                .and_then(|v| BackendMode::parse(&v))
+                .map(|v| backend_override = Some(v)),
             "--prompt-len" => next_flag_val(args, &mut i, arg)
                 .and_then(|v| {
                     v.parse::<usize>()
@@ -1168,6 +1236,7 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
     let is_basalt = is_basalt_path(&model_path);
 
     let mut policy = PolicyConfig::default_for(model_path);
+    policy.backend = backend_override.unwrap_or(BackendMode::Auto);
     policy.ctx_size = ctx_size.max(prompt_len + gen_len + 64);
     policy.kv_dtype = kv_dtype.unwrap_or(if is_basalt {
         policy.kv_dtype
@@ -1193,7 +1262,15 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
     policy.max_ram_gib = max_ram_gib;
 
     let load_t0 = Instant::now();
-    let engine = match CalderaEngine::load(policy) {
+    let dcfg = DaemonRuntimeConfig::from_policy(&policy);
+    let daemon = match DaemonRuntime::new(dcfg) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("caldera bench: daemon runtime init failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let engine = match CalderaEngine::load_with_daemon(policy, daemon) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("caldera bench: failed to load model: {e}");

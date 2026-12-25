@@ -527,13 +527,14 @@ def run_model_scenarios(
     nvml_exhausted = sum(1 for ln in new_logs if "nvml shrink exhausted" in ln)
     cuda_errors = sum(1 for ln in new_logs if "CUDA_ERROR_" in ln)
     vram_free = int((tel or {}).get("vram_free_mib", 0))
+    vram_used = int((tel or {}).get("vram_used_mib", 0))
     headroom = int(model_cfg.get("vram_headroom_mib") or 1331)
     ok_01 = (
         r_probe["status"] == 200
         and st_tel == 200
         and nvml_exhausted == 0
         and cuda_errors == 0
-        and (is_cpu or vram_free >= headroom - 64)
+        and ((is_cpu and vram_used == 0) or (not is_cpu and vram_free >= headroom - 64))
     )
     metrics["load_s"] = load_s
     metrics["load_gb_s"] = load_gb_s
@@ -630,18 +631,20 @@ def run_model_scenarios(
     stoch_ratio = (stoch_tok_s / greedy_tok_s) if greedy_tok_s > 0 else 0.0
     metrics["en_sampler_tok_s"] = sampler_tok_s
     metrics["en_stoch_tok_s"] = stoch_tok_s
+    sampler_floor = 0.65 if is_cpu else 0.85
+    stoch_floor = 0.55 if is_cpu else 0.65
     ok_03 = (
         r_sampler_path["status"] == 200
         and r_sampler_path["completion_tokens"] >= 16
         and r_stoch["status"] == 200
         and r_stoch["completion_tokens"] >= 16
-        and sampler_ratio >= 0.85
-        and stoch_ratio >= 0.65
+        and sampler_ratio >= sampler_floor
+        and stoch_ratio >= stoch_floor
     )
     rec(
         "03_stochastic_parity",
         "PASS" if ok_03 else "FAIL",
-        f"t0.01={sampler_tok_s:.1f} ({sampler_ratio:.2f}x >= 0.85) t0.7={stoch_tok_s:.1f} ({stoch_ratio:.2f}x >= 0.65) greedy={greedy_tok_s:.1f}",
+        f"t0.01={sampler_tok_s:.1f} ({sampler_ratio:.2f}x >= {sampler_floor}) t0.7={stoch_tok_s:.1f} ({stoch_ratio:.2f}x >= {stoch_floor}) greedy={greedy_tok_s:.1f}",
     )
 
     turn1 = build_prefix_turn1()
@@ -699,7 +702,9 @@ def run_model_scenarios(
         f"t1_ttft={r_t1.get('ttft_ms')}ms t2_cached={r_t2.get('cached_tokens')} t2_ttft={r_t2.get('ttft_ms')}ms t3_cached={r_t3.get('cached_tokens')}",
     )
 
-    long_prompt = build_long_prompt(prefill_tokens)
+    model_ctx = int(model_cfg.get("ctx_size") or 4096)
+    eff_prefill_tokens = min(prefill_tokens, max(512, model_ctx - 256)) if is_cpu else prefill_tokens
+    long_prompt = build_long_prompt(eff_prefill_tokens)
     r_pf = stream_openai(
         host,
         port,
@@ -712,12 +717,22 @@ def run_model_scenarios(
         },
         timeout=300.0,
     )
-    metrics["long_prefill_tok_s"] = r_pf.get("prefill_tok_s", 0.0)
-    ok_05 = r_pf["status"] == 200 and r_pf.get("prompt_tokens", 0) >= 1024 and r_pf.get("completion_tokens", 0) >= 8
+    prefill_tok_s = float(r_pf.get("prefill_tok_s", 0.0))
+    metrics["long_prefill_tok_s"] = prefill_tok_s
+    min_prompt_tok = min(1024, max(eff_prefill_tokens // 2, 1))
+    ok_05 = (
+        r_pf["status"] == 200
+        and r_pf.get("prompt_tokens", 0) >= min_prompt_tok
+        and r_pf.get("completion_tokens", 0) >= 8
+    )
+    if baseline_model and float(baseline_model.get("long_prefill_tok_s") or 0.0) > 0.0:
+        pf_floor = float(baseline_model["long_prefill_tok_s"]) * 0.75
+        if prefill_tok_s < pf_floor:
+            ok_05 = False
     rec(
         "05_long_prefill",
         "PASS" if ok_05 else "FAIL",
-        f"prompt={r_pf.get('prompt_tokens')} ttft={r_pf.get('ttft_ms')}ms prefill={r_pf.get('prefill_tok_s')} tok/s dec={r_pf.get('dec_tok_s')} tok/s",
+        f"prompt={r_pf.get('prompt_tokens')} ttft={r_pf.get('ttft_ms')}ms prefill={prefill_tok_s} tok/s dec={r_pf.get('dec_tok_s')} tok/s",
     )
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -998,30 +1013,34 @@ def run_model_scenarios(
         f"schema={schema_ok} tool={tool_ok} stop={stop_ok} nomax_tok={r_nomax.get('completion_tokens')} anth={anth_ok}",
     )
 
-    probe_png_b64 = base64.b64encode(make_pattern_png(64, 64, 1)).decode("ascii")
-    r_vis_probe = stream_openai(
-        host,
-        port,
-        {
-            "model": model_id,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": "Describe the dominant color in 3 words."},
-                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{probe_png_b64}"}},
-                    ],
-                }
-            ],
-            "max_tokens": 16,
-            "temperature": 0.0,
-            "reasoning_effort": "none",
-        },
-    )
-    has_vision = r_vis_probe["status"] == 200
+    if is_cpu:
+        has_vision = False
+    else:
+        probe_png_b64 = base64.b64encode(make_pattern_png(64, 64, 1)).decode("ascii")
+        r_vis_probe = stream_openai(
+            host,
+            port,
+            {
+                "model": model_id,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "Describe the dominant color in 3 words."},
+                            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{probe_png_b64}"}},
+                        ],
+                    }
+                ],
+                "max_tokens": 16,
+                "temperature": 0.0,
+                "reasoning_effort": "none",
+            },
+        )
+        has_vision = r_vis_probe["status"] == 200
     if not has_vision:
-        rec("08_vision_latency_formats", "SKIP", "model has no vision encoder")
-        rec("09_vision_grounding", "SKIP", "model has no vision encoder")
+        skip_reason = "cpu backend" if is_cpu else "model has no vision encoder"
+        rec("08_vision_latency_formats", "SKIP", skip_reason)
+        rec("09_vision_grounding", "SKIP", skip_reason)
     else:
         webp_b64 = base64.b64encode(make_valid_webp()).decode("ascii")
         r_webp = stream_openai(
@@ -1268,7 +1287,7 @@ def run_model_scenarios(
                     ],
                     "top_n": 2,
                 },
-                timeout=60.0,
+                timeout=180.0 if is_cpu else 60.0,
             )
             rr_res = (obj_r or {}).get("results") or []
             rr_ok = (
