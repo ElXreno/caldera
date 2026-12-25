@@ -706,14 +706,13 @@ fn read_direct_slice(
     let raw_end = (file_offset + byte_len as u64).min(flen);
     let aligned_cap = align_up_u64(file_offset + byte_len as u64, a) - aligned_start;
     let cap_len = (aligned_cap as usize).max(DIRECT_IO_ALIGN);
-    let mut stage = caldera_cuda::HostMmapBuffer::alloc(cap_len + DIRECT_IO_ALIGN, 0)?;
+    let mut stage = caldera_cuda::HostMmapBuffer::alloc(cap_len + DIRECT_IO_ALIGN, 0)
+        .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
     let raw_need = raw_end.saturating_sub(aligned_start) as usize;
     let got = {
         let mut rg = ring.lock().unwrap();
-        unsafe {
-            rg.read_fd_direct_into_raw(df, aligned_start, stage.as_mut_ptr(), stage.len(), raw_need)
-        }
-        .map_err(|e| ModelError::InvalidConfig(e.to_string()))?
+        rg.read_into_mmap(df, aligned_start, &mut stage, 0, raw_need)
+            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?
     };
     let rel = (file_offset - aligned_start) as usize;
     if rel + byte_len > got {

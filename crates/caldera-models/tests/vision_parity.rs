@@ -1,8 +1,11 @@
-use caldera_cuda::{CudaRuntime, EagerDebugTap, KernelLibrary, NvrtcGemmBackend};
+use caldera_cuda::{
+    CudaRuntime, EagerDebugTap, GpuBuffer, KernelLibrary, NvrtcGemmBackend, VramBroker,
+};
 use caldera_formats::{
     BASALT_FILE_HEADER_BYTES, BASALT_MAGIC, BASALT_SECTION_ALIGN, BASALT_SECTION_ENTRY_BYTES,
     BASALT_TENSOR_ALIGN, BasaltFile, sha256,
 };
+use caldera_models::backend::{EncodedMediaSpan, MediaInput, ModelBackend};
 use caldera_models::common::vision::{
     CpuVisionRef, DecodedImage, VisionEncoder, VisionEncoderConfig, VisionMediaCache,
     decode_image_bytes, plan_image, preprocess_mistral5,
@@ -10,6 +13,7 @@ use caldera_models::common::vision::{
 use caldera_models::{Mistral5LoadOptions, Mistral5Model};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 struct TempDir {
@@ -47,26 +51,27 @@ fn shared_nvrtc_cache_dir() -> PathBuf {
 }
 
 struct GpuCtx {
-    gemm: Box<NvrtcGemmBackend<'static>>,
-    kernels: Box<KernelLibrary<'static>>,
-    rt: Box<CudaRuntime>,
+    gemm: Arc<NvrtcGemmBackend>,
+    kernels: Arc<KernelLibrary>,
+    rt: Arc<CudaRuntime>,
 }
 
 impl GpuCtx {
     fn new(nvrtc_cache: Option<&Path>) -> Self {
-        let rt = Box::new(CudaRuntime::new(0).expect("CUDA runtime required"));
-        let rt_static: &'static CudaRuntime = unsafe { &*((&*rt) as *const CudaRuntime) };
-        let kernels = Box::new(
-            KernelLibrary::load(rt_static, nvrtc_cache).expect("NVRTC kernel compile failed"),
-        );
-        let gemm = Box::new(
-            NvrtcGemmBackend::new(rt_static, nvrtc_cache).expect("NVRTC GEMM init failed"),
-        );
+        let rt = CudaRuntime::new(0).expect("CUDA runtime required");
+        let kernels =
+            Arc::new(KernelLibrary::load(&rt, nvrtc_cache).expect("NVRTC kernel compile failed"));
+        let gemm =
+            Arc::new(NvrtcGemmBackend::new(&rt, nvrtc_cache).expect("NVRTC GEMM init failed"));
         Self { gemm, kernels, rt }
     }
 
-    fn refs(&self) -> (&CudaRuntime, &KernelLibrary<'_>, &NvrtcGemmBackend<'_>) {
-        (&self.rt, &self.kernels, &self.gemm)
+    fn refs(&self) -> (Arc<CudaRuntime>, Arc<KernelLibrary>, Arc<NvrtcGemmBackend>) {
+        (
+            Arc::clone(&self.rt),
+            Arc::clone(&self.kernels),
+            Arc::clone(&self.gemm),
+        )
     }
 }
 
@@ -1196,7 +1201,7 @@ fn synthetic_vision_encoder_gpu_vs_cpu_parity_hd128_and_generic() {
                 .unwrap();
 
         let (free_before_load, _) = rt.free_vram().unwrap();
-        let enc = VisionEncoder::load_from_basalt(rt, &basalt, v_cfg, Some(&cache)).unwrap();
+        let enc = VisionEncoder::load_from_basalt(&rt, &basalt, v_cfg, Some(&cache)).unwrap();
         let (free_after_load, _) = rt.free_vram().unwrap();
         assert_eq!(
             free_before_load, free_after_load,
@@ -1226,16 +1231,23 @@ fn synthetic_vision_encoder_gpu_vs_cpu_parity_hd128_and_generic() {
         let expected = cpu_ref.forward_planar(&planar, plan);
         let work_bytes = enc.workspace_bytes_for_patches(plan.patch_count());
         let out_bytes = enc.output_bytes_for_plan(plan);
-        let work_dev = rt.alloc_bytes(work_bytes).unwrap();
-        let out_dev = rt.alloc_bytes(out_bytes).unwrap();
+        let work_buf = GpuBuffer::alloc(&rt, work_bytes).unwrap();
+        let out_buf = GpuBuffer::alloc(&rt, out_bytes).unwrap();
         let done_ev = enc
-            .encode_planar_into_borrowed_arena(gemm, work_dev, work_bytes, &planar, plan, out_dev)
+            .encode_planar_into_borrowed_arena(
+                &gemm,
+                work_buf.dev_ptr(),
+                work_bytes,
+                &planar,
+                plan,
+                out_buf.dev_ptr(),
+            )
             .unwrap();
         rt.synchronize_event(done_ev).unwrap();
         let mut actual = vec![0.0f32; expected.len()];
-        rt.copy_dtoh_sync(&mut actual, out_dev).unwrap();
-        rt.free_bytes(out_dev).unwrap();
-        rt.free_bytes(work_dev).unwrap();
+        rt.copy_dtoh_sync(&mut actual, out_buf.dev_ptr()).unwrap();
+        drop(out_buf);
+        drop(work_buf);
 
         let cos = cosine_similarity(&expected, &actual);
         println!(
@@ -1264,7 +1276,7 @@ fn synthetic_mistral5_multimodal_borrow_splice_and_zero_leak() {
         kv_dtype: caldera_hal::DType::Bf16,
         ..Default::default()
     };
-    let mut model = Mistral5Model::open(rt, kernels, gemm, &path, opts).unwrap();
+    let mut model = Mistral5Model::open(&rt, kernels, gemm, &path, opts).unwrap();
     assert!(model.has_vision());
     assert!(model.vision_host_weights_bytes() > 0);
 
@@ -1380,7 +1392,7 @@ fn real_basalt_vision_parity_latency_and_zero_leak() {
         nvrtc_cache_dir: Some(cache.clone()),
         ..Default::default()
     };
-    let mut model = Mistral5Model::open(rt, kernels, gemm, path, opts).unwrap();
+    let mut model = Mistral5Model::open(&rt, kernels, gemm, path, opts).unwrap();
     assert!(model.has_vision());
     let v_cfg = *model.vision_config().unwrap();
     println!(
@@ -1532,5 +1544,72 @@ fn image_crate_webp_gif_exif_limits_and_antialias_downsample() {
     assert!(
         max_dev < 0.05,
         "antialiased downsampling left checkerboard ripple max_dev={max_dev}"
+    );
+}
+
+#[test]
+fn synthetic_mistral5_vision_backend_trait_and_broker_transient() {
+    let cache = shared_nvrtc_cache_dir();
+    let gpu = GpuCtx::new(Some(&cache));
+    let (rt, kernels, gemm) = gpu.refs();
+    let tmp = TempDir::new("vision_m5_backend_broker");
+    let path = tmp.path.join("m5_vis_broker.basalt");
+    write_synthetic_mistral5_with_vision(&path, 2, 256, 512, 2, 14, 2, 280);
+
+    let broker = VramBroker::with_budget(&rt, 1024 << 20, 0).unwrap();
+    let opts = Mistral5LoadOptions {
+        nvrtc_cache_dir: Some(cache),
+        kv_dtype: caldera_hal::DType::Bf16,
+        max_vram_arena_bytes: Some(256 << 20),
+        vram_broker: Some(Arc::clone(&broker)),
+        ..Default::default()
+    };
+    let mut model = Mistral5Model::open(&rt, kernels, gemm, &path, opts).unwrap();
+    assert_eq!(broker.snapshot().total_leased_slabs(), 1);
+
+    let png = make_high_contrast_png(56, 56, false);
+    let media_input = MediaInput::Image {
+        bytes: png.clone(),
+        media_type: "image/png".to_string(),
+    };
+
+    let (planned, encoded) = {
+        let vb = model.as_vision().expect("VisionBackend must be available");
+        assert_eq!(vb.placeholder_token_id(), 10);
+        let planned = vb.plan_media(&media_input).unwrap();
+        assert_eq!(planned.token_count, 4);
+        assert_eq!(
+            planned.expanded_placeholder_tokens,
+            vec![10, 10, 12, 10, 10, 13]
+        );
+        let encoded = vb.encode_media(&media_input).unwrap();
+        assert_eq!(encoded.token_count, 4);
+        (planned, encoded)
+    };
+    assert_eq!(broker.snapshot().transient_slabs, 0);
+
+    let mut prompt = vec![1u32, 3];
+    let span_start = prompt.len();
+    prompt.extend_from_slice(&planned.expanded_placeholder_tokens);
+    let span_end = prompt.len();
+    prompt.extend_from_slice(&[20, 21, 4]);
+
+    let mut tap = EagerDebugTap::disabled();
+    model.reset_seq(0).unwrap();
+    let direct_out = model
+        .prefill_seq_multimodal(0, &prompt, &[png.as_slice()], &mut tap)
+        .unwrap();
+
+    ModelBackend::reset_seq(&mut model, 0).unwrap();
+    let span = EncodedMediaSpan {
+        token_start: span_start,
+        token_end: span_end,
+        media: encoded,
+    };
+    let trait_out = ModelBackend::prefill_chunk(&mut model, 0, &prompt, &[span]).unwrap();
+    let cos = cosine_similarity(&direct_out.logits, trait_out.logits_f32.as_ref().unwrap());
+    assert!(
+        cos >= 0.999999,
+        "ModelBackend::prefill_chunk media span cos={cos}"
     );
 }

@@ -1,10 +1,16 @@
+#![forbid(unsafe_code)]
+
 pub mod abl4;
+pub mod arch_registry;
 pub mod basalt;
+pub mod basalt_tok;
+pub mod expert_layout;
 pub mod gguf;
 pub mod hf_config;
 pub mod lora;
 pub mod packing;
 pub mod safetensors;
+pub mod weight_format;
 
 use thiserror::Error;
 
@@ -23,6 +29,10 @@ pub enum FormatError {
 pub use abl4::{
     ABL4_MAGIC, ABL4_MAX_LAYERS, ABL4_MAX_RANK, Abl4File, Abl4Header, Abl4Layer, Abl4Site, Abl4Spec,
 };
+pub use arch_registry::{
+    ArchDescriptor, ArchFamily, AttentionKind, BasaltArchRegistry, DefaultKvSlotHint,
+    PosEncodingKind, RecurrentKind,
+};
 pub use basalt::{
     BASALT_FILE_HEADER_BYTES, BASALT_HEADER_BYTES, BASALT_MAGIC, BASALT_MAX_SECTIONS,
     BASALT_PART_ENTRY_BYTES, BASALT_SECTION_ALIGN, BASALT_SECTION_ENTRY_BYTES, BASALT_TENSOR_ALIGN,
@@ -34,10 +44,15 @@ pub use basalt::{
     MISTRAL5_TOTAL_CHUNKS, Mistral5PackMeta, Mistral5VisionPackMeta, MuseGlimmerDFlashPackMeta,
     MuseGlimmerPackMeta, MuseGlimmerVisionPackMeta, Qwen4DFlash2Meta, Qwen4DFlash2Tensor,
     Qwen4DenseI8Tensor, Qwen4DenseIndexEntry, Qwen4HcFp8Tensor, Qwen4HeadI8Meta, Qwen4PackMeta,
-    Sha256, basalt_type_id_to_dtype, e8m0_to_f32, fp8_e4m3_to_f32, parse_qwen4_dense_index, sha256,
-    sha256_reader, stq_pair1_n,
+    Sha256, basalt_type_id_to_dtype, basalt_type_id_to_weight_format, e8m0_to_f32, fp8_e4m3_to_f32,
+    parse_qwen4_dense_index, sha256, sha256_reader, stq_pair1_n,
 };
-pub use gguf::{GgufArray, GgufFile, GgufHeader, GgufValue, GgufValueType, parse_ggml_dtype};
+pub use basalt_tok::BasaltTokenizerBundle;
+pub use expert_layout::{ExpertLayoutTable, ExpertSlotSpec, LayerExpertLayout, RateBucket};
+pub use gguf::{
+    GgufArray, GgufFile, GgufHeader, GgufValue, GgufValueType, parse_ggml_dtype,
+    parse_ggml_weight_format,
+};
 pub use hf_config::{HfModelConfig, HfModelFamily};
 pub use lora::{DenseLoraFile, DenseLoraLayer, DenseLoraTarget};
 pub use packing::{
@@ -47,4 +62,9 @@ pub use packing::{
 };
 pub use safetensors::{
     SafetensorsFile, SafetensorsIndex, SafetensorsModel, ShardTensorRef, TensorDesc,
+};
+pub use weight_format::{
+    BASALT_TYPE_EXL3, BASALT_TYPE_FP8_BLOCK128, BASALT_TYPE_FP8_E4M3, BASALT_TYPE_NVFP4_BASALT,
+    BASALT_TYPE_NVFP4_GGML, BASALT_TYPE_NVFP4_PLANES, BASALT_TYPE_Q4_K, BASALT_TYPE_Q5_K,
+    BASALT_TYPE_Q6_K, BASALT_TYPE_TQ1_0, WeightFormat, exl3_tile_bytes, stq_pair1_tile_bytes,
 };

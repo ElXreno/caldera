@@ -1,0 +1,987 @@
+use crate::{EngineError, PolicyConfig};
+use caldera_cpu::SharedMoeBell;
+use caldera_cuda::{
+    SharedDeviceRuntime, VRAM_BROKER_SLAB_BYTES, VramBroker, VramBrokerConfig, VramBrokerSnapshot,
+};
+use caldera_hal::{
+    HardwareCaps, HostMemoryBroker, HostMemoryBrokerConfig, HostMemoryBrokerSnapshot,
+    NvmlVramWatcher, SleepMonitor, VramAction, VramSnapshot, allowed_cpu_set, intersect_cpu_list,
+    log_debug, log_info,
+};
+use caldera_io::{
+    DEFAULT_QUEUE_DEPTH, DEFAULT_SHARED_URING_STAGING_BYTES, SharedUringDiskFallback,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
+
+pub const AUX_PROMOTION_WAIT: Duration = Duration::from_millis(50);
+const QUANTUM_POLL_SLICE: Duration = Duration::from_millis(5);
+const MAX_RR_MODELS: usize = 64;
+
+pub struct SleepGate {
+    sleeping: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl Default for SleepGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SleepGate {
+    pub fn new() -> Self {
+        Self {
+            sleeping: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub fn is_sleeping(&self) -> bool {
+        *self.sleeping.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_sleeping(&self, sleeping: bool) {
+        let mut guard = self.sleeping.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = sleeping;
+        self.cv.notify_all();
+    }
+
+    pub fn wait_while_sleeping(&self) {
+        let mut guard = self.sleeping.lock().unwrap_or_else(|e| e.into_inner());
+        while *guard {
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SchedulerClass {
+    Interactive { model_id: String },
+    Aux,
+    Background { model_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuSchedulerSnapshot {
+    pub active_class: Option<SchedulerClass>,
+    pub queued_interactive: usize,
+    pub queued_aux: usize,
+    pub queued_background: usize,
+    pub total_quanta: u64,
+    pub aux_promotions: u64,
+    pub round_robin_switches: u64,
+}
+
+struct QueuedQuantumWaiter {
+    ticket: u64,
+    class: SchedulerClass,
+    enqueued_at: Instant,
+}
+
+struct GpuSchedulerState {
+    active: Option<(u64, SchedulerClass)>,
+    waiters: Vec<QueuedQuantumWaiter>,
+    rr_interactive: VecDeque<String>,
+    rr_background: VecDeque<String>,
+    last_interactive_model: Option<String>,
+    total_quanta: u64,
+    aux_promotions: u64,
+    round_robin_switches: u64,
+}
+
+struct GpuSchedulerInner {
+    next_ticket: AtomicU64,
+    state: Mutex<GpuSchedulerState>,
+    cv: Condvar,
+}
+
+fn record_rr_touch(order: &mut VecDeque<String>, model_id: &str) {
+    if let Some(pos) = order.iter().position(|m| m == model_id) {
+        order.remove(pos);
+    }
+    order.push_back(model_id.to_string());
+    while order.len() > MAX_RR_MODELS {
+        order.pop_front();
+    }
+}
+
+fn record_interactive_grant(st: &mut GpuSchedulerState, model_id: &str) {
+    if st
+        .last_interactive_model
+        .as_deref()
+        .is_some_and(|prev| prev != model_id)
+    {
+        st.round_robin_switches = st.round_robin_switches.saturating_add(1);
+    }
+    st.last_interactive_model = Some(model_id.to_string());
+    record_rr_touch(&mut st.rr_interactive, model_id);
+}
+
+fn pick_rr_waiter_index<F>(
+    waiters: &[QueuedQuantumWaiter],
+    rr_order: &VecDeque<String>,
+    extract_model: F,
+) -> Option<usize>
+where
+    F: Fn(&SchedulerClass) -> Option<&str>,
+{
+    for (idx, w) in waiters.iter().enumerate() {
+        if let Some(mid) = extract_model(&w.class)
+            && !rr_order.iter().any(|m| m == mid)
+        {
+            return Some(idx);
+        }
+    }
+    for rr_mid in rr_order {
+        if let Some((idx, _)) = waiters
+            .iter()
+            .enumerate()
+            .find(|(_, w)| extract_model(&w.class) == Some(rr_mid.as_str()))
+        {
+            return Some(idx);
+        }
+    }
+    waiters
+        .iter()
+        .enumerate()
+        .find(|(_, w)| extract_model(&w.class).is_some())
+        .map(|(idx, _)| idx)
+}
+
+fn select_next_waiter(st: &mut GpuSchedulerState, now: Instant) -> bool {
+    if st.waiters.is_empty() {
+        return false;
+    }
+
+    let promoted_aux_idx = st
+        .waiters
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| {
+            matches!(w.class, SchedulerClass::Aux)
+                && now.saturating_duration_since(w.enqueued_at) >= AUX_PROMOTION_WAIT
+        })
+        .min_by_key(|(_, w)| w.enqueued_at)
+        .map(|(idx, _)| idx);
+
+    if let Some(idx) = promoted_aux_idx {
+        let winner = st.waiters.remove(idx);
+        st.aux_promotions = st.aux_promotions.saturating_add(1);
+        st.total_quanta = st.total_quanta.saturating_add(1);
+        st.active = Some((winner.ticket, winner.class));
+        return true;
+    }
+
+    if let Some(idx) = pick_rr_waiter_index(&st.waiters, &st.rr_interactive, |cls| match cls {
+        SchedulerClass::Interactive { model_id } => Some(model_id.as_str()),
+        _ => None,
+    }) {
+        let winner = st.waiters.remove(idx);
+        if let SchedulerClass::Interactive { ref model_id } = winner.class {
+            record_interactive_grant(st, model_id);
+        }
+        st.total_quanta = st.total_quanta.saturating_add(1);
+        st.active = Some((winner.ticket, winner.class));
+        return true;
+    }
+
+    if let Some((idx, _)) = st
+        .waiters
+        .iter()
+        .enumerate()
+        .find(|(_, w)| matches!(w.class, SchedulerClass::Aux))
+    {
+        let winner = st.waiters.remove(idx);
+        st.total_quanta = st.total_quanta.saturating_add(1);
+        st.active = Some((winner.ticket, winner.class));
+        return true;
+    }
+
+    if let Some(idx) = pick_rr_waiter_index(&st.waiters, &st.rr_background, |cls| match cls {
+        SchedulerClass::Background { model_id } => Some(model_id.as_str()),
+        _ => None,
+    }) {
+        let winner = st.waiters.remove(idx);
+        if let SchedulerClass::Background { ref model_id } = winner.class {
+            record_rr_touch(&mut st.rr_background, model_id);
+        }
+        st.total_quanta = st.total_quanta.saturating_add(1);
+        st.active = Some((winner.ticket, winner.class));
+        return true;
+    }
+
+    false
+}
+
+pub struct GpuQuantumLease {
+    inner: Arc<GpuSchedulerInner>,
+    ticket: u64,
+}
+
+impl Drop for GpuQuantumLease {
+    fn drop(&mut self) {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.active.as_ref().is_some_and(|(t, _)| *t == self.ticket) {
+            st.active = None;
+            let _ = select_next_waiter(&mut st, Instant::now());
+            self.inner.cv.notify_all();
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct GpuScheduler {
+    inner: Arc<GpuSchedulerInner>,
+}
+
+impl Default for GpuScheduler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GpuScheduler {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(GpuSchedulerInner {
+                next_ticket: AtomicU64::new(1),
+                state: Mutex::new(GpuSchedulerState {
+                    active: None,
+                    waiters: Vec::new(),
+                    rr_interactive: VecDeque::new(),
+                    rr_background: VecDeque::new(),
+                    last_interactive_model: None,
+                    total_quanta: 0,
+                    aux_promotions: 0,
+                    round_robin_switches: 0,
+                }),
+                cv: Condvar::new(),
+            }),
+        }
+    }
+
+    pub fn new_arc() -> Arc<Self> {
+        Arc::new(Self::new())
+    }
+
+    pub fn acquire_quantum(
+        &self,
+        class: SchedulerClass,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<GpuQuantumLease, EngineError> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(EngineError::Invalid(
+                "request cancelled before GPU quantum acquisition".to_string(),
+            ));
+        }
+
+        let ticket = self.inner.next_ticket.fetch_add(1, Ordering::Relaxed);
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.active.is_none() && st.waiters.is_empty() {
+            match class {
+                SchedulerClass::Interactive { ref model_id } => {
+                    record_interactive_grant(&mut st, model_id);
+                }
+                SchedulerClass::Background { ref model_id } => {
+                    record_rr_touch(&mut st.rr_background, model_id);
+                }
+                SchedulerClass::Aux => {}
+            }
+            st.total_quanta = st.total_quanta.saturating_add(1);
+            st.active = Some((ticket, class));
+            return Ok(GpuQuantumLease {
+                inner: Arc::clone(&self.inner),
+                ticket,
+            });
+        }
+
+        let enqueued_at = Instant::now();
+        let is_aux = matches!(class, SchedulerClass::Aux);
+        st.waiters.push(QueuedQuantumWaiter {
+            ticket,
+            class,
+            enqueued_at,
+        });
+        self.inner.cv.notify_all();
+
+        loop {
+            if st.active.as_ref().is_some_and(|(t, _)| *t == ticket) {
+                return Ok(GpuQuantumLease {
+                    inner: Arc::clone(&self.inner),
+                    ticket,
+                });
+            }
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                st.waiters.retain(|w| w.ticket != ticket);
+                if st.active.as_ref().is_some_and(|(t, _)| *t == ticket) {
+                    st.active = None;
+                    let _ = select_next_waiter(&mut st, Instant::now());
+                }
+                self.inner.cv.notify_all();
+                return Err(EngineError::Invalid(
+                    "request cancelled while waiting for GPU quantum".to_string(),
+                ));
+            }
+            if st.active.is_none() {
+                let _ = select_next_waiter(&mut st, Instant::now());
+                if st.active.as_ref().is_some_and(|(t, _)| *t == ticket) {
+                    self.inner.cv.notify_all();
+                    return Ok(GpuQuantumLease {
+                        inner: Arc::clone(&self.inner),
+                        ticket,
+                    });
+                }
+            }
+
+            let wait_timeout = if cancel.is_some() {
+                Some(QUANTUM_POLL_SLICE)
+            } else if is_aux {
+                let elapsed = Instant::now().saturating_duration_since(enqueued_at);
+                if elapsed < AUX_PROMOTION_WAIT {
+                    Some((AUX_PROMOTION_WAIT - elapsed).min(QUANTUM_POLL_SLICE))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            st = match wait_timeout {
+                Some(dur) => {
+                    self.inner
+                        .cv
+                        .wait_timeout(st, dur)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                }
+                None => self.inner.cv.wait(st).unwrap_or_else(|e| e.into_inner()),
+            };
+        }
+    }
+
+    pub fn should_yield_background(&self) -> bool {
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.waiters.iter().any(|w| {
+            matches!(
+                w.class,
+                SchedulerClass::Interactive { .. } | SchedulerClass::Aux
+            )
+        }) || st.active.as_ref().is_some_and(|(_, cls)| {
+            matches!(
+                cls,
+                SchedulerClass::Interactive { .. } | SchedulerClass::Aux
+            )
+        })
+    }
+
+    pub fn has_waiters(&self) -> bool {
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        !st.waiters.is_empty()
+    }
+
+    pub fn wait_until_no_interactive_or_aux(&self, cancel: Option<&AtomicBool>) {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                break;
+            }
+            let high_prio_waiting = st.waiters.iter().any(|w| {
+                matches!(
+                    w.class,
+                    SchedulerClass::Interactive { .. } | SchedulerClass::Aux
+                )
+            });
+            let high_prio_active = st.active.as_ref().is_some_and(|(_, cls)| {
+                matches!(
+                    cls,
+                    SchedulerClass::Interactive { .. } | SchedulerClass::Aux
+                )
+            });
+            if !high_prio_waiting && !high_prio_active {
+                break;
+            }
+            st = self
+                .inner
+                .cv
+                .wait_timeout(st, QUANTUM_POLL_SLICE)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    pub fn snapshot(&self) -> GpuSchedulerSnapshot {
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut queued_interactive = 0usize;
+        let mut queued_aux = 0usize;
+        let mut queued_background = 0usize;
+        for w in &st.waiters {
+            match w.class {
+                SchedulerClass::Interactive { .. } => queued_interactive += 1,
+                SchedulerClass::Aux => queued_aux += 1,
+                SchedulerClass::Background { .. } => queued_background += 1,
+            }
+        }
+        GpuSchedulerSnapshot {
+            active_class: st.active.as_ref().map(|(_, cls)| cls.clone()),
+            queued_interactive,
+            queued_aux,
+            queued_background,
+            total_quanta: st.total_quanta,
+            aux_promotions: st.aux_promotions,
+            round_robin_switches: st.round_robin_switches,
+        }
+    }
+}
+
+pub(crate) trait DaemonEngineHook: Send + Sync {
+    fn on_prepare_for_sleep(&self, going_to_sleep: bool);
+    fn on_nvml_vram_action(&self, action: VramAction, snap: VramSnapshot);
+    fn try_shrink_for_peer(&self, target_bytes: usize) -> usize;
+}
+
+pub fn default_nvrtc_cache_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .map(|p| p.join("caldera").join("cubin"))
+}
+
+#[derive(Debug, Clone)]
+pub struct DaemonRuntimeConfig {
+    pub device_id: i32,
+    pub vram_broker: VramBrokerConfig,
+    pub host_memory_broker: HostMemoryBrokerConfig,
+    pub nvrtc_cache_dir: Option<PathBuf>,
+    pub bell_cores: Option<Vec<usize>>,
+    pub uring_entries: u32,
+    pub uring_staging_bytes: usize,
+    pub spawn_nvml_watcher: bool,
+    pub nvml_poll_interval: Duration,
+    pub spawn_sleep_monitor: bool,
+}
+
+impl Default for DaemonRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            device_id: 0,
+            vram_broker: VramBrokerConfig::default(),
+            host_memory_broker: HostMemoryBrokerConfig::default(),
+            nvrtc_cache_dir: default_nvrtc_cache_dir(),
+            bell_cores: None,
+            uring_entries: DEFAULT_QUEUE_DEPTH as u32,
+            uring_staging_bytes: DEFAULT_SHARED_URING_STAGING_BYTES,
+            spawn_nvml_watcher: true,
+            nvml_poll_interval: Duration::from_millis(300),
+            spawn_sleep_monitor: true,
+        }
+    }
+}
+
+impl DaemonRuntimeConfig {
+    pub fn from_policy(policy: &PolicyConfig) -> Self {
+        let headroom_bytes = policy.vram_headroom_mib.saturating_mul(1 << 20);
+        Self {
+            vram_broker: VramBrokerConfig {
+                budget_bytes: None,
+                headroom_bytes,
+                slab_bytes: VRAM_BROKER_SLAB_BYTES,
+                enforce_live_headroom: headroom_bytes > 0,
+            },
+            host_memory_broker: HostMemoryBrokerConfig::with_max_ram(
+                policy.max_ram_gib.map(|g| g << 30),
+            ),
+            spawn_nvml_watcher: headroom_bytes > 0,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DaemonRuntimeSnapshot {
+    pub vram_broker: VramBrokerSnapshot,
+    pub host_memory_broker: HostMemoryBrokerSnapshot,
+    pub gpu_scheduler: GpuSchedulerSnapshot,
+    pub sleep_inhibited: bool,
+    pub cuda_context_retained: bool,
+}
+
+type RegisteredHooks = Vec<(u64, Weak<dyn DaemonEngineHook>)>;
+
+fn collect_live_hooks(hooks_lock: &Mutex<RegisteredHooks>) -> Vec<Arc<dyn DaemonEngineHook>> {
+    let mut guard = hooks_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut live = Vec::with_capacity(guard.len());
+    guard.retain(|(_, weak)| {
+        if let Some(arc) = weak.upgrade() {
+            live.push(arc);
+            true
+        } else {
+            false
+        }
+    });
+    live
+}
+
+fn dispatch_daemon_sleep(
+    going_to_sleep: bool,
+    sleep_gate: &SleepGate,
+    hooks_lock: &Mutex<RegisteredHooks>,
+) {
+    let live = collect_live_hooks(hooks_lock);
+    if going_to_sleep {
+        sleep_gate.set_sleeping(true);
+        for hook in &live {
+            hook.on_prepare_for_sleep(true);
+        }
+        log_info(
+            "sleep",
+            "PrepareForSleep(true): drained active daemon steps and synchronized GPU streams",
+        );
+    } else {
+        for hook in &live {
+            hook.on_prepare_for_sleep(false);
+        }
+        sleep_gate.set_sleeping(false);
+        log_info("sleep", "PrepareForSleep(false): resumed daemon after wake");
+    }
+}
+
+pub struct DaemonRuntime {
+    pub caps: HardwareCaps,
+    pub device: Arc<SharedDeviceRuntime>,
+    pub host_memory_broker: Arc<HostMemoryBroker>,
+    pub shared_bell: Arc<SharedMoeBell>,
+    pub shared_uring: Arc<SharedUringDiskFallback>,
+    pub sleep_gate: Arc<SleepGate>,
+    pub gpu_scheduler: Arc<GpuScheduler>,
+    pub nvml_pending_shrink_bytes: Arc<AtomicUsize>,
+    nvrtc_cache_dir: Option<PathBuf>,
+    nvml_shrunk_bytes: Arc<AtomicU64>,
+    nvml_watcher: Option<NvmlVramWatcher>,
+    sleep_monitor: Option<SleepMonitor>,
+    hooks: Arc<Mutex<RegisteredHooks>>,
+    next_hook_id: AtomicU64,
+}
+
+impl DaemonRuntime {
+    pub fn new(config: DaemonRuntimeConfig) -> Result<Arc<Self>, EngineError> {
+        let caps = HardwareCaps::detect();
+        let allowed = allowed_cpu_set();
+        let bell_cores = if let Some(ref requested) = config.bell_cores {
+            let inter = intersect_cpu_list(requested, &allowed);
+            if inter.is_empty() {
+                intersect_cpu_list(&caps.cpu.e_cores, &allowed)
+            } else {
+                inter
+            }
+        } else {
+            intersect_cpu_list(&caps.cpu.e_cores, &allowed)
+        };
+        let shared_bell = if !bell_cores.is_empty() {
+            SharedMoeBell::with_cores(bell_cores, 80, caps.cpu.umwait_max_time)?
+        } else {
+            SharedMoeBell::from_topology(&caps.cpu)?
+        };
+
+        let shared_uring = Arc::new(SharedUringDiskFallback::with_config(
+            config.uring_entries,
+            config.uring_staging_bytes,
+        )?);
+
+        let device = SharedDeviceRuntime::new(
+            config.device_id,
+            config.vram_broker,
+            config.nvrtc_cache_dir.clone(),
+        )?;
+        let host_memory_broker = HostMemoryBroker::new(config.host_memory_broker);
+        let sleep_gate = Arc::new(SleepGate::new());
+        let gpu_scheduler = GpuScheduler::new_arc();
+        let nvml_pending_shrink_bytes = Arc::new(AtomicUsize::new(0));
+        let nvml_shrunk_bytes = Arc::new(AtomicU64::new(0));
+        let hooks: Arc<Mutex<RegisteredHooks>> = Arc::new(Mutex::new(Vec::new()));
+
+        let nvml_watcher = if config.spawn_nvml_watcher && config.vram_broker.headroom_bytes > 0 {
+            let pending_ref = Arc::clone(&nvml_pending_shrink_bytes);
+            let hooks_ref = Arc::clone(&hooks);
+            let dev_idx = u32::try_from(config.device_id.max(0)).unwrap_or(0);
+            match NvmlVramWatcher::start_with_shared_shrunk(
+                dev_idx,
+                config.vram_broker.headroom_bytes as u64,
+                config.nvml_poll_interval,
+                Arc::clone(&nvml_shrunk_bytes),
+                move |action, snap| {
+                    match action {
+                        VramAction::Shrink {
+                            target_release_bytes,
+                        } => {
+                            let target =
+                                usize::try_from(target_release_bytes).unwrap_or(usize::MAX);
+                            pending_ref.fetch_max(target, Ordering::AcqRel);
+                        }
+                        VramAction::Regrow { .. } => {
+                            pending_ref.store(0, Ordering::Release);
+                        }
+                        VramAction::Hold => {}
+                    }
+                    for hook in collect_live_hooks(&hooks_ref) {
+                        hook.on_nvml_vram_action(action, snap);
+                    }
+                },
+            ) {
+                Ok(w) => Some(w),
+                Err(e) => {
+                    log_debug("vram", &format!("daemon nvml watcher unavailable: {e}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let sleep_monitor = if config.spawn_sleep_monitor {
+            let sg = Arc::clone(&sleep_gate);
+            let hooks_ref = Arc::clone(&hooks);
+            let mon = SleepMonitor::start_system(move |going_to_sleep| {
+                dispatch_daemon_sleep(going_to_sleep, &sg, &hooks_ref);
+            });
+            if mon.is_none() {
+                log_debug(
+                    "sleep",
+                    "system dbus socket unavailable; daemon PrepareForSleep listener disabled",
+                );
+            }
+            mon
+        } else {
+            None
+        };
+
+        Ok(Arc::new(Self {
+            caps,
+            device,
+            host_memory_broker,
+            shared_bell,
+            shared_uring,
+            sleep_gate,
+            gpu_scheduler,
+            nvml_pending_shrink_bytes,
+            nvrtc_cache_dir: config.nvrtc_cache_dir,
+            nvml_shrunk_bytes,
+            nvml_watcher,
+            sleep_monitor,
+            hooks,
+            next_hook_id: AtomicU64::new(1),
+        }))
+    }
+
+    pub fn default_runtime() -> Result<Arc<Self>, EngineError> {
+        Self::new(DaemonRuntimeConfig::default())
+    }
+
+    pub(crate) fn shared_for_policy(policy: &PolicyConfig) -> Result<Arc<Self>, EngineError> {
+        static SHARED: OnceLock<Mutex<Weak<DaemonRuntime>>> = OnceLock::new();
+        let lock = SHARED.get_or_init(|| Mutex::new(Weak::new()));
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.upgrade() {
+            return Ok(existing);
+        }
+        let created = Self::new(DaemonRuntimeConfig::from_policy(policy))?;
+        *guard = Arc::downgrade(&created);
+        Ok(created)
+    }
+
+    pub(crate) fn register_engine_hook(&self, hook: Weak<dyn DaemonEngineHook>) -> u64 {
+        let id = self.next_hook_id.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(_, w)| w.strong_count() > 0);
+        guard.push((id, hook));
+        id
+    }
+
+    pub(crate) fn unregister_engine_hook(&self, id: u64) {
+        let mut guard = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(hid, w)| *hid != id && w.strong_count() > 0);
+    }
+
+    pub fn active_engine_count(&self) -> usize {
+        collect_live_hooks(&self.hooks).len()
+    }
+
+    pub fn nvml_shrunk_bytes(&self) -> &Arc<AtomicU64> {
+        &self.nvml_shrunk_bytes
+    }
+
+    pub fn nvrtc_cache_dir(&self) -> Option<&Path> {
+        self.nvrtc_cache_dir.as_deref()
+    }
+
+    pub fn latest_vram_snapshot(&self) -> Option<VramSnapshot> {
+        self.nvml_watcher
+            .as_ref()
+            .map(NvmlVramWatcher::latest_snapshot)
+    }
+
+    pub fn handle_prepare_for_sleep(&self, going_to_sleep: bool) {
+        dispatch_daemon_sleep(going_to_sleep, &self.sleep_gate, &self.hooks);
+    }
+
+    pub fn request_peer_vram_shrink(
+        &self,
+        target_bytes: usize,
+        exclude_hook_id: Option<u64>,
+    ) -> usize {
+        if target_bytes == 0 {
+            return 0;
+        }
+        let candidates: Vec<Arc<dyn DaemonEngineHook>> = {
+            let mut guard = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            guard.retain(|(hid, weak)| {
+                if let Some(arc) = weak.upgrade() {
+                    if exclude_hook_id != Some(*hid) {
+                        out.push(arc);
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+            out
+        };
+        let mut freed = 0usize;
+        for hook in candidates {
+            if freed >= target_bytes {
+                break;
+            }
+            freed = freed.saturating_add(hook.try_shrink_for_peer(target_bytes - freed));
+        }
+        freed
+    }
+
+    pub fn run_aux_with_broker<T, F>(
+        &self,
+        cancel: Option<&AtomicBool>,
+        f: F,
+    ) -> Result<T, EngineError>
+    where
+        F: FnOnce(&VramBroker) -> Result<T, caldera_models::ModelError>,
+    {
+        self.sleep_gate.wait_while_sleeping();
+        let _quantum = self
+            .gpu_scheduler
+            .acquire_quantum(SchedulerClass::Aux, cancel)?;
+        let broker = self.device.vram_broker()?;
+        let snap = broker.snapshot();
+        if snap.free_physical_slabs == 0 && snap.total_physical_slabs >= broker.max_slabs() {
+            let _ = self.request_peer_vram_shrink(broker.slab_bytes(), None);
+        }
+        let rt = self.device.runtime()?;
+        rt.bind_current_thread()?;
+        Ok(f(&broker)?)
+    }
+
+    pub fn vram_broker(&self) -> Result<Arc<VramBroker>, EngineError> {
+        Ok(self.device.vram_broker()?)
+    }
+
+    pub fn release_device_if_idle(&self) -> Result<bool, EngineError> {
+        Ok(self.device.release_if_idle()?)
+    }
+
+    pub fn host_memory_broker(&self) -> &Arc<HostMemoryBroker> {
+        &self.host_memory_broker
+    }
+
+    pub fn gpu_scheduler(&self) -> &Arc<GpuScheduler> {
+        &self.gpu_scheduler
+    }
+
+    pub fn device(&self) -> &Arc<SharedDeviceRuntime> {
+        &self.device
+    }
+
+    pub fn shared_bell(&self) -> &Arc<SharedMoeBell> {
+        &self.shared_bell
+    }
+
+    pub fn shared_uring(&self) -> &Arc<SharedUringDiskFallback> {
+        &self.shared_uring
+    }
+
+    pub fn sleep_gate(&self) -> &Arc<SleepGate> {
+        &self.sleep_gate
+    }
+
+    pub fn snapshot(&self) -> DaemonRuntimeSnapshot {
+        DaemonRuntimeSnapshot {
+            vram_broker: self.device.vram_broker_snapshot_if_active(),
+            host_memory_broker: self.host_memory_broker.snapshot(),
+            gpu_scheduler: self.gpu_scheduler.snapshot(),
+            sleep_inhibited: self.sleep_monitor.is_some() && !self.sleep_gate.is_sleeping(),
+            cuda_context_retained: self.device.is_context_retained(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn gpu_scheduler_round_robin_aux_antistarvation_and_bg_yield() {
+        let sched = GpuScheduler::new_arc();
+
+        let hold_initial = sched
+            .acquire_quantum(
+                SchedulerClass::Interactive {
+                    model_id: "bootstrap".to_string(),
+                },
+                None,
+            )
+            .unwrap();
+
+        let order = Arc::new(Mutex::new(Vec::<String>::new()));
+        let barrier_queued = Arc::new(AtomicUsize::new(0));
+
+        let spawn_interactive = |model: &'static str| {
+            let s = Arc::clone(&sched);
+            let ord = Arc::clone(&order);
+            let q = Arc::clone(&barrier_queued);
+            thread::spawn(move || {
+                for step in 0..6usize {
+                    if step == 0 {
+                        q.fetch_add(1, Ordering::AcqRel);
+                    }
+                    let lease = s
+                        .acquire_quantum(
+                            SchedulerClass::Interactive {
+                                model_id: model.to_string(),
+                            },
+                            None,
+                        )
+                        .unwrap();
+                    ord.lock().unwrap().push(model.to_string());
+                    thread::sleep(Duration::from_millis(12));
+                    drop(lease);
+                }
+            })
+        };
+
+        let s_bg = Arc::clone(&sched);
+        let ord_bg = Arc::clone(&order);
+        let q_bg = Arc::clone(&barrier_queued);
+        let bg_handle = thread::spawn(move || {
+            q_bg.fetch_add(1, Ordering::AcqRel);
+            let lease = s_bg
+                .acquire_quantum(
+                    SchedulerClass::Background {
+                        model_id: "bg-worker".to_string(),
+                    },
+                    None,
+                )
+                .unwrap();
+            ord_bg.lock().unwrap().push("bg".to_string());
+            drop(lease);
+        });
+
+        let t_a = spawn_interactive("mistral-5-nano");
+        let t_b = spawn_interactive("muse-glimmer-1.5-30b");
+
+        while barrier_queued.load(Ordering::Acquire) < 3 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let snap = sched.snapshot();
+            if snap.queued_interactive == 2 && snap.queued_background == 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let s_aux = Arc::clone(&sched);
+        let ord_aux = Arc::clone(&order);
+        let aux_enqueued = Arc::new(AtomicBool::new(false));
+        let aux_enq_flag = Arc::clone(&aux_enqueued);
+        let aux_handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(8));
+            aux_enq_flag.store(true, Ordering::Release);
+            let t0 = Instant::now();
+            let lease = s_aux.acquire_quantum(SchedulerClass::Aux, None).unwrap();
+            let waited = t0.elapsed();
+            ord_aux.lock().unwrap().push("aux".to_string());
+            drop(lease);
+            waited
+        });
+
+        drop(hold_initial);
+
+        let aux_waited = aux_handle.join().unwrap();
+        t_a.join().unwrap();
+        t_b.join().unwrap();
+        bg_handle.join().unwrap();
+
+        assert!(aux_enqueued.load(Ordering::Acquire));
+        let timeline = order.lock().unwrap().clone();
+        let snap = sched.snapshot();
+
+        assert_eq!(
+            timeline.last().map(String::as_str),
+            Some("bg"),
+            "background must yield until all interactive and aux work completes: {timeline:?}"
+        );
+        let aux_pos = timeline
+            .iter()
+            .position(|x| x == "aux")
+            .expect("aux ran in timeline");
+        assert!(
+            aux_pos < timeline.len() - 2,
+            "aux must be promoted under interactive load before interactive finishes: pos={aux_pos} timeline={timeline:?}"
+        );
+        assert!(
+            aux_waited >= Duration::from_millis(45) && aux_waited < Duration::from_millis(120),
+            "aux wait should promote around 50ms: waited={aux_waited:?}"
+        );
+        assert!(
+            snap.aux_promotions >= 1,
+            "expected at least 1 aux anti-starvation promotion, got {snap:?}"
+        );
+        assert!(
+            snap.round_robin_switches >= 8,
+            "expected cross-model round-robin switches >= 8 across 12 interactive quanta, got {} timeline={timeline:?}",
+            snap.round_robin_switches
+        );
+
+        let interactive_only: Vec<&str> = timeline
+            .iter()
+            .map(String::as_str)
+            .filter(|&s| s == "mistral-5-nano" || s == "muse-glimmer-1.5-30b")
+            .collect();
+        assert_eq!(interactive_only.len(), 12);
+        let mut max_streak = 1usize;
+        let mut cur_streak = 1usize;
+        for w in interactive_only.windows(2) {
+            if w[0] == w[1] {
+                cur_streak += 1;
+                max_streak = max_streak.max(cur_streak);
+            } else {
+                cur_streak = 1;
+            }
+        }
+        assert_eq!(
+            max_streak, 1,
+            "interactive models must alternate round-robin without streaks: {interactive_only:?}"
+        );
+
+        let cancel_flag = AtomicBool::new(true);
+        assert!(
+            sched
+                .acquire_quantum(SchedulerClass::Aux, Some(&cancel_flag))
+                .is_err()
+        );
+    }
+}

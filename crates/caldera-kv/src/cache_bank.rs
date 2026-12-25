@@ -1,4 +1,4 @@
-use crate::{InclusiveDecayLfuCache, KvError, PromotionOp};
+use crate::{InclusiveDecayLfuCache, KvError, PromotionOp, assert_arena_invariants};
 use caldera_cuda::{CuDevicePtr, TwoSidedSuperblockArena};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -309,6 +309,7 @@ impl ExpertCacheBank {
         arena: &mut TwoSidedSuperblockArena,
         expert_blob_bytes: usize,
     ) -> Result<usize, KvError> {
+        assert_arena_invariants(arena)?;
         if expert_blob_bytes == 0 || arena.superblock_bytes == 0 {
             return Err(KvError::InvalidSlotSize(expert_blob_bytes));
         }
@@ -375,6 +376,7 @@ impl ExpertCacheBank {
         expert_blob_bytes: usize,
         weights: &[u32],
     ) -> Result<usize, KvError> {
+        assert_arena_invariants(arena)?;
         if expert_blob_bytes == 0 || arena.superblock_bytes == 0 {
             return Err(KvError::InvalidSlotSize(expert_blob_bytes));
         }
@@ -472,6 +474,7 @@ impl ExpertCacheBank {
         blocks_to_add: usize,
         weights: &[u32],
     ) -> Result<usize, KvError> {
+        assert_arena_invariants(arena)?;
         if blocks_to_add == 0
             || self.expert_blob_bytes == 0
             || arena.superblock_bytes == 0
@@ -1041,7 +1044,7 @@ impl ExpertCacheBank {
             layer: op.layer,
             num_layers,
         })?;
-        if op.slot >= cache.num_slots() {
+        if op.slot >= cache.num_slots() || op.expert_id >= self.num_experts {
             return Err(KvError::InvalidSlotSize(op.slot));
         }
         self.slot_pending[op.layer][op.slot] = false;
@@ -1228,6 +1231,10 @@ impl ExpertCacheBank {
         arena: &mut TwoSidedSuperblockArena,
         blocks_to_free: usize,
     ) -> usize {
+        assert!(
+            arena.expert_hi <= arena.kv_lo && arena.kv_lo <= arena.total_blocks,
+            "arena invariant violated during expert shrink"
+        );
         if blocks_to_free == 0 || arena.expert_hi == 0 {
             return 0;
         }

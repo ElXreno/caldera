@@ -6,6 +6,8 @@ license-file.workspace = true
 
 [dependencies]
 blake3.workspace = true
+caldera-cpu.workspace = true
 caldera-hal.workspace = true
+caldera-io.workspace = true
 libc.workspace = true
 thiserror.workspace = true

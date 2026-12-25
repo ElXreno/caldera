@@ -1,11 +1,12 @@
 #![allow(clippy::needless_range_loop)]
 
 use caldera_cuda::{
-    CudaRuntime, EagerDebugTap, KernelLibrary, NvFp4DecodeGemvParams, NvFp4Epilogue,
-    NvrtcGemmBackend, nvfp4_planes_bytes,
+    CudaRuntime, EagerDebugTap, GpuBuffer, KernelLibrary, NvFp4DecodeGemvParams, NvFp4Epilogue,
+    NvrtcGemmBackend, OwnedCuEvent, VRAM_BROKER_SLAB_BYTES, VramBroker, nvfp4_planes_bytes,
 };
 use caldera_formats::{Abl4File, Abl4Header, Abl4Layer};
-use caldera_hal::DType;
+use caldera_hal::{DType, HostMemoryBroker, HostMemoryBrokerConfig};
+use caldera_models::backend::{DraftProposal, ModelBackend, PosEncodingKind, StepBatchItem};
 use caldera_models::common::adapters::load_abliteration_adapter;
 use caldera_models::muse_glimmer::{
     CpuMuseGlimmerRef, MuseGlimmerLoadOptions, MuseGlimmerModel, make_synthetic_muse_glimmer,
@@ -13,6 +14,7 @@ use caldera_models::muse_glimmer::{
 };
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn glimmer_model_path_from_env() -> Option<PathBuf> {
@@ -60,25 +62,28 @@ impl Drop for TempDir {
 }
 
 struct GpuCtx {
-    gemm: Box<NvrtcGemmBackend<'static>>,
-    kernels: Box<KernelLibrary<'static>>,
-    rt: Box<CudaRuntime>,
+    gemm: Arc<NvrtcGemmBackend>,
+    kernels: Arc<KernelLibrary>,
+    rt: Arc<CudaRuntime>,
 }
 
 impl GpuCtx {
     fn new(nvrtc_cache: Option<&Path>) -> Self {
-        let rt = Box::new(CudaRuntime::new(0).expect("CUDA runtime required"));
-        let rt_static: &'static CudaRuntime = unsafe { &*((&*rt) as *const CudaRuntime) };
-        let kernels = Box::new(
-            KernelLibrary::load(rt_static, nvrtc_cache).expect("NVRTC kernel compile failed"),
-        );
-        let gemm = Box::new(
-            NvrtcGemmBackend::new(rt_static, nvrtc_cache).expect("NVRTC GEMM init failed"),
-        );
+        let rt = CudaRuntime::new(0).expect("CUDA runtime required");
+        let kernels =
+            Arc::new(KernelLibrary::load(&rt, nvrtc_cache).expect("NVRTC kernel compile failed"));
+        let gemm =
+            Arc::new(NvrtcGemmBackend::new(&rt, nvrtc_cache).expect("NVRTC GEMM init failed"));
         Self { gemm, kernels, rt }
     }
 
-    fn refs(&self) -> (&CudaRuntime, &KernelLibrary<'_>, &NvrtcGemmBackend<'_>) {
+    fn refs(
+        &self,
+    ) -> (
+        &Arc<CudaRuntime>,
+        &Arc<KernelLibrary>,
+        &Arc<NvrtcGemmBackend>,
+    ) {
         (&self.rt, &self.kernels, &self.gemm)
     }
 }
@@ -191,6 +196,7 @@ fn synthetic_muse_glimmer_oracle_parity_and_sanitizer() {
             nvrtc_cache_dir: Some(nvrtc_cache.clone()),
             abl4: None,
             kv_dtype: DType::NvFp4,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -642,6 +648,7 @@ fn real_muse_glimmer_basalt_oracle_if_present() {
             nvrtc_cache_dir: Some(nvrtc_cache),
             abl4: abl_opt,
             kv_dtype: DType::NvFp4,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -833,6 +840,7 @@ fn bench_muse_glimmer_sm120_roofline() {
             nvrtc_cache_dir: Some(nvrtc_cache),
             abl4: None,
             kv_dtype: DType::NvFp4,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -869,7 +877,8 @@ fn bench_muse_glimmer_sm120_roofline() {
     ];
 
     let scratch_bytes = 64usize << 20;
-    let d_scratch = rt.alloc_bytes(scratch_bytes).unwrap();
+    let scratch_buf = GpuBuffer::alloc(rt, scratch_bytes).unwrap();
+    let d_scratch = scratch_buf.dev_ptr();
     rt.memset_async(d_scratch, 0, scratch_bytes, rt.compute_stream)
         .unwrap();
 
@@ -877,10 +886,12 @@ fn bench_muse_glimmer_sm120_roofline() {
         let w_bytes = nvfp4_planes_bytes(n, k);
         let pair_mult = if is_swiglu { 2usize } else { 1usize };
         let copies = ((160usize << 20) / (w_bytes * pair_mult).max(1)).clamp(1, 12);
-        let d_w = rt.alloc_bytes(copies * pair_mult * w_bytes).unwrap();
+        let w_buf = GpuBuffer::alloc(rt, copies * pair_mult * w_bytes).unwrap();
+        let d_w = w_buf.dev_ptr();
         rt.memset_async(d_w, 0x34, copies * pair_mult * w_bytes, rt.compute_stream)
             .unwrap();
-        let d_x = rt.alloc_bytes((m as usize) * (k as usize) * 2).unwrap();
+        let x_buf = GpuBuffer::alloc(rt, (m as usize) * (k as usize) * 2).unwrap();
+        let d_x = x_buf.dev_ptr();
         rt.memset_async(
             d_x,
             0x3c,
@@ -888,7 +899,8 @@ fn bench_muse_glimmer_sm120_roofline() {
             rt.compute_stream,
         )
         .unwrap();
-        let d_y = rt.alloc_bytes((m as usize) * (n as usize) * 4).unwrap();
+        let y_buf = GpuBuffer::alloc(rt, (m as usize) * (n as usize) * 4).unwrap();
+        let d_y = y_buf.dev_ptr();
 
         let iters = if n >= 100_000 { 24usize } else { 80usize };
         for wi in 0..6usize {
@@ -926,9 +938,9 @@ fn bench_muse_glimmer_sm120_roofline() {
         }
         rt.blocking_sync_compute().unwrap();
 
-        let ev0 = rt.create_timing_event().unwrap();
-        let ev1 = rt.create_timing_event().unwrap();
-        rt.record_event(ev0, rt.compute_stream).unwrap();
+        let ev0 = OwnedCuEvent::new_timing(rt).unwrap();
+        let ev1 = OwnedCuEvent::new_timing(rt).unwrap();
+        ev0.record(rt.compute_stream).unwrap();
         for it in 0..iters {
             let base = d_w + ((it % copies) * pair_mult * w_bytes) as u64;
             let epi = if is_swiglu {
@@ -962,14 +974,12 @@ fn bench_muse_glimmer_sm120_roofline() {
             )
             .unwrap();
         }
-        rt.record_event(ev1, rt.compute_stream).unwrap();
-        rt.synchronize_event(ev1).unwrap();
-        let ms = rt.event_elapsed_ms(ev0, ev1).unwrap() as f64;
-        rt.destroy_event(ev0).unwrap();
-        rt.destroy_event(ev1).unwrap();
-        let _ = rt.free_bytes(d_y);
-        let _ = rt.free_bytes(d_x);
-        let _ = rt.free_bytes(d_w);
+        ev1.record(rt.compute_stream).unwrap();
+        ev1.synchronize().unwrap();
+        let ms = ev1.elapsed_ms_since(&ev0).unwrap() as f64;
+        drop(y_buf);
+        drop(x_buf);
+        drop(w_buf);
 
         let us = (ms * 1000.0) / (iters as f64);
         let y_elem = if is_swiglu { 2usize } else { 4usize };
@@ -991,7 +1001,7 @@ fn bench_muse_glimmer_sm120_roofline() {
             );
         }
     }
-    let _ = rt.free_bytes(d_scratch);
+    drop(scratch_buf);
 
     if let Some(pack_buf) = glimmer_model_path_from_env() {
         let pack_path = pack_buf.as_path();
@@ -1013,6 +1023,7 @@ fn bench_muse_glimmer_sm120_roofline() {
                 nvrtc_cache_dir: Some(shared_nvrtc_cache_dir()),
                 abl4: abl_opt,
                 kv_dtype: DType::NvFp4,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1038,28 +1049,26 @@ fn bench_muse_glimmer_sm120_roofline() {
         let _ = real_m
             .forward_decode_segments(&[(0, &lin16)], &[], false, false)
             .unwrap();
-        let ev0 = rt.create_timing_event().unwrap();
-        let ev1 = rt.create_timing_event().unwrap();
-        rt.record_event(ev0, rt.compute_stream).unwrap();
+        let ev0 = OwnedCuEvent::new_timing(rt).unwrap();
+        let ev1 = OwnedCuEvent::new_timing(rt).unwrap();
+        ev0.record(rt.compute_stream).unwrap();
         for _ in 0..20 {
             let _ = real_m
                 .forward_decode_segments(&[(0, &lin16)], &[], false, false)
                 .unwrap();
         }
-        rt.record_event(ev1, rt.compute_stream).unwrap();
-        rt.synchronize_event(ev1).unwrap();
-        let lin16_ms = (rt.event_elapsed_ms(ev0, ev1).unwrap() as f64) / 20.0;
+        ev1.record(rt.compute_stream).unwrap();
+        ev1.synchronize().unwrap();
+        let lin16_ms = (ev1.elapsed_ms_since(&ev0).unwrap() as f64) / 20.0;
 
-        rt.record_event(ev0, rt.compute_stream).unwrap();
+        ev0.record(rt.compute_stream).unwrap();
         for _ in 0..20 {
             let _ = real_m.draft_dflash2_slot(0, cur, 15).unwrap();
         }
-        rt.record_event(ev1, rt.compute_stream).unwrap();
-        rt.synchronize_event(ev1).unwrap();
-        let df15_ms = (rt.event_elapsed_ms(ev0, ev1).unwrap() as f64) / 20.0;
+        ev1.record(rt.compute_stream).unwrap();
+        ev1.synchronize().unwrap();
+        let df15_ms = (ev1.elapsed_ms_since(&ev0).unwrap() as f64) / 20.0;
         println!("real_52L_pos260 lin16_ms={lin16_ms:.3} df15_ms={df15_ms:.3}");
-        rt.destroy_event(ev0).unwrap();
-        rt.destroy_event(ev1).unwrap();
     }
 }
 
@@ -1185,6 +1194,7 @@ fn real_muse_glimmer_vision_720p_1440p_bench_and_parity() {
             nvrtc_cache_dir: Some(nvrtc_cache),
             abl4: None,
             kv_dtype: DType::NvFp4,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1316,6 +1326,7 @@ fn real_muse_glimmer_vision_sanitizer_and_prefill_span() {
             nvrtc_cache_dir: Some(nvrtc_cache),
             abl4: None,
             kv_dtype: DType::NvFp4,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1339,4 +1350,300 @@ fn real_muse_glimmer_vision_sanitizer_and_prefill_span() {
         .prefill_tokens(0, &mm_prompt, &[png_tiny.as_slice()], &[], true, &tap)
         .unwrap();
     assert!(pf.logits.as_ref().unwrap().iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn synthetic_muse_glimmer_backend_traits_elastic_park_warm_spec() {
+    let dir = TempDir::new("muse_glimmer_backend_traits");
+    let (cfg, synth) = make_synthetic_muse_glimmer(8, true);
+    let basalt_path = write_synthetic_muse_glimmer_basalt(&dir.path, &cfg, &synth).unwrap();
+
+    let nvrtc_cache = shared_nvrtc_cache_dir();
+    let gpu = GpuCtx::new(Some(&nvrtc_cache));
+    let (rt, kernels, gemm) = gpu.refs();
+
+    let broker = VramBroker::with_budget(rt, 4 * VRAM_BROKER_SLAB_BYTES, 64 << 20).unwrap();
+    let host_broker = HostMemoryBroker::new(HostMemoryBrokerConfig::manual());
+
+    let mut model = MuseGlimmerModel::load_basalt(
+        rt,
+        kernels,
+        gemm,
+        &basalt_path,
+        MuseGlimmerLoadOptions {
+            ctx_size: 256,
+            near_kv_cells: Some(64),
+            farkv_chunk_cells: Some(32),
+            nvrtc_cache_dir: Some(nvrtc_cache),
+            abl4: None,
+            kv_dtype: DType::NvFp4,
+            vram_broker: Some(Arc::clone(&broker)),
+            shared_uring: None,
+            host_memory_broker: Some(Arc::clone(&host_broker)),
+            elastic_kv_initial_slabs: Some(2),
+        },
+    )
+    .unwrap();
+
+    assert_eq!(model.topology().max_batch_slots, 2);
+    assert_eq!(model.topology().pos_encoding, PosEncodingKind::Linear1D);
+    assert_eq!(model.topology().kv_slots.len(), 3);
+    assert_eq!(model.topology().running_state.regions.len(), 2);
+    assert!(model.as_speculative().is_some());
+    assert!(model.as_vision().is_none());
+    assert!(model.as_prefix_parkable().is_some());
+    assert!(model.as_vram_shrinkable().is_some());
+    assert!(model.as_warm_ram_standby().is_some());
+
+    assert_eq!(broker.snapshot().total_leased_slabs(), 2);
+    let vram_initial = model.vram_used_bytes();
+    let elastic_initial = model.as_vram_shrinkable().unwrap().vram_elastic_bytes();
+    assert_eq!(elastic_initial, VRAM_BROKER_SLAB_BYTES);
+
+    let prompt: Vec<u32> = (0..24).map(|i| ((i * 13 + 7) % 480) as u32).collect();
+    let pf_base = ModelBackend::prefill_chunk(&mut model, 0, &prompt, &[]).unwrap();
+    assert!(pf_base.logits_f32.is_some());
+    let dec_base = ModelBackend::decode_one(&mut model, 0, 31, true).unwrap();
+
+    ModelBackend::reset_seq(&mut model, 0).unwrap();
+    let _ = ModelBackend::prefill_chunk(&mut model, 0, &prompt, &[]).unwrap();
+    let shrunk_bytes = model
+        .as_vram_shrinkable()
+        .unwrap()
+        .shrink_vram_bytes(VRAM_BROKER_SLAB_BYTES)
+        .unwrap();
+    assert_eq!(shrunk_bytes, VRAM_BROKER_SLAB_BYTES);
+    assert_eq!(broker.snapshot().total_leased_slabs(), 1);
+    assert!(broker.snapshot().free_physical_slabs >= 1);
+    assert_eq!(
+        model.vram_used_bytes(),
+        vram_initial - VRAM_BROKER_SLAB_BYTES
+    );
+    assert_eq!(model.as_vram_shrinkable().unwrap().vram_elastic_bytes(), 0);
+
+    let dec_shrunk = ModelBackend::decode_one(&mut model, 0, 31, true).unwrap();
+    assert_eq!(dec_shrunk.argmax_token, dec_base.argmax_token);
+    assert_eq!(dec_shrunk.logits_f32, dec_base.logits_f32);
+
+    let regrown_bytes = model
+        .as_vram_shrinkable()
+        .unwrap()
+        .regrow_vram_bytes(VRAM_BROKER_SLAB_BYTES)
+        .unwrap();
+    assert_eq!(regrown_bytes, VRAM_BROKER_SLAB_BYTES);
+    assert_eq!(broker.snapshot().total_leased_slabs(), 2);
+    assert_eq!(model.vram_used_bytes(), vram_initial);
+
+    ModelBackend::reset_seq(&mut model, 0).unwrap();
+    ModelBackend::reset_seq(&mut model, 1).unwrap();
+    let page_toks = model.as_prefix_parkable().unwrap().park_page_tokens();
+    assert_eq!(page_toks, 32);
+    let expected_schema_hash = model.topology().v3_schema_hash();
+    assert_eq!(
+        model.as_prefix_parkable().unwrap().park_schema_hash(),
+        expected_schema_hash
+    );
+
+    let long_len = 2 * page_toks + 9;
+    let long_prompt: Vec<u32> = (0..long_len).map(|i| ((i * 17 + 5) % 480) as u32).collect();
+    let _ = ModelBackend::prefill_chunk(&mut model, 0, &long_prompt, &[]).unwrap();
+    assert!(model.far_kv_chunk_count(0) >= 1);
+
+    let page0 = model
+        .as_prefix_parkable()
+        .unwrap()
+        .export_kv_page(0, 0)
+        .unwrap();
+    let page1 = model
+        .as_prefix_parkable()
+        .unwrap()
+        .export_kv_page(0, 1)
+        .unwrap();
+    let parked_state = model
+        .as_prefix_parkable()
+        .unwrap()
+        .export_running_state(0)
+        .unwrap();
+    assert_eq!(parked_state.token_count, long_len);
+
+    let dec_after_long = ModelBackend::decode_one(&mut model, 0, 77, true).unwrap();
+
+    let restored_full = model
+        .as_prefix_parkable()
+        .unwrap()
+        .restore_kv_pages_and_state(1, 0, &[&page0, &page1], &parked_state)
+        .unwrap();
+    assert_eq!(restored_full, long_len);
+    let dec_restored_full = ModelBackend::decode_one(&mut model, 1, 77, true).unwrap();
+    assert_eq!(dec_restored_full.argmax_token, dec_after_long.argmax_token);
+    let full_restore_cos = cosine_similarity(
+        dec_restored_full.logits_f32.as_ref().unwrap(),
+        dec_after_long.logits_f32.as_ref().unwrap(),
+    );
+    assert!(
+        full_restore_cos >= 0.999999,
+        "full PrefixParkable restore cos={full_restore_cos}"
+    );
+
+    let restored_partial = model
+        .as_prefix_parkable()
+        .unwrap()
+        .restore_kv_pages_and_state(0, 1, &[&page1], &parked_state)
+        .unwrap();
+    assert_eq!(restored_partial, long_len);
+    let dec_restored_partial = ModelBackend::decode_one(&mut model, 0, 77, true).unwrap();
+    assert_eq!(
+        dec_restored_partial.argmax_token,
+        dec_after_long.argmax_token
+    );
+    let partial_restore_cos = cosine_similarity(
+        dec_restored_partial.logits_f32.as_ref().unwrap(),
+        dec_after_long.logits_f32.as_ref().unwrap(),
+    );
+    assert!(
+        partial_restore_cos >= 0.999999,
+        "partial PrefixParkable restore cos={partial_restore_cos}"
+    );
+
+    let batch_outs = ModelBackend::decode_batch(
+        &mut model,
+        &[
+            StepBatchItem {
+                seq_slot: 0,
+                token: dec_after_long.argmax_token,
+                banned_tokens: &[dec_after_long.argmax_token],
+            },
+            StepBatchItem {
+                seq_slot: 1,
+                token: dec_after_long.argmax_token,
+                banned_tokens: &[],
+            },
+        ],
+        false,
+    )
+    .unwrap();
+    assert_eq!(batch_outs.len(), 2);
+    assert_ne!(batch_outs[0].argmax_token, dec_after_long.argmax_token);
+
+    let abl = make_synthetic_abl4(cfg.block_count, cfg.hidden_size);
+    model.swap_abl4(Some(&abl), 1.0).unwrap();
+    ModelBackend::reset_seq(&mut model, 0).unwrap();
+    ModelBackend::reset_seq(&mut model, 1).unwrap();
+    let pf_pre_warm = ModelBackend::prefill_chunk(&mut model, 0, &prompt, &[]).unwrap();
+    let dec_pre_warm = ModelBackend::decode_one(&mut model, 0, 29, true).unwrap();
+
+    let vram_before_demote = model.vram_used_bytes();
+    assert!(vram_before_demote > 0);
+    let freed_demote1 = model
+        .as_warm_ram_standby()
+        .unwrap()
+        .demote_to_warm_ram()
+        .unwrap();
+    assert_eq!(freed_demote1, vram_before_demote);
+    assert!(model.as_warm_ram_standby().unwrap().is_demoted());
+    assert_eq!(model.vram_used_bytes(), 0);
+    assert_eq!(broker.snapshot().total_leased_slabs(), 0);
+    assert!(ModelBackend::prefill_chunk(&mut model, 0, &prompt, &[]).is_err());
+
+    let restored_promote1 = model
+        .as_warm_ram_standby()
+        .unwrap()
+        .promote_from_warm_ram()
+        .unwrap();
+    assert_eq!(restored_promote1, vram_before_demote);
+    assert!(!model.as_warm_ram_standby().unwrap().is_demoted());
+    assert_eq!(broker.snapshot().total_leased_slabs(), 2);
+
+    let freed_demote2 = model
+        .as_warm_ram_standby()
+        .unwrap()
+        .demote_to_warm_ram()
+        .unwrap();
+    assert_eq!(freed_demote2, vram_before_demote);
+    let restored_promote2 = model
+        .as_warm_ram_standby()
+        .unwrap()
+        .promote_from_warm_ram()
+        .unwrap();
+    assert_eq!(restored_promote2, vram_before_demote);
+
+    let pf_post_warm = ModelBackend::prefill_chunk(&mut model, 0, &prompt, &[]).unwrap();
+    let dec_post_warm = ModelBackend::decode_one(&mut model, 0, 29, true).unwrap();
+    assert_eq!(pf_post_warm.argmax_token, pf_pre_warm.argmax_token);
+    assert_eq!(pf_post_warm.logits_f32, pf_pre_warm.logits_f32);
+    assert_eq!(dec_post_warm.argmax_token, dec_pre_warm.argmax_token);
+    assert_eq!(dec_post_warm.logits_f32, dec_pre_warm.logits_f32);
+    model.swap_abl4(None, 0.0).unwrap();
+
+    ModelBackend::reset_seq(&mut model, 0).unwrap();
+    let pf_ref = ModelBackend::prefill_chunk(&mut model, 0, &prompt, &[]).unwrap();
+    let mut ref_gen = vec![pf_ref.argmax_token];
+    while ref_gen.len() < 6 {
+        let last = *ref_gen.last().unwrap();
+        let step = ModelBackend::decode_one(&mut model, 0, last, false).unwrap();
+        ref_gen.push(step.argmax_token);
+    }
+
+    ModelBackend::reset_seq(&mut model, 0).unwrap();
+    let pf_spec = ModelBackend::prefill_chunk(&mut model, 0, &prompt, &[]).unwrap();
+    let mut spec_gen = vec![pf_spec.argmax_token];
+    let mut cur_tok = pf_spec.argmax_token;
+    {
+        let spec = model.as_speculative().unwrap();
+        assert_eq!(spec.max_draft_depth(), 15);
+        assert!(spec.owns_kv_cache());
+    }
+    let mut saw_tree_proposal = false;
+    while spec_gen.len() < 6 {
+        let rem = 6 - spec_gen.len();
+        let prop = model
+            .as_speculative()
+            .unwrap()
+            .draft_proposal(0, cur_tok, 7.min(rem))
+            .unwrap();
+        if matches!(prop, DraftProposal::Tree { .. }) {
+            saw_tree_proposal = true;
+        }
+        let ver = model
+            .as_speculative()
+            .unwrap()
+            .verify_proposal(0, &prop, 0.0, 1.0, &[])
+            .unwrap();
+        for &at in &ver.accepted_tokens {
+            if spec_gen.len() < 6 {
+                spec_gen.push(at);
+            }
+        }
+        if spec_gen.len() < 6 {
+            spec_gen.push(ver.bonus_token);
+        }
+        cur_tok = ver.bonus_token;
+    }
+    assert!(saw_tree_proposal, "expected UBTree DraftProposal::Tree");
+    assert_eq!(spec_gen, ref_gen);
+
+    let len_before_chain = ModelBackend::seq_len(&model, 0);
+    let _ = model
+        .as_speculative()
+        .unwrap()
+        .draft_proposal(0, cur_tok, 4)
+        .unwrap();
+    let chain_prop = DraftProposal::Chain {
+        tokens: vec![11, 22, 33, 44],
+        proposal_probs: Some(vec![0.5, 0.5, 0.5, 0.5]),
+    };
+    let chain_ver = model
+        .as_speculative()
+        .unwrap()
+        .verify_proposal(0, &chain_prop, 0.8, 0.9, &[0])
+        .unwrap();
+    assert_ne!(chain_ver.bonus_token, 0);
+    assert_eq!(
+        chain_ver.p_max_values.len(),
+        1 + chain_ver.accepted_tokens.len()
+    );
+    assert_eq!(
+        ModelBackend::seq_len(&model, 0),
+        len_before_chain + 1 + chain_ver.accepted_tokens.len()
+    );
 }

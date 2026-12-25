@@ -1,15 +1,19 @@
 use super::aux_kernels::AuxKernelLib;
 use super::{
-    ActivationScratch, BASE_SCRATCH_CHUNK, BELL_PREFILL_BANK_TASKS, BlockWeightPtrs, MAX_BATCH,
-    MAX_DRAFT_CHAIN_DEPTH, MAX_GRAPH_TOKENS, MAX_LOGITS_BATCH, MAX_PROMPT_CHUNK, MAX_VERIFY_REPLAY,
-    MISTRAL5_CUSTOM_SLOT_WEIGHTS, Mistral5LoadOptions, Mistral5Model, Mistral5PhaseProfile,
-    Mistral5VisionState, MoeWeightPtrs, MtpWeightPtrs, SeqRuntimeState, StepParamBuffers,
-    SubPhaseTimers, VisionEncoder, VisionEncoderConfig, VisionMediaCache,
+    ActivationScratch, BASE_SCRATCH_CHUNK, BELL_PREFILL_BANK_TASKS, BlockWeightPtrs,
+    HostBrokerRegistration, MAX_BATCH, MAX_DRAFT_CHAIN_DEPTH, MAX_GRAPH_TOKENS, MAX_LOGITS_BATCH,
+    MAX_PROMPT_CHUNK, MAX_VERIFY_REPLAY, MISTRAL5_CUSTOM_SLOT_WEIGHTS, Mistral5Bell,
+    Mistral5DiskFallback, Mistral5LoadOptions, Mistral5Model, Mistral5PhaseProfile,
+    Mistral5VisionState, MoeWeightPtrs, MtpWeightPtrs, SeqRuntimeState, SharedBasaltDiskFallback,
+    StandbyShadowEvictor, StepParamBuffers, SubPhaseTimers, VisionEncoder, VisionEncoderConfig,
+    VisionMediaCache,
 };
+use crate::backend::{ModelTopology, PosEncodingKind, SideTableSchema};
 use crate::common::adapters::{RuntimeAdapterSlots, compute_adapter_identity_hash};
 use crate::common::arena_host::{
-    BasaltUringDiskFallback, DensePlanner, HostTokenEmbd, capture_mem_audit, init_vram_arena,
-    lend_free_sbs_to_experts, load_host_vmm_experts_from_basalt, reclaim_expert_sbs,
+    BasaltUringDiskFallback, DensePlanner, HostTokenEmbd, capture_mem_audit,
+    init_brokered_vram_arena, lend_free_sbs_to_experts,
+    load_host_vmm_experts_from_basalt_with_fallback, reclaim_expert_sbs,
     upload_dense_slab_from_basalt,
 };
 use crate::common::kv::{
@@ -18,41 +22,299 @@ use crate::common::kv::{
 };
 use crate::common::moe::{
     create_moe_bell_for_store, detect_mxfp4_down_colmajor, poll_and_sync_promotions_common,
-    schedule_async_promotions_common, seed_expert_cache_to_vram,
+    register_store_on_shared_bell, schedule_async_promotions_common, seed_expert_cache_to_vram,
 };
 use crate::common::spec::{DRAFT_VOCAB_DYN_CAP, DraftVocabState, kept_token_count};
 use crate::common::vision::{PinnedVisionWeights, VisionPinGate};
 use crate::common::{
-    KV_HEADROOM_SUPERBLOCKS, MatrixWeightPtr, SUPERBLOCK_BYTES, TENSOR_ALIGN, align_up, check_cu,
+    COARSE_VRAM_SLAB_BYTES, KV_HEADROOM_SUPERBLOCKS, MatrixWeightPtr, SUPERBLOCK_BYTES,
+    TENSOR_ALIGN, align_up,
 };
 use crate::mistral5_profile::MISTRAL5_RANKED_EXPERTS;
 use crate::{Mistral5BlockKind, Mistral5BlockSpec, Mistral5Config, ModelConfig, ModelError};
 use caldera_cpu::BellControlBlock;
 use caldera_cuda::{
-    CuDevicePtr, CuStream, CudaRuntime, HostExpertDiskFallback, HostVmmExpertStore, KernelLibrary,
-    MISTRAL5_HOST_CHUNK_BYTES, MXFP4_QUANT3_BLOCK_BYTES, MappedBellBuffer, MxHeadProxyPackParams,
-    NvrtcGemmBackend, SideStreamForkJoin, mx_head_proxy_bytes,
+    ArenaOwnerId, BrokeredVmmArena, CuDevicePtr, CuStream, CudaRuntimeRef, GpuBuffer,
+    HostVmmExpertStore, KernelLibrary, MISTRAL5_HOST_CHUNK_BYTES, MXFP4_QUANT3_BLOCK_BYTES,
+    MappedBellBuffer, MxHeadProxyPackParams, NvrtcGemmBackend, OwnedCuEvent, OwnedCuStream,
+    PinnedHostMmap, SideStreamForkJoin, TwoSidedSuperblockArena, VramBroker, WarmGpuSlice,
+    WarmRamBundle, mx_head_proxy_bytes,
 };
-use caldera_formats::{Abl4File, BasaltFile, DenseLoraFile};
-use caldera_hal::{DType, HardwareCaps, RamBudgetController, read_mem_snapshot};
+use caldera_formats::{Abl4File, BasaltFile, DenseLoraFile, ExpertLayoutTable, WeightFormat};
+use caldera_hal::{
+    DType, EvictionTier, HardwareCaps, HostEvictionCallback, RamBudgetController, read_mem_snapshot,
+};
 use caldera_kv::{
     AsyncPromotionOp, BlockHash, CachePhase, ExpertCacheBank, GdpCheckpointHandle,
-    GdpCheckpointPool, K_VICTIM_HALF_LIFE, KvPageHandle, KvPageLayout, PagedKvAllocator, PrefixDag,
+    GdpCheckpointPool, K_VICTIM_HALF_LIFE, KvPageHandle, KvPageLayout, KvSlotKind, KvSlotSchema,
+    PagedKvAllocator, PrefixDag, RunningStateRegion, RunningStateSchema,
 };
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-impl<'a> Mistral5Model<'a> {
-    pub fn open(
-        rt: &'a CudaRuntime,
-        kernels: &'a KernelLibrary<'a>,
-        gemm: &'a NvrtcGemmBackend<'a>,
+struct HostExpertStoreEvictor {
+    store: Arc<HostVmmExpertStore>,
+}
+
+impl HostEvictionCallback for HostExpertStoreEvictor {
+    fn current_bytes(&self) -> usize {
+        self.store.mapped_bytes()
+    }
+
+    fn evict_bytes(&self, target_bytes: usize) -> usize {
+        if target_bytes == 0 {
+            return 0;
+        }
+        self.store.shrink_unpinned(target_bytes).unwrap_or(0)
+    }
+}
+
+struct VramOwnerGuard {
+    broker: Option<Arc<VramBroker>>,
+    owner_id: ArenaOwnerId,
+}
+
+impl Drop for VramOwnerGuard {
+    fn drop(&mut self) {
+        if let Some(ref b) = self.broker {
+            b.unregister_owner(self.owner_id);
+        }
+    }
+}
+
+fn plan_mistral5_dense_only(
+    basalt: &BasaltFile,
+    m5_config: &Mistral5Config,
+) -> Result<DensePlanner, ModelError> {
+    let mut planner = DensePlanner::new();
+    let _ = planner.plan_matrix(basalt, "output")?;
+    let _ = planner.plan_vec_f32(basalt, "output_norm")?;
+    let _ = planner.plan_vec_f32(basalt, "readout")?;
+    let plan_moe_only = |planner: &mut DensePlanner, pfx: &str| -> Result<(), ModelError> {
+        let _ = planner.plan_vec_f32(basalt, &format!("{pfx}moe_read"))?;
+        let _ = planner.plan_vec_f32(basalt, &format!("{pfx}moe_norm"))?;
+        let _ = planner.plan_matrix(basalt, &format!("{pfx}moe_router"))?;
+        let _ = planner.plan_vec_f32(basalt, &format!("{pfx}moe_router_bias"))?;
+        let _ = planner.plan_matrix(basalt, &format!("{pfx}moe_lat_down"))?;
+        let _ = planner.plan_vec_f32(basalt, &format!("{pfx}moe_lat_norm"))?;
+        let _ = planner.plan_matrix(basalt, &format!("{pfx}moe_lat_up"))?;
+        let _ = planner.plan_vec_f32(basalt, &format!("{pfx}ffn_read"))?;
+        let _ = planner.plan_vec_f32(basalt, &format!("{pfx}ffn_norm"))?;
+        let _ = planner.plan_vec_f32(basalt, &format!("{pfx}ffn_write"))?;
+        let _ = planner.plan_vec_f32(basalt, &format!("{pfx}ffn_retain"))?;
+        let _ = planner.plan_matrix(basalt, &format!("{pfx}shexp_up"))?;
+        let _ = planner.plan_matrix(basalt, &format!("{pfx}shexp_down"))?;
+        Ok(())
+    };
+    for &b in &m5_config.blocks {
+        let pfx = format!("blk.{}.", b.layer_idx);
+        match b.kind {
+            Mistral5BlockKind::Gdp => {
+                if b.moe_idx.is_some() {
+                    plan_moe_only(&mut planner, &pfx)?;
+                }
+                let _ = planner.plan_vec_f32(basalt, &format!("{pfx}attn_read"))?;
+                let _ = planner.plan_vec_f32(basalt, &format!("{pfx}attn_norm"))?;
+                let _ = planner.plan_vec_f32(basalt, &format!("{pfx}attn_write"))?;
+                let _ = planner.plan_vec_f32(basalt, &format!("{pfx}attn_retain"))?;
+                let _ = planner.plan_matrix(basalt, &format!("{pfx}gdp_in"))?;
+                let _ = planner.plan_matrix(basalt, &format!("{pfx}gdp_ab"))?;
+                let _ = planner.plan_vec_f32(basalt, &format!("{pfx}gdp_conv"))?;
+                let _ = planner.plan_vec_f32(basalt, &format!("{pfx}gdp_a_log"))?;
+                let _ = planner.plan_vec_f32(basalt, &format!("{pfx}gdp_dt_bias"))?;
+                let _ = planner.plan_vec_f32(basalt, &format!("{pfx}gdp_norm"))?;
+                let _ = planner.plan_matrix(basalt, &format!("{pfx}gdp_out"))?;
+            }
+            Mistral5BlockKind::Sdsa => {
+                if b.moe_idx.is_some() {
+                    plan_moe_only(&mut planner, &pfx)?;
+                }
+                let _ = planner.plan_vec_f32(basalt, &format!("{pfx}attn_read"))?;
+                let _ = planner.plan_vec_f32(basalt, &format!("{pfx}attn_norm"))?;
+                let _ = planner.plan_vec_f32(basalt, &format!("{pfx}attn_write"))?;
+                let _ = planner.plan_vec_f32(basalt, &format!("{pfx}attn_retain"))?;
+                let _ = planner.plan_matrix(basalt, &format!("{pfx}attn_qkv"))?;
+                let _ = planner.plan_matrix(basalt, &format!("{pfx}attn_out"))?;
+                let _ = planner.plan_matrix(basalt, &format!("{pfx}idx_q"))?;
+                let _ = planner.plan_matrix(basalt, &format!("{pfx}idx_kw"))?;
+                let _ = planner.plan_vec_f32(basalt, &format!("{pfx}idx_q_norm"))?;
+                let _ = planner.plan_vec_f32(basalt, &format!("{pfx}idx_q_norm_b"))?;
+                let _ = planner.plan_vec_f32(basalt, &format!("{pfx}idx_k_norm"))?;
+                let _ = planner.plan_vec_f32(basalt, &format!("{pfx}idx_k_norm_b"))?;
+            }
+            Mistral5BlockKind::Mlp => {
+                let _ = planner.plan_vec_f32(basalt, &format!("{pfx}ffn_read"))?;
+                let _ = planner.plan_vec_f32(basalt, &format!("{pfx}ffn_norm"))?;
+                let _ = planner.plan_vec_f32(basalt, &format!("{pfx}ffn_write"))?;
+                let _ = planner.plan_vec_f32(basalt, &format!("{pfx}ffn_retain"))?;
+                let _ = planner.plan_matrix(basalt, &format!("{pfx}ffn_up"))?;
+                let _ = planner.plan_matrix(basalt, &format!("{pfx}ffn_down"))?;
+            }
+        }
+    }
+    if m5_config.nextn_predict_layers > 0 && basalt.tensor("mtp.eh_proj").is_some() {
+        let _ = planner.plan_vec_f32(basalt, "mtp.enorm")?;
+        let _ = planner.plan_vec_f32(basalt, "mtp.hnorm")?;
+        let _ = planner.plan_matrix(basalt, "mtp.eh_proj")?;
+        let _ = planner.plan_vec_f32(basalt, "mtp.attn_norm")?;
+        let _ = planner.plan_matrix(basalt, "mtp.attn_qkv")?;
+        let _ = planner.plan_matrix(basalt, "mtp.attn_out")?;
+        let _ = planner.plan_matrix(basalt, "mtp.idx_q")?;
+        let _ = planner.plan_matrix(basalt, "mtp.idx_kw")?;
+        let _ = planner.plan_vec_f32(basalt, "mtp.idx_q_norm")?;
+        let _ = planner.plan_vec_f32(basalt, "mtp.idx_q_norm_b")?;
+        let _ = planner.plan_vec_f32(basalt, "mtp.idx_k_norm")?;
+        let _ = planner.plan_vec_f32(basalt, "mtp.idx_k_norm_b")?;
+        let _ = planner.plan_vec_f32(basalt, "mtp.ffn_norm")?;
+        let _ = planner.plan_vec_f32(basalt, "mtp.moe_norm")?;
+        let _ = planner.plan_matrix(basalt, "mtp.moe_router")?;
+        let _ = planner.plan_vec_f32(basalt, "mtp.moe_router_bias")?;
+        let _ = planner.plan_matrix(basalt, "mtp.moe_lat_down")?;
+        let _ = planner.plan_vec_f32(basalt, "mtp.moe_lat_norm")?;
+        let _ = planner.plan_matrix(basalt, "mtp.moe_lat_up")?;
+        let _ = planner.plan_matrix(basalt, "mtp.shexp_up")?;
+        let _ = planner.plan_matrix(basalt, "mtp.shexp_down")?;
+        let _ = planner.plan_vec_f32(basalt, "mtp.norm")?;
+    }
+    Ok(planner)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_mistral5_topology(
+    m5_config: &Mistral5Config,
+    kv_dtype: DType,
+    kv_layout: &KvPageLayout,
+    has_mtp: bool,
+    ckpt_bytes: usize,
+    embd_row_bytes: usize,
+    n_expert_layers: usize,
+    expert_count: usize,
+    expert_blob_bytes: usize,
+) -> ModelTopology {
+    let sdsa_layers: Vec<usize> = m5_config
+        .blocks
+        .iter()
+        .filter(|b| b.kind == Mistral5BlockKind::Sdsa)
+        .map(|b| b.layer_idx)
+        .collect();
+    let (sdsa_kv_dtype, sdsa_kv_bits) = if kv_dtype == DType::Bf16 {
+        (DType::Bf16, 16u8)
+    } else {
+        (DType::MxFp8, 0u8)
+    };
+    let mut kv_slots = vec![
+        KvSlotSchema {
+            name: "sdsa_kv".to_string(),
+            layer_indices: sdsa_layers.clone(),
+            kind: KvSlotKind::SeparateKv {
+                k_dtype: sdsa_kv_dtype,
+                v_dtype: sdsa_kv_dtype,
+                kv_heads: m5_config.attn_head_count_kv.max(1),
+                head_dim: m5_config.attn_head_dim.max(1),
+                k_bits: sdsa_kv_bits,
+                v_bits: sdsa_kv_bits,
+            },
+            page_tokens: kv_layout.tokens_per_page,
+            sliding_window: None,
+        },
+        KvSlotSchema {
+            name: "sdsa_indexer".to_string(),
+            layer_indices: sdsa_layers,
+            kind: KvSlotKind::SparseIndexer {
+                index_dim: m5_config.idx_head_dim.max(1),
+                heads: 1,
+                dtype: DType::MxFp8,
+            },
+            page_tokens: kv_layout.tokens_per_page,
+            sliding_window: None,
+        },
+    ];
+    if has_mtp {
+        kv_slots.push(KvSlotSchema {
+            name: "mtp_kv".to_string(),
+            layer_indices: vec![m5_config.blocks.len()],
+            kind: KvSlotKind::DrafterKv {
+                depth: m5_config.nextn_predict_layers.max(1),
+                kv_heads: m5_config.attn_head_count_kv.max(1),
+                head_dim: m5_config.attn_head_dim.max(1),
+                dtype: sdsa_kv_dtype,
+            },
+            page_tokens: kv_layout.tokens_per_page,
+            sliding_window: None,
+        });
+    }
+    let running_state = if ckpt_bytes > 0 {
+        let align = if ckpt_bytes.is_multiple_of(256) {
+            256
+        } else if ckpt_bytes.is_multiple_of(64) {
+            64
+        } else {
+            16
+        };
+        RunningStateSchema {
+            regions: vec![RunningStateRegion {
+                name: "gdp_s".to_string(),
+                byte_len: ckpt_bytes,
+                align,
+            }],
+        }
+    } else {
+        RunningStateSchema::default()
+    };
+    let side_tables = vec![SideTableSchema {
+        name: "token_embd".to_string(),
+        entry_bytes: embd_row_bytes,
+        num_entries: m5_config.vocab_size,
+        o_direct_async: false,
+    }];
+    let expert_layout = if n_expert_layers > 0 && expert_count > 0 && expert_blob_bytes > 0 {
+        Some(ExpertLayoutTable::Uniform {
+            num_layers: n_expert_layers,
+            num_experts: expert_count,
+            format: WeightFormat::MxFp4,
+            expert_bytes: expert_blob_bytes,
+        })
+    } else {
+        None
+    };
+    ModelTopology {
+        model_id: m5_config.name.clone(),
+        num_weight_layers: m5_config.blocks.len() + usize::from(has_mtp),
+        num_exec_slots: m5_config.blocks.len(),
+        residual_streams: m5_config.residual_stream_count.max(1),
+        max_batch_slots: MAX_BATCH,
+        max_context_len: m5_config.context_length,
+        vocab_size: m5_config.vocab_size,
+        pos_encoding: PosEncodingKind::Linear1D,
+        kv_slots,
+        running_state,
+        side_tables,
+        expert_layout,
+    }
+}
+
+impl Mistral5Model {
+    pub fn load_basalt(
+        rt: impl CudaRuntimeRef,
+        kernels: Arc<KernelLibrary>,
+        gemm: Arc<NvrtcGemmBackend>,
         basalt_path: impl AsRef<Path>,
         opts: Mistral5LoadOptions,
     ) -> Result<Self, ModelError> {
+        Self::open(rt, kernels, gemm, basalt_path, opts)
+    }
+
+    pub fn open(
+        rt: impl CudaRuntimeRef,
+        kernels: Arc<KernelLibrary>,
+        gemm: Arc<NvrtcGemmBackend>,
+        basalt_path: impl AsRef<Path>,
+        opts: Mistral5LoadOptions,
+    ) -> Result<Self, ModelError> {
+        let rt = rt.into_runtime_arc();
         let load_t0 = Instant::now();
         rt.bind_current_thread()?;
         let basalt_path = basalt_path.as_ref().to_path_buf();
@@ -71,7 +333,7 @@ impl<'a> Mistral5Model<'a> {
         let m5_config = Mistral5Config::from_basalt(&basalt)?;
         let model_config =
             ModelConfig::from_mistral5(m5_config.name.clone(), &m5_config, opts.kv_dtype);
-        let aux = AuxKernelLib::load(rt, opts.nvrtc_cache_dir.as_deref())?;
+        let aux = AuxKernelLib::load(&rt, opts.nvrtc_cache_dir.as_deref())?;
 
         let layout = basalt
             .experts_layout
@@ -84,7 +346,7 @@ impl<'a> Mistral5Model<'a> {
         let cold_weights_bytes = layout.total_bytes;
 
         let mut load_mem_checkpoints = Vec::with_capacity(5);
-        load_mem_checkpoints.push(capture_mem_audit("before_embd", Some(rt)));
+        load_mem_checkpoints.push(capture_mem_audit("before_embd", Some(&rt)));
 
         let embd_t0 = Instant::now();
         let token_embd_meta = basalt
@@ -93,7 +355,7 @@ impl<'a> Mistral5Model<'a> {
             .clone();
         let embd_bytes = m5_config.vocab_size * m5_config.hidden_size * 2;
         let host_embd = HostTokenEmbd::load_from_basalt(
-            rt,
+            &rt,
             &basalt,
             &token_embd_meta,
             m5_config.vocab_size,
@@ -106,8 +368,11 @@ impl<'a> Mistral5Model<'a> {
         } else {
             16
         };
-        let embd_gather_host =
-            MappedBellBuffer::allocate(rt, max_prompt_chunk * m5_config.hidden_size * 2)?;
+        let embd_gather_host = PinnedHostMmap::alloc_and_register(
+            &rt,
+            max_prompt_chunk * m5_config.hidden_size * 2,
+            0,
+        )?;
 
         let mut planner = DensePlanner::new();
         let (_, output_w_rel) = planner.plan_matrix(&basalt, "output")?;
@@ -297,16 +562,10 @@ impl<'a> Mistral5Model<'a> {
             };
 
         let dense_bytes = align_up(planner.cursor, TENSOR_ALIGN);
-        let dense_slab = rt.alloc_bytes(dense_bytes)?;
+        let dense_buf = GpuBuffer::alloc_zeroed(&rt, dense_bytes, rt.copy_stream)?;
+        let dense_slab = dense_buf.dev_ptr();
         let dense_t0 = Instant::now();
-        let dense_disk_bytes =
-            match upload_dense_slab_from_basalt(rt, &basalt, &planner, dense_slab) {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    let _ = rt.free_bytes(dense_slab);
-                    return Err(e);
-                }
-            };
+        let dense_disk_bytes = upload_dense_slab_from_basalt(&rt, &basalt, &planner, dense_slab)?;
         let load_dense_ms = dense_t0.elapsed().as_secs_f64() * 1000.0;
 
         let shift_mat = |mut m: MatrixWeightPtr| -> MatrixWeightPtr {
@@ -448,61 +707,40 @@ impl<'a> Mistral5Model<'a> {
             pm
         });
 
-        let head_proxy = if rt.info.is_sm120()
+        let head_proxy_buf = if rt.info.is_sm120()
             && m5_config.vocab_size > 32_768
             && output_weight.dtype == DType::MxFp8
             && output_weight.cols.is_multiple_of(128)
         {
             let proxy_bytes =
                 mx_head_proxy_bytes(m5_config.vocab_size as u32, m5_config.hidden_size as u32);
-            let ptr = match rt.alloc_bytes(proxy_bytes) {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = rt.free_bytes(dense_slab);
-                    return Err(ModelError::Cuda(e));
-                }
-            };
-            if let Err(e) = kernels.mx_head_proxy_pack(
+            let buf = GpuBuffer::alloc(&rt, proxy_bytes)?;
+            kernels.mx_head_proxy_pack(
                 rt.compute_stream,
                 MxHeadProxyPackParams {
                     head_mxfp8: output_weight.ptr,
-                    proxy_buf: ptr,
+                    proxy_buf: buf.dev_ptr(),
                     vocab: m5_config.vocab_size as u32,
                     k: m5_config.hidden_size as u32,
                     enable_pdl: true,
                 },
-            ) {
-                let _ = rt.free_bytes(ptr);
-                let _ = rt.free_bytes(dense_slab);
-                return Err(ModelError::Cuda(e));
-            }
-            ptr
+            )?;
+            buf
         } else {
-            0
+            GpuBuffer::empty(&rt)
         };
+        let head_proxy = head_proxy_buf.dev_ptr();
+        let head_proxy_bytes = head_proxy_buf.len();
+        load_mem_checkpoints.push(capture_mem_audit("after_dense_and_embd", Some(&rt)));
 
-        let cleanup_dense = || {
-            if head_proxy != 0 {
-                let _ = rt.free_bytes(head_proxy);
-            }
-            let _ = rt.free_bytes(dense_slab);
-        };
-        load_mem_checkpoints.push(capture_mem_audit("after_dense_and_embd", Some(rt)));
-
-        let expert_store = match HostVmmExpertStore::new(
-            rt,
+        let expert_store = Arc::new(HostVmmExpertStore::new(
+            &rt,
             n_expert_layers,
             expert_count,
             expert_blob_bytes,
             MISTRAL5_HOST_CHUNK_BYTES,
-        ) {
-            Ok(s) => Box::new(s),
-            Err(e) => {
-                cleanup_dense();
-                return Err(ModelError::Cuda(e));
-            }
-        };
-        load_mem_checkpoints.push(capture_mem_audit("after_host_vmm_va_reserve", Some(rt)));
+        )?);
+        load_mem_checkpoints.push(capture_mem_audit("after_host_vmm_va_reserve", Some(&rt)));
 
         let caps = HardwareCaps::detect();
         let io_core = opts.io_core.or_else(|| caps.cpu.e_cores.first().copied());
@@ -517,14 +755,27 @@ impl<'a> Mistral5Model<'a> {
             m5_config.expert_latent_length,
             m5_config.expert_feed_forward_length,
         );
-        let disk_fallback =
-            match BasaltUringDiskFallback::start(&basalt, io_core, 4 << 20, down_colmajor_geom) {
-                Ok(fb) => Arc::new(fb),
-                Err(e) => {
-                    cleanup_dense();
-                    return Err(e);
-                }
-            };
+        let disk_fallback = if let Some(ref shared_uring) = opts.shared_uring {
+            let exp_sec = basalt.section("experts").ok_or_else(|| {
+                ModelError::InvalidConfig("basalt missing experts section".into())
+            })?;
+            let exp_part_path = basalt
+                .part_path(exp_sec.part)
+                .ok_or_else(|| ModelError::InvalidConfig("missing experts part".into()))?
+                .to_path_buf();
+            Mistral5DiskFallback::Shared(Arc::new(SharedBasaltDiskFallback {
+                shared: Arc::clone(shared_uring),
+                exp_part_path,
+                exp_sec_offset: exp_sec.offset,
+                layout: layout.clone(),
+                experts_per_chunk: expert_store.experts_per_chunk(),
+                chunks_per_layer: expert_store.chunks_per_layer(),
+                down_colmajor_geom,
+            }))
+        } else {
+            let fb = BasaltUringDiskFallback::start(&basalt, io_core, 4 << 20, down_colmajor_geom)?;
+            Mistral5DiskFallback::Private(Arc::new(fb))
+        };
 
         let host_vmm_full_bytes = expert_store.reserved_bytes() as u64;
         let snap = read_mem_snapshot();
@@ -539,22 +790,16 @@ impl<'a> Mistral5Model<'a> {
                 .min(expert_store.total_chunks())
         };
         let experts_t0 = Instant::now();
-        let experts_disk_bytes = match load_host_vmm_experts_from_basalt(
-            rt,
+        let experts_disk_bytes = load_host_vmm_experts_from_basalt_with_fallback(
+            &rt,
             &basalt,
             &expert_store,
-            &disk_fallback,
             initial_chunks,
             down_colmajor_geom,
-        ) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                cleanup_dense();
-                return Err(e);
-            }
-        };
+            |chunk_idx, slice| disk_fallback.read_chunk(chunk_idx, slice),
+        )?;
         let load_experts_ms = experts_t0.elapsed().as_secs_f64() * 1000.0;
-        load_mem_checkpoints.push(capture_mem_audit("after_host_vmm_experts", Some(rt)));
+        load_mem_checkpoints.push(capture_mem_audit("after_host_vmm_experts", Some(&rt)));
 
         let vision_cfg = if let Some(ref v_meta) = m5_config.vision
             && basalt.tensor("v.patch_embd").is_some()
@@ -577,12 +822,13 @@ impl<'a> Mistral5Model<'a> {
 
         std::thread::scope(|scope| {
             let _cancel_vision = CancelVisionGateOnDrop(&vision_pin_gate);
+            let rt_ref = &rt;
             let vision_weights_handle = vision_cfg.map(|v_cfg| {
                 let basalt_ref = &basalt;
                 let gate_ref = &vision_pin_gate;
                 scope.spawn(move || {
                     PinnedVisionWeights::load_from_basalt_gated(
-                        rt,
+                        rt_ref,
                         basalt_ref,
                         v_cfg,
                         Some(gate_ref),
@@ -591,7 +837,7 @@ impl<'a> Mistral5Model<'a> {
             });
 
             let adapters =
-                RuntimeAdapterSlots::alloc(rt, m5_config.block_count, m5_config.hidden_size)?;
+                RuntimeAdapterSlots::alloc(&rt, m5_config.block_count, m5_config.hidden_size)?;
 
             let n_gdp = m5_config.num_gdp_layers();
             let n_sdsa = m5_config.num_sdsa_layers();
@@ -865,8 +1111,9 @@ impl<'a> Mistral5Model<'a> {
 
             s_off = align_up(union_end, TENSOR_ALIGN);
 
-            let scratch_slab = rt.alloc_bytes(s_off)?;
-            rt.memset_async(scratch_slab, 0, s_off, rt.compute_stream)?;
+            let scratch_bytes_cap = s_off;
+            let scratch_buf = GpuBuffer::alloc_zeroed(&rt, scratch_bytes_cap, rt.compute_stream)?;
+            let scratch_slab = scratch_buf.dev_ptr();
             let scratch = ActivationScratch {
                 slab_ptr: scratch_slab,
                 chunk_cap: base_scratch_chunk,
@@ -974,13 +1221,12 @@ impl<'a> Mistral5Model<'a> {
                 m5_config.gdp_conv_kernel.saturating_sub(1) * conv_cols * 4;
             let ckpt_bytes = n_gdp * (s_state_layer_bytes + conv_state_layer_bytes);
             let seq_state_stride = align_up(ckpt_bytes.max(1) + e * 4, TENSOR_ALIGN);
-            let seq_states_slab = rt.alloc_bytes((MAX_BATCH + MAX_BATCH) * seq_state_stride)?;
-            rt.memset_async(
-                seq_states_slab,
-                0,
+            let seq_states_buf = GpuBuffer::alloc_zeroed(
+                &rt,
                 (MAX_BATCH + MAX_BATCH) * seq_state_stride,
                 rt.compute_stream,
             )?;
+            let seq_states_slab = seq_states_buf.dev_ptr();
 
             let seq_states = [
                 SeqRuntimeState {
@@ -1056,8 +1302,10 @@ impl<'a> Mistral5Model<'a> {
             let off_sp_dc_eids = sp_res(MAX_DRAFT_CHAIN_DEPTH * MAX_BATCH * top_k * 4);
             let off_sp_dv_ids = sp_res(draft_vocab.v_sub() * 4);
 
-            let sp_slab = rt.alloc_bytes(sp_off)?;
-            rt.memset_async(sp_slab, 0, sp_off, rt.compute_stream)?;
+            let step_params_bytes = sp_off;
+            let step_params_buf =
+                GpuBuffer::alloc_zeroed(&rt, step_params_bytes, rt.compute_stream)?;
+            let sp_slab = step_params_buf.dev_ptr();
             let step_params = StepParamBuffers {
                 slab_ptr: sp_slab,
                 pos: sp_slab + off_sp_pos as u64,
@@ -1124,15 +1372,43 @@ impl<'a> Mistral5Model<'a> {
             rt.copy_htod_async(step_params.conv_state_ptrs, &h_conv_ptrs, rt.compute_stream)?;
 
             let n_staging_slots = if expert_count >= 128 { 32 } else { 8 };
-            let staging_slab = rt.alloc_bytes(n_staging_slots * expert_blob_bytes)?;
+            let staging_bytes = n_staging_slots * expert_blob_bytes;
+            let staging_buf = GpuBuffer::alloc(&rt, staging_bytes)?;
+            let staging_slab = staging_buf.dev_ptr();
             let staging_slots: Vec<CuDevicePtr> = (0..n_staging_slots)
                 .map(|i| staging_slab + (i * expert_blob_bytes) as u64)
                 .collect();
 
-            let (vram_vmm, mut arena) = init_vram_arena(
-                rt,
+            let total_cold_bytes = n_expert_layers * expert_count * expert_blob_bytes;
+            let (vram_broker, is_shared_vram_broker) = if let Some(ref broker) = opts.vram_broker {
+                (Arc::clone(broker), true)
+            } else {
+                let (free_vram, _) = rt.free_vram()?;
+                let desired_arena_bytes = if let Some(b) = opts.max_vram_arena_bytes {
+                    (b / COARSE_VRAM_SLAB_BYTES).max(1) * COARSE_VRAM_SLAB_BYTES
+                } else if total_cold_bytes < (64 << 20) {
+                    COARSE_VRAM_SLAB_BYTES
+                } else {
+                    let headroom = if free_vram > (4 << 30) {
+                        1536 << 20
+                    } else {
+                        256 << 20
+                    };
+                    let usable = free_vram.saturating_sub(headroom);
+                    (usable / COARSE_VRAM_SLAB_BYTES).max(1) * COARSE_VRAM_SLAB_BYTES
+                };
+                (VramBroker::with_budget(&rt, desired_arena_bytes, 0)?, false)
+            };
+            let vram_owner_id = vram_broker.register_owner(&m5_config.name);
+            let mut owner_guard = VramOwnerGuard {
+                broker: Some(Arc::clone(&vram_broker)),
+                owner_id: vram_owner_id,
+            };
+            let (vram_vmm, mut arena) = init_brokered_vram_arena(
+                &vram_broker,
+                vram_owner_id,
                 opts.max_vram_arena_bytes,
-                n_expert_layers * expert_count * expert_blob_bytes,
+                total_cold_bytes,
             )?;
             vision_pin_gate.allow();
 
@@ -1199,9 +1475,9 @@ impl<'a> Mistral5Model<'a> {
 
             let vram_cache_t0 = Instant::now();
             seed_expert_cache_to_vram(
-                rt,
+                &rt,
                 &expert_store,
-                disk_fallback.as_ref(),
+                &disk_fallback,
                 seeded_slots,
                 expert_blob_bytes,
             )?;
@@ -1222,114 +1498,158 @@ impl<'a> Mistral5Model<'a> {
             let gdp_pool = GdpCheckpointPool::empty(ckpt_bytes.max(1))?;
             let prefix_dag = PrefixDag::default();
 
-            let bell_ctrl =
-                MappedBellBuffer::allocate(rt, std::mem::size_of::<BellControlBlock>().max(4096))?;
+            let mut bell_ctrl =
+                MappedBellBuffer::allocate(&rt, std::mem::size_of::<BellControlBlock>().max(4096))?;
+            bell_ctrl.zero_all();
             let bell_bank_elems = 2 * bell_bank_tasks * exp_lat;
-            let bell_payload = MappedBellBuffer::allocate(rt, 2 * bell_bank_elems * 4)?;
-            let prefill_eids_host =
-                MappedBellBuffer::allocate(rt, (max_prompt_chunk * top_k * 4).max(256))?;
-            let prefill_tail_eids_host =
-                MappedBellBuffer::allocate(rt, (n_moe.max(1) * 256 * top_k * 4).max(256))?;
+            let mut bell_payload = MappedBellBuffer::allocate(&rt, 2 * bell_bank_elems * 4)?;
+            bell_payload.zero_all();
+            let prefill_eids_host = PinnedHostMmap::alloc_and_register(
+                &rt,
+                (max_prompt_chunk * top_k * 4).max(256),
+                0,
+            )?;
+            let prefill_tail_eids_host = PinnedHostMmap::alloc_and_register(
+                &rt,
+                (n_moe.max(1) * 256 * top_k * 4).max(256),
+                0,
+            )?;
             let prefill_lat_host = MappedBellBuffer::allocate(
-                rt,
+                &rt,
                 (bell_bank_tasks.max(base_scratch_chunk) * exp_lat * 4).max(256),
             )?;
-            let cpu_lat_tids_host = MappedBellBuffer::allocate(rt, (bell_bank_tasks * 4).max(256))?;
+            let cpu_lat_tids_host =
+                MappedBellBuffer::allocate(&rt, (bell_bank_tasks * 4).max(256))?;
             let prefill_scatter_tids_host = [
-                MappedBellBuffer::allocate(rt, (bell_bank_tasks * 4).max(256))?,
-                MappedBellBuffer::allocate(rt, (bell_bank_tasks * 4).max(256))?,
+                PinnedHostMmap::alloc_and_register(&rt, (bell_bank_tasks * 4).max(256), 0)?,
+                PinnedHostMmap::alloc_and_register(&rt, (bell_bank_tasks * 4).max(256), 0)?,
             ];
             let meta_slot_bytes = align_up(prefill_max_groups * 4, 64)
                 + align_up((prefill_max_groups + 1) * 4, 64)
                 + align_up(max_prompt_chunk * top_k * 4, 64);
             let prefill_meta_host = [
-                MappedBellBuffer::allocate(rt, meta_slot_bytes.max(256))?,
-                MappedBellBuffer::allocate(rt, meta_slot_bytes.max(256))?,
-                MappedBellBuffer::allocate(rt, meta_slot_bytes.max(256))?,
+                PinnedHostMmap::alloc_and_register(&rt, meta_slot_bytes.max(256), 0)?,
+                PinnedHostMmap::alloc_and_register(&rt, meta_slot_bytes.max(256), 0)?,
+                PinnedHostMmap::alloc_and_register(&rt, meta_slot_bytes.max(256), 0)?,
             ];
             let prefill_tab_host = [
-                MappedBellBuffer::allocate(
-                    rt,
+                PinnedHostMmap::alloc_and_register(
+                    &rt,
                     (expert_count * 8 * n_expert_layers.max(1)).max(256),
+                    0,
                 )?,
-                MappedBellBuffer::allocate(
-                    rt,
+                PinnedHostMmap::alloc_and_register(
+                    &rt,
                     (expert_count * 8 * n_expert_layers.max(1)).max(256),
+                    0,
                 )?,
             ];
             let vram_table_bytes = (n_expert_layers * expert_count * 8).max(256);
             let vram_table_host = [
-                MappedBellBuffer::allocate(rt, vram_table_bytes)?,
-                MappedBellBuffer::allocate(rt, vram_table_bytes)?,
+                PinnedHostMmap::alloc_and_register(&rt, vram_table_bytes, 0)?,
+                PinnedHostMmap::alloc_and_register(&rt, vram_table_bytes, 0)?,
             ];
-            let mtp_tab_host = MappedBellBuffer::allocate(rt, (expert_count * 8).max(256))?;
-            let step_scalars_host =
-                MappedBellBuffer::allocate(rt, align_up((64 + max_prompt_chunk) * 4, 256))?;
-            let s_ptrs_host =
-                MappedBellBuffer::allocate(rt, align_up(n_gdp.max(1) * MAX_BATCH * 8 * 2, 256))?;
-            let mtp_bt_host = MappedBellBuffer::allocate(
-                rt,
+            let mtp_tab_host =
+                PinnedHostMmap::alloc_and_register(&rt, (expert_count * 8).max(256), 0)?;
+            let step_scalars_host = PinnedHostMmap::alloc_and_register(
+                &rt,
+                align_up((64 + max_prompt_chunk) * 4, 256),
+                0,
+            )?;
+            let s_ptrs_host = PinnedHostMmap::alloc_and_register(
+                &rt,
+                align_up(n_gdp.max(1) * MAX_BATCH * 8 * 2, 256),
+                0,
+            )?;
+            let mtp_bt_host = PinnedHostMmap::alloc_and_register(
+                &rt,
                 align_up(
                     2 * MAX_BATCH * step_params.mtp_block_table_stride.max(1) * 4,
                     256,
                 ),
+                0,
             )?;
-            let mtp_draft_embd_host = MappedBellBuffer::allocate(
-                rt,
+            let mtp_draft_embd_host = PinnedHostMmap::alloc_and_register(
+                &rt,
                 (MAX_VERIFY_REPLAY.max(MAX_BATCH) * m5_config.hidden_size * 2).max(256),
+                0,
             )?;
-            let mtp_draft_scalars_host = MappedBellBuffer::allocate(rt, 512)?;
+            let mtp_draft_scalars_host = PinnedHostMmap::alloc_and_register(&rt, 512, 0)?;
             let draft_vocab_dyn_host =
-                MappedBellBuffer::allocate(rt, (DRAFT_VOCAB_DYN_CAP * 4).max(256))?;
+                PinnedHostMmap::alloc_and_register(&rt, (DRAFT_VOCAB_DYN_CAP * 4).max(256), 0)?;
             let readback_bytes = align_up(
                 MAX_LOGITS_BATCH.max(MAX_DRAFT_CHAIN_DEPTH * MAX_BATCH) * 4,
                 64,
             ) + align_up(MAX_LOGITS_BATCH * 4, 64)
                 + align_up(n_moe.max(1) * MAX_GRAPH_TOKENS * top_k * 4, 64)
                 + align_up(MAX_DRAFT_CHAIN_DEPTH * MAX_BATCH * top_k * 4, 64);
-            let decode_readback_host = MappedBellBuffer::allocate(rt, readback_bytes.max(256))?;
-            let logits_readback_host = MappedBellBuffer::allocate(
-                rt,
+            let decode_readback_host =
+                PinnedHostMmap::alloc_and_register(&rt, readback_bytes.max(256), 0)?;
+            let logits_readback_host = PinnedHostMmap::alloc_and_register(
+                &rt,
                 (MAX_LOGITS_BATCH * m5_config.vocab_size * 4).max(256),
+                0,
             )?;
-            let h_finals_readback_host = MappedBellBuffer::allocate(
-                rt,
+            let h_finals_readback_host = PinnedHostMmap::alloc_and_register(
+                &rt,
                 (MAX_LOGITS_BATCH * m5_config.hidden_size * 4).max(256),
+                0,
             )?;
 
-            let fallback_dyn: Arc<dyn HostExpertDiskFallback> = disk_fallback.clone();
-            let bell = create_moe_bell_for_store(
-                &caps,
-                &bell_ctrl,
-                &bell_payload,
-                &expert_store,
-                fallback_dyn,
-                expert_blob_bytes,
-                worker_cores,
-                down_colmajor_geom.is_some(),
-            )?;
+            let bell = if let Some(ref shared_bell) = opts.shared_bell {
+                let reg = register_store_on_shared_bell(
+                    shared_bell,
+                    &bell_ctrl,
+                    &bell_payload,
+                    Arc::clone(&expert_store),
+                    disk_fallback.as_dyn(),
+                    down_colmajor_geom.is_some(),
+                )?;
+                Mistral5Bell::Shared(reg)
+            } else {
+                let private_bell = create_moe_bell_for_store(
+                    &caps,
+                    &bell_ctrl,
+                    &bell_payload,
+                    Arc::clone(&expert_store),
+                    disk_fallback.as_dyn(),
+                    expert_blob_bytes,
+                    worker_cores,
+                    down_colmajor_geom.is_some(),
+                )?;
+                Mistral5Bell::Private(Box::new(private_bell))
+            };
 
-            let ring_ev = rt.create_blocking_event()?;
+            let ring_ev = OwnedCuEvent::new_blocking(&rt)?;
             let mut ring_evs = Vec::with_capacity(n_moe.max(1));
             for _ in 0..n_moe.max(1) {
-                ring_evs.push(rt.create_blocking_event()?);
+                ring_evs.push(OwnedCuEvent::new_blocking(&rt)?);
             }
-            let decode_done_ev = rt.create_blocking_event()?;
-            let meta_ev = rt.create_blocking_event()?;
-            let cpu_lat_ev = rt.create_blocking_event()?;
-            let promo_comp_ev = rt.create_blocking_event()?;
-            let mut promo_stream: CuStream = std::ptr::null_mut();
-            unsafe {
-                check_cu((rt.api.cu_stream_create)(&mut promo_stream, 1))?;
-            }
-            let side_fj = SideStreamForkJoin::for_runtime_side_stream(rt)?;
-            let prefill_bank_copy_ev = [rt.create_blocking_event()?, rt.create_blocking_event()?];
-            let prefill_bank_comp_ev = [rt.create_blocking_event()?, rt.create_blocking_event()?];
-            let prefill_hot_meta_ev = rt.create_blocking_event()?;
-            let bell_scatter_ev = [rt.create_blocking_event()?, rt.create_blocking_event()?];
-            let vram_table_ev = [rt.create_blocking_event()?, rt.create_blocking_event()?];
-            let mtp_promo_ev = rt.create_blocking_event()?;
-            let host_pinned_ev = rt.create_blocking_event()?;
+            let decode_done_ev = OwnedCuEvent::new_blocking(&rt)?;
+            let meta_ev = OwnedCuEvent::new_blocking(&rt)?;
+            let cpu_lat_ev = OwnedCuEvent::new_blocking(&rt)?;
+            let promo_comp_ev = OwnedCuEvent::new_blocking(&rt)?;
+            let promo_stream = OwnedCuStream::new_non_blocking(&rt)?;
+            let side_fj = SideStreamForkJoin::for_runtime_side_stream(&rt)?;
+            let prefill_bank_copy_ev = [
+                OwnedCuEvent::new_blocking(&rt)?,
+                OwnedCuEvent::new_blocking(&rt)?,
+            ];
+            let prefill_bank_comp_ev = [
+                OwnedCuEvent::new_blocking(&rt)?,
+                OwnedCuEvent::new_blocking(&rt)?,
+            ];
+            let prefill_hot_meta_ev = OwnedCuEvent::new_blocking(&rt)?;
+            let bell_scatter_ev = [
+                OwnedCuEvent::new_blocking(&rt)?,
+                OwnedCuEvent::new_blocking(&rt)?,
+            ];
+            let vram_table_ev = [
+                OwnedCuEvent::new_blocking(&rt)?,
+                OwnedCuEvent::new_blocking(&rt)?,
+            ];
+            let mtp_promo_ev = OwnedCuEvent::new_blocking(&rt)?;
+            let host_pinned_ev = OwnedCuEvent::new_blocking(&rt)?;
 
             let all_on_card = (0..n_expert_layers).all(|l| expert_cache.is_layer_all_resident(l));
 
@@ -1338,12 +1658,12 @@ impl<'a> Mistral5Model<'a> {
                     ModelError::InvalidConfig("vision loader thread panicked".into())
                 })??;
                 let encoder =
-                    VisionEncoder::from_weights(rt, weights, opts.nvrtc_cache_dir.as_deref())?;
+                    VisionEncoder::from_weights(&rt, weights, opts.nvrtc_cache_dir.as_deref())?;
                 let splice_src_host =
-                    MappedBellBuffer::allocate(rt, (max_prompt_chunk * 4).max(256))?;
+                    MappedBellBuffer::allocate(&rt, (max_prompt_chunk * 4).max(256))?;
                 let splice_dst_host =
-                    MappedBellBuffer::allocate(rt, (max_prompt_chunk * 4).max(256))?;
-                let splice_ev = rt.create_blocking_event()?;
+                    MappedBellBuffer::allocate(&rt, (max_prompt_chunk * 4).max(256))?;
+                let splice_ev = OwnedCuEvent::new_blocking(&rt)?;
                 Some(Mistral5VisionState {
                     encoder,
                     cache: VisionMediaCache::default(),
@@ -1368,12 +1688,12 @@ impl<'a> Mistral5Model<'a> {
             } else {
                 0.0
             };
-            load_mem_checkpoints.push(capture_mem_audit("after_vram_arena_and_bell", Some(rt)));
+            load_mem_checkpoints.push(capture_mem_audit("after_vram_arena_and_bell", Some(&rt)));
 
             let phase_profile = Mistral5PhaseProfile {
                 dense_bytes,
-                scratch_bytes: s_off,
-                staging_bytes: n_staging_slots * expert_blob_bytes,
+                scratch_bytes: scratch_bytes_cap,
+                staging_bytes,
                 seq_states_bytes: (MAX_BATCH + MAX_BATCH) * seq_state_stride,
                 arena_bytes: vram_vmm.mapped_bytes(),
                 arena_total_blocks: arena.total_blocks,
@@ -1395,12 +1715,28 @@ impl<'a> Mistral5Model<'a> {
                 ..Default::default()
             };
 
+            let topology = build_mistral5_topology(
+                &m5_config,
+                opts.kv_dtype,
+                &kv_layout,
+                mtp_weights.is_some(),
+                ckpt_bytes,
+                host_embd.row_bytes(),
+                n_expert_layers,
+                expert_count,
+                expert_blob_bytes,
+            );
+            let warm_dense_bundle = WarmRamBundle::new_immutable(&rt);
+            let is_demoted = Arc::new(AtomicBool::new(false));
+            owner_guard.broker = None;
+
             let mut model = Self {
-                bell: Some(Box::new(bell)),
+                bell: Some(bell),
                 bell_ctrl,
                 bell_payload,
                 bell_bank_tasks,
                 in_flight_promotions: Vec::new(),
+                _host_broker_reg: None,
                 expert_store,
                 disk_fallback,
                 host_embd,
@@ -1423,38 +1759,54 @@ impl<'a> Mistral5Model<'a> {
                 decode_readback_host,
                 logits_readback_host,
                 h_finals_readback_host,
-                rt,
+                rt: Arc::clone(&rt),
                 kernels,
                 gemm,
                 aux,
-                _basalt_path: basalt_path,
+                basalt_path,
                 m5_config,
                 model_config,
+                topology,
+                dense_buf,
                 dense_slab,
                 dense_bytes,
                 output_weight,
+                head_proxy_buf,
                 head_proxy,
+                head_proxy_bytes,
                 output_norm,
                 readout_weights,
                 blocks,
                 mtp_weights,
                 adapters,
+                active_abl4: None,
+                active_lora: None,
                 vision,
+                vram_broker,
+                vram_owner_id,
+                is_shared_vram_broker,
                 vram_vmm,
                 arena,
                 expert_cache,
                 expert_slot_weights,
+                initial_expert_cache_slots: opts.expert_cache_slots,
                 kv_headroom_sbs,
                 allow_dynamic_lending,
                 kv_allocator,
                 gdp_pool,
                 prefix_dag,
                 kv_layout,
+                scratch_buf,
+                scratch_bytes_cap,
                 scratch,
+                step_params_buf,
+                step_params_bytes,
                 step_params,
-                staging_slab,
+                staging_buf,
+                staging_bytes,
                 staging_slots,
-                seq_states_slab,
+                seq_states_buf,
+                seq_state_stride,
                 seq_states,
                 verify_backup_s_state,
                 graphs: HashMap::new(),
@@ -1471,9 +1823,11 @@ impl<'a> Mistral5Model<'a> {
                 side_fj,
                 draft_vocab,
                 pending_verify_routing: None,
+                spec_pending: [None; MAX_BATCH],
+                spec_rng_state: 0x243f_6a88_85a3_08d3,
                 prefill_bank_copy_ev,
                 prefill_bank_comp_ev,
-                prefill_bank_pins: [Vec::new(), Vec::new()],
+                prefill_bank_leases: [Vec::new(), Vec::new()],
                 prefill_bank_in_use: [false, false],
                 prefill_bank_comp_in_use: [false, false],
                 prefill_next_bank: 0,
@@ -1486,7 +1840,7 @@ impl<'a> Mistral5Model<'a> {
                 vram_table_in_use: [false, false],
                 vram_table_idx: 0,
                 mtp_promo_ev,
-                mtp_promo_pins: Vec::new(),
+                mtp_promo_leases: Vec::new(),
                 mtp_promo_in_use: false,
                 mtp_tab_dirty: false,
                 host_pinned_ev,
@@ -1516,10 +1870,44 @@ impl<'a> Mistral5Model<'a> {
                 ckpt_bytes,
                 all_on_card,
                 cold_weights_bytes,
+                warm_dense_bundle,
+                is_demoted,
                 profile_gpu_phases: false,
                 phase_profile,
                 sub_timers: SubPhaseTimers::default(),
             };
+
+            if let Some(ref hmb) = opts.host_memory_broker {
+                let mut client_ids = Vec::with_capacity(2);
+                client_ids.push(hmb.register_client(
+                    EvictionTier::HostExpertVmm,
+                    &format!("{}:experts", model.m5_config.name),
+                    Arc::new(HostExpertStoreEvictor {
+                        store: Arc::clone(&model.expert_store),
+                    }),
+                ));
+                client_ids.push(hmb.register_client(
+                    EvictionTier::WarmRamStandby,
+                    &format!("{}:warm_dense", model.m5_config.name),
+                    Arc::new(StandbyShadowEvictor {
+                        bundle: Arc::clone(&model.warm_dense_bundle),
+                        is_demoted: Arc::clone(&model.is_demoted),
+                    }),
+                ));
+                let accounted_pinned = model.host_embd.host_bytes()
+                    + model.vision_host_weights_bytes()
+                    + model.pinned_staging_host_bytes();
+                if accounted_pinned > 0
+                    && let Ok(pos) = isize::try_from(accounted_pinned)
+                {
+                    hmb.record_accounted_bytes(EvictionTier::AccountedPinned, pos);
+                }
+                model._host_broker_reg = Some(HostBrokerRegistration {
+                    broker: Arc::clone(hmb),
+                    client_ids,
+                    accounted_pinned,
+                });
+            }
 
             if let Some((ref abl, scale)) = opts.abl4 {
                 model.swap_abl4(Some(abl), scale)?;
@@ -1565,8 +1953,10 @@ impl<'a> Mistral5Model<'a> {
     }
 
     pub fn swap_abl4(&mut self, abl: Option<&Abl4File>, scale: f32) -> Result<(), ModelError> {
+        self.ensure_not_demoted()?;
         self.adapters
-            .swap_abl4(self.rt, self.m5_config.hidden_size, abl, scale)?;
+            .swap_abl4(&self.rt, self.m5_config.hidden_size, abl, scale)?;
+        self.active_abl4 = abl.cloned().map(|a| (a, scale));
         Ok(())
     }
 
@@ -1575,17 +1965,21 @@ impl<'a> Mistral5Model<'a> {
         lora: Option<&DenseLoraFile>,
         scale: f32,
     ) -> Result<(), ModelError> {
+        self.ensure_not_demoted()?;
         self.adapters
-            .swap_lora(self.rt, self.m5_config.block_count, lora, scale)?;
+            .swap_lora(&self.rt, self.m5_config.block_count, lora, scale)?;
+        self.active_lora = lora.cloned().map(|l| (l, scale));
         Ok(())
     }
 
     pub fn reset_seq(&mut self, seq_slot: usize) -> Result<(), ModelError> {
+        self.ensure_not_demoted()?;
         if seq_slot >= MAX_BATCH {
             return Err(ModelError::InvalidConfig(format!(
                 "seq_slot {seq_slot} >= {MAX_BATCH}"
             )));
         }
+        self.spec_pending[seq_slot] = None;
         self.rt.bind_current_thread()?;
         self.flush_pending_verify_routing()?;
         let seq = &mut self.seq_states[seq_slot];
@@ -1638,14 +2032,12 @@ impl<'a> Mistral5Model<'a> {
             .get(seq_slot)
             .ok_or_else(|| ModelError::InvalidConfig("invalid seq_slot".into()))?;
         if self.ckpt_bytes > 0 && dst_gdp_buf != 0 {
-            unsafe {
-                check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                    dst_gdp_buf,
-                    seq.s_state_buf,
-                    self.ckpt_bytes,
-                    self.rt.compute_stream,
-                ))?;
-            }
+            self.rt.copy_dtod_async(
+                dst_gdp_buf,
+                seq.s_state_buf,
+                self.ckpt_bytes,
+                self.rt.compute_stream,
+            )?;
         }
         Ok(seq.pos)
     }
@@ -1656,6 +2048,7 @@ impl<'a> Mistral5Model<'a> {
         src_gdp_buf: CuDevicePtr,
         target_pos: usize,
     ) -> Result<(), ModelError> {
+        self.ensure_not_demoted()?;
         if seq_slot >= MAX_BATCH {
             return Err(ModelError::InvalidConfig("invalid seq_slot".into()));
         }
@@ -1669,14 +2062,12 @@ impl<'a> Mistral5Model<'a> {
             self.flush_pending_verify_routing()?;
         }
         if self.ckpt_bytes > 0 && src_gdp_buf != 0 {
-            unsafe {
-                check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                    self.seq_states[seq_slot].s_state_buf,
-                    src_gdp_buf,
-                    self.ckpt_bytes,
-                    self.rt.compute_stream,
-                ))?;
-            }
+            self.rt.copy_dtod_async(
+                self.seq_states[seq_slot].s_state_buf,
+                src_gdp_buf,
+                self.ckpt_bytes,
+                self.rt.compute_stream,
+            )?;
         }
         let tokens_per_page = self.kv_layout.tokens_per_page;
         let page_bytes = self.kv_layout.page_bytes;
@@ -1716,14 +2107,12 @@ impl<'a> Mistral5Model<'a> {
                     let copy_res = (|| -> Result<(), ModelError> {
                         let old_ptr = self.kv_allocator.page_ptr(old_h)?;
                         let new_ptr = self.kv_allocator.page_ptr(new_h)?;
-                        unsafe {
-                            check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                                new_ptr,
-                                old_ptr,
-                                page_bytes,
-                                self.rt.compute_stream,
-                            ))?;
-                        }
+                        self.rt.copy_dtod_async(
+                            new_ptr,
+                            old_ptr,
+                            page_bytes,
+                            self.rt.compute_stream,
+                        )?;
                         Ok(())
                     })();
                     if let Err(e) = copy_res {
@@ -1747,14 +2136,12 @@ impl<'a> Mistral5Model<'a> {
                 let copy_res = (|| -> Result<(), ModelError> {
                     let old_ptr = self.kv_allocator.page_ptr(old_h)?;
                     let new_ptr = self.kv_allocator.page_ptr(new_h)?;
-                    unsafe {
-                        check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                            new_ptr,
-                            old_ptr,
-                            page_bytes,
-                            self.rt.compute_stream,
-                        ))?;
-                    }
+                    self.rt.copy_dtod_async(
+                        new_ptr,
+                        old_ptr,
+                        page_bytes,
+                        self.rt.compute_stream,
+                    )?;
                     Ok(())
                 })();
                 if let Err(e) = copy_res {
@@ -1789,7 +2176,7 @@ impl<'a> Mistral5Model<'a> {
         require_xfs: bool,
     ) -> Result<PathBuf, ModelError> {
         park_prefix_block_common(
-            self.rt,
+            &self.rt,
             &self.kv_allocator,
             &self.gdp_pool,
             PrefixBundleDims {
@@ -1811,14 +2198,15 @@ impl<'a> Mistral5Model<'a> {
         bundle_path: &Path,
         hash: BlockHash,
     ) -> Result<(Vec<KvPageHandle>, Option<GdpCheckpointHandle>), ModelError> {
+        self.ensure_not_demoted()?;
         self.quiesce_for_vram_reclaim()?;
-        let rt = self.rt;
+        let rt = Arc::clone(&self.rt);
         let expert_cache = &mut self.expert_cache;
         let vram_vmm = &mut self.vram_vmm;
         let phase_arena_bytes = &mut self.phase_profile.arena_bytes;
         let mut reclaimed_any = false;
         let restored = restore_prefix_block_common(
-            rt,
+            &rt,
             &mut self.arena,
             &mut self.kv_allocator,
             &mut self.gdp_pool,
@@ -1881,14 +2269,8 @@ impl<'a> Mistral5Model<'a> {
             let dst = self.gdp_pool.slot_ptr(h)?;
             if self.seq_states[seq_slot].pos == token_count {
                 let src = self.seq_states[seq_slot].s_state_buf;
-                unsafe {
-                    check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                        dst,
-                        src,
-                        self.ckpt_bytes,
-                        self.rt.compute_stream,
-                    ))?;
-                }
+                self.rt
+                    .copy_dtod_async(dst, src, self.ckpt_bytes, self.rt.compute_stream)?;
                 self.rt.blocking_sync_compute()?;
             } else if let Some(buf) = self.seq_states[seq_slot].find_ckpt_exact(token_count) {
                 if let Err(e) = self.rt.copy_htod_sync(dst, &buf) {
@@ -1962,14 +2344,8 @@ impl<'a> Mistral5Model<'a> {
             if self.ckpt_bytes > 0 {
                 let src = self.gdp_pool.slot_ptr(h)?;
                 let dst = self.seq_states[seq_slot].s_state_buf;
-                unsafe {
-                    check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                        dst,
-                        src,
-                        self.ckpt_bytes,
-                        self.rt.compute_stream,
-                    ))?;
-                }
+                self.rt
+                    .copy_dtod_async(dst, src, self.ckpt_bytes, self.rt.compute_stream)?;
                 self.rt.blocking_sync_compute()?;
                 let mut gdp_buf = vec![0u8; self.ckpt_bytes];
                 self.rt.copy_dtoh_sync(&mut gdp_buf, dst)?;
@@ -2330,14 +2706,8 @@ impl<'a> Mistral5Model<'a> {
             if copy_s_from_gpu {
                 let src_s = self.seq_states[src_slot].s_state_buf;
                 let dst_s = self.seq_states[dst_slot].s_state_buf;
-                unsafe {
-                    check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                        dst_s,
-                        src_s,
-                        self.ckpt_bytes,
-                        self.rt.compute_stream,
-                    ))?;
-                }
+                self.rt
+                    .copy_dtod_async(dst_s, src_s, self.ckpt_bytes, self.rt.compute_stream)?;
                 self.rt.blocking_sync_compute()?;
                 let mut gdp_buf = vec![0u8; self.ckpt_bytes];
                 self.rt.copy_dtoh_sync(&mut gdp_buf, dst_s)?;
@@ -2647,7 +3017,7 @@ impl<'a> Mistral5Model<'a> {
         for op in self.expert_cache.drain_pending_promotions() {
             self.expert_cache.abort_promotion(&op);
         }
-        self.rt.blocking_sync_stream(self.promo_stream)?;
+        self.promo_stream.synchronize()?;
         self.rt.blocking_sync_copy()?;
         self.rt.blocking_sync_side()?;
         self.rt.blocking_sync_compute()?;
@@ -2715,6 +3085,9 @@ impl<'a> Mistral5Model<'a> {
                 sb_lo < expert_hi || sb_hi > kv_lo
             })?;
         if released > 0 {
+            if !self.is_shared_vram_broker {
+                let _ = self.vram_broker.release_all_free_slabs();
+            }
             self.invalidate_captured_graphs();
             self.phase_profile.arena_bytes = self.vram_vmm.mapped_bytes();
         }
@@ -2722,6 +3095,7 @@ impl<'a> Mistral5Model<'a> {
     }
 
     pub fn regrow_vram_vmm(&mut self, target_add_bytes: usize) -> Result<usize, ModelError> {
+        self.ensure_not_demoted()?;
         if target_add_bytes == 0 {
             return Ok(0);
         }
@@ -2927,25 +3301,20 @@ impl<'a> Mistral5Model<'a> {
     pub(super) fn upload_vram_table_async(&mut self, stream: CuStream) -> Result<(), ModelError> {
         let idx = self.vram_table_idx;
         if self.vram_table_in_use[idx] {
-            self.rt.synchronize_event(self.vram_table_ev[idx])?;
+            self.vram_table_ev[idx].synchronize()?;
             self.vram_table_in_use[idx] = false;
         }
         let flat = self.expert_cache.flat_vram_table();
         let bytes = flat.len() * 8;
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                flat.as_ptr() as *const u8,
-                self.vram_table_host[idx].host_ptr(),
-                bytes,
-            );
-        }
-        self.rt.copy_htod_async_raw(
+        self.vram_table_host[idx].as_mut_slice::<u64>()[..flat.len()].copy_from_slice(&flat);
+        self.rt.copy_htod_pinned_async(
             self.step_params.expert_tables,
-            self.vram_table_host[idx].host_ptr() as *const c_void,
+            &self.vram_table_host[idx],
+            0,
             bytes,
             stream,
         )?;
-        self.rt.record_event(self.vram_table_ev[idx], stream)?;
+        self.vram_table_ev[idx].record(stream)?;
         self.vram_table_in_use[idx] = true;
         self.vram_table_idx ^= 1;
         Ok(())
@@ -2953,7 +3322,7 @@ impl<'a> Mistral5Model<'a> {
 
     pub(super) fn wait_host_pinned_idle(&mut self) -> Result<(), ModelError> {
         if self.host_pinned_in_use || self.mtp_k0_pinned_in_use {
-            self.rt.synchronize_event(self.host_pinned_ev)?;
+            self.host_pinned_ev.synchronize()?;
             self.host_pinned_in_use = false;
             self.mtp_k0_pinned_in_use = false;
         }
@@ -2963,29 +3332,25 @@ impl<'a> Mistral5Model<'a> {
     pub(super) fn drain_prefill_banks(&mut self) -> Result<(), ModelError> {
         for b in 0..2 {
             if self.prefill_bank_in_use[b] {
-                self.rt.synchronize_event(self.prefill_bank_copy_ev[b])?;
+                self.prefill_bank_copy_ev[b].synchronize()?;
                 if self.prefill_bank_comp_in_use[b] {
-                    self.rt.synchronize_event(self.prefill_bank_comp_ev[b])?;
+                    self.prefill_bank_comp_ev[b].synchronize()?;
                     self.prefill_bank_comp_in_use[b] = false;
                 }
-                for cidx in self.prefill_bank_pins[b].drain(..) {
-                    self.expert_store.unpin_chunk(cidx);
-                }
+                self.prefill_bank_leases[b].clear();
                 self.prefill_bank_in_use[b] = false;
             } else {
                 if self.prefill_bank_comp_in_use[b] {
-                    self.rt.synchronize_event(self.prefill_bank_comp_ev[b])?;
+                    self.prefill_bank_comp_ev[b].synchronize()?;
                     self.prefill_bank_comp_in_use[b] = false;
                 }
-                if !self.prefill_bank_pins[b].is_empty() {
+                if !self.prefill_bank_leases[b].is_empty() {
                     self.rt.blocking_sync_copy()?;
-                    for cidx in self.prefill_bank_pins[b].drain(..) {
-                        self.expert_store.unpin_chunk(cidx);
-                    }
+                    self.prefill_bank_leases[b].clear();
                 }
             }
             if self.bell_scatter_in_use[b] {
-                self.rt.synchronize_event(self.bell_scatter_ev[b])?;
+                self.bell_scatter_ev[b].synchronize()?;
                 self.bell_scatter_in_use[b] = false;
             }
         }
@@ -2997,15 +3362,13 @@ impl<'a> Mistral5Model<'a> {
             return Ok(());
         }
         let ready = if sync_all {
-            self.rt.synchronize_event(self.mtp_promo_ev)?;
+            self.mtp_promo_ev.synchronize()?;
             true
         } else {
-            self.rt.event_is_ready(self.mtp_promo_ev)?
+            self.mtp_promo_ev.query_ready()?
         };
         if ready {
-            for cidx in self.mtp_promo_pins.drain(..) {
-                self.expert_store.unpin_chunk(cidx);
-            }
+            self.mtp_promo_leases.clear();
             self.mtp_promo_in_use = false;
         }
         Ok(())
@@ -3017,7 +3380,7 @@ impl<'a> Mistral5Model<'a> {
             self.drain_prefill_banks()?;
         }
         let any_completed = poll_and_sync_promotions_common(
-            self.rt,
+            &self.rt,
             &self.expert_store,
             &mut self.expert_cache,
             &mut self.in_flight_promotions,
@@ -3083,11 +3446,11 @@ impl<'a> Mistral5Model<'a> {
         queued: Vec<AsyncPromotionOp>,
     ) -> Result<(), ModelError> {
         let scheduled = schedule_async_promotions_common(
-            self.rt,
-            self.promo_stream,
-            self.promo_comp_ev,
+            &self.rt,
+            self.promo_stream.raw(),
+            &self.promo_comp_ev,
             &self.expert_store,
-            self.disk_fallback.as_ref(),
+            &self.disk_fallback,
             &mut self.expert_cache,
             &mut self.in_flight_promotions,
             self.expert_blob_bytes,
@@ -3098,11 +3461,628 @@ impl<'a> Mistral5Model<'a> {
         }
         Ok(())
     }
+
+    pub(super) fn demote_to_warm_ram_inner(&mut self) -> Result<usize, ModelError> {
+        if self.is_demoted.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        let before_vram = self.static_vram_bytes() + self.vram_vmm.mapped_bytes();
+        self.reset_state()?;
+        self.quiesce_for_vram_reclaim()?;
+        self.invalidate_captured_graphs();
+        if let Some(ref mut vst) = self.vision
+            && vst.splice_in_use
+        {
+            vst.splice_ev.synchronize()?;
+            vst.splice_in_use = false;
+        }
+
+        let mut slices = vec![WarmGpuSlice::new(
+            self.dense_buf.dev_ptr(),
+            self.dense_bytes,
+        )];
+        if self.head_proxy_bytes > 0 {
+            slices.push(WarmGpuSlice::new(
+                self.head_proxy_buf.dev_ptr(),
+                self.head_proxy_bytes,
+            ));
+        }
+        self.warm_dense_bundle
+            .demote_gpu_slices_to_warm_ram(&slices, self.rt.copy_stream)?;
+
+        let hi = self.arena.expert_hi;
+        if hi > 0 {
+            let _ = reclaim_expert_sbs(&mut self.arena, &mut self.expert_cache, hi);
+        }
+        self.vram_vmm.unmap_all()?;
+        if !self.is_shared_vram_broker {
+            self.vram_broker.release_all_free_slabs()?;
+        }
+        self.arena = TwoSidedSuperblockArena::new(self.vram_vmm.base_ptr(), 0, SUPERBLOCK_BYTES);
+        self.phase_profile.arena_bytes = 0;
+        self.refresh_expert_slot_profile();
+
+        self.dense_buf = GpuBuffer::empty(&self.rt);
+        self.head_proxy_buf = GpuBuffer::empty(&self.rt);
+        self.scratch_buf = GpuBuffer::empty(&self.rt);
+        self.step_params_buf = GpuBuffer::empty(&self.rt);
+        self.staging_buf = GpuBuffer::empty(&self.rt);
+        self.seq_states_buf = GpuBuffer::empty(&self.rt);
+        self.adapters.release();
+
+        self.is_demoted.store(true, Ordering::Release);
+        Ok(before_vram)
+    }
+
+    pub(super) fn promote_from_warm_ram_inner(&mut self) -> Result<usize, ModelError> {
+        if !self.is_demoted.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        match self.promote_from_warm_ram_try() {
+            Ok(bytes) => Ok(bytes),
+            Err(e) => {
+                let _ = self.rt.blocking_sync_copy();
+                let _ = self.rt.blocking_sync_compute();
+                let _ = self.vram_vmm.unmap_all();
+                self.arena =
+                    TwoSidedSuperblockArena::new(self.vram_vmm.base_ptr(), 0, SUPERBLOCK_BYTES);
+                self.phase_profile.arena_bytes = 0;
+                self.dense_buf = GpuBuffer::empty(&self.rt);
+                self.head_proxy_buf = GpuBuffer::empty(&self.rt);
+                self.scratch_buf = GpuBuffer::empty(&self.rt);
+                self.step_params_buf = GpuBuffer::empty(&self.rt);
+                self.staging_buf = GpuBuffer::empty(&self.rt);
+                self.seq_states_buf = GpuBuffer::empty(&self.rt);
+                self.adapters.release();
+                Err(e)
+            }
+        }
+    }
+
+    fn promote_from_warm_ram_try(&mut self) -> Result<usize, ModelError> {
+        self.rt.bind_current_thread()?;
+
+        let new_dense_buf =
+            GpuBuffer::alloc_zeroed(&self.rt, self.dense_bytes, self.rt.copy_stream)?;
+        let new_dense = new_dense_buf.dev_ptr();
+        let new_head_proxy_buf = if self.head_proxy_bytes > 0 {
+            GpuBuffer::alloc(&self.rt, self.head_proxy_bytes)?
+        } else {
+            GpuBuffer::empty(&self.rt)
+        };
+        let new_head_proxy = new_head_proxy_buf.dev_ptr();
+
+        let old_dense = self.dense_slab;
+        let rebase_d = |p: CuDevicePtr| -> CuDevicePtr {
+            if p == 0 {
+                0
+            } else {
+                (p - old_dense) + new_dense
+            }
+        };
+        let rebase_mat = |mut m: MatrixWeightPtr| -> MatrixWeightPtr {
+            m.ptr = rebase_d(m.ptr);
+            m
+        };
+        let rebase_moe = |mut m: MoeWeightPtrs| -> MoeWeightPtrs {
+            m.moe_read = rebase_d(m.moe_read);
+            m.moe_norm = rebase_d(m.moe_norm);
+            m.moe_router = rebase_mat(m.moe_router);
+            m.moe_router_bias = rebase_d(m.moe_router_bias);
+            m.moe_lat_down = rebase_mat(m.moe_lat_down);
+            m.moe_lat_norm = rebase_d(m.moe_lat_norm);
+            m.moe_lat_up = rebase_mat(m.moe_lat_up);
+            m.ffn_read = rebase_d(m.ffn_read);
+            m.ffn_norm = rebase_d(m.ffn_norm);
+            m.ffn_write = rebase_d(m.ffn_write);
+            m.ffn_retain = rebase_d(m.ffn_retain);
+            m.shexp_up = rebase_mat(m.shexp_up);
+            m.shexp_down = rebase_mat(m.shexp_down);
+            m
+        };
+
+        let mut slices = vec![WarmGpuSlice::new(new_dense, self.dense_bytes)];
+        if self.head_proxy_bytes > 0 {
+            slices.push(WarmGpuSlice::new(new_head_proxy, self.head_proxy_bytes));
+        }
+        if self
+            .warm_dense_bundle
+            .try_promote_warm_ram_to_gpu(&slices, self.rt.copy_stream)?
+            .is_none()
+        {
+            let basalt = BasaltFile::open(&self.basalt_path)?;
+            let planner = plan_mistral5_dense_only(&basalt, &self.m5_config)?;
+            let _ = upload_dense_slab_from_basalt(&self.rt, &basalt, &planner, new_dense)?;
+            if self.head_proxy_bytes > 0 {
+                let rebased_out = rebase_d(self.output_weight.ptr);
+                self.kernels.mx_head_proxy_pack(
+                    self.rt.compute_stream,
+                    MxHeadProxyPackParams {
+                        head_mxfp8: rebased_out,
+                        proxy_buf: new_head_proxy,
+                        vocab: self.m5_config.vocab_size as u32,
+                        k: self.m5_config.hidden_size as u32,
+                        enable_pdl: true,
+                    },
+                )?;
+            }
+        }
+
+        self.output_weight = rebase_mat(self.output_weight);
+        self.output_norm = rebase_d(self.output_norm);
+        self.readout_weights = rebase_d(self.readout_weights);
+        for blk in &mut self.blocks {
+            match blk {
+                BlockWeightPtrs::Gdp {
+                    attn_read,
+                    attn_norm,
+                    attn_write,
+                    attn_retain,
+                    gdp_in,
+                    gdp_ab,
+                    gdp_conv,
+                    gdp_a_log,
+                    gdp_dt_bias,
+                    gdp_norm,
+                    gdp_out,
+                    moe,
+                    ..
+                } => {
+                    *attn_read = rebase_d(*attn_read);
+                    *attn_norm = rebase_d(*attn_norm);
+                    *attn_write = rebase_d(*attn_write);
+                    *attn_retain = rebase_d(*attn_retain);
+                    *gdp_in = rebase_mat(*gdp_in);
+                    *gdp_ab = rebase_mat(*gdp_ab);
+                    *gdp_conv = rebase_d(*gdp_conv);
+                    *gdp_a_log = rebase_d(*gdp_a_log);
+                    *gdp_dt_bias = rebase_d(*gdp_dt_bias);
+                    *gdp_norm = rebase_d(*gdp_norm);
+                    *gdp_out = rebase_mat(*gdp_out);
+                    *moe = moe.map(rebase_moe);
+                }
+                BlockWeightPtrs::Sdsa {
+                    attn_read,
+                    attn_norm,
+                    attn_write,
+                    attn_retain,
+                    attn_qkv,
+                    attn_out,
+                    idx_q,
+                    idx_kw,
+                    idx_q_norm,
+                    idx_q_norm_b,
+                    idx_k_norm,
+                    idx_k_norm_b,
+                    moe,
+                    ..
+                } => {
+                    *attn_read = rebase_d(*attn_read);
+                    *attn_norm = rebase_d(*attn_norm);
+                    *attn_write = rebase_d(*attn_write);
+                    *attn_retain = rebase_d(*attn_retain);
+                    *attn_qkv = rebase_mat(*attn_qkv);
+                    *attn_out = rebase_mat(*attn_out);
+                    *idx_q = rebase_mat(*idx_q);
+                    *idx_kw = rebase_mat(*idx_kw);
+                    *idx_q_norm = rebase_d(*idx_q_norm);
+                    *idx_q_norm_b = rebase_d(*idx_q_norm_b);
+                    *idx_k_norm = rebase_d(*idx_k_norm);
+                    *idx_k_norm_b = rebase_d(*idx_k_norm_b);
+                    *moe = moe.map(rebase_moe);
+                }
+                BlockWeightPtrs::Mlp {
+                    ffn_read,
+                    ffn_norm,
+                    ffn_write,
+                    ffn_retain,
+                    ffn_up,
+                    ffn_down,
+                    ..
+                } => {
+                    *ffn_read = rebase_d(*ffn_read);
+                    *ffn_norm = rebase_d(*ffn_norm);
+                    *ffn_write = rebase_d(*ffn_write);
+                    *ffn_retain = rebase_d(*ffn_retain);
+                    *ffn_up = rebase_mat(*ffn_up);
+                    *ffn_down = rebase_mat(*ffn_down);
+                }
+            }
+        }
+        if let Some(ref mut pm) = self.mtp_weights {
+            pm.enorm = rebase_d(pm.enorm);
+            pm.hnorm = rebase_d(pm.hnorm);
+            pm.eh_proj = rebase_mat(pm.eh_proj);
+            pm.attn_norm = rebase_d(pm.attn_norm);
+            pm.attn_qkv = rebase_mat(pm.attn_qkv);
+            pm.attn_out = rebase_mat(pm.attn_out);
+            pm.idx_q = rebase_mat(pm.idx_q);
+            pm.idx_kw = rebase_mat(pm.idx_kw);
+            pm.idx_q_norm = rebase_d(pm.idx_q_norm);
+            pm.idx_q_norm_b = rebase_d(pm.idx_q_norm_b);
+            pm.idx_k_norm = rebase_d(pm.idx_k_norm);
+            pm.idx_k_norm_b = rebase_d(pm.idx_k_norm_b);
+            pm.ffn_norm = rebase_d(pm.ffn_norm);
+            pm.moe_norm = rebase_d(pm.moe_norm);
+            pm.moe_router = rebase_mat(pm.moe_router);
+            pm.moe_router_bias = rebase_d(pm.moe_router_bias);
+            pm.moe_lat_down = rebase_mat(pm.moe_lat_down);
+            pm.moe_lat_norm = rebase_d(pm.moe_lat_norm);
+            pm.moe_lat_up = rebase_mat(pm.moe_lat_up);
+            pm.shexp_up = rebase_mat(pm.shexp_up);
+            pm.shexp_down = rebase_mat(pm.shexp_down);
+            pm.norm = rebase_d(pm.norm);
+        }
+        self.dense_buf = new_dense_buf;
+        self.dense_slab = new_dense;
+        self.head_proxy_buf = new_head_proxy_buf;
+        self.head_proxy = new_head_proxy;
+
+        self.adapters = RuntimeAdapterSlots::alloc(
+            &self.rt,
+            self.m5_config.block_count,
+            self.m5_config.hidden_size,
+        )?;
+        let saved_abl = self.active_abl4.clone();
+        if let Some((ref abl, scale)) = saved_abl {
+            self.adapters
+                .swap_abl4(&self.rt, self.m5_config.hidden_size, Some(abl), scale)?;
+        } else {
+            self.adapters
+                .swap_abl4(&self.rt, self.m5_config.hidden_size, None, 0.0)?;
+        }
+        let saved_lora = self.active_lora.clone();
+        if let Some((ref lora, scale)) = saved_lora {
+            self.adapters
+                .swap_lora(&self.rt, self.m5_config.block_count, Some(lora), scale)?;
+        } else {
+            self.adapters
+                .swap_lora(&self.rt, self.m5_config.block_count, None, 0.0)?;
+        }
+        self.adapters.identity_hash = compute_adapter_identity_hash(
+            saved_abl.as_ref().map(|(a, _)| a),
+            saved_abl.as_ref().map(|(_, s)| *s).unwrap_or(0.0),
+            saved_lora.as_ref().map(|(l, _)| l),
+            saved_lora.as_ref().map(|(_, s)| *s).unwrap_or(0.0),
+        );
+
+        let new_scratch_buf =
+            GpuBuffer::alloc_zeroed(&self.rt, self.scratch_bytes_cap, self.rt.compute_stream)?;
+        let new_scratch = new_scratch_buf.dev_ptr();
+        let old_scratch = self.scratch.slab_ptr;
+        let rebase_s = |p: CuDevicePtr| -> CuDevicePtr {
+            if p == 0 {
+                0
+            } else {
+                (p - old_scratch) + new_scratch
+            }
+        };
+        self.scratch.slab_ptr = new_scratch;
+        self.scratch.embd_bf16 = rebase_s(self.scratch.embd_bf16);
+        self.scratch.streams = rebase_s(self.scratch.streams);
+        self.scratch.x_attn = rebase_s(self.scratch.x_attn);
+        self.scratch.x_routed = rebase_s(self.scratch.x_routed);
+        self.scratch.x_ffn = rebase_s(self.scratch.x_ffn);
+        self.scratch.w_upd = rebase_s(self.scratch.w_upd);
+        self.scratch.routed_out = rebase_s(self.scratch.routed_out);
+        self.scratch.sh_out = rebase_s(self.scratch.sh_out);
+        self.scratch.gdp_proj = rebase_s(self.scratch.gdp_proj);
+        self.scratch.gdp_ab = rebase_s(self.scratch.gdp_ab);
+        self.scratch.gdp_conv_y = rebase_s(self.scratch.gdp_conv_y);
+        self.scratch.gdp_o = rebase_s(self.scratch.gdp_o);
+        self.scratch.gdp_gn = rebase_s(self.scratch.gdp_gn);
+        self.scratch.gdp_qn = rebase_s(self.scratch.gdp_qn);
+        self.scratch.gdp_kn = rebase_s(self.scratch.gdp_kn);
+        self.scratch.gdp_vn = rebase_s(self.scratch.gdp_vn);
+        self.scratch.gdp_dec = rebase_s(self.scratch.gdp_dec);
+        self.scratch.gdp_beta = rebase_s(self.scratch.gdp_beta);
+        self.scratch.gdp_gkk = rebase_s(self.scratch.gdp_gkk);
+        self.scratch.gdp_gkq = rebase_s(self.scratch.gdp_gkq);
+        self.scratch.sdsa_qkv = rebase_s(self.scratch.sdsa_qkv);
+        self.scratch.sdsa_ln_q = rebase_s(self.scratch.sdsa_ln_q);
+        self.scratch.sdsa_idx_q = rebase_s(self.scratch.sdsa_idx_q);
+        self.scratch.sdsa_idx_kw = rebase_s(self.scratch.sdsa_idx_kw);
+        self.scratch.sdsa_qf = rebase_s(self.scratch.sdsa_qf);
+        self.scratch.sdsa_qw = rebase_s(self.scratch.sdsa_qw);
+        self.scratch.sdsa_attn_cat = rebase_s(self.scratch.sdsa_attn_cat);
+        self.scratch.sdsa_sel_indices = rebase_s(self.scratch.sdsa_sel_indices);
+        self.scratch.sdsa_sel_counts = rebase_s(self.scratch.sdsa_sel_counts);
+        self.scratch.sdsa_scores = rebase_s(self.scratch.sdsa_scores);
+        self.scratch.sdsa_topk_scratch = rebase_s(self.scratch.sdsa_topk_scratch);
+        self.scratch.moe_router_logits = rebase_s(self.scratch.moe_router_logits);
+        self.scratch.moe_expert_ids = rebase_s(self.scratch.moe_expert_ids);
+        self.scratch.moe_expert_weights = rebase_s(self.scratch.moe_expert_weights);
+        self.scratch.moe_lat = rebase_s(self.scratch.moe_lat);
+        self.scratch.moe_exp_h = rebase_s(self.scratch.moe_exp_h);
+        self.scratch.moe_gpu_out = rebase_s(self.scratch.moe_gpu_out);
+        self.scratch.moe_lat_sum = rebase_s(self.scratch.moe_lat_sum);
+        self.scratch.moe_lat_normed = rebase_s(self.scratch.moe_lat_normed);
+        self.scratch.moe_task_cpu_slot = rebase_s(self.scratch.moe_task_cpu_slot);
+        self.scratch.shexp_h = rebase_s(self.scratch.shexp_h);
+        self.scratch.ffn_h = rebase_s(self.scratch.ffn_h);
+        self.scratch.bf16_x_tmp = rebase_s(self.scratch.bf16_x_tmp);
+        self.scratch.logits_f32 = rebase_s(self.scratch.logits_f32);
+        self.scratch.mxfp8_scratch = rebase_s(self.scratch.mxfp8_scratch);
+        self.scratch.mtp_cat = rebase_s(self.scratch.mtp_cat);
+        self.scratch.mtp_x = rebase_s(self.scratch.mtp_x);
+        self.scratch.mtp_res = rebase_s(self.scratch.mtp_res);
+        self.scratch.mtp_pre_norm = rebase_s(self.scratch.mtp_pre_norm);
+        self.scratch.mtp_hn = rebase_s(self.scratch.mtp_hn);
+        self.scratch.argmax_idx = rebase_s(self.scratch.argmax_idx);
+        self.scratch.argmax_val = rebase_s(self.scratch.argmax_val);
+        self.scratch.prefill_tok_ids = rebase_s(self.scratch.prefill_tok_ids);
+        for i in 0..3 {
+            self.scratch.prefill_group_eids[i] = rebase_s(self.scratch.prefill_group_eids[i]);
+            self.scratch.prefill_group_offs[i] = rebase_s(self.scratch.prefill_group_offs[i]);
+            self.scratch.prefill_sorted_tids[i] = rebase_s(self.scratch.prefill_sorted_tids[i]);
+        }
+        self.scratch.prefill_w4a8_blk_off = rebase_s(self.scratch.prefill_w4a8_blk_off);
+        for i in 0..2 {
+            self.scratch.prefill_exp_tab[i] = rebase_s(self.scratch.prefill_exp_tab[i]);
+            self.scratch.prefill_scatter_tids[i] = rebase_s(self.scratch.prefill_scatter_tids[i]);
+        }
+        self.scratch.verify_gdp_proj = rebase_s(self.scratch.verify_gdp_proj);
+        self.scratch.verify_gdp_ab = rebase_s(self.scratch.verify_gdp_ab);
+        self.scratch.verify_h_finals = rebase_s(self.scratch.verify_h_finals);
+        self.scratch.decode_moe_exp_h = rebase_s(self.scratch.decode_moe_exp_h);
+        self.scratch.decode_moe_q_scratch = rebase_s(self.scratch.decode_moe_q_scratch);
+        self.scratch.subset_lm_head_scratch = rebase_s(self.scratch.subset_lm_head_scratch);
+        self.scratch.head_proxy_scratch = rebase_s(self.scratch.head_proxy_scratch);
+        self.scratch_buf = new_scratch_buf;
+
+        let max_prompt_chunk = if self.m5_config.hidden_size >= 1024 {
+            MAX_PROMPT_CHUNK
+        } else {
+            16
+        };
+        let top_k = self.m5_config.expert_used_count;
+        let mut init_prefill_tok_ids = Vec::with_capacity(max_prompt_chunk * top_k);
+        for t in 0..max_prompt_chunk {
+            for _ in 0..top_k {
+                init_prefill_tok_ids.push(t as u32);
+            }
+        }
+        self.rt
+            .copy_htod_sync(self.scratch.prefill_tok_ids, &init_prefill_tok_ids)?;
+
+        let new_seq_buf = GpuBuffer::alloc_zeroed(
+            &self.rt,
+            (MAX_BATCH + MAX_BATCH) * self.seq_state_stride,
+            self.rt.compute_stream,
+        )?;
+        let seq_slab = new_seq_buf.dev_ptr();
+        let last_h_off = align_up(self.ckpt_bytes, TENSOR_ALIGN) as u64;
+        for s in 0..MAX_BATCH {
+            let base = seq_slab + (s * self.seq_state_stride) as u64;
+            self.seq_states[s].pos = 0;
+            self.seq_states[s].mtp_pos = 0;
+            self.seq_states[s].has_last_h = false;
+            self.seq_states[s].s_state_buf = base;
+            self.seq_states[s].last_h_final = base + last_h_off;
+            for v in &mut self.seq_states[s].page_handles {
+                v.clear();
+            }
+            for v in &mut self.seq_states[s].block_tables {
+                v.clear();
+            }
+            self.seq_states[s].mtp_page_handles.clear();
+            self.seq_states[s].mtp_block_table.clear();
+            self.seq_states[s].reset_ckpts(None);
+        }
+        self.verify_backup_s_state = [
+            seq_slab + (2 * self.seq_state_stride) as u64,
+            seq_slab + (3 * self.seq_state_stride) as u64,
+        ];
+        self.seq_states_buf = new_seq_buf;
+
+        let new_sp_buf =
+            GpuBuffer::alloc_zeroed(&self.rt, self.step_params_bytes, self.rt.compute_stream)?;
+        let new_sp = new_sp_buf.dev_ptr();
+        let old_sp = self.step_params.slab_ptr;
+        let rebase_sp =
+            |p: CuDevicePtr| -> CuDevicePtr { if p == 0 { 0 } else { (p - old_sp) + new_sp } };
+        self.step_params.slab_ptr = new_sp;
+        self.step_params.pos = rebase_sp(self.step_params.pos);
+        self.step_params.kv_lens = rebase_sp(self.step_params.kv_lens);
+        self.step_params.seq_ids = rebase_sp(self.step_params.seq_ids);
+        self.step_params.block_tables = rebase_sp(self.step_params.block_tables);
+        self.step_params.s_state_ptrs = rebase_sp(self.step_params.s_state_ptrs);
+        self.step_params.conv_state_ptrs = rebase_sp(self.step_params.conv_state_ptrs);
+        self.step_params.expert_tables = rebase_sp(self.step_params.expert_tables);
+        self.step_params.task_tok_ids_b1 = rebase_sp(self.step_params.task_tok_ids_b1);
+        self.step_params.task_tok_ids_b2 = rebase_sp(self.step_params.task_tok_ids_b2);
+        self.step_params.seq_counter = rebase_sp(self.step_params.seq_counter);
+        self.step_params.layer_seq = rebase_sp(self.step_params.layer_seq);
+        self.step_params.step_topk_ids = rebase_sp(self.step_params.step_topk_ids);
+        self.step_params.mtp_pos = rebase_sp(self.step_params.mtp_pos);
+        self.step_params.mtp_kv_len = rebase_sp(self.step_params.mtp_kv_len);
+        self.step_params.mtp_block_table = rebase_sp(self.step_params.mtp_block_table);
+        self.step_params.prefill_positions = rebase_sp(self.step_params.prefill_positions);
+        self.step_params.draft_chain_pos = rebase_sp(self.step_params.draft_chain_pos);
+        self.step_params.draft_chain_kv_len = rebase_sp(self.step_params.draft_chain_kv_len);
+        self.step_params.draft_chain_tokens = rebase_sp(self.step_params.draft_chain_tokens);
+        self.step_params.draft_chain_probs = rebase_sp(self.step_params.draft_chain_probs);
+        self.step_params.draft_chain_eids = rebase_sp(self.step_params.draft_chain_eids);
+        self.step_params.draft_vocab_ids = rebase_sp(self.step_params.draft_vocab_ids);
+        self.step_params_buf = new_sp_buf;
+
+        self.draft_vocab.dirty_dyn = false;
+        self.rt.copy_htod_async(
+            self.step_params.draft_vocab_ids,
+            &self.draft_vocab.ids,
+            self.rt.compute_stream,
+        )?;
+        self.rt.copy_htod_async(
+            self.step_params.seq_ids,
+            &[0u32, 1u32],
+            self.rt.compute_stream,
+        )?;
+        self.rt.copy_htod_async(
+            self.step_params.task_tok_ids_b1,
+            &vec![0u32; top_k],
+            self.rt.compute_stream,
+        )?;
+        let tok_b2: Vec<u32> = (0..top_k)
+            .map(|_| 0u32)
+            .chain((0..top_k).map(|_| 1u32))
+            .collect();
+        self.rt.copy_htod_async(
+            self.step_params.task_tok_ids_b2,
+            &tok_b2,
+            self.rt.compute_stream,
+        )?;
+
+        let mut h_s_ptrs = vec![0u64; self.n_gdp.max(1) * MAX_BATCH];
+        let mut h_conv_ptrs = vec![0u64; self.n_gdp.max(1) * MAX_BATCH];
+        let layer_stride = self.s_state_layer_bytes + self.conv_state_layer_bytes;
+        for g in 0..self.n_gdp {
+            for seq in 0..MAX_BATCH {
+                let base = self.seq_states[seq].s_state_buf + (g * layer_stride) as u64;
+                h_s_ptrs[g * MAX_BATCH + seq] = base;
+                h_conv_ptrs[g * MAX_BATCH + seq] = base + self.s_state_layer_bytes as u64;
+            }
+        }
+        self.rt.copy_htod_async(
+            self.step_params.s_state_ptrs,
+            &h_s_ptrs,
+            self.rt.compute_stream,
+        )?;
+        self.rt.copy_htod_async(
+            self.step_params.conv_state_ptrs,
+            &h_conv_ptrs,
+            self.rt.compute_stream,
+        )?;
+
+        let new_staging_buf = GpuBuffer::alloc(&self.rt, self.staging_bytes)?;
+        let staging_slab = new_staging_buf.dev_ptr();
+        let n_staging_slots = self
+            .staging_bytes
+            .checked_div(self.expert_blob_bytes)
+            .unwrap_or(0);
+        self.staging_slots = (0..n_staging_slots)
+            .map(|i| staging_slab + (i * self.expert_blob_bytes) as u64)
+            .collect();
+        self.staging_buf = new_staging_buf;
+
+        let target_slabs = if self.is_shared_vram_broker {
+            let snap = self.vram_broker.snapshot();
+            self.vram_broker
+                .max_slabs()
+                .saturating_sub(snap.total_leased_slabs() + snap.transient_slabs)
+                .max(1)
+                .min(self.vram_vmm.slab_count())
+        } else {
+            self.vram_vmm.slab_count()
+        };
+        self.vram_vmm
+            .regrow_slabs(target_slabs * self.vram_vmm.slab_bytes())?;
+        self.arena = TwoSidedSuperblockArena::new(
+            self.vram_vmm.base_ptr(),
+            self.vram_vmm.reserved_bytes(),
+            SUPERBLOCK_BYTES,
+        );
+        self.phase_profile.arena_bytes = self.vram_vmm.mapped_bytes();
+        self.phase_profile.arena_total_blocks = self.arena.total_blocks;
+
+        let n_expert_layers = self._n_expert_layers;
+        let expert_count = self.expert_count;
+        let expert_blob_bytes = self.expert_blob_bytes;
+        let max_total_experts = n_expert_layers * expert_count;
+        let slots_per_sb = SUPERBLOCK_BYTES / expert_blob_bytes.max(1);
+        let mapped_sbs = self.vram_vmm.mapped_bytes() / SUPERBLOCK_BYTES;
+        self.kv_headroom_sbs = KV_HEADROOM_SUPERBLOCKS.min((mapped_sbs / 4).max(1));
+        self.allow_dynamic_lending = self.initial_expert_cache_slots.is_none()
+            && max_total_experts > 32
+            && mapped_sbs > self.kv_headroom_sbs;
+        let total_expert_slots = if let Some(s) = self.initial_expert_cache_slots {
+            s.min(max_total_experts)
+        } else if max_total_experts <= 32 {
+            max_total_experts
+        } else if self.allow_dynamic_lending {
+            let budget_sbs = mapped_sbs.saturating_sub(self.kv_headroom_sbs);
+            (budget_sbs * slots_per_sb.max(1)).min(max_total_experts)
+        } else {
+            let budget_sbs = (mapped_sbs * 60) / 100;
+            (budget_sbs * slots_per_sb.max(1)).min(max_total_experts)
+        };
+        let mut expert_cache = if n_expert_layers == 29 && expert_count == 512 {
+            ExpertCacheBank::for_mistral5(total_expert_slots, Some(&MISTRAL5_CUSTOM_SLOT_WEIGHTS))
+        } else {
+            let per_layer = caldera_kv::allocate_weighted_slots(
+                total_expert_slots,
+                expert_count,
+                &self.expert_slot_weights,
+            );
+            ExpertCacheBank::with_layer_slots(expert_count, &per_layer, K_VICTIM_HALF_LIFE)
+        };
+        if self.allow_dynamic_lending {
+            expert_cache.allocate_striped_slots_from_arena(
+                &mut self.arena,
+                expert_blob_bytes,
+                &self.expert_slot_weights,
+            )?;
+        } else {
+            expert_cache.allocate_slots_from_arena(&mut self.arena, expert_blob_bytes)?;
+        }
+        let seeded_slots = if n_expert_layers == 29
+            && expert_count == 512
+            && total_expert_slots < max_total_experts
+        {
+            let ranked: Vec<Vec<usize>> = MISTRAL5_RANKED_EXPERTS
+                .iter()
+                .map(|s| s.iter().map(|&id| id as usize).collect())
+                .collect();
+            expert_cache.seed_from_layer_profiles(&ranked)
+        } else if total_expert_slots < max_total_experts && self.m5_config.expert_count >= 64 {
+            expert_cache.seed_deterministic_fallback()
+        } else {
+            expert_cache.seeded_slots()
+        };
+        seed_expert_cache_to_vram(
+            &self.rt,
+            &self.expert_store,
+            &self.disk_fallback,
+            seeded_slots,
+            expert_blob_bytes,
+        )?;
+        if total_expert_slots < max_total_experts && self.m5_config.expert_count >= 64 {
+            expert_cache.set_initial_slot_freq(0);
+            expert_cache.set_promote_margin(2);
+            expert_cache.set_max_freq(255);
+            expert_cache.set_decay_period(K_VICTIM_HALF_LIFE);
+        }
+        self.rt.copy_htod_async(
+            self.step_params.expert_tables,
+            &expert_cache.flat_vram_table(),
+            self.rt.compute_stream,
+        )?;
+        self.expert_cache = expert_cache;
+        self.kv_allocator = PagedKvAllocator::for_mistral5_sdsa(&self.arena)?;
+        self.gdp_pool = GdpCheckpointPool::empty(self.ckpt_bytes.max(1))?;
+        self.prefix_dag = PrefixDag::default();
+
+        self.all_on_card = (0..n_expert_layers).all(|l| self.expert_cache.is_layer_all_resident(l));
+        self.refresh_expert_slot_profile();
+        self.invalidate_captured_graphs();
+        self.last_seq_ids_shape = Some((2, 1));
+        let bell_seq_bytes = self.bell_seq.to_le_bytes();
+        self.rt.copy_htod_async(
+            self.step_params.seq_counter,
+            &bell_seq_bytes,
+            self.rt.compute_stream,
+        )?;
+        self.spec_pending = [None; MAX_BATCH];
+
+        self.rt.blocking_sync_copy()?;
+        self.rt.blocking_sync_compute()?;
+        self.is_demoted.store(false, Ordering::Release);
+        Ok(self.static_vram_bytes() + self.vram_vmm.mapped_bytes())
+    }
 }
 
 fn map_kv_sbs_in_vmm(
-    vram_vmm: &mut caldera_cuda::CoarseVmmPool<'_>,
-    arena: &caldera_cuda::TwoSidedSuperblockArena,
+    vram_vmm: &mut BrokeredVmmArena,
+    arena: &TwoSidedSuperblockArena,
     n_sbs: usize,
     phase_arena_bytes: &mut usize,
 ) -> Result<(), ModelError> {

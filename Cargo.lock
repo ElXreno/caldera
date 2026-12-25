@@ -273,6 +273,7 @@ name = "caldera-codec"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "caldera-formats",
  "caldera-hal",
  "image",
  "llguidance",
@@ -316,7 +317,9 @@ name = "caldera-cuda"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "caldera-cpu",
  "caldera-hal",
+ "caldera-io",
  "libc",
  "thiserror",
 ]

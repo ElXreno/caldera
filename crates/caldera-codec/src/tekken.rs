@@ -1,17 +1,13 @@
 use crate::dialect::{ChatDialect, ChatRenderRequest};
 use crate::hf::HfTokEnv;
 use crate::template::ChatTemplateRenderer;
-use crate::vision::{
-    MistralVisionTokenSpec, PendingImageEntry, promote_staged_images_for_tokens,
-    stage_rendered_images,
-};
+use crate::vision::{MistralVisionTokenSpec, PendingImageEntry};
 use crate::{ChatCodec, CodecError, EncodedChat};
+use caldera_formats::BasaltTokenizerBundle;
 use llguidance::toktrie::{TokEnv, TokTrie};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use tokenizers::decoders::{ByteLevelDecoder, Decoder};
 use tokenizers::models::bpe::{BPE, BpeConfig};
@@ -47,8 +43,22 @@ impl MistralTekkenCodec {
         chat_template_override: Option<&str>,
     ) -> Result<Self, CodecError> {
         let path = path.as_ref();
-        let sections = read_basalt_tokenizer_sections(path)?;
-        let meta: Value = serde_json::from_slice(&sections.meta)
+        let bundle =
+            BasaltTokenizerBundle::open(path).map_err(|e| CodecError::Invalid(e.to_string()))?;
+        let meta_raw = bundle
+            .meta
+            .as_deref()
+            .ok_or_else(|| CodecError::Invalid("missing basalt section meta".to_string()))?;
+        let vocab_json = bundle.vocab_json.as_deref().ok_or_else(|| {
+            CodecError::Invalid("missing basalt section tokenizer/vocab.json".to_string())
+        })?;
+        let merges_txt = bundle.merges_txt.as_deref().ok_or_else(|| {
+            CodecError::Invalid("missing basalt section tokenizer/merges.txt".to_string())
+        })?;
+        let token_type_json = bundle.token_type_json.as_deref().ok_or_else(|| {
+            CodecError::Invalid("missing basalt section tokenizer/token_type.json".to_string())
+        })?;
+        let meta: Value = serde_json::from_slice(meta_raw)
             .map_err(|e| CodecError::Tokenizer(format!("invalid basalt meta json: {e}")))?;
         let kv = meta
             .get("gguf_kv")
@@ -70,7 +80,7 @@ impl MistralTekkenCodec {
         } else {
             ChatDialect::MistralTekken
         };
-        let tok_json_val: Option<Value> = sections
+        let tok_json_val: Option<Value> = bundle
             .tokenizer_json
             .as_deref()
             .and_then(|raw| serde_json::from_slice(raw).ok());
@@ -168,9 +178,9 @@ impl MistralTekkenCodec {
         }
 
         let mut codec = Self::from_basalt_parts_with_dialect(
-            &sections.vocab_json,
-            &sections.merges_txt,
-            &sections.token_type_json,
+            vocab_json,
+            merges_txt,
+            token_type_json,
             pattern,
             &eos_token_ids,
             bos_token_id,
@@ -504,9 +514,7 @@ impl ChatCodec for MistralTekkenCodec {
     }
 
     fn encode(&self, text: &str) -> Result<Vec<u32>, CodecError> {
-        let ids = self.encode_with_options(text, false, false)?;
-        promote_staged_images_for_tokens(text, &ids);
-        Ok(ids)
+        self.encode_with_options(text, false, false)
     }
 
     fn decode(&self, tokens: &[u32]) -> Result<String, CodecError> {
@@ -522,13 +530,16 @@ impl ChatCodec for MistralTekkenCodec {
     }
 
     fn render_chat(&self, request: &ChatRenderRequest) -> Result<String, CodecError> {
-        let (rendered, entries) = self
-            .template
-            .render_with_vision_spec(request, Some(self.vision_spec))?;
-        if !entries.is_empty() {
-            stage_rendered_images(&rendered, entries);
-        }
+        let (rendered, _) = self.render_chat_with_images(request)?;
         Ok(rendered)
+    }
+
+    fn render_chat_with_images(
+        &self,
+        request: &ChatRenderRequest,
+    ) -> Result<(String, Vec<PendingImageEntry>), CodecError> {
+        self.template
+            .render_with_vision_spec(request, Some(self.vision_spec))
     }
 
     fn tok_env(&self) -> Result<TokEnv, CodecError> {
@@ -536,9 +547,7 @@ impl ChatCodec for MistralTekkenCodec {
     }
 
     fn encode_chat(&self, request: &ChatRenderRequest) -> Result<EncodedChat, CodecError> {
-        let (rendered, images) = self
-            .template
-            .render_with_vision_spec(request, Some(self.vision_spec))?;
+        let (rendered, images) = self.render_chat_with_images(request)?;
         let tokens = self.encode_with_options(&rendered, false, false)?;
         Ok(EncodedChat {
             rendered,
@@ -565,101 +574,4 @@ fn build_byte_level_char_table() -> [u16; 324] {
         }
     }
     table
-}
-
-struct BasaltTokenizerSections {
-    vocab_json: Vec<u8>,
-    merges_txt: Vec<u8>,
-    token_type_json: Vec<u8>,
-    tokenizer_json: Option<Vec<u8>>,
-    meta: Vec<u8>,
-}
-
-struct BasaltSectionRef {
-    offset: u64,
-    bytes: u64,
-    part: u8,
-}
-
-fn read_basalt_tokenizer_sections(path: &Path) -> Result<BasaltTokenizerSections, CodecError> {
-    let mut file = File::open(path)?;
-    let mut hdr = [0u8; 64];
-    file.read_exact(&mut hdr)?;
-    if &hdr[0..8] != b"BASALTMF" {
-        return Err(CodecError::Invalid("not a BASALTMF file".to_string()));
-    }
-    let version = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-    if version != 2 && version != 3 {
-        return Err(CodecError::Invalid(format!(
-            "unsupported BASALTMF version: {version}"
-        )));
-    }
-    let n_sections = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
-    if n_sections > 511 {
-        return Err(CodecError::Invalid(format!(
-            "too many BASALTMF sections: {n_sections}"
-        )));
-    }
-
-    let mut sections: HashMap<String, BasaltSectionRef> = HashMap::with_capacity(n_sections);
-    let mut entry = [0u8; 128];
-    for _ in 0..n_sections {
-        file.read_exact(&mut entry)?;
-        let name_end = entry[..64].iter().position(|&b| b == 0).unwrap_or(64);
-        let name = std::str::from_utf8(&entry[..name_end])
-            .map_err(|e| CodecError::Invalid(format!("invalid basalt section name: {e}")))?
-            .to_string();
-        let offset = u64::from_le_bytes(entry[64..72].try_into().unwrap());
-        let bytes = u64::from_le_bytes(entry[72..80].try_into().unwrap());
-        let part = entry[112];
-        sections.insert(
-            name,
-            BasaltSectionRef {
-                offset,
-                bytes,
-                part,
-            },
-        );
-    }
-
-    let read_sec = |sec_name: &str| -> Result<Vec<u8>, CodecError> {
-        let sec = sections
-            .get(sec_name)
-            .ok_or_else(|| CodecError::Invalid(format!("missing basalt section {sec_name}")))?;
-        let part_path = basalt_part_path(path, sec.part)?;
-        let mut f = File::open(&part_path)?;
-        f.seek(SeekFrom::Start(sec.offset))?;
-        let len = usize::try_from(sec.bytes)
-            .map_err(|_| CodecError::Invalid(format!("section {sec_name} too large")))?;
-        let mut buf = vec![0u8; len];
-        f.read_exact(&mut buf)?;
-        Ok(buf)
-    };
-
-    Ok(BasaltTokenizerSections {
-        vocab_json: read_sec("tokenizer/vocab.json")?,
-        merges_txt: read_sec("tokenizer/merges.txt")?,
-        token_type_json: read_sec("tokenizer/token_type.json")?,
-        tokenizer_json: sections
-            .contains_key("tokenizer/tokenizer.json")
-            .then(|| read_sec("tokenizer/tokenizer.json"))
-            .transpose()?,
-        meta: read_sec("meta")?,
-    })
-}
-
-fn basalt_part_path(base: &Path, part: u8) -> Result<PathBuf, CodecError> {
-    if part == 0 {
-        return Ok(base.to_path_buf());
-    }
-    let parent = base.parent().unwrap_or_else(|| Path::new("."));
-    let stem = base
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| CodecError::Invalid("invalid basalt filename".to_string()))?;
-    let ext = base
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("basalt");
-    Ok(parent.join(format!("{stem}-{:02}.{ext}", part + 1)))
 }

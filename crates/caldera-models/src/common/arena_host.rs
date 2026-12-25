@@ -6,19 +6,16 @@ use crate::common::{
     COARSE_VRAM_SLAB_BYTES, MatrixWeightPtr, SUPERBLOCK_BYTES, TENSOR_ALIGN, align_up,
 };
 use caldera_cuda::{
-    CoarseVmmPool, CuDevicePtr, CudaError, CudaRuntime, HostExpertDiskFallback, HostMmapBuffer,
-    HostVmmExpertStore, MISTRAL5_HOST_CHUNK_BYTES, PinnedHostMmap, TwoSidedSuperblockArena,
+    ArenaOwnerId, BrokeredVmmArena, CoarseVmmPool, CuDevicePtr, CudaError, CudaRuntime,
+    CudaRuntimeRef, HostExpertDiskFallback, HostMmapBuffer, HostVmmExpertStore,
+    MISTRAL5_HOST_CHUNK_BYTES, OwnedCuEvent, PinnedHostMmap, TwoSidedSuperblockArena, VramBroker,
 };
 use caldera_formats::{BasaltFile, BasaltTensorMeta};
 use caldera_hal::DType;
-use caldera_io::{
-    DIRECT_IO_ALIGN, DIRECT_STREAM_SQE_BYTES, DirectChunkRead, DirectFile, DirectUringReader,
-    IoError, ReadSpan,
-};
+use caldera_io::{DIRECT_IO_ALIGN, DirectFile, DirectUringReader, ReadSpan};
 use caldera_kv::ExpertCacheBank;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
@@ -183,7 +180,7 @@ impl DensePlanner {
 }
 
 pub fn upload_dense_slab_from_basalt(
-    rt: &CudaRuntime,
+    rt: impl CudaRuntimeRef,
     basalt: &BasaltFile,
     planner: &DensePlanner,
     dense_slab: CuDevicePtr,
@@ -203,6 +200,7 @@ pub fn upload_dense_slab_from_basalt(
         slices: Vec<DenseSlice>,
     }
 
+    let rt = rt.into_runtime_arc();
     let mut part_files: HashMap<u8, DirectFile> = HashMap::new();
     let mut raw_items = Vec::with_capacity(planner.items.len());
     let mut total_disk = 0usize;
@@ -298,7 +296,7 @@ pub fn upload_dense_slab_from_basalt(
             false
         };
         if can_merge {
-            let w = windows.last_mut().unwrap();
+            let w = windows.last_mut().expect("checked above");
             w.raw_end = w.raw_end.max(s_end);
             w.slices.push(s);
         } else {
@@ -313,10 +311,13 @@ pub fn upload_dense_slab_from_basalt(
     }
 
     let mut stage_bufs = [
-        PinnedHostMmap::alloc_and_register(rt, stage_bytes, 2 * stage_bytes)?,
-        PinnedHostMmap::alloc_and_register(rt, stage_bytes, stage_bytes)?,
+        PinnedHostMmap::alloc_and_register(&rt, stage_bytes, 2 * stage_bytes)?,
+        PinnedHostMmap::alloc_and_register(&rt, stage_bytes, stage_bytes)?,
     ];
-    let stage_evs = [rt.create_blocking_event()?, rt.create_blocking_event()?];
+    let stage_evs = [
+        OwnedCuEvent::new_blocking(&rt)?,
+        OwnedCuEvent::new_blocking(&rt)?,
+    ];
     let mut stage_busy = [false, false];
     let mut ring = DirectUringReader::new(32, 64 << 10)
         .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
@@ -325,31 +326,27 @@ pub fn upload_dense_slab_from_basalt(
         let mut slot = 0usize;
         for win in &windows {
             if stage_busy[slot] {
-                rt.synchronize_event(stage_evs[slot])?;
+                stage_evs[slot].synchronize()?;
                 stage_busy[slot] = false;
             }
             let read_len = (win.raw_end - win.win_file_offset) as usize;
             let file = &part_files[&win.part];
-            let got = unsafe {
-                ring.read_fd_direct_into_raw(
-                    file,
-                    win.win_file_offset,
-                    stage_bufs[slot].as_mut_ptr(),
-                    stage_bufs[slot].len(),
-                    read_len,
-                )
-            }
-            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+            let got = stage_bufs[slot].read_from_uring(
+                &mut ring,
+                file,
+                win.win_file_offset,
+                0,
+                read_len,
+            )?;
             if got != read_len {
                 return Err(ModelError::InvalidConfig(
                     "short read for dense tensor window".into(),
                 ));
             }
-            let base_ptr = stage_bufs[slot].as_ptr();
-            let buf_slice = stage_bufs[slot].as_slice();
             for s in &win.slices {
                 let rel = (s.file_offset - win.win_file_offset) as usize;
                 if s.is_vec_f32 && s.dtype != DType::F32 {
+                    let buf_slice = stage_bufs[slot].as_bytes();
                     let f32_vals: Vec<f32> = match s.dtype {
                         DType::Bf16 => buf_slice[rel..rel + s.len]
                             .as_chunks::<2>()
@@ -369,22 +366,23 @@ pub fn upload_dense_slab_from_basalt(
                             )));
                         }
                     };
-                    rt.copy_htod_async(
+                    rt.copy_htod_slice_async(
                         dense_slab + s.dst_vram_offset as u64,
                         &f32_vals,
                         rt.copy_stream,
                     )?;
                     rt.blocking_sync_copy()?;
                 } else {
-                    rt.copy_htod_async_raw(
+                    rt.copy_htod_pinned_async(
                         dense_slab + s.dst_vram_offset as u64,
-                        unsafe { base_ptr.add(rel) } as *const c_void,
+                        &stage_bufs[slot],
+                        rel,
                         s.len,
                         rt.copy_stream,
                     )?;
                 }
             }
-            rt.record_event(stage_evs[slot], rt.copy_stream)?;
+            stage_evs[slot].record(rt.copy_stream)?;
             stage_busy[slot] = true;
             slot ^= 1;
         }
@@ -392,10 +390,6 @@ pub fn upload_dense_slab_from_basalt(
     })();
 
     let sync_res = rt.blocking_sync_copy();
-    for ev in stage_evs {
-        let _ = rt.destroy_event(ev);
-    }
-    drop(stage_bufs);
     pipe_res?;
     sync_res?;
     Ok(dense_disk_bytes)
@@ -405,15 +399,17 @@ enum IoFallbackMsg {
     ReadExpert {
         layer: usize,
         expert_id: usize,
-        dst_ptr: usize,
-        dst_len: usize,
-        reply: mpsc::SyncSender<Result<usize, CudaError>>,
+        reply: mpsc::SyncSender<Result<Vec<u8>, CudaError>>,
     },
-    ReadChunk {
+    ReadChunkVec {
         chunk_idx: usize,
-        dst_ptr: usize,
         dst_len: usize,
-        reply: mpsc::SyncSender<Result<usize, CudaError>>,
+        reply: mpsc::SyncSender<Result<Vec<u8>, CudaError>>,
+    },
+    ReadChunkMmap {
+        chunk_idx: usize,
+        buf: HostMmapBuffer,
+        reply: mpsc::SyncSender<Result<(usize, HostMmapBuffer), CudaError>>,
     },
     Stop,
 }
@@ -444,6 +440,13 @@ impl BasaltUringDiskFallback {
                 .unwrap_or(1)
                 .max(1);
         let chunks_per_layer = layout.n_expert.div_ceil(experts_per_chunk);
+        let max_blob = layout
+            .entries
+            .iter()
+            .map(|e| e.blob_bytes as usize)
+            .max()
+            .unwrap_or(DIRECT_IO_ALIGN)
+            .max(DIRECT_IO_ALIGN);
 
         let (tx, rx) = mpsc::sync_channel::<IoFallbackMsg>(64);
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
@@ -454,6 +457,13 @@ impl BasaltUringDiskFallback {
             }
             let mut ring = match DirectUringReader::new(32, staging_bytes) {
                 Ok(r) => r,
+                Err(e) => {
+                    let _ = init_tx.send(Err(e.to_string()));
+                    return;
+                }
+            };
+            let mut stage_expert = match HostMmapBuffer::alloc(max_blob, 0) {
+                Ok(b) => b,
                 Err(e) => {
                     let _ = init_tx.send(Err(e.to_string()));
                     return;
@@ -478,11 +488,9 @@ impl BasaltUringDiskFallback {
                     IoFallbackMsg::ReadExpert {
                         layer,
                         expert_id,
-                        dst_ptr,
-                        dst_len,
                         reply,
                     } => {
-                        let res = (|| -> Result<usize, CudaError> {
+                        let res = (|| -> Result<Vec<u8>, CudaError> {
                             let entry = layout.entry(layer).ok_or_else(|| {
                                 CudaError::InvalidArg(format!("invalid expert layer {layer}"))
                             })?;
@@ -492,64 +500,35 @@ impl BasaltUringDiskFallback {
                                 )));
                             }
                             let blob_bytes = entry.blob_bytes as usize;
-                            if dst_len < blob_bytes {
-                                return Err(CudaError::InvalidArg(
-                                    "dst buffer smaller than expert blob".into(),
-                                ));
-                            }
                             let off = exp_sec.offset
                                 + entry.offset
                                 + (expert_id as u64) * entry.blob_bytes;
-                            let aligned_need =
-                                blob_bytes.div_ceil(DIRECT_IO_ALIGN) * DIRECT_IO_ALIGN;
-                            let got = if off.is_multiple_of(DIRECT_IO_ALIGN as u64)
-                                && dst_ptr.is_multiple_of(DIRECT_IO_ALIGN)
-                                && aligned_need <= dst_len
-                            {
-                                unsafe {
-                                    ring.read_fd_direct_into_raw(
-                                        exp_file,
-                                        off,
-                                        dst_ptr as *mut u8,
-                                        dst_len,
-                                        blob_bytes,
-                                    )
-                                }
-                                .map_err(|e| CudaError::InvalidArg(e.to_string()))?
-                            } else {
-                                let dst = unsafe {
-                                    std::slice::from_raw_parts_mut(dst_ptr as *mut u8, dst_len)
-                                };
-                                ring.read_fd_spans_into_buffer(
-                                    exp_file,
-                                    &[ReadSpan {
-                                        file_offset: off,
-                                        len: blob_bytes,
-                                        dst_offset: 0,
-                                    }],
-                                    dst,
-                                )
-                                .map_err(|e| CudaError::InvalidArg(e.to_string()))?
-                            };
-                            if let Some(geom) = down_colmajor_geom
-                                && got >= blob_bytes
-                            {
-                                let dst = unsafe {
-                                    std::slice::from_raw_parts_mut(dst_ptr as *mut u8, blob_bytes)
-                                };
-                                permute_expert_blob_down_colmajor(dst, geom);
+                            if stage_expert.len() < blob_bytes {
+                                stage_expert =
+                                    HostMmapBuffer::alloc(blob_bytes.max(DIRECT_IO_ALIGN), 0)?;
                             }
-                            Ok(got)
+                            let got = ring
+                                .read_into_mmap(exp_file, off, &mut stage_expert, 0, blob_bytes)
+                                .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
+                            if got < blob_bytes {
+                                return Err(CudaError::InvalidArg(format!(
+                                    "short expert read: got {got} < {blob_bytes}"
+                                )));
+                            }
+                            let mut out = stage_expert.as_slice()[..blob_bytes].to_vec();
+                            if let Some(geom) = down_colmajor_geom {
+                                permute_expert_blob_down_colmajor(&mut out, geom);
+                            }
+                            Ok(out)
                         })();
                         let _ = reply.send(res);
                     }
-                    IoFallbackMsg::ReadChunk {
+                    IoFallbackMsg::ReadChunkVec {
                         chunk_idx,
-                        dst_ptr,
                         dst_len,
                         reply,
                     } => {
-                        let res = (|| -> Result<usize, CudaError> {
+                        let res = (|| -> Result<Vec<u8>, CudaError> {
                             let layer = chunk_idx / chunks_per_layer;
                             let chunk_in_layer = chunk_idx % chunks_per_layer;
                             let entry = layout.entry(layer).ok_or_else(|| {
@@ -565,54 +544,81 @@ impl BasaltUringDiskFallback {
                                 ));
                             }
                             if total_bytes == 0 {
-                                return Ok(0);
+                                return Ok(Vec::new());
                             }
                             let off =
                                 exp_sec.offset + entry.offset + (e_start as u64) * entry.blob_bytes;
-                            let aligned_need =
-                                total_bytes.div_ceil(DIRECT_IO_ALIGN) * DIRECT_IO_ALIGN;
-                            let got = if off.is_multiple_of(DIRECT_IO_ALIGN as u64)
-                                && dst_ptr.is_multiple_of(DIRECT_IO_ALIGN)
-                                && aligned_need <= dst_len
-                            {
-                                unsafe {
-                                    ring.read_fd_direct_into_raw(
-                                        exp_file,
-                                        off,
-                                        dst_ptr as *mut u8,
-                                        dst_len,
-                                        total_bytes,
-                                    )
-                                }
-                                .map_err(|e| CudaError::InvalidArg(e.to_string()))?
-                            } else {
-                                let dst = unsafe {
-                                    std::slice::from_raw_parts_mut(dst_ptr as *mut u8, dst_len)
-                                };
-                                ring.read_fd_spans_into_buffer(
+                            let mut out = vec![0u8; total_bytes];
+                            let got = ring
+                                .read_fd_spans_into_buffer(
                                     exp_file,
                                     &[ReadSpan {
                                         file_offset: off,
                                         len: total_bytes,
                                         dst_offset: 0,
                                     }],
-                                    dst,
+                                    &mut out,
                                 )
-                                .map_err(|e| CudaError::InvalidArg(e.to_string()))?
-                            };
-                            if let Some(geom) = down_colmajor_geom {
-                                let bb = entry.blob_bytes as usize;
-                                if got >= total_bytes {
-                                    let dst = unsafe {
-                                        std::slice::from_raw_parts_mut(
-                                            dst_ptr as *mut u8,
-                                            total_bytes,
-                                        )
-                                    };
-                                    permute_expert_chunk_down_colmajor(dst, bb, count, geom);
-                                }
+                                .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
+                            if got < total_bytes {
+                                return Err(CudaError::InvalidArg(format!(
+                                    "short chunk read: got {got} < {total_bytes}"
+                                )));
                             }
-                            Ok(got)
+                            if let Some(geom) = down_colmajor_geom {
+                                permute_expert_chunk_down_colmajor(
+                                    &mut out,
+                                    entry.blob_bytes as usize,
+                                    count,
+                                    geom,
+                                );
+                            }
+                            Ok(out)
+                        })();
+                        let _ = reply.send(res);
+                    }
+                    IoFallbackMsg::ReadChunkMmap {
+                        chunk_idx,
+                        mut buf,
+                        reply,
+                    } => {
+                        let res = (|| -> Result<(usize, HostMmapBuffer), CudaError> {
+                            let layer = chunk_idx / chunks_per_layer;
+                            let chunk_in_layer = chunk_idx % chunks_per_layer;
+                            let entry = layout.entry(layer).ok_or_else(|| {
+                                CudaError::InvalidArg(format!("invalid chunk layer {layer}"))
+                            })?;
+                            let e_start = chunk_in_layer * experts_per_chunk;
+                            let e_end = (e_start + experts_per_chunk).min(layout.n_expert);
+                            let count = e_end.saturating_sub(e_start);
+                            let total_bytes = count * (entry.blob_bytes as usize);
+                            if buf.len() < total_bytes {
+                                return Err(CudaError::InvalidArg(
+                                    "chunk mmap buffer smaller than chunk payload".into(),
+                                ));
+                            }
+                            if total_bytes == 0 {
+                                return Ok((0, buf));
+                            }
+                            let off =
+                                exp_sec.offset + entry.offset + (e_start as u64) * entry.blob_bytes;
+                            let got = ring
+                                .read_into_mmap(exp_file, off, &mut buf, 0, total_bytes)
+                                .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
+                            if got < total_bytes {
+                                return Err(CudaError::InvalidArg(format!(
+                                    "short chunk mmap read: got {got} < {total_bytes}"
+                                )));
+                            }
+                            if let Some(geom) = down_colmajor_geom {
+                                permute_expert_chunk_down_colmajor(
+                                    &mut buf.as_mut_slice()[..total_bytes],
+                                    entry.blob_bytes as usize,
+                                    count,
+                                    geom,
+                                );
+                            }
+                            Ok((got, buf))
                         })();
                         let _ = reply.send(res);
                     }
@@ -643,10 +649,34 @@ impl BasaltUringDiskFallback {
     pub fn read_chunk(&self, chunk_idx: usize, dst: &mut [u8]) -> Result<usize, CudaError> {
         let (reply, rx) = mpsc::sync_channel(1);
         self.tx
-            .send(IoFallbackMsg::ReadChunk {
+            .send(IoFallbackMsg::ReadChunkVec {
                 chunk_idx,
-                dst_ptr: dst.as_mut_ptr() as usize,
                 dst_len: dst.len(),
+                reply,
+            })
+            .map_err(|_| CudaError::InvalidArg("io fallback worker stopped".into()))?;
+        let data = rx
+            .recv()
+            .map_err(|_| CudaError::InvalidArg("io fallback worker dropped reply".into()))??;
+        if dst.len() < data.len() {
+            return Err(CudaError::InvalidArg(
+                "chunk dst buffer smaller than read payload".into(),
+            ));
+        }
+        dst[..data.len()].copy_from_slice(&data);
+        Ok(data.len())
+    }
+
+    pub fn read_chunk_mmap(
+        &self,
+        chunk_idx: usize,
+        buf: HostMmapBuffer,
+    ) -> Result<(usize, HostMmapBuffer), CudaError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(IoFallbackMsg::ReadChunkMmap {
+                chunk_idx,
+                buf,
                 reply,
             })
             .map_err(|_| CudaError::InvalidArg("io fallback worker stopped".into()))?;
@@ -667,13 +697,19 @@ impl HostExpertDiskFallback for BasaltUringDiskFallback {
             .send(IoFallbackMsg::ReadExpert {
                 layer,
                 expert_id,
-                dst_ptr: dst.as_mut_ptr() as usize,
-                dst_len: dst.len(),
                 reply,
             })
             .map_err(|_| CudaError::InvalidArg("io fallback worker stopped".into()))?;
-        rx.recv()
-            .map_err(|_| CudaError::InvalidArg("io fallback worker dropped reply".into()))?
+        let data = rx
+            .recv()
+            .map_err(|_| CudaError::InvalidArg("io fallback worker dropped reply".into()))??;
+        if dst.len() < data.len() {
+            return Err(CudaError::InvalidArg(
+                "dst buffer smaller than expert blob".into(),
+            ));
+        }
+        dst[..data.len()].copy_from_slice(&data);
+        Ok(data.len())
     }
 }
 
@@ -687,13 +723,35 @@ impl Drop for BasaltUringDiskFallback {
 }
 
 pub fn load_host_vmm_experts_from_basalt(
-    rt: &CudaRuntime,
+    rt: impl CudaRuntimeRef,
     basalt: &BasaltFile,
-    expert_store: &HostVmmExpertStore<'_>,
+    expert_store: &HostVmmExpertStore,
     disk_fallback: &BasaltUringDiskFallback,
     initial_chunks: usize,
     down_colmajor_geom: Option<DownColmajorGeom>,
 ) -> Result<u64, ModelError> {
+    load_host_vmm_experts_from_basalt_with_fallback(
+        rt,
+        basalt,
+        expert_store,
+        initial_chunks,
+        down_colmajor_geom,
+        |chunk_idx, slice| disk_fallback.read_chunk(chunk_idx, slice),
+    )
+}
+
+pub fn load_host_vmm_experts_from_basalt_with_fallback<F>(
+    rt: impl CudaRuntimeRef,
+    basalt: &BasaltFile,
+    expert_store: &HostVmmExpertStore,
+    initial_chunks: usize,
+    down_colmajor_geom: Option<DownColmajorGeom>,
+    mut read_chunk_fallback: F,
+) -> Result<u64, ModelError>
+where
+    F: FnMut(usize, &mut [u8]) -> Result<usize, CudaError>,
+{
+    let rt = rt.into_runtime_arc();
     if initial_chunks == 0 {
         return Ok(0);
     }
@@ -779,8 +837,9 @@ pub fn load_host_vmm_experts_from_basalt(
             }
 
             let (perm_tx, perm_rx) = mpsc::sync_channel::<(usize, usize, HostMmapBuffer)>(4);
+            let rt_reg = Arc::clone(&rt);
             let reg_handle = scope.spawn(move || -> Result<(), CudaError> {
-                rt.bind_current_thread()?;
+                rt_reg.bind_current_thread()?;
                 while let Ok((cidx, buf)) = reg_rx.recv() {
                     expert_store.register_and_install_chunk(cidx, buf)?;
                 }
@@ -803,7 +862,7 @@ pub fn load_host_vmm_experts_from_basalt(
                 perm_handles.push(scope.spawn(move || {
                     loop {
                         let item = {
-                            let guard = rx_c.lock().unwrap();
+                            let guard = rx_c.lock().unwrap_or_else(|e| e.into_inner());
                             guard.recv()
                         };
                         let Ok((cidx, payload_bytes, mut buf)) = item else {
@@ -811,11 +870,10 @@ pub fn load_host_vmm_experts_from_basalt(
                         };
                         if let Some(geom) = down_colmajor_geom
                             && expert_blob_bytes > geom.up_bytes
+                            && payload_bytes <= buf.len()
                         {
                             let count = payload_bytes / expert_blob_bytes;
-                            let slice = unsafe {
-                                std::slice::from_raw_parts_mut(buf.as_mut_ptr(), payload_bytes)
-                            };
+                            let slice = &mut buf.as_mut_slice()[..payload_bytes];
                             permute_expert_chunk_down_colmajor(
                                 slice,
                                 expert_blob_bytes,
@@ -831,61 +889,39 @@ pub fn load_host_vmm_experts_from_basalt(
             }
             drop(reg_tx);
 
-            let active_bufs: std::cell::RefCell<HashMap<usize, (usize, HostMmapBuffer)>> =
-                std::cell::RefCell::new(HashMap::with_capacity(4));
-            let mut next_chunk = 0usize;
-            let io_res = unsafe {
-                ring.stream_fd_direct_chunks(
-                    &exp_file,
-                    DIRECT_STREAM_SQE_BYTES,
-                    2,
-                    || {
-                        if next_chunk >= initial_chunks {
-                            return Ok(None);
-                        }
-                        let cidx = next_chunk;
-                        next_chunk += 1;
-                        let (disk_off, payload_bytes) =
-                            chunk_spec(cidx).map_err(|e| IoError::ExternalHook(e.to_string()))?;
-                        let (got_idx, mut buf) = prep_rxs[cidx % n_prep]
-                            .recv()
-                            .map_err(|_| {
-                                IoError::ExternalHook("chunk prep worker exited early".into())
-                            })?
-                            .map_err(IoError::ExternalHook)?;
-                        if got_idx != cidx {
-                            return Err(IoError::ExternalHook(format!(
-                                "chunk prep out of order: got {got_idx} expected {cidx}"
+            let io_res = (|| -> Result<(), ModelError> {
+                for cidx in 0..initial_chunks {
+                    let (disk_off, payload_bytes) = chunk_spec(cidx)?;
+                    let (got_idx, mut buf) = prep_rxs[cidx % n_prep]
+                        .recv()
+                        .map_err(|_| {
+                            ModelError::InvalidConfig("chunk prep worker exited early".into())
+                        })?
+                        .map_err(ModelError::InvalidConfig)?;
+                    if got_idx != cidx {
+                        return Err(ModelError::InvalidConfig(format!(
+                            "chunk prep out of order: got {got_idx} expected {cidx}"
+                        )));
+                    }
+                    if payload_bytes > 0 {
+                        let got = ring
+                            .read_into_mmap(&exp_file, disk_off, &mut buf, 0, payload_bytes)
+                            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+                        if got != payload_bytes {
+                            return Err(ModelError::InvalidConfig(format!(
+                                "short chunk read on chunk {cidx}: got {got} expected {payload_bytes}"
                             )));
                         }
-                        let dst_ptr = buf.as_mut_ptr();
-                        let dst_capacity = buf.len();
-                        active_bufs.borrow_mut().insert(cidx, (payload_bytes, buf));
-                        Ok(Some(DirectChunkRead {
-                            file_offset: disk_off,
-                            dst_ptr,
-                            dst_capacity,
-                            len: payload_bytes,
-                            tag: cidx,
-                        }))
-                    },
-                    |cidx, _got| {
-                        let (payload_bytes, buf) =
-                            active_bufs.borrow_mut().remove(&cidx).ok_or_else(|| {
-                                IoError::ExternalHook(format!(
-                                    "missing active buffer for chunk {cidx}"
-                                ))
-                            })?;
-                        perm_tx.send((cidx, payload_bytes, buf)).map_err(|_| {
-                            IoError::ExternalHook("expert permute worker terminated".into())
-                        })?;
-                        Ok(())
-                    },
-                )
-            };
+                    }
+                    perm_tx.send((cidx, payload_bytes, buf)).map_err(|_| {
+                        ModelError::InvalidConfig("expert permute worker terminated".into())
+                    })?;
+                }
+                Ok(())
+            })();
+
             drop(prep_rxs);
             drop(perm_tx);
-            drop(active_bufs);
             for h in prep_handles {
                 let _ = h.join();
             }
@@ -896,31 +932,28 @@ pub fn load_host_vmm_experts_from_basalt(
                 ModelError::InvalidConfig("cuda host registration thread panicked".into())
             })?;
             reg_res?;
-            io_res.map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+            io_res?;
             Ok::<(), ModelError>(())
         })?;
     } else {
         let target_bytes = initial_chunks * MISTRAL5_HOST_CHUNK_BYTES;
         expert_store.regrow_chunks(target_bytes, |chunk_idx, slice| {
-            disk_fallback.read_chunk(chunk_idx, slice)?;
+            read_chunk_fallback(chunk_idx, slice)?;
             Ok(())
         })?;
     }
     Ok(experts_disk_bytes)
 }
 
-pub struct HostTokenEmbd<'a> {
-    backing: PinnedHostMmap<'a>,
+pub struct HostTokenEmbd {
+    backing: PinnedHostMmap,
     row_bytes: usize,
     vocab_size: usize,
 }
 
-unsafe impl Send for HostTokenEmbd<'_> {}
-unsafe impl Sync for HostTokenEmbd<'_> {}
-
-impl<'a> HostTokenEmbd<'a> {
+impl HostTokenEmbd {
     pub fn load_from_basalt(
-        rt: &'a CudaRuntime,
+        rt: impl CudaRuntimeRef,
         basalt: &BasaltFile,
         meta: &BasaltTensorMeta,
         vocab_size: usize,
@@ -945,132 +978,37 @@ impl<'a> HostTokenEmbd<'a> {
     }
 
     pub fn load_from_file_span(
-        rt: &'a CudaRuntime,
+        rt: impl CudaRuntimeRef,
         path: &Path,
         file_offset: u64,
         vocab_size: usize,
         row_bytes: usize,
         remaining_needed_bytes: usize,
     ) -> Result<Self, ModelError> {
+        let rt = rt.into_runtime_arc();
         let total_bytes = vocab_size * row_bytes;
         let mut backing =
-            HostMmapBuffer::alloc(total_bytes.max(DIRECT_IO_ALIGN), remaining_needed_bytes)?;
+            HostMmapBuffer::alloc(total_bytes.max(DIRECT_IO_ALIGN), remaining_needed_bytes)
+                .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
         let file = DirectFile::open_readonly(path)
             .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
-        let got = if file_offset.is_multiple_of(DIRECT_IO_ALIGN as u64)
-            && total_bytes >= MISTRAL5_HOST_CHUNK_BYTES
-        {
-            let slice_bytes = MISTRAL5_HOST_CHUNK_BYTES;
-            let n_slices = total_bytes.div_ceil(slice_bytes);
-            let base_addr = backing.as_mut_ptr() as usize;
-            let buf_cap = backing.len();
-            let n_prep = std::thread::available_parallelism()
+        if total_bytes >= (8 << 20) {
+            let n_threads = std::thread::available_parallelism()
                 .map(|n| n.get().saturating_sub(1))
                 .unwrap_or(4)
-                .clamp(1, 6)
-                .min(n_slices);
-            let mut prep_txs = Vec::with_capacity(n_prep);
-            let mut prep_rxs = Vec::with_capacity(n_prep);
-            for _ in 0..n_prep {
-                let (tx, rx) = mpsc::sync_channel::<usize>(1);
-                prep_txs.push(tx);
-                prep_rxs.push(rx);
-            }
-            let page = caldera_hal::system_page_size().max(4096) as usize;
-            let mut ring = DirectUringReader::new(32, 64 << 10)
-                .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
-            thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(n_prep);
-                for (w, tx) in prep_txs.into_iter().enumerate() {
-                    handles.push(scope.spawn(move || {
-                        let mut sidx = w;
-                        while sidx < n_slices {
-                            let start = sidx * slice_bytes;
-                            let end = (start + slice_bytes).min(buf_cap);
-                            let mut off = start;
-                            while off < end {
-                                unsafe {
-                                    std::ptr::write_volatile((base_addr + off) as *mut u8, 0);
-                                }
-                                off += page;
-                            }
-                            if tx.send(sidx).is_err() {
-                                break;
-                            }
-                            sidx += n_prep;
-                        }
-                    }));
-                }
-                let mut next_slice = 0usize;
-                let res = unsafe {
-                    ring.stream_fd_direct_chunks(
-                        &file,
-                        DIRECT_STREAM_SQE_BYTES,
-                        2,
-                        || {
-                            if next_slice >= n_slices {
-                                return Ok(None);
-                            }
-                            let sidx = next_slice;
-                            next_slice += 1;
-                            let got_sidx = prep_rxs[sidx % n_prep].recv().map_err(|_| {
-                                IoError::ExternalHook("embd prep worker exited early".into())
-                            })?;
-                            if got_sidx != sidx {
-                                return Err(IoError::ExternalHook(format!(
-                                    "embd prep out of order: got {got_sidx} expected {sidx}"
-                                )));
-                            }
-                            let off = sidx * slice_bytes;
-                            let len = (total_bytes - off).min(slice_bytes);
-                            let cap = buf_cap - off;
-                            Ok(Some(DirectChunkRead {
-                                file_offset: file_offset + off as u64,
-                                dst_ptr: (base_addr + off) as *mut u8,
-                                dst_capacity: cap,
-                                len,
-                                tag: sidx,
-                            }))
-                        },
-                        |_, _| Ok(()),
-                    )
-                };
-                drop(prep_rxs);
-                for h in handles {
-                    let _ = h.join();
-                }
-                res.map_err(|e| ModelError::InvalidConfig(e.to_string()))
-            })?
-        } else if file_offset.is_multiple_of(DIRECT_IO_ALIGN as u64) {
-            if total_bytes >= (8 << 20) {
-                backing.prefault_write_parallel(4);
-            }
-            let mut ring = DirectUringReader::new(32, 64 << 10)
-                .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
-            unsafe {
-                ring.read_fd_direct_into_raw(
-                    &file,
-                    file_offset,
-                    backing.as_mut_ptr(),
-                    backing.len(),
-                    total_bytes,
-                )
-            }
-            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?
+                .clamp(1, 6);
+            backing.prefault_write_parallel(n_threads);
+        }
+        let staging_cap = if file_offset.is_multiple_of(DIRECT_IO_ALIGN as u64) {
+            64 << 10
         } else {
-            let mut ring = DirectUringReader::new(32, 4 << 20)
-                .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
-            ring.read_fd_spans_into_buffer(
-                &file,
-                &[ReadSpan {
-                    file_offset,
-                    len: total_bytes,
-                    dst_offset: 0,
-                }],
-                &mut backing.as_mut_slice()[..total_bytes],
-            )
-            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?
+            4 << 20
         };
+        let mut ring = DirectUringReader::new(32, staging_cap)
+            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+        let got = ring
+            .read_into_mmap(&file, file_offset, &mut backing, 0, total_bytes)
+            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
         if got != total_bytes {
             return Err(ModelError::InvalidConfig(
                 "short read loading token_embd".into(),
@@ -1096,15 +1034,22 @@ impl<'a> HostTokenEmbd<'a> {
         self.vocab_size
     }
 
+    pub fn host_bytes(&self) -> usize {
+        self.backing.len()
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.backing.as_bytes()
+    }
+
     pub fn gather_rows_into(&self, tokens: &[u32], dst: &mut [u8]) {
-        let base_ptr = self.backing.as_ptr();
+        let bytes = self.backing.as_bytes();
         for (i, &tok) in tokens.iter().enumerate() {
             let out = &mut dst[i * self.row_bytes..(i + 1) * self.row_bytes];
-            if (tok as usize) < self.vocab_size {
-                unsafe {
-                    let src = base_ptr.add((tok as usize) * self.row_bytes);
-                    std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), self.row_bytes);
-                }
+            let t = tok as usize;
+            if t < self.vocab_size {
+                let start = t * self.row_bytes;
+                out.copy_from_slice(&bytes[start..start + self.row_bytes]);
             } else {
                 out.fill(0);
             }
@@ -1124,11 +1069,12 @@ pub trait VramQuotaReclaimable {
     fn enforce_vram_quota(&mut self, target_free_bytes: usize) -> Result<usize, ModelError>;
 }
 
-pub fn init_vram_arena<'a>(
-    rt: &'a CudaRuntime,
+pub fn init_vram_arena(
+    rt: impl CudaRuntimeRef,
     max_vram_arena_bytes: Option<usize>,
     total_cold_bytes: usize,
-) -> Result<(CoarseVmmPool<'a>, TwoSidedSuperblockArena), ModelError> {
+) -> Result<(CoarseVmmPool, TwoSidedSuperblockArena), ModelError> {
+    let rt = rt.into_runtime_arc();
     let (free_vram, _) = rt.free_vram()?;
     let desired_arena_bytes = if let Some(b) = max_vram_arena_bytes {
         (b / COARSE_VRAM_SLAB_BYTES).max(1) * COARSE_VRAM_SLAB_BYTES
@@ -1143,7 +1089,7 @@ pub fn init_vram_arena<'a>(
         let usable = free_vram.saturating_sub(headroom);
         (usable / COARSE_VRAM_SLAB_BYTES).max(1) * COARSE_VRAM_SLAB_BYTES
     };
-    let mut vram_vmm = CoarseVmmPool::new_vram(rt, desired_arena_bytes, COARSE_VRAM_SLAB_BYTES)?;
+    let mut vram_vmm = CoarseVmmPool::new_vram(&rt, desired_arena_bytes, COARSE_VRAM_SLAB_BYTES)?;
     for idx in 0..vram_vmm.slab_count() {
         vram_vmm.map_slab(idx)?;
     }
@@ -1153,6 +1099,48 @@ pub fn init_vram_arena<'a>(
         SUPERBLOCK_BYTES,
     );
     Ok((vram_vmm, arena))
+}
+
+pub fn init_brokered_vram_arena(
+    broker: &VramBroker,
+    owner_id: ArenaOwnerId,
+    max_vram_arena_bytes: Option<usize>,
+    total_cold_bytes: usize,
+) -> Result<(BrokeredVmmArena, TwoSidedSuperblockArena), ModelError> {
+    let slab_bytes = broker.slab_bytes().max(COARSE_VRAM_SLAB_BYTES);
+    let snap = broker.snapshot();
+    let avail_slabs = broker
+        .max_slabs()
+        .saturating_sub(snap.total_leased_slabs() + snap.transient_slabs)
+        .max(1);
+    let free_driver_bytes = broker
+        .runtime()
+        .free_vram()
+        .map(|(free, _)| free)
+        .unwrap_or(0);
+    let pooled_bytes = snap.free_physical_slabs.saturating_mul(slab_bytes);
+    let usable_live_bytes = free_driver_bytes
+        .saturating_sub(snap.headroom_bytes)
+        .saturating_add(pooled_bytes);
+    let live_slabs = (usable_live_bytes / slab_bytes).max(1).min(avail_slabs);
+    let desired_arena_bytes = if let Some(b) = max_vram_arena_bytes {
+        (b / slab_bytes).max(1).min(live_slabs) * slab_bytes
+    } else if total_cold_bytes < (64 << 20) {
+        slab_bytes
+    } else {
+        live_slabs * slab_bytes
+    };
+    let mut vmm = broker.create_arena(owner_id, desired_arena_bytes)?;
+    let mut mapped_slabs = 0usize;
+    for idx in 0..vmm.slab_count() {
+        match vmm.map_slab(idx) {
+            Ok(_) => mapped_slabs += 1,
+            Err(CudaError::OutOfArena) if mapped_slabs >= 1 => break,
+            Err(e) => return Err(ModelError::Cuda(e)),
+        }
+    }
+    let arena = TwoSidedSuperblockArena::new(vmm.base_ptr(), vmm.mapped_bytes(), SUPERBLOCK_BYTES);
+    Ok((vmm, arena))
 }
 
 pub fn lend_free_sbs_to_experts(

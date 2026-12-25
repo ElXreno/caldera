@@ -1,3 +1,4 @@
+mod backend_impl;
 pub mod cpu_ref;
 pub mod decode;
 pub mod dflash2;
@@ -15,18 +16,20 @@ pub use cpu_ref::{
     write_synthetic_muse_glimmer_basalt,
 };
 pub use decode::DecodeSegmentResult;
-pub use loader::{MuseGlimmerLoadOptions, MuseGlimmerModel, MuseGlimmerPhaseProfile};
+pub use loader::{
+    KernelLibraryRef, MuseGlimmerLoadOptions, MuseGlimmerModel, MuseGlimmerPhaseProfile,
+};
 pub use prefill::{PrefillOutput, find_glimmer_patch_runs};
 
 use crate::ModelError;
-use crate::common::check_cu;
 use caldera_cuda::{
-    CuDevicePtr, CuEvent, CuFunction, CuModule, CuStream, CudaError, CudaRuntime, KernelLibrary,
-    NvFp4DecodeGemvParams, NvFp4Epilogue, NvrtcApi, PdlLaunchConfig,
+    CuDevicePtr, CuStream, CudaError, CudaRuntime, CudaRuntimeRef, GpuBuffer, KernelArg,
+    KernelLibrary, NvFp4DecodeGemvParams, NvFp4Epilogue, OwnedCuEvent, OwnedCuModule,
+    OwnedKernelFn,
 };
 use caldera_hal::DType;
-use std::ffi::{CString, c_int, c_void};
 use std::path::Path;
+use std::sync::Arc;
 
 pub const GLIMMER_MAX_BATCH: usize = 2;
 pub const GLIMMER_MAX_VERIFY_ROWS: usize = 32;
@@ -37,10 +40,6 @@ pub const GLIMMER_ABL4_SLOT_BYTES: usize = 8 << 20;
 pub const GLIMMER_LOGPROB_CHUNK: usize = 1024;
 pub const GLIMMER_MAX_LOGPROB_CHUNKS: usize = 256;
 pub const GLIMMER_DFLASH_TOP_K_CAP: usize = 16;
-
-pub(crate) const CU_FUNC_ATTR_SHARED_BYTES: c_int = 1;
-pub(crate) const CU_FUNC_ATTR_LOCAL_BYTES: c_int = 3;
-pub(crate) const CU_FUNC_ATTR_NUM_REGS: c_int = 4;
 
 const GLIMMER_KERNELS_SRC: &str = r#"
 typedef unsigned char u8;
@@ -3082,307 +3081,228 @@ extern "C" __global__ __launch_bounds__(256) void gl_nvfp4_abl4_residual_epilogu
 }
 "#;
 
-pub struct GlimmerKernels<'a> {
-    rt: &'a CudaRuntime,
-    module: CuModule,
-    embed_lookup: CuFunction,
-    rms_norm: CuFunction,
-    post_norm_add_next: CuFunction,
-    qk_prep: CuFunction,
-    swiglu_f32: CuFunction,
-    add_f32: CuFunction,
-    f32_to_bf16: CuFunction,
-    softcap_rows: CuFunction,
-    greedy_chunk: CuFunction,
-    greedy_merge: CuFunction,
-    dflash_top16_chunk: CuFunction,
-    dflash_top16_merge: CuFunction,
-    dflash_selector_walk: CuFunction,
-    pub(crate) vis_patch_rows: CuFunction,
-    pub(crate) vis_lanczos_h: CuFunction,
-    pub(crate) vis_lanczos_v: CuFunction,
-    pub(crate) vis_pos_ln_pre: CuFunction,
-    pub(crate) vis_ln_bf16: CuFunction,
-    pub(crate) vis_bias_res_ln_bf16: CuFunction,
-    pub(crate) vis_ln_mx8: CuFunction,
-    pub(crate) vis_mxfp8_to_bf16: CuFunction,
-    pub(crate) vis_nvfp4_to_bf16: CuFunction,
-    pub(crate) vis_bf16_up_gelu_mx8: CuFunction,
-    pub(crate) vis_qkv_rope2d: CuFunction,
-    pub(crate) vis_qkv_rope2d_bf16: CuFunction,
-    pub(crate) vis_attn_hd96: CuFunction,
-    pub(crate) vis_attn_hd96_tc: CuFunction,
-    pub(crate) vis_bias_res: CuFunction,
-    pub(crate) vis_bias_gelu_bf16: CuFunction,
-    pub(crate) vis_quant_mx8_1term: CuFunction,
-    pub(crate) vis_post_shuffle: CuFunction,
-    pub(crate) vis_rms_inplace: CuFunction,
-    nvfp4_quantize_act_decode: CuFunction,
-    nvfp4_decode_gemv_m1_fused: CuFunction,
-    nvfp4_decode_gemv_m1_splitk: CuFunction,
-    nvfp4_decode_m1_splitk_reduce: CuFunction,
-    nvfp4_decode_gemv_kernel: CuFunction,
-    nvfp4_swiglu_finish: CuFunction,
-    nvfp4_abl4_residual_epilogue: CuFunction,
+pub struct GlimmerKernels {
+    rt: Arc<CudaRuntime>,
+    _module: Arc<OwnedCuModule>,
+    embed_lookup: OwnedKernelFn,
+    rms_norm: OwnedKernelFn,
+    post_norm_add_next: OwnedKernelFn,
+    qk_prep: OwnedKernelFn,
+    swiglu_f32: OwnedKernelFn,
+    add_f32: OwnedKernelFn,
+    f32_to_bf16: OwnedKernelFn,
+    softcap_rows: OwnedKernelFn,
+    greedy_chunk: OwnedKernelFn,
+    greedy_merge: OwnedKernelFn,
+    dflash_top16_chunk: OwnedKernelFn,
+    dflash_top16_merge: OwnedKernelFn,
+    dflash_selector_walk: OwnedKernelFn,
+    pub(crate) vis_patch_rows: OwnedKernelFn,
+    pub(crate) vis_lanczos_h: OwnedKernelFn,
+    pub(crate) vis_lanczos_v: OwnedKernelFn,
+    pub(crate) vis_pos_ln_pre: OwnedKernelFn,
+    pub(crate) vis_ln_bf16: OwnedKernelFn,
+    pub(crate) vis_bias_res_ln_bf16: OwnedKernelFn,
+    pub(crate) vis_ln_mx8: OwnedKernelFn,
+    pub(crate) vis_mxfp8_to_bf16: OwnedKernelFn,
+    pub(crate) vis_nvfp4_to_bf16: OwnedKernelFn,
+    pub(crate) vis_bf16_up_gelu_mx8: OwnedKernelFn,
+    pub(crate) vis_qkv_rope2d: OwnedKernelFn,
+    pub(crate) vis_qkv_rope2d_bf16: OwnedKernelFn,
+    pub(crate) vis_attn_hd96: OwnedKernelFn,
+    pub(crate) vis_attn_hd96_tc: OwnedKernelFn,
+    pub(crate) vis_bias_res: OwnedKernelFn,
+    pub(crate) vis_bias_gelu_bf16: OwnedKernelFn,
+    pub(crate) vis_quant_mx8_1term: OwnedKernelFn,
+    pub(crate) vis_post_shuffle: OwnedKernelFn,
+    pub(crate) vis_rms_inplace: OwnedKernelFn,
+    nvfp4_quantize_act_decode: OwnedKernelFn,
+    nvfp4_decode_gemv_m1_fused: OwnedKernelFn,
+    nvfp4_decode_gemv_m1_splitk: OwnedKernelFn,
+    nvfp4_decode_m1_splitk_reduce: OwnedKernelFn,
+    nvfp4_decode_gemv_kernel: OwnedKernelFn,
+    nvfp4_swiglu_finish: OwnedKernelFn,
+    nvfp4_abl4_residual_epilogue: OwnedKernelFn,
     pub(crate) tree: tree_kernels::GlimmerTreeFuncs,
-    pub(crate) d_wgemm_tickets: CuDevicePtr,
-    pub(crate) farkv_copy_done: [CuEvent; 2],
-    pub(crate) farkv_stage_free: [CuEvent; 2],
+    pub(crate) d_wgemm_tickets: GpuBuffer,
+    pub(crate) farkv_copy_done: [OwnedCuEvent; 2],
+    pub(crate) farkv_stage_free: [OwnedCuEvent; 2],
 }
 
-unsafe impl Send for GlimmerKernels<'_> {}
-unsafe impl Sync for GlimmerKernels<'_> {}
-
 pub(crate) fn load_glimmer_fn(
-    rt: &CudaRuntime,
-    module: CuModule,
+    module: &Arc<OwnedCuModule>,
     name: &'static str,
-) -> Result<CuFunction, ModelError> {
-    let cname = CString::new(name).unwrap();
-    let mut f: CuFunction = std::ptr::null_mut();
-    unsafe {
-        check_cu((rt.api.cu_module_get_function)(
-            &mut f,
-            module,
-            cname.as_ptr(),
-        ))?;
-        let mut local = 0i32;
-        check_cu((rt.api.cu_func_get_attribute)(
-            &mut local,
-            CU_FUNC_ATTR_LOCAL_BYTES,
-            f,
-        ))?;
-        if local != 0 {
-            return Err(ModelError::InvalidConfig(format!(
-                "kernel {name} spilled {local}B local memory"
-            )));
-        }
+) -> Result<OwnedKernelFn, ModelError> {
+    let f = module.get_function(name)?;
+    let local = f.local_size_bytes()?;
+    if local != 0 {
+        return Err(ModelError::InvalidConfig(format!(
+            "kernel {name} spilled {local}B local memory"
+        )));
     }
     Ok(f)
 }
 
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-impl<'a> GlimmerKernels<'a> {
-    pub fn load(rt: &'a CudaRuntime, cache_dir: Option<&Path>) -> Result<Self, ModelError> {
-        let nvrtc = NvrtcApi::load()?;
-        let arch = if rt.info.cc_major == 12 && rt.info.cc_minor == 0 {
-            "sm_120a".to_string()
+impl GlimmerKernels {
+    pub fn load(rt: impl CudaRuntimeRef, cache_dir: Option<&Path>) -> Result<Self, ModelError> {
+        let rt = rt.into_runtime_arc();
+        let arch_opt = if rt.info.cc_major == 12 && rt.info.cc_minor == 0 {
+            "--gpu-architecture=sm_120a".to_string()
         } else {
-            format!("compute_{}{}", rt.info.cc_major, rt.info.cc_minor)
+            format!(
+                "--gpu-architecture=compute_{}{}",
+                rt.info.cc_major, rt.info.cc_minor
+            )
         };
         let full_src = format!(
             "{GLIMMER_KERNELS_SRC}\n{}",
             tree_kernels::GLIMMER_WGEMM_TREE_SRC
         );
-        let prog = nvrtc.compile_cached_with_driver(
+        let module = OwnedCuModule::compile_and_load(
+            &rt,
+            "muse_glimmer_kernels",
             &full_src,
-            &arch,
-            rt.info.driver_version,
+            &[&arch_opt],
             cache_dir,
         )?;
-        let mut module: CuModule = std::ptr::null_mut();
-        unsafe {
-            check_cu((rt.api.cu_module_load_data)(
-                &mut module,
-                prog.image.as_ptr() as *const c_void,
-            ))?;
-        }
-        let d_wgemm_tickets = match rt.alloc_bytes(16_384) {
-            Ok(ptr) => {
-                if let Err(e) = rt.memset_async(ptr, 0, 16_384, rt.compute_stream) {
-                    let _ = rt.free_bytes(ptr);
-                    unsafe {
-                        let _ = (rt.api.cu_module_unload)(module);
-                    }
-                    return Err(ModelError::Cuda(e));
-                }
-                ptr
-            }
-            Err(e) => {
-                unsafe {
-                    let _ = (rt.api.cu_module_unload)(module);
-                }
-                return Err(ModelError::Cuda(e));
-            }
-        };
-        let mut farkv_evs: [CuEvent; 4] = [std::ptr::null_mut(); 4];
-        for slot in &mut farkv_evs {
-            match rt.create_event_disable_timing() {
-                Ok(ev) => *slot = ev,
-                Err(e) => {
-                    for &prev in &farkv_evs {
-                        if !prev.is_null() {
-                            let _ = rt.destroy_event(prev);
-                        }
-                    }
-                    let _ = rt.free_bytes(d_wgemm_tickets);
-                    unsafe {
-                        let _ = (rt.api.cu_module_unload)(module);
-                    }
-                    return Err(ModelError::Cuda(e));
-                }
-            }
-        }
-        let res = (|| -> Result<Self, ModelError> {
-            let tree = tree_kernels::GlimmerTreeFuncs::load(rt, module)?;
-            Ok(Self {
-                rt,
-                module,
-                embed_lookup: load_glimmer_fn(rt, module, "glimmer_embed_lookup")?,
-                rms_norm: load_glimmer_fn(rt, module, "glimmer_rms_norm")?,
-                post_norm_add_next: load_glimmer_fn(rt, module, "glimmer_post_norm_add_next")?,
-                qk_prep: load_glimmer_fn(rt, module, "glimmer_qk_prep")?,
-                swiglu_f32: load_glimmer_fn(rt, module, "glimmer_swiglu_f32")?,
-                add_f32: load_glimmer_fn(rt, module, "glimmer_add_f32")?,
-                f32_to_bf16: load_glimmer_fn(rt, module, "glimmer_f32_to_bf16")?,
-                softcap_rows: load_glimmer_fn(rt, module, "glimmer_softcap_rows")?,
-                greedy_chunk: load_glimmer_fn(rt, module, "glimmer_greedy_chunk")?,
-                greedy_merge: load_glimmer_fn(rt, module, "glimmer_greedy_merge")?,
-                dflash_top16_chunk: load_glimmer_fn(rt, module, "glimmer_dflash_top16_chunk")?,
-                dflash_top16_merge: load_glimmer_fn(rt, module, "glimmer_dflash_top16_merge")?,
-                dflash_selector_walk: load_glimmer_fn(rt, module, "glimmer_dflash_selector_walk")?,
-                vis_patch_rows: load_glimmer_fn(rt, module, "glimmer_vis_patch_rows")?,
-                vis_lanczos_h: load_glimmer_fn(rt, module, "glimmer_vis_lanczos_h")?,
-                vis_lanczos_v: load_glimmer_fn(rt, module, "glimmer_vis_lanczos_v")?,
-                vis_pos_ln_pre: load_glimmer_fn(rt, module, "glimmer_vis_pos_ln_pre")?,
-                vis_ln_bf16: load_glimmer_fn(rt, module, "glimmer_vis_ln_bf16")?,
-                vis_bias_res_ln_bf16: load_glimmer_fn(rt, module, "glimmer_vis_bias_res_ln_bf16")?,
-                vis_ln_mx8: load_glimmer_fn(rt, module, "glimmer_vis_ln_mx8")?,
-                vis_mxfp8_to_bf16: load_glimmer_fn(rt, module, "glimmer_vis_mxfp8_to_bf16")?,
-                vis_nvfp4_to_bf16: load_glimmer_fn(rt, module, "glimmer_vis_nvfp4_to_bf16")?,
-                vis_bf16_up_gelu_mx8: load_glimmer_fn(rt, module, "glimmer_vis_bf16_up_gelu_mx8")?,
-                vis_qkv_rope2d: load_glimmer_fn(rt, module, "glimmer_vis_qkv_rope2d")?,
-                vis_qkv_rope2d_bf16: load_glimmer_fn(rt, module, "glimmer_vis_qkv_rope2d_bf16")?,
-                vis_attn_hd96: load_glimmer_fn(rt, module, "glimmer_vis_attn_hd96")?,
-                vis_attn_hd96_tc: load_glimmer_fn(rt, module, "glimmer_vis_attn_hd96_tc")?,
-                vis_bias_res: load_glimmer_fn(rt, module, "glimmer_vis_bias_res")?,
-                vis_bias_gelu_bf16: load_glimmer_fn(rt, module, "glimmer_vis_bias_gelu_bf16")?,
-                vis_quant_mx8_1term: load_glimmer_fn(rt, module, "glimmer_vis_quant_mx8_1term")?,
-                vis_post_shuffle: load_glimmer_fn(rt, module, "glimmer_vis_post_shuffle")?,
-                vis_rms_inplace: load_glimmer_fn(rt, module, "glimmer_vis_rms_inplace")?,
-                nvfp4_quantize_act_decode: load_glimmer_fn(
-                    rt,
-                    module,
-                    "gl_nvfp4_quantize_act_decode",
-                )?,
-                nvfp4_decode_gemv_m1_fused: {
-                    let f = load_glimmer_fn(rt, module, "gl_nvfp4_decode_gemv_m1_fused")?;
-                    rt.set_func_max_dynamic_smem(f, 36_864)?;
-                    f
-                },
-                nvfp4_decode_gemv_m1_splitk: load_glimmer_fn(
-                    rt,
-                    module,
-                    "gl_nvfp4_decode_gemv_m1_splitk",
-                )?,
-                nvfp4_decode_m1_splitk_reduce: load_glimmer_fn(
-                    rt,
-                    module,
-                    "gl_nvfp4_decode_m1_splitk_reduce",
-                )?,
-                nvfp4_decode_gemv_kernel: load_glimmer_fn(
-                    rt,
-                    module,
-                    "gl_nvfp4_decode_gemv_kernel",
-                )?,
-                nvfp4_swiglu_finish: load_glimmer_fn(rt, module, "gl_nvfp4_swiglu_finish")?,
-                nvfp4_abl4_residual_epilogue: load_glimmer_fn(
-                    rt,
-                    module,
-                    "gl_nvfp4_abl4_residual_epilogue",
-                )?,
-                tree,
-                d_wgemm_tickets,
-                farkv_copy_done: [farkv_evs[0], farkv_evs[1]],
-                farkv_stage_free: [farkv_evs[2], farkv_evs[3]],
-            })
-        })();
-        if res.is_err() {
-            for &ev in &farkv_evs {
-                if !ev.is_null() {
-                    let _ = rt.destroy_event(ev);
-                }
-            }
-            let _ = rt.free_bytes(d_wgemm_tickets);
-            unsafe {
-                let _ = (rt.api.cu_module_unload)(module);
-            }
-        }
-        res
+        let d_wgemm_tickets = GpuBuffer::alloc_zeroed(&rt, 16_384, rt.compute_stream)?;
+        let farkv_copy_done = [
+            OwnedCuEvent::new_disable_timing(&rt)?,
+            OwnedCuEvent::new_disable_timing(&rt)?,
+        ];
+        let farkv_stage_free = [
+            OwnedCuEvent::new_disable_timing(&rt)?,
+            OwnedCuEvent::new_disable_timing(&rt)?,
+        ];
+        let tree = tree_kernels::GlimmerTreeFuncs::load(&rt, &module)?;
+        let nvfp4_decode_gemv_m1_fused = load_glimmer_fn(&module, "gl_nvfp4_decode_gemv_m1_fused")?;
+        nvfp4_decode_gemv_m1_fused.set_max_dynamic_smem(36_864)?;
+        Ok(Self {
+            embed_lookup: load_glimmer_fn(&module, "glimmer_embed_lookup")?,
+            rms_norm: load_glimmer_fn(&module, "glimmer_rms_norm")?,
+            post_norm_add_next: load_glimmer_fn(&module, "glimmer_post_norm_add_next")?,
+            qk_prep: load_glimmer_fn(&module, "glimmer_qk_prep")?,
+            swiglu_f32: load_glimmer_fn(&module, "glimmer_swiglu_f32")?,
+            add_f32: load_glimmer_fn(&module, "glimmer_add_f32")?,
+            f32_to_bf16: load_glimmer_fn(&module, "glimmer_f32_to_bf16")?,
+            softcap_rows: load_glimmer_fn(&module, "glimmer_softcap_rows")?,
+            greedy_chunk: load_glimmer_fn(&module, "glimmer_greedy_chunk")?,
+            greedy_merge: load_glimmer_fn(&module, "glimmer_greedy_merge")?,
+            dflash_top16_chunk: load_glimmer_fn(&module, "glimmer_dflash_top16_chunk")?,
+            dflash_top16_merge: load_glimmer_fn(&module, "glimmer_dflash_top16_merge")?,
+            dflash_selector_walk: load_glimmer_fn(&module, "glimmer_dflash_selector_walk")?,
+            vis_patch_rows: load_glimmer_fn(&module, "glimmer_vis_patch_rows")?,
+            vis_lanczos_h: load_glimmer_fn(&module, "glimmer_vis_lanczos_h")?,
+            vis_lanczos_v: load_glimmer_fn(&module, "glimmer_vis_lanczos_v")?,
+            vis_pos_ln_pre: load_glimmer_fn(&module, "glimmer_vis_pos_ln_pre")?,
+            vis_ln_bf16: load_glimmer_fn(&module, "glimmer_vis_ln_bf16")?,
+            vis_bias_res_ln_bf16: load_glimmer_fn(&module, "glimmer_vis_bias_res_ln_bf16")?,
+            vis_ln_mx8: load_glimmer_fn(&module, "glimmer_vis_ln_mx8")?,
+            vis_mxfp8_to_bf16: load_glimmer_fn(&module, "glimmer_vis_mxfp8_to_bf16")?,
+            vis_nvfp4_to_bf16: load_glimmer_fn(&module, "glimmer_vis_nvfp4_to_bf16")?,
+            vis_bf16_up_gelu_mx8: load_glimmer_fn(&module, "glimmer_vis_bf16_up_gelu_mx8")?,
+            vis_qkv_rope2d: load_glimmer_fn(&module, "glimmer_vis_qkv_rope2d")?,
+            vis_qkv_rope2d_bf16: load_glimmer_fn(&module, "glimmer_vis_qkv_rope2d_bf16")?,
+            vis_attn_hd96: load_glimmer_fn(&module, "glimmer_vis_attn_hd96")?,
+            vis_attn_hd96_tc: load_glimmer_fn(&module, "glimmer_vis_attn_hd96_tc")?,
+            vis_bias_res: load_glimmer_fn(&module, "glimmer_vis_bias_res")?,
+            vis_bias_gelu_bf16: load_glimmer_fn(&module, "glimmer_vis_bias_gelu_bf16")?,
+            vis_quant_mx8_1term: load_glimmer_fn(&module, "glimmer_vis_quant_mx8_1term")?,
+            vis_post_shuffle: load_glimmer_fn(&module, "glimmer_vis_post_shuffle")?,
+            vis_rms_inplace: load_glimmer_fn(&module, "glimmer_vis_rms_inplace")?,
+            nvfp4_quantize_act_decode: load_glimmer_fn(&module, "gl_nvfp4_quantize_act_decode")?,
+            nvfp4_decode_gemv_m1_fused,
+            nvfp4_decode_gemv_m1_splitk: load_glimmer_fn(
+                &module,
+                "gl_nvfp4_decode_gemv_m1_splitk",
+            )?,
+            nvfp4_decode_m1_splitk_reduce: load_glimmer_fn(
+                &module,
+                "gl_nvfp4_decode_m1_splitk_reduce",
+            )?,
+            nvfp4_decode_gemv_kernel: load_glimmer_fn(&module, "gl_nvfp4_decode_gemv_kernel")?,
+            nvfp4_swiglu_finish: load_glimmer_fn(&module, "gl_nvfp4_swiglu_finish")?,
+            nvfp4_abl4_residual_epilogue: load_glimmer_fn(
+                &module,
+                "gl_nvfp4_abl4_residual_epilogue",
+            )?,
+            tree,
+            d_wgemm_tickets,
+            farkv_copy_done,
+            farkv_stage_free,
+            rt,
+            _module: module,
+        })
     }
 
     pub fn kernel_resource_usage(&self) -> Vec<(&'static str, i32, i32, i32)> {
-        let funcs: &[(&'static str, CuFunction)] = &[
-            ("glimmer_embed_lookup", self.embed_lookup),
-            ("glimmer_rms_norm", self.rms_norm),
-            ("glimmer_post_norm_add_next", self.post_norm_add_next),
-            ("glimmer_qk_prep", self.qk_prep),
-            ("glimmer_swiglu_f32", self.swiglu_f32),
-            ("glimmer_add_f32", self.add_f32),
-            ("glimmer_f32_to_bf16", self.f32_to_bf16),
-            ("glimmer_softcap_rows", self.softcap_rows),
-            ("glimmer_greedy_chunk", self.greedy_chunk),
-            ("glimmer_greedy_merge", self.greedy_merge),
-            ("glimmer_dflash_top16_chunk", self.dflash_top16_chunk),
-            ("glimmer_dflash_top16_merge", self.dflash_top16_merge),
-            ("glimmer_dflash_selector_walk", self.dflash_selector_walk),
-            ("glimmer_vis_patch_rows", self.vis_patch_rows),
-            ("glimmer_vis_lanczos_h", self.vis_lanczos_h),
-            ("glimmer_vis_lanczos_v", self.vis_lanczos_v),
-            ("glimmer_vis_pos_ln_pre", self.vis_pos_ln_pre),
-            ("glimmer_vis_ln_bf16", self.vis_ln_bf16),
-            ("glimmer_vis_bias_res_ln_bf16", self.vis_bias_res_ln_bf16),
-            ("glimmer_vis_ln_mx8", self.vis_ln_mx8),
-            ("glimmer_vis_mxfp8_to_bf16", self.vis_mxfp8_to_bf16),
-            ("glimmer_vis_nvfp4_to_bf16", self.vis_nvfp4_to_bf16),
-            ("glimmer_vis_bf16_up_gelu_mx8", self.vis_bf16_up_gelu_mx8),
-            ("glimmer_vis_qkv_rope2d", self.vis_qkv_rope2d),
-            ("glimmer_vis_qkv_rope2d_bf16", self.vis_qkv_rope2d_bf16),
-            ("glimmer_vis_attn_hd96", self.vis_attn_hd96),
-            ("glimmer_vis_attn_hd96_tc", self.vis_attn_hd96_tc),
-            ("glimmer_vis_bias_res", self.vis_bias_res),
-            ("glimmer_vis_bias_gelu_bf16", self.vis_bias_gelu_bf16),
-            ("glimmer_vis_quant_mx8_1term", self.vis_quant_mx8_1term),
-            ("glimmer_vis_post_shuffle", self.vis_post_shuffle),
-            ("glimmer_vis_rms_inplace", self.vis_rms_inplace),
+        let funcs: &[(&'static str, &OwnedKernelFn)] = &[
+            ("glimmer_embed_lookup", &self.embed_lookup),
+            ("glimmer_rms_norm", &self.rms_norm),
+            ("glimmer_post_norm_add_next", &self.post_norm_add_next),
+            ("glimmer_qk_prep", &self.qk_prep),
+            ("glimmer_swiglu_f32", &self.swiglu_f32),
+            ("glimmer_add_f32", &self.add_f32),
+            ("glimmer_f32_to_bf16", &self.f32_to_bf16),
+            ("glimmer_softcap_rows", &self.softcap_rows),
+            ("glimmer_greedy_chunk", &self.greedy_chunk),
+            ("glimmer_greedy_merge", &self.greedy_merge),
+            ("glimmer_dflash_top16_chunk", &self.dflash_top16_chunk),
+            ("glimmer_dflash_top16_merge", &self.dflash_top16_merge),
+            ("glimmer_dflash_selector_walk", &self.dflash_selector_walk),
+            ("glimmer_vis_patch_rows", &self.vis_patch_rows),
+            ("glimmer_vis_lanczos_h", &self.vis_lanczos_h),
+            ("glimmer_vis_lanczos_v", &self.vis_lanczos_v),
+            ("glimmer_vis_pos_ln_pre", &self.vis_pos_ln_pre),
+            ("glimmer_vis_ln_bf16", &self.vis_ln_bf16),
+            ("glimmer_vis_bias_res_ln_bf16", &self.vis_bias_res_ln_bf16),
+            ("glimmer_vis_ln_mx8", &self.vis_ln_mx8),
+            ("glimmer_vis_mxfp8_to_bf16", &self.vis_mxfp8_to_bf16),
+            ("glimmer_vis_nvfp4_to_bf16", &self.vis_nvfp4_to_bf16),
+            ("glimmer_vis_bf16_up_gelu_mx8", &self.vis_bf16_up_gelu_mx8),
+            ("glimmer_vis_qkv_rope2d", &self.vis_qkv_rope2d),
+            ("glimmer_vis_qkv_rope2d_bf16", &self.vis_qkv_rope2d_bf16),
+            ("glimmer_vis_attn_hd96", &self.vis_attn_hd96),
+            ("glimmer_vis_attn_hd96_tc", &self.vis_attn_hd96_tc),
+            ("glimmer_vis_bias_res", &self.vis_bias_res),
+            ("glimmer_vis_bias_gelu_bf16", &self.vis_bias_gelu_bf16),
+            ("glimmer_vis_quant_mx8_1term", &self.vis_quant_mx8_1term),
+            ("glimmer_vis_post_shuffle", &self.vis_post_shuffle),
+            ("glimmer_vis_rms_inplace", &self.vis_rms_inplace),
             (
                 "gl_nvfp4_quantize_act_decode",
-                self.nvfp4_quantize_act_decode,
+                &self.nvfp4_quantize_act_decode,
             ),
             (
                 "gl_nvfp4_decode_gemv_m1_fused",
-                self.nvfp4_decode_gemv_m1_fused,
+                &self.nvfp4_decode_gemv_m1_fused,
             ),
             (
                 "gl_nvfp4_decode_gemv_m1_splitk",
-                self.nvfp4_decode_gemv_m1_splitk,
+                &self.nvfp4_decode_gemv_m1_splitk,
             ),
             (
                 "gl_nvfp4_decode_m1_splitk_reduce",
-                self.nvfp4_decode_m1_splitk_reduce,
+                &self.nvfp4_decode_m1_splitk_reduce,
             ),
-            ("gl_nvfp4_decode_gemv_kernel", self.nvfp4_decode_gemv_kernel),
-            ("gl_nvfp4_swiglu_finish", self.nvfp4_swiglu_finish),
+            (
+                "gl_nvfp4_decode_gemv_kernel",
+                &self.nvfp4_decode_gemv_kernel,
+            ),
+            ("gl_nvfp4_swiglu_finish", &self.nvfp4_swiglu_finish),
             (
                 "gl_nvfp4_abl4_residual_epilogue",
-                self.nvfp4_abl4_residual_epilogue,
+                &self.nvfp4_abl4_residual_epilogue,
             ),
         ];
-        let mut out = Vec::with_capacity(funcs.len());
+        let mut out = Vec::with_capacity(funcs.len() + 21);
         for &(name, f) in funcs {
-            let mut regs = 0i32;
-            let mut local = 0i32;
-            let mut smem = 0i32;
-            unsafe {
-                let _ = (self.rt.api.cu_func_get_attribute)(&mut regs, CU_FUNC_ATTR_NUM_REGS, f);
-                let _ =
-                    (self.rt.api.cu_func_get_attribute)(&mut local, CU_FUNC_ATTR_LOCAL_BYTES, f);
-                let _ =
-                    (self.rt.api.cu_func_get_attribute)(&mut smem, CU_FUNC_ATTR_SHARED_BYTES, f);
-            }
+            let regs = f.num_regs().unwrap_or(0);
+            let local = f.local_size_bytes().unwrap_or(0);
+            let smem = f.shared_size_bytes().unwrap_or(0);
             out.push((name, regs, local, smem));
         }
-        self.tree.push_resource_usage(self.rt, &mut out);
+        self.tree.push_resource_usage(&mut out);
         out
     }
 
@@ -3390,283 +3310,296 @@ impl<'a> GlimmerKernels<'a> {
     pub fn launch_embed_lookup(
         &self,
         stream: CuStream,
-        mut embed_planes: CuDevicePtr,
-        mut embed_scale: f32,
-        mut token_ids: CuDevicePtr,
-        mut skip_mask: CuDevicePtr,
-        mut out_x: CuDevicePtr,
-        mut rows: u32,
-        mut vocab_rows: u32,
-        mut hidden_size: u32,
-        mut rms_eps: f32,
+        embed_planes: CuDevicePtr,
+        embed_scale: f32,
+        token_ids: CuDevicePtr,
+        skip_mask: CuDevicePtr,
+        out_x: CuDevicePtr,
+        rows: u32,
+        vocab_rows: u32,
+        hidden_size: u32,
+        rms_eps: f32,
     ) -> Result<(), CudaError> {
         if rows == 0 {
             return Ok(());
         }
-        let mut args: [*mut c_void; 9] = [
-            &mut embed_planes as *mut CuDevicePtr as *mut c_void,
-            &mut embed_scale as *mut f32 as *mut c_void,
-            &mut token_ids as *mut CuDevicePtr as *mut c_void,
-            &mut skip_mask as *mut CuDevicePtr as *mut c_void,
-            &mut out_x as *mut CuDevicePtr as *mut c_void,
-            &mut rows as *mut u32 as *mut c_void,
-            &mut vocab_rows as *mut u32 as *mut c_void,
-            &mut hidden_size as *mut u32 as *mut c_void,
-            &mut rms_eps as *mut f32 as *mut c_void,
-        ];
-        let cfg = PdlLaunchConfig::new([rows, 1, 1], [256, 1, 1], 0, true);
-        unsafe { cfg.launch(self.rt, self.embed_lookup, stream, &mut args) }
+        self.embed_lookup.launch_pdl(
+            stream,
+            (rows, 1, 1),
+            (256, 1, 1),
+            0,
+            true,
+            &[
+                KernelArg::Ptr(embed_planes),
+                KernelArg::F32(embed_scale),
+                KernelArg::Ptr(token_ids),
+                KernelArg::Ptr(skip_mask),
+                KernelArg::Ptr(out_x),
+                KernelArg::U32(rows),
+                KernelArg::U32(vocab_rows),
+                KernelArg::U32(hidden_size),
+                KernelArg::F32(rms_eps),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn launch_rms_norm(
         &self,
         stream: CuStream,
-        mut x: CuDevicePtr,
-        mut w: CuDevicePtr,
-        mut out: CuDevicePtr,
-        mut rows: u32,
-        mut hidden_size: u32,
-        mut eps: f32,
+        x: CuDevicePtr,
+        w: CuDevicePtr,
+        out: CuDevicePtr,
+        rows: u32,
+        hidden_size: u32,
+        eps: f32,
         out_bf16: bool,
     ) -> Result<(), CudaError> {
         if rows == 0 {
             return Ok(());
         }
-        let mut aux: CuDevicePtr = 0;
-        let mut ob = u32::from(out_bf16);
-        let mut args: [*mut c_void; 8] = [
-            &mut x as *mut CuDevicePtr as *mut c_void,
-            &mut w as *mut CuDevicePtr as *mut c_void,
-            &mut out as *mut CuDevicePtr as *mut c_void,
-            &mut aux as *mut CuDevicePtr as *mut c_void,
-            &mut rows as *mut u32 as *mut c_void,
-            &mut hidden_size as *mut u32 as *mut c_void,
-            &mut eps as *mut f32 as *mut c_void,
-            &mut ob as *mut u32 as *mut c_void,
-        ];
-        let cfg = PdlLaunchConfig::new([rows, 1, 1], [256, 1, 1], 0, true);
-        unsafe { cfg.launch(self.rt, self.rms_norm, stream, &mut args) }
+        self.rms_norm.launch_pdl(
+            stream,
+            (rows, 1, 1),
+            (256, 1, 1),
+            0,
+            true,
+            &[
+                KernelArg::Ptr(x),
+                KernelArg::Ptr(w),
+                KernelArg::Ptr(out),
+                KernelArg::Ptr(0),
+                KernelArg::U32(rows),
+                KernelArg::U32(hidden_size),
+                KernelArg::F32(eps),
+                KernelArg::U32(u32::from(out_bf16)),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn launch_rms_norm_dual(
         &self,
         stream: CuStream,
-        mut x: CuDevicePtr,
-        mut w: CuDevicePtr,
-        mut out_f32: CuDevicePtr,
-        mut out_bf16_aux: CuDevicePtr,
-        mut rows: u32,
-        mut hidden_size: u32,
-        mut eps: f32,
+        x: CuDevicePtr,
+        w: CuDevicePtr,
+        out_f32: CuDevicePtr,
+        out_bf16_aux: CuDevicePtr,
+        rows: u32,
+        hidden_size: u32,
+        eps: f32,
     ) -> Result<(), CudaError> {
         if rows == 0 {
             return Ok(());
         }
-        let mut ob = 0u32;
-        let mut args: [*mut c_void; 8] = [
-            &mut x as *mut CuDevicePtr as *mut c_void,
-            &mut w as *mut CuDevicePtr as *mut c_void,
-            &mut out_f32 as *mut CuDevicePtr as *mut c_void,
-            &mut out_bf16_aux as *mut CuDevicePtr as *mut c_void,
-            &mut rows as *mut u32 as *mut c_void,
-            &mut hidden_size as *mut u32 as *mut c_void,
-            &mut eps as *mut f32 as *mut c_void,
-            &mut ob as *mut u32 as *mut c_void,
-        ];
-        let cfg = PdlLaunchConfig::new([rows, 1, 1], [256, 1, 1], 0, true);
-        unsafe { cfg.launch(self.rt, self.rms_norm, stream, &mut args) }
+        self.rms_norm.launch_pdl(
+            stream,
+            (rows, 1, 1),
+            (256, 1, 1),
+            0,
+            true,
+            &[
+                KernelArg::Ptr(x),
+                KernelArg::Ptr(w),
+                KernelArg::Ptr(out_f32),
+                KernelArg::Ptr(out_bf16_aux),
+                KernelArg::U32(rows),
+                KernelArg::U32(hidden_size),
+                KernelArg::F32(eps),
+                KernelArg::U32(0),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn launch_post_norm_add_next(
         &self,
         stream: CuStream,
-        mut x: CuDevicePtr,
-        mut sub: CuDevicePtr,
-        mut post_w: CuDevicePtr,
-        mut next_w: CuDevicePtr,
-        mut next_out: CuDevicePtr,
-        mut rows: u32,
-        mut hidden_size: u32,
-        mut post_eps: f32,
-        mut next_eps: f32,
+        x: CuDevicePtr,
+        sub: CuDevicePtr,
+        post_w: CuDevicePtr,
+        next_w: CuDevicePtr,
+        next_out: CuDevicePtr,
+        rows: u32,
+        hidden_size: u32,
+        post_eps: f32,
+        next_eps: f32,
         next_bf16: bool,
     ) -> Result<(), CudaError> {
         if rows == 0 {
             return Ok(());
         }
-        let mut nb = u32::from(next_bf16);
-        let mut args: [*mut c_void; 10] = [
-            &mut x as *mut CuDevicePtr as *mut c_void,
-            &mut sub as *mut CuDevicePtr as *mut c_void,
-            &mut post_w as *mut CuDevicePtr as *mut c_void,
-            &mut next_w as *mut CuDevicePtr as *mut c_void,
-            &mut next_out as *mut CuDevicePtr as *mut c_void,
-            &mut rows as *mut u32 as *mut c_void,
-            &mut hidden_size as *mut u32 as *mut c_void,
-            &mut post_eps as *mut f32 as *mut c_void,
-            &mut next_eps as *mut f32 as *mut c_void,
-            &mut nb as *mut u32 as *mut c_void,
-        ];
-        let cfg = PdlLaunchConfig::new([rows, 1, 1], [256, 1, 1], 0, true);
-        unsafe { cfg.launch(self.rt, self.post_norm_add_next, stream, &mut args) }
+        self.post_norm_add_next.launch_pdl(
+            stream,
+            (rows, 1, 1),
+            (256, 1, 1),
+            0,
+            true,
+            &[
+                KernelArg::Ptr(x),
+                KernelArg::Ptr(sub),
+                KernelArg::Ptr(post_w),
+                KernelArg::Ptr(next_w),
+                KernelArg::Ptr(next_out),
+                KernelArg::U32(rows),
+                KernelArg::U32(hidden_size),
+                KernelArg::F32(post_eps),
+                KernelArg::F32(next_eps),
+                KernelArg::U32(u32::from(next_bf16)),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn launch_qk_prep(
         &self,
         stream: CuStream,
-        mut qgkv: CuDevicePtr,
-        mut positions: CuDevicePtr,
-        mut q_out: CuDevicePtr,
-        mut k_out: CuDevicePtr,
-        mut v_out: CuDevicePtr,
-        mut rows: u32,
-        mut n_head: u32,
-        mut n_kv: u32,
-        mut qg_stride: u32,
-        mut rotary_dim: u32,
-        mut rms_eps: f32,
-        mut rope_theta: f32,
+        qgkv: CuDevicePtr,
+        positions: CuDevicePtr,
+        q_out: CuDevicePtr,
+        k_out: CuDevicePtr,
+        v_out: CuDevicePtr,
+        rows: u32,
+        n_head: u32,
+        n_kv: u32,
+        qg_stride: u32,
+        rotary_dim: u32,
+        rms_eps: f32,
+        rope_theta: f32,
     ) -> Result<(), CudaError> {
         if rows == 0 {
             return Ok(());
         }
-        let mut args: [*mut c_void; 12] = [
-            &mut qgkv as *mut CuDevicePtr as *mut c_void,
-            &mut positions as *mut CuDevicePtr as *mut c_void,
-            &mut q_out as *mut CuDevicePtr as *mut c_void,
-            &mut k_out as *mut CuDevicePtr as *mut c_void,
-            &mut v_out as *mut CuDevicePtr as *mut c_void,
-            &mut rows as *mut u32 as *mut c_void,
-            &mut n_head as *mut u32 as *mut c_void,
-            &mut n_kv as *mut u32 as *mut c_void,
-            &mut qg_stride as *mut u32 as *mut c_void,
-            &mut rotary_dim as *mut u32 as *mut c_void,
-            &mut rms_eps as *mut f32 as *mut c_void,
-            &mut rope_theta as *mut f32 as *mut c_void,
-        ];
-        let cfg = PdlLaunchConfig::new([rows, 1, 1], [256, 1, 1], 0, true);
-        unsafe { cfg.launch(self.rt, self.qk_prep, stream, &mut args) }
+        self.qk_prep.launch_pdl(
+            stream,
+            (rows, 1, 1),
+            (256, 1, 1),
+            0,
+            true,
+            &[
+                KernelArg::Ptr(qgkv),
+                KernelArg::Ptr(positions),
+                KernelArg::Ptr(q_out),
+                KernelArg::Ptr(k_out),
+                KernelArg::Ptr(v_out),
+                KernelArg::U32(rows),
+                KernelArg::U32(n_head),
+                KernelArg::U32(n_kv),
+                KernelArg::U32(qg_stride),
+                KernelArg::U32(rotary_dim),
+                KernelArg::F32(rms_eps),
+                KernelArg::F32(rope_theta),
+            ],
+        )
     }
 
     pub fn launch_swiglu_f32(
         &self,
         stream: CuStream,
-        mut gate: CuDevicePtr,
-        mut up: CuDevicePtr,
-        mut out: CuDevicePtr,
-        mut count: u64,
+        gate: CuDevicePtr,
+        up: CuDevicePtr,
+        out: CuDevicePtr,
+        count: u64,
     ) -> Result<(), CudaError> {
         if count == 0 {
             return Ok(());
         }
         let grid = count.div_ceil(256) as u32;
-        let mut args: [*mut c_void; 4] = [
-            &mut gate as *mut CuDevicePtr as *mut c_void,
-            &mut up as *mut CuDevicePtr as *mut c_void,
-            &mut out as *mut CuDevicePtr as *mut c_void,
-            &mut count as *mut u64 as *mut c_void,
-        ];
-        unsafe {
-            check_cu((self.rt.api.cu_launch_kernel)(
-                self.swiglu_f32,
-                grid,
-                1,
-                1,
-                256,
-                1,
-                1,
-                0,
-                stream,
-                args.as_mut_ptr(),
-                std::ptr::null_mut(),
-            ))
-        }
+        self.swiglu_f32.launch(
+            stream,
+            (grid, 1, 1),
+            (256, 1, 1),
+            0,
+            &[
+                KernelArg::Ptr(gate),
+                KernelArg::Ptr(up),
+                KernelArg::Ptr(out),
+                KernelArg::U64(count),
+            ],
+        )
     }
 
     pub fn launch_add_f32(
         &self,
         stream: CuStream,
-        mut dst: CuDevicePtr,
-        mut src: CuDevicePtr,
-        mut count: u64,
+        dst: CuDevicePtr,
+        src: CuDevicePtr,
+        count: u64,
     ) -> Result<(), CudaError> {
         if count == 0 {
             return Ok(());
         }
         let grid = count.div_ceil(256) as u32;
-        let mut args: [*mut c_void; 3] = [
-            &mut dst as *mut CuDevicePtr as *mut c_void,
-            &mut src as *mut CuDevicePtr as *mut c_void,
-            &mut count as *mut u64 as *mut c_void,
-        ];
-        let cfg = PdlLaunchConfig::new([grid, 1, 1], [256, 1, 1], 0, true);
-        unsafe { cfg.launch(self.rt, self.add_f32, stream, &mut args) }
+        self.add_f32.launch_pdl(
+            stream,
+            (grid, 1, 1),
+            (256, 1, 1),
+            0,
+            true,
+            &[
+                KernelArg::Ptr(dst),
+                KernelArg::Ptr(src),
+                KernelArg::U64(count),
+            ],
+        )
     }
 
     pub fn launch_f32_to_bf16(
         &self,
         stream: CuStream,
-        mut src: CuDevicePtr,
-        mut dst: CuDevicePtr,
-        mut count: u64,
+        src: CuDevicePtr,
+        dst: CuDevicePtr,
+        count: u64,
     ) -> Result<(), CudaError> {
         if count == 0 {
             return Ok(());
         }
         let grid = count.div_ceil(256) as u32;
-        let mut args: [*mut c_void; 3] = [
-            &mut src as *mut CuDevicePtr as *mut c_void,
-            &mut dst as *mut CuDevicePtr as *mut c_void,
-            &mut count as *mut u64 as *mut c_void,
-        ];
-        let cfg = PdlLaunchConfig::new([grid, 1, 1], [256, 1, 1], 0, true);
-        unsafe { cfg.launch(self.rt, self.f32_to_bf16, stream, &mut args) }
+        self.f32_to_bf16.launch_pdl(
+            stream,
+            (grid, 1, 1),
+            (256, 1, 1),
+            0,
+            true,
+            &[
+                KernelArg::Ptr(src),
+                KernelArg::Ptr(dst),
+                KernelArg::U64(count),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn launch_softcap_rows(
         &self,
         stream: CuStream,
-        mut hraw: CuDevicePtr,
-        mut logits: CuDevicePtr,
-        mut rows: u32,
-        mut vocab_size: u32,
-        mut ld_hraw: u32,
-        mut mult: f32,
-        mut softcap: f32,
+        hraw: CuDevicePtr,
+        logits: CuDevicePtr,
+        rows: u32,
+        vocab_size: u32,
+        ld_hraw: u32,
+        mult: f32,
+        softcap: f32,
     ) -> Result<(), CudaError> {
         if rows == 0 || vocab_size == 0 {
             return Ok(());
         }
         let grid_x = vocab_size.div_ceil(256);
-        let mut args: [*mut c_void; 7] = [
-            &mut hraw as *mut CuDevicePtr as *mut c_void,
-            &mut logits as *mut CuDevicePtr as *mut c_void,
-            &mut rows as *mut u32 as *mut c_void,
-            &mut vocab_size as *mut u32 as *mut c_void,
-            &mut ld_hraw as *mut u32 as *mut c_void,
-            &mut mult as *mut f32 as *mut c_void,
-            &mut softcap as *mut f32 as *mut c_void,
-        ];
-        unsafe {
-            check_cu((self.rt.api.cu_launch_kernel)(
-                self.softcap_rows,
-                grid_x,
-                rows,
-                1,
-                256,
-                1,
-                1,
-                0,
-                stream,
-                args.as_mut_ptr(),
-                std::ptr::null_mut(),
-            ))
-        }
+        self.softcap_rows.launch(
+            stream,
+            (grid_x, rows, 1),
+            (256, 1, 1),
+            0,
+            &[
+                KernelArg::Ptr(hraw),
+                KernelArg::Ptr(logits),
+                KernelArg::U32(rows),
+                KernelArg::U32(vocab_size),
+                KernelArg::U32(ld_hraw),
+                KernelArg::F32(mult),
+                KernelArg::F32(softcap),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3697,21 +3630,21 @@ impl<'a> GlimmerKernels<'a> {
     pub fn launch_greedy_rows_per_seg(
         &self,
         stream: CuStream,
-        mut hraw: CuDevicePtr,
-        mut banned: CuDevicePtr,
+        hraw: CuDevicePtr,
+        banned: CuDevicePtr,
         num_banned0: u32,
         num_banned1: u32,
         seg0_rows: u32,
-        mut part_max: CuDevicePtr,
-        mut part_sum: CuDevicePtr,
-        mut part_id: CuDevicePtr,
-        mut out_ids: CuDevicePtr,
-        mut out_pmax: CuDevicePtr,
-        mut rows: u32,
-        mut vocab_size: u32,
-        mut ld_hraw: u32,
-        mut mult: f32,
-        mut softcap: f32,
+        part_max: CuDevicePtr,
+        part_sum: CuDevicePtr,
+        part_id: CuDevicePtr,
+        out_ids: CuDevicePtr,
+        out_pmax: CuDevicePtr,
+        rows: u32,
+        vocab_size: u32,
+        ld_hraw: u32,
+        mult: f32,
+        softcap: f32,
     ) -> Result<(), CudaError> {
         if rows == 0 || vocab_size == 0 {
             return Ok(());
@@ -3723,55 +3656,63 @@ impl<'a> GlimmerKernels<'a> {
                 GLIMMER_MAX_LOGPROB_CHUNKS
             )));
         }
-        let mut num_chunks = chunks_usize as u32;
-        let mut banned_meta =
+        let num_chunks = chunks_usize as u32;
+        let banned_meta =
             (num_banned0.min(16) & 0xff) | ((num_banned1.min(16) & 0xff) << 8) | (seg0_rows << 16);
-        let mut c_args: [*mut c_void; 12] = [
-            &mut hraw as *mut CuDevicePtr as *mut c_void,
-            &mut banned as *mut CuDevicePtr as *mut c_void,
-            &mut banned_meta as *mut u32 as *mut c_void,
-            &mut part_max as *mut CuDevicePtr as *mut c_void,
-            &mut part_sum as *mut CuDevicePtr as *mut c_void,
-            &mut part_id as *mut CuDevicePtr as *mut c_void,
-            &mut rows as *mut u32 as *mut c_void,
-            &mut vocab_size as *mut u32 as *mut c_void,
-            &mut ld_hraw as *mut u32 as *mut c_void,
-            &mut num_chunks as *mut u32 as *mut c_void,
-            &mut mult as *mut f32 as *mut c_void,
-            &mut softcap as *mut f32 as *mut c_void,
-        ];
-        let c_cfg = PdlLaunchConfig::new([num_chunks, rows, 1], [256, 1, 1], 0, true);
-        unsafe {
-            c_cfg.launch(self.rt, self.greedy_chunk, stream, &mut c_args)?;
-        }
-        let mut m_args: [*mut c_void; 7] = [
-            &mut part_max as *mut CuDevicePtr as *mut c_void,
-            &mut part_sum as *mut CuDevicePtr as *mut c_void,
-            &mut part_id as *mut CuDevicePtr as *mut c_void,
-            &mut out_ids as *mut CuDevicePtr as *mut c_void,
-            &mut out_pmax as *mut CuDevicePtr as *mut c_void,
-            &mut rows as *mut u32 as *mut c_void,
-            &mut num_chunks as *mut u32 as *mut c_void,
-        ];
-        let m_cfg = PdlLaunchConfig::new([rows, 1, 1], [256, 1, 1], 0, true);
-        unsafe { m_cfg.launch(self.rt, self.greedy_merge, stream, &mut m_args) }
+        self.greedy_chunk.launch_pdl(
+            stream,
+            (num_chunks, rows, 1),
+            (256, 1, 1),
+            0,
+            true,
+            &[
+                KernelArg::Ptr(hraw),
+                KernelArg::Ptr(banned),
+                KernelArg::U32(banned_meta),
+                KernelArg::Ptr(part_max),
+                KernelArg::Ptr(part_sum),
+                KernelArg::Ptr(part_id),
+                KernelArg::U32(rows),
+                KernelArg::U32(vocab_size),
+                KernelArg::U32(ld_hraw),
+                KernelArg::U32(num_chunks),
+                KernelArg::F32(mult),
+                KernelArg::F32(softcap),
+            ],
+        )?;
+        self.greedy_merge.launch_pdl(
+            stream,
+            (rows, 1, 1),
+            (256, 1, 1),
+            0,
+            true,
+            &[
+                KernelArg::Ptr(part_max),
+                KernelArg::Ptr(part_sum),
+                KernelArg::Ptr(part_id),
+                KernelArg::Ptr(out_ids),
+                KernelArg::Ptr(out_pmax),
+                KernelArg::U32(rows),
+                KernelArg::U32(num_chunks),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn launch_dflash_top16(
         &self,
         stream: CuStream,
-        mut hraw: CuDevicePtr,
-        mut part_max: CuDevicePtr,
-        mut part_sum: CuDevicePtr,
-        mut part_ids: CuDevicePtr,
-        mut part_vals: CuDevicePtr,
-        mut out_ids: CuDevicePtr,
-        mut out_lps: CuDevicePtr,
-        mut rows: u32,
-        mut vocab_size: u32,
-        mut ld_hraw: u32,
-        mut top_k: u32,
+        hraw: CuDevicePtr,
+        part_max: CuDevicePtr,
+        part_sum: CuDevicePtr,
+        part_ids: CuDevicePtr,
+        part_vals: CuDevicePtr,
+        out_ids: CuDevicePtr,
+        out_lps: CuDevicePtr,
+        rows: u32,
+        vocab_size: u32,
+        ld_hraw: u32,
+        top_k: u32,
     ) -> Result<(), CudaError> {
         if rows == 0 || vocab_size == 0 {
             return Ok(());
@@ -3783,84 +3724,97 @@ impl<'a> GlimmerKernels<'a> {
                 GLIMMER_MAX_LOGPROB_CHUNKS
             )));
         }
-        let mut num_chunks = chunks_usize as u32;
-        let mut c_args: [*mut c_void; 10] = [
-            &mut hraw as *mut CuDevicePtr as *mut c_void,
-            &mut part_max as *mut CuDevicePtr as *mut c_void,
-            &mut part_sum as *mut CuDevicePtr as *mut c_void,
-            &mut part_ids as *mut CuDevicePtr as *mut c_void,
-            &mut part_vals as *mut CuDevicePtr as *mut c_void,
-            &mut rows as *mut u32 as *mut c_void,
-            &mut vocab_size as *mut u32 as *mut c_void,
-            &mut ld_hraw as *mut u32 as *mut c_void,
-            &mut num_chunks as *mut u32 as *mut c_void,
-            &mut top_k as *mut u32 as *mut c_void,
-        ];
-        let c_cfg = PdlLaunchConfig::new([num_chunks, rows, 1], [256, 1, 1], 0, true);
-        unsafe {
-            c_cfg.launch(self.rt, self.dflash_top16_chunk, stream, &mut c_args)?;
-        }
-        let mut m_args: [*mut c_void; 9] = [
-            &mut part_max as *mut CuDevicePtr as *mut c_void,
-            &mut part_sum as *mut CuDevicePtr as *mut c_void,
-            &mut part_ids as *mut CuDevicePtr as *mut c_void,
-            &mut part_vals as *mut CuDevicePtr as *mut c_void,
-            &mut out_ids as *mut CuDevicePtr as *mut c_void,
-            &mut out_lps as *mut CuDevicePtr as *mut c_void,
-            &mut rows as *mut u32 as *mut c_void,
-            &mut num_chunks as *mut u32 as *mut c_void,
-            &mut top_k as *mut u32 as *mut c_void,
-        ];
-        let m_cfg = PdlLaunchConfig::new([rows, 1, 1], [256, 1, 1], 0, true);
-        unsafe { m_cfg.launch(self.rt, self.dflash_top16_merge, stream, &mut m_args) }
+        let num_chunks = chunks_usize as u32;
+        self.dflash_top16_chunk.launch_pdl(
+            stream,
+            (num_chunks, rows, 1),
+            (256, 1, 1),
+            0,
+            true,
+            &[
+                KernelArg::Ptr(hraw),
+                KernelArg::Ptr(part_max),
+                KernelArg::Ptr(part_sum),
+                KernelArg::Ptr(part_ids),
+                KernelArg::Ptr(part_vals),
+                KernelArg::U32(rows),
+                KernelArg::U32(vocab_size),
+                KernelArg::U32(ld_hraw),
+                KernelArg::U32(num_chunks),
+                KernelArg::U32(top_k),
+            ],
+        )?;
+        self.dflash_top16_merge.launch_pdl(
+            stream,
+            (rows, 1, 1),
+            (256, 1, 1),
+            0,
+            true,
+            &[
+                KernelArg::Ptr(part_max),
+                KernelArg::Ptr(part_sum),
+                KernelArg::Ptr(part_ids),
+                KernelArg::Ptr(part_vals),
+                KernelArg::Ptr(out_ids),
+                KernelArg::Ptr(out_lps),
+                KernelArg::U32(rows),
+                KernelArg::U32(num_chunks),
+                KernelArg::U32(top_k),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn launch_dflash_selector_walk(
         &self,
         stream: CuStream,
-        mut top_ids: CuDevicePtr,
-        mut top_lps: CuDevicePtr,
-        mut sel_h: CuDevicePtr,
-        mut pred: CuDevicePtr,
-        mut succ: CuDevicePtr,
-        mut anchor_tokens: CuDevicePtr,
-        mut pos0_dev: CuDevicePtr,
-        mut out_draft_ids: CuDevicePtr,
-        mut out_draft_confs: CuDevicePtr,
-        mut out_verify_tokens: CuDevicePtr,
-        mut out_verify_positions: CuDevicePtr,
-        mut num_segments: u32,
-        mut rows_per_seg: u32,
-        mut depth: u32,
-        mut top_k: u32,
-        mut rank: u32,
-        mut vocab_size: u32,
+        top_ids: CuDevicePtr,
+        top_lps: CuDevicePtr,
+        sel_h: CuDevicePtr,
+        pred: CuDevicePtr,
+        succ: CuDevicePtr,
+        anchor_tokens: CuDevicePtr,
+        pos0_dev: CuDevicePtr,
+        out_draft_ids: CuDevicePtr,
+        out_draft_confs: CuDevicePtr,
+        out_verify_tokens: CuDevicePtr,
+        out_verify_positions: CuDevicePtr,
+        num_segments: u32,
+        rows_per_seg: u32,
+        depth: u32,
+        top_k: u32,
+        rank: u32,
+        vocab_size: u32,
     ) -> Result<(), CudaError> {
         if num_segments == 0 || depth == 0 {
             return Ok(());
         }
-        let mut args: [*mut c_void; 17] = [
-            &mut top_ids as *mut CuDevicePtr as *mut c_void,
-            &mut top_lps as *mut CuDevicePtr as *mut c_void,
-            &mut sel_h as *mut CuDevicePtr as *mut c_void,
-            &mut pred as *mut CuDevicePtr as *mut c_void,
-            &mut succ as *mut CuDevicePtr as *mut c_void,
-            &mut anchor_tokens as *mut CuDevicePtr as *mut c_void,
-            &mut pos0_dev as *mut CuDevicePtr as *mut c_void,
-            &mut out_draft_ids as *mut CuDevicePtr as *mut c_void,
-            &mut out_draft_confs as *mut CuDevicePtr as *mut c_void,
-            &mut out_verify_tokens as *mut CuDevicePtr as *mut c_void,
-            &mut out_verify_positions as *mut CuDevicePtr as *mut c_void,
-            &mut num_segments as *mut u32 as *mut c_void,
-            &mut rows_per_seg as *mut u32 as *mut c_void,
-            &mut depth as *mut u32 as *mut c_void,
-            &mut top_k as *mut u32 as *mut c_void,
-            &mut rank as *mut u32 as *mut c_void,
-            &mut vocab_size as *mut u32 as *mut c_void,
-        ];
-        let cfg = PdlLaunchConfig::new([num_segments, 1, 1], [64, 1, 1], 0, true);
-        unsafe { cfg.launch(self.rt, self.dflash_selector_walk, stream, &mut args) }
+        self.dflash_selector_walk.launch_pdl(
+            stream,
+            (num_segments, 1, 1),
+            (64, 1, 1),
+            0,
+            true,
+            &[
+                KernelArg::Ptr(top_ids),
+                KernelArg::Ptr(top_lps),
+                KernelArg::Ptr(sel_h),
+                KernelArg::Ptr(pred),
+                KernelArg::Ptr(succ),
+                KernelArg::Ptr(anchor_tokens),
+                KernelArg::Ptr(pos0_dev),
+                KernelArg::Ptr(out_draft_ids),
+                KernelArg::Ptr(out_draft_confs),
+                KernelArg::Ptr(out_verify_tokens),
+                KernelArg::Ptr(out_verify_positions),
+                KernelArg::U32(num_segments),
+                KernelArg::U32(rows_per_seg),
+                KernelArg::U32(depth),
+                KernelArg::U32(top_k),
+                KernelArg::U32(rank),
+                KernelArg::U32(vocab_size),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3919,7 +3873,7 @@ impl<'a> GlimmerKernels<'a> {
             let partial_ptr = scratch + act_bytes as u64;
             let partial_bytes = scratch_bytes.saturating_sub(act_bytes);
             self.tree.launch_wgemm_tma(
-                self.rt,
+                &self.rt,
                 stream,
                 act_bf16,
                 mats,
@@ -3932,47 +3886,37 @@ impl<'a> GlimmerKernels<'a> {
                 out_bf16,
                 partial_ptr,
                 partial_bytes,
-                self.d_wgemm_tickets,
+                self.d_wgemm_tickets.dev_ptr(),
                 enable_pdl,
             )
         } else {
-            let mut pdl = u32::from(enable_pdl);
-            let mut zero_ptr: CuDevicePtr = 0;
-            let mut one_f = 1.0f32;
-            let mut epi = 0u32;
-            let mut rb = 0u32;
-            let mut ob = out_bf16;
-            let mut mm = m;
-            let mut kk = k;
+            let pdl = u32::from(enable_pdl);
             for ms in mats {
-                let mut w0 = ms.w_ptr;
-                let mut sp0 = ms.scale_ptr;
-                let mut sv0 = ms.scale_val;
-                let mut y0 = ms.y_ptr;
-                let mut nn = ms.rows;
-                let mut act_arg = act_bf16;
-                let mut args: [*mut c_void; 16] = [
-                    &mut act_arg as *mut CuDevicePtr as *mut c_void,
-                    &mut w0 as *mut CuDevicePtr as *mut c_void,
-                    &mut zero_ptr as *mut CuDevicePtr as *mut c_void,
-                    &mut sp0 as *mut CuDevicePtr as *mut c_void,
-                    &mut zero_ptr as *mut CuDevicePtr as *mut c_void,
-                    &mut sv0 as *mut f32 as *mut c_void,
-                    &mut one_f as *mut f32 as *mut c_void,
-                    &mut zero_ptr as *mut CuDevicePtr as *mut c_void,
-                    &mut y0 as *mut CuDevicePtr as *mut c_void,
-                    &mut mm as *mut u32 as *mut c_void,
-                    &mut nn as *mut u32 as *mut c_void,
-                    &mut kk as *mut u32 as *mut c_void,
-                    &mut epi as *mut u32 as *mut c_void,
-                    &mut rb as *mut u32 as *mut c_void,
-                    &mut ob as *mut u32 as *mut c_void,
-                    &mut pdl as *mut u32 as *mut c_void,
-                ];
-                let cfg = PdlLaunchConfig::new([nn.div_ceil(64), 1, 1], [128, 1, 1], 0, enable_pdl);
-                unsafe {
-                    cfg.launch(self.rt, self.tree.wgemm_fallback, stream, &mut args)?;
-                }
+                self.tree.wgemm_fallback.launch_pdl(
+                    stream,
+                    (ms.rows.div_ceil(64), 1, 1),
+                    (128, 1, 1),
+                    0,
+                    enable_pdl,
+                    &[
+                        KernelArg::Ptr(act_bf16),
+                        KernelArg::Ptr(ms.w_ptr),
+                        KernelArg::Ptr(0),
+                        KernelArg::Ptr(ms.scale_ptr),
+                        KernelArg::Ptr(0),
+                        KernelArg::F32(ms.scale_val),
+                        KernelArg::F32(1.0),
+                        KernelArg::Ptr(0),
+                        KernelArg::Ptr(ms.y_ptr),
+                        KernelArg::U32(m),
+                        KernelArg::U32(ms.rows),
+                        KernelArg::U32(k),
+                        KernelArg::U32(0),
+                        KernelArg::U32(0),
+                        KernelArg::U32(out_bf16),
+                        KernelArg::U32(pdl),
+                    ],
+                )?;
             }
             Ok(())
         }
@@ -3980,9 +3924,9 @@ impl<'a> GlimmerKernels<'a> {
 
     pub fn nvfp4_decode_gemv(
         &self,
-        _kernels: &KernelLibrary<'_>,
+        _kernels: &KernelLibrary,
         stream: CuStream,
-        mut p: NvFp4DecodeGemvParams,
+        p: NvFp4DecodeGemvParams,
     ) -> Result<(), CudaError> {
         if p.m == 0 || p.n == 0 || p.k == 0 {
             return Ok(());
@@ -4003,48 +3947,42 @@ impl<'a> GlimmerKernels<'a> {
             }
         };
 
-        let (
-            epi_mode,
-            mut residual_ptr,
-            mut res_bf16,
-            mut w1_ptr,
-            mut w1_scale_ptr,
-            mut w1_scale_val,
-        ) = match p.epilogue {
-            NvFp4Epilogue::Plain => (0u32, 0u64, 0u32, 0u64, 0u64, 1.0f32),
-            NvFp4Epilogue::ResidualAdd {
-                residual,
-                residual_dtype,
-            } => {
-                let rb = match residual_dtype {
-                    DType::Bf16 => 1u32,
-                    DType::F32 => 0u32,
-                    other => {
-                        return Err(CudaError::Unsupported(format!(
-                            "nvfp4_decode_gemv unsupported residual_dtype {other:?}"
-                        )));
-                    }
-                };
-                (1u32, residual, rb, 0u64, 0u64, 1.0f32)
-            }
-            NvFp4Epilogue::Abl4 { residual_dtype, .. } => {
-                let rb = match residual_dtype {
-                    DType::Bf16 => 1u32,
-                    DType::F32 => 0u32,
-                    other => {
-                        return Err(CudaError::Unsupported(format!(
-                            "nvfp4_decode_gemv unsupported residual_dtype {other:?}"
-                        )));
-                    }
-                };
-                (2u32, 0u64, rb, 0u64, 0u64, 1.0f32)
-            }
-            NvFp4Epilogue::SwiGlu {
-                w_up,
-                w_up_scale_ptr,
-                w_up_scale,
-            } => (3u32, 0u64, 0u32, w_up, w_up_scale_ptr, w_up_scale),
-        };
+        let (epi_mode, residual_ptr, res_bf16, w1_ptr, w1_scale_ptr, w1_scale_val) =
+            match p.epilogue {
+                NvFp4Epilogue::Plain => (0u32, 0u64, 0u32, 0u64, 0u64, 1.0f32),
+                NvFp4Epilogue::ResidualAdd {
+                    residual,
+                    residual_dtype,
+                } => {
+                    let rb = match residual_dtype {
+                        DType::Bf16 => 1u32,
+                        DType::F32 => 0u32,
+                        other => {
+                            return Err(CudaError::Unsupported(format!(
+                                "nvfp4_decode_gemv unsupported residual_dtype {other:?}"
+                            )));
+                        }
+                    };
+                    (1u32, residual, rb, 0u64, 0u64, 1.0f32)
+                }
+                NvFp4Epilogue::Abl4 { residual_dtype, .. } => {
+                    let rb = match residual_dtype {
+                        DType::Bf16 => 1u32,
+                        DType::F32 => 0u32,
+                        other => {
+                            return Err(CudaError::Unsupported(format!(
+                                "nvfp4_decode_gemv unsupported residual_dtype {other:?}"
+                            )));
+                        }
+                    };
+                    (2u32, 0u64, rb, 0u64, 0u64, 1.0f32)
+                }
+                NvFp4Epilogue::SwiGlu {
+                    w_up,
+                    w_up_scale_ptr,
+                    w_up_scale,
+                } => (3u32, 0u64, 0u32, w_up, w_up_scale_ptr, w_up_scale),
+            };
 
         let align256 = |v: usize| -> usize { (v + 255) & !255 };
         let act_bytes = match p.x_dtype {
@@ -4076,13 +4014,13 @@ impl<'a> GlimmerKernels<'a> {
             )));
         }
 
-        let mut act_bf16 = if p.x_dtype == DType::Bf16 {
+        let act_bf16 = if p.x_dtype == DType::Bf16 {
             p.x
         } else {
             self.launch_f32_to_bf16(stream, p.x, p.scratch, (p.m as u64) * (p.k as u64))?;
             p.scratch
         };
-        let mut gemm_out_ptr = if is_abl4 {
+        let gemm_out_ptr = if is_abl4 {
             p.scratch + act_bytes as u64
         } else {
             p.y
@@ -4090,8 +4028,8 @@ impl<'a> GlimmerKernels<'a> {
         let abl4_part_ptr = p.scratch + (act_bytes + tmp_y_bytes) as u64;
         let partial_ptr = p.scratch + base_need as u64;
         let partial_bytes = p.scratch_bytes.saturating_sub(base_need);
-        let mut gemm_out_bf16 = if is_abl4 { 0u32 } else { out_bf16 };
-        let mut gemm_epi = if is_abl4 { 0u32 } else { epi_mode };
+        let gemm_out_bf16 = if is_abl4 { 0u32 } else { out_bf16 };
+        let gemm_epi = if is_abl4 { 0u32 } else { epi_mode };
 
         let can_tma = self.rt.api.cu_tensor_map_encode_tiled.is_some()
             && p.n.is_multiple_of(128)
@@ -4122,7 +4060,7 @@ impl<'a> GlimmerKernels<'a> {
                     },
                 ];
                 self.tree.launch_wgemm_tma(
-                    self.rt,
+                    &self.rt,
                     stream,
                     act_bf16,
                     &mats,
@@ -4135,7 +4073,7 @@ impl<'a> GlimmerKernels<'a> {
                     gemm_out_bf16,
                     partial_ptr,
                     partial_bytes,
-                    self.d_wgemm_tickets,
+                    self.d_wgemm_tickets.dev_ptr(),
                     p.enable_pdl,
                 )?;
             } else {
@@ -4149,7 +4087,7 @@ impl<'a> GlimmerKernels<'a> {
                     residual_ptr,
                 }];
                 self.tree.launch_wgemm_tma(
-                    self.rt,
+                    &self.rt,
                     stream,
                     act_bf16,
                     &mats,
@@ -4162,34 +4100,37 @@ impl<'a> GlimmerKernels<'a> {
                     gemm_out_bf16,
                     partial_ptr,
                     partial_bytes,
-                    self.d_wgemm_tickets,
+                    self.d_wgemm_tickets.dev_ptr(),
                     p.enable_pdl,
                 )?;
             }
         } else {
-            let mut pdl = u32::from(p.enable_pdl);
-            let mut args: [*mut c_void; 16] = [
-                &mut act_bf16 as *mut CuDevicePtr as *mut c_void,
-                &mut p.w as *mut CuDevicePtr as *mut c_void,
-                &mut w1_ptr as *mut CuDevicePtr as *mut c_void,
-                &mut p.w_scale_ptr as *mut CuDevicePtr as *mut c_void,
-                &mut w1_scale_ptr as *mut CuDevicePtr as *mut c_void,
-                &mut p.w_scale as *mut f32 as *mut c_void,
-                &mut w1_scale_val as *mut f32 as *mut c_void,
-                &mut residual_ptr as *mut CuDevicePtr as *mut c_void,
-                &mut gemm_out_ptr as *mut CuDevicePtr as *mut c_void,
-                &mut p.m as *mut u32 as *mut c_void,
-                &mut p.n as *mut u32 as *mut c_void,
-                &mut p.k as *mut u32 as *mut c_void,
-                &mut gemm_epi as *mut u32 as *mut c_void,
-                &mut res_bf16 as *mut u32 as *mut c_void,
-                &mut gemm_out_bf16 as *mut u32 as *mut c_void,
-                &mut pdl as *mut u32 as *mut c_void,
-            ];
-            let cfg = PdlLaunchConfig::new([p.n.div_ceil(64), 1, 1], [128, 1, 1], 0, p.enable_pdl);
-            unsafe {
-                cfg.launch(self.rt, self.tree.wgemm_fallback, stream, &mut args)?;
-            }
+            let pdl = u32::from(p.enable_pdl);
+            self.tree.wgemm_fallback.launch_pdl(
+                stream,
+                (p.n.div_ceil(64), 1, 1),
+                (128, 1, 1),
+                0,
+                p.enable_pdl,
+                &[
+                    KernelArg::Ptr(act_bf16),
+                    KernelArg::Ptr(p.w),
+                    KernelArg::Ptr(w1_ptr),
+                    KernelArg::Ptr(p.w_scale_ptr),
+                    KernelArg::Ptr(w1_scale_ptr),
+                    KernelArg::F32(p.w_scale),
+                    KernelArg::F32(w1_scale_val),
+                    KernelArg::Ptr(residual_ptr),
+                    KernelArg::Ptr(gemm_out_ptr),
+                    KernelArg::U32(p.m),
+                    KernelArg::U32(p.n),
+                    KernelArg::U32(p.k),
+                    KernelArg::U32(gemm_epi),
+                    KernelArg::U32(res_bf16),
+                    KernelArg::U32(gemm_out_bf16),
+                    KernelArg::U32(pdl),
+                ],
+            )?;
         }
 
         if let NvFp4Epilogue::Abl4 {
@@ -4202,7 +4143,6 @@ impl<'a> GlimmerKernels<'a> {
         } = p.epilogue
         {
             self.tree.launch_batched_abl4(
-                self.rt,
                 stream,
                 gemm_out_ptr,
                 residual,
@@ -4220,28 +4160,5 @@ impl<'a> GlimmerKernels<'a> {
             )?;
         }
         Ok(())
-    }
-}
-
-impl Drop for GlimmerKernels<'_> {
-    fn drop(&mut self) {
-        for ev in self.farkv_copy_done {
-            if !ev.is_null() {
-                let _ = self.rt.destroy_event(ev);
-            }
-        }
-        for ev in self.farkv_stage_free {
-            if !ev.is_null() {
-                let _ = self.rt.destroy_event(ev);
-            }
-        }
-        if self.d_wgemm_tickets != 0 {
-            let _ = self.rt.free_bytes(self.d_wgemm_tickets);
-        }
-        if !self.module.is_null() {
-            unsafe {
-                let _ = (self.rt.api.cu_module_unload)(self.module);
-            }
-        }
     }
 }

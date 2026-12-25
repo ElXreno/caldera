@@ -2739,3 +2739,619 @@ async fn wave4_web_ui_monitor_cancel_shutdown_and_image_stripping() {
     assert_eq!(ov_body, "<html>custom-override</html>");
     let _ = std::fs::remove_dir_all(&custom_dir);
 }
+
+struct MultiModelControlMock {
+    slots: Mutex<Vec<caldera_server::ModelRuntimeState>>,
+    taps: Mutex<std::collections::HashMap<String, DebugTapStatus>>,
+    abl4_calls: Mutex<Vec<SwapAbl4Request>>,
+    lora_calls: Mutex<Vec<SwapLoraRequest>>,
+    idle_calls: Mutex<Vec<Option<String>>>,
+}
+
+impl MultiModelControlMock {
+    fn new() -> Self {
+        Self {
+            slots: Mutex::new(vec![
+                caldera_server::ModelRuntimeState {
+                    id: "model-alpha".to_string(),
+                    residency: caldera_server::ModelResidency::CoResidentVram,
+                    active: true,
+                    vram_mib: 6144,
+                    ram_mib: 2048,
+                    host_ram_mib: 2048,
+                    ctx_size: Some(262_144),
+                    kv_dtype: Some("fp8".to_string()),
+                    active_requests: 0,
+                    last_used_ms: 1000,
+                    aliases: vec!["alpha".to_string()],
+                    is_default: true,
+                },
+                caldera_server::ModelRuntimeState {
+                    id: "model-beta".to_string(),
+                    residency: caldera_server::ModelResidency::Cold,
+                    active: false,
+                    vram_mib: 0,
+                    ram_mib: 0,
+                    host_ram_mib: 0,
+                    ctx_size: Some(524_288),
+                    kv_dtype: Some("nvfp4".to_string()),
+                    active_requests: 0,
+                    last_used_ms: 0,
+                    aliases: vec!["beta".to_string()],
+                    is_default: false,
+                },
+            ]),
+            taps: Mutex::new(std::collections::HashMap::new()),
+            abl4_calls: Mutex::new(Vec::new()),
+            lora_calls: Mutex::new(Vec::new()),
+            idle_calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn resolve_idx(
+        slots: &[caldera_server::ModelRuntimeState],
+        model: Option<&str>,
+    ) -> Result<usize, ServerError> {
+        let needle = model.map(str::trim).filter(|s| !s.is_empty());
+        match needle {
+            None => Ok(0),
+            Some(name) => slots
+                .iter()
+                .position(|s| s.id == name || s.aliases.iter().any(|a| a == name))
+                .ok_or_else(|| ServerError::NotFound(format!("unknown model '{name}'"))),
+        }
+    }
+}
+
+impl InferenceService for MultiModelControlMock {
+    fn list_models(&self) -> Vec<ModelDescriptor> {
+        self.slots
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| ModelDescriptor {
+                id: s.id.clone(),
+                created: 1_700_000_000,
+                owned_by: "caldera".to_string(),
+            })
+            .collect()
+    }
+
+    fn telemetry(&self) -> TelemetryMetadata {
+        let slots = self.slots.lock().unwrap();
+        let active_model = slots
+            .iter()
+            .find(|s| s.residency == caldera_server::ModelResidency::CoResidentVram)
+            .map(|s| s.id.clone())
+            .unwrap_or_default();
+        let vram_used_mib: u64 = slots.iter().map(|s| s.vram_mib).sum();
+        let ram_pool_mib: u64 = slots.iter().map(|s| s.host_ram_mib).sum();
+        TelemetryMetadata {
+            active_model,
+            vram_used_mib,
+            vram_free_mib: 24_576u64.saturating_sub(vram_used_mib),
+            ram_pool_mib,
+            expert_hit_pct: 92.5,
+            active_requests: 0,
+            loop_breaker_events: 0,
+        }
+    }
+
+    fn control_telemetry(&self) -> caldera_server::ControlTelemetryResponse {
+        let base = self.telemetry();
+        let models = self
+            .models_state()
+            .iter()
+            .map(caldera_server::ModelSlotTelemetry::from_runtime_state)
+            .collect();
+        caldera_server::ControlTelemetryResponse {
+            active_model: base.active_model,
+            vram_used_mib: base.vram_used_mib,
+            vram_free_mib: base.vram_free_mib,
+            ram_pool_mib: base.ram_pool_mib,
+            expert_hit_pct: base.expert_hit_pct,
+            active_requests: base.active_requests,
+            loop_breaker_events: base.loop_breaker_events,
+            models,
+            vram_broker: Some(caldera_server::VramBrokerTelemetry {
+                budget_mib: 22_528,
+                headroom_mib: 1_331,
+                total_physical_slabs: 32,
+                free_physical_slabs: 6,
+                transient_slabs: 2,
+                swap_count: 14,
+                reclaim_count: 3,
+            }),
+            host_memory_broker: Some(caldera_server::HostMemoryBrokerTelemetry {
+                cgroup_max_mib: Some(90_112),
+                cgroup_current_mib: Some(18_432),
+                mem_available_mib: 65_536,
+                psi_some_avg10: Some(0.12),
+                tier_mib: [128, 4096, 8192, 1024],
+                evictions_by_tier: [5, 1, 0, 0],
+            }),
+            gpu_scheduler: Some(caldera_server::GpuSchedulerTelemetry {
+                queued_interactive: 1,
+                queued_aux: 0,
+                queued_background: 2,
+                total_quanta: 420,
+                aux_promotions: 3,
+                round_robin_switches: 88,
+            }),
+        }
+    }
+
+    fn swap_abl4(&self, req: SwapAbl4Request) -> Result<ControlAck, ServerError> {
+        let slots = self.slots.lock().unwrap();
+        let _ = Self::resolve_idx(&slots, req.model.as_deref())?;
+        self.abl4_calls.lock().unwrap().push(req.clone());
+        Ok(ControlAck {
+            applied: true,
+            active_path: req.path,
+            scale: req.scale.unwrap_or(1.0),
+        })
+    }
+
+    fn swap_lora(&self, req: SwapLoraRequest) -> Result<ControlAck, ServerError> {
+        let slots = self.slots.lock().unwrap();
+        let _ = Self::resolve_idx(&slots, req.model.as_deref())?;
+        self.lora_calls.lock().unwrap().push(req.clone());
+        Ok(ControlAck {
+            applied: true,
+            active_path: req.path,
+            scale: req.scale.unwrap_or(1.0),
+        })
+    }
+
+    fn set_debug_taps(&self, req: DebugTapConfig) -> Result<DebugTapStatus, ServerError> {
+        let slots = self.slots.lock().unwrap();
+        let idx = Self::resolve_idx(&slots, req.model.as_deref())?;
+        let key = slots[idx].id.clone();
+        let st = DebugTapStatus {
+            enabled: req.enabled,
+            layers: req.layers,
+            capture_hidden: req.capture_hidden,
+            capture_router_logits: req.capture_router_logits,
+            capture_final_logits: req.capture_final_logits,
+            overhead_active: req.enabled,
+        };
+        self.taps.lock().unwrap().insert(key, st.clone());
+        Ok(st)
+    }
+
+    fn get_debug_taps(&self) -> DebugTapStatus {
+        self.get_debug_taps_for(None)
+    }
+
+    fn get_debug_taps_for(&self, model: Option<&str>) -> DebugTapStatus {
+        let slots = self.slots.lock().unwrap();
+        let Ok(idx) = Self::resolve_idx(&slots, model) else {
+            return DebugTapStatus::default();
+        };
+        let key = &slots[idx].id;
+        self.taps
+            .lock()
+            .unwrap()
+            .get(key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn idle_release_model(
+        &self,
+        model: Option<&str>,
+    ) -> Result<caldera_server::IdleReleaseAck, ServerError> {
+        self.idle_calls
+            .lock()
+            .unwrap()
+            .push(model.map(ToOwned::to_owned));
+        match model.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => self.unload_model(id),
+            None => {
+                let mut slots = self.slots.lock().unwrap();
+                let mut any = false;
+                for s in slots.iter_mut() {
+                    if s.residency != caldera_server::ModelResidency::Cold {
+                        s.residency = caldera_server::ModelResidency::Cold;
+                        s.active = false;
+                        s.vram_mib = 0;
+                        s.ram_mib = 0;
+                        s.host_ram_mib = 0;
+                        any = true;
+                    }
+                }
+                Ok(caldera_server::IdleReleaseAck {
+                    released: any,
+                    already_released: !any,
+                    active_requests: 0,
+                    vram_used_mib: 0,
+                })
+            }
+        }
+    }
+
+    fn generate(&self, _req: GenerationRequest) -> Result<GenerationStream, ServerError> {
+        Err(ServerError::NotFound("mock control only".to_string()))
+    }
+
+    fn models_state(&self) -> Vec<caldera_server::ModelRuntimeState> {
+        self.slots.lock().unwrap().clone()
+    }
+
+    fn ui_state(&self) -> caldera_server::ServiceUiSnapshot {
+        let tel = self.control_telemetry();
+        caldera_server::ServiceUiSnapshot {
+            telemetry: self.telemetry(),
+            models: self.models_state(),
+            slots: Vec::new(),
+            hardware: caldera_server::HardwareMemoryState::default(),
+            vram_broker: tel.vram_broker,
+            host_memory_broker: tel.host_memory_broker,
+            gpu_scheduler: tel.gpu_scheduler,
+        }
+    }
+
+    fn load_model(&self, model_id: &str) -> Result<caldera_server::ModelRuntimeState, ServerError> {
+        let mut slots = self.slots.lock().unwrap();
+        let idx = Self::resolve_idx(&slots, Some(model_id))?;
+        slots[idx].residency = caldera_server::ModelResidency::CoResidentVram;
+        slots[idx].active = true;
+        slots[idx].vram_mib = 8192;
+        slots[idx].ram_mib = 2048;
+        slots[idx].host_ram_mib = 2048;
+        slots[idx].last_used_ms = 2000;
+        Ok(slots[idx].clone())
+    }
+
+    fn demote_model(
+        &self,
+        model_id: &str,
+    ) -> Result<caldera_server::ModelRuntimeState, ServerError> {
+        let mut slots = self.slots.lock().unwrap();
+        let idx = Self::resolve_idx(&slots, Some(model_id))?;
+        slots[idx].residency = caldera_server::ModelResidency::WarmRam;
+        slots[idx].active = false;
+        slots[idx].vram_mib = 0;
+        slots[idx].ram_mib = 10_240;
+        slots[idx].host_ram_mib = 10_240;
+        Ok(slots[idx].clone())
+    }
+
+    fn unload_model(&self, model_id: &str) -> Result<caldera_server::IdleReleaseAck, ServerError> {
+        let mut slots = self.slots.lock().unwrap();
+        let idx = Self::resolve_idx(&slots, Some(model_id))?;
+        let was_loaded = slots[idx].residency != caldera_server::ModelResidency::Cold;
+        slots[idx].residency = caldera_server::ModelResidency::Cold;
+        slots[idx].active = false;
+        slots[idx].vram_mib = 0;
+        slots[idx].ram_mib = 0;
+        slots[idx].host_ram_mib = 0;
+        let rem_vram: u64 = slots.iter().map(|s| s.vram_mib).sum();
+        Ok(caldera_server::IdleReleaseAck {
+            released: was_loaded,
+            already_released: !was_loaded,
+            active_requests: 0,
+            vram_used_mib: rem_vram,
+        })
+    }
+}
+
+#[tokio::test]
+async fn stage_b3b_model_scoped_controls_demote_and_expanded_telemetry_json() {
+    let svc = Arc::new(MultiModelControlMock::new());
+    let app = build_router(Arc::clone(&svc));
+
+    let tel_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/control/telemetry")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tel_resp.status(), StatusCode::OK);
+    let tel: Value =
+        serde_json::from_slice(&tel_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_only_keys(
+        &tel,
+        &[
+            "active_model",
+            "vram_used_mib",
+            "vram_free_mib",
+            "ram_pool_mib",
+            "expert_hit_pct",
+            "active_requests",
+            "loop_breaker_events",
+            "models",
+            "vram_broker",
+            "host_memory_broker",
+            "gpu_scheduler",
+        ],
+    );
+    assert_eq!(tel["models"].as_array().unwrap().len(), 2);
+    assert_eq!(tel["models"][0]["id"], "model-alpha");
+    assert_eq!(tel["models"][0]["state"], "co_resident_vram");
+    assert_eq!(tel["models"][0]["vram_mib"], 6144);
+    assert_eq!(tel["models"][0]["host_ram_mib"], 2048);
+    assert_eq!(tel["models"][0]["is_default"], true);
+    assert_eq!(tel["models"][0]["aliases"], json!(["alpha"]));
+    assert_eq!(tel["models"][1]["state"], "cold");
+    assert_eq!(tel["vram_broker"]["budget_mib"], 22_528);
+    assert_eq!(tel["vram_broker"]["free_physical_slabs"], 6);
+    assert_eq!(tel["vram_broker"]["transient_slabs"], 2);
+    assert_eq!(tel["vram_broker"]["swap_count"], 14);
+    assert_eq!(tel["vram_broker"]["reclaim_count"], 3);
+    assert_eq!(tel["host_memory_broker"]["cgroup_max_mib"], 90_112);
+    assert_eq!(
+        tel["host_memory_broker"]["tier_mib"],
+        json!([128, 4096, 8192, 1024])
+    );
+    assert_eq!(
+        tel["host_memory_broker"]["evictions_by_tier"],
+        json!([5, 1, 0, 0])
+    );
+    assert_eq!(tel["gpu_scheduler"]["total_quanta"], 420);
+    assert_eq!(tel["gpu_scheduler"]["aux_promotions"], 3);
+    assert_eq!(tel["gpu_scheduler"]["round_robin_switches"], 88);
+
+    let load_beta = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/control/models/beta/load")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(load_beta.status(), StatusCode::OK);
+    let load_val: Value =
+        serde_json::from_slice(&load_beta.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(load_val["id"], "model-beta");
+    assert_eq!(load_val["residency"], "CoResidentVram");
+
+    let demote_beta = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/control/models/model-beta/demote")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(demote_beta.status(), StatusCode::OK);
+    let demote_val: Value =
+        serde_json::from_slice(&demote_beta.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(demote_val["residency"], "WarmRam");
+    assert_eq!(demote_val["vram_mib"], 0);
+    assert_eq!(demote_val["host_ram_mib"], 10_240);
+
+    let ui_demote = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/ui/models/alpha/demote")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ui_demote.status(), StatusCode::OK);
+
+    let ui_state_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/ui/state")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ui_state_resp.status(), StatusCode::OK);
+    let ui_val: Value = serde_json::from_slice(
+        &ui_state_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(ui_val["models"][0]["residency"], "WarmRam");
+    assert_eq!(ui_val["vram_broker"]["total_physical_slabs"], 32);
+    assert_eq!(ui_val["host_memory_broker"]["mem_available_mib"], 65_536);
+    assert_eq!(ui_val["gpu_scheduler"]["queued_background"], 2);
+
+    let abl_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/control/adapters/abl4")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"model": "beta", "path": "/path/to/b.abl4", "scale": 0.75}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(abl_resp.status(), StatusCode::OK);
+    assert_eq!(
+        svc.abl4_calls.lock().unwrap()[0].model.as_deref(),
+        Some("beta")
+    );
+
+    let lora_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/control/adapters/lora")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"model": "alpha", "path": "/path/to/a.lora", "scale": 0.5}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lora_resp.status(), StatusCode::OK);
+    assert_eq!(
+        svc.lora_calls.lock().unwrap()[0].model.as_deref(),
+        Some("alpha")
+    );
+
+    let taps_beta = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/control/debug/taps")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"model": "beta", "enabled": true, "layers": [2, 4]}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(taps_beta.status(), StatusCode::OK);
+
+    let get_taps_beta = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/control/debug/taps?model=beta")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let tb_val: Value = serde_json::from_slice(
+        &get_taps_beta
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(tb_val["enabled"], true);
+    assert_eq!(tb_val["layers"], json!([2, 4]));
+
+    let get_taps_alpha = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/control/debug/taps?model=alpha")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ta_val: Value = serde_json::from_slice(
+        &get_taps_alpha
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(ta_val["enabled"], false);
+
+    let idle_scoped = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/control/idle-release")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"model": "beta"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(idle_scoped.status(), StatusCode::OK);
+    let is_val: Value =
+        serde_json::from_slice(&idle_scoped.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(is_val["released"], true);
+
+    let idle_empty_json = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/control/idle-release")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(idle_empty_json.status(), StatusCode::OK);
+
+    let idle_no_body = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/control/idle-release")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(idle_no_body.status(), StatusCode::OK);
+
+    let unload_ctrl = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/control/models/alpha/unload")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unload_ctrl.status(), StatusCode::OK);
+
+    let js_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/web/app.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let js_body = String::from_utf8(
+        js_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(js_body.contains("/demote"));
+    assert!(js_body.contains("hw-vram-broker-stats"));
+    assert!(js_body.contains("hw-host-broker-stats"));
+    assert!(js_body.contains("hw-sched-stats"));
+    assert!(js_body.contains("PrefixRam"));
+    assert!(js_body.contains("WarmRamStandby"));
+    assert!(js_body.contains("HostExpertVmm"));
+    assert!(js_body.contains("AccountedPinned"));
+}

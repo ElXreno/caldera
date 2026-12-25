@@ -6,7 +6,7 @@ use caldera_io::{
 };
 use caldera_kv::{
     BlockHash, GdpCheckpointHandle, GdpCheckpointPool, KvError, KvPageHandle, PagedKvAllocator,
-    PrefixDag,
+    PrefixDag, StateCheckpointHandle, StateCheckpointMeta, StateCheckpointPool,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -85,6 +85,33 @@ where
                 return Err(ModelError::Kv(KvError::Cuda(CudaError::OutOfArena)));
             }
             Ok(gdp_pool.alloc_slot_or_grow(arena, hash, token_pos)?)
+        }
+        Err(e) => Err(ModelError::Kv(e)),
+    }
+}
+
+pub fn alloc_state_checkpoint_with_reclaim<F>(
+    arena: &mut TwoSidedSuperblockArena,
+    ckpt_pool: &mut StateCheckpointPool,
+    hash: BlockHash,
+    token_pos: usize,
+    mut reclaim_sbs: F,
+) -> Result<(StateCheckpointHandle, Option<StateCheckpointMeta>), ModelError>
+where
+    F: FnMut(&mut TwoSidedSuperblockArena, usize) -> Result<usize, ModelError>,
+{
+    match ckpt_pool.alloc_slot_or_grow(arena, hash, token_pos) {
+        Ok(h) => Ok((h, None)),
+        Err(KvError::Cuda(CudaError::OutOfArena)) => {
+            let sb_bytes = arena.superblock_bytes.max(1);
+            let need_sbs = ckpt_pool.aligned_slot_bytes().div_ceil(sb_bytes).max(2);
+            let reclaimed = reclaim_sbs(arena, need_sbs)?;
+            if reclaimed > 0
+                && let Ok(h) = ckpt_pool.alloc_slot_or_grow(arena, hash, token_pos)
+            {
+                return Ok((h, None));
+            }
+            Ok(ckpt_pool.alloc_slot_or_evict_lru(hash, token_pos)?)
         }
         Err(e) => Err(ModelError::Kv(e)),
     }
@@ -242,7 +269,7 @@ where
                 for (idx, &h) in kv_handles.iter().enumerate() {
                     let ptr = kv_allocator.page_ptr(h)?;
                     let slice = &kv_bytes[idx * dims.page_bytes..(idx + 1) * dims.page_bytes];
-                    rt.copy_htod_async(ptr, slice, rt.compute_stream)?;
+                    rt.copy_htod_slice_async(ptr, slice, rt.compute_stream)?;
                 }
             }
         }
@@ -266,7 +293,7 @@ where
             )?;
             ckpt_handle = Some(h);
             let ptr = gdp_pool.slot_ptr(h)?;
-            rt.copy_htod_async(ptr, gdp_bytes, rt.compute_stream)?;
+            rt.copy_htod_slice_async(ptr, gdp_bytes, rt.compute_stream)?;
         }
 
         rt.blocking_sync_compute()?;

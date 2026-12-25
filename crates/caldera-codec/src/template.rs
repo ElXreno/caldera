@@ -3,7 +3,6 @@ use crate::dialect::{ChatDialect, ChatMessage, ChatRenderRequest, ChatRole, Tool
 use crate::vision::{
     ChatContentPart, ImageAttachment, MistralVisionTokenSpec, PendingImageEntry,
     format_mistral_image_block_str, plan_mistral_image_cells, probe_image_dimensions,
-    stage_rendered_images,
 };
 use minijinja::value::{Kwargs, Serde};
 use minijinja::{Environment, Error as JinjaError, ErrorKind, Value as JinjaValue, context};
@@ -163,12 +162,16 @@ impl ChatTemplateRenderer {
     }
 
     pub fn render(&self, request: &ChatRenderRequest) -> Result<String, CodecError> {
-        let default_spec = MistralVisionTokenSpec::default_for_dialect(self.dialect);
-        let (rendered, entries) = self.render_with_vision_spec(request, Some(default_spec))?;
-        if !entries.is_empty() {
-            stage_rendered_images(&rendered, entries);
-        }
+        let (rendered, _) = self.render_with_images(request)?;
         Ok(rendered)
+    }
+
+    pub fn render_with_images(
+        &self,
+        request: &ChatRenderRequest,
+    ) -> Result<(String, Vec<PendingImageEntry>), CodecError> {
+        let default_spec = MistralVisionTokenSpec::default_for_dialect(self.dialect);
+        self.render_with_vision_spec(request, Some(default_spec))
     }
 
     pub fn render_with_vision_spec(

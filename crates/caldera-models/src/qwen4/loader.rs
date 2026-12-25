@@ -1,10 +1,13 @@
 use crate::ModelError;
+use crate::backend::ParkedRunningStateBlob;
 use crate::common::adapters::{RuntimeAdapterSlots, compute_adapter_identity_hash};
 use crate::common::{TENSOR_ALIGN, align_up};
 use crate::qwen4::cpu_ref::Qwen4Config;
 use caldera_cuda::{
-    CuDevicePtr, CuEvent, CudaRuntime, HYBRID_ATTN_PASS_SINGLE, HostMmapBuffer, HybridKvFormat,
-    PinnedHostMmap, hybrid_decode_attn_scratch_bytes, hybrid_kv_cell_bytes, hybrid_swa_ring_cells,
+    ArenaOwnerId, BrokeredVmmArena, CoarseVmmPool, CuDevicePtr, CudaError, CudaRuntime,
+    CudaRuntimeRef, GpuBuffer, HYBRID_ATTN_PASS_SINGLE, HostMmapBuffer, HybridKvFormat,
+    OwnedCuEvent, PinnedHostMmap, VramBroker, WarmGpuSlice, WarmRamBundle,
+    hybrid_decode_attn_scratch_bytes, hybrid_kv_cell_bytes, hybrid_swa_ring_cells,
     qwen4_hc_read_scratch_bytes, qwen4_i8_quant_scratch_bytes, qwen4_stq_moe_decode_scratch_bytes,
     qwen4_stq_moe_prefill_scratch_bytes,
 };
@@ -12,11 +15,13 @@ use caldera_formats::{
     Abl4File, BasaltFile, Qwen4DFlash2Tensor, Qwen4DenseI8Tensor, Qwen4DenseIndexEntry,
     Qwen4HcFp8Tensor, parse_qwen4_dense_index,
 };
-use caldera_hal::DType;
-use caldera_io::{DIRECT_IO_ALIGN, DirectFile, DirectUringReader};
+use caldera_hal::{BrokerClientId, DType, EvictionTier, HostEvictionCallback, HostMemoryBroker};
+use caldera_io::{DIRECT_IO_ALIGN, DirectFile, DirectUringReader, SharedUringDiskFallback};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 pub const QWEN4_MAX_SLOTS: usize = 2;
@@ -25,8 +30,9 @@ pub const QWEN4_MAX_DECODE_TOKENS: usize = 16;
 pub const QWEN4_INITIAL_KV_CAP: usize = 32_768;
 pub const QWEN4_MAX_VRAM_KV_CAP: usize = 262_144;
 pub const QWEN4_MAX_ELASTIC_KV_CAP: usize = 524_288;
+const MAX_SLOT_CKPTS: usize = 6;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Qwen4LoadOptions {
     pub max_ram_bytes: Option<u64>,
     pub nvrtc_cache_dir: Option<PathBuf>,
@@ -34,6 +40,25 @@ pub struct Qwen4LoadOptions {
     pub abl4: Option<(Abl4File, f32)>,
     pub kv_dtype: DType,
     pub max_context_len: usize,
+    pub vram_broker: Option<Arc<VramBroker>>,
+    pub shared_uring: Option<Arc<SharedUringDiskFallback>>,
+    pub host_memory_broker: Option<Arc<HostMemoryBroker>>,
+}
+
+impl fmt::Debug for Qwen4LoadOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Qwen4LoadOptions")
+            .field("max_ram_bytes", &self.max_ram_bytes)
+            .field("nvrtc_cache_dir", &self.nvrtc_cache_dir)
+            .field("verify_section_checksums", &self.verify_section_checksums)
+            .field("has_abl4", &self.abl4.is_some())
+            .field("kv_dtype", &self.kv_dtype)
+            .field("max_context_len", &self.max_context_len)
+            .field("has_vram_broker", &self.vram_broker.is_some())
+            .field("has_shared_uring", &self.shared_uring.is_some())
+            .field("has_host_memory_broker", &self.host_memory_broker.is_some())
+            .finish()
+    }
 }
 
 impl Default for Qwen4LoadOptions {
@@ -45,7 +70,161 @@ impl Default for Qwen4LoadOptions {
             abl4: None,
             kv_dtype: DType::Q8_0,
             max_context_len: QWEN4_MAX_VRAM_KV_CAP,
+            vram_broker: None,
+            shared_uring: None,
+            host_memory_broker: None,
         }
+    }
+}
+
+pub enum Qwen4VmmArena {
+    Brokered(BrokeredVmmArena),
+    Coarse(CoarseVmmPool),
+}
+
+fn choose_coarse_slab_bytes(min_bytes: usize) -> usize {
+    if min_bytes < (32 << 20) {
+        2 << 20
+    } else {
+        16 << 20
+    }
+}
+
+impl Qwen4VmmArena {
+    pub fn alloc_and_map(
+        rt: &Arc<CudaRuntime>,
+        broker: Option<(&VramBroker, ArenaOwnerId)>,
+        min_bytes: usize,
+        map_all: bool,
+    ) -> Result<Self, CudaError> {
+        let mut arena = if let Some((b, owner_id)) = broker {
+            let slab = b.slab_bytes();
+            let reserved = align_up(min_bytes.max(1), slab);
+            Self::Brokered(b.create_arena(owner_id, reserved)?)
+        } else {
+            let slab = choose_coarse_slab_bytes(min_bytes);
+            let reserved = align_up(min_bytes.max(1), slab);
+            Self::Coarse(CoarseVmmPool::new_vram(rt, reserved, slab)?)
+        };
+        if map_all {
+            let mapped = arena.map_all()?;
+            if mapped > 0 {
+                rt.memset_async(arena.base_ptr(), 0, mapped, rt.copy_stream)?;
+                rt.blocking_sync_copy()?;
+            }
+        }
+        Ok(arena)
+    }
+
+    pub fn base_ptr(&self) -> CuDevicePtr {
+        match self {
+            Self::Brokered(a) => a.base_ptr(),
+            Self::Coarse(p) => p.base_ptr(),
+        }
+    }
+
+    pub fn slab_bytes(&self) -> usize {
+        match self {
+            Self::Brokered(a) => a.slab_bytes(),
+            Self::Coarse(p) => p.slab_bytes(),
+        }
+    }
+
+    pub fn slab_count(&self) -> usize {
+        match self {
+            Self::Brokered(a) => a.slab_count(),
+            Self::Coarse(p) => p.slab_count(),
+        }
+    }
+
+    pub fn reserved_bytes(&self) -> usize {
+        match self {
+            Self::Brokered(a) => a.reserved_bytes(),
+            Self::Coarse(p) => p.reserved_bytes(),
+        }
+    }
+
+    pub fn mapped_bytes(&self) -> usize {
+        match self {
+            Self::Brokered(a) => a.mapped_bytes(),
+            Self::Coarse(p) => p.mapped_bytes(),
+        }
+    }
+
+    pub fn is_slab_mapped(&self, idx: usize) -> bool {
+        match self {
+            Self::Brokered(a) => a.is_slab_mapped(idx),
+            Self::Coarse(p) => p.is_slab_mapped(idx),
+        }
+    }
+
+    pub fn map_slab(&mut self, idx: usize) -> Result<CuDevicePtr, CudaError> {
+        match self {
+            Self::Brokered(a) => a.map_slab(idx),
+            Self::Coarse(p) => p.map_slab(idx),
+        }
+    }
+
+    pub fn map_all(&mut self) -> Result<usize, CudaError> {
+        let slab_bytes = self.slab_bytes();
+        let count = self.slab_count();
+        let mut added = 0usize;
+        for idx in 0..count {
+            if !self.is_slab_mapped(idx) {
+                self.map_slab(idx)?;
+                added += slab_bytes;
+            }
+        }
+        Ok(added)
+    }
+
+    pub fn unmap_slab(&mut self, idx: usize) -> Result<(), CudaError> {
+        match self {
+            Self::Brokered(a) => a.unmap_slab(idx),
+            Self::Coarse(p) => p.unmap_and_release_slab(idx),
+        }
+    }
+
+    pub fn unmap_all(&mut self) -> Result<usize, CudaError> {
+        let slab_bytes = self.slab_bytes();
+        let count = self.slab_count();
+        let mut freed = 0usize;
+        for idx in (0..count).rev() {
+            if self.is_slab_mapped(idx) {
+                self.unmap_slab(idx)?;
+                freed += slab_bytes;
+            }
+        }
+        Ok(freed)
+    }
+
+    pub fn regrow_slabs(&mut self, target_add_bytes: usize) -> Result<usize, CudaError> {
+        match self {
+            Self::Brokered(a) => a.regrow_slabs(target_add_bytes),
+            Self::Coarse(p) => p.regrow_slabs(target_add_bytes),
+        }
+    }
+
+    pub fn shrink_slabs_excluding(
+        &mut self,
+        target_release_bytes: usize,
+        is_pinned: impl Fn(usize) -> bool,
+    ) -> Result<usize, CudaError> {
+        match self {
+            Self::Brokered(a) => a.shrink_slabs_excluding(target_release_bytes, is_pinned),
+            Self::Coarse(p) => p.shrink_slabs_excluding(target_release_bytes, is_pinned),
+        }
+    }
+}
+
+struct BrokerOwnerGuard {
+    broker: Arc<VramBroker>,
+    owner_id: ArenaOwnerId,
+}
+
+impl Drop for BrokerOwnerGuard {
+    fn drop(&mut self) {
+        self.broker.unregister_owner(self.owner_id);
     }
 }
 
@@ -161,27 +340,31 @@ pub struct Qwen4DFlash2Weights {
     pub layers: Vec<Qwen4DFlash2LayerWeights>,
 }
 
-pub struct Qwen4QsaSlotKv<'a> {
+pub struct Qwen4QsaSlotKv {
     pub k_vram: CuDevicePtr,
     pub v_vram: CuDevicePtr,
     pub idx_pooled_vram: CuDevicePtr,
     pub idx_pooled_bytes: usize,
     pub vram_cap_cells: usize,
-    pub host_k: Option<PinnedHostMmap<'a>>,
-    pub host_v: Option<PinnedHostMmap<'a>>,
+    pub host_k: Option<PinnedHostMmap>,
+    pub host_v: Option<PinnedHostMmap>,
     pub host_cap_cells: usize,
     pub kv_cell_bytes: usize,
 }
 
-pub struct Qwen4SeqSlot<'a> {
+pub struct Qwen4SeqSlot {
     pub seq_len: usize,
     pub rope_delta: i32,
+    mrope_pos3_buf: GpuBuffer,
     pub mrope_pos3_dev: CuDevicePtr,
     pub mrope_cap_cells: usize,
     pub mrope_filled_cells: usize,
     pub host_prev_tokens: [i32; 2],
+    _r_streams_buf: GpuBuffer,
     pub r_streams: CuDevicePtr,
+    _recurrent_buf: GpuBuffer,
     pub recurrent_blob: CuDevicePtr,
+    _recurrent_snap_buf: GpuBuffer,
     pub recurrent_snap_blob: CuDevicePtr,
     pub recurrent_bytes: usize,
     pub ple_prev: CuDevicePtr,
@@ -189,7 +372,11 @@ pub struct Qwen4SeqSlot<'a> {
     pub gdn_conv_hist: Vec<CuDevicePtr>,
     pub gdn_s_state: Vec<CuDevicePtr>,
     pub qsa_idx_tail: Vec<CuDevicePtr>,
-    pub qsa_kv: Vec<Qwen4QsaSlotKv<'a>>,
+    pub kv_vmm: Option<Qwen4VmmArena>,
+    idx_pooled_host_mode_bufs: Vec<GpuBuffer>,
+    pub qsa_idx_pooled_needs_zero: bool,
+    pub qsa_kv: Vec<Qwen4QsaSlotKv>,
+    pub dflash2_ring_buf: GpuBuffer,
     pub dflash2_ring_blob: CuDevicePtr,
     pub dflash2_ring_cap: u32,
     pub dflash2_k_rings: Vec<CuDevicePtr>,
@@ -197,48 +384,64 @@ pub struct Qwen4SeqSlot<'a> {
     pub dflash2_min_pos: usize,
     pub qsa_graph_cap_cells: usize,
     pub graph_generation: u64,
+    pub ckpts: Vec<(usize, Arc<ParkedRunningStateBlob>)>,
 }
 
-impl Qwen4SeqSlot<'_> {
-    fn free_vram(&mut self, rt: &CudaRuntime) {
-        for qkv in &mut self.qsa_kv {
-            if qkv.k_vram != 0 {
-                let _ = rt.free_bytes(qkv.k_vram);
-                qkv.k_vram = 0;
+impl Qwen4SeqSlot {
+    pub fn record_ckpt(&mut self, blob: ParkedRunningStateBlob) {
+        let pos = blob.token_count;
+        self.ckpts.retain(|(p, _)| *p != pos);
+        self.ckpts.push((pos, Arc::new(blob)));
+        if self.ckpts.len() > MAX_SLOT_CKPTS {
+            let excess = self.ckpts.len() - MAX_SLOT_CKPTS;
+            self.ckpts.drain(..excess);
+        }
+    }
+
+    pub fn truncate_ckpts_above(&mut self, max_len: usize) {
+        self.ckpts.retain(|(p, _)| *p <= max_len);
+    }
+
+    pub fn find_ckpt(&self, target_len: usize) -> Option<Arc<ParkedRunningStateBlob>> {
+        self.ckpts
+            .iter()
+            .rev()
+            .find(|(p, _)| *p == target_len)
+            .map(|(_, b)| Arc::clone(b))
+    }
+
+    pub fn vram_used_bytes(&self) -> usize {
+        let kv_vram = self.kv_vmm.as_ref().map_or(0, Qwen4VmmArena::mapped_bytes);
+        let idx_host_vram: usize = self
+            .idx_pooled_host_mode_bufs
+            .iter()
+            .map(GpuBuffer::len)
+            .sum();
+        self._r_streams_buf.len()
+            + self.mrope_pos3_buf.len()
+            + self._recurrent_buf.len()
+            + self._recurrent_snap_buf.len()
+            + self.dflash2_ring_buf.len()
+            + kv_vram
+            + idx_host_vram
+    }
+
+    pub fn host_pinned_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for qkv in &self.qsa_kv {
+            if let Some(ref hk) = qkv.host_k {
+                total += hk.len();
             }
-            if qkv.v_vram != 0 {
-                let _ = rt.free_bytes(qkv.v_vram);
-                qkv.v_vram = 0;
-            }
-            if qkv.idx_pooled_vram != 0 {
-                let _ = rt.free_bytes(qkv.idx_pooled_vram);
-                qkv.idx_pooled_vram = 0;
+            if let Some(ref hv) = qkv.host_v {
+                total += hv.len();
             }
         }
-        if self.dflash2_ring_blob != 0 {
-            let _ = rt.free_bytes(self.dflash2_ring_blob);
-            self.dflash2_ring_blob = 0;
-        }
-        if self.mrope_pos3_dev != 0 {
-            let _ = rt.free_bytes(self.mrope_pos3_dev);
-            self.mrope_pos3_dev = 0;
-        }
-        if self.recurrent_blob != 0 {
-            let _ = rt.free_bytes(self.recurrent_blob);
-            self.recurrent_blob = 0;
-        }
-        if self.recurrent_snap_blob != 0 {
-            let _ = rt.free_bytes(self.recurrent_snap_blob);
-            self.recurrent_snap_blob = 0;
-        }
-        if self.r_streams != 0 {
-            let _ = rt.free_bytes(self.r_streams);
-            self.r_streams = 0;
-        }
+        total
     }
 }
 
-pub struct Qwen4Scratch<'a> {
+pub struct Qwen4Scratch {
+    _slab_buf: GpuBuffer,
     pub base: CuDevicePtr,
     pub total_bytes: usize,
     pub r_streams_chunk: CuDevicePtr,
@@ -289,25 +492,44 @@ pub struct Qwen4Scratch<'a> {
     pub gdn_stash_gate: Vec<CuDevicePtr>,
     pub gdn_stash_beta: Vec<CuDevicePtr>,
     pub qsa_stash_in: Vec<CuDevicePtr>,
-    pub pinned_host_buf: PinnedHostMmap<'a>,
+    pub pinned_host_buf: PinnedHostMmap,
     pub pinned_host_io: CuDevicePtr,
-    pub pinned_host_ptr: *mut u8,
     pub pinned_host_bytes: usize,
-    pub pinned_logits_buf: PinnedHostMmap<'a>,
+    pub pinned_logits_buf: PinnedHostMmap,
 }
 
-unsafe impl Send for Qwen4Scratch<'_> {}
-unsafe impl Sync for Qwen4Scratch<'_> {}
+#[derive(Clone)]
+struct VramCopySpan {
+    part: u8,
+    file_offset: u64,
+    dst_ptr: CuDevicePtr,
+    len: usize,
+}
 
-pub struct Qwen4LoadedStorage<'a> {
-    pub rt: &'a CudaRuntime,
+struct Qwen4WeightReloadPlan {
+    part_paths: Vec<PathBuf>,
+    vram_spans: Vec<VramCopySpan>,
+    inline_uploads: Vec<(CuDevicePtr, Vec<u8>)>,
+}
+
+pub struct Qwen4LoadedStorage {
+    pub rt: Arc<CudaRuntime>,
+    pub weights_vmm: Qwen4VmmArena,
     pub weights_vram: CuDevicePtr,
     pub weights_vram_bytes: usize,
     pub experts_vram: CuDevicePtr,
     pub experts_vram_bytes: usize,
-    pub token_embd_host: PinnedHostMmap<'a>,
-    pub ple_table_host: Option<PinnedHostMmap<'a>>,
-    pub dflash2_codebooks_host: Option<PinnedHostMmap<'a>>,
+    pub warm_ram_bundle: Arc<WarmRamBundle>,
+    pub warm_ram_demoted: bool,
+    pub vram_broker: Option<Arc<VramBroker>>,
+    pub vram_owner_id: Option<ArenaOwnerId>,
+    pub shared_uring: Option<Arc<SharedUringDiskFallback>>,
+    pub host_memory_broker: Option<Arc<HostMemoryBroker>>,
+    pub host_broker_client_id: Option<BrokerClientId>,
+    reload_plan: Qwen4WeightReloadPlan,
+    pub token_embd_host: PinnedHostMmap,
+    pub ple_table_host: Option<PinnedHostMmap>,
+    pub dflash2_codebooks_host: Option<PinnedHostMmap>,
     pub adapters: RuntimeAdapterSlots,
     pub adapter_hash: [u8; 32],
     pub token_embd_dev: CuDevicePtr,
@@ -315,9 +537,10 @@ pub struct Qwen4LoadedStorage<'a> {
     pub head_i8: Qwen4I8MatPtr,
     pub layers: Vec<Qwen4LayerWeights>,
     pub dflash2: Option<Qwen4DFlash2Weights>,
-    pub slots: [Qwen4SeqSlot<'a>; QWEN4_MAX_SLOTS],
-    pub scratch: Qwen4Scratch<'a>,
+    pub slots: [Qwen4SeqSlot; QWEN4_MAX_SLOTS],
+    pub scratch: Qwen4Scratch,
     pub profile: Qwen4PhaseProfile,
+    _broker_owner_guard: Option<BrokerOwnerGuard>,
 }
 
 fn stream_file_span_to_host_mmap(
@@ -337,21 +560,15 @@ fn stream_file_span_to_host_mmap(
     let actual_total = read_total.min(max_avail);
 
     if lead == 0 {
-        let mut buf = HostMmapBuffer::alloc(read_total.max(DIRECT_IO_ALIGN), remaining_needed)?;
+        let mut buf = HostMmapBuffer::alloc(read_total.max(DIRECT_IO_ALIGN), remaining_needed)
+            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
         let chunk_step = 64 << 20;
         let mut done = 0usize;
         while done < actual_total {
             let take = (actual_total - done).min(chunk_step);
-            let got = unsafe {
-                ring.read_fd_direct_into_raw(
-                    file,
-                    aligned_off + done as u64,
-                    buf.as_mut_ptr().add(done),
-                    buf.len() - done,
-                    take,
-                )
-            }
-            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+            let got = ring
+                .read_into_mmap(file, aligned_off + done as u64, &mut buf, done, take)
+                .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
             if got != take {
                 return Err(ModelError::InvalidConfig(format!(
                     "short direct read into host mmap: got {got} expected {take}"
@@ -362,9 +579,11 @@ fn stream_file_span_to_host_mmap(
         return Ok(buf);
     }
 
-    let mut dst = HostMmapBuffer::alloc(byte_len.max(DIRECT_IO_ALIGN), remaining_needed)?;
+    let mut dst = HostMmapBuffer::alloc(byte_len.max(DIRECT_IO_ALIGN), remaining_needed)
+        .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
     let stage_cap = (32 << 20).max(DIRECT_IO_ALIGN * 2);
-    let mut stage = HostMmapBuffer::alloc(stage_cap, stage_cap)?;
+    let mut stage = HostMmapBuffer::alloc(stage_cap, stage_cap)
+        .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
     let mut copied = 0usize;
     let mut cur_file = file_offset;
     while copied < byte_len {
@@ -374,37 +593,24 @@ fn stream_file_span_to_host_mmap(
         let take_payload = (byte_len - copied).min(max_payload);
         let win_len = align_up(cur_lead + take_payload, DIRECT_IO_ALIGN)
             .min(file_len.saturating_sub(win_off as usize));
-        let got = unsafe {
-            ring.read_fd_direct_into_raw(file, win_off, stage.as_mut_ptr(), stage.len(), win_len)
-        }
-        .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+        let got = ring
+            .read_into_mmap(file, win_off, &mut stage, 0, win_len)
+            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
         if got < cur_lead + take_payload {
             return Err(ModelError::InvalidConfig(
                 "short direct window read into host mmap".into(),
             ));
         }
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                stage.as_ptr().add(cur_lead),
-                dst.as_mut_ptr().add(copied),
-                take_payload,
-            );
-        }
+        dst.copy_from_slice_at(copied, &stage.as_slice()[cur_lead..cur_lead + take_payload])
+            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
         copied += take_payload;
         cur_file += take_payload as u64;
     }
     Ok(dst)
 }
 
-struct VramCopySpan {
-    part: u8,
-    file_offset: u64,
-    dst_ptr: CuDevicePtr,
-    len: usize,
-}
-
 fn stream_spans_to_vram(
-    rt: &CudaRuntime,
+    rt: &Arc<CudaRuntime>,
     ring: &mut DirectUringReader,
     part_files: &HashMap<u8, DirectFile>,
     mut spans: Vec<VramCopySpan>,
@@ -483,33 +689,17 @@ fn stream_spans_to_vram(
         PinnedHostMmap::alloc_and_register(rt, stage_bytes, 2 * stage_bytes)?,
         PinnedHostMmap::alloc_and_register(rt, stage_bytes, stage_bytes)?,
     ];
-    struct CopyEventGuard<'a> {
-        rt: &'a CudaRuntime,
-        evs: [Option<CuEvent>; 2],
-    }
-    impl Drop for CopyEventGuard<'_> {
-        fn drop(&mut self) {
-            for ev in self.evs.iter_mut() {
-                if let Some(e) = ev.take() {
-                    let _ = self.rt.destroy_event(e);
-                }
-            }
-        }
-    }
-    let mut ev_guard = CopyEventGuard {
-        rt,
-        evs: [None, None],
-    };
-    ev_guard.evs[0] = Some(rt.create_blocking_event()?);
-    ev_guard.evs[1] = Some(rt.create_blocking_event()?);
-    let evs = [ev_guard.evs[0].unwrap(), ev_guard.evs[1].unwrap()];
+    let evs = [
+        OwnedCuEvent::new_blocking(rt)?,
+        OwnedCuEvent::new_blocking(rt)?,
+    ];
     let mut busy = [false, false];
 
     let res = (|| -> Result<(), ModelError> {
         let mut slot = 0usize;
         for w in &wins {
             if busy[slot] {
-                rt.synchronize_event(evs[slot])?;
+                evs[slot].synchronize()?;
                 busy[slot] = false;
             }
             let df = &part_files[&w.part];
@@ -518,35 +708,29 @@ fn stream_spans_to_vram(
                 .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
             let read_len = align_up((w.raw_end - w.win_off) as usize, DIRECT_IO_ALIGN)
                 .min((file_len - w.win_off) as usize);
-            let got = unsafe {
-                ring.read_fd_direct_into_raw(
-                    df,
-                    w.win_off,
-                    stage_bufs[slot].as_mut_ptr(),
-                    stage_bufs[slot].len(),
-                    read_len,
-                )
-            }
-            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+            let got = stage_bufs[slot].read_from_uring(ring, df, w.win_off, 0, read_len)?;
             if got < (w.raw_end - w.win_off) as usize {
                 return Err(ModelError::InvalidConfig(
                     "short direct read streaming weights to VRAM".into(),
                 ));
             }
-            let host_base = stage_bufs[slot].as_ptr();
             for s in &w.subs {
                 let rel = (s.file_offset - w.win_off) as usize;
-                unsafe {
-                    rt.copy_htod_raw_async(s.dst_ptr, host_base.add(rel), s.len, rt.copy_stream)?;
-                }
+                rt.copy_htod_pinned_async(
+                    s.dst_ptr,
+                    &stage_bufs[slot],
+                    rel,
+                    s.len,
+                    rt.copy_stream,
+                )?;
             }
-            rt.record_event(evs[slot], rt.copy_stream)?;
+            evs[slot].record(rt.copy_stream)?;
             busy[slot] = true;
             slot ^= 1;
         }
         for i in 0..2 {
             if busy[i] {
-                rt.synchronize_event(evs[i])?;
+                evs[i].synchronize()?;
             }
         }
         Ok(())
@@ -555,7 +739,6 @@ fn stream_spans_to_vram(
     if res.is_err() {
         let _ = rt.blocking_sync_copy();
     }
-    drop(ev_guard);
     res?;
     Ok(total_bytes as u64)
 }
@@ -587,53 +770,14 @@ pub(crate) fn validate_qwen4_abl4(
     Ok(())
 }
 
-struct VramPtrVecGuard<'a> {
-    rt: &'a CudaRuntime,
-    ptrs: Vec<CuDevicePtr>,
-    armed: bool,
-}
-
-impl<'a> VramPtrVecGuard<'a> {
-    fn new(rt: &'a CudaRuntime) -> Self {
-        Self {
-            rt,
-            ptrs: Vec::new(),
-            armed: true,
-        }
-    }
-
-    fn push(&mut self, ptr: CuDevicePtr) {
-        if ptr != 0 {
-            self.ptrs.push(ptr);
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for VramPtrVecGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed && !self.ptrs.is_empty() {
-            let _ = self.rt.blocking_sync_compute();
-            let _ = self.rt.blocking_sync_copy();
-            for &ptr in self.ptrs.iter().rev() {
-                if ptr != 0 {
-                    let _ = self.rt.free_bytes(ptr);
-                }
-            }
-        }
-    }
-}
-
 #[allow(clippy::type_complexity)]
-pub fn load_qwen4_storage<'a>(
-    rt: &'a CudaRuntime,
+pub fn load_qwen4_storage(
+    rt: impl CudaRuntimeRef,
     basalt: &BasaltFile,
     cfg: &Qwen4Config,
     opts: &Qwen4LoadOptions,
-) -> Result<Qwen4LoadedStorage<'a>, ModelError> {
+) -> Result<Qwen4LoadedStorage, ModelError> {
+    let rt = rt.into_runtime_arc();
     rt.bind_current_thread()?;
     let t0 = Instant::now();
 
@@ -678,7 +822,7 @@ pub fn load_qwen4_storage<'a>(
         emb_len,
     )?;
     total_disk_bytes += emb_len as u64;
-    let token_embd_host = PinnedHostMmap::register_existing_mapped(rt, emb_host_buf)?;
+    let token_embd_host = PinnedHostMmap::register_existing_mapped(&rt, emb_host_buf)?;
     let token_embd_dev = token_embd_host
         .dev_ptr()
         .ok_or_else(|| ModelError::InvalidConfig("token_embd device map failed".into()))?;
@@ -695,7 +839,7 @@ pub fn load_qwen4_storage<'a>(
                 0,
             )?;
             total_disk_bytes += ple_len as u64;
-            Some(PinnedHostMmap::register_existing_mapped(rt, ple_buf)?)
+            Some(PinnedHostMmap::register_existing_mapped(&rt, ple_buf)?)
         } else {
             None
         };
@@ -720,7 +864,8 @@ pub fn load_qwen4_storage<'a>(
         let succ_len = succ_t.bytes as usize;
         let pred_off_aligned = align_up(pred_len, TENSOR_ALIGN);
         let cb_total = pred_off_aligned + succ_len;
-        let mut cb_buf = HostMmapBuffer::alloc(cb_total.max(DIRECT_IO_ALIGN), 0)?;
+        let mut cb_buf = HostMmapBuffer::alloc(cb_total.max(DIRECT_IO_ALIGN), 0)
+            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
         let p_tmp = stream_file_span_to_host_mmap(
             &mut ring,
             &part_files[&df_sec.part],
@@ -735,16 +880,14 @@ pub fn load_qwen4_storage<'a>(
             succ_len,
             0,
         )?;
-        unsafe {
-            std::ptr::copy_nonoverlapping(p_tmp.as_ptr(), cb_buf.as_mut_ptr(), pred_len);
-            std::ptr::copy_nonoverlapping(
-                s_tmp.as_ptr(),
-                cb_buf.as_mut_ptr().add(pred_off_aligned),
-                succ_len,
-            );
-        }
+        cb_buf
+            .copy_from_slice_at(0, &p_tmp.as_slice()[..pred_len])
+            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+        cb_buf
+            .copy_from_slice_at(pred_off_aligned, &s_tmp.as_slice()[..succ_len])
+            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
         total_disk_bytes += (pred_len + succ_len) as u64;
-        let pinned = PinnedHostMmap::register_existing_mapped(rt, cb_buf)?;
+        let pinned = PinnedHostMmap::register_existing_mapped(&rt, cb_buf)?;
         let base_dev = pinned
             .dev_ptr()
             .ok_or_else(|| ModelError::InvalidConfig("dflash2 codebook dev map failed".into()))?;
@@ -1436,15 +1579,28 @@ pub fn load_qwen4_storage<'a>(
         validate_qwen4_abl4(cfg, Some(abl))?;
     }
 
-    let mut vram_guard = VramPtrVecGuard::new(rt);
-    let weights_vram_bytes = align_up(w_cursor, 4096);
-    let weights_vram = rt.alloc_bytes(weights_vram_bytes)?;
-    vram_guard.push(weights_vram);
+    let vram_broker = opts.vram_broker.clone();
+    let vram_owner_id = vram_broker
+        .as_ref()
+        .map(|b| b.register_owner(&cfg.model_name));
+    let broker_owner_guard =
+        vram_broker
+            .as_ref()
+            .zip(vram_owner_id)
+            .map(|(b, id)| BrokerOwnerGuard {
+                broker: Arc::clone(b),
+                owner_id: id,
+            });
+    let broker_ref = vram_broker.as_deref().zip(vram_owner_id);
 
+    let weights_vram_bytes = align_up(w_cursor, 4096);
     let experts_vram_bytes = usize::try_from(exp_sec.bytes)
         .map_err(|_| ModelError::InvalidConfig("experts section overflow".into()))?;
-    let experts_vram = rt.alloc_bytes(experts_vram_bytes)?;
-    vram_guard.push(experts_vram);
+    let experts_rel_off = align_up(weights_vram_bytes, 4096);
+    let combined_weights_bytes = experts_rel_off + experts_vram_bytes;
+    let weights_vmm = Qwen4VmmArena::alloc_and_map(&rt, broker_ref, combined_weights_bytes, true)?;
+    let weights_vram = weights_vmm.base_ptr();
+    let experts_vram = weights_vram + experts_rel_off as u64;
 
     let mut all_vram_spans: Vec<VramCopySpan> = w_spans
         .into_iter()
@@ -1462,7 +1618,9 @@ pub fn load_qwen4_storage<'a>(
         len: experts_vram_bytes,
     });
 
-    total_disk_bytes += stream_spans_to_vram(rt, &mut ring, &part_files, all_vram_spans)?;
+    let reload_spans = all_vram_spans.clone();
+    total_disk_bytes += stream_spans_to_vram(&rt, &mut ring, &part_files, all_vram_spans)?;
+    let mut inline_uploads: Vec<(CuDevicePtr, Vec<u8>)> = Vec::new();
     if let Some((m_off, hv_off, ho_off)) = ple_consts_offs {
         let mut mb = Vec::with_capacity(24);
         for &m in &cfg.ple_multipliers {
@@ -1479,18 +1637,22 @@ pub fn load_qwen4_storage<'a>(
         rt.copy_htod_async(weights_vram + m_off as u64, &mb, rt.compute_stream)?;
         rt.copy_htod_async(weights_vram + hv_off as u64, &hvb, rt.compute_stream)?;
         rt.copy_htod_async(weights_vram + ho_off as u64, &hob, rt.compute_stream)?;
+        inline_uploads.push((weights_vram + m_off as u64, mb));
+        inline_uploads.push((weights_vram + hv_off as u64, hvb));
+        inline_uploads.push((weights_vram + ho_off as u64, hob));
     }
     if let Some((_, df_part, ref widen_jobs)) = df_plan {
         let df_file = &part_files[&df_part];
         for &(f_off, src_len, dst_rel) in widen_jobs {
             let raw_buf = stream_file_span_to_host_mmap(&mut ring, df_file, f_off, src_len, 0)?;
-            let raw = unsafe { std::slice::from_raw_parts(raw_buf.as_ptr(), src_len) };
+            let raw = &raw_buf.as_slice()[..src_len];
             let mut f32_bytes = Vec::with_capacity(src_len * 2);
             for c in raw.as_chunks::<2>().0 {
                 let v = caldera_cpu::bf16_to_f32(u16::from_le_bytes(*c));
                 f32_bytes.extend_from_slice(&v.to_le_bytes());
             }
             rt.copy_htod_async(weights_vram + dst_rel as u64, &f32_bytes, rt.compute_stream)?;
+            inline_uploads.push((weights_vram + dst_rel as u64, f32_bytes));
             total_disk_bytes += src_len as u64;
         }
     }
@@ -1616,57 +1778,51 @@ pub fn load_qwen4_storage<'a>(
             .collect(),
     });
 
-    let mut adapters = RuntimeAdapterSlots::alloc_abl4_only(rt, 1 << 20)?;
-    let tail_res = (|| -> Result<([u8; 32], [Qwen4SeqSlot<'a>; QWEN4_MAX_SLOTS], Qwen4Scratch<'a>, usize), ModelError> {
-        let adapter_hash = if let Some((ref abl, sc)) = opts.abl4 {
-            adapters.swap_abl4(rt, cfg.hidden_size, Some(abl), sc)?;
-            compute_adapter_identity_hash(Some(abl), sc, None, 1.0).0
-        } else {
-            adapters.swap_abl4(rt, cfg.hidden_size, None, 1.0)?;
-            compute_adapter_identity_hash(None, 1.0, None, 1.0).0
-        };
-
-        let mut seq_states_bytes = 0usize;
-        let init_kv_cap = cfg
-            .context_length
-            .min(opts.max_context_len)
-            .clamp(256, QWEN4_INITIAL_KV_CAP);
-        let mut slot0 = alloc_seq_slot(rt, cfg, init_kv_cap, &mut seq_states_bytes)?;
-        let mut slot1 = match alloc_seq_slot(rt, cfg, init_kv_cap, &mut seq_states_bytes) {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = rt.blocking_sync_compute();
-                slot0.free_vram(rt);
-                return Err(e);
-            }
-        };
-        let scratch = match alloc_qwen4_scratch(rt, cfg) {
-            Ok(sc) => sc,
-            Err(e) => {
-                let _ = rt.blocking_sync_compute();
-                slot1.free_vram(rt);
-                slot0.free_vram(rt);
-                return Err(e);
-            }
-        };
-        if let Err(e) = rt.blocking_sync_compute() {
-            let _ = rt.free_bytes(scratch.base);
-            slot1.free_vram(rt);
-            slot0.free_vram(rt);
-            return Err(ModelError::Cuda(e));
-        }
-        Ok((adapter_hash, [slot0, slot1], scratch, seq_states_bytes))
-    })();
-    let (adapter_hash, slots, scratch, seq_states_bytes) = match tail_res {
-        Ok(t) => t,
-        Err(e) => {
-            let _ = rt.blocking_sync_compute();
-            adapters.free(rt);
-            return Err(e);
-        }
+    let mut adapters = RuntimeAdapterSlots::alloc_abl4_only(&rt, 1 << 20)?;
+    let adapter_hash = if let Some((ref abl, sc)) = opts.abl4 {
+        adapters.swap_abl4(&rt, cfg.hidden_size, Some(abl), sc)?;
+        compute_adapter_identity_hash(Some(abl), sc, None, 1.0).0
+    } else {
+        adapters.swap_abl4(&rt, cfg.hidden_size, None, 1.0)?;
+        compute_adapter_identity_hash(None, 1.0, None, 1.0).0
     };
+
+    let mut seq_states_bytes = 0usize;
+    let init_kv_cap = cfg
+        .context_length
+        .min(opts.max_context_len)
+        .clamp(256, QWEN4_INITIAL_KV_CAP);
+    let slot0 = alloc_seq_slot(
+        &rt,
+        broker_ref,
+        cfg,
+        init_kv_cap,
+        true,
+        &mut seq_states_bytes,
+    )?;
+    let slot1 = alloc_seq_slot(
+        &rt,
+        broker_ref,
+        cfg,
+        init_kv_cap,
+        false,
+        &mut seq_states_bytes,
+    )?;
+    let scratch = alloc_qwen4_scratch(&rt, cfg)?;
+    rt.blocking_sync_compute()?;
+    let slots = [slot0, slot1];
     host_pinned_bytes += scratch.pinned_host_bytes + scratch.pinned_logits_buf.len();
-    vram_guard.disarm();
+
+    let warm_ram_bundle = WarmRamBundle::new_immutable(&rt);
+    let host_memory_broker = opts.host_memory_broker.clone();
+    let host_broker_client_id = host_memory_broker.as_ref().map(|hb| {
+        let cb: Arc<dyn HostEvictionCallback> = warm_ram_bundle.clone();
+        hb.register_client(
+            EvictionTier::WarmRamStandby,
+            &format!("qwen4_warm_ram:{}", cfg.model_name),
+            cb,
+        )
+    });
 
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let load_gb_s = if load_ms > 0.0 {
@@ -1687,10 +1843,23 @@ pub fn load_qwen4_storage<'a>(
 
     Ok(Qwen4LoadedStorage {
         rt,
+        weights_vmm,
         weights_vram,
         weights_vram_bytes,
         experts_vram,
         experts_vram_bytes,
+        warm_ram_bundle,
+        warm_ram_demoted: false,
+        vram_broker,
+        vram_owner_id,
+        shared_uring: opts.shared_uring.clone(),
+        host_memory_broker,
+        host_broker_client_id,
+        reload_plan: Qwen4WeightReloadPlan {
+            part_paths: basalt.part_paths.clone(),
+            vram_spans: reload_spans,
+            inline_uploads,
+        },
         token_embd_host,
         ple_table_host,
         dflash2_codebooks_host,
@@ -1704,27 +1873,52 @@ pub fn load_qwen4_storage<'a>(
         slots,
         scratch,
         profile,
+        _broker_owner_guard: broker_owner_guard,
     })
 }
 
-fn alloc_seq_slot<'a>(
-    rt: &'a CudaRuntime,
+type QsaKvLayoutTuple = (usize, usize, usize, Vec<(usize, usize, usize)>, usize);
+
+fn build_qsa_kv_layout(cfg: &Qwen4Config, cap_cells: usize) -> QsaKvLayoutTuple {
+    let n_qsa = cfg.num_qsa_layers();
+    let kv_cell_bytes = hybrid_kv_cell_bytes(
+        HybridKvFormat::Int8,
+        cfg.qsa_kv_heads as u32,
+        cfg.qsa_head_dim as u32,
+    );
+    let kv_b = align_up(cap_cells * kv_cell_bytes, 4096);
+    let pooled_b = align_up((cap_cells.div_ceil(4) + 2) * cfg.qsa_idx_dim * 4, 4096);
+    let mut cur = 0usize;
+    let mut offs = Vec::with_capacity(n_qsa);
+    for _ in 0..n_qsa {
+        let k_off = align_up(cur, 4096);
+        cur = k_off + kv_b;
+        let v_off = align_up(cur, 4096);
+        cur = v_off + kv_b;
+        let p_off = align_up(cur, 4096);
+        cur = p_off + pooled_b;
+        offs.push((k_off, v_off, p_off));
+    }
+    (kv_cell_bytes, kv_b, pooled_b, offs, cur)
+}
+
+fn alloc_seq_slot(
+    rt: &Arc<CudaRuntime>,
+    broker: Option<(&VramBroker, ArenaOwnerId)>,
     cfg: &Qwen4Config,
     init_kv_cap: usize,
+    require_mapped: bool,
     total_bytes_acc: &mut usize,
-) -> Result<Qwen4SeqSlot<'a>, ModelError> {
-    let mut guard = VramPtrVecGuard::new(rt);
+) -> Result<Qwen4SeqSlot, ModelError> {
     let hc_dim = cfg.hc_dim();
     let r_bytes = align_up(QWEN4_MAX_DECODE_TOKENS * hc_dim * 4, TENSOR_ALIGN);
-    let r_streams = rt.alloc_bytes(r_bytes)?;
-    guard.push(r_streams);
-    rt.memset_async(r_streams, 0, r_bytes, rt.compute_stream)?;
+    let r_streams_buf = GpuBuffer::alloc_zeroed(rt, r_bytes, rt.compute_stream)?;
+    let r_streams = r_streams_buf.dev_ptr();
 
     let mrope_cap_cells = init_kv_cap.clamp(256, 4096);
     let mrope_bytes = align_up(16 + mrope_cap_cells * 3 * 4, TENSOR_ALIGN);
-    let mrope_pos3_dev = rt.alloc_bytes(mrope_bytes)?;
-    guard.push(mrope_pos3_dev);
-    rt.memset_async(mrope_pos3_dev, 0, mrope_bytes, rt.compute_stream)?;
+    let mrope_pos3_buf = GpuBuffer::alloc_zeroed(rt, mrope_bytes, rt.compute_stream)?;
+    let mrope_pos3_dev = mrope_pos3_buf.dev_ptr();
 
     let mut rec_cur = 0usize;
     let ple_prev_off = rec_cur;
@@ -1758,12 +1952,10 @@ fn alloc_seq_slot<'a>(
         }
     }
     let recurrent_bytes = align_up(rec_cur, 4096);
-    let recurrent_blob = rt.alloc_bytes(recurrent_bytes)?;
-    guard.push(recurrent_blob);
-    let recurrent_snap_blob = rt.alloc_bytes(recurrent_bytes)?;
-    guard.push(recurrent_snap_blob);
-    rt.memset_async(recurrent_blob, 0, recurrent_bytes, rt.compute_stream)?;
-    rt.memset_async(recurrent_snap_blob, 0, recurrent_bytes, rt.compute_stream)?;
+    let recurrent_buf = GpuBuffer::alloc_zeroed(rt, recurrent_bytes, rt.compute_stream)?;
+    let recurrent_blob = recurrent_buf.dev_ptr();
+    let recurrent_snap_buf = GpuBuffer::alloc_zeroed(rt, recurrent_bytes, rt.compute_stream)?;
+    let recurrent_snap_blob = recurrent_snap_buf.dev_ptr();
     let neg1 = [-1i32, -1i32];
     let neg1_bytes = [
         neg1[0].to_le_bytes()[0],
@@ -1782,37 +1974,50 @@ fn alloc_seq_slot<'a>(
     )?;
     let mut slot_bytes = r_bytes + mrope_bytes + 2 * recurrent_bytes;
 
-    let kv_cell_bytes = hybrid_kv_cell_bytes(
-        HybridKvFormat::Int8,
-        cfg.qsa_kv_heads as u32,
-        cfg.qsa_head_dim as u32,
-    );
-    let mut qsa_kv = Vec::with_capacity(cfg.num_qsa_layers());
-    for _ in 0..cfg.num_qsa_layers() {
-        let kv_b = align_up(init_kv_cap * kv_cell_bytes, 4096);
-        let pooled_b = align_up((init_kv_cap.div_ceil(4) + 2) * cfg.qsa_idx_dim * 4, 4096);
-        let k_vram = rt.alloc_bytes(kv_b)?;
-        guard.push(k_vram);
-        let v_vram = rt.alloc_bytes(kv_b)?;
-        guard.push(v_vram);
-        let idx_pooled_vram = rt.alloc_bytes(pooled_b)?;
-        guard.push(idx_pooled_vram);
-        rt.memset_async(idx_pooled_vram, 0, pooled_b, rt.compute_stream)?;
-        slot_bytes += 2 * kv_b + pooled_b;
-        qsa_kv.push(Qwen4QsaSlotKv {
-            k_vram,
-            v_vram,
-            idx_pooled_vram,
-            idx_pooled_bytes: pooled_b,
-            vram_cap_cells: init_kv_cap,
-            host_k: None,
-            host_v: None,
-            host_cap_cells: 0,
-            kv_cell_bytes,
-        });
-    }
+    let n_qsa = cfg.num_qsa_layers();
+    let mut qsa_kv = Vec::with_capacity(n_qsa);
+    let mut qsa_idx_pooled_needs_zero = false;
+    let kv_vmm = if n_qsa > 0 {
+        let (kv_cell_bytes, _kv_b, pooled_b, offs, total_kv_bytes) =
+            build_qsa_kv_layout(cfg, init_kv_cap);
+        let kv_broker = broker.filter(|(b, _)| total_kv_bytes >= b.slab_bytes() / 4);
+        let (vmm, mapped) =
+            match Qwen4VmmArena::alloc_and_map(rt, kv_broker, total_kv_bytes, require_mapped) {
+                Ok(v) => (v, require_mapped),
+                Err(CudaError::OutOfArena) if !require_mapped => {
+                    let v = Qwen4VmmArena::alloc_and_map(rt, kv_broker, total_kv_bytes, false)?;
+                    (v, false)
+                }
+                Err(e) => return Err(ModelError::Cuda(e)),
+            };
+        let base = vmm.base_ptr();
+        for (k_off, v_off, p_off) in offs {
+            let idx_ptr = base + p_off as u64;
+            if mapped {
+                rt.memset_async(idx_ptr, 0, pooled_b, rt.compute_stream)?;
+            }
+            qsa_kv.push(Qwen4QsaSlotKv {
+                k_vram: base + k_off as u64,
+                v_vram: base + v_off as u64,
+                idx_pooled_vram: idx_ptr,
+                idx_pooled_bytes: pooled_b,
+                vram_cap_cells: init_kv_cap,
+                host_k: None,
+                host_v: None,
+                host_cap_cells: 0,
+                kv_cell_bytes,
+            });
+        }
+        if !mapped {
+            qsa_idx_pooled_needs_zero = true;
+        }
+        slot_bytes += vmm.mapped_bytes();
+        Some(vmm)
+    } else {
+        None
+    };
 
-    let (dflash2_ring_blob, dflash2_ring_cap, dflash2_k_rings, dflash2_v_rings) =
+    let (dflash2_ring_buf, dflash2_ring_cap, dflash2_k_rings, dflash2_v_rings) =
         if let Some(ref df) = cfg.dflash2 {
             let ring_cap = hybrid_swa_ring_cells(df.window as u32, 32);
             let one_ring = align_up(
@@ -1820,9 +2025,8 @@ fn alloc_seq_slot<'a>(
                 TENSOR_ALIGN,
             );
             let tot = df.layers * 2 * one_ring;
-            let blob = rt.alloc_bytes(tot)?;
-            guard.push(blob);
-            rt.memset_async(blob, 0, tot, rt.compute_stream)?;
+            let buf = GpuBuffer::alloc_zeroed(rt, tot, rt.compute_stream)?;
+            let blob = buf.dev_ptr();
             slot_bytes += tot;
             let mut ks = Vec::with_capacity(df.layers);
             let mut vs = Vec::with_capacity(df.layers);
@@ -1830,22 +2034,26 @@ fn alloc_seq_slot<'a>(
                 ks.push(blob + ((2 * dl) * one_ring) as u64);
                 vs.push(blob + ((2 * dl + 1) * one_ring) as u64);
             }
-            (blob, ring_cap, ks, vs)
+            (buf, ring_cap, ks, vs)
         } else {
-            (0, 0, Vec::new(), Vec::new())
+            (GpuBuffer::empty(rt), 0, Vec::new(), Vec::new())
         };
+    let dflash2_ring_blob = dflash2_ring_buf.dev_ptr();
 
-    guard.disarm();
     *total_bytes_acc += slot_bytes;
     Ok(Qwen4SeqSlot {
         seq_len: 0,
         rope_delta: 0,
+        mrope_pos3_buf,
         mrope_pos3_dev,
         mrope_cap_cells,
         mrope_filled_cells: 0,
         host_prev_tokens: [-1, -1],
+        _r_streams_buf: r_streams_buf,
         r_streams,
+        _recurrent_buf: recurrent_buf,
         recurrent_blob,
+        _recurrent_snap_buf: recurrent_snap_buf,
         recurrent_snap_blob,
         recurrent_bytes,
         ple_prev: recurrent_blob + ple_prev_off as u64,
@@ -1865,7 +2073,11 @@ fn alloc_seq_slot<'a>(
             .into_iter()
             .map(|o| if o == 0 { 0 } else { recurrent_blob + o as u64 })
             .collect(),
+        kv_vmm,
+        idx_pooled_host_mode_bufs: Vec::new(),
+        qsa_idx_pooled_needs_zero,
         qsa_kv,
+        dflash2_ring_buf,
         dflash2_ring_blob,
         dflash2_ring_cap,
         dflash2_k_rings,
@@ -1873,13 +2085,14 @@ fn alloc_seq_slot<'a>(
         dflash2_min_pos: 0,
         qsa_graph_cap_cells: 0,
         graph_generation: 1,
+        ckpts: Vec::new(),
     })
 }
 
-fn alloc_qwen4_scratch<'a>(
-    rt: &'a CudaRuntime,
+fn alloc_qwen4_scratch(
+    rt: &Arc<CudaRuntime>,
     cfg: &Qwen4Config,
-) -> Result<Qwen4Scratch<'a>, ModelError> {
+) -> Result<Qwen4Scratch, ModelError> {
     let chunk = QWEN4_PREFILL_CHUNK;
     let max_dec = QWEN4_MAX_DECODE_TOKENS;
     let h = cfg.hidden_size;
@@ -2042,24 +2255,19 @@ fn alloc_qwen4_scratch<'a>(
     }
 
     let total_bytes = align_up(cur, 4096);
-    let mut base_guard = VramPtrVecGuard::new(rt);
-    let base = rt.alloc_bytes(total_bytes)?;
-    base_guard.push(base);
-    rt.memset_async(base, 0, total_bytes, rt.compute_stream)?;
+    let slab_buf = GpuBuffer::alloc_zeroed(rt, total_bytes, rt.compute_stream)?;
+    let base = slab_buf.dev_ptr();
 
     let pinned_host_bytes = 64 * 1024;
     let mut pinned_host_buf = PinnedHostMmap::alloc_and_register(rt, pinned_host_bytes, 0)?;
-    let pinned_host_ptr = pinned_host_buf.as_mut_ptr();
-    unsafe {
-        std::ptr::write_bytes(pinned_host_ptr, 0, pinned_host_bytes);
-    }
+    pinned_host_buf.as_bytes_mut().fill(0);
     let pinned_host_io = pinned_host_buf.dev_ptr().unwrap_or(0);
     let pinned_logits_bytes = align_up((max_dec * v * 4).max(DIRECT_IO_ALIGN), DIRECT_IO_ALIGN);
     let pinned_logits_buf = PinnedHostMmap::alloc_and_register(rt, pinned_logits_bytes, 0)?;
-    base_guard.disarm();
 
     let _ = HYBRID_ATTN_PASS_SINGLE;
     Ok(Qwen4Scratch {
+        _slab_buf: slab_buf,
         base,
         total_bytes,
         r_streams_chunk: base + r_streams_chunk_off as u64,
@@ -2133,13 +2341,308 @@ fn alloc_qwen4_scratch<'a>(
             .collect(),
         pinned_host_buf,
         pinned_host_io,
-        pinned_host_ptr,
         pinned_host_bytes,
         pinned_logits_buf,
     })
 }
 
-impl<'a> Qwen4LoadedStorage<'a> {
+fn slot_kv_slab_is_pinned(
+    slot: &Qwen4SeqSlot,
+    cfg: &Qwen4Config,
+    slab_idx: usize,
+    slab_bytes: usize,
+) -> bool {
+    if slot.seq_len == 0 {
+        return false;
+    }
+    let Some(ref vmm) = slot.kv_vmm else {
+        return false;
+    };
+    let base = vmm.base_ptr();
+    let slab_lo = slab_idx * slab_bytes;
+    let slab_hi = slab_lo + slab_bytes;
+    let overlaps = |a_lo: usize, a_hi: usize| -> bool { a_lo < slab_hi && slab_lo < a_hi };
+    for qkv in &slot.qsa_kv {
+        if qkv.k_vram != 0 && qkv.vram_cap_cells > 0 {
+            let live_kv = slot.seq_len.min(qkv.vram_cap_cells) * qkv.kv_cell_bytes;
+            let k_off = (qkv.k_vram - base) as usize;
+            let v_off = (qkv.v_vram - base) as usize;
+            if overlaps(k_off, k_off + live_kv) || overlaps(v_off, v_off + live_kv) {
+                return true;
+            }
+        }
+        if qkv.idx_pooled_vram != 0 && qkv.idx_pooled_bytes > 0 {
+            let live_p =
+                ((slot.seq_len.div_ceil(4) + 1) * cfg.qsa_idx_dim * 4).min(qkv.idx_pooled_bytes);
+            let p_off = (qkv.idx_pooled_vram - base) as usize;
+            if overlaps(p_off, p_off + live_p) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+impl Qwen4LoadedStorage {
+    pub fn is_demoted(&self) -> bool {
+        self.warm_ram_demoted
+    }
+
+    pub fn warm_ram_demote_extra_bytes(&self) -> usize {
+        if self.warm_ram_demoted {
+            return 0;
+        }
+        let needed = self
+            .weights_vram_bytes
+            .saturating_add(self.experts_vram_bytes);
+        needed.saturating_sub(self.warm_ram_bundle.shadow_bytes())
+    }
+
+    pub fn ensure_not_demoted(&self) -> Result<(), ModelError> {
+        if self.warm_ram_demoted {
+            return Err(ModelError::InvalidConfig(
+                "Qwen4 model weights are demoted to warm RAM; promote before inference".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn warm_ram_slices(&self) -> [WarmGpuSlice; 2] {
+        [
+            WarmGpuSlice::new(self.weights_vram, self.weights_vram_bytes),
+            WarmGpuSlice::new(self.experts_vram, self.experts_vram_bytes),
+        ]
+    }
+
+    pub fn demote_to_warm_ram(&mut self) -> Result<usize, ModelError> {
+        if self.warm_ram_demoted {
+            return Ok(0);
+        }
+        self.rt.bind_current_thread()?;
+        self.rt.blocking_sync_compute()?;
+        self.rt.blocking_sync_copy()?;
+        let slices = self.warm_ram_slices();
+        let _outcome = self
+            .warm_ram_bundle
+            .demote_gpu_slices_to_warm_ram(&slices, self.rt.copy_stream)?;
+        let mut freed = self.weights_vmm.unmap_all()?;
+        for slot in &mut self.slots {
+            if let Some(ref mut kv_vmm) = slot.kv_vmm {
+                freed = freed.saturating_add(kv_vmm.unmap_all()?);
+                slot.qsa_idx_pooled_needs_zero = true;
+            }
+        }
+        self.warm_ram_demoted = true;
+        Ok(freed)
+    }
+
+    pub fn promote_from_warm_ram(&mut self) -> Result<usize, ModelError> {
+        if !self.warm_ram_demoted {
+            return Ok(0);
+        }
+        self.rt.bind_current_thread()?;
+        let mapped = self.weights_vmm.map_all()?;
+        if mapped > 0 {
+            self.rt
+                .memset_async(self.weights_vmm.base_ptr(), 0, mapped, self.rt.copy_stream)?;
+        }
+        let slices = self.warm_ram_slices();
+        let load_res: Result<(), ModelError> = (|| {
+            if self
+                .warm_ram_bundle
+                .try_promote_warm_ram_to_gpu(&slices, self.rt.copy_stream)?
+                .is_none()
+            {
+                let mut part_files: HashMap<u8, DirectFile> = HashMap::new();
+                for (p_idx, pp) in self.reload_plan.part_paths.iter().enumerate() {
+                    let df = DirectFile::open_readonly(pp)
+                        .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+                    part_files.insert(p_idx as u8, df);
+                }
+                let mut ring = DirectUringReader::new(32, 64 << 10)
+                    .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+                let _ = stream_spans_to_vram(
+                    &self.rt,
+                    &mut ring,
+                    &part_files,
+                    self.reload_plan.vram_spans.clone(),
+                )?;
+                for (dst_ptr, bytes) in &self.reload_plan.inline_uploads {
+                    self.rt
+                        .copy_htod_async(*dst_ptr, bytes, self.rt.compute_stream)?;
+                }
+                self.rt.blocking_sync_compute()?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = load_res {
+            let _ = self.rt.blocking_sync_copy();
+            let _ = self.rt.blocking_sync_compute();
+            let _ = self.weights_vmm.unmap_all();
+            return Err(e);
+        }
+        self.warm_ram_demoted = false;
+        Ok(mapped)
+    }
+
+    pub fn ensure_slot_kv_mapped(
+        &mut self,
+        slot_idx: usize,
+        cfg: &Qwen4Config,
+    ) -> Result<(), ModelError> {
+        let rt = Arc::clone(&self.rt);
+        let slot = &mut self.slots[slot_idx];
+        let mut added = 0usize;
+        if let Some(ref mut vmm) = slot.kv_vmm {
+            let slab_bytes = vmm.slab_bytes();
+            let count = vmm.slab_count();
+            for idx in 0..count {
+                if !vmm.is_slab_mapped(idx) {
+                    let ptr = vmm.map_slab(idx)?;
+                    rt.memset_async(ptr, 0, slab_bytes, rt.compute_stream)?;
+                    added += slab_bytes;
+                }
+            }
+        }
+        if added > 0 || slot.qsa_idx_pooled_needs_zero {
+            let seq_len = slot.seq_len;
+            for qkv in &slot.qsa_kv {
+                if qkv.idx_pooled_vram == 0 || qkv.idx_pooled_bytes == 0 {
+                    continue;
+                }
+                if seq_len == 0 {
+                    rt.memset_async(
+                        qkv.idx_pooled_vram,
+                        0,
+                        qkv.idx_pooled_bytes,
+                        rt.compute_stream,
+                    )?;
+                } else {
+                    let live_p =
+                        ((seq_len.div_ceil(4) + 1) * cfg.qsa_idx_dim * 4).min(qkv.idx_pooled_bytes);
+                    let tail = qkv.idx_pooled_bytes.saturating_sub(live_p);
+                    if tail > 0 {
+                        rt.memset_async(
+                            qkv.idx_pooled_vram + live_p as u64,
+                            0,
+                            tail,
+                            rt.compute_stream,
+                        )?;
+                    }
+                }
+            }
+            slot.qsa_idx_pooled_needs_zero = false;
+        }
+        Ok(())
+    }
+
+    pub fn shrink_vram_bytes(
+        &mut self,
+        cfg: &Qwen4Config,
+        target_bytes: usize,
+    ) -> Result<usize, ModelError> {
+        if target_bytes == 0 {
+            return Ok(0);
+        }
+        self.rt.bind_current_thread()?;
+        self.rt.blocking_sync_compute()?;
+        self.rt.blocking_sync_copy()?;
+        let mut released = 0usize;
+        for slot_idx in (0..QWEN4_MAX_SLOTS).rev() {
+            if released >= target_bytes {
+                break;
+            }
+            let remaining = target_bytes - released;
+            let slot = &self.slots[slot_idx];
+            let Some(ref vmm) = slot.kv_vmm else {
+                continue;
+            };
+            let slab_bytes = vmm.slab_bytes();
+            let slab_count = vmm.slab_count();
+            let mut pinned = vec![false; slab_count];
+            for (idx, p) in pinned.iter_mut().enumerate() {
+                *p = slot_kv_slab_is_pinned(slot, cfg, idx, slab_bytes);
+            }
+            let slot_mut = &mut self.slots[slot_idx];
+            if let Some(ref mut vmm_mut) = slot_mut.kv_vmm {
+                let freed = vmm_mut.shrink_slabs_excluding(remaining, |idx| pinned[idx])?;
+                if freed > 0 {
+                    slot_mut.qsa_idx_pooled_needs_zero = true;
+                    released += freed;
+                }
+            }
+        }
+        Ok(released)
+    }
+
+    pub fn regrow_vram_bytes(&mut self, target_bytes: usize) -> Result<usize, ModelError> {
+        if target_bytes == 0 {
+            return Ok(0);
+        }
+        self.rt.bind_current_thread()?;
+        let mut added = 0usize;
+        for slot_idx in 0..QWEN4_MAX_SLOTS {
+            if added >= target_bytes {
+                break;
+            }
+            let remaining = target_bytes - added;
+            if let Some(ref mut vmm) = self.slots[slot_idx].kv_vmm {
+                let got = vmm.regrow_slabs(remaining)?;
+                if got > 0 {
+                    self.slots[slot_idx].qsa_idx_pooled_needs_zero = true;
+                    added += got;
+                }
+            }
+        }
+        Ok(added)
+    }
+
+    pub fn vram_used_bytes(&self) -> usize {
+        let slot_vram: usize = self.slots.iter().map(Qwen4SeqSlot::vram_used_bytes).sum();
+        self.weights_vmm.mapped_bytes()
+            + slot_vram
+            + self.scratch.total_bytes
+            + self.adapters.abl4_slot_bytes
+    }
+
+    pub fn vram_elastic_bytes(&self, cfg: &Qwen4Config) -> usize {
+        let mut elastic = 0usize;
+        for slot in &self.slots {
+            let Some(ref vmm) = slot.kv_vmm else {
+                continue;
+            };
+            let slab_bytes = vmm.slab_bytes();
+            for idx in 0..vmm.slab_count() {
+                if vmm.is_slab_mapped(idx) && !slot_kv_slab_is_pinned(slot, cfg, idx, slab_bytes) {
+                    elastic += slab_bytes;
+                }
+            }
+        }
+        elastic
+    }
+
+    pub fn vram_min_resident_bytes(&self, cfg: &Qwen4Config) -> usize {
+        self.vram_used_bytes()
+            .saturating_sub(self.vram_elastic_bytes(cfg))
+    }
+
+    pub fn host_ram_used_bytes(&self) -> usize {
+        let mut total = self.token_embd_host.len()
+            + self.scratch.pinned_host_bytes
+            + self.scratch.pinned_logits_buf.len()
+            + self.warm_ram_bundle.shadow_bytes();
+        if let Some(ref p) = self.ple_table_host {
+            total += p.len();
+        }
+        if let Some(ref c) = self.dflash2_codebooks_host {
+            total += c.len();
+        }
+        for s in &self.slots {
+            total += s.host_pinned_bytes();
+        }
+        total
+    }
+
     pub fn reset_slot(&mut self, slot_idx: usize) -> Result<(), ModelError> {
         let s = &mut self.slots[slot_idx];
         s.seq_len = 0;
@@ -2147,6 +2650,7 @@ impl<'a> Qwen4LoadedStorage<'a> {
         s.mrope_filled_cells = 0;
         s.host_prev_tokens = [-1, -1];
         s.dflash2_min_pos = 0;
+        s.ckpts.clear();
         if s.qsa_graph_cap_cells > 4096 {
             s.qsa_graph_cap_cells = 0;
             s.graph_generation += 1;
@@ -2164,13 +2668,24 @@ impl<'a> Qwen4LoadedStorage<'a> {
         let neg1_bytes = [0xffu8; 8];
         self.rt
             .copy_htod_async(s.ple_prev, &neg1_bytes, self.rt.compute_stream)?;
-        for qkv in &s.qsa_kv {
-            self.rt.memset_async(
-                qkv.idx_pooled_vram,
-                0,
-                qkv.idx_pooled_bytes,
-                self.rt.compute_stream,
-            )?;
+        let kv_all_mapped = s
+            .kv_vmm
+            .as_ref()
+            .is_none_or(|v| v.mapped_bytes() == v.reserved_bytes());
+        if kv_all_mapped {
+            for qkv in &s.qsa_kv {
+                if qkv.idx_pooled_vram != 0 && qkv.idx_pooled_bytes > 0 {
+                    self.rt.memset_async(
+                        qkv.idx_pooled_vram,
+                        0,
+                        qkv.idx_pooled_bytes,
+                        self.rt.compute_stream,
+                    )?;
+                }
+            }
+            s.qsa_idx_pooled_needs_zero = false;
+        } else {
+            s.qsa_idx_pooled_needs_zero = true;
         }
         Ok(())
     }
@@ -2189,28 +2704,17 @@ impl<'a> Qwen4LoadedStorage<'a> {
             .clamp(4096, QWEN4_MAX_ELASTIC_KV_CAP);
         let new_bytes = align_up(16 + target_cap * 3 * 4, TENSOR_ALIGN);
         let old_bytes = align_up(16 + cur_cap * 3 * 4, TENSOR_ALIGN);
-        let new_ptr = self.rt.alloc_bytes(new_bytes)?;
+        let new_buf = GpuBuffer::alloc_zeroed(&self.rt, new_bytes, self.rt.compute_stream)?;
+        let new_ptr = new_buf.dev_ptr();
         let filled = self.slots[slot_idx].mrope_filled_cells.min(cur_cap);
         let copy_bytes = 16 + filled * 3 * 4;
         let old_ptr = self.slots[slot_idx].mrope_pos3_dev;
-        let res = (|| -> Result<(), ModelError> {
+        if old_ptr != 0 && copy_bytes > 0 {
             self.rt
-                .memset_async(new_ptr, 0, new_bytes, self.rt.compute_stream)?;
-            if old_ptr != 0 && copy_bytes > 0 {
-                self.rt
-                    .copy_dtod_async(new_ptr, old_ptr, copy_bytes, self.rt.compute_stream)?;
-            }
-            self.rt.blocking_sync_compute()?;
-            Ok(())
-        })();
-        if let Err(e) = res {
-            let _ = self.rt.blocking_sync_compute();
-            let _ = self.rt.free_bytes(new_ptr);
-            return Err(e);
+                .copy_dtod_async(new_ptr, old_ptr, copy_bytes, self.rt.compute_stream)?;
         }
-        if old_ptr != 0 {
-            let _ = self.rt.free_bytes(old_ptr);
-        }
+        self.rt.blocking_sync_compute()?;
+        self.slots[slot_idx].mrope_pos3_buf = new_buf;
         self.slots[slot_idx].mrope_pos3_dev = new_ptr;
         self.slots[slot_idx].mrope_cap_cells = target_cap;
         self.slots[slot_idx].graph_generation += 1;
@@ -2268,6 +2772,7 @@ impl<'a> Qwen4LoadedStorage<'a> {
         if n_qsa == 0 || self.slots[slot_idx].qsa_kv.is_empty() {
             return Ok(());
         }
+        self.ensure_slot_kv_mapped(slot_idx, cfg)?;
         let cur_host_cap = self.slots[slot_idx].qsa_kv[0].host_cap_cells;
         let cur_vram_cap = self.slots[slot_idx].qsa_kv[0].vram_cap_cells;
         let cur_active_cap = cur_host_cap.max(cur_vram_cap);
@@ -2280,96 +2785,73 @@ impl<'a> Qwen4LoadedStorage<'a> {
                 .next_power_of_two()
                 .clamp(QWEN4_INITIAL_KV_CAP, QWEN4_MAX_VRAM_KV_CAP);
             if target_vram > cur_vram_cap {
-                let (free_vram, _) = self.rt.free_vram()?;
-                let kv_cell_bytes = self.slots[slot_idx].qsa_kv[0].kv_cell_bytes;
-                let old_kv_b = align_up(cur_vram_cap * kv_cell_bytes, 4096);
-                let new_kv_b = align_up(target_vram * kv_cell_bytes, 4096);
-                let old_pool_b = self.slots[slot_idx].qsa_kv[0].idx_pooled_bytes;
-                let new_pool_b =
-                    align_up((target_vram.div_ceil(4) + 2) * cfg.qsa_idx_dim * 4, 4096);
-                let alloc_total = (2 * new_kv_b + new_pool_b) * n_qsa;
-                if free_vram > alloc_total + (1536 << 20) {
+                let (_, _, new_pool_b, offs, total_new_bytes) =
+                    build_qsa_kv_layout(cfg, target_vram);
+                let broker_ref = self.vram_broker.as_deref().zip(self.vram_owner_id);
+                let can_try_vram = if broker_ref.is_some() {
+                    true
+                } else {
+                    let (free_vram, _) = self.rt.free_vram()?;
+                    free_vram > total_new_bytes + (1536 << 20)
+                };
+                if can_try_vram
+                    && let Ok(new_vmm) =
+                        Qwen4VmmArena::alloc_and_map(&self.rt, broker_ref, total_new_bytes, true)
+                {
+                    let new_base = new_vmm.base_ptr();
                     let seq_len = self.slots[slot_idx].seq_len;
-                    let mut staged: Vec<(CuDevicePtr, CuDevicePtr, CuDevicePtr)> =
-                        Vec::with_capacity(n_qsa);
-                    let res = (|| -> Result<(), ModelError> {
-                        for qkv in &self.slots[slot_idx].qsa_kv {
-                            let nk = self.rt.alloc_bytes(new_kv_b)?;
-                            let nv = match self.rt.alloc_bytes(new_kv_b) {
-                                Ok(p) => p,
-                                Err(e) => {
-                                    let _ = self.rt.free_bytes(nk);
-                                    return Err(ModelError::Cuda(e));
-                                }
-                            };
-                            let np = match self.rt.alloc_bytes(new_pool_b) {
-                                Ok(p) => p,
-                                Err(e) => {
-                                    let _ = self.rt.free_bytes(nv);
-                                    let _ = self.rt.free_bytes(nk);
-                                    return Err(ModelError::Cuda(e));
-                                }
-                            };
-                            staged.push((nk, nv, np));
-                            self.rt
-                                .memset_async(np, 0, new_pool_b, self.rt.compute_stream)?;
-                            if seq_len > 0 {
-                                let copy_kv = seq_len.min(qkv.vram_cap_cells) * qkv.kv_cell_bytes;
-                                let copy_p = ((seq_len.div_ceil(4) + 1) * cfg.qsa_idx_dim * 4)
-                                    .min(qkv.idx_pooled_bytes);
-                                self.rt.copy_dtod_async(
-                                    nk,
-                                    qkv.k_vram,
-                                    copy_kv,
-                                    self.rt.compute_stream,
-                                )?;
-                                self.rt.copy_dtod_async(
-                                    nv,
-                                    qkv.v_vram,
-                                    copy_kv,
-                                    self.rt.compute_stream,
-                                )?;
-                                self.rt.copy_dtod_async(
-                                    np,
-                                    qkv.idx_pooled_vram,
-                                    copy_p,
-                                    self.rt.compute_stream,
-                                )?;
-                            }
+                    for (qkv, &(k_off, v_off, p_off)) in
+                        self.slots[slot_idx].qsa_kv.iter().zip(offs.iter())
+                    {
+                        let nk = new_base + k_off as u64;
+                        let nv = new_base + v_off as u64;
+                        let np = new_base + p_off as u64;
+                        self.rt
+                            .memset_async(np, 0, new_pool_b, self.rt.compute_stream)?;
+                        if seq_len > 0 {
+                            let copy_kv = seq_len.min(qkv.vram_cap_cells) * qkv.kv_cell_bytes;
+                            let copy_p = ((seq_len.div_ceil(4) + 1) * cfg.qsa_idx_dim * 4)
+                                .min(qkv.idx_pooled_bytes);
+                            self.rt.copy_dtod_async(
+                                nk,
+                                qkv.k_vram,
+                                copy_kv,
+                                self.rt.compute_stream,
+                            )?;
+                            self.rt.copy_dtod_async(
+                                nv,
+                                qkv.v_vram,
+                                copy_kv,
+                                self.rt.compute_stream,
+                            )?;
+                            self.rt.copy_dtod_async(
+                                np,
+                                qkv.idx_pooled_vram,
+                                copy_p,
+                                self.rt.compute_stream,
+                            )?;
                         }
-                        self.rt.blocking_sync_compute()?;
-                        Ok(())
-                    })();
-                    if let Err(e) = res {
-                        let _ = self.rt.blocking_sync_compute();
-                        for (nk, nv, np) in staged {
-                            let _ = self.rt.free_bytes(np);
-                            let _ = self.rt.free_bytes(nv);
-                            let _ = self.rt.free_bytes(nk);
-                        }
-                        return Err(e);
                     }
-                    for (qkv, (nk, nv, np)) in self.slots[slot_idx].qsa_kv.iter_mut().zip(staged) {
-                        if qkv.k_vram != 0 {
-                            let _ = self.rt.free_bytes(qkv.k_vram);
-                        }
-                        if qkv.v_vram != 0 {
-                            let _ = self.rt.free_bytes(qkv.v_vram);
-                        }
-                        let _ = self.rt.free_bytes(qkv.idx_pooled_vram);
-                        qkv.k_vram = nk;
-                        qkv.v_vram = nv;
-                        qkv.idx_pooled_vram = np;
+                    self.rt.blocking_sync_compute()?;
+                    let old_vmm_bytes = self.slots[slot_idx]
+                        .kv_vmm
+                        .as_ref()
+                        .map_or(0, Qwen4VmmArena::mapped_bytes);
+                    let new_vmm_bytes = new_vmm.mapped_bytes();
+                    for (qkv, (k_off, v_off, p_off)) in
+                        self.slots[slot_idx].qsa_kv.iter_mut().zip(offs)
+                    {
+                        qkv.k_vram = new_base + k_off as u64;
+                        qkv.v_vram = new_base + v_off as u64;
+                        qkv.idx_pooled_vram = new_base + p_off as u64;
                         qkv.idx_pooled_bytes = new_pool_b;
                         qkv.vram_cap_cells = target_vram;
-                        self.profile.seq_states_bytes = self
-                            .profile
-                            .seq_states_bytes
-                            .saturating_sub(2 * old_kv_b + old_pool_b)
-                            + 2 * new_kv_b
-                            + new_pool_b;
                     }
+                    self.slots[slot_idx].kv_vmm = Some(new_vmm);
+                    self.slots[slot_idx].qsa_idx_pooled_needs_zero = false;
                     self.slots[slot_idx].graph_generation += 1;
+                    self.profile.seq_states_bytes =
+                        self.profile.seq_states_bytes.saturating_sub(old_vmm_bytes) + new_vmm_bytes;
                     return Ok(());
                 }
             }
@@ -2381,81 +2863,72 @@ impl<'a> Qwen4LoadedStorage<'a> {
         );
         let seq_len = self.slots[slot_idx].seq_len;
         let new_pool_b = align_up((target_host.div_ceil(4) + 2) * cfg.qsa_idx_dim * 4, 4096);
-        let mut staged_host: Vec<(PinnedHostMmap<'a>, PinnedHostMmap<'a>, CuDevicePtr)> =
+        let mut staged_host: Vec<(PinnedHostMmap, PinnedHostMmap, GpuBuffer)> =
             Vec::with_capacity(n_qsa);
-        let res = (|| -> Result<(), ModelError> {
-            for qkv in &self.slots[slot_idx].qsa_kv {
-                let hb = align_up(target_host * qkv.kv_cell_bytes, 4096);
-                let hk_buf = HostMmapBuffer::alloc(hb, hb)?;
-                let hv_buf = HostMmapBuffer::alloc(hb, 0)?;
-                let hk = PinnedHostMmap::register_existing_mapped(self.rt, hk_buf)?;
-                let hv = PinnedHostMmap::register_existing_mapped(self.rt, hv_buf)?;
-                let hk_dev = hk
-                    .dev_ptr()
-                    .ok_or_else(|| ModelError::InvalidConfig("host_k device map failed".into()))?;
-                let hv_dev = hv
-                    .dev_ptr()
-                    .ok_or_else(|| ModelError::InvalidConfig("host_v device map failed".into()))?;
-                let np = self.rt.alloc_bytes(new_pool_b)?;
-                staged_host.push((hk, hv, np));
+        for qkv in &self.slots[slot_idx].qsa_kv {
+            let hb = align_up(target_host * qkv.kv_cell_bytes, 4096);
+            let hk_buf = HostMmapBuffer::alloc(hb, hb)
+                .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+            let hv_buf = HostMmapBuffer::alloc(hb, 0)
+                .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+            let hk = PinnedHostMmap::register_existing_mapped(&self.rt, hk_buf)?;
+            let hv = PinnedHostMmap::register_existing_mapped(&self.rt, hv_buf)?;
+            let hk_dev = hk
+                .dev_ptr()
+                .ok_or_else(|| ModelError::InvalidConfig("host_k device map failed".into()))?;
+            let hv_dev = hv
+                .dev_ptr()
+                .ok_or_else(|| ModelError::InvalidConfig("host_v device map failed".into()))?;
+            let np_buf = GpuBuffer::alloc_zeroed(&self.rt, new_pool_b, self.rt.compute_stream)?;
+            let np = np_buf.dev_ptr();
+            if seq_len > 0 {
+                let copy_p =
+                    ((seq_len.div_ceil(4) + 1) * cfg.qsa_idx_dim * 4).min(qkv.idx_pooled_bytes);
                 self.rt
-                    .memset_async(np, 0, new_pool_b, self.rt.compute_stream)?;
-                if seq_len > 0 {
-                    let copy_p =
-                        ((seq_len.div_ceil(4) + 1) * cfg.qsa_idx_dim * 4).min(qkv.idx_pooled_bytes);
-                    self.rt.copy_dtod_async(
-                        np,
-                        qkv.idx_pooled_vram,
-                        copy_p,
-                        self.rt.compute_stream,
-                    )?;
-                    if let (Some(old_hk), Some(old_hv)) = (&qkv.host_k, &qkv.host_v) {
-                        let cb = seq_len.min(qkv.host_cap_cells) * qkv.kv_cell_bytes;
-                        let old_hk_dev = old_hk.dev_ptr().ok_or_else(|| {
-                            ModelError::InvalidConfig("old host_k device map missing".into())
-                        })?;
-                        let old_hv_dev = old_hv.dev_ptr().ok_or_else(|| {
-                            ModelError::InvalidConfig("old host_v device map missing".into())
-                        })?;
-                        self.rt
-                            .copy_dtod_async(hk_dev, old_hk_dev, cb, self.rt.compute_stream)?;
-                        self.rt
-                            .copy_dtod_async(hv_dev, old_hv_dev, cb, self.rt.compute_stream)?;
-                    } else if qkv.k_vram != 0 && qkv.v_vram != 0 {
-                        let cb = seq_len.min(qkv.vram_cap_cells) * qkv.kv_cell_bytes;
-                        self.rt
-                            .copy_dtod_async(hk_dev, qkv.k_vram, cb, self.rt.compute_stream)?;
-                        self.rt
-                            .copy_dtod_async(hv_dev, qkv.v_vram, cb, self.rt.compute_stream)?;
-                    }
+                    .copy_dtod_async(np, qkv.idx_pooled_vram, copy_p, self.rt.compute_stream)?;
+                if let (Some(old_hk), Some(old_hv)) = (&qkv.host_k, &qkv.host_v) {
+                    let cb = seq_len.min(qkv.host_cap_cells) * qkv.kv_cell_bytes;
+                    let old_hk_dev = old_hk.dev_ptr().ok_or_else(|| {
+                        ModelError::InvalidConfig("old host_k device map missing".into())
+                    })?;
+                    let old_hv_dev = old_hv.dev_ptr().ok_or_else(|| {
+                        ModelError::InvalidConfig("old host_v device map missing".into())
+                    })?;
+                    self.rt
+                        .copy_dtod_async(hk_dev, old_hk_dev, cb, self.rt.compute_stream)?;
+                    self.rt
+                        .copy_dtod_async(hv_dev, old_hv_dev, cb, self.rt.compute_stream)?;
+                } else if qkv.k_vram != 0 && qkv.v_vram != 0 {
+                    let cb = seq_len.min(qkv.vram_cap_cells) * qkv.kv_cell_bytes;
+                    self.rt
+                        .copy_dtod_async(hk_dev, qkv.k_vram, cb, self.rt.compute_stream)?;
+                    self.rt
+                        .copy_dtod_async(hv_dev, qkv.v_vram, cb, self.rt.compute_stream)?;
                 }
             }
-            self.rt.blocking_sync_compute()?;
-            Ok(())
-        })();
-        if let Err(e) = res {
-            let _ = self.rt.blocking_sync_compute();
-            for (_, _, np) in &staged_host {
-                let _ = self.rt.free_bytes(*np);
-            }
-            drop(staged_host);
-            return Err(e);
+            staged_host.push((hk, hv, np_buf));
         }
-        for (qkv, (hk, hv, np)) in self.slots[slot_idx].qsa_kv.iter_mut().zip(staged_host) {
-            if qkv.k_vram != 0 {
-                let old_kv_b = align_up(qkv.vram_cap_cells * qkv.kv_cell_bytes, 4096);
-                let _ = self.rt.free_bytes(qkv.k_vram);
-                qkv.k_vram = 0;
-                self.profile.seq_states_bytes =
-                    self.profile.seq_states_bytes.saturating_sub(old_kv_b);
-            }
-            if qkv.v_vram != 0 {
-                let old_kv_b = align_up(qkv.vram_cap_cells * qkv.kv_cell_bytes, 4096);
-                let _ = self.rt.free_bytes(qkv.v_vram);
-                qkv.v_vram = 0;
-                self.profile.seq_states_bytes =
-                    self.profile.seq_states_bytes.saturating_sub(old_kv_b);
-            }
+        self.rt.blocking_sync_compute()?;
+
+        let old_vmm_bytes = self.slots[slot_idx]
+            .kv_vmm
+            .take()
+            .map_or(0, |v| v.mapped_bytes());
+        let old_host_idx_bytes: usize = self.slots[slot_idx]
+            .idx_pooled_host_mode_bufs
+            .iter()
+            .map(GpuBuffer::len)
+            .sum();
+        self.slots[slot_idx].idx_pooled_host_mode_bufs.clear();
+        self.profile.seq_states_bytes = self
+            .profile
+            .seq_states_bytes
+            .saturating_sub(old_vmm_bytes + old_host_idx_bytes);
+
+        let mut new_idx_bufs = Vec::with_capacity(n_qsa);
+        for (qkv, (hk, hv, np_buf)) in self.slots[slot_idx].qsa_kv.iter_mut().zip(staged_host) {
+            qkv.k_vram = 0;
+            qkv.v_vram = 0;
             qkv.vram_cap_cells = 0;
             if let (Some(old_hk), Some(old_hv)) = (&qkv.host_k, &qkv.host_v) {
                 self.profile.host_pinned_bytes = self
@@ -2464,18 +2937,16 @@ impl<'a> Qwen4LoadedStorage<'a> {
                     .saturating_sub(old_hk.len() + old_hv.len());
             }
             self.profile.host_pinned_bytes += hk.len() + hv.len();
-            let _ = self.rt.free_bytes(qkv.idx_pooled_vram);
-            self.profile.seq_states_bytes = self
-                .profile
-                .seq_states_bytes
-                .saturating_sub(qkv.idx_pooled_bytes)
-                + new_pool_b;
-            qkv.idx_pooled_vram = np;
+            self.profile.seq_states_bytes += new_pool_b;
+            qkv.idx_pooled_vram = np_buf.dev_ptr();
             qkv.idx_pooled_bytes = new_pool_b;
             qkv.host_k = Some(hk);
             qkv.host_v = Some(hv);
             qkv.host_cap_cells = target_host;
+            new_idx_bufs.push(np_buf);
         }
+        self.slots[slot_idx].idx_pooled_host_mode_bufs = new_idx_bufs;
+        self.slots[slot_idx].qsa_idx_pooled_needs_zero = false;
         self.slots[slot_idx].graph_generation += 1;
         Ok(())
     }
@@ -2494,24 +2965,16 @@ impl<'a> Qwen4LoadedStorage<'a> {
     }
 }
 
-impl Drop for Qwen4LoadedStorage<'_> {
+impl Drop for Qwen4LoadedStorage {
     fn drop(&mut self) {
         let _ = self.rt.bind_current_thread();
         let _ = self.rt.blocking_sync_compute();
         let _ = self.rt.blocking_sync_copy();
-        for s in &mut self.slots {
-            s.free_vram(self.rt);
-        }
-        self.scratch.pinned_host_ptr = std::ptr::null_mut();
-        if self.scratch.base != 0 {
-            let _ = self.rt.free_bytes(self.scratch.base);
-        }
-        self.adapters.free(self.rt);
-        if self.experts_vram != 0 {
-            let _ = self.rt.free_bytes(self.experts_vram);
-        }
-        if self.weights_vram != 0 {
-            let _ = self.rt.free_bytes(self.weights_vram);
+        if let (Some(hb), Some(cid)) = (
+            self.host_memory_broker.as_ref(),
+            self.host_broker_client_id.take(),
+        ) {
+            hb.unregister_client(cid);
         }
     }
 }

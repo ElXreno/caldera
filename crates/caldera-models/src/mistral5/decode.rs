@@ -2,8 +2,8 @@ use super::{
     BlockWeightPtrs, ForwardOutputs, GraphKey, MAX_BATCH, MAX_DRAFT_CHAIN_DEPTH, MAX_GRAPH_TOKENS,
     MAX_LOGITS_BATCH, MAX_PROMPT_CHUNK, MAX_VERIFY_REPLAY, Mistral5Model, SegmentKind,
 };
+use crate::common::align_up;
 use crate::common::spec::PendingVerifyRouting;
-use crate::common::{align_up, check_cu};
 use crate::{CapturedLayerOutput, Mistral5ForwardOutput, ModelError};
 use caldera_cpu::MAX_BELL_TASKS;
 use caldera_cuda::{
@@ -12,7 +12,6 @@ use caldera_cuda::{
 };
 use caldera_hal::DType;
 use caldera_kv::{CachePhase, ExpertCacheBank};
-use std::ffi::c_void;
 use std::time::Instant;
 
 pub(super) enum FullLogitsMode<'b> {
@@ -30,12 +29,13 @@ impl FullLogitsMode<'_> {
     }
 }
 
-impl<'a> Mistral5Model<'a> {
+impl Mistral5Model {
     pub fn set_seq_last_h_final(
         &mut self,
         seq_slot: usize,
         h_final: &[f32],
     ) -> Result<(), ModelError> {
+        self.ensure_not_demoted()?;
         if seq_slot >= MAX_BATCH {
             return Err(ModelError::InvalidConfig("invalid seq_slot".into()));
         }
@@ -54,6 +54,7 @@ impl<'a> Mistral5Model<'a> {
     }
 
     pub fn save_seq_last_h_for_k0(&self, seq_slot: usize) -> Result<bool, ModelError> {
+        self.ensure_not_demoted()?;
         let seq = self
             .seq_states
             .get(seq_slot)
@@ -64,18 +65,13 @@ impl<'a> Mistral5Model<'a> {
         self.rt.bind_current_thread()?;
         let h = self.m5_config.hidden_size;
         let dst = self.scratch.verify_h_finals + (seq_slot * MAX_VERIFY_REPLAY * h * 4) as u64;
-        unsafe {
-            check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                dst,
-                seq.last_h_final,
-                h * 4,
-                self.rt.compute_stream,
-            ))?;
-        }
+        self.rt
+            .copy_dtod_async(dst, seq.last_h_final, h * 4, self.rt.compute_stream)?;
         Ok(true)
     }
 
     pub fn read_seq_last_h_final(&self, seq_slot: usize) -> Result<Option<Vec<f32>>, ModelError> {
+        self.ensure_not_demoted()?;
         let seq = self
             .seq_states
             .get(seq_slot)
@@ -151,6 +147,7 @@ impl<'a> Mistral5Model<'a> {
         &mut self,
         items: &[(usize, &[u32])],
     ) -> Result<Vec<Vec<(u32, f32)>>, ModelError> {
+        self.ensure_not_demoted()?;
         if items.is_empty() || items.len() > MAX_BATCH {
             return Err(ModelError::InvalidConfig(format!(
                 "verify_batch_greedy requires 1..={MAX_BATCH} items, got {}",
@@ -175,6 +172,7 @@ impl<'a> Mistral5Model<'a> {
         full_mode: FullLogitsMode<'_>,
         record_gdp_replay: bool,
     ) -> Result<ForwardOutputs, ModelError> {
+        self.ensure_not_demoted()?;
         if items.is_empty() || items.len() > MAX_BATCH {
             return Err(ModelError::InvalidConfig(format!(
                 "decode_batch requires 1..={MAX_BATCH} items, got {}",
@@ -208,7 +206,7 @@ impl<'a> Mistral5Model<'a> {
         }
         for b in 0..2 {
             if self.bell_scatter_in_use[b] {
-                self.rt.synchronize_event(self.bell_scatter_ev[b])?;
+                self.bell_scatter_ev[b].synchronize()?;
                 self.bell_scatter_in_use[b] = false;
             }
         }
@@ -225,7 +223,6 @@ impl<'a> Mistral5Model<'a> {
 
         self.verify_logits_rows = 0;
         self.wait_host_pinned_idle()?;
-        let scalars_u32 = self.step_scalars_host.host_ptr() as *mut u32;
         for (bi, &(seq_slot, toks)) in items.iter().enumerate() {
             if seq_slot >= MAX_BATCH {
                 return Err(ModelError::InvalidConfig(format!(
@@ -240,15 +237,14 @@ impl<'a> Mistral5Model<'a> {
             } else {
                 0
             };
-            unsafe {
-                for (ti, &tok) in toks.iter().enumerate() {
-                    let g_idx = bi * tokens_per_seq + ti;
-                    flat_tokens[g_idx] = tok;
-                    *scalars_u32.add(g_idx) = (pos + ti) as u32;
-                    *scalars_u32.add(24 + g_idx) = bi as u32;
-                }
-                *scalars_u32.add(16 + bi) = (pos + tokens_per_seq) as u32;
+            let scalars = self.step_scalars_host.as_u32_mut();
+            for (ti, &tok) in toks.iter().enumerate() {
+                let g_idx = bi * tokens_per_seq + ti;
+                flat_tokens[g_idx] = tok;
+                scalars[g_idx] = (pos + ti) as u32;
+                scalars[24 + g_idx] = bi as u32;
             }
+            scalars[16 + bi] = (pos + tokens_per_seq) as u32;
             max_kv_len = max_kv_len.max(pos + tokens_per_seq);
         }
 
@@ -257,28 +253,32 @@ impl<'a> Mistral5Model<'a> {
             self.host_embd
                 .gather_rows_into(&flat_tokens[..total_t], gather_slice);
         }
-        self.rt.copy_htod_async_raw(
+        self.rt.copy_htod_pinned_async(
             self.scratch.embd_bf16,
-            self.embd_gather_host.host_ptr() as *const c_void,
+            &self.embd_gather_host,
+            0,
             total_t * h * 2,
             self.rt.compute_stream,
         )?;
-        self.rt.copy_htod_async_raw(
+        self.rt.copy_htod_pinned_async(
             self.step_params.pos,
-            scalars_u32 as *const c_void,
+            &self.step_scalars_host,
+            0,
             total_t * 4,
             self.rt.compute_stream,
         )?;
-        self.rt.copy_htod_async_raw(
+        self.rt.copy_htod_pinned_async(
             self.step_params.kv_lens,
-            unsafe { scalars_u32.add(16) as *const c_void },
+            &self.step_scalars_host,
+            16 * 4,
             batch * 4,
             self.rt.compute_stream,
         )?;
         if self.last_seq_ids_shape != Some((batch, tokens_per_seq)) {
-            self.rt.copy_htod_async_raw(
+            self.rt.copy_htod_pinned_async(
                 self.step_params.seq_ids,
-                unsafe { scalars_u32.add(24) as *const c_void },
+                &self.step_scalars_host,
+                24 * 4,
                 total_t * 4,
                 self.rt.compute_stream,
             )?;
@@ -304,29 +304,34 @@ impl<'a> Mistral5Model<'a> {
         let s_key = (batch, seq_slots);
         if self.n_gdp > 0 && self.last_s_ptrs_state != Some(s_key) {
             let n_u64 = self.n_gdp * MAX_BATCH;
-            let ptrs_base = self.s_ptrs_host.host_ptr() as *mut u64;
             let layer_stride = self.s_state_layer_bytes + self.conv_state_layer_bytes;
-            unsafe {
-                std::ptr::write_bytes(ptrs_base, 0, n_u64 * 2);
+            let s_layer_bytes = self.s_state_layer_bytes as u64;
+            let s_bases = [
+                self.seq_states[0].s_state_buf,
+                self.seq_states[1].s_state_buf,
+            ];
+            {
+                let ptrs = self.s_ptrs_host.as_mut_slice::<u64>();
+                ptrs[..n_u64 * 2].fill(0);
                 for g in 0..self.n_gdp {
                     for (bi, &(seq_slot, _)) in items.iter().enumerate() {
-                        let base =
-                            self.seq_states[seq_slot].s_state_buf + (g * layer_stride) as u64;
-                        *ptrs_base.add(g * MAX_BATCH + bi) = base;
-                        *ptrs_base.add(n_u64 + g * MAX_BATCH + bi) =
-                            base + self.s_state_layer_bytes as u64;
+                        let base = s_bases[seq_slot] + (g * layer_stride) as u64;
+                        ptrs[g * MAX_BATCH + bi] = base;
+                        ptrs[n_u64 + g * MAX_BATCH + bi] = base + s_layer_bytes;
                     }
                 }
             }
-            self.rt.copy_htod_async_raw(
+            self.rt.copy_htod_pinned_async(
                 self.step_params.s_state_ptrs,
-                ptrs_base as *const c_void,
+                &self.s_ptrs_host,
+                0,
                 n_u64 * 8,
                 self.rt.compute_stream,
             )?;
-            self.rt.copy_htod_async_raw(
+            self.rt.copy_htod_pinned_async(
                 self.step_params.conv_state_ptrs,
-                unsafe { ptrs_base.add(n_u64) as *const c_void },
+                &self.s_ptrs_host,
+                n_u64 * 8,
                 n_u64 * 8,
                 self.rt.compute_stream,
             )?;
@@ -334,18 +339,16 @@ impl<'a> Mistral5Model<'a> {
         }
 
         if !self.all_on_card && self.bell.is_some() {
-            unsafe {
-                *scalars_u32.add(48) = self.bell_seq;
-            }
-            self.rt.copy_htod_async_raw(
+            self.step_scalars_host.as_u32_mut()[48] = self.bell_seq;
+            self.rt.copy_htod_pinned_async(
                 self.step_params.seq_counter,
-                unsafe { scalars_u32.add(48) as *const c_void },
+                &self.step_scalars_host,
+                48 * 4,
                 4,
                 self.rt.compute_stream,
             )?;
         }
-        self.rt
-            .record_event(self.host_pinned_ev, self.rt.compute_stream)?;
+        self.host_pinned_ev.record(self.rt.compute_stream)?;
         self.host_pinned_in_use = true;
 
         let max_ctx = self.m5_config.context_length.max(256);
@@ -425,33 +428,37 @@ impl<'a> Mistral5Model<'a> {
                     }
                     SegmentKind::MoEHybridMetaEnd { moe_idx } => {
                         let t_gl2 = Instant::now();
-                        self.rt.copy_dtoh_async_raw(
-                            self.prefill_eids_host.host_ptr() as *mut c_void,
-                            self.scratch.moe_expert_ids,
+                        let compute_stream = self.rt.compute_stream;
+                        let eids_dev = self.scratch.moe_expert_ids;
+                        let lat_dev = self.scratch.moe_lat;
+                        let rt = std::sync::Arc::clone(&self.rt);
+                        rt.copy_dtoh_pinned_async(
+                            &mut self.prefill_eids_host,
+                            0,
+                            eids_dev,
                             num_tasks * 4,
-                            self.rt.compute_stream,
+                            compute_stream,
                         )?;
-                        self.rt.copy_dtoh_async_raw(
-                            self.prefill_lat_host.host_ptr() as *mut c_void,
-                            self.scratch.moe_lat,
-                            total_t * exp_lat * 4,
-                            self.rt.compute_stream,
+                        rt.copy_dtoh_slice_async(
+                            &mut self.prefill_lat_host.as_f32_mut()[..total_t * exp_lat],
+                            lat_dev,
+                            compute_stream,
                         )?;
-                        self.rt.record_event(self.meta_ev, self.rt.compute_stream)?;
+                        self.meta_ev.record(compute_stream)?;
 
                         seg_idx += 1;
                         self.graphs[&key]
                             .graph
-                            .launch_segment(seg_idx, self.rt.compute_stream)?;
+                            .launch_segment(seg_idx, compute_stream)?;
                         self.phase_profile.decode_graph_launch_ns +=
                             t_gl2.elapsed().as_nanos() as u64;
 
                         let t_rs = Instant::now();
-                        self.rt.synchronize_event(self.meta_ev)?;
+                        self.meta_ev.synchronize()?;
                         self.phase_profile.decode_ring_sync_ns += t_rs.elapsed().as_nanos() as u64;
 
                         if self.run_hybrid_verify_cold_after_meta(
-                            self.rt.compute_stream,
+                            compute_stream,
                             moe_idx,
                             total_t,
                             enable_pdl,
@@ -463,7 +470,7 @@ impl<'a> Mistral5Model<'a> {
                         let t_gl3 = Instant::now();
                         self.graphs[&key]
                             .graph
-                            .launch_segment(seg_idx, self.rt.compute_stream)?;
+                            .launch_segment(seg_idx, compute_stream)?;
                         self.phase_profile.decode_graph_launch_ns +=
                             t_gl3.elapsed().as_nanos() as u64;
                         seg_idx += 1;
@@ -477,8 +484,7 @@ impl<'a> Mistral5Model<'a> {
                         let expected_seq = self.bell_seq;
                         if use_stream_wait {
                             let ev_idx = moe_i.min(self.ring_evs.len() - 1);
-                            self.rt
-                                .record_event(self.ring_evs[ev_idx], self.rt.compute_stream)?;
+                            self.ring_evs[ev_idx].record(self.rt.compute_stream)?;
                             moe_i += 1;
 
                             seg_idx += 1;
@@ -492,7 +498,7 @@ impl<'a> Mistral5Model<'a> {
                                 let db = bell.doorbell_seq();
                                 if (db.wrapping_sub(expected_seq) as i32) < 0 {
                                     let t_rs = Instant::now();
-                                    self.rt.synchronize_event(self.ring_evs[ev_idx])?;
+                                    self.ring_evs[ev_idx].synchronize()?;
                                     self.phase_profile.decode_ring_sync_ns +=
                                         t_rs.elapsed().as_nanos() as u64;
                                 }
@@ -518,7 +524,7 @@ impl<'a> Mistral5Model<'a> {
                                 t_gl3.elapsed().as_nanos() as u64;
                             seg_idx += 1;
                         } else {
-                            self.rt.record_event(self.ring_ev, self.rt.compute_stream)?;
+                            self.ring_ev.record(self.rt.compute_stream)?;
                             seg_idx += 1;
                             self.graphs[&key]
                                 .graph
@@ -527,7 +533,7 @@ impl<'a> Mistral5Model<'a> {
                                 t_gl2.elapsed().as_nanos() as u64;
 
                             let t_rs = Instant::now();
-                            self.rt.synchronize_event(self.ring_ev)?;
+                            self.ring_ev.synchronize()?;
                             self.phase_profile.decode_ring_sync_ns +=
                                 t_rs.elapsed().as_nanos() as u64;
                             let t_bw = Instant::now();
@@ -570,14 +576,12 @@ impl<'a> Mistral5Model<'a> {
         for (bi, &(seq_slot, _)) in items.iter().enumerate() {
             let last_tok_idx = (bi + 1) * tokens_per_seq - 1;
             let src_h = self.scratch.x_attn + (last_tok_idx * h * 4) as u64;
-            unsafe {
-                check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                    self.seq_states[seq_slot].last_h_final,
-                    src_h,
-                    h * 4,
-                    self.rt.compute_stream,
-                ))?;
-            }
+            self.rt.copy_dtod_async(
+                self.seq_states[seq_slot].last_h_final,
+                src_h,
+                h * 4,
+                self.rt.compute_stream,
+            )?;
             self.seq_states[seq_slot].has_last_h = true;
             self.seq_states[seq_slot].pos += tokens_per_seq;
             if record_gdp_replay {
@@ -589,42 +593,49 @@ impl<'a> Mistral5Model<'a> {
             self.verify_logits_rows = total_t;
         }
 
-        let rb_base = self.decode_readback_host.host_ptr();
         let rb_val_off = align_up(
             MAX_LOGITS_BATCH.max(MAX_DRAFT_CHAIN_DEPTH * MAX_BATCH) * 4,
             64,
         );
         let rb_topk_off = rb_val_off + align_up(MAX_LOGITS_BATCH * 4, 64);
-        self.rt.copy_dtoh_async_raw(
-            rb_base as *mut c_void,
-            self.scratch.argmax_idx,
+        let compute_stream = self.rt.compute_stream;
+        let argmax_idx_dev = self.scratch.argmax_idx;
+        let argmax_val_dev = self.scratch.argmax_val;
+        let step_topk_dev = self.step_params.step_topk_ids;
+        let x_attn_dev = self.scratch.x_attn;
+        let logits_dev = self.scratch.logits_f32;
+        let rt = std::sync::Arc::clone(&self.rt);
+        rt.copy_dtoh_pinned_async(
+            &mut self.decode_readback_host,
+            0,
+            argmax_idx_dev,
             total_t * 4,
-            self.rt.compute_stream,
+            compute_stream,
         )?;
-        self.rt.copy_dtoh_async_raw(
-            unsafe { rb_base.add(rb_val_off) as *mut c_void },
-            self.scratch.argmax_val,
+        rt.copy_dtoh_pinned_async(
+            &mut self.decode_readback_host,
+            rb_val_off,
+            argmax_val_dev,
             total_t * 4,
-            self.rt.compute_stream,
+            compute_stream,
         )?;
         if self.n_moe > 0 {
-            self.rt.copy_dtoh_async_raw(
-                unsafe { rb_base.add(rb_topk_off) as *mut c_void },
-                self.step_params.step_topk_ids,
+            rt.copy_dtoh_pinned_async(
+                &mut self.decode_readback_host,
+                rb_topk_off,
+                step_topk_dev,
                 self.n_moe * MAX_GRAPH_TOKENS * top_k * 4,
-                self.rt.compute_stream,
+                compute_stream,
             )?;
         }
         if used_host_bell {
-            let scalars_u32 = self.step_scalars_host.host_ptr() as *mut u32;
-            unsafe {
-                *scalars_u32.add(48) = self.bell_seq;
-            }
-            self.rt.copy_htod_async_raw(
+            self.step_scalars_host.as_u32_mut()[48] = self.bell_seq;
+            rt.copy_htod_pinned_async(
                 self.step_params.seq_counter,
-                unsafe { scalars_u32.add(48) as *const c_void },
+                &self.step_scalars_host,
+                48 * 4,
                 4,
-                self.rt.compute_stream,
+                compute_stream,
             )?;
         }
         let want_h_finals = matches!(
@@ -637,25 +648,26 @@ impl<'a> Mistral5Model<'a> {
         );
         if need_full_logits {
             if want_h_finals {
-                self.rt.copy_dtoh_async_raw(
-                    self.h_finals_readback_host.host_ptr() as *mut c_void,
-                    self.scratch.x_attn,
+                rt.copy_dtoh_pinned_async(
+                    &mut self.h_finals_readback_host,
+                    0,
+                    x_attn_dev,
                     total_t * h * 4,
-                    self.rt.compute_stream,
+                    compute_stream,
                 )?;
             }
-            self.rt.copy_dtoh_async_raw(
-                self.logits_readback_host.host_ptr() as *mut c_void,
-                self.scratch.logits_f32,
+            rt.copy_dtoh_pinned_async(
+                &mut self.logits_readback_host,
+                0,
+                logits_dev,
                 total_t * vocab * 4,
-                self.rt.compute_stream,
+                compute_stream,
             )?;
         }
-        self.rt
-            .record_event(self.decode_done_ev, self.rt.compute_stream)?;
+        self.decode_done_ev.record(compute_stream)?;
 
         let t_wait = Instant::now();
-        self.rt.synchronize_event(self.decode_done_ev)?;
+        self.decode_done_ev.synchronize()?;
         self.host_pinned_in_use = false;
         self.mtp_k0_pinned_in_use = false;
         drop(_bell_active_guard);
@@ -672,31 +684,26 @@ impl<'a> Mistral5Model<'a> {
         }
 
         let mut greedy_out = Vec::with_capacity(total_t);
-        let argmax_idx_ptr = rb_base as *const u32;
-        let argmax_val_ptr = unsafe { rb_base.add(rb_val_off) as *const f32 };
-        for ti in 0..total_t {
-            let tok = unsafe { *argmax_idx_ptr.add(ti) };
-            let val = unsafe { *argmax_val_ptr.add(ti) };
+        {
+            let rb_u32 = self.decode_readback_host.as_u32_slice();
+            let rb_f32 = self.decode_readback_host.as_f32_slice();
+            let val_u32_off = rb_val_off / 4;
+            for ti in 0..total_t {
+                let tok = rb_u32[ti];
+                let val = rb_f32[val_u32_off + ti];
+                greedy_out.push((tok, val));
+            }
+        }
+        for &(tok, _) in &greedy_out {
             self.draft_vocab.observe_token(tok);
-            greedy_out.push((tok, val));
         }
 
         let mut outputs = Vec::new();
         match full_mode {
             FullLogitsMode::None => {}
             FullLogitsMode::Owned => {
-                let all_logits = unsafe {
-                    std::slice::from_raw_parts(
-                        self.logits_readback_host.host_ptr() as *const f32,
-                        total_t * vocab,
-                    )
-                };
-                let h_finals = unsafe {
-                    std::slice::from_raw_parts(
-                        self.h_finals_readback_host.host_ptr() as *const f32,
-                        total_t * h,
-                    )
-                };
+                let all_logits = &self.logits_readback_host.as_f32_slice()[..total_t * vocab];
+                let h_finals = &self.h_finals_readback_host.as_f32_slice()[..total_t * h];
                 outputs.reserve(total_t);
                 for ti in 0..total_t {
                     let layers = if ti + 1 == total_t {
@@ -714,23 +721,11 @@ impl<'a> Mistral5Model<'a> {
             FullLogitsMode::IntoBufs { logits, h_finals } => {
                 let total_logits = total_t * vocab;
                 logits.resize(total_logits, 0.0);
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        self.logits_readback_host.host_ptr() as *const f32,
-                        logits.as_mut_ptr(),
-                        total_logits,
-                    );
-                }
+                logits.copy_from_slice(&self.logits_readback_host.as_f32_slice()[..total_logits]);
                 if let Some(hf) = h_finals {
                     let total_h = total_t * h;
                     hf.resize(total_h, 0.0);
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            self.h_finals_readback_host.host_ptr() as *const f32,
-                            hf.as_mut_ptr(),
-                            total_h,
-                        );
-                    }
+                    hf.copy_from_slice(&self.h_finals_readback_host.as_f32_slice()[..total_h]);
                 }
             }
         }
@@ -742,12 +737,10 @@ impl<'a> Mistral5Model<'a> {
 
         let t_promo = Instant::now();
         if self.n_moe > 0 {
-            let raw_topk = unsafe {
-                std::slice::from_raw_parts(
-                    rb_base.add(rb_topk_off) as *const u32,
-                    self.n_moe * MAX_GRAPH_TOKENS * top_k,
-                )
-            };
+            let topk_u32_off = rb_topk_off / 4;
+            let topk_len = self.n_moe * MAX_GRAPH_TOKENS * top_k;
+            let raw_topk =
+                &self.decode_readback_host.as_u32_slice()[topk_u32_off..topk_u32_off + topk_len];
             let mut layer_experts = Vec::with_capacity(self.n_moe);
             for m in 0..self.n_moe {
                 let base = m * MAX_GRAPH_TOKENS * top_k;
@@ -836,14 +829,12 @@ impl<'a> Mistral5Model<'a> {
                         )?;
                         let dst_tk = self.step_params.step_topk_ids
                             + (m.moe_idx * MAX_GRAPH_TOKENS * top_k * 4) as u64;
-                        unsafe {
-                            check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                                dst_tk,
-                                self.scratch.moe_expert_ids,
-                                total_t * top_k * 4,
-                                stream,
-                            ))?;
-                        }
+                        self.rt.copy_dtod_async(
+                            dst_tk,
+                            self.scratch.moe_expert_ids,
+                            total_t * top_k * 4,
+                            stream,
+                        )?;
                         if sync_phases {
                             self.rt.blocking_sync_compute()?;
                             self.phase_profile.decode_gpu_moe_router_ns +=
@@ -929,7 +920,7 @@ impl<'a> Mistral5Model<'a> {
                                     enable_pdl,
                                 },
                             )?;
-                            self.rt.record_event(self.ring_ev, stream)?;
+                            self.ring_ev.record(stream)?;
                             self.bell_seq = self.bell_seq.wrapping_add(1);
                             let expected_seq = self.bell_seq;
 
@@ -963,7 +954,7 @@ impl<'a> Mistral5Model<'a> {
                             }
 
                             let t_rs = Instant::now();
-                            self.rt.synchronize_event(self.ring_ev)?;
+                            self.ring_ev.synchronize()?;
                             self.phase_profile.decode_ring_sync_ns +=
                                 t_rs.elapsed().as_nanos() as u64;
                             let t_bw = Instant::now();
@@ -986,7 +977,7 @@ impl<'a> Mistral5Model<'a> {
                         }
                         if tap.is_enabled() {
                             tap.tap_if_enabled(
-                                self.rt,
+                                &self.rt,
                                 stream,
                                 TapRequest {
                                     layer: b_idx,
@@ -998,7 +989,7 @@ impl<'a> Mistral5Model<'a> {
                                 },
                             )?;
                             tap.tap_if_enabled(
-                                self.rt,
+                                &self.rt,
                                 stream,
                                 TapRequest {
                                     layer: b_idx,
@@ -1010,7 +1001,7 @@ impl<'a> Mistral5Model<'a> {
                                 },
                             )?;
                             tap.tap_if_enabled(
-                                self.rt,
+                                &self.rt,
                                 stream,
                                 TapRequest {
                                     layer: b_idx,
@@ -1022,7 +1013,7 @@ impl<'a> Mistral5Model<'a> {
                                 },
                             )?;
                             tap.tap_if_enabled(
-                                self.rt,
+                                &self.rt,
                                 stream,
                                 TapRequest {
                                     layer: b_idx,
@@ -1077,7 +1068,7 @@ impl<'a> Mistral5Model<'a> {
             if tap.is_enabled() {
                 let last_stream_ptr = self.scratch.streams + ((total_t - 1) * s_cnt * h * 4) as u64;
                 tap.tap_if_enabled(
-                    self.rt,
+                    &self.rt,
                     stream,
                     TapRequest {
                         layer: b_idx,
@@ -1111,14 +1102,8 @@ impl<'a> Mistral5Model<'a> {
             for bi in 0..batch {
                 let dst_h = self.scratch.verify_h_finals + (bi * MAX_VERIFY_REPLAY * h * 4) as u64;
                 let src_h = self.scratch.x_attn + (bi * tokens_per_seq * h * 4) as u64;
-                unsafe {
-                    check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                        dst_h,
-                        src_h,
-                        tokens_per_seq * h * 4,
-                        stream,
-                    ))?;
-                }
+                self.rt
+                    .copy_dtod_async(dst_h, src_h, tokens_per_seq * h * 4, stream)?;
             }
         }
         if sync_phases {
@@ -1148,6 +1133,7 @@ impl<'a> Mistral5Model<'a> {
     }
 
     pub fn read_logits_row(&self, row: usize) -> Result<Vec<f32>, ModelError> {
+        self.ensure_not_demoted()?;
         if row >= MAX_LOGITS_BATCH {
             return Err(ModelError::InvalidConfig(format!(
                 "logits row {row} exceeds max batch {MAX_LOGITS_BATCH}"
@@ -1206,6 +1192,7 @@ impl<'a> Mistral5Model<'a> {
         seq_slot: usize,
         idx: usize,
     ) -> Result<bool, ModelError> {
+        self.ensure_not_demoted()?;
         let Some((bi, replay_len)) = self.verify_replay_bi(seq_slot) else {
             return Ok(false);
         };
@@ -1215,14 +1202,12 @@ impl<'a> Mistral5Model<'a> {
         self.rt.bind_current_thread()?;
         let h = self.m5_config.hidden_size;
         let src = self.scratch.verify_h_finals + ((bi * MAX_VERIFY_REPLAY + idx) * h * 4) as u64;
-        unsafe {
-            check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                self.seq_states[seq_slot].last_h_final,
-                src,
-                h * 4,
-                self.rt.compute_stream,
-            ))?;
-        }
+        self.rt.copy_dtod_async(
+            self.seq_states[seq_slot].last_h_final,
+            src,
+            h * 4,
+            self.rt.compute_stream,
+        )?;
         self.seq_states[seq_slot].has_last_h = true;
         Ok(true)
     }
@@ -1234,6 +1219,7 @@ impl<'a> Mistral5Model<'a> {
         snap_pos: usize,
         accepted_count: usize,
     ) -> Result<bool, ModelError> {
+        self.ensure_not_demoted()?;
         let Some((bi, replay_len)) = self.verify_replay_bi(seq_slot) else {
             return Ok(false);
         };
@@ -1245,14 +1231,12 @@ impl<'a> Mistral5Model<'a> {
         let enable_pdl = self.rt.info.is_sm120();
 
         if self.ckpt_bytes > 0 {
-            unsafe {
-                check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                    self.seq_states[seq_slot].s_state_buf,
-                    src_gdp_buf,
-                    self.ckpt_bytes,
-                    stream,
-                ))?;
-            }
+            self.rt.copy_dtod_async(
+                self.seq_states[seq_slot].s_state_buf,
+                src_gdp_buf,
+                self.ckpt_bytes,
+                stream,
+            )?;
         }
 
         let target_pos = snap_pos + accepted_count;
@@ -1288,7 +1272,7 @@ impl<'a> Mistral5Model<'a> {
                 let ab_stride =
                     self.m5_config.gdp_head_count * (1 + self.m5_config.gdp_householder_count);
                 let mut seg_graph = SegmentedCudaGraph::new();
-                seg_graph.capture_segment(self.rt, stream, |cap_stream| {
+                seg_graph.capture_segment(&self.rt, stream, |cap_stream| {
                     for block in &self.blocks {
                         if let BlockWeightPtrs::Gdp {
                             gdp_idx,
@@ -1356,14 +1340,8 @@ impl<'a> Mistral5Model<'a> {
         let h = self.m5_config.hidden_size;
         let src_h = self.scratch.verify_h_finals
             + ((bi * MAX_VERIFY_REPLAY + (accepted_count - 1)) * h * 4) as u64;
-        unsafe {
-            check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                self.seq_states[seq_slot].last_h_final,
-                src_h,
-                h * 4,
-                stream,
-            ))?;
-        }
+        self.rt
+            .copy_dtod_async(self.seq_states[seq_slot].last_h_final, src_h, h * 4, stream)?;
         self.seq_states[seq_slot].has_last_h = true;
         self.capture_aligned_ckpt_if_boundary(seq_slot)?;
         self.resolve_pending_verify_slot(seq_slot, accepted_count)?;

@@ -1,21 +1,92 @@
 use crate::commands::{load_chat_codec, parse_kv_dtype, parse_loop_breaker};
+use crate::service_adapter::daemon_snapshot_to_telemetry;
 use crate::{AuxModelsHost, EngineService};
 use caldera_codec::LoopBreakerMode;
-use caldera_core::{CalderaEngine, PolicyConfig, is_basalt_path};
-use caldera_hal::{DType, log_info, log_warn, read_mem_snapshot};
-use caldera_server::{
-    ControlAck, DebugTapConfig, DebugTapStatus, EmbeddingsRequest, EmbeddingsResponse,
-    GenerationRequest, GenerationStream, HardwareMemoryState, IdleReleaseAck, InferenceService,
-    ModelDescriptor, ModelResidency, ModelRuntimeState, RerankRequest, RerankResponse, ServerError,
-    ServiceUiSnapshot, SwapAbl4Request, SwapLoraRequest, TelemetryMetadata,
+use caldera_core::{
+    CalderaEngine, DaemonRuntime, DaemonRuntimeConfig, EngineError, PolicyConfig, is_basalt_path,
 };
-use serde::Deserialize;
-use std::collections::HashSet;
+use caldera_cuda::{VRAM_BROKER_SLAB_BYTES, VramBrokerConfig};
+use caldera_formats::BasaltFile;
+use caldera_hal::{
+    DType, HostMemoryBrokerConfig, HostMemoryBrokerSnapshot, log_info, log_warn, read_mem_snapshot,
+};
+use caldera_server::{
+    ControlAck, ControlTelemetryResponse, DebugTapConfig, DebugTapStatus, EmbeddingsRequest,
+    EmbeddingsResponse, GenerationRequest, GenerationStream, HardwareMemoryState, IdleReleaseAck,
+    InferenceService, ModelDescriptor, ModelResidency, ModelRuntimeState, ModelSlotTelemetry,
+    RerankRequest, RerankResponse, ServerError, ServiceUiSnapshot, SlotState, SwapAbl4Request,
+    SwapLoraRequest, TelemetryMetadata,
+};
+use serde::{Deserialize, Deserializer};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const IDLE_SWEEPER_POLL: Duration = Duration::from_millis(250);
+const DEFAULT_VRAM_HEADROOM_MIB: usize = 1331;
+const MIN_HOST_FREE_FOR_WARM_RAM_BYTES: u64 = 2 << 30;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelSlotState {
+    Cold,
+    Loading,
+    CoResidentVram,
+    Demoting,
+    WarmRam,
+    Promoting,
+}
+
+impl ModelSlotState {
+    pub const fn to_residency(self) -> ModelResidency {
+        match self {
+            Self::Cold => ModelResidency::Cold,
+            Self::Loading => ModelResidency::Loading,
+            Self::CoResidentVram => ModelResidency::CoResidentVram,
+            Self::Demoting => ModelResidency::Demoting,
+            Self::WarmRam => ModelResidency::WarmRam,
+            Self::Promoting => ModelResidency::Promoting,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        self.to_residency().as_snake_str()
+    }
+
+    const fn is_transitioning(self) -> bool {
+        matches!(self, Self::Loading | Self::Demoting | Self::Promoting)
+    }
+}
+
+fn deserialize_preload<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    match Option::<OneOrMany>::deserialize(deserializer)? {
+        None => Ok(Vec::new()),
+        Some(OneOrMany::One(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(Vec::new())
+            } else {
+                Ok(vec![trimmed.to_string()])
+            }
+        }
+        Some(OneOrMany::Many(v)) => Ok(v
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()),
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RegistryModelConfig {
@@ -48,6 +119,8 @@ pub struct RegistryModelConfig {
     #[serde(default)]
     pub park_dir: Option<PathBuf>,
     #[serde(default)]
+    pub idle_demote_secs: Option<u64>,
+    #[serde(default)]
     pub idle_unload_secs: Option<u64>,
 }
 
@@ -61,8 +134,8 @@ pub struct ServeConfig {
     pub log_level: Option<String>,
     #[serde(default)]
     pub default_model: Option<String>,
-    #[serde(default)]
-    pub preload: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_preload")]
+    pub preload: Vec<String>,
     #[serde(default)]
     pub embed_model: Option<PathBuf>,
     #[serde(default)]
@@ -70,12 +143,16 @@ pub struct ServeConfig {
     #[serde(default)]
     pub vram_headroom_mib: Option<usize>,
     #[serde(default)]
+    pub idle_demote_secs: Option<u64>,
+    #[serde(default)]
     pub idle_unload_secs: Option<u64>,
     #[serde(default)]
     pub ui_monitor: Option<bool>,
     #[serde(default)]
     pub models: Vec<RegistryModelConfig>,
 }
+
+pub type RegistryConfig = ServeConfig;
 
 impl ServeConfig {
     pub fn from_file(path: &Path) -> Result<Self, String> {
@@ -93,14 +170,158 @@ struct ResolvedModelEntry {
     policy: PolicyConfig,
     tokenizer_dir: Option<PathBuf>,
     loop_breaker: LoopBreakerMode,
+    idle_demote_secs: u64,
     idle_unload_secs: u64,
 }
 
-struct ActiveModel {
-    id: String,
-    service: Arc<EngineService>,
-    last_used_ms: Arc<AtomicU64>,
-    idle_unload_secs: u64,
+struct SlotInner {
+    state: ModelSlotState,
+    service: Option<Arc<EngineService>>,
+    pending_dispatch: usize,
+    last_used_ms: u64,
+    last_vram_bytes: usize,
+}
+
+struct ModelSlot {
+    entry: ResolvedModelEntry,
+    is_default: bool,
+    inner: Mutex<SlotInner>,
+    state_cv: Condvar,
+    last_used_atomic: Arc<AtomicU64>,
+}
+
+impl ModelSlot {
+    fn new(entry: ResolvedModelEntry, is_default: bool) -> Arc<Self> {
+        Arc::new(Self {
+            entry,
+            is_default,
+            inner: Mutex::new(SlotInner {
+                state: ModelSlotState::Cold,
+                service: None,
+                pending_dispatch: 0,
+                last_used_ms: 0,
+                last_vram_bytes: 0,
+            }),
+            state_cv: Condvar::new(),
+            last_used_atomic: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    fn effective_last_used_ms(&self, inner: &SlotInner) -> u64 {
+        inner
+            .last_used_ms
+            .max(self.last_used_atomic.load(Ordering::Acquire))
+    }
+
+    fn active_count_locked(&self, inner: &SlotInner) -> usize {
+        inner
+            .pending_dispatch
+            .saturating_add(inner.service.as_ref().map_or(0, |s| s.in_flight()))
+    }
+
+    fn touch_locked(&self, inner: &mut SlotInner, epoch: Instant) {
+        let now = elapsed_ms(epoch);
+        inner.last_used_ms = now;
+        self.last_used_atomic.store(now, Ordering::Release);
+    }
+
+    fn runtime_state(&self) -> ModelRuntimeState {
+        let (state, svc_opt, pending, last_used_ms) = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                inner.state,
+                inner.service.clone(),
+                inner.pending_dispatch,
+                self.effective_last_used_ms(&inner),
+            )
+        };
+        let (vram_mib, host_ram_mib, ctx_size, kv_dtype, in_flight) = if let Some(ref svc) = svc_opt
+        {
+            let eng = svc.engine();
+            let vram = if state == ModelSlotState::CoResidentVram {
+                (eng.vram_used_bytes() as u64) / (1 << 20)
+            } else {
+                0
+            };
+            let host_ram = if state != ModelSlotState::Cold {
+                (eng.host_ram_used_bytes() as u64) / (1 << 20)
+            } else {
+                0
+            };
+            let startup = eng.startup_info();
+            (
+                vram,
+                host_ram,
+                Some(startup.ctx_size),
+                Some(kv_dtype_label(startup.kv_dtype).to_string()),
+                svc.in_flight(),
+            )
+        } else {
+            (
+                0,
+                0,
+                Some(self.entry.policy.ctx_size),
+                Some(kv_dtype_label(self.entry.policy.kv_dtype).to_string()),
+                0,
+            )
+        };
+        ModelRuntimeState {
+            id: self.entry.id.clone(),
+            residency: state.to_residency(),
+            active: state == ModelSlotState::CoResidentVram,
+            vram_mib,
+            ram_mib: host_ram_mib,
+            host_ram_mib,
+            ctx_size,
+            kv_dtype,
+            active_requests: pending.saturating_add(in_flight),
+            last_used_ms,
+            aliases: self.entry.aliases.clone(),
+            is_default: self.is_default,
+        }
+    }
+}
+
+struct SlotDispatchGuard {
+    slot: Arc<ModelSlot>,
+}
+
+impl Drop for SlotDispatchGuard {
+    fn drop(&mut self) {
+        let mut inner = self.slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.pending_dispatch = inner.pending_dispatch.saturating_sub(1);
+        self.slot.state_cv.notify_all();
+    }
+}
+
+struct SlotRollbackGuard {
+    slot: Arc<ModelSlot>,
+    revert_state: ModelSlotState,
+    armed: bool,
+}
+
+impl SlotRollbackGuard {
+    fn new(slot: Arc<ModelSlot>, revert_state: ModelSlotState) -> Self {
+        Self {
+            slot,
+            revert_state,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SlotRollbackGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut inner = self.slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.state = self.revert_state;
+            self.slot.state_cv.notify_all();
+        }
+    }
 }
 
 fn elapsed_ms(epoch: Instant) -> u64 {
@@ -116,6 +337,100 @@ fn kv_dtype_label(dt: DType) -> &'static str {
         DType::Bf16 => "bf16",
         _ => "other",
     }
+}
+
+fn is_oom_engine_error(err: &EngineError) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("out of memory")
+        || msg.contains("outofarena")
+        || msg.contains("out of arena")
+        || msg.contains("driver(2)")
+}
+
+fn estimate_model_min_vram_bytes(entry: &ResolvedModelEntry) -> usize {
+    let path = &entry.policy.model_path;
+    if is_basalt_path(path)
+        && let Ok(bf) = BasaltFile::open(path)
+    {
+        if bf.experts_layout.is_some() {
+            let mut non_expert: u64 = 0;
+            for sec in bf.sections() {
+                let lc = sec.name.to_ascii_lowercase();
+                if !lc.contains("expert") {
+                    non_expert = non_expert.saturating_add(sec.bytes);
+                }
+            }
+            let min_arena = if non_expert > (512 << 20) {
+                2u64 << 30
+            } else {
+                256u64 << 20
+            };
+            return usize::try_from(non_expert.saturating_add(min_arena)).unwrap_or(usize::MAX);
+        }
+        let mut gpu_bytes: u64 = 0;
+        for sec in bf.sections() {
+            let lc = sec.name.to_ascii_lowercase();
+            if !lc.contains("embed") && !lc.contains("tok") {
+                gpu_bytes = gpu_bytes.saturating_add(sec.bytes);
+            }
+        }
+        if gpu_bytes == 0 {
+            gpu_bytes = bf.header.file_bytes;
+        }
+        let overhead = if gpu_bytes > (1u64 << 30) {
+            512u64 << 20
+        } else {
+            256u64 << 20
+        };
+        return usize::try_from(gpu_bytes.saturating_add(overhead)).unwrap_or(usize::MAX);
+    }
+    if path.is_file()
+        && let Ok(meta) = std::fs::metadata(path)
+    {
+        return usize::try_from(meta.len().saturating_add(256u64 << 20)).unwrap_or(usize::MAX);
+    }
+    if path.is_dir()
+        && let Ok(rd) = std::fs::read_dir(path)
+    {
+        let mut sum = 0u64;
+        for item in rd.flatten() {
+            let p = item.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("safetensors")
+                && let Ok(meta) = item.metadata()
+            {
+                sum = sum.saturating_add(meta.len());
+            }
+        }
+        if sum > 0 {
+            return usize::try_from(sum.saturating_add(256u64 << 20)).unwrap_or(usize::MAX);
+        }
+    }
+    256usize << 20
+}
+
+fn host_ram_is_tight_for_warm_ram(snap: &HostMemoryBrokerSnapshot, extra_bytes: usize) -> bool {
+    let extra = extra_bytes as u64;
+    if snap.mem_available_bytes > 0
+        && snap.mem_available_bytes < extra.saturating_add(MIN_HOST_FREE_FOR_WARM_RAM_BYTES)
+    {
+        return true;
+    }
+    if let (Some(max_b), Some(cur_b)) = (snap.cgroup_max_bytes, snap.cgroup_current_bytes)
+        && max_b > 0
+        && cur_b.saturating_add(extra).saturating_mul(10) >= max_b.saturating_mul(9)
+    {
+        return true;
+    }
+    false
+}
+
+fn driver_free_vram_bytes(daemon: &DaemonRuntime) -> Option<usize> {
+    if !daemon.device().is_context_retained() {
+        return None;
+    }
+    let rt = daemon.device().runtime().ok()?;
+    let _ = rt.bind_current_thread();
+    rt.free_vram().ok().map(|(free, _)| free)
 }
 
 fn build_resolved_entries(cfg: &ServeConfig) -> Result<Vec<ResolvedModelEntry>, String> {
@@ -189,6 +504,7 @@ fn build_resolved_entries(cfg: &ServeConfig) -> Result<Vec<ResolvedModelEntry>, 
         policy.park_dir = m.park_dir.clone();
         policy.idle_unload_secs = 0;
 
+        let idle_demote_secs = m.idle_demote_secs.or(cfg.idle_demote_secs).unwrap_or(0);
         let idle_unload_secs = m.idle_unload_secs.or(cfg.idle_unload_secs).unwrap_or(0);
 
         out.push(ResolvedModelEntry {
@@ -197,18 +513,173 @@ fn build_resolved_entries(cfg: &ServeConfig) -> Result<Vec<ResolvedModelEntry>, 
             policy,
             tokenizer_dir: m.tokenizer.clone(),
             loop_breaker: resolved_lb,
+            idle_demote_secs,
             idle_unload_secs,
         });
     }
     Ok(out)
 }
 
+fn demote_slot_inner(
+    slot: &Arc<ModelSlot>,
+    allow_unload_fallback: bool,
+) -> Result<bool, ServerError> {
+    let svc = {
+        let mut inner = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match inner.state {
+            ModelSlotState::WarmRam => return Ok(false),
+            ModelSlotState::Cold => {
+                return Err(ServerError::BadRequest(format!(
+                    "model '{}' is cold and cannot be demoted",
+                    slot.entry.id
+                )));
+            }
+            ModelSlotState::Loading | ModelSlotState::Demoting | ModelSlotState::Promoting => {
+                return Err(ServerError::ServiceUnavailable(format!(
+                    "model '{}' is currently {}",
+                    slot.entry.id,
+                    inner.state.as_str()
+                )));
+            }
+            ModelSlotState::CoResidentVram => {
+                let active = slot.active_count_locked(&inner);
+                if active > 0 {
+                    return Err(ServerError::ServiceUnavailable(format!(
+                        "model '{}' has {active} active requests",
+                        slot.entry.id
+                    )));
+                }
+                let Some(svc) = inner.service.clone() else {
+                    inner.state = ModelSlotState::Cold;
+                    slot.state_cv.notify_all();
+                    return Ok(false);
+                };
+                inner.last_vram_bytes = svc.engine().vram_used_bytes();
+                inner.state = ModelSlotState::Demoting;
+                svc
+            }
+        }
+    };
+
+    match svc.engine().demote_to_warm_ram() {
+        Ok(freed_bytes) => {
+            let host_ram_mib = (svc.engine().host_ram_used_bytes() as u64) / (1 << 20);
+            {
+                let mut inner = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.state = ModelSlotState::WarmRam;
+                slot.state_cv.notify_all();
+            }
+            log_info(
+                "registry",
+                &format!(
+                    "demoted model=\"{}\" freed_vram_mib={} host_ram_mib={}",
+                    slot.entry.id,
+                    (freed_bytes as u64) / (1 << 20),
+                    host_ram_mib
+                ),
+            );
+            Ok(true)
+        }
+        Err(err) => {
+            if allow_unload_fallback {
+                let old = {
+                    let mut inner = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    inner.state = ModelSlotState::Cold;
+                    inner.last_vram_bytes = 0;
+                    let taken = inner.service.take();
+                    slot.state_cv.notify_all();
+                    taken
+                };
+                if let Some(old_svc) = old {
+                    old_svc.mark_retired();
+                    let _ = old_svc.idle_release();
+                    drop(old_svc);
+                }
+                log_info(
+                    "registry",
+                    &format!(
+                        "demote unsupported for model=\"{}\" ({err}); unloaded to cold",
+                        slot.entry.id
+                    ),
+                );
+                Ok(true)
+            } else {
+                let mut inner = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.state = if svc.engine().is_gpu_resident() {
+                    ModelSlotState::CoResidentVram
+                } else if svc.engine().is_demoted() {
+                    ModelSlotState::WarmRam
+                } else {
+                    ModelSlotState::Cold
+                };
+                slot.state_cv.notify_all();
+                Err(ServerError::BadRequest(err.to_string()))
+            }
+        }
+    }
+}
+
+fn unload_slot_inner(slot: &Arc<ModelSlot>, wait_for_in_flight: bool) -> (bool, usize) {
+    let old = {
+        let mut inner = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.state == ModelSlotState::Cold && inner.service.is_none() {
+            return (false, 0);
+        }
+        let active = slot.active_count_locked(&inner);
+        if active > 0 && !wait_for_in_flight {
+            return (false, active);
+        }
+        inner.state = ModelSlotState::Cold;
+        inner.last_vram_bytes = 0;
+        let taken = inner.service.take();
+        slot.state_cv.notify_all();
+        taken
+    };
+    if let Some(svc) = old {
+        svc.mark_retired();
+        if wait_for_in_flight {
+            while svc.in_flight() > 0 {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let _ = svc.idle_release();
+        drop(svc);
+        return (true, 0);
+    }
+    (false, 0)
+}
+
+fn all_slots_cold(slots: &HashMap<String, Arc<ModelSlot>>) -> bool {
+    slots.values().all(|slot| {
+        let inner = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.state == ModelSlotState::Cold && inner.service.is_none()
+    })
+}
+
+fn release_device_if_all_cold(
+    slots: &HashMap<String, Arc<ModelSlot>>,
+    daemon_slot: &Mutex<Option<Arc<DaemonRuntime>>>,
+) {
+    if !all_slots_cold(slots) {
+        return;
+    }
+    let daemon_opt = daemon_slot
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(daemon) = daemon_opt {
+        let _ = daemon.release_device_if_idle();
+    }
+}
+
 pub struct ModelRegistryService {
     entries: Vec<ResolvedModelEntry>,
+    slots: Arc<HashMap<String, Arc<ModelSlot>>>,
     default_model: Option<String>,
     aux: Option<Arc<AuxModelsHost>>,
-    active: Arc<RwLock<Option<ActiveModel>>>,
-    swap_mu: Arc<Mutex<()>>,
+    daemon: Arc<Mutex<Option<Arc<DaemonRuntime>>>>,
+    daemon_config: DaemonRuntimeConfig,
+    lifecycle_mu: Arc<Mutex<()>>,
     epoch: Instant,
     created: u64,
     idle_stop: Arc<(Mutex<bool>, Condvar)>,
@@ -216,7 +687,36 @@ pub struct ModelRegistryService {
 }
 
 impl ModelRegistryService {
+    pub fn daemon_config_for(cfg: &ServeConfig) -> DaemonRuntimeConfig {
+        let headroom_mib = cfg
+            .vram_headroom_mib
+            .or_else(|| cfg.models.iter().find_map(|m| m.vram_headroom_mib))
+            .unwrap_or(DEFAULT_VRAM_HEADROOM_MIB);
+        let headroom_bytes = headroom_mib.saturating_mul(1 << 20);
+        let max_ram_gib = cfg.models.iter().filter_map(|m| m.max_ram_gib).max();
+        DaemonRuntimeConfig {
+            vram_broker: VramBrokerConfig {
+                budget_bytes: None,
+                headroom_bytes,
+                slab_bytes: VRAM_BROKER_SLAB_BYTES,
+                enforce_live_headroom: headroom_bytes > 0,
+            },
+            host_memory_broker: HostMemoryBrokerConfig::with_max_ram(max_ram_gib.map(|g| g << 30)),
+            spawn_nvml_watcher: headroom_bytes > 0,
+            ..DaemonRuntimeConfig::default()
+        }
+    }
+
     pub fn from_config(cfg: &ServeConfig, aux: Option<Arc<AuxModelsHost>>) -> Result<Self, String> {
+        let daemon = aux.as_ref().and_then(|a| a.daemon().cloned());
+        Self::from_config_with_daemon(cfg, daemon, aux)
+    }
+
+    pub fn from_config_with_daemon(
+        cfg: &ServeConfig,
+        daemon: Option<Arc<DaemonRuntime>>,
+        aux: Option<Arc<AuxModelsHost>>,
+    ) -> Result<Self, String> {
         let entries = build_resolved_entries(cfg)?;
         if entries.is_empty() && aux.is_none() {
             return Err(
@@ -241,66 +741,117 @@ impl ModelRegistryService {
             .unwrap_or(1_700_000_000);
         let epoch = Instant::now();
 
-        let active: Arc<RwLock<Option<ActiveModel>>> = Arc::new(RwLock::new(None));
-        let swap_mu = Arc::new(Mutex::new(()));
+        let mut slots_map = HashMap::with_capacity(entries.len());
+        for entry in &entries {
+            let is_def = default_model.as_deref() == Some(entry.id.as_str());
+            slots_map.insert(entry.id.clone(), ModelSlot::new(entry.clone(), is_def));
+        }
+        let slots = Arc::new(slots_map);
+        let initial_daemon = daemon.or_else(|| aux.as_ref().and_then(|a| a.daemon().cloned()));
+        let daemon_slot = Arc::new(Mutex::new(initial_daemon));
+        let daemon_config = Self::daemon_config_for(cfg);
+        let lifecycle_mu = Arc::new(Mutex::new(()));
         let idle_stop = Arc::new((Mutex::new(false), Condvar::new()));
 
-        let any_idle = entries.iter().any(|e| e.idle_unload_secs > 0);
+        let any_idle = entries
+            .iter()
+            .any(|e| e.idle_unload_secs > 0 || e.idle_demote_secs > 0);
         let idle_handle = if any_idle {
             let stop_c = Arc::clone(&idle_stop);
-            let active_c = Arc::clone(&active);
-            let swap_c = Arc::clone(&swap_mu);
+            let slots_c = Arc::clone(&slots);
+            let lifecycle_c = Arc::clone(&lifecycle_mu);
+            let daemon_c = Arc::clone(&daemon_slot);
             Some(thread::spawn(move || {
                 let (lock, cv) = &*stop_c;
-                let mut stop = lock.lock().unwrap();
+                let mut stop = lock.lock().unwrap_or_else(|e| e.into_inner());
                 while !*stop {
-                    let (g, _) = cv.wait_timeout(stop, Duration::from_secs(1)).unwrap();
+                    let (g, _) = cv
+                        .wait_timeout(stop, IDLE_SWEEPER_POLL)
+                        .unwrap_or_else(|e| e.into_inner());
                     stop = g;
                     if *stop {
                         break;
                     }
                     drop(stop);
-                    let should_unload = {
-                        let guard = active_c.read().unwrap();
-                        if let Some(ref cur) = *guard
-                            && cur.idle_unload_secs > 0
-                            && cur.service.in_flight() == 0
-                        {
-                            let idle_ms = elapsed_ms(epoch)
-                                .saturating_sub(cur.last_used_ms.load(Ordering::Acquire));
-                            idle_ms >= cur.idle_unload_secs.saturating_mul(1000)
-                        } else {
-                            false
+
+                    let now_ms = elapsed_ms(epoch);
+                    let mut to_unload: Vec<Arc<ModelSlot>> = Vec::new();
+                    let mut to_demote: Vec<Arc<ModelSlot>> = Vec::new();
+                    for slot in slots_c.values() {
+                        let inner = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if !matches!(
+                            inner.state,
+                            ModelSlotState::CoResidentVram | ModelSlotState::WarmRam
+                        ) {
+                            continue;
                         }
-                    };
-                    if should_unload && let Ok(_swap_guard) = swap_c.try_lock() {
-                        let old = {
-                            let mut guard = active_c.write().unwrap();
-                            let still_idle = guard.as_ref().is_some_and(|cur| {
-                                cur.idle_unload_secs > 0
-                                    && cur.service.in_flight() == 0
-                                    && elapsed_ms(epoch)
-                                        .saturating_sub(cur.last_used_ms.load(Ordering::Acquire))
-                                        >= cur.idle_unload_secs.saturating_mul(1000)
-                            });
-                            if still_idle {
-                                let taken = guard.take();
-                                if let Some(ref t) = taken {
-                                    t.service.mark_retired();
-                                }
-                                taken
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some(old) = old {
-                            let id = old.id.clone();
-                            let _ = old.service.idle_release();
-                            drop(old);
-                            log_info("registry", &format!("idle-unloaded model=\"{id}\""));
+                        if slot.active_count_locked(&inner) > 0 {
+                            continue;
+                        }
+                        let idle_ms = now_ms.saturating_sub(slot.effective_last_used_ms(&inner));
+                        if slot.entry.idle_unload_secs > 0
+                            && idle_ms >= slot.entry.idle_unload_secs.saturating_mul(1000)
+                        {
+                            to_unload.push(Arc::clone(slot));
+                        } else if inner.state == ModelSlotState::CoResidentVram
+                            && slot.entry.idle_demote_secs > 0
+                            && idle_ms >= slot.entry.idle_demote_secs.saturating_mul(1000)
+                        {
+                            to_demote.push(Arc::clone(slot));
                         }
                     }
-                    stop = lock.lock().unwrap();
+
+                    if (!to_unload.is_empty() || !to_demote.is_empty())
+                        && let Ok(_life_guard) = lifecycle_c.try_lock()
+                    {
+                        let mut any_unloaded = false;
+                        for slot in to_unload {
+                            let still_due = {
+                                let inner = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                matches!(
+                                    inner.state,
+                                    ModelSlotState::CoResidentVram | ModelSlotState::WarmRam
+                                ) && slot.active_count_locked(&inner) == 0
+                                    && elapsed_ms(epoch)
+                                        .saturating_sub(slot.effective_last_used_ms(&inner))
+                                        >= slot.entry.idle_unload_secs.saturating_mul(1000)
+                            };
+                            if still_due {
+                                let (released, _) = unload_slot_inner(&slot, false);
+                                if released {
+                                    any_unloaded = true;
+                                    log_info(
+                                        "registry",
+                                        &format!("idle-unloaded model=\"{}\"", slot.entry.id),
+                                    );
+                                }
+                            }
+                        }
+                        for slot in to_demote {
+                            let still_due = {
+                                let inner = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                inner.state == ModelSlotState::CoResidentVram
+                                    && slot.active_count_locked(&inner) == 0
+                                    && elapsed_ms(epoch)
+                                        .saturating_sub(slot.effective_last_used_ms(&inner))
+                                        >= slot.entry.idle_demote_secs.saturating_mul(1000)
+                            };
+                            if still_due && let Err(err) = demote_slot_inner(&slot, false) {
+                                log_warn(
+                                    "registry",
+                                    &format!(
+                                        "idle-demote skipped model=\"{}\": {err}",
+                                        slot.entry.id
+                                    ),
+                                );
+                            }
+                        }
+                        if any_unloaded {
+                            release_device_if_all_cold(&slots_c, &daemon_c);
+                        }
+                    }
+
+                    stop = lock.lock().unwrap_or_else(|e| e.into_inner());
                 }
             }))
         } else {
@@ -309,25 +860,53 @@ impl ModelRegistryService {
 
         let svc = Self {
             entries,
+            slots,
             default_model,
             aux,
-            active,
-            swap_mu,
+            daemon: daemon_slot,
+            daemon_config,
+            lifecycle_mu,
             epoch,
             created,
             idle_stop,
             idle_thread: Mutex::new(idle_handle),
         };
 
-        if let Some(ref preload) = cfg.preload {
+        for preload_id in &cfg.preload {
             let target = svc
-                .resolve_entry(preload)
+                .resolve_entry(preload_id)
                 .map_err(|e| format!("preload failed: {e}"))?;
-            svc.load_and_activate(&target)
+            let (_eng_svc, _guard) = svc
+                .ensure_resident(&target, false)
                 .map_err(|e| format!("preload '{}' failed: {e}", target.id))?;
         }
 
         Ok(svc)
+    }
+
+    pub fn daemon(&self) -> Option<Arc<DaemonRuntime>> {
+        self.daemon
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn slot_state(&self, model_id: &str) -> Option<ModelSlotState> {
+        let resolved = self.resolve_entry(model_id).ok()?;
+        let slot = self.slots.get(&resolved.id)?;
+        let inner = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Some(inner.state)
+    }
+
+    fn get_or_init_daemon(&self) -> Result<Arc<DaemonRuntime>, ServerError> {
+        let mut guard = self.daemon.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref existing) = *guard {
+            return Ok(Arc::clone(existing));
+        }
+        let created = DaemonRuntime::new(self.daemon_config.clone())
+            .map_err(|e| ServerError::Internal(format!("daemon runtime init failed: {e}")))?;
+        *guard = Some(Arc::clone(&created));
+        Ok(created)
     }
 
     pub fn model_ids(&self) -> Vec<String> {
@@ -360,39 +939,310 @@ impl ModelRegistryService {
             })
     }
 
-    fn unload_active_locked(&self) -> Option<String> {
-        let old = {
-            let mut guard = self.active.write().unwrap();
-            let taken = guard.take()?;
-            taken.service.mark_retired();
-            taken
-        };
-        let old_id = old.id.clone();
-        while old.service.in_flight() > 0 {
-            thread::sleep(Duration::from_millis(20));
-        }
-        let _ = old.service.idle_release();
-        drop(old);
-        Some(old_id)
+    fn slot_for(&self, id: &str) -> Result<Arc<ModelSlot>, ServerError> {
+        self.slots
+            .get(id)
+            .cloned()
+            .ok_or_else(|| ServerError::NotFound(format!("model '{id}' not found")))
     }
 
-    fn load_and_activate(
+    fn pick_lru_idle_peer(&self, exclude_id: &str) -> Option<(Arc<ModelSlot>, Arc<EngineService>)> {
+        let mut best: Option<(u64, Arc<ModelSlot>, Arc<EngineService>)> = None;
+        for (id, slot) in self.slots.iter() {
+            if id == exclude_id {
+                continue;
+            }
+            let inner = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.state != ModelSlotState::CoResidentVram {
+                continue;
+            }
+            if slot.active_count_locked(&inner) > 0 {
+                continue;
+            }
+            let Some(ref svc) = inner.service else {
+                continue;
+            };
+            let ts = slot.effective_last_used_ms(&inner);
+            if best.as_ref().is_none_or(|(best_ts, _, _)| ts < *best_ts) {
+                best = Some((ts, Arc::clone(slot), Arc::clone(svc)));
+            }
+        }
+        best.map(|(_, slot, svc)| (slot, svc))
+    }
+
+    fn evict_one_lru_idle_peer_locked(
         &self,
-        entry: &ResolvedModelEntry,
-    ) -> Result<Arc<EngineService>, ServerError> {
-        let _swap_guard = self.swap_mu.lock().unwrap();
-        {
-            let guard = self.active.read().unwrap();
-            if let Some(ref cur) = *guard
-                && cur.id == entry.id
-            {
-                cur.last_used_ms
-                    .store(elapsed_ms(self.epoch), Ordering::Release);
-                return Ok(Arc::clone(&cur.service));
+        daemon: &Arc<DaemonRuntime>,
+        exclude_id: &str,
+    ) -> bool {
+        let Some((peer_slot, peer_svc)) = self.pick_lru_idle_peer(exclude_id) else {
+            return false;
+        };
+        let extra_host_bytes = peer_svc.engine().warm_ram_demote_extra_bytes();
+        let hb_snap = daemon.host_memory_broker().snapshot();
+        if host_ram_is_tight_for_warm_ram(&hb_snap, extra_host_bytes) {
+            let (unloaded, _) = unload_slot_inner(&peer_slot, false);
+            if unloaded {
+                log_info(
+                    "registry",
+                    &format!(
+                        "evicted model=\"{}\" to cold (host RAM tight)",
+                        peer_slot.entry.id
+                    ),
+                );
+            }
+            return unloaded;
+        }
+        match demote_slot_inner(&peer_slot, true) {
+            Ok(changed) => changed,
+            Err(_) => {
+                let (unloaded, _) = unload_slot_inner(&peer_slot, false);
+                unloaded
+            }
+        }
+    }
+
+    fn ensure_vram_headroom_locked(
+        &self,
+        daemon: &Arc<DaemonRuntime>,
+        target_id: &str,
+        needed_bytes: usize,
+    ) {
+        let Ok(broker) = daemon.vram_broker() else {
+            return;
+        };
+        let broker_snap = broker.snapshot();
+        let headroom = broker_snap.headroom_bytes;
+        let desired_driver_free = needed_bytes.saturating_add(headroom);
+        let slab_bytes = broker.slab_bytes();
+
+        let broker_tight = |snap: &caldera_cuda::VramBrokerSnapshot| -> bool {
+            if snap.budget_bytes == 0 {
+                return false;
+            }
+            let max_slabs = broker.max_slabs();
+            let used_slabs = snap
+                .total_leased_slabs()
+                .saturating_add(snap.transient_slabs);
+            let avail_slabs = max_slabs.saturating_sub(used_slabs);
+            avail_slabs == 0
+        };
+
+        let driver_short = || -> usize {
+            driver_free_vram_bytes(daemon)
+                .map(|free| desired_driver_free.saturating_sub(free))
+                .unwrap_or(0)
+        };
+
+        let need_reclaim = driver_short() > 0 && broker.snapshot().free_physical_slabs > 0;
+        if need_reclaim {
+            let _ = broker.release_all_free_slabs();
+        }
+
+        let deficit = driver_short();
+        if deficit > 0 || broker_tight(&broker.snapshot()) {
+            let shrink_target = deficit.max(slab_bytes);
+            let peers: Vec<Arc<EngineService>> = self
+                .slots
+                .iter()
+                .filter(|(id, _)| id.as_str() != target_id)
+                .filter_map(|(_, slot)| {
+                    let inner = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    (inner.state == ModelSlotState::CoResidentVram)
+                        .then(|| inner.service.clone())
+                        .flatten()
+                })
+                .collect();
+            let mut shrunk_total = 0usize;
+            for peer in peers {
+                if shrunk_total >= shrink_target && !broker_tight(&broker.snapshot()) {
+                    break;
+                }
+                let rem = shrink_target.saturating_sub(shrunk_total).max(slab_bytes);
+                if let Ok(freed) = peer.engine().shrink_vram_for_peer(rem) {
+                    shrunk_total = shrunk_total.saturating_add(freed);
+                }
+            }
+            if driver_short() > 0 && broker.snapshot().free_physical_slabs > 0 {
+                let _ = broker.release_all_free_slabs();
             }
         }
 
+        while driver_short() > 0 || broker_tight(&broker.snapshot()) {
+            if !self.evict_one_lru_idle_peer_locked(daemon, target_id) {
+                break;
+            }
+            if driver_short() > 0 && broker.snapshot().free_physical_slabs > 0 {
+                let _ = broker.release_all_free_slabs();
+            }
+        }
+    }
+
+    fn ensure_resident(
+        &self,
+        entry: &ResolvedModelEntry,
+        reserve_dispatch: bool,
+    ) -> Result<(Arc<EngineService>, Option<SlotDispatchGuard>), ServerError> {
+        let slot = self.slot_for(&entry.id)?;
+
+        loop {
+            {
+                let mut inner = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+                while inner.state.is_transitioning() {
+                    inner = slot.state_cv.wait(inner).unwrap_or_else(|e| e.into_inner());
+                }
+                if inner.state == ModelSlotState::CoResidentVram
+                    && let Some(ref svc) = inner.service
+                {
+                    let svc = Arc::clone(svc);
+                    slot.touch_locked(&mut inner, self.epoch);
+                    let guard = if reserve_dispatch {
+                        inner.pending_dispatch = inner.pending_dispatch.saturating_add(1);
+                        Some(SlotDispatchGuard {
+                            slot: Arc::clone(&slot),
+                        })
+                    } else {
+                        None
+                    };
+                    return Ok((svc, guard));
+                }
+            }
+
+            let _life_guard = self.lifecycle_mu.lock().unwrap_or_else(|e| e.into_inner());
+            let action = {
+                let mut inner = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+                match inner.state {
+                    ModelSlotState::CoResidentVram => {
+                        if let Some(ref svc) = inner.service {
+                            let svc = Arc::clone(svc);
+                            slot.touch_locked(&mut inner, self.epoch);
+                            let guard = if reserve_dispatch {
+                                inner.pending_dispatch = inner.pending_dispatch.saturating_add(1);
+                                Some(SlotDispatchGuard {
+                                    slot: Arc::clone(&slot),
+                                })
+                            } else {
+                                None
+                            };
+                            return Ok((svc, guard));
+                        }
+                        inner.state = ModelSlotState::Loading;
+                        None
+                    }
+                    ModelSlotState::WarmRam => {
+                        if let Some(svc) = inner.service.clone() {
+                            inner.state = ModelSlotState::Promoting;
+                            Some((svc, inner.last_vram_bytes))
+                        } else {
+                            inner.state = ModelSlotState::Loading;
+                            None
+                        }
+                    }
+                    ModelSlotState::Cold => {
+                        inner.state = ModelSlotState::Loading;
+                        None
+                    }
+                    ModelSlotState::Loading
+                    | ModelSlotState::Demoting
+                    | ModelSlotState::Promoting => continue,
+                }
+            };
+
+            if let Some((svc, last_vram_bytes)) = action {
+                return self.promote_slot_locked(&slot, svc, last_vram_bytes, reserve_dispatch);
+            }
+            return self.cold_load_slot_locked(&slot, entry, reserve_dispatch);
+        }
+    }
+
+    fn promote_slot_locked(
+        &self,
+        slot: &Arc<ModelSlot>,
+        svc: Arc<EngineService>,
+        last_vram_bytes: usize,
+        reserve_dispatch: bool,
+    ) -> Result<(Arc<EngineService>, Option<SlotDispatchGuard>), ServerError> {
+        let mut rollback = SlotRollbackGuard::new(Arc::clone(slot), ModelSlotState::WarmRam);
+        let daemon = Arc::clone(svc.engine().daemon());
+        let needed_bytes = if last_vram_bytes > 0 {
+            last_vram_bytes
+        } else {
+            estimate_model_min_vram_bytes(&slot.entry)
+        };
+        self.ensure_vram_headroom_locked(&daemon, &slot.entry.id, needed_bytes);
+
         let t0 = Instant::now();
+        let mut promote_res = svc.engine().promote_from_warm_ram();
+        let mut oom_retries = 0usize;
+        while let Err(ref err) = promote_res
+            && is_oom_engine_error(err)
+            && oom_retries < self.slots.len()
+        {
+            if !self.evict_one_lru_idle_peer_locked(&daemon, &slot.entry.id) {
+                break;
+            }
+            if let Ok(broker) = daemon.vram_broker() {
+                let _ = broker.release_all_free_slabs();
+            }
+            oom_retries += 1;
+            promote_res = svc.engine().promote_from_warm_ram();
+        }
+
+        let restored_bytes = promote_res.map_err(|e| {
+            log_warn(
+                "registry",
+                &format!("promote failed model=\"{}\": {e}", slot.entry.id),
+            );
+            if is_oom_engine_error(&e) {
+                ServerError::ServiceUnavailable(format!(
+                    "insufficient VRAM to promote model '{}': {e}",
+                    slot.entry.id
+                ))
+            } else {
+                ServerError::Internal(format!("failed to promote model '{}': {e}", slot.entry.id))
+            }
+        })?;
+
+        let vram_now = svc.engine().vram_used_bytes();
+        let guard = {
+            let mut inner = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.state = ModelSlotState::CoResidentVram;
+            inner.last_vram_bytes = vram_now;
+            slot.touch_locked(&mut inner, self.epoch);
+            let g = if reserve_dispatch {
+                inner.pending_dispatch = inner.pending_dispatch.saturating_add(1);
+                Some(SlotDispatchGuard {
+                    slot: Arc::clone(slot),
+                })
+            } else {
+                None
+            };
+            slot.state_cv.notify_all();
+            g
+        };
+        rollback.disarm();
+        log_info(
+            "registry",
+            &format!(
+                "promoted model=\"{}\" restored_mib={} vram_mib={} promote_ms={:.1}",
+                slot.entry.id,
+                (restored_bytes as u64) / (1 << 20),
+                (vram_now as u64) / (1 << 20),
+                t0.elapsed().as_secs_f64() * 1000.0
+            ),
+        );
+        Ok((svc, guard))
+    }
+
+    fn cold_load_slot_locked(
+        &self,
+        slot: &Arc<ModelSlot>,
+        entry: &ResolvedModelEntry,
+        reserve_dispatch: bool,
+    ) -> Result<(Arc<EngineService>, Option<SlotDispatchGuard>), ServerError> {
+        let mut rollback = SlotRollbackGuard::new(Arc::clone(slot), ModelSlotState::Cold);
+        let t0 = Instant::now();
+
         let codec = load_chat_codec(&entry.policy.model_path, entry.tokenizer_dir.as_deref())
             .map_err(|e| {
                 log_warn(
@@ -401,28 +1251,67 @@ impl ModelRegistryService {
                 );
                 ServerError::Internal(format!("failed to load codec for '{}': {e}", entry.id))
             })?;
-        let prev_id = self.unload_active_locked();
-        let engine = Arc::new(CalderaEngine::load(entry.policy.clone()).map_err(|e| {
+
+        let daemon = self.get_or_init_daemon()?;
+        let min_vram_bytes = estimate_model_min_vram_bytes(entry);
+        self.ensure_vram_headroom_locked(&daemon, &entry.id, min_vram_bytes);
+
+        let mut engine_res =
+            CalderaEngine::load_with_daemon(entry.policy.clone(), Arc::clone(&daemon));
+        let mut oom_retries = 0usize;
+        while let Err(ref err) = engine_res
+            && is_oom_engine_error(err)
+            && oom_retries < self.slots.len()
+        {
+            if !self.evict_one_lru_idle_peer_locked(&daemon, &entry.id) {
+                break;
+            }
+            if let Ok(broker) = daemon.vram_broker() {
+                let _ = broker.release_all_free_slabs();
+            }
+            oom_retries += 1;
+            engine_res = CalderaEngine::load_with_daemon(entry.policy.clone(), Arc::clone(&daemon));
+        }
+
+        let engine = Arc::new(engine_res.map_err(|e| {
             log_warn(
                 "registry",
                 &format!("model load failed model=\"{}\": {e}", entry.id),
             );
-            ServerError::Internal(format!("failed to load model '{}': {e}", entry.id))
+            if is_oom_engine_error(&e) {
+                ServerError::ServiceUnavailable(format!(
+                    "insufficient VRAM to load model '{}': {e}",
+                    entry.id
+                ))
+            } else {
+                ServerError::Internal(format!("failed to load model '{}': {e}", entry.id))
+            }
         })?);
+
         let load_s = t0.elapsed().as_secs_f64();
         let info = engine.startup_info();
+        let vram_bytes = engine.vram_used_bytes();
         let load_gb = info.load_bytes as f64 / 1e9;
         let load_gb_s = if load_s > 0.0 && info.load_bytes > 0 {
             load_gb / load_s
         } else {
             0.0
         };
+        let resident_peers = self
+            .slots
+            .iter()
+            .filter(|(id, s)| {
+                id.as_str() != entry.id
+                    && s.inner.lock().unwrap_or_else(|e| e.into_inner()).state
+                        == ModelSlotState::CoResidentVram
+            })
+            .count();
         log_info(
             "registry",
             &format!(
-                "loaded model=\"{}\" prev=\"{}\" load_gb={:.2} load_s={:.3} load_gb_s={:.2} vram_split_mib=weights:{}/experts:{}/kv:{}/free:{}",
+                "loaded model=\"{}\" co_resident_peers={} load_gb={:.2} load_s={:.3} load_gb_s={:.2} vram_split_mib=weights:{}/experts:{}/kv:{}/free:{}",
                 entry.id,
-                prev_id.as_deref().unwrap_or("none"),
+                resident_peers,
                 load_gb,
                 load_s,
                 load_gb_s,
@@ -432,7 +1321,7 @@ impl ModelRegistryService {
                 info.vram_free_mib,
             ),
         );
-        let last_used = Arc::new(AtomicU64::new(elapsed_ms(self.epoch)));
+
         let service = Arc::new(
             EngineService::new_with_served_name(
                 engine,
@@ -441,24 +1330,141 @@ impl ModelRegistryService {
                 Some(entry.id.clone()),
             )
             .with_aux(self.aux.clone())
-            .with_activity_clock(self.epoch, Arc::clone(&last_used)),
+            .with_activity_clock(self.epoch, Arc::clone(&slot.last_used_atomic)),
         );
-        let active_entry = ActiveModel {
-            id: entry.id.clone(),
-            service: Arc::clone(&service),
-            last_used_ms: last_used,
-            idle_unload_secs: entry.idle_unload_secs,
+
+        let guard = {
+            let mut inner = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.service = Some(Arc::clone(&service));
+            inner.state = ModelSlotState::CoResidentVram;
+            inner.last_vram_bytes = vram_bytes;
+            slot.touch_locked(&mut inner, self.epoch);
+            let g = if reserve_dispatch {
+                inner.pending_dispatch = inner.pending_dispatch.saturating_add(1);
+                Some(SlotDispatchGuard {
+                    slot: Arc::clone(slot),
+                })
+            } else {
+                None
+            };
+            slot.state_cv.notify_all();
+            g
         };
-        *self.active.write().unwrap() = Some(active_entry);
-        Ok(service)
+        rollback.disarm();
+        Ok((service, guard))
     }
 
-    fn active_service(&self) -> Option<Arc<EngineService>> {
-        self.active
-            .read()
-            .unwrap()
+    fn pick_control_target_slot(
+        &self,
+        requested: Option<&str>,
+    ) -> Result<Arc<ModelSlot>, ServerError> {
+        if let Some(m) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+            let entry = self.resolve_entry(m)?;
+            return self.slot_for(&entry.id);
+        }
+        if let Some(ref def_id) = self.default_model
+            && let Some(slot) = self.slots.get(def_id)
+        {
+            let inner = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(
+                inner.state,
+                ModelSlotState::CoResidentVram | ModelSlotState::WarmRam
+            ) {
+                return Ok(Arc::clone(slot));
+            }
+        }
+        let mut best_vram: Option<(u64, Arc<ModelSlot>)> = None;
+        let mut best_warm: Option<(u64, Arc<ModelSlot>)> = None;
+        for slot in self.slots.values() {
+            let inner = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let ts = slot.effective_last_used_ms(&inner);
+            match inner.state {
+                ModelSlotState::CoResidentVram
+                    if best_vram.as_ref().is_none_or(|(b, _)| ts >= *b) =>
+                {
+                    best_vram = Some((ts, Arc::clone(slot)));
+                }
+                ModelSlotState::WarmRam if best_warm.as_ref().is_none_or(|(b, _)| ts >= *b) => {
+                    best_warm = Some((ts, Arc::clone(slot)));
+                }
+                _ => {}
+            }
+        }
+        best_vram.or(best_warm).map(|(_, s)| s).ok_or_else(|| {
+            ServerError::ServiceUnavailable("no active LLM model loaded".to_string())
+        })
+    }
+
+    fn control_service_for_locked(
+        &self,
+        requested: Option<&str>,
+    ) -> Result<Arc<EngineService>, ServerError> {
+        let slot = self.pick_control_target_slot(requested)?;
+        let (state, svc_opt, last_vram) = {
+            let mut inner = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+            match inner.state {
+                ModelSlotState::CoResidentVram => {
+                    (inner.state, inner.service.clone(), inner.last_vram_bytes)
+                }
+                ModelSlotState::WarmRam => {
+                    let svc = inner.service.clone();
+                    let lv = inner.last_vram_bytes;
+                    if svc.is_some() {
+                        inner.state = ModelSlotState::Promoting;
+                    }
+                    (ModelSlotState::WarmRam, svc, lv)
+                }
+                _ => (inner.state, None, 0),
+            }
+        };
+        match (state, svc_opt) {
+            (ModelSlotState::CoResidentVram, Some(svc)) => Ok(svc),
+            (ModelSlotState::WarmRam, Some(svc)) => {
+                let (promoted, _) = self.promote_slot_locked(&slot, svc, last_vram, false)?;
+                Ok(promoted)
+            }
+            _ => Err(ServerError::ServiceUnavailable(format!(
+                "model '{}' is not loaded",
+                slot.entry.id
+            ))),
+        }
+    }
+
+    fn current_vram_used_free_mib(&self) -> (u64, u64) {
+        if let Some(daemon) = self.daemon()
+            && daemon.device().is_context_retained()
+            && let Ok(rt) = daemon.device().runtime()
+        {
+            let _ = rt.bind_current_thread();
+            if let Ok((free, total)) = rt.free_vram() {
+                return (
+                    (total.saturating_sub(free) as u64) / (1 << 20),
+                    (free as u64) / (1 << 20),
+                );
+            }
+        }
+        self.aux
             .as_ref()
-            .map(|a| Arc::clone(&a.service))
+            .map(|a| a.vram_used_free_mib())
+            .unwrap_or((0, 0))
+    }
+
+    fn current_vram_total_mib(&self) -> u64 {
+        if let Some(daemon) = self.daemon()
+            && daemon.device().is_context_retained()
+            && let Ok(rt) = daemon.device().runtime()
+        {
+            return (rt.info.vram_total as u64) / (1 << 20);
+        }
+        self.aux.as_ref().map(|a| a.vram_total_mib()).unwrap_or(0)
+    }
+
+    fn model_slots_telemetry(&self) -> Vec<ModelSlotTelemetry> {
+        self.entries
+            .iter()
+            .filter_map(|e| self.slots.get(&e.id))
+            .map(|slot| ModelSlotTelemetry::from_runtime_state(&slot.runtime_state()))
+            .collect()
     }
 }
 
@@ -466,14 +1472,22 @@ impl Drop for ModelRegistryService {
     fn drop(&mut self) {
         {
             let (lock, cv) = &*self.idle_stop;
-            *lock.lock().unwrap() = true;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
             cv.notify_all();
         }
-        if let Some(handle) = self.idle_thread.lock().unwrap().take() {
+        if let Some(handle) = self
+            .idle_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             let _ = handle.join();
         }
-        let _swap_guard = self.swap_mu.lock().unwrap();
-        let _ = self.unload_active_locked();
+        let _life_guard = self.lifecycle_mu.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in self.slots.values() {
+            let _ = unload_slot_inner(slot, true);
+        }
+        release_device_if_all_cold(&self.slots, &self.daemon);
     }
 }
 
@@ -499,102 +1513,164 @@ impl InferenceService for ModelRegistryService {
     }
 
     fn telemetry(&self) -> TelemetryMetadata {
-        if let Some(svc) = self.active_service() {
-            return svc.telemetry();
-        }
-        let (vram_used_mib, vram_free_mib) = self
+        let mut best_model: Option<(u64, String, f32)> = None;
+        let mut total_ram_mib = self
             .aux
             .as_ref()
-            .map(|a| a.vram_used_free_mib())
-            .unwrap_or((0, 0));
+            .map(|a| (a.pinned_host_bytes() as u64) / (1 << 20))
+            .unwrap_or(0);
+        let mut total_active_reqs = 0usize;
+        let mut total_loop_events = 0u64;
+
+        for entry in &self.entries {
+            let Some(slot) = self.slots.get(&entry.id) else {
+                continue;
+            };
+            let (state, svc_opt, pending, last_ms) = {
+                let inner = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    inner.state,
+                    inner.service.clone(),
+                    inner.pending_dispatch,
+                    slot.effective_last_used_ms(&inner),
+                )
+            };
+            total_active_reqs = total_active_reqs.saturating_add(pending);
+            if let Some(ref svc) = svc_opt {
+                total_active_reqs = total_active_reqs.saturating_add(svc.in_flight());
+                let eng = svc.engine();
+                total_ram_mib =
+                    total_ram_mib.saturating_add((eng.host_ram_used_bytes() as u64) / (1 << 20));
+                let tel = svc.telemetry();
+                total_loop_events = total_loop_events.saturating_add(tel.loop_breaker_events);
+                if state == ModelSlotState::CoResidentVram
+                    && best_model.as_ref().is_none_or(|(ts, _, _)| last_ms >= *ts)
+                {
+                    best_model = Some((last_ms, entry.id.clone(), tel.expert_hit_pct));
+                }
+            }
+        }
+
+        let (vram_used_mib, vram_free_mib) = self.current_vram_used_free_mib();
+        let (active_model, expert_hit_pct) = best_model
+            .map(|(_, id, hit)| (id, hit))
+            .unwrap_or_else(|| (String::new(), 0.0));
+
         TelemetryMetadata {
-            active_model: String::new(),
+            active_model,
             vram_used_mib,
             vram_free_mib,
-            ram_pool_mib: self
-                .aux
-                .as_ref()
-                .map(|a| (a.pinned_host_bytes() as u64) / (1 << 20))
-                .unwrap_or(0),
-            expert_hit_pct: 0.0,
-            active_requests: 0,
-            loop_breaker_events: 0,
+            ram_pool_mib: total_ram_mib,
+            expert_hit_pct,
+            active_requests: total_active_reqs,
+            loop_breaker_events: total_loop_events,
         }
     }
 
-    fn swap_abl4(&self, req: SwapAbl4Request) -> Result<ControlAck, ServerError> {
-        let _swap_guard = self.swap_mu.lock().unwrap();
-        let svc = self.active_service().ok_or_else(|| {
-            ServerError::ServiceUnavailable("no active LLM model loaded".to_string())
-        })?;
+    fn control_telemetry(&self) -> ControlTelemetryResponse {
+        let base = self.telemetry();
+        let models = self.model_slots_telemetry();
+        let (vram_broker, host_memory_broker, gpu_scheduler) = self
+            .daemon()
+            .map(|d| {
+                let (vb, hb, gs) = daemon_snapshot_to_telemetry(&d.snapshot());
+                (Some(vb), Some(hb), Some(gs))
+            })
+            .unwrap_or((None, None, None));
+        ControlTelemetryResponse {
+            active_model: base.active_model,
+            vram_used_mib: base.vram_used_mib,
+            vram_free_mib: base.vram_free_mib,
+            ram_pool_mib: base.ram_pool_mib,
+            expert_hit_pct: base.expert_hit_pct,
+            active_requests: base.active_requests,
+            loop_breaker_events: base.loop_breaker_events,
+            models,
+            vram_broker,
+            host_memory_broker,
+            gpu_scheduler,
+        }
+    }
+
+    fn swap_abl4(&self, mut req: SwapAbl4Request) -> Result<ControlAck, ServerError> {
+        let _life_guard = self.lifecycle_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let target = req.model.take();
+        let svc = self.control_service_for_locked(target.as_deref())?;
         svc.swap_abl4(req)
     }
 
-    fn swap_lora(&self, req: SwapLoraRequest) -> Result<ControlAck, ServerError> {
-        let _swap_guard = self.swap_mu.lock().unwrap();
-        let svc = self.active_service().ok_or_else(|| {
-            ServerError::ServiceUnavailable("no active LLM model loaded".to_string())
-        })?;
+    fn swap_lora(&self, mut req: SwapLoraRequest) -> Result<ControlAck, ServerError> {
+        let _life_guard = self.lifecycle_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let target = req.model.take();
+        let svc = self.control_service_for_locked(target.as_deref())?;
         svc.swap_lora(req)
     }
 
-    fn set_debug_taps(&self, req: DebugTapConfig) -> Result<DebugTapStatus, ServerError> {
-        let _swap_guard = self.swap_mu.lock().unwrap();
-        let svc = self.active_service().ok_or_else(|| {
-            ServerError::ServiceUnavailable("no active LLM model loaded".to_string())
-        })?;
+    fn set_debug_taps(&self, mut req: DebugTapConfig) -> Result<DebugTapStatus, ServerError> {
+        let _life_guard = self.lifecycle_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let target = req.model.take();
+        let svc = self.control_service_for_locked(target.as_deref())?;
         svc.set_debug_taps(req)
     }
 
     fn get_debug_taps(&self) -> DebugTapStatus {
-        self.active_service()
-            .map(|svc| svc.get_debug_taps())
-            .unwrap_or_default()
+        self.get_debug_taps_for(None)
+    }
+
+    fn get_debug_taps_for(&self, model: Option<&str>) -> DebugTapStatus {
+        let Ok(slot) = self.pick_control_target_slot(model) else {
+            return DebugTapStatus::default();
+        };
+        let svc = slot
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .service
+            .clone();
+        svc.map(|s| s.get_debug_taps()).unwrap_or_default()
     }
 
     fn idle_release(&self) -> Result<IdleReleaseAck, ServerError> {
-        let _swap_guard = self.swap_mu.lock().unwrap();
-        let taken = {
-            let mut guard = self.active.write().unwrap();
-            if let Some(ref cur) = *guard {
-                let in_flight = cur.service.in_flight();
-                if in_flight > 0 {
-                    let used = cur.service.telemetry().vram_used_mib;
-                    return Ok(IdleReleaseAck {
-                        released: false,
-                        already_released: false,
-                        active_requests: in_flight,
-                        vram_used_mib: used,
-                    });
-                }
+        self.idle_release_model(None)
+    }
+
+    fn idle_release_model(&self, model: Option<&str>) -> Result<IdleReleaseAck, ServerError> {
+        if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+            return self.unload_model(m);
+        }
+        let _life_guard = self.lifecycle_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let mut any_released = false;
+        let mut any_was_loaded = false;
+        let mut total_busy = 0usize;
+        for entry in &self.entries {
+            let Some(slot) = self.slots.get(&entry.id) else {
+                continue;
+            };
+            let is_loaded = {
+                let inner = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.state != ModelSlotState::Cold || inner.service.is_some()
+            };
+            if is_loaded {
+                any_was_loaded = true;
             }
-            let old = guard.take();
-            if let Some(ref t) = old {
-                t.service.mark_retired();
+            let (released, busy) = unload_slot_inner(slot, false);
+            if released {
+                any_released = true;
+                log_info(
+                    "registry",
+                    &format!("released model=\"{}\" on control request", entry.id),
+                );
             }
-            old
-        };
-        let was_loaded = if let Some(old) = taken {
-            let id = old.id.clone();
-            let _ = old.service.idle_release();
-            drop(old);
-            log_info(
-                "registry",
-                &format!("released model=\"{id}\" on control request"),
-            );
-            true
-        } else {
-            false
-        };
-        let (vram_used_mib, _) = self
-            .aux
-            .as_ref()
-            .map(|a| a.vram_used_free_mib())
-            .unwrap_or((0, 0));
+            total_busy = total_busy.saturating_add(busy);
+        }
+        if any_released {
+            release_device_if_all_cold(&self.slots, &self.daemon);
+        }
+        let (vram_used_mib, _) = self.current_vram_used_free_mib();
         Ok(IdleReleaseAck {
-            released: was_loaded,
-            already_released: !was_loaded,
-            active_requests: 0,
+            released: any_released,
+            already_released: !any_was_loaded && total_busy == 0,
+            active_requests: total_busy,
             vram_used_mib,
         })
     }
@@ -602,19 +1678,7 @@ impl InferenceService for ModelRegistryService {
     fn generate(&self, mut req: GenerationRequest) -> Result<GenerationStream, ServerError> {
         let entry = self.resolve_entry(&req.model)?;
         req.model = entry.id.clone();
-
-        {
-            let guard = self.active.read().unwrap();
-            if let Some(ref cur) = *guard
-                && cur.id == entry.id
-            {
-                cur.last_used_ms
-                    .store(elapsed_ms(self.epoch), Ordering::Release);
-                return cur.service.generate(req);
-            }
-        }
-
-        let service = self.load_and_activate(&entry)?;
+        let (service, _dispatch_guard) = self.ensure_resident(&entry, true)?;
         service.generate(req)
     }
 
@@ -624,9 +1688,7 @@ impl InferenceService for ModelRegistryService {
                 "embeddings model is not loaded".to_string(),
             ));
         };
-        let active = self.active_service();
-        let eng = active.as_ref().map(|s| s.engine().as_ref());
-        aux.embeddings_with_engine(req, eng)
+        aux.embeddings(req)
     }
 
     fn rerank(&self, req: RerankRequest) -> Result<RerankResponse, ServerError> {
@@ -635,56 +1697,33 @@ impl InferenceService for ModelRegistryService {
                 "reranker model is not loaded".to_string(),
             ));
         };
-        let active = self.active_service();
-        let eng = active.as_ref().map(|s| s.engine().as_ref());
-        aux.rerank_with_engine(req, eng)
+        aux.rerank(req)
     }
 
     fn cancel_request(&self, request_id: &str) -> bool {
-        self.active_service()
-            .is_some_and(|svc| svc.cancel_request(request_id))
+        let mut cancelled = false;
+        for slot in self.slots.values() {
+            let svc = slot
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .service
+                .clone();
+            if let Some(s) = svc
+                && s.cancel_request(request_id)
+            {
+                cancelled = true;
+            }
+        }
+        cancelled
     }
 
     fn models_state(&self) -> Vec<ModelRuntimeState> {
-        let active_snap = self.active.read().unwrap().as_ref().map(|a| {
-            (
-                a.id.clone(),
-                a.service.telemetry(),
-                a.service.in_flight(),
-                a.service.engine().ui_snapshot(),
-            )
-        });
         let mut out: Vec<ModelRuntimeState> = self
             .entries
             .iter()
-            .map(|e| {
-                let is_active = active_snap
-                    .as_ref()
-                    .is_some_and(|(aid, _, _, _)| aid == &e.id);
-                if let (true, Some((_, tel, in_fl, ui))) = (is_active, active_snap.as_ref()) {
-                    ModelRuntimeState {
-                        id: e.id.clone(),
-                        residency: ModelResidency::CoResidentVram,
-                        active: true,
-                        vram_mib: tel.vram_used_mib,
-                        ram_mib: tel.ram_pool_mib,
-                        ctx_size: Some(ui.ctx_size),
-                        kv_dtype: Some(kv_dtype_label(ui.kv_dtype).to_string()),
-                        active_requests: *in_fl,
-                    }
-                } else {
-                    ModelRuntimeState {
-                        id: e.id.clone(),
-                        residency: ModelResidency::Cold,
-                        active: false,
-                        vram_mib: 0,
-                        ram_mib: 0,
-                        ctx_size: Some(e.policy.ctx_size),
-                        kv_dtype: Some(kv_dtype_label(e.policy.kv_dtype).to_string()),
-                        active_requests: 0,
-                    }
-                }
-            })
+            .filter_map(|e| self.slots.get(&e.id))
+            .map(|slot| slot.runtime_state())
             .collect();
         if let Some(ref aux) = self.aux {
             let aux_ram = (aux.pinned_host_bytes() as u64) / (1 << 20);
@@ -695,9 +1734,13 @@ impl InferenceService for ModelRegistryService {
                     active: true,
                     vram_mib: 0,
                     ram_mib: aux_ram,
+                    host_ram_mib: aux_ram,
                     ctx_size: None,
                     kv_dtype: None,
                     active_requests: 0,
+                    last_used_ms: 0,
+                    aliases: Vec::new(),
+                    is_default: false,
                 });
             }
         }
@@ -705,83 +1748,211 @@ impl InferenceService for ModelRegistryService {
     }
 
     fn ui_state(&self) -> ServiceUiSnapshot {
-        let models = self.models_state();
-        if let Some(svc) = self.active_service() {
-            let mut snap = svc.ui_state();
-            snap.models = models;
-            return snap;
-        }
         let telemetry = self.telemetry();
+        let models = self.models_state();
         let mem = read_mem_snapshot();
+        let mut all_slots: Vec<SlotState> = Vec::new();
+        let mut vram_weights_mib = 0u64;
+        let mut vram_experts_mib = 0u64;
+        let mut vram_kv_mib = 0u64;
+        let mut vram_total_mib = self.current_vram_total_mib();
+
+        for entry in &self.entries {
+            let Some(slot) = self.slots.get(&entry.id) else {
+                continue;
+            };
+            let (state, svc_opt) = {
+                let inner = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+                (inner.state, inner.service.clone())
+            };
+            if state != ModelSlotState::CoResidentVram {
+                continue;
+            }
+            if let Some(svc) = svc_opt {
+                let ui = svc.ui_state();
+                if vram_total_mib == 0 {
+                    vram_total_mib = ui.hardware.vram_total_mib;
+                }
+                vram_weights_mib = vram_weights_mib.saturating_add(ui.hardware.vram_weights_mib);
+                vram_experts_mib = vram_experts_mib.saturating_add(ui.hardware.vram_experts_mib);
+                vram_kv_mib = vram_kv_mib.saturating_add(ui.hardware.vram_kv_mib);
+                all_slots.extend(ui.slots);
+            }
+        }
+
+        if vram_total_mib == 0 {
+            vram_total_mib = telemetry
+                .vram_used_mib
+                .saturating_add(telemetry.vram_free_mib);
+        }
+
         let hardware = HardwareMemoryState {
-            vram_total_mib: self
-                .aux
-                .as_ref()
-                .map(|a| a.vram_total_mib())
-                .unwrap_or_else(|| {
-                    telemetry
-                        .vram_used_mib
-                        .saturating_add(telemetry.vram_free_mib)
-                }),
+            vram_total_mib,
             vram_used_mib: telemetry.vram_used_mib,
             vram_free_mib: telemetry.vram_free_mib,
-            vram_weights_mib: 0,
-            vram_experts_mib: 0,
-            vram_kv_mib: 0,
+            vram_weights_mib,
+            vram_experts_mib,
+            vram_kv_mib,
             ram_total_mib: mem.mem_total_bytes / (1 << 20),
             ram_available_mib: mem.effective_available_bytes() / (1 << 20),
             ram_pool_mib: telemetry.ram_pool_mib,
             cgroup_limit_mib: mem.cgroup_memory_max.map(|v| v / (1 << 20)),
             zfs_arc_mib: mem.zfs_arc_size_bytes.map(|v| v / (1 << 20)),
         };
+        let (vram_broker, host_memory_broker, gpu_scheduler) = self
+            .daemon()
+            .map(|d| {
+                let (vb, hb, gs) = daemon_snapshot_to_telemetry(&d.snapshot());
+                (Some(vb), Some(hb), Some(gs))
+            })
+            .unwrap_or((None, None, None));
         ServiceUiSnapshot {
             telemetry,
             models,
-            slots: Vec::new(),
+            slots: all_slots,
             hardware,
+            vram_broker,
+            host_memory_broker,
+            gpu_scheduler,
         }
     }
 
     fn load_model(&self, model_id: &str) -> Result<ModelRuntimeState, ServerError> {
         let entry = self.resolve_entry(model_id)?;
-        let _svc = self.load_and_activate(&entry)?;
-        self.models_state()
-            .into_iter()
-            .find(|m| m.id == entry.id)
-            .ok_or_else(|| ServerError::NotFound(format!("model '{}' not found", entry.id)))
+        let (_svc, _guard) = self.ensure_resident(&entry, false)?;
+        let slot = self.slot_for(&entry.id)?;
+        Ok(slot.runtime_state())
     }
 
     fn unload_model(&self, model_id: &str) -> Result<IdleReleaseAck, ServerError> {
         let trimmed = model_id.trim();
-        if !trimmed.is_empty() {
-            let entry = self.resolve_entry(trimmed)?;
-            let is_active = self
-                .active
-                .read()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|a| a.id == entry.id);
-            if !is_active {
-                let (used, _) = self
-                    .aux
-                    .as_ref()
-                    .map(|a| a.vram_used_free_mib())
-                    .unwrap_or((0, 0));
-                return Ok(IdleReleaseAck {
-                    released: false,
-                    already_released: true,
-                    active_requests: 0,
-                    vram_used_mib: used,
-                });
-            }
+        if trimmed.is_empty() {
+            return self.idle_release();
         }
-        self.idle_release()
+        let entry = self.resolve_entry(trimmed)?;
+        let slot = self.slot_for(&entry.id)?;
+        let _life_guard = self.lifecycle_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let was_loaded = {
+            let inner = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.state != ModelSlotState::Cold || inner.service.is_some()
+        };
+        if !was_loaded {
+            let (used, _) = self.current_vram_used_free_mib();
+            return Ok(IdleReleaseAck {
+                released: false,
+                already_released: true,
+                active_requests: 0,
+                vram_used_mib: used,
+            });
+        }
+        let (released, busy) = unload_slot_inner(&slot, false);
+        if released {
+            log_info(
+                "registry",
+                &format!("unloaded model=\"{}\" on control request", entry.id),
+            );
+            release_device_if_all_cold(&self.slots, &self.daemon);
+        }
+        let (used, _) = self.current_vram_used_free_mib();
+        Ok(IdleReleaseAck {
+            released,
+            already_released: !released && busy == 0,
+            active_requests: busy,
+            vram_used_mib: used,
+        })
+    }
+
+    fn demote_model(&self, model_id: &str) -> Result<ModelRuntimeState, ServerError> {
+        let entry = self.resolve_entry(model_id)?;
+        let slot = self.slot_for(&entry.id)?;
+        let _life_guard = self.lifecycle_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = demote_slot_inner(&slot, false)?;
+        Ok(slot.runtime_state())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use caldera_codec::ChatMessage;
+    use caldera_cuda::CudaRuntime;
+    use caldera_models::muse_glimmer::{
+        make_synthetic_muse_glimmer, write_synthetic_muse_glimmer_basalt,
+    };
+    use caldera_models::{Qwen4Config, write_synthetic_qwen4_basalt};
+    use caldera_server::{GenerationEvent, ToolChoice};
+    use serde_json::json;
+    use std::sync::atomic::AtomicBool;
+
+    fn write_tiny_hf_tokenizer_dir(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        let mut vocab = serde_json::Map::new();
+        let mut id = 0usize;
+        for byte in 0x20u8..=0x7eu8 {
+            let sym = if byte == b' ' {
+                "\u{0120}".to_string()
+            } else {
+                (byte as char).to_string()
+            };
+            vocab.insert(sym, json!(id));
+            id += 1;
+        }
+        vocab.insert("\u{010a}".to_string(), json!(id));
+        id += 1;
+        let specials = ["<|im_start|>", "<|im_end|>", "<|endoftext|>"];
+        let added: Vec<serde_json::Value> = specials
+            .iter()
+            .enumerate()
+            .map(|(i, tok)| {
+                json!({
+                    "id": id + i,
+                    "content": tok,
+                    "single_word": false,
+                    "lstrip": false,
+                    "rstrip": false,
+                    "normalized": false,
+                    "special": true
+                })
+            })
+            .collect();
+        let tok_json = json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": added,
+            "normalizer": null,
+            "pre_tokenizer": {
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "trim_offsets": true,
+                "use_regex": false
+            },
+            "post_processor": null,
+            "decoder": {
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "trim_offsets": true,
+                "use_regex": false
+            },
+            "model": {
+                "type": "BPE",
+                "dropout": null,
+                "unk_token": null,
+                "continuing_subword_prefix": "",
+                "end_of_word_suffix": "",
+                "fuse_unk": false,
+                "byte_fallback": false,
+                "ignore_merges": false,
+                "vocab": vocab,
+                "merges": []
+            }
+        });
+        std::fs::write(
+            dir.join("tokenizer.json"),
+            serde_json::to_vec(&tok_json).unwrap(),
+        )
+        .unwrap();
+    }
 
     #[test]
     fn registry_parses_config_resolves_aliases_and_rejects_unknown_model() {
@@ -789,6 +1960,7 @@ mod tests {
             "host": "127.0.0.1",
             "port": 8090,
             "default_model": "mistral-5-nano",
+            "idle_demote_secs": 120,
             "idle_unload_secs": 3600,
             "models": [
                 {
@@ -803,7 +1975,8 @@ mod tests {
                     "aliases": ["glimmer"],
                     "model": "/path/to/muse-glimmer/Muse-Glimmer-1.5-30B-NVFP4.basalt",
                     "ctx_size": 524288,
-                    "kv_dtype": "nvfp4"
+                    "kv_dtype": "nvfp4",
+                    "idle_demote_secs": 45
                 },
                 {
                     "id": "qwen4-35b-a3b",
@@ -815,6 +1988,10 @@ mod tests {
             ]
         }"#;
         let cfg: ServeConfig = serde_json::from_str(raw).unwrap();
+        assert!(cfg.preload.is_empty());
+        assert_eq!(cfg.idle_demote_secs, Some(120));
+        assert_eq!(cfg.models[1].idle_demote_secs, Some(45));
+
         let svc = ModelRegistryService::from_config(&cfg, None).unwrap();
 
         let ids: Vec<String> = svc.list_models().into_iter().map(|m| m.id).collect();
@@ -836,6 +2013,54 @@ mod tests {
         assert_eq!(svc.ui_state().models.len(), 3);
         assert!(!svc.cancel_request("nonexistent-req"));
         assert!(svc.unload_model("mistral-5-nano").unwrap().already_released);
+        assert_eq!(svc.slot_state("mistral5"), Some(ModelSlotState::Cold));
+        assert!(svc.demote_model("mistral-5-nano").is_err());
+
+        let tel = svc.control_telemetry();
+        assert_eq!(tel.models.len(), 3);
+        assert_eq!(tel.models[0].id, "mistral-5-nano");
+        assert_eq!(tel.models[0].state, "cold");
+        assert!(tel.models[0].is_default);
+        assert_eq!(tel.models[0].aliases, vec!["mistral5"]);
+        assert!(!tel.models[1].is_default);
+        assert_eq!(tel.models[1].aliases, vec!["glimmer"]);
+
+        let legacy_preload: ServeConfig = serde_json::from_str(
+            r#"{
+                "preload": "m1",
+                "models": [
+                    { "id": "m1", "model": "/path/to/m1.basalt" },
+                    { "id": "m2", "model": "/path/to/m2.basalt" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_preload.preload, vec!["m1"]);
+
+        let multi_preload: ServeConfig = serde_json::from_str(
+            r#"{
+                "preload": ["m1", "m2"],
+                "idle_demote_secs": 30,
+                "models": [
+                    { "id": "m1", "model": "/path/to/m1.basalt" },
+                    { "id": "m2", "model": "/path/to/m2.basalt" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(multi_preload.preload, vec!["m1", "m2"]);
+        assert_eq!(multi_preload.idle_demote_secs, Some(30));
+
+        let null_preload: ServeConfig = serde_json::from_str(
+            r#"{
+                "preload": null,
+                "models": [
+                    { "id": "m1", "model": "/path/to/m1.basalt" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert!(null_preload.preload.is_empty());
     }
 
     #[test]
@@ -870,5 +2095,231 @@ mod tests {
         for t in threads {
             t.join().unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn registry_multi_model_coresident_demote_promote_idle_and_model_scoped_controls() {
+        let Ok(probe_rt) = CudaRuntime::new(0) else {
+            return;
+        };
+        if probe_rt.info.cc_major != 12 {
+            return;
+        }
+        drop(probe_rt);
+
+        let dir = std::env::temp_dir().join(format!(
+            "caldera-registry-coresident-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok_dir = dir.join("tok");
+        write_tiny_hf_tokenizer_dir(&tok_dir);
+        let park_dir = dir.join("park");
+        std::fs::create_dir_all(&park_dir).unwrap();
+
+        let q4_path = dir.join("qwen4_synth.basalt");
+        let q4_cfg = Qwen4Config::synthetic_tiny();
+        write_synthetic_qwen4_basalt(&q4_path, &q4_cfg, 0x5177_656e_3400_0099).unwrap();
+
+        let mg_dir = dir.join("glimmer_synth");
+        let (mg_cfg, mg_synth) = make_synthetic_muse_glimmer(8, true);
+        let mg_path = write_synthetic_muse_glimmer_basalt(&mg_dir, &mg_cfg, &mg_synth).unwrap();
+
+        let daemon_cfg = DaemonRuntimeConfig {
+            vram_broker: VramBrokerConfig {
+                budget_bytes: Some(8 * VRAM_BROKER_SLAB_BYTES),
+                headroom_bytes: 256 << 20,
+                slab_bytes: VRAM_BROKER_SLAB_BYTES,
+                enforce_live_headroom: false,
+            },
+            host_memory_broker: HostMemoryBrokerConfig::manual(),
+            spawn_nvml_watcher: false,
+            spawn_sleep_monitor: false,
+            ..DaemonRuntimeConfig::default()
+        };
+        let daemon = DaemonRuntime::new(daemon_cfg).unwrap();
+
+        let cfg_val = json!({
+            "default_model": "qwen4-synth",
+            "preload": ["qwen4-synth"],
+            "models": [
+                {
+                    "id": "qwen4-synth",
+                    "aliases": ["q4"],
+                    "model": q4_path,
+                    "tokenizer": tok_dir,
+                    "ctx_size": 512,
+                    "park_dir": park_dir,
+                    "vram_headroom_mib": 256
+                },
+                {
+                    "id": "glimmer-synth",
+                    "aliases": ["mg"],
+                    "model": mg_path,
+                    "tokenizer": tok_dir,
+                    "ctx_size": 512,
+                    "park_dir": park_dir,
+                    "vram_headroom_mib": 256,
+                    "idle_demote_secs": 1
+                }
+            ]
+        });
+        let cfg: ServeConfig = serde_json::from_value(cfg_val).unwrap();
+        let svc = Arc::new(
+            ModelRegistryService::from_config_with_daemon(&cfg, Some(Arc::clone(&daemon)), None)
+                .unwrap(),
+        );
+
+        assert_eq!(
+            svc.slot_state("qwen4-synth"),
+            Some(ModelSlotState::CoResidentVram)
+        );
+        assert_eq!(svc.slot_state("glimmer-synth"), Some(ModelSlotState::Cold));
+
+        let loaded_mg = svc.load_model("mg").unwrap();
+        assert_eq!(loaded_mg.id, "glimmer-synth");
+        assert_eq!(loaded_mg.residency, ModelResidency::CoResidentVram);
+        assert_eq!(
+            svc.slot_state("qwen4-synth"),
+            Some(ModelSlotState::CoResidentVram)
+        );
+        assert_eq!(
+            svc.slot_state("glimmer-synth"),
+            Some(ModelSlotState::CoResidentVram)
+        );
+
+        let tel_both = svc.control_telemetry();
+        assert_eq!(tel_both.models.len(), 2);
+        assert_eq!(tel_both.models[0].state, "co_resident_vram");
+        assert_eq!(tel_both.models[1].state, "co_resident_vram");
+        assert!(tel_both.vram_broker.is_some());
+        assert!(tel_both.host_memory_broker.is_some());
+        assert!(tel_both.gpu_scheduler.is_some());
+
+        let make_req = |model: &str, req_id: &str| GenerationRequest {
+            model: model.to_string(),
+            messages: vec![ChatMessage::user("hello world".to_string())],
+            images: Vec::new(),
+            tools: Vec::new(),
+            prompt_tools: Vec::new(),
+            tool_choice: ToolChoice::Auto,
+            keep_tool_prefix: false,
+            max_tokens: Some(4),
+            temperature: Some(0.0),
+            top_p: Some(1.0),
+            min_p: None,
+            top_k: None,
+            seed: Some(7),
+            presence_penalty: None,
+            frequency_penalty: None,
+            repetition_penalty: None,
+            stop_sequences: Vec::new(),
+            enable_thinking: false,
+            reasoning_effort: None,
+            json_schema: None,
+            stream: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+            request_id: req_id.to_string(),
+        };
+
+        let mut rx_q4 = svc.generate(make_req("q4", "req-q4")).unwrap();
+        let mut rx_mg = svc.generate(make_req("mg", "req-mg")).unwrap();
+        let mut q4_done = false;
+        let mut mg_done = false;
+        while let Some(ev) = rx_q4.recv().await {
+            if matches!(ev, GenerationEvent::Done(_)) {
+                q4_done = true;
+            }
+        }
+        while let Some(ev) = rx_mg.recv().await {
+            if matches!(ev, GenerationEvent::Done(_)) {
+                mg_done = true;
+            }
+        }
+        assert!(q4_done);
+        assert!(mg_done);
+
+        let tap_q4 = svc
+            .set_debug_taps(DebugTapConfig {
+                model: Some("q4".to_string()),
+                enabled: true,
+                layers: vec![0],
+                capture_hidden: true,
+                capture_router_logits: false,
+                capture_final_logits: true,
+            })
+            .unwrap();
+        assert!(tap_q4.enabled);
+        assert!(svc.get_debug_taps_for(Some("qwen4-synth")).enabled);
+        assert!(!svc.get_debug_taps_for(Some("glimmer-synth")).enabled);
+
+        let demoted = svc.demote_model("glimmer-synth").unwrap();
+        assert_eq!(demoted.residency, ModelResidency::WarmRam);
+        assert_eq!(demoted.vram_mib, 0);
+        assert_eq!(
+            svc.slot_state("glimmer-synth"),
+            Some(ModelSlotState::WarmRam)
+        );
+        assert_eq!(
+            svc.slot_state("qwen4-synth"),
+            Some(ModelSlotState::CoResidentVram)
+        );
+
+        let tel_warm = svc.control_telemetry();
+        assert_eq!(tel_warm.models[0].state, "co_resident_vram");
+        assert_eq!(tel_warm.models[1].state, "warm_ram");
+
+        let mut rx_promo = svc
+            .generate(make_req("glimmer-synth", "req-promo"))
+            .unwrap();
+        let mut promo_done = false;
+        while let Some(ev) = rx_promo.recv().await {
+            if matches!(ev, GenerationEvent::Done(_)) {
+                promo_done = true;
+            }
+        }
+        assert!(promo_done);
+        assert_eq!(
+            svc.slot_state("glimmer-synth"),
+            Some(ModelSlotState::CoResidentVram)
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if svc.slot_state("glimmer-synth") == Some(ModelSlotState::WarmRam) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            svc.slot_state("glimmer-synth"),
+            Some(ModelSlotState::WarmRam),
+            "idle_demote_secs=1 must demote idle glimmer-synth to WarmRam"
+        );
+        assert_eq!(
+            svc.slot_state("qwen4-synth"),
+            Some(ModelSlotState::CoResidentVram)
+        );
+
+        let ack_mg = svc.idle_release_model(Some("glimmer-synth")).unwrap();
+        assert!(ack_mg.released);
+        assert_eq!(svc.slot_state("glimmer-synth"), Some(ModelSlotState::Cold));
+        assert_eq!(
+            svc.slot_state("qwen4-synth"),
+            Some(ModelSlotState::CoResidentVram)
+        );
+
+        let ack_all = svc.idle_release().unwrap();
+        assert!(ack_all.released);
+        assert_eq!(svc.slot_state("qwen4-synth"), Some(ModelSlotState::Cold));
+
+        drop(svc);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

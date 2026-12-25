@@ -6,23 +6,23 @@ use caldera_codec::{
     validate_image_bytes,
 };
 use caldera_core::{
-    CalderaEngine, DebugTapSettings, EngineError, RequestPriority, SamplingParams,
-    TokenStepDecision,
+    CalderaEngine, DaemonRuntime, DaemonRuntimeSnapshot, DebugTapSettings, EngineError,
+    RequestPriority, SamplingParams, TokenStepDecision,
 };
-use caldera_cuda::{CudaRuntime, NvrtcGemmBackend};
-use caldera_hal::{DType, read_mem_snapshot};
+use caldera_cuda::{CudaRuntime, NvrtcGemmBackend, VramBroker};
+use caldera_hal::{DType, EvictionTier, read_mem_snapshot};
 use caldera_models::{EmbedderModel, ModelError, RerankerModel, l2_normalize_f32};
 use caldera_server::{
-    AbortReason, ControlAck, DebugTapConfig, DebugTapStatus, EmbeddingItem, EmbeddingsRequest,
-    EmbeddingsResponse, GenerationEvent, GenerationMetrics, GenerationRequest, GenerationStop,
-    GenerationStream, GenerationSummary, HardwareMemoryState, IdleReleaseAck, InferenceService,
-    ModelDescriptor, ModelResidency, ModelRuntimeState, RerankRequest, RerankResponse,
-    RerankResultItem, ServerError, ServiceUiSnapshot, SlotState, SwapAbl4Request, SwapLoraRequest,
-    TelemetryMetadata, TokenUsage, ToolChoice,
+    AbortReason, ControlAck, ControlTelemetryResponse, DebugTapConfig, DebugTapStatus,
+    EmbeddingItem, EmbeddingsRequest, EmbeddingsResponse, GenerationEvent, GenerationMetrics,
+    GenerationRequest, GenerationStop, GenerationStream, GenerationSummary, GpuSchedulerTelemetry,
+    HardwareMemoryState, HostMemoryBrokerTelemetry, IdleReleaseAck, InferenceService,
+    ModelDescriptor, ModelResidency, ModelRuntimeState, ModelSlotTelemetry, RerankRequest,
+    RerankResponse, RerankResultItem, ServerError, ServiceUiSnapshot, SlotState, SwapAbl4Request,
+    SwapLoraRequest, TelemetryMetadata, TokenUsage, ToolChoice, VramBrokerTelemetry,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::mem::ManuallyDrop;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -98,11 +98,59 @@ fn kv_dtype_name(dt: DType) -> &'static str {
     }
 }
 
+pub(crate) fn daemon_snapshot_to_telemetry(
+    snap: &DaemonRuntimeSnapshot,
+) -> (
+    VramBrokerTelemetry,
+    HostMemoryBrokerTelemetry,
+    GpuSchedulerTelemetry,
+) {
+    let mib = 1u64 << 20;
+    let mib_usize = 1usize << 20;
+    let vb = VramBrokerTelemetry {
+        budget_mib: (snap.vram_broker.budget_bytes as u64) / mib,
+        headroom_mib: (snap.vram_broker.headroom_bytes as u64) / mib,
+        total_physical_slabs: snap.vram_broker.total_physical_slabs,
+        free_physical_slabs: snap.vram_broker.free_physical_slabs,
+        transient_slabs: snap.vram_broker.transient_slabs,
+        swap_count: snap.vram_broker.swap_count,
+        reclaim_count: snap.vram_broker.reclaim_count,
+    };
+    let hb = HostMemoryBrokerTelemetry {
+        cgroup_max_mib: snap.host_memory_broker.cgroup_max_bytes.map(|b| b / mib),
+        cgroup_current_mib: snap
+            .host_memory_broker
+            .cgroup_current_bytes
+            .map(|b| b / mib),
+        mem_available_mib: snap.host_memory_broker.mem_available_bytes / mib,
+        psi_some_avg10: snap.host_memory_broker.psi_some_avg10,
+        tier_mib: [
+            snap.host_memory_broker.tier_bytes[0] / mib_usize,
+            snap.host_memory_broker.tier_bytes[1] / mib_usize,
+            snap.host_memory_broker.tier_bytes[2] / mib_usize,
+            snap.host_memory_broker.tier_bytes[3] / mib_usize,
+        ],
+        evictions_by_tier: snap.host_memory_broker.evictions_by_tier,
+    };
+    let gs = GpuSchedulerTelemetry {
+        queued_interactive: snap.gpu_scheduler.queued_interactive,
+        queued_aux: snap.gpu_scheduler.queued_aux,
+        queued_background: snap.gpu_scheduler.queued_background,
+        total_quanta: snap.gpu_scheduler.total_quanta,
+        aux_promotions: snap.gpu_scheduler.aux_promotions,
+        round_robin_switches: snap.gpu_scheduler.round_robin_switches,
+    };
+    (vb, hb, gs)
+}
+
 pub struct AuxModelsHost {
-    rt_ptr: *mut CudaRuntime,
-    gemm: ManuallyDrop<Box<NvrtcGemmBackend<'static>>>,
-    embedder: ManuallyDrop<Option<EmbedderModel<'static>>>,
-    reranker: ManuallyDrop<Option<RerankerModel<'static>>>,
+    reranker: Option<RerankerModel>,
+    embedder: Option<EmbedderModel>,
+    #[allow(dead_code)]
+    gemm: Arc<NvrtcGemmBackend>,
+    vram_broker: Arc<VramBroker>,
+    rt: Arc<CudaRuntime>,
+    daemon: Option<Arc<DaemonRuntime>>,
     run_mu: Mutex<()>,
     created: u64,
     device_name: String,
@@ -110,61 +158,70 @@ pub struct AuxModelsHost {
     vram_total_mib: u64,
 }
 
-unsafe impl Send for AuxModelsHost {}
-unsafe impl Sync for AuxModelsHost {}
-
 impl AuxModelsHost {
     pub fn load(embed_path: Option<&Path>, rerank_path: Option<&Path>) -> Result<Self, String> {
         if embed_path.is_none() && rerank_path.is_none() {
             return Err("at least one of --embed-model or --rerank-model is required".to_string());
         }
-        let rt_box = Box::new(CudaRuntime::new(0).map_err(|e| format!("cuda init failed: {e}"))?);
-        let device_name = rt_box.info.name.clone();
-        let device_cc = format!("{}.{}", rt_box.info.cc_major, rt_box.info.cc_minor);
-        let vram_total_mib = (rt_box.info.vram_total as u64) / (1 << 20);
-        let rt_ptr = Box::into_raw(rt_box);
-        let rt_ref: &'static CudaRuntime = unsafe { &*rt_ptr };
+        let daemon = DaemonRuntime::default_runtime()
+            .map_err(|e| format!("daemon runtime init failed: {e}"))?;
+        Self::load_with_daemon(daemon, embed_path, rerank_path)
+    }
 
-        let gemm_box = match NvrtcGemmBackend::new(rt_ref, None) {
-            Ok(g) => Box::new(g),
-            Err(e) => {
-                unsafe {
-                    drop(Box::from_raw(rt_ptr));
-                }
-                return Err(format!("nvrtc gemm init failed: {e}"));
-            }
-        };
-        let gemm_ref: &'static NvrtcGemmBackend<'static> =
-            unsafe { &*(&*gemm_box as *const NvrtcGemmBackend<'static>) };
+    pub fn load_with_daemon(
+        daemon: Arc<DaemonRuntime>,
+        embed_path: Option<&Path>,
+        rerank_path: Option<&Path>,
+    ) -> Result<Self, String> {
+        if embed_path.is_none() && rerank_path.is_none() {
+            return Err("at least one of --embed-model or --rerank-model is required".to_string());
+        }
+        let rt = daemon
+            .device()
+            .runtime()
+            .map_err(|e| format!("cuda init failed: {e}"))?;
+        rt.bind_current_thread()
+            .map_err(|e| format!("cuda context bind failed: {e}"))?;
+        let device_name = rt.info.name.clone();
+        let device_cc = format!("{}.{}", rt.info.cc_major, rt.info.cc_minor);
+        let vram_total_mib = (rt.info.vram_total as u64) / (1 << 20);
+        let gemm = daemon
+            .device()
+            .gemm_backend()
+            .map_err(|e| format!("nvrtc gemm init failed: {e}"))?;
+        let vram_broker = daemon
+            .vram_broker()
+            .map_err(|e| format!("vram broker init failed: {e}"))?;
 
         let embedder = match embed_path {
-            Some(p) => match EmbedderModel::open(rt_ref, gemm_ref, p) {
-                Ok(m) => Some(m),
-                Err(e) => {
-                    drop(gemm_box);
-                    unsafe {
-                        drop(Box::from_raw(rt_ptr));
-                    }
-                    return Err(format!("failed to load embed model {}: {e}", p.display()));
-                }
-            },
+            Some(p) => Some(
+                EmbedderModel::open(&rt, &gemm, p)
+                    .map_err(|e| format!("failed to load embed model {}: {e}", p.display()))?,
+            ),
             None => None,
         };
 
         let reranker = match rerank_path {
-            Some(p) => match RerankerModel::open(rt_ref, gemm_ref, p) {
-                Ok(m) => Some(m),
-                Err(e) => {
-                    drop(embedder);
-                    drop(gemm_box);
-                    unsafe {
-                        drop(Box::from_raw(rt_ptr));
-                    }
-                    return Err(format!("failed to load rerank model {}: {e}", p.display()));
-                }
-            },
+            Some(p) => Some(
+                RerankerModel::open(&rt, &gemm, p)
+                    .map_err(|e| format!("failed to load rerank model {}: {e}", p.display()))?,
+            ),
             None => None,
         };
+
+        let pinned = embedder
+            .as_ref()
+            .map_or(0, EmbedderModel::pinned_host_bytes)
+            .saturating_add(
+                reranker
+                    .as_ref()
+                    .map_or(0, RerankerModel::pinned_host_bytes),
+            );
+        if pinned > 0 {
+            daemon
+                .host_memory_broker()
+                .record_accounted_bytes(EvictionTier::AccountedPinned, pinned as isize);
+        }
 
         let created = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -172,10 +229,12 @@ impl AuxModelsHost {
             .unwrap_or(1_700_000_000);
 
         Ok(Self {
-            rt_ptr,
-            gemm: ManuallyDrop::new(gemm_box),
-            embedder: ManuallyDrop::new(embedder),
-            reranker: ManuallyDrop::new(reranker),
+            reranker,
+            embedder,
+            gemm,
+            vram_broker,
+            rt,
+            daemon: Some(daemon),
             run_mu: Mutex::new(()),
             created,
             device_name,
@@ -184,8 +243,12 @@ impl AuxModelsHost {
         })
     }
 
+    pub fn daemon(&self) -> Option<&Arc<DaemonRuntime>> {
+        self.daemon.as_ref()
+    }
+
     fn rt(&self) -> &CudaRuntime {
-        unsafe { &*self.rt_ptr }
+        &self.rt
     }
 
     pub fn device_name(&self) -> &str {
@@ -236,14 +299,14 @@ impl AuxModelsHost {
 
     pub fn list_models(&self) -> Vec<ModelDescriptor> {
         let mut out = Vec::new();
-        if let Some(ref emb) = *self.embedder {
+        if let Some(ref emb) = self.embedder {
             out.push(ModelDescriptor {
                 id: emb.config().model_id.clone(),
                 created: self.created,
                 owned_by: "caldera".to_string(),
             });
         }
-        if let Some(ref rr) = *self.reranker {
+        if let Some(ref rr) = self.reranker {
             out.push(ModelDescriptor {
                 id: rr.config().model_id.clone(),
                 created: self.created,
@@ -262,7 +325,7 @@ impl AuxModelsHost {
         req: EmbeddingsRequest,
         engine: Option<&CalderaEngine>,
     ) -> Result<EmbeddingsResponse, ServerError> {
-        let Some(ref emb) = *self.embedder else {
+        let Some(ref emb) = self.embedder else {
             return Err(ServerError::NotFound(
                 "embeddings model is not loaded".to_string(),
             ));
@@ -310,21 +373,22 @@ impl AuxModelsHost {
             let refs: Vec<&str> = req.inputs.iter().map(String::as_str).collect();
             emb.tokenize_texts(&refs).map_err(map_aux_model_error)?
         };
-        let res = if let Some(eng) = engine {
-            eng.run_aux_coordinated(|arena_opt| {
+        let res = if let Some(ref daemon) = self.daemon {
+            daemon
+                .run_aux_with_broker(None, |broker| {
+                    let _guard = self.run_mu.lock().unwrap();
+                    emb.embed_token_batches_with_broker(broker, &seqs, true)
+                })
+                .map_err(map_aux_engine_error)?
+        } else if let Some(eng) = engine {
+            eng.run_aux_with_broker(None, |broker| {
                 let _guard = self.run_mu.lock().unwrap();
-                match arena_opt {
-                    Some((arena, cache, max_shrink, weights)) => emb
-                        .embed_token_batches_with_arena(
-                            &seqs, true, arena, cache, max_shrink, false, weights,
-                        ),
-                    None => emb.embed_token_batches(&seqs, true),
-                }
+                emb.embed_token_batches_with_broker(broker, &seqs, true)
             })
             .map_err(map_aux_engine_error)?
         } else {
             let _guard = self.run_mu.lock().unwrap();
-            emb.embed_token_batches(&seqs, true)
+            emb.embed_token_batches_with_broker(&self.vram_broker, &seqs, true)
                 .map_err(map_aux_model_error)?
         };
         let data = res
@@ -366,7 +430,7 @@ impl AuxModelsHost {
         req: RerankRequest,
         engine: Option<&CalderaEngine>,
     ) -> Result<RerankResponse, ServerError> {
-        let Some(ref rr) = *self.reranker else {
+        let Some(ref rr) = self.reranker else {
             return Err(ServerError::NotFound(
                 "reranker model is not loaded".to_string(),
             ));
@@ -400,20 +464,23 @@ impl AuxModelsHost {
             .tokenize_pairs(&req.query, &refs)
             .map_err(map_aux_model_error)?;
         let total_tokens: usize = seqs.iter().map(Vec::len).sum();
-        let (scores, borrow_ms, compute_ms, _borrowed) = if let Some(eng) = engine {
-            eng.run_aux_coordinated(|arena_opt| {
+        let (scores, borrow_ms, compute_ms, _borrowed) = if let Some(ref daemon) = self.daemon {
+            daemon
+                .run_aux_with_broker(None, |broker| {
+                    let _guard = self.run_mu.lock().unwrap();
+                    rr.score_token_batches_with_broker(broker, &seqs)
+                })
+                .map_err(map_aux_engine_error)?
+        } else if let Some(eng) = engine {
+            eng.run_aux_with_broker(None, |broker| {
                 let _guard = self.run_mu.lock().unwrap();
-                match arena_opt {
-                    Some((arena, cache, max_shrink, weights)) => rr.score_token_batches_with_arena(
-                        &seqs, arena, cache, max_shrink, false, weights,
-                    ),
-                    None => rr.score_token_batches(&seqs),
-                }
+                rr.score_token_batches_with_broker(broker, &seqs)
             })
             .map_err(map_aux_engine_error)?
         } else {
             let _guard = self.run_mu.lock().unwrap();
-            rr.score_token_batches(&seqs).map_err(map_aux_model_error)?
+            rr.score_token_batches_with_broker(&self.vram_broker, &seqs)
+                .map_err(map_aux_model_error)?
         };
         let mut indexed: Vec<RerankResultItem> = scores
             .into_iter()
@@ -444,15 +511,16 @@ impl AuxModelsHost {
 
 impl Drop for AuxModelsHost {
     fn drop(&mut self) {
-        let rt = self.rt();
-        let _ = rt.bind_current_thread();
-        let _ = rt.blocking_sync_compute();
-        let _ = rt.blocking_sync_copy();
-        unsafe {
-            ManuallyDrop::drop(&mut self.reranker);
-            ManuallyDrop::drop(&mut self.embedder);
-            ManuallyDrop::drop(&mut self.gemm);
-            drop(Box::from_raw(self.rt_ptr));
+        let _ = self.rt.bind_current_thread();
+        let _ = self.rt.blocking_sync_compute();
+        let _ = self.rt.blocking_sync_copy();
+        if let Some(ref daemon) = self.daemon {
+            let pinned = self.pinned_host_bytes();
+            if pinned > 0 {
+                daemon
+                    .host_memory_broker()
+                    .record_accounted_bytes(EvictionTier::AccountedPinned, -(pinned as isize));
+            }
         }
     }
 }
@@ -496,6 +564,70 @@ impl InferenceService for AuxOnlyService {
             expert_hit_pct: 0.0,
             active_requests: 0,
             loop_breaker_events: 0,
+        }
+    }
+
+    fn control_telemetry(&self) -> ControlTelemetryResponse {
+        let base = self.telemetry();
+        let models = self
+            .models_state()
+            .iter()
+            .map(ModelSlotTelemetry::from_runtime_state)
+            .collect();
+        let (vram_broker, host_memory_broker, gpu_scheduler) = self
+            .aux
+            .daemon()
+            .map(|d| {
+                let (vb, hb, gs) = daemon_snapshot_to_telemetry(&d.snapshot());
+                (Some(vb), Some(hb), Some(gs))
+            })
+            .unwrap_or((None, None, None));
+        ControlTelemetryResponse {
+            active_model: base.active_model,
+            vram_used_mib: base.vram_used_mib,
+            vram_free_mib: base.vram_free_mib,
+            ram_pool_mib: base.ram_pool_mib,
+            expert_hit_pct: base.expert_hit_pct,
+            active_requests: base.active_requests,
+            loop_breaker_events: base.loop_breaker_events,
+            models,
+            vram_broker,
+            host_memory_broker,
+            gpu_scheduler,
+        }
+    }
+
+    fn ui_state(&self) -> ServiceUiSnapshot {
+        let telemetry = self.telemetry();
+        let models = self.models_state();
+        let mem = read_mem_snapshot();
+        let (vram_broker, host_memory_broker, gpu_scheduler) = self
+            .aux
+            .daemon()
+            .map(|d| {
+                let (vb, hb, gs) = daemon_snapshot_to_telemetry(&d.snapshot());
+                (Some(vb), Some(hb), Some(gs))
+            })
+            .unwrap_or((None, None, None));
+        let hardware = HardwareMemoryState {
+            vram_total_mib: self.aux.vram_total_mib(),
+            vram_used_mib: telemetry.vram_used_mib,
+            vram_free_mib: telemetry.vram_free_mib,
+            ram_total_mib: mem.mem_total_bytes / (1 << 20),
+            ram_available_mib: mem.effective_available_bytes() / (1 << 20),
+            ram_pool_mib: telemetry.ram_pool_mib,
+            cgroup_limit_mib: mem.cgroup_memory_max.map(|v| v / (1 << 20)),
+            zfs_arc_mib: mem.zfs_arc_size_bytes.map(|v| v / (1 << 20)),
+            ..HardwareMemoryState::default()
+        };
+        ServiceUiSnapshot {
+            telemetry,
+            models,
+            slots: Vec::new(),
+            hardware,
+            vram_broker,
+            host_memory_broker,
+            gpu_scheduler,
         }
     }
 
@@ -770,6 +902,19 @@ impl EngineService {
             .clone()
             .unwrap_or_else(|| self.engine.config().model_id.clone())
     }
+
+    fn check_model_match(&self, model: Option<&str>) -> Result<(), ServerError> {
+        if let Some(requested) = model.map(str::trim).filter(|m| !m.is_empty()) {
+            let eff = self.effective_model_id();
+            let raw = self.engine.config().model_id.as_str();
+            if requested != eff && requested != raw {
+                return Err(ServerError::NotFound(format!(
+                    "model '{requested}' not found (active: '{eff}')"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -853,6 +998,27 @@ impl InferenceService for DeferredEngineService {
         }
     }
 
+    fn control_telemetry(&self) -> ControlTelemetryResponse {
+        match self.inner.read().unwrap().as_ref() {
+            Some(ReadyService::Engine(svc)) => svc.control_telemetry(),
+            Some(ReadyService::AuxOnly(svc)) => svc.control_telemetry(),
+            Some(ReadyService::Registry(svc)) => svc.control_telemetry(),
+            None => ControlTelemetryResponse {
+                active_model: self.served_model_name.clone().unwrap_or_default(),
+                vram_used_mib: 0,
+                vram_free_mib: 0,
+                ram_pool_mib: 0,
+                expert_hit_pct: 0.0,
+                active_requests: 0,
+                loop_breaker_events: 0,
+                models: Vec::new(),
+                vram_broker: None,
+                host_memory_broker: None,
+                gpu_scheduler: None,
+            },
+        }
+    }
+
     fn swap_abl4(&self, req: SwapAbl4Request) -> Result<ControlAck, ServerError> {
         match self.ready()? {
             ReadyService::Engine(svc) => svc.swap_abl4(req),
@@ -886,11 +1052,28 @@ impl InferenceService for DeferredEngineService {
         }
     }
 
+    fn get_debug_taps_for(&self, model: Option<&str>) -> DebugTapStatus {
+        match self.inner.read().unwrap().as_ref() {
+            Some(ReadyService::Engine(svc)) => svc.get_debug_taps_for(model),
+            Some(ReadyService::AuxOnly(svc)) => svc.get_debug_taps_for(model),
+            Some(ReadyService::Registry(svc)) => svc.get_debug_taps_for(model),
+            None => DebugTapStatus::default(),
+        }
+    }
+
     fn idle_release(&self) -> Result<IdleReleaseAck, ServerError> {
         match self.ready()? {
             ReadyService::Engine(svc) => svc.idle_release(),
             ReadyService::AuxOnly(svc) => svc.idle_release(),
             ReadyService::Registry(svc) => svc.idle_release(),
+        }
+    }
+
+    fn idle_release_model(&self, model: Option<&str>) -> Result<IdleReleaseAck, ServerError> {
+        match self.ready()? {
+            ReadyService::Engine(svc) => svc.idle_release_model(model),
+            ReadyService::AuxOnly(svc) => svc.idle_release_model(model),
+            ReadyService::Registry(svc) => svc.idle_release_model(model),
         }
     }
 
@@ -954,6 +1137,9 @@ impl InferenceService for DeferredEngineService {
                         zfs_arc_mib: mem.zfs_arc_size_bytes.map(|v| v / (1 << 20)),
                         ..HardwareMemoryState::default()
                     },
+                    vram_broker: None,
+                    host_memory_broker: None,
+                    gpu_scheduler: None,
                 }
             }
         }
@@ -972,6 +1158,14 @@ impl InferenceService for DeferredEngineService {
             ReadyService::Engine(svc) => svc.unload_model(model_id),
             ReadyService::AuxOnly(svc) => svc.unload_model(model_id),
             ReadyService::Registry(svc) => svc.unload_model(model_id),
+        }
+    }
+
+    fn demote_model(&self, model_id: &str) -> Result<ModelRuntimeState, ServerError> {
+        match self.ready()? {
+            ReadyService::Engine(svc) => svc.demote_model(model_id),
+            ReadyService::AuxOnly(svc) => svc.demote_model(model_id),
+            ReadyService::Registry(svc) => svc.demote_model(model_id),
         }
     }
 }
@@ -1006,12 +1200,36 @@ impl InferenceService for EngineService {
         }
     }
 
+    fn control_telemetry(&self) -> ControlTelemetryResponse {
+        let base = self.telemetry();
+        let models = self
+            .models_state()
+            .iter()
+            .map(ModelSlotTelemetry::from_runtime_state)
+            .collect();
+        let (vb, hb, gs) = daemon_snapshot_to_telemetry(&self.engine.daemon().snapshot());
+        ControlTelemetryResponse {
+            active_model: base.active_model,
+            vram_used_mib: base.vram_used_mib,
+            vram_free_mib: base.vram_free_mib,
+            ram_pool_mib: base.ram_pool_mib,
+            expert_hit_pct: base.expert_hit_pct,
+            active_requests: base.active_requests,
+            loop_breaker_events: base.loop_breaker_events,
+            models,
+            vram_broker: Some(vb),
+            host_memory_broker: Some(hb),
+            gpu_scheduler: Some(gs),
+        }
+    }
+
     fn swap_abl4(&self, req: SwapAbl4Request) -> Result<ControlAck, ServerError> {
         if self.retired.load(Ordering::Acquire) {
             return Err(ServerError::ServiceUnavailable(
                 "model instance is unloading".to_string(),
             ));
         }
+        self.check_model_match(req.model.as_deref())?;
         let scale = req.scale.unwrap_or(1.0);
         let state = self
             .engine
@@ -1030,6 +1248,7 @@ impl InferenceService for EngineService {
                 "model instance is unloading".to_string(),
             ));
         }
+        self.check_model_match(req.model.as_deref())?;
         let scale = req.scale.unwrap_or(1.0);
         let state = self
             .engine
@@ -1048,6 +1267,7 @@ impl InferenceService for EngineService {
                 "model instance is unloading".to_string(),
             ));
         }
+        self.check_model_match(req.model.as_deref())?;
         let applied = self.engine.set_debug_taps(DebugTapSettings {
             enabled: req.enabled,
             layers: req.layers,
@@ -1085,6 +1305,45 @@ impl InferenceService for EngineService {
             active_requests: res.active_requests,
             vram_used_mib: res.vram_used_mib,
         })
+    }
+
+    fn idle_release_model(&self, model: Option<&str>) -> Result<IdleReleaseAck, ServerError> {
+        self.check_model_match(model)?;
+        self.idle_release()
+    }
+
+    fn load_model(&self, model_id: &str) -> Result<ModelRuntimeState, ServerError> {
+        self.check_model_match(Some(model_id))?;
+        self.engine
+            .promote_from_warm_ram()
+            .map_err(|e| ServerError::Internal(e.to_string()))?;
+        self.models_state()
+            .into_iter()
+            .next()
+            .ok_or_else(|| ServerError::NotFound(format!("model '{model_id}' not found")))
+    }
+
+    fn unload_model(&self, model_id: &str) -> Result<IdleReleaseAck, ServerError> {
+        self.check_model_match(Some(model_id))?;
+        self.idle_release()
+    }
+
+    fn demote_model(&self, model_id: &str) -> Result<ModelRuntimeState, ServerError> {
+        self.check_model_match(Some(model_id))?;
+        let active = self.in_flight();
+        if active > 0 {
+            return Err(ServerError::ServiceUnavailable(format!(
+                "model '{}' has {active} active requests",
+                self.effective_model_id()
+            )));
+        }
+        self.engine
+            .demote_to_warm_ram()
+            .map_err(|e| ServerError::BadRequest(e.to_string()))?;
+        self.models_state()
+            .into_iter()
+            .next()
+            .ok_or_else(|| ServerError::NotFound(format!("model '{model_id}' not found")))
     }
 
     fn generate(&self, req: GenerationRequest) -> Result<GenerationStream, ServerError> {
@@ -1686,20 +1945,45 @@ impl InferenceService for EngineService {
 
     fn models_state(&self) -> Vec<ModelRuntimeState> {
         let snap = self.engine.ui_snapshot();
+        let demoted = self.engine.is_demoted();
         let active = self.engine.is_gpu_resident();
+        let residency = if active {
+            ModelResidency::CoResidentVram
+        } else if demoted {
+            ModelResidency::WarmRam
+        } else {
+            ModelResidency::Cold
+        };
+        let host_ram_mib = (self.engine.host_ram_used_bytes() as u64) / (1 << 20);
+        let ram_mib = host_ram_mib.max(snap.telemetry.ram_pool_mib);
+        let vram_mib = if active {
+            let model_vram = (self.engine.vram_used_bytes() as u64) / (1 << 20);
+            if model_vram > 0 {
+                model_vram
+            } else {
+                snap.telemetry.vram_used_mib
+            }
+        } else {
+            0
+        };
+        let last_used_ms = self
+            .activity_clock
+            .as_ref()
+            .map(|(_, a)| a.load(Ordering::Acquire))
+            .unwrap_or(0);
         let mut out = vec![ModelRuntimeState {
             id: self.effective_model_id(),
-            residency: if active {
-                ModelResidency::CoResidentVram
-            } else {
-                ModelResidency::Cold
-            },
+            residency,
             active,
-            vram_mib: snap.telemetry.vram_used_mib,
-            ram_mib: snap.telemetry.ram_pool_mib,
+            vram_mib,
+            ram_mib,
+            host_ram_mib: ram_mib,
             ctx_size: Some(snap.ctx_size),
             kv_dtype: Some(kv_dtype_name(snap.kv_dtype).to_string()),
             active_requests: self.in_flight(),
+            last_used_ms,
+            aliases: Vec::new(),
+            is_default: true,
         }];
         if let Some(ref aux) = self.aux {
             let aux_ram = (aux.pinned_host_bytes() as u64) / (1 << 20);
@@ -1710,9 +1994,13 @@ impl InferenceService for EngineService {
                     active: true,
                     vram_mib: 0,
                     ram_mib: aux_ram,
+                    host_ram_mib: aux_ram,
                     ctx_size: None,
                     kv_dtype: None,
                     active_requests: 0,
+                    last_used_ms: 0,
+                    aliases: Vec::new(),
+                    is_default: false,
                 });
             }
         }
@@ -1769,11 +2057,15 @@ impl InferenceService for EngineService {
             cgroup_limit_mib: snap.cgroup_limit_mib,
             zfs_arc_mib: snap.zfs_arc_mib,
         };
+        let (vb, hb, gs) = daemon_snapshot_to_telemetry(&self.engine.daemon().snapshot());
         ServiceUiSnapshot {
             telemetry,
             models: self.models_state(),
             slots,
             hardware,
+            vram_broker: Some(vb),
+            host_memory_broker: Some(hb),
+            gpu_scheduler: Some(gs),
         }
     }
 }

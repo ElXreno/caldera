@@ -5,41 +5,41 @@ use crate::qwen4::loader::{QWEN4_MAX_SLOTS, Qwen4LoadedStorage};
 use caldera_cuda::{
     CU_STREAM_CAPTURE_MODE_THREAD_LOCAL, CapturedGraph, CuDevicePtr, CuStream,
     DFlash2BlockAttnParams, DFlash2DynConv2Params, DFlash2GatherDraftRowsParams, DFlash2MaskMode,
-    DFlash2QkPrepParams, DFlash2WindowGatherParams, KernelLibrary, Qwen4Bf16GemvParams,
-    Qwen4DFlash2CandidatePathParams, Qwen4EmbedQ80Params, Qwen4I8DecodeGemvParams,
-    Qwen4LogprobTopkParams, Qwen4Q80GemvParams, SwigluParams,
+    DFlash2QkPrepParams, DFlash2WindowGatherParams, GpuBuffer, KernelLibrary, OwnedCuStream,
+    Qwen4Bf16GemvParams, Qwen4DFlash2CandidatePathParams, Qwen4EmbedQ80Params,
+    Qwen4I8DecodeGemvParams, Qwen4LogprobTopkParams, Qwen4Q80GemvParams, SwigluParams,
 };
 use caldera_hal::DType;
+use std::sync::Arc;
 
-pub struct Qwen4DFlash2Engine<'a> {
+pub struct Qwen4DFlash2Engine {
     mask_x_ready: bool,
+    mask_x_buf: GpuBuffer,
     mask_x_dev: CuDevicePtr,
-    draft_graphs: [Option<CapturedGraph<'a>>; QWEN4_MAX_SLOTS],
-    draft_pair_graph: Option<CapturedGraph<'a>>,
+    draft_graphs: [Option<CapturedGraph>; QWEN4_MAX_SLOTS],
+    draft_pair_graph: Option<CapturedGraph>,
 }
 
-unsafe impl Send for Qwen4DFlash2Engine<'_> {}
-unsafe impl Sync for Qwen4DFlash2Engine<'_> {}
-
-impl<'a> Qwen4DFlash2Engine<'a> {
-    pub fn new(st: &Qwen4LoadedStorage<'a>, cfg: &Qwen4Config) -> Result<Self, ModelError> {
-        let mask_x_dev = if let Some(ref df) = cfg.dflash2 {
+impl Qwen4DFlash2Engine {
+    pub fn new(st: &Qwen4LoadedStorage, cfg: &Qwen4Config) -> Result<Self, ModelError> {
+        let mask_x_buf = if let Some(ref df) = cfg.dflash2 {
             let b_bytes = align_up(df.block * cfg.hidden_size * 4, TENSOR_ALIGN);
-            let ptr = st.rt.alloc_bytes(b_bytes)?;
-            if let Err(e) = st.rt.memset_async(ptr, 0, b_bytes, st.rt.compute_stream) {
-                let _ = st.rt.free_bytes(ptr);
-                return Err(ModelError::Cuda(e));
-            }
-            ptr
+            GpuBuffer::alloc_zeroed(&st.rt, b_bytes, st.rt.compute_stream)?
         } else {
-            0
+            GpuBuffer::empty(&st.rt)
         };
+        let mask_x_dev = mask_x_buf.dev_ptr();
         Ok(Self {
             mask_x_ready: false,
+            mask_x_buf,
             mask_x_dev,
             draft_graphs: [None, None],
             draft_pair_graph: None,
         })
+    }
+
+    pub fn vram_used_bytes(&self) -> usize {
+        self.mask_x_buf.len()
     }
 
     pub fn invalidate_graphs(&mut self) {
@@ -49,8 +49,8 @@ impl<'a> Qwen4DFlash2Engine<'a> {
 
     fn ensure_mask_rows(
         &mut self,
-        kl: &KernelLibrary<'a>,
-        st: &mut Qwen4LoadedStorage<'a>,
+        kl: &KernelLibrary,
+        st: &mut Qwen4LoadedStorage,
         cfg: &Qwen4Config,
     ) -> Result<(), ModelError> {
         if self.mask_x_ready {
@@ -96,8 +96,8 @@ impl<'a> Qwen4DFlash2Engine<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn commit_taps(
         &self,
-        kl: &KernelLibrary<'a>,
-        st: &mut Qwen4LoadedStorage<'a>,
+        kl: &KernelLibrary,
+        st: &mut Qwen4LoadedStorage,
         cfg: &Qwen4Config,
         slot_idx: usize,
         taps_dev: CuDevicePtr,
@@ -244,8 +244,8 @@ impl<'a> Qwen4DFlash2Engine<'a> {
 
     fn emit_draft_step(
         &self,
-        kl: &KernelLibrary<'a>,
-        st: &Qwen4LoadedStorage<'a>,
+        kl: &KernelLibrary,
+        st: &Qwen4LoadedStorage,
         cfg: &Qwen4Config,
         slot_idx: usize,
         stream: CuStream,
@@ -770,13 +770,14 @@ impl<'a> Qwen4DFlash2Engine<'a> {
 
     pub fn draft(
         &mut self,
-        kl: &KernelLibrary<'a>,
-        st: &mut Qwen4LoadedStorage<'a>,
+        kl: &KernelLibrary,
+        st: &mut Qwen4LoadedStorage,
         cfg: &Qwen4Config,
         slot_idx: usize,
         anchor: u32,
         pos0: usize,
     ) -> Result<(Vec<u32>, Vec<f32>), ModelError> {
+        st.ensure_not_demoted()?;
         let Some(ref df_cfg) = cfg.dflash2 else {
             return Ok((Vec::new(), Vec::new()));
         };
@@ -796,10 +797,10 @@ impl<'a> Qwen4DFlash2Engine<'a> {
             .copy_htod_async(st.scratch.pos_meta_dev, &meta_bytes, st.rt.compute_stream)?;
 
         if self.draft_graphs[slot_idx].is_none() {
-            let cap_stream = st.rt.create_stream()?;
+            let cap_stream = OwnedCuStream::new_non_blocking(&st.rt)?;
             let res = CapturedGraph::capture(
-                st.rt,
-                cap_stream,
+                &st.rt,
+                cap_stream.raw(),
                 CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
                 |s| {
                     self.emit_draft_step(kl, st, cfg, slot_idx, s)
@@ -808,50 +809,40 @@ impl<'a> Qwen4DFlash2Engine<'a> {
                             other => caldera_cuda::CudaError::InvalidArg(other.to_string()),
                         })
                 },
-            );
-            let _ = st.rt.destroy_stream(cap_stream);
-            self.draft_graphs[slot_idx] = Some(res?);
+            )?;
+            self.draft_graphs[slot_idx] = Some(res);
         }
         self.draft_graphs[slot_idx]
             .as_ref()
             .unwrap()
             .launch(st.rt.compute_stream)?;
 
-        let out_ptr = st.scratch.pinned_host_ptr;
-        unsafe {
-            st.rt.copy_dtoh_raw_async(
-                out_ptr,
-                st.scratch.dflash2_draft_ids_dev,
-                d1 * 4,
-                st.rt.compute_stream,
-            )?;
-            st.rt.copy_dtoh_raw_async(
-                out_ptr.add(d1 * 4),
-                st.scratch.dflash2_draft_conf_dev,
-                d1 * 4,
-                st.rt.compute_stream,
-            )?;
-        }
-        st.rt.blocking_sync_compute()?;
+        let rt = Arc::clone(&st.rt);
+        rt.copy_dtoh_pinned_async(
+            &mut st.scratch.pinned_host_buf,
+            0,
+            st.scratch.dflash2_draft_ids_dev,
+            d1 * 4,
+            rt.compute_stream,
+        )?;
+        rt.copy_dtoh_pinned_async(
+            &mut st.scratch.pinned_host_buf,
+            d1 * 4,
+            st.scratch.dflash2_draft_conf_dev,
+            d1 * 4,
+            rt.compute_stream,
+        )?;
+        rt.blocking_sync_compute()?;
 
-        let mut ids = Vec::with_capacity(d1);
-        let mut conf = Vec::with_capacity(d1);
-        unsafe {
-            for i in 0..d1 {
-                let mut b = [0u8; 4];
-                std::ptr::copy_nonoverlapping(out_ptr.add(i * 4), b.as_mut_ptr(), 4);
-                ids.push(u32::from_le_bytes(b));
-                std::ptr::copy_nonoverlapping(out_ptr.add((d1 + i) * 4), b.as_mut_ptr(), 4);
-                conf.push(f32::from_le_bytes(b));
-            }
-        }
+        let ids = st.scratch.pinned_host_buf.as_u32_slice()[..d1].to_vec();
+        let conf = st.scratch.pinned_host_buf.as_f32_slice()[d1..2 * d1].to_vec();
         Ok((ids, conf))
     }
 
     fn emit_draft_pair_step(
         &self,
-        kl: &KernelLibrary<'a>,
-        st: &Qwen4LoadedStorage<'a>,
+        kl: &KernelLibrary,
+        st: &Qwen4LoadedStorage,
         cfg: &Qwen4Config,
         stream: CuStream,
     ) -> Result<(), ModelError> {
@@ -1386,14 +1377,15 @@ impl<'a> Qwen4DFlash2Engine<'a> {
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn draft_pair(
         &mut self,
-        kl: &KernelLibrary<'a>,
-        st: &mut Qwen4LoadedStorage<'a>,
+        kl: &KernelLibrary,
+        st: &mut Qwen4LoadedStorage,
         cfg: &Qwen4Config,
         anchor0: u32,
         pos0: usize,
         anchor1: u32,
         pos1: usize,
     ) -> Result<((Vec<u32>, Vec<f32>), (Vec<u32>, Vec<f32>)), ModelError> {
+        st.ensure_not_demoted()?;
         let Some(ref df_cfg) = cfg.dflash2 else {
             return Ok(((Vec::new(), Vec::new()), (Vec::new(), Vec::new())));
         };
@@ -1427,10 +1419,10 @@ impl<'a> Qwen4DFlash2Engine<'a> {
             .copy_htod_async(st.scratch.pos_meta_dev, &meta_bytes, st.rt.compute_stream)?;
 
         if self.draft_pair_graph.is_none() {
-            let cap_stream = st.rt.create_stream()?;
+            let cap_stream = OwnedCuStream::new_non_blocking(&st.rt)?;
             let res = CapturedGraph::capture(
-                st.rt,
-                cap_stream,
+                &st.rt,
+                cap_stream.raw(),
                 CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
                 |s| {
                     self.emit_draft_pair_step(kl, st, cfg, s)
@@ -1439,61 +1431,41 @@ impl<'a> Qwen4DFlash2Engine<'a> {
                             other => caldera_cuda::CudaError::InvalidArg(other.to_string()),
                         })
                 },
-            );
-            let _ = st.rt.destroy_stream(cap_stream);
-            self.draft_pair_graph = Some(res?);
+            )?;
+            self.draft_pair_graph = Some(res);
         }
         self.draft_pair_graph
             .as_ref()
             .unwrap()
             .launch(st.rt.compute_stream)?;
 
-        let out_ptr = st.scratch.pinned_host_ptr;
-        unsafe {
-            st.rt.copy_dtoh_raw_async(
-                out_ptr,
-                st.scratch.dflash2_draft_ids_dev,
-                d2 * 4,
-                st.rt.compute_stream,
-            )?;
-            st.rt.copy_dtoh_raw_async(
-                out_ptr.add(d2 * 4),
-                st.scratch.dflash2_draft_conf_dev,
-                d2 * 4,
-                st.rt.compute_stream,
-            )?;
-        }
-        st.rt.blocking_sync_compute()?;
+        let rt = Arc::clone(&st.rt);
+        rt.copy_dtoh_pinned_async(
+            &mut st.scratch.pinned_host_buf,
+            0,
+            st.scratch.dflash2_draft_ids_dev,
+            d2 * 4,
+            rt.compute_stream,
+        )?;
+        rt.copy_dtoh_pinned_async(
+            &mut st.scratch.pinned_host_buf,
+            d2 * 4,
+            st.scratch.dflash2_draft_conf_dev,
+            d2 * 4,
+            rt.compute_stream,
+        )?;
+        rt.blocking_sync_compute()?;
 
-        let mut ids0 = Vec::with_capacity(d1);
-        let mut conf0 = Vec::with_capacity(d1);
-        let mut ids1 = Vec::with_capacity(d1);
-        let mut conf1 = Vec::with_capacity(d1);
-        unsafe {
-            for i in 0..d1 {
-                let mut b = [0u8; 4];
-                std::ptr::copy_nonoverlapping(out_ptr.add(i * 4), b.as_mut_ptr(), 4);
-                ids0.push(u32::from_le_bytes(b));
-                std::ptr::copy_nonoverlapping(out_ptr.add((d2 + i) * 4), b.as_mut_ptr(), 4);
-                conf0.push(f32::from_le_bytes(b));
-            }
-            for i in 0..d1 {
-                let mut b = [0u8; 4];
-                std::ptr::copy_nonoverlapping(out_ptr.add((d1 + i) * 4), b.as_mut_ptr(), 4);
-                ids1.push(u32::from_le_bytes(b));
-                std::ptr::copy_nonoverlapping(out_ptr.add((d2 + d1 + i) * 4), b.as_mut_ptr(), 4);
-                conf1.push(f32::from_le_bytes(b));
-            }
-        }
+        let u32s = st.scratch.pinned_host_buf.as_u32_slice();
+        let f32s = st.scratch.pinned_host_buf.as_f32_slice();
+        let ids0 = u32s[..d1].to_vec();
+        let ids1 = u32s[d1..d2].to_vec();
+        let conf0 = f32s[d2..d2 + d1].to_vec();
+        let conf1 = f32s[d2 + d1..2 * d2].to_vec();
         Ok(((ids0, conf0), (ids1, conf1)))
     }
 }
 
-pub fn drop_dflash2_engine<'a>(eng: &mut Qwen4DFlash2Engine<'a>, st: &Qwen4LoadedStorage<'a>) {
-    eng.draft_graphs = [None, None];
-    eng.draft_pair_graph = None;
-    if eng.mask_x_dev != 0 {
-        let _ = st.rt.free_bytes(eng.mask_x_dev);
-        eng.mask_x_dev = 0;
-    }
+pub fn drop_dflash2_engine(eng: &mut Qwen4DFlash2Engine, _st: &Qwen4LoadedStorage) {
+    eng.invalidate_graphs();
 }

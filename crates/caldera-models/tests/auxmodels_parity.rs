@@ -1,5 +1,8 @@
 use caldera_cpu::{f32_to_bf16, f32_to_f16};
-use caldera_cuda::{CoarseVmmPool, CudaRuntime, NvrtcGemmBackend, TwoSidedSuperblockArena};
+use caldera_cuda::{
+    CoarseVmmPool, CudaRuntime, NvrtcGemmBackend, TwoSidedSuperblockArena, VramBroker,
+    VramBrokerConfig,
+};
 use caldera_formats::Abl4File;
 use caldera_hal::DType;
 use caldera_kv::{ExpertCacheBank, K_VICTIM_HALF_LIFE, MIN_KV_PAGE_BYTES, PagedKvAllocator};
@@ -11,6 +14,7 @@ use caldera_models::{
 };
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -471,7 +475,7 @@ fn synthetic_f16_embedder_and_bf16_reranker_parity_and_zero_spills() {
     );
 
     let rt = CudaRuntime::new(0).expect("CUDA runtime");
-    let gemm = NvrtcGemmBackend::new(&rt, None).expect("NVRTC GEMM");
+    let gemm = Arc::new(NvrtcGemmBackend::new(&rt, None).expect("NVRTC GEMM"));
     let (vram_free_base, vram_total) = rt.free_vram().unwrap();
 
     let embedder = EmbedderModel::open(&rt, &gemm, &emb_small).unwrap();
@@ -597,7 +601,7 @@ fn synthetic_short_lease_arena_borrow_and_expert_restore() {
     );
 
     let rt = CudaRuntime::new(0).unwrap();
-    let gemm = NvrtcGemmBackend::new(&rt, None).unwrap();
+    let gemm = Arc::new(NvrtcGemmBackend::new(&rt, None).unwrap());
     let embedder = EmbedderModel::open(&rt, &gemm, &emb_path).unwrap();
     let reranker = RerankerModel::open(&rt, &gemm, &rr_path).unwrap();
 
@@ -670,6 +674,103 @@ fn synthetic_short_lease_arena_borrow_and_expert_restore() {
 }
 
 #[test]
+fn synthetic_embedder_and_reranker_vram_broker_zero_leak() {
+    let Ok(rt) = CudaRuntime::new(0) else {
+        return;
+    };
+    let gemm = Arc::new(NvrtcGemmBackend::new(&rt, None).unwrap());
+    let dir = TempDir::new("aux_broker");
+    let emb_path = dir.path.join("emb_broker_f16.gguf");
+    let rr_path = dir.path.join("rr_broker_bf16.gguf");
+    write_synthetic_qwen3_gguf(
+        &emb_path,
+        DType::F16,
+        2,
+        128,
+        256,
+        4,
+        2,
+        64,
+        3_500_000.0,
+        false,
+        0x6666,
+    );
+    write_synthetic_qwen3_gguf(
+        &rr_path,
+        DType::Bf16,
+        2,
+        128,
+        256,
+        4,
+        2,
+        64,
+        1_000_000.0,
+        true,
+        0x7777,
+    );
+
+    let broker = VramBroker::new(
+        &rt,
+        VramBrokerConfig {
+            budget_bytes: Some(128 << 20),
+            headroom_bytes: 0,
+            slab_bytes: 16 << 20,
+            enforce_live_headroom: false,
+        },
+    )
+    .unwrap();
+
+    let embedder = EmbedderModel::open(&rt, &gemm, &emb_path).unwrap();
+    let reranker = RerankerModel::open(&rt, &gemm, &rr_path).unwrap();
+    let (vram_free_idle, _) = rt.free_vram().unwrap();
+
+    let texts = [
+        "VramBroker transient slab borrowing",
+        "Zero permanent VRAM footprint",
+        "Deterministic Blackwell parity",
+    ];
+    let standalone_emb = embedder.embed_texts(&texts).unwrap();
+    let broker_emb = embedder.embed_texts_with_broker(&broker, &texts).unwrap();
+    assert_eq!(broker_emb.embeddings.len(), standalone_emb.embeddings.len());
+    for (a, b) in standalone_emb
+        .embeddings
+        .iter()
+        .zip(broker_emb.embeddings.iter())
+    {
+        assert!(cosine_similarity_f32(a, b) >= 0.999999);
+    }
+    let snap_after_emb = broker.snapshot();
+    assert_eq!(snap_after_emb.transient_slabs, 0);
+    assert_eq!(snap_after_emb.total_leased_slabs(), 0);
+
+    let docs = ["alpha beta", "gamma delta", "epsilon zeta"];
+    let standalone_rr = reranker.rerank("alpha", &docs, None).unwrap();
+    let broker_rr = reranker
+        .rerank_with_broker(&broker, "alpha", &docs, None)
+        .unwrap();
+    assert_eq!(broker_rr.results.len(), standalone_rr.results.len());
+    for (a, b) in standalone_rr.results.iter().zip(broker_rr.results.iter()) {
+        assert_eq!(a.index, b.index);
+        assert!((a.relevance_score - b.relevance_score).abs() < 1e-5);
+    }
+    let snap_after_rr = broker.snapshot();
+    assert_eq!(snap_after_rr.transient_slabs, 0);
+    assert_eq!(snap_after_rr.total_leased_slabs(), 0);
+
+    let _ = broker.release_all_free_slabs().unwrap();
+    let snap_final = broker.snapshot();
+    assert_eq!(snap_final.total_physical_slabs, 0);
+    assert!(broker.is_idle());
+
+    let (vram_free_end, _) = rt.free_vram().unwrap();
+    let leak_mib = vram_free_idle.saturating_sub(vram_free_end) / (1 << 20);
+    assert!(
+        leak_mib <= 2,
+        "brokered aux inference leaked {leak_mib} MiB VRAM after drop"
+    );
+}
+
+#[test]
 fn real_v5_small_retrieval_f16_parity_and_latency() {
     let Ok(raw_path) = std::env::var("CALDERA_TEST_EMBED_MODEL")
         .or_else(|_| std::env::var("CALDERA_TEST_EMBED_GGUF"))
@@ -689,7 +790,7 @@ fn real_v5_small_retrieval_f16_parity_and_latency() {
     }
 
     let rt = CudaRuntime::new(0).unwrap();
-    let gemm = NvrtcGemmBackend::new(&rt, None).unwrap();
+    let gemm = Arc::new(NvrtcGemmBackend::new(&rt, None).unwrap());
     let (free_before, _) = rt.free_vram().unwrap();
 
     let embedder = EmbedderModel::open(&rt, &gemm, path).unwrap();
@@ -781,7 +882,7 @@ fn real_qwen3_reranker_bf16_parity_and_latency() {
     }
 
     let rt = CudaRuntime::new(0).unwrap();
-    let gemm = NvrtcGemmBackend::new(&rt, None).unwrap();
+    let gemm = Arc::new(NvrtcGemmBackend::new(&rt, None).unwrap());
     let (free_before, _) = rt.free_vram().unwrap();
 
     let reranker = RerankerModel::open(&rt, &gemm, path).unwrap();
@@ -896,8 +997,8 @@ fn real_coexistence_with_mistral5_nano_and_short_lease_audit() {
     }
 
     let rt = CudaRuntime::new(0).unwrap();
-    let kernels = caldera_cuda::KernelLibrary::load(&rt, None).unwrap();
-    let gemm = NvrtcGemmBackend::new(&rt, None).unwrap();
+    let kernels = Arc::new(caldera_cuda::KernelLibrary::load(&rt, None).unwrap());
+    let gemm = Arc::new(NvrtcGemmBackend::new(&rt, None).unwrap());
 
     let abl4 = std::env::var("CALDERA_TEST_MISTRAL5_ABL")
         .ok()
@@ -914,7 +1015,14 @@ fn real_coexistence_with_mistral5_nano_and_short_lease_audit() {
         kv_dtype: DType::Fp8E4m3,
         ..Default::default()
     };
-    let mut m5 = Mistral5Model::open(&rt, &kernels, &gemm, basalt_path, opts).unwrap();
+    let mut m5 = Mistral5Model::open(
+        Arc::clone(&rt),
+        Arc::clone(&kernels),
+        Arc::clone(&gemm),
+        basalt_path,
+        opts,
+    )
+    .unwrap();
     let embedder = EmbedderModel::open(&rt, &gemm, emb_path).unwrap();
     let reranker = RerankerModel::open(&rt, &gemm, rr_path).unwrap();
 
@@ -1212,7 +1320,7 @@ fn aux_hardening_truncation_injection_bpe_dos_and_validation() {
     let Ok(rt) = CudaRuntime::new(0) else {
         return;
     };
-    let gemm = NvrtcGemmBackend::new(&rt, None).unwrap();
+    let gemm = Arc::new(NvrtcGemmBackend::new(&rt, None).unwrap());
     let dir = TempDir::new("aux_hardening");
 
     let bad_hd = dir.path.join("bad_hd256.gguf");

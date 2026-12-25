@@ -1,9 +1,8 @@
-use crate::common::check_cu;
 use caldera_cuda::{
-    CuDevicePtr, CuFunction, CuModule, CuStream, CudaError, CudaRuntime, NvrtcApi, PdlLaunchConfig,
+    CuDevicePtr, CuStream, CudaError, CudaRuntimeRef, KernelArg, OwnedCuModule, OwnedKernelFn,
 };
-use std::ffi::{CString, c_void};
 use std::path::Path;
+use std::sync::Arc;
 
 const MISTRAL5_AUX_KERNELS_SRC: &str = r#"
 typedef unsigned char u8;
@@ -1933,630 +1932,672 @@ extern "C" __global__ void __launch_bounds__(512, 1) aux_moe_sort_512(
 }
 "#;
 
-pub(crate) struct AuxKernelLib<'a> {
-    rt: &'a CudaRuntime,
-    module: CuModule,
-    f32_to_bf16_vec: CuFunction,
-    bf16_to_f32_vec: CuFunction,
-    replicate_embd_to_streams: CuFunction,
-    gemv_f32_bf16_f32: CuFunction,
-    gemv_f32_bf16_f32_w4: CuFunction,
-    gemv_f32_bf16_f32_w8: CuFunction,
-    vec_add_f32: CuFunction,
-    vec_add3_f32: CuFunction,
-    concat_two_f32: CuFunction,
-    argmax_pmax_f32: CuFunction,
-    scatter_bell_weighted_f32: CuFunction,
-    mxfp4_quantize_x_3term_indexed: CuFunction,
-    mxfp4_moe_smem_splitk_prequant: CuFunction,
-    gather_rows_f32: CuFunction,
-    mtp_concat_rmsnorm: CuFunction,
-    add_rmsnorm: CuFunction,
-    add3_rmsnorm: CuFunction,
-    relu2_q8_1_mask: CuFunction,
-    mxfp4_moe_down_colmajor_sparse_ch1: CuFunction,
-    mxfp4_moe_down_colmajor_sparse_ch2: CuFunction,
-    moe_ring_single_graph: CuFunction,
-    moe_merge_wait_prefetch: CuFunction,
-    moe_sort_512: CuFunction,
+pub(crate) struct AuxKernelLib {
+    module: Arc<OwnedCuModule>,
+    f32_to_bf16_vec: OwnedKernelFn,
+    bf16_to_f32_vec: OwnedKernelFn,
+    replicate_embd_to_streams: OwnedKernelFn,
+    gemv_f32_bf16_f32: OwnedKernelFn,
+    gemv_f32_bf16_f32_w4: OwnedKernelFn,
+    gemv_f32_bf16_f32_w8: OwnedKernelFn,
+    vec_add_f32: OwnedKernelFn,
+    vec_add3_f32: OwnedKernelFn,
+    concat_two_f32: OwnedKernelFn,
+    argmax_pmax_f32: OwnedKernelFn,
+    scatter_bell_weighted_f32: OwnedKernelFn,
+    mxfp4_quantize_x_3term_indexed: OwnedKernelFn,
+    mxfp4_moe_smem_splitk_prequant: OwnedKernelFn,
+    gather_rows_f32: OwnedKernelFn,
+    mtp_concat_rmsnorm: OwnedKernelFn,
+    add_rmsnorm: OwnedKernelFn,
+    add3_rmsnorm: OwnedKernelFn,
+    relu2_q8_1_mask: OwnedKernelFn,
+    mxfp4_moe_down_colmajor_sparse_ch1: OwnedKernelFn,
+    mxfp4_moe_down_colmajor_sparse_ch2: OwnedKernelFn,
+    moe_ring_single_graph: OwnedKernelFn,
+    moe_merge_wait_prefetch: OwnedKernelFn,
+    moe_sort_512: OwnedKernelFn,
 }
 
-unsafe impl Send for AuxKernelLib<'_> {}
-unsafe impl Sync for AuxKernelLib<'_> {}
-
-impl<'a> AuxKernelLib<'a> {
-    pub(crate) fn load(rt: &'a CudaRuntime, cache_dir: Option<&Path>) -> Result<Self, CudaError> {
-        let nvrtc = NvrtcApi::load()?;
-        let arch = rt.info.arch_family();
-        let prog = nvrtc.compile_cached_with_driver(
+impl AuxKernelLib {
+    pub(crate) fn load(
+        rt: impl CudaRuntimeRef,
+        cache_dir: Option<&Path>,
+    ) -> Result<Self, CudaError> {
+        let rt = rt.into_runtime_arc();
+        let arch_opt = format!("--gpu-architecture={}", rt.info.arch_family());
+        let module = OwnedCuModule::compile_and_load(
+            &rt,
+            "mistral5_aux",
             MISTRAL5_AUX_KERNELS_SRC,
-            &arch,
-            rt.info.driver_version,
+            &[&arch_opt],
             cache_dir,
         )?;
-        let mut module: CuModule = std::ptr::null_mut();
-        unsafe {
-            check_cu((rt.api.cu_module_load_data)(
-                &mut module,
-                prog.image.as_ptr() as *const c_void,
-            ))?;
-        }
-        let get_fn = |name: &str| -> Result<CuFunction, CudaError> {
-            let cname = CString::new(name).unwrap();
-            let mut f: CuFunction = std::ptr::null_mut();
-            unsafe {
-                check_cu((rt.api.cu_module_get_function)(
-                    &mut f,
-                    module,
-                    cname.as_ptr(),
-                ))?;
-            }
-            Ok(f)
-        };
-        let res = (|| -> Result<Self, CudaError> {
-            Ok(Self {
-                rt,
-                module,
-                f32_to_bf16_vec: get_fn("aux_f32_to_bf16_vec")?,
-                bf16_to_f32_vec: get_fn("aux_bf16_to_f32_vec")?,
-                replicate_embd_to_streams: get_fn("aux_replicate_embd_to_streams")?,
-                gemv_f32_bf16_f32: get_fn("aux_gemv_f32_bf16_f32")?,
-                gemv_f32_bf16_f32_w4: get_fn("aux_gemv_f32_bf16_f32_w4")?,
-                gemv_f32_bf16_f32_w8: get_fn("aux_gemv_f32_bf16_f32_w8")?,
-                vec_add_f32: get_fn("aux_vec_add_f32")?,
-                vec_add3_f32: get_fn("aux_vec_add3_f32")?,
-                concat_two_f32: get_fn("aux_concat_two_f32")?,
-                argmax_pmax_f32: get_fn("aux_argmax_pmax_f32")?,
-                scatter_bell_weighted_f32: get_fn("aux_scatter_bell_weighted_f32")?,
-                mxfp4_quantize_x_3term_indexed: get_fn("aux_mxfp4_quantize_x_3term_indexed")?,
-                mxfp4_moe_smem_splitk_prequant: get_fn("aux_mxfp4_moe_smem_splitk_prequant")?,
-                gather_rows_f32: get_fn("aux_gather_rows_f32")?,
-                mtp_concat_rmsnorm: get_fn("aux_mtp_concat_rmsnorm")?,
-                add_rmsnorm: get_fn("aux_add_rmsnorm")?,
-                add3_rmsnorm: get_fn("aux_add3_rmsnorm")?,
-                relu2_q8_1_mask: get_fn("aux_relu2_q8_1_mask")?,
-                mxfp4_moe_down_colmajor_sparse_ch1: get_fn(
-                    "aux_mxfp4_moe_down_colmajor_sparse_ch1",
-                )?,
-                mxfp4_moe_down_colmajor_sparse_ch2: get_fn(
-                    "aux_mxfp4_moe_down_colmajor_sparse_ch2",
-                )?,
-                moe_ring_single_graph: get_fn("aux_moe_ring_single_graph")?,
-                moe_merge_wait_prefetch: get_fn("aux_moe_merge_wait_prefetch")?,
-                moe_sort_512: get_fn("aux_moe_sort_512")?,
-            })
-        })();
-        if res.is_err() {
-            unsafe {
-                let _ = (rt.api.cu_module_unload)(module);
-            }
-        }
-        res
+        Ok(Self {
+            f32_to_bf16_vec: module.get_function("aux_f32_to_bf16_vec")?,
+            bf16_to_f32_vec: module.get_function("aux_bf16_to_f32_vec")?,
+            replicate_embd_to_streams: module.get_function("aux_replicate_embd_to_streams")?,
+            gemv_f32_bf16_f32: module.get_function("aux_gemv_f32_bf16_f32")?,
+            gemv_f32_bf16_f32_w4: module.get_function("aux_gemv_f32_bf16_f32_w4")?,
+            gemv_f32_bf16_f32_w8: module.get_function("aux_gemv_f32_bf16_f32_w8")?,
+            vec_add_f32: module.get_function("aux_vec_add_f32")?,
+            vec_add3_f32: module.get_function("aux_vec_add3_f32")?,
+            concat_two_f32: module.get_function("aux_concat_two_f32")?,
+            argmax_pmax_f32: module.get_function("aux_argmax_pmax_f32")?,
+            scatter_bell_weighted_f32: module.get_function("aux_scatter_bell_weighted_f32")?,
+            mxfp4_quantize_x_3term_indexed: module
+                .get_function("aux_mxfp4_quantize_x_3term_indexed")?,
+            mxfp4_moe_smem_splitk_prequant: module
+                .get_function("aux_mxfp4_moe_smem_splitk_prequant")?,
+            gather_rows_f32: module.get_function("aux_gather_rows_f32")?,
+            mtp_concat_rmsnorm: module.get_function("aux_mtp_concat_rmsnorm")?,
+            add_rmsnorm: module.get_function("aux_add_rmsnorm")?,
+            add3_rmsnorm: module.get_function("aux_add3_rmsnorm")?,
+            relu2_q8_1_mask: module.get_function("aux_relu2_q8_1_mask")?,
+            mxfp4_moe_down_colmajor_sparse_ch1: module
+                .get_function("aux_mxfp4_moe_down_colmajor_sparse_ch1")?,
+            mxfp4_moe_down_colmajor_sparse_ch2: module
+                .get_function("aux_mxfp4_moe_down_colmajor_sparse_ch2")?,
+            moe_ring_single_graph: module.get_function("aux_moe_ring_single_graph")?,
+            moe_merge_wait_prefetch: module.get_function("aux_moe_merge_wait_prefetch")?,
+            moe_sort_512: module.get_function("aux_moe_sort_512")?,
+            module,
+        })
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn module(&self) -> &Arc<OwnedCuModule> {
+        &self.module
     }
 
     pub(crate) fn f32_to_bf16_vec(
         &self,
         stream: CuStream,
-        mut src: CuDevicePtr,
-        mut dst: CuDevicePtr,
-        mut count: u64,
+        src: CuDevicePtr,
+        dst: CuDevicePtr,
+        count: u64,
         enable_pdl: bool,
     ) -> Result<(), CudaError> {
         if count == 0 {
             return Ok(());
         }
-        let mut pdl = u32::from(enable_pdl);
+        let pdl = u32::from(enable_pdl);
         let grid_x = count.div_ceil(256).min(65535) as u32;
-        let mut args: [*mut c_void; 4] = [
-            &mut src as *mut CuDevicePtr as *mut c_void,
-            &mut dst as *mut CuDevicePtr as *mut c_void,
-            &mut count as *mut u64 as *mut c_void,
-            &mut pdl as *mut u32 as *mut c_void,
-        ];
-        let cfg = PdlLaunchConfig::new([grid_x, 1, 1], [256, 1, 1], 0, enable_pdl);
-        unsafe { cfg.launch(self.rt, self.f32_to_bf16_vec, stream, &mut args) }
+        self.f32_to_bf16_vec.launch_pdl(
+            stream,
+            (grid_x, 1, 1),
+            (256, 1, 1),
+            0,
+            enable_pdl,
+            &[
+                KernelArg::Ptr(src),
+                KernelArg::Ptr(dst),
+                KernelArg::U64(count),
+                KernelArg::U32(pdl),
+            ],
+        )
     }
 
     pub(crate) fn bf16_to_f32_vec(
         &self,
         stream: CuStream,
-        mut src: CuDevicePtr,
-        mut dst: CuDevicePtr,
-        mut count: u64,
+        src: CuDevicePtr,
+        dst: CuDevicePtr,
+        count: u64,
         enable_pdl: bool,
     ) -> Result<(), CudaError> {
         if count == 0 {
             return Ok(());
         }
-        let mut pdl = u32::from(enable_pdl);
+        let pdl = u32::from(enable_pdl);
         let grid_x = count.div_ceil(256).min(65535) as u32;
-        let mut args: [*mut c_void; 4] = [
-            &mut src as *mut CuDevicePtr as *mut c_void,
-            &mut dst as *mut CuDevicePtr as *mut c_void,
-            &mut count as *mut u64 as *mut c_void,
-            &mut pdl as *mut u32 as *mut c_void,
-        ];
-        let cfg = PdlLaunchConfig::new([grid_x, 1, 1], [256, 1, 1], 0, enable_pdl);
-        unsafe { cfg.launch(self.rt, self.bf16_to_f32_vec, stream, &mut args) }
+        self.bf16_to_f32_vec.launch_pdl(
+            stream,
+            (grid_x, 1, 1),
+            (256, 1, 1),
+            0,
+            enable_pdl,
+            &[
+                KernelArg::Ptr(src),
+                KernelArg::Ptr(dst),
+                KernelArg::U64(count),
+                KernelArg::U32(pdl),
+            ],
+        )
     }
 
     pub(crate) fn replicate_embd_to_streams(
         &self,
         stream: CuStream,
-        mut embd_bf16: CuDevicePtr,
-        mut streams: CuDevicePtr,
-        mut rows: u32,
-        mut hidden_size: u32,
+        embd_bf16: CuDevicePtr,
+        streams: CuDevicePtr,
+        rows: u32,
+        hidden_size: u32,
         enable_pdl: bool,
     ) -> Result<(), CudaError> {
         if rows == 0 || hidden_size == 0 {
             return Ok(());
         }
-        let mut pdl = u32::from(enable_pdl);
+        let pdl = u32::from(enable_pdl);
         let grid_x = hidden_size.div_ceil(256);
-        let mut args: [*mut c_void; 5] = [
-            &mut embd_bf16 as *mut CuDevicePtr as *mut c_void,
-            &mut streams as *mut CuDevicePtr as *mut c_void,
-            &mut rows as *mut u32 as *mut c_void,
-            &mut hidden_size as *mut u32 as *mut c_void,
-            &mut pdl as *mut u32 as *mut c_void,
-        ];
-        let cfg = PdlLaunchConfig::new([grid_x, rows, 1], [256, 1, 1], 0, enable_pdl);
-        unsafe { cfg.launch(self.rt, self.replicate_embd_to_streams, stream, &mut args) }
+        self.replicate_embd_to_streams.launch_pdl(
+            stream,
+            (grid_x, rows, 1),
+            (256, 1, 1),
+            0,
+            enable_pdl,
+            &[
+                KernelArg::Ptr(embd_bf16),
+                KernelArg::Ptr(streams),
+                KernelArg::U32(rows),
+                KernelArg::U32(hidden_size),
+                KernelArg::U32(pdl),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn gemv_f32_bf16_f32(
         &self,
         stream: CuStream,
-        mut x: CuDevicePtr,
-        mut w: CuDevicePtr,
-        mut y: CuDevicePtr,
-        mut m: u32,
-        mut n: u32,
-        mut k: u32,
+        x: CuDevicePtr,
+        w: CuDevicePtr,
+        y: CuDevicePtr,
+        m: u32,
+        n: u32,
+        k: u32,
         enable_pdl: bool,
     ) -> Result<(), CudaError> {
         if m == 0 || n == 0 || k == 0 {
             return Ok(());
         }
-        let mut pdl = u32::from(enable_pdl);
-        let mut args: [*mut c_void; 7] = [
-            &mut x as *mut CuDevicePtr as *mut c_void,
-            &mut w as *mut CuDevicePtr as *mut c_void,
-            &mut y as *mut CuDevicePtr as *mut c_void,
-            &mut m as *mut u32 as *mut c_void,
-            &mut n as *mut u32 as *mut c_void,
-            &mut k as *mut u32 as *mut c_void,
-            &mut pdl as *mut u32 as *mut c_void,
-        ];
+        let pdl = u32::from(enable_pdl);
         let (func, grid_x, block_x) = if n <= 256 && k >= 1024 {
-            (self.gemv_f32_bf16_f32_w8, n, 256)
+            (&self.gemv_f32_bf16_f32_w8, n, 256)
         } else if n <= 1024 && k >= 1024 {
-            (self.gemv_f32_bf16_f32_w4, n.div_ceil(2), 256)
+            (&self.gemv_f32_bf16_f32_w4, n.div_ceil(2), 256)
         } else {
-            (self.gemv_f32_bf16_f32, n.div_ceil(4), 128)
+            (&self.gemv_f32_bf16_f32, n.div_ceil(4), 128)
         };
-        let cfg = PdlLaunchConfig::new([grid_x, 1, 1], [block_x, 1, 1], 0, enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        func.launch_pdl(
+            stream,
+            (grid_x, 1, 1),
+            (block_x, 1, 1),
+            0,
+            enable_pdl,
+            &[
+                KernelArg::Ptr(x),
+                KernelArg::Ptr(w),
+                KernelArg::Ptr(y),
+                KernelArg::U32(m),
+                KernelArg::U32(n),
+                KernelArg::U32(k),
+                KernelArg::U32(pdl),
+            ],
+        )
     }
 
     pub(crate) fn vec_add_f32(
         &self,
         stream: CuStream,
-        mut a: CuDevicePtr,
-        mut b: CuDevicePtr,
-        mut out: CuDevicePtr,
-        mut count: u64,
+        a: CuDevicePtr,
+        b: CuDevicePtr,
+        out: CuDevicePtr,
+        count: u64,
         enable_pdl: bool,
     ) -> Result<(), CudaError> {
         if count == 0 {
             return Ok(());
         }
-        let mut pdl = u32::from(enable_pdl);
+        let pdl = u32::from(enable_pdl);
         let grid_x = count.div_ceil(256).min(65535) as u32;
-        let mut args: [*mut c_void; 5] = [
-            &mut a as *mut CuDevicePtr as *mut c_void,
-            &mut b as *mut CuDevicePtr as *mut c_void,
-            &mut out as *mut CuDevicePtr as *mut c_void,
-            &mut count as *mut u64 as *mut c_void,
-            &mut pdl as *mut u32 as *mut c_void,
-        ];
-        let cfg = PdlLaunchConfig::new([grid_x, 1, 1], [256, 1, 1], 0, enable_pdl);
-        unsafe { cfg.launch(self.rt, self.vec_add_f32, stream, &mut args) }
+        self.vec_add_f32.launch_pdl(
+            stream,
+            (grid_x, 1, 1),
+            (256, 1, 1),
+            0,
+            enable_pdl,
+            &[
+                KernelArg::Ptr(a),
+                KernelArg::Ptr(b),
+                KernelArg::Ptr(out),
+                KernelArg::U64(count),
+                KernelArg::U32(pdl),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn vec_add3_f32(
         &self,
         stream: CuStream,
-        mut a: CuDevicePtr,
-        mut b: CuDevicePtr,
-        mut c: CuDevicePtr,
-        mut out: CuDevicePtr,
-        mut count: u64,
+        a: CuDevicePtr,
+        b: CuDevicePtr,
+        c: CuDevicePtr,
+        out: CuDevicePtr,
+        count: u64,
         enable_pdl: bool,
     ) -> Result<(), CudaError> {
         if count == 0 {
             return Ok(());
         }
-        let mut pdl = u32::from(enable_pdl);
+        let pdl = u32::from(enable_pdl);
         let grid_x = count.div_ceil(256).min(65535) as u32;
-        let mut args: [*mut c_void; 6] = [
-            &mut a as *mut CuDevicePtr as *mut c_void,
-            &mut b as *mut CuDevicePtr as *mut c_void,
-            &mut c as *mut CuDevicePtr as *mut c_void,
-            &mut out as *mut CuDevicePtr as *mut c_void,
-            &mut count as *mut u64 as *mut c_void,
-            &mut pdl as *mut u32 as *mut c_void,
-        ];
-        let cfg = PdlLaunchConfig::new([grid_x, 1, 1], [256, 1, 1], 0, enable_pdl);
-        unsafe { cfg.launch(self.rt, self.vec_add3_f32, stream, &mut args) }
+        self.vec_add3_f32.launch_pdl(
+            stream,
+            (grid_x, 1, 1),
+            (256, 1, 1),
+            0,
+            enable_pdl,
+            &[
+                KernelArg::Ptr(a),
+                KernelArg::Ptr(b),
+                KernelArg::Ptr(c),
+                KernelArg::Ptr(out),
+                KernelArg::U64(count),
+                KernelArg::U32(pdl),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn concat_two_f32(
         &self,
         stream: CuStream,
-        mut a: CuDevicePtr,
-        mut b: CuDevicePtr,
-        mut out: CuDevicePtr,
-        mut rows: u32,
-        mut dim_a: u32,
-        mut dim_b: u32,
+        a: CuDevicePtr,
+        b: CuDevicePtr,
+        out: CuDevicePtr,
+        rows: u32,
+        dim_a: u32,
+        dim_b: u32,
         enable_pdl: bool,
     ) -> Result<(), CudaError> {
         let total = dim_a + dim_b;
         if rows == 0 || total == 0 {
             return Ok(());
         }
-        let mut pdl = u32::from(enable_pdl);
+        let pdl = u32::from(enable_pdl);
         let grid_x = total.div_ceil(256);
-        let mut args: [*mut c_void; 7] = [
-            &mut a as *mut CuDevicePtr as *mut c_void,
-            &mut b as *mut CuDevicePtr as *mut c_void,
-            &mut out as *mut CuDevicePtr as *mut c_void,
-            &mut rows as *mut u32 as *mut c_void,
-            &mut dim_a as *mut u32 as *mut c_void,
-            &mut dim_b as *mut u32 as *mut c_void,
-            &mut pdl as *mut u32 as *mut c_void,
-        ];
-        let cfg = PdlLaunchConfig::new([grid_x, rows, 1], [256, 1, 1], 0, enable_pdl);
-        unsafe { cfg.launch(self.rt, self.concat_two_f32, stream, &mut args) }
+        self.concat_two_f32.launch_pdl(
+            stream,
+            (grid_x, rows, 1),
+            (256, 1, 1),
+            0,
+            enable_pdl,
+            &[
+                KernelArg::Ptr(a),
+                KernelArg::Ptr(b),
+                KernelArg::Ptr(out),
+                KernelArg::U32(rows),
+                KernelArg::U32(dim_a),
+                KernelArg::U32(dim_b),
+                KernelArg::U32(pdl),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn argmax_pmax_f32(
         &self,
         stream: CuStream,
-        mut logits: CuDevicePtr,
-        mut out_idx: CuDevicePtr,
-        mut out_pmax: CuDevicePtr,
-        mut rows: u32,
-        mut cols: u32,
+        logits: CuDevicePtr,
+        out_idx: CuDevicePtr,
+        out_pmax: CuDevicePtr,
+        rows: u32,
+        cols: u32,
         enable_pdl: bool,
     ) -> Result<(), CudaError> {
         if rows == 0 || cols == 0 {
             return Ok(());
         }
-        let mut pdl = u32::from(enable_pdl);
-        let mut args: [*mut c_void; 6] = [
-            &mut logits as *mut CuDevicePtr as *mut c_void,
-            &mut out_idx as *mut CuDevicePtr as *mut c_void,
-            &mut out_pmax as *mut CuDevicePtr as *mut c_void,
-            &mut rows as *mut u32 as *mut c_void,
-            &mut cols as *mut u32 as *mut c_void,
-            &mut pdl as *mut u32 as *mut c_void,
-        ];
-        let cfg = PdlLaunchConfig::new([rows, 1, 1], [1024, 1, 1], 0, enable_pdl);
-        unsafe { cfg.launch(self.rt, self.argmax_pmax_f32, stream, &mut args) }
+        let pdl = u32::from(enable_pdl);
+        self.argmax_pmax_f32.launch_pdl(
+            stream,
+            (rows, 1, 1),
+            (1024, 1, 1),
+            0,
+            enable_pdl,
+            &[
+                KernelArg::Ptr(logits),
+                KernelArg::Ptr(out_idx),
+                KernelArg::Ptr(out_pmax),
+                KernelArg::U32(rows),
+                KernelArg::U32(cols),
+                KernelArg::U32(pdl),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn scatter_bell_weighted_f32(
         &self,
         stream: CuStream,
-        mut payload_out: CuDevicePtr,
-        mut expert_weights: CuDevicePtr,
-        mut task_ids: CuDevicePtr,
-        mut moe_gpu_out: CuDevicePtr,
-        mut n_tasks: u32,
-        mut latent_dim: u32,
+        payload_out: CuDevicePtr,
+        expert_weights: CuDevicePtr,
+        task_ids: CuDevicePtr,
+        moe_gpu_out: CuDevicePtr,
+        n_tasks: u32,
+        latent_dim: u32,
         enable_pdl: bool,
     ) -> Result<(), CudaError> {
         if n_tasks == 0 || latent_dim == 0 {
             return Ok(());
         }
-        let mut pdl = u32::from(enable_pdl);
+        let pdl = u32::from(enable_pdl);
         let grid_x = latent_dim.div_ceil(256);
-        let mut args: [*mut c_void; 7] = [
-            &mut payload_out as *mut CuDevicePtr as *mut c_void,
-            &mut expert_weights as *mut CuDevicePtr as *mut c_void,
-            &mut task_ids as *mut CuDevicePtr as *mut c_void,
-            &mut moe_gpu_out as *mut CuDevicePtr as *mut c_void,
-            &mut n_tasks as *mut u32 as *mut c_void,
-            &mut latent_dim as *mut u32 as *mut c_void,
-            &mut pdl as *mut u32 as *mut c_void,
-        ];
-        let cfg = PdlLaunchConfig::new([grid_x, n_tasks, 1], [256, 1, 1], 0, enable_pdl);
-        unsafe { cfg.launch(self.rt, self.scatter_bell_weighted_f32, stream, &mut args) }
+        self.scatter_bell_weighted_f32.launch_pdl(
+            stream,
+            (grid_x, n_tasks, 1),
+            (256, 1, 1),
+            0,
+            enable_pdl,
+            &[
+                KernelArg::Ptr(payload_out),
+                KernelArg::Ptr(expert_weights),
+                KernelArg::Ptr(task_ids),
+                KernelArg::Ptr(moe_gpu_out),
+                KernelArg::U32(n_tasks),
+                KernelArg::U32(latent_dim),
+                KernelArg::U32(pdl),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mxfp4_quantize_x_3term_indexed(
         &self,
         stream: CuStream,
-        mut x: CuDevicePtr,
-        mut out_q: CuDevicePtr,
-        mut row_indices: CuDevicePtr,
-        mut num_indices: u32,
-        mut k: u32,
+        x: CuDevicePtr,
+        out_q: CuDevicePtr,
+        row_indices: CuDevicePtr,
+        num_indices: u32,
+        k: u32,
         enable_pdl: bool,
     ) -> Result<(), CudaError> {
         if num_indices == 0 || k == 0 {
             return Ok(());
         }
-        let mut pdl = u32::from(enable_pdl);
+        let pdl = u32::from(enable_pdl);
         let n_blocks = k / 32;
         let grid_y = n_blocks.div_ceil(8);
-        let mut args: [*mut c_void; 6] = [
-            &mut x as *mut CuDevicePtr as *mut c_void,
-            &mut out_q as *mut CuDevicePtr as *mut c_void,
-            &mut row_indices as *mut CuDevicePtr as *mut c_void,
-            &mut num_indices as *mut u32 as *mut c_void,
-            &mut k as *mut u32 as *mut c_void,
-            &mut pdl as *mut u32 as *mut c_void,
-        ];
-        let cfg = PdlLaunchConfig::new([num_indices, grid_y, 1], [256, 1, 1], 0, enable_pdl);
-        unsafe {
-            cfg.launch(
-                self.rt,
-                self.mxfp4_quantize_x_3term_indexed,
-                stream,
-                &mut args,
-            )
-        }
+        self.mxfp4_quantize_x_3term_indexed.launch_pdl(
+            stream,
+            (num_indices, grid_y, 1),
+            (256, 1, 1),
+            0,
+            enable_pdl,
+            &[
+                KernelArg::Ptr(x),
+                KernelArg::Ptr(out_q),
+                KernelArg::Ptr(row_indices),
+                KernelArg::U32(num_indices),
+                KernelArg::U32(k),
+                KernelArg::U32(pdl),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn gather_rows_f32(
         &self,
         stream: CuStream,
-        mut src: CuDevicePtr,
-        mut row_indices: CuDevicePtr,
-        mut dst: CuDevicePtr,
-        mut num_rows: u32,
-        mut cols: u32,
+        src: CuDevicePtr,
+        row_indices: CuDevicePtr,
+        dst: CuDevicePtr,
+        num_rows: u32,
+        cols: u32,
         enable_pdl: bool,
     ) -> Result<(), CudaError> {
         if num_rows == 0 || cols == 0 {
             return Ok(());
         }
-        let mut pdl = u32::from(enable_pdl);
+        let pdl = u32::from(enable_pdl);
         let grid_y = cols.div_ceil(256);
-        let mut args: [*mut c_void; 6] = [
-            &mut src as *mut CuDevicePtr as *mut c_void,
-            &mut row_indices as *mut CuDevicePtr as *mut c_void,
-            &mut dst as *mut CuDevicePtr as *mut c_void,
-            &mut num_rows as *mut u32 as *mut c_void,
-            &mut cols as *mut u32 as *mut c_void,
-            &mut pdl as *mut u32 as *mut c_void,
-        ];
-        let cfg = PdlLaunchConfig::new([num_rows, grid_y, 1], [256, 1, 1], 0, enable_pdl);
-        unsafe { cfg.launch(self.rt, self.gather_rows_f32, stream, &mut args) }
+        self.gather_rows_f32.launch_pdl(
+            stream,
+            (num_rows, grid_y, 1),
+            (256, 1, 1),
+            0,
+            enable_pdl,
+            &[
+                KernelArg::Ptr(src),
+                KernelArg::Ptr(row_indices),
+                KernelArg::Ptr(dst),
+                KernelArg::U32(num_rows),
+                KernelArg::U32(cols),
+                KernelArg::U32(pdl),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mxfp4_moe_smem_splitk_prequant(
         &self,
         stream: CuStream,
-        mut qx: CuDevicePtr,
-        mut expert_table: CuDevicePtr,
-        mut task_expert_ids: CuDevicePtr,
-        mut task_token_ids: CuDevicePtr,
-        mut task_weights: CuDevicePtr,
-        mut group_expert_ids: CuDevicePtr,
-        mut group_offsets: CuDevicePtr,
-        mut sorted_task_ids: CuDevicePtr,
-        mut y: CuDevicePtr,
-        mut blob_offset_bytes: u64,
-        mut num_groups: u32,
-        mut num_tasks: u32,
-        mut num_experts: u32,
-        mut n: u32,
-        mut k: u32,
-        mut relu2_clamp: f32,
+        qx: CuDevicePtr,
+        expert_table: CuDevicePtr,
+        task_expert_ids: CuDevicePtr,
+        task_token_ids: CuDevicePtr,
+        task_weights: CuDevicePtr,
+        group_expert_ids: CuDevicePtr,
+        group_offsets: CuDevicePtr,
+        sorted_task_ids: CuDevicePtr,
+        y: CuDevicePtr,
+        blob_offset_bytes: u64,
+        num_groups: u32,
+        num_tasks: u32,
+        num_experts: u32,
+        n: u32,
+        k: u32,
+        relu2_clamp: f32,
         zero_missing: bool,
         enable_pdl: bool,
     ) -> Result<(), CudaError> {
         if num_groups == 0 || num_tasks == 0 || n == 0 || k == 0 {
             return Ok(());
         }
-        let mut zm = u32::from(zero_missing);
-        let mut pdl = u32::from(enable_pdl);
-        let mut args: [*mut c_void; 18] = [
-            &mut qx as *mut CuDevicePtr as *mut c_void,
-            &mut expert_table as *mut CuDevicePtr as *mut c_void,
-            &mut task_expert_ids as *mut CuDevicePtr as *mut c_void,
-            &mut task_token_ids as *mut CuDevicePtr as *mut c_void,
-            &mut task_weights as *mut CuDevicePtr as *mut c_void,
-            &mut group_expert_ids as *mut CuDevicePtr as *mut c_void,
-            &mut group_offsets as *mut CuDevicePtr as *mut c_void,
-            &mut sorted_task_ids as *mut CuDevicePtr as *mut c_void,
-            &mut y as *mut CuDevicePtr as *mut c_void,
-            &mut blob_offset_bytes as *mut u64 as *mut c_void,
-            &mut num_groups as *mut u32 as *mut c_void,
-            &mut num_tasks as *mut u32 as *mut c_void,
-            &mut num_experts as *mut u32 as *mut c_void,
-            &mut n as *mut u32 as *mut c_void,
-            &mut k as *mut u32 as *mut c_void,
-            &mut relu2_clamp as *mut f32 as *mut c_void,
-            &mut zm as *mut u32 as *mut c_void,
-            &mut pdl as *mut u32 as *mut c_void,
-        ];
+        let zm = u32::from(zero_missing);
+        let pdl = u32::from(enable_pdl);
         let grid_x = n.div_ceil(16);
         let smem_bytes = 8 * 16 * 35 * 4;
-        let cfg =
-            PdlLaunchConfig::new([grid_x, num_groups, 1], [256, 1, 1], smem_bytes, enable_pdl);
-        unsafe {
-            cfg.launch(
-                self.rt,
-                self.mxfp4_moe_smem_splitk_prequant,
-                stream,
-                &mut args,
-            )
-        }
+        self.mxfp4_moe_smem_splitk_prequant.launch_pdl(
+            stream,
+            (grid_x, num_groups, 1),
+            (256, 1, 1),
+            smem_bytes,
+            enable_pdl,
+            &[
+                KernelArg::Ptr(qx),
+                KernelArg::Ptr(expert_table),
+                KernelArg::Ptr(task_expert_ids),
+                KernelArg::Ptr(task_token_ids),
+                KernelArg::Ptr(task_weights),
+                KernelArg::Ptr(group_expert_ids),
+                KernelArg::Ptr(group_offsets),
+                KernelArg::Ptr(sorted_task_ids),
+                KernelArg::Ptr(y),
+                KernelArg::U64(blob_offset_bytes),
+                KernelArg::U32(num_groups),
+                KernelArg::U32(num_tasks),
+                KernelArg::U32(num_experts),
+                KernelArg::U32(n),
+                KernelArg::U32(k),
+                KernelArg::F32(relu2_clamp),
+                KernelArg::U32(zm),
+                KernelArg::U32(pdl),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mtp_concat_rmsnorm(
         &self,
         stream: CuStream,
-        mut a: CuDevicePtr,
-        mut b: CuDevicePtr,
-        mut wa: CuDevicePtr,
-        mut wb: CuDevicePtr,
-        mut out: CuDevicePtr,
-        mut rows: u32,
-        mut dim: u32,
-        mut eps: f32,
+        a: CuDevicePtr,
+        b: CuDevicePtr,
+        wa: CuDevicePtr,
+        wb: CuDevicePtr,
+        out: CuDevicePtr,
+        rows: u32,
+        dim: u32,
+        eps: f32,
         enable_pdl: bool,
     ) -> Result<(), CudaError> {
         if rows == 0 || dim == 0 {
             return Ok(());
         }
-        let mut pdl = u32::from(enable_pdl);
-        let mut args: [*mut c_void; 9] = [
-            &mut a as *mut CuDevicePtr as *mut c_void,
-            &mut b as *mut CuDevicePtr as *mut c_void,
-            &mut wa as *mut CuDevicePtr as *mut c_void,
-            &mut wb as *mut CuDevicePtr as *mut c_void,
-            &mut out as *mut CuDevicePtr as *mut c_void,
-            &mut rows as *mut u32 as *mut c_void,
-            &mut dim as *mut u32 as *mut c_void,
-            &mut eps as *mut f32 as *mut c_void,
-            &mut pdl as *mut u32 as *mut c_void,
-        ];
-        let cfg = PdlLaunchConfig::new([2, rows, 1], [256, 1, 1], 0, enable_pdl);
-        unsafe { cfg.launch(self.rt, self.mtp_concat_rmsnorm, stream, &mut args) }
+        let pdl = u32::from(enable_pdl);
+        self.mtp_concat_rmsnorm.launch_pdl(
+            stream,
+            (2, rows, 1),
+            (256, 1, 1),
+            0,
+            enable_pdl,
+            &[
+                KernelArg::Ptr(a),
+                KernelArg::Ptr(b),
+                KernelArg::Ptr(wa),
+                KernelArg::Ptr(wb),
+                KernelArg::Ptr(out),
+                KernelArg::U32(rows),
+                KernelArg::U32(dim),
+                KernelArg::F32(eps),
+                KernelArg::U32(pdl),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn add_rmsnorm(
         &self,
         stream: CuStream,
-        mut a: CuDevicePtr,
-        mut b: CuDevicePtr,
-        mut w: CuDevicePtr,
-        mut res_out: CuDevicePtr,
-        mut norm_out: CuDevicePtr,
-        mut rows: u32,
-        mut dim: u32,
-        mut eps: f32,
+        a: CuDevicePtr,
+        b: CuDevicePtr,
+        w: CuDevicePtr,
+        res_out: CuDevicePtr,
+        norm_out: CuDevicePtr,
+        rows: u32,
+        dim: u32,
+        eps: f32,
         enable_pdl: bool,
     ) -> Result<(), CudaError> {
         if rows == 0 || dim == 0 {
             return Ok(());
         }
-        let mut pdl = u32::from(enable_pdl);
-        let mut args: [*mut c_void; 9] = [
-            &mut a as *mut CuDevicePtr as *mut c_void,
-            &mut b as *mut CuDevicePtr as *mut c_void,
-            &mut w as *mut CuDevicePtr as *mut c_void,
-            &mut res_out as *mut CuDevicePtr as *mut c_void,
-            &mut norm_out as *mut CuDevicePtr as *mut c_void,
-            &mut rows as *mut u32 as *mut c_void,
-            &mut dim as *mut u32 as *mut c_void,
-            &mut eps as *mut f32 as *mut c_void,
-            &mut pdl as *mut u32 as *mut c_void,
-        ];
-        let cfg = PdlLaunchConfig::new([rows, 1, 1], [256, 1, 1], 0, enable_pdl);
-        unsafe { cfg.launch(self.rt, self.add_rmsnorm, stream, &mut args) }
+        let pdl = u32::from(enable_pdl);
+        self.add_rmsnorm.launch_pdl(
+            stream,
+            (rows, 1, 1),
+            (256, 1, 1),
+            0,
+            enable_pdl,
+            &[
+                KernelArg::Ptr(a),
+                KernelArg::Ptr(b),
+                KernelArg::Ptr(w),
+                KernelArg::Ptr(res_out),
+                KernelArg::Ptr(norm_out),
+                KernelArg::U32(rows),
+                KernelArg::U32(dim),
+                KernelArg::F32(eps),
+                KernelArg::U32(pdl),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn add3_rmsnorm(
         &self,
         stream: CuStream,
-        mut a: CuDevicePtr,
-        mut b: CuDevicePtr,
-        mut c: CuDevicePtr,
-        mut w: CuDevicePtr,
-        mut norm_out: CuDevicePtr,
-        mut rows: u32,
-        mut dim: u32,
-        mut eps: f32,
+        a: CuDevicePtr,
+        b: CuDevicePtr,
+        c: CuDevicePtr,
+        w: CuDevicePtr,
+        norm_out: CuDevicePtr,
+        rows: u32,
+        dim: u32,
+        eps: f32,
         enable_pdl: bool,
     ) -> Result<(), CudaError> {
         if rows == 0 || dim == 0 {
             return Ok(());
         }
-        let mut pdl = u32::from(enable_pdl);
-        let mut args: [*mut c_void; 9] = [
-            &mut a as *mut CuDevicePtr as *mut c_void,
-            &mut b as *mut CuDevicePtr as *mut c_void,
-            &mut c as *mut CuDevicePtr as *mut c_void,
-            &mut w as *mut CuDevicePtr as *mut c_void,
-            &mut norm_out as *mut CuDevicePtr as *mut c_void,
-            &mut rows as *mut u32 as *mut c_void,
-            &mut dim as *mut u32 as *mut c_void,
-            &mut eps as *mut f32 as *mut c_void,
-            &mut pdl as *mut u32 as *mut c_void,
-        ];
-        let cfg = PdlLaunchConfig::new([rows, 1, 1], [256, 1, 1], 0, enable_pdl);
-        unsafe { cfg.launch(self.rt, self.add3_rmsnorm, stream, &mut args) }
+        let pdl = u32::from(enable_pdl);
+        self.add3_rmsnorm.launch_pdl(
+            stream,
+            (rows, 1, 1),
+            (256, 1, 1),
+            0,
+            enable_pdl,
+            &[
+                KernelArg::Ptr(a),
+                KernelArg::Ptr(b),
+                KernelArg::Ptr(c),
+                KernelArg::Ptr(w),
+                KernelArg::Ptr(norm_out),
+                KernelArg::U32(rows),
+                KernelArg::U32(dim),
+                KernelArg::F32(eps),
+                KernelArg::U32(pdl),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn relu2_q8_1_mask(
         &self,
         stream: CuStream,
-        mut x: CuDevicePtr,
-        mut q8_out: CuDevicePtr,
-        mut mask_out: CuDevicePtr,
-        mut row_indices: CuDevicePtr,
-        mut num_entries: u32,
-        mut k: u32,
+        x: CuDevicePtr,
+        q8_out: CuDevicePtr,
+        mask_out: CuDevicePtr,
+        row_indices: CuDevicePtr,
+        num_entries: u32,
+        k: u32,
         enable_pdl: bool,
     ) -> Result<(), CudaError> {
         if num_entries == 0 || k == 0 {
             return Ok(());
         }
-        let mut pdl = u32::from(enable_pdl);
+        let pdl = u32::from(enable_pdl);
         let ng = k / 32;
         let grid_y = ng.div_ceil(8);
-        let mut args: [*mut c_void; 7] = [
-            &mut x as *mut CuDevicePtr as *mut c_void,
-            &mut q8_out as *mut CuDevicePtr as *mut c_void,
-            &mut mask_out as *mut CuDevicePtr as *mut c_void,
-            &mut row_indices as *mut CuDevicePtr as *mut c_void,
-            &mut num_entries as *mut u32 as *mut c_void,
-            &mut k as *mut u32 as *mut c_void,
-            &mut pdl as *mut u32 as *mut c_void,
-        ];
-        let cfg = PdlLaunchConfig::new([num_entries, grid_y, 1], [256, 1, 1], 0, enable_pdl);
-        unsafe { cfg.launch(self.rt, self.relu2_q8_1_mask, stream, &mut args) }
+        self.relu2_q8_1_mask.launch_pdl(
+            stream,
+            (num_entries, grid_y, 1),
+            (256, 1, 1),
+            0,
+            enable_pdl,
+            &[
+                KernelArg::Ptr(x),
+                KernelArg::Ptr(q8_out),
+                KernelArg::Ptr(mask_out),
+                KernelArg::Ptr(row_indices),
+                KernelArg::U32(num_entries),
+                KernelArg::U32(k),
+                KernelArg::U32(pdl),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mxfp4_moe_down_colmajor_sparse(
         &self,
         stream: CuStream,
-        mut q8_in: CuDevicePtr,
-        mut act_mask: CuDevicePtr,
-        mut expert_table: CuDevicePtr,
-        mut task_expert_ids: CuDevicePtr,
-        mut task_weights: CuDevicePtr,
-        mut group_expert_ids: CuDevicePtr,
-        mut group_offsets: CuDevicePtr,
-        mut sorted_task_ids: CuDevicePtr,
-        mut y: CuDevicePtr,
-        mut blob_offset_bytes: u64,
-        mut num_groups: u32,
-        mut num_tasks: u32,
-        mut num_experts: u32,
-        mut n_embd: u32,
-        mut n_ff: u32,
+        q8_in: CuDevicePtr,
+        act_mask: CuDevicePtr,
+        expert_table: CuDevicePtr,
+        task_expert_ids: CuDevicePtr,
+        task_weights: CuDevicePtr,
+        group_expert_ids: CuDevicePtr,
+        group_offsets: CuDevicePtr,
+        sorted_task_ids: CuDevicePtr,
+        y: CuDevicePtr,
+        blob_offset_bytes: u64,
+        num_groups: u32,
+        num_tasks: u32,
+        num_experts: u32,
+        n_embd: u32,
+        n_ff: u32,
         q_indexed_by_pos: bool,
         zero_missing: bool,
         enable_pdl: bool,
@@ -2576,58 +2617,62 @@ impl<'a> AuxKernelLib<'a> {
         let a_bytes = q_bytes.max(red_bytes);
         let sc_bytes = (ng * rows).div_ceil(16) * 16;
         let smem_bytes = a_bytes + sc_bytes;
-        let mut q_by_pos = u32::from(q_indexed_by_pos);
-        let mut zm = u32::from(zero_missing);
-        let mut pdl = u32::from(enable_pdl);
-        let mut args: [*mut c_void; 18] = [
-            &mut q8_in as *mut CuDevicePtr as *mut c_void,
-            &mut act_mask as *mut CuDevicePtr as *mut c_void,
-            &mut expert_table as *mut CuDevicePtr as *mut c_void,
-            &mut task_expert_ids as *mut CuDevicePtr as *mut c_void,
-            &mut task_weights as *mut CuDevicePtr as *mut c_void,
-            &mut group_expert_ids as *mut CuDevicePtr as *mut c_void,
-            &mut group_offsets as *mut CuDevicePtr as *mut c_void,
-            &mut sorted_task_ids as *mut CuDevicePtr as *mut c_void,
-            &mut y as *mut CuDevicePtr as *mut c_void,
-            &mut blob_offset_bytes as *mut u64 as *mut c_void,
-            &mut num_groups as *mut u32 as *mut c_void,
-            &mut num_tasks as *mut u32 as *mut c_void,
-            &mut num_experts as *mut u32 as *mut c_void,
-            &mut n_embd as *mut u32 as *mut c_void,
-            &mut n_ff as *mut u32 as *mut c_void,
-            &mut q_by_pos as *mut u32 as *mut c_void,
-            &mut zm as *mut u32 as *mut c_void,
-            &mut pdl as *mut u32 as *mut c_void,
-        ];
+        let q_by_pos = u32::from(q_indexed_by_pos);
+        let zm = u32::from(zero_missing);
+        let pdl = u32::from(enable_pdl);
         let func = if ch == 2 {
-            self.mxfp4_moe_down_colmajor_sparse_ch2
+            &self.mxfp4_moe_down_colmajor_sparse_ch2
         } else {
-            self.mxfp4_moe_down_colmajor_sparse_ch1
+            &self.mxfp4_moe_down_colmajor_sparse_ch1
         };
         let grid_x = n_embd / rows;
-        let cfg =
-            PdlLaunchConfig::new([grid_x, num_groups, 1], [256, 1, 1], smem_bytes, enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        func.launch_pdl(
+            stream,
+            (grid_x, num_groups, 1),
+            (256, 1, 1),
+            smem_bytes,
+            enable_pdl,
+            &[
+                KernelArg::Ptr(q8_in),
+                KernelArg::Ptr(act_mask),
+                KernelArg::Ptr(expert_table),
+                KernelArg::Ptr(task_expert_ids),
+                KernelArg::Ptr(task_weights),
+                KernelArg::Ptr(group_expert_ids),
+                KernelArg::Ptr(group_offsets),
+                KernelArg::Ptr(sorted_task_ids),
+                KernelArg::Ptr(y),
+                KernelArg::U64(blob_offset_bytes),
+                KernelArg::U32(num_groups),
+                KernelArg::U32(num_tasks),
+                KernelArg::U32(num_experts),
+                KernelArg::U32(n_embd),
+                KernelArg::U32(n_ff),
+                KernelArg::U32(q_by_pos),
+                KernelArg::U32(zm),
+                KernelArg::U32(pdl),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments, dead_code)]
     pub(crate) fn moe_ring_single_graph(
         &self,
         stream: CuStream,
-        mut lat: CuDevicePtr,
-        mut expert_ids: CuDevicePtr,
-        mut expert_table: CuDevicePtr,
-        mut ctrl_dev: CuDevicePtr,
-        mut payload_dev: CuDevicePtr,
-        mut task_cpu_slot: CuDevicePtr,
-        mut seq_counter: CuDevicePtr,
-        mut layer_seq_out: CuDevicePtr,
-        mut batch: u32,
-        mut top_k: u32,
-        mut layer: u32,
-        mut latent_dim: u32,
-        mut hidden_dim: u32,
-        mut clamp: f32,
+        lat: CuDevicePtr,
+        expert_ids: CuDevicePtr,
+        expert_table: CuDevicePtr,
+        ctrl_dev: CuDevicePtr,
+        payload_dev: CuDevicePtr,
+        task_cpu_slot: CuDevicePtr,
+        seq_counter: CuDevicePtr,
+        layer_seq_out: CuDevicePtr,
+        batch: u32,
+        top_k: u32,
+        layer: u32,
+        latent_dim: u32,
+        hidden_dim: u32,
+        clamp: f32,
         ring_empty: bool,
         allow_multi_batch: bool,
         down_colmajor: bool,
@@ -2636,50 +2681,55 @@ impl<'a> AuxKernelLib<'a> {
         if batch == 0 || top_k == 0 {
             return Ok(());
         }
-        let mut ring_flags = u32::from(ring_empty)
+        let ring_flags = u32::from(ring_empty)
             | (u32::from(allow_multi_batch) << 1)
             | (u32::from(down_colmajor) << 2);
-        let mut pdl = u32::from(enable_pdl);
-        let mut args: [*mut c_void; 16] = [
-            &mut lat as *mut CuDevicePtr as *mut c_void,
-            &mut expert_ids as *mut CuDevicePtr as *mut c_void,
-            &mut expert_table as *mut CuDevicePtr as *mut c_void,
-            &mut ctrl_dev as *mut CuDevicePtr as *mut c_void,
-            &mut payload_dev as *mut CuDevicePtr as *mut c_void,
-            &mut task_cpu_slot as *mut CuDevicePtr as *mut c_void,
-            &mut seq_counter as *mut CuDevicePtr as *mut c_void,
-            &mut layer_seq_out as *mut CuDevicePtr as *mut c_void,
-            &mut batch as *mut u32 as *mut c_void,
-            &mut top_k as *mut u32 as *mut c_void,
-            &mut layer as *mut u32 as *mut c_void,
-            &mut latent_dim as *mut u32 as *mut c_void,
-            &mut hidden_dim as *mut u32 as *mut c_void,
-            &mut clamp as *mut f32 as *mut c_void,
-            &mut ring_flags as *mut u32 as *mut c_void,
-            &mut pdl as *mut u32 as *mut c_void,
-        ];
-        let cfg = PdlLaunchConfig::new([1, 1, 1], [256, 1, 1], 0, enable_pdl);
-        unsafe { cfg.launch(self.rt, self.moe_ring_single_graph, stream, &mut args) }
+        let pdl = u32::from(enable_pdl);
+        self.moe_ring_single_graph.launch_pdl(
+            stream,
+            (1, 1, 1),
+            (256, 1, 1),
+            0,
+            enable_pdl,
+            &[
+                KernelArg::Ptr(lat),
+                KernelArg::Ptr(expert_ids),
+                KernelArg::Ptr(expert_table),
+                KernelArg::Ptr(ctrl_dev),
+                KernelArg::Ptr(payload_dev),
+                KernelArg::Ptr(task_cpu_slot),
+                KernelArg::Ptr(seq_counter),
+                KernelArg::Ptr(layer_seq_out),
+                KernelArg::U32(batch),
+                KernelArg::U32(top_k),
+                KernelArg::U32(layer),
+                KernelArg::U32(latent_dim),
+                KernelArg::U32(hidden_dim),
+                KernelArg::F32(clamp),
+                KernelArg::U32(ring_flags),
+                KernelArg::U32(pdl),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments, dead_code)]
     pub(crate) fn moe_merge_wait_prefetch(
         &self,
         stream: CuStream,
-        mut gpu_out: CuDevicePtr,
-        mut ctrl_dev: CuDevicePtr,
-        mut payload_dev: CuDevicePtr,
-        mut task_cpu_slot: CuDevicePtr,
-        mut task_weights: CuDevicePtr,
-        mut layer_seq_in: CuDevicePtr,
-        mut norm_weight: CuDevicePtr,
-        mut lat_sum_out: CuDevicePtr,
-        mut batch: u32,
-        mut top_k: u32,
-        mut latent_dim: u32,
-        mut eps: f32,
-        mut warm_ptr: CuDevicePtr,
-        mut warm_bytes: u64,
+        gpu_out: CuDevicePtr,
+        ctrl_dev: CuDevicePtr,
+        payload_dev: CuDevicePtr,
+        task_cpu_slot: CuDevicePtr,
+        task_weights: CuDevicePtr,
+        layer_seq_in: CuDevicePtr,
+        norm_weight: CuDevicePtr,
+        lat_sum_out: CuDevicePtr,
+        batch: u32,
+        top_k: u32,
+        latent_dim: u32,
+        eps: f32,
+        warm_ptr: CuDevicePtr,
+        warm_bytes: u64,
         enable_pdl: bool,
     ) -> Result<(), CudaError> {
         if batch == 0 || latent_dim == 0 {
@@ -2691,49 +2741,49 @@ impl<'a> AuxKernelLib<'a> {
         } else {
             latent_dim.div_ceil(256)
         };
-        let mut merge_blocks = batch * blocks_per_tok;
+        let merge_blocks = batch * blocks_per_tok;
         let warm_blocks = if warm_ptr != 0 && warm_bytes >= 128 {
             16u32
         } else {
             0u32
         };
-        let mut pdl = u32::from(enable_pdl);
-        let mut args: [*mut c_void; 16] = [
-            &mut gpu_out as *mut CuDevicePtr as *mut c_void,
-            &mut ctrl_dev as *mut CuDevicePtr as *mut c_void,
-            &mut payload_dev as *mut CuDevicePtr as *mut c_void,
-            &mut task_cpu_slot as *mut CuDevicePtr as *mut c_void,
-            &mut task_weights as *mut CuDevicePtr as *mut c_void,
-            &mut layer_seq_in as *mut CuDevicePtr as *mut c_void,
-            &mut norm_weight as *mut CuDevicePtr as *mut c_void,
-            &mut lat_sum_out as *mut CuDevicePtr as *mut c_void,
-            &mut batch as *mut u32 as *mut c_void,
-            &mut top_k as *mut u32 as *mut c_void,
-            &mut latent_dim as *mut u32 as *mut c_void,
-            &mut eps as *mut f32 as *mut c_void,
-            &mut warm_ptr as *mut CuDevicePtr as *mut c_void,
-            &mut warm_bytes as *mut u64 as *mut c_void,
-            &mut merge_blocks as *mut u32 as *mut c_void,
-            &mut pdl as *mut u32 as *mut c_void,
-        ];
-        let cfg = PdlLaunchConfig::new(
-            [merge_blocks + warm_blocks, 1, 1],
-            [256, 1, 1],
+        let pdl = u32::from(enable_pdl);
+        self.moe_merge_wait_prefetch.launch_pdl(
+            stream,
+            (merge_blocks + warm_blocks, 1, 1),
+            (256, 1, 1),
             0,
             enable_pdl,
-        );
-        unsafe { cfg.launch(self.rt, self.moe_merge_wait_prefetch, stream, &mut args) }
+            &[
+                KernelArg::Ptr(gpu_out),
+                KernelArg::Ptr(ctrl_dev),
+                KernelArg::Ptr(payload_dev),
+                KernelArg::Ptr(task_cpu_slot),
+                KernelArg::Ptr(task_weights),
+                KernelArg::Ptr(layer_seq_in),
+                KernelArg::Ptr(norm_weight),
+                KernelArg::Ptr(lat_sum_out),
+                KernelArg::U32(batch),
+                KernelArg::U32(top_k),
+                KernelArg::U32(latent_dim),
+                KernelArg::F32(eps),
+                KernelArg::Ptr(warm_ptr),
+                KernelArg::U64(warm_bytes),
+                KernelArg::U32(merge_blocks),
+                KernelArg::U32(pdl),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn moe_sort_512(
         &self,
         stream: CuStream,
-        mut expert_ids: CuDevicePtr,
-        mut group_offs: CuDevicePtr,
-        mut sorted_tids: CuDevicePtr,
-        mut num_tasks: u32,
-        mut num_experts: u32,
+        expert_ids: CuDevicePtr,
+        group_offs: CuDevicePtr,
+        sorted_tids: CuDevicePtr,
+        num_tasks: u32,
+        num_experts: u32,
         enable_pdl: bool,
     ) -> Result<(), CudaError> {
         if num_experts == 0 || num_experts > 512 {
@@ -2741,65 +2791,51 @@ impl<'a> AuxKernelLib<'a> {
                 "aux_moe_sort_512 requires 1..=512 experts, got {num_experts}"
             )));
         }
-        let mut pdl = u32::from(enable_pdl);
-        let mut args: [*mut c_void; 6] = [
-            &mut expert_ids as *mut CuDevicePtr as *mut c_void,
-            &mut group_offs as *mut CuDevicePtr as *mut c_void,
-            &mut sorted_tids as *mut CuDevicePtr as *mut c_void,
-            &mut num_tasks as *mut u32 as *mut c_void,
-            &mut num_experts as *mut u32 as *mut c_void,
-            &mut pdl as *mut u32 as *mut c_void,
-        ];
-        let cfg = PdlLaunchConfig::new([1, 1, 1], [512, 1, 1], 0, enable_pdl);
-        unsafe { cfg.launch(self.rt, self.moe_sort_512, stream, &mut args) }
+        let pdl = u32::from(enable_pdl);
+        self.moe_sort_512.launch_pdl(
+            stream,
+            (1, 1, 1),
+            (512, 1, 1),
+            0,
+            enable_pdl,
+            &[
+                KernelArg::Ptr(expert_ids),
+                KernelArg::Ptr(group_offs),
+                KernelArg::Ptr(sorted_tids),
+                KernelArg::U32(num_tasks),
+                KernelArg::U32(num_experts),
+                KernelArg::U32(pdl),
+            ],
+        )
     }
 
-    #[cfg(test)]
-    pub(crate) fn local_mem_bytes(&self, f: CuFunction) -> Result<i32, CudaError> {
-        let mut v: i32 = 0;
-        unsafe {
-            check_cu((self.rt.api.cu_func_get_attribute)(&mut v, 3, f))?;
-        }
-        Ok(v)
-    }
-
-    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn verify_zero_local_spills(&self) -> Result<Vec<(&'static str, i32)>, CudaError> {
-        let funcs: [(&'static str, CuFunction); 12] = [
-            ("aux_gemv_f32_bf16_f32", self.gemv_f32_bf16_f32),
-            ("aux_gemv_f32_bf16_f32_w4", self.gemv_f32_bf16_f32_w4),
-            ("aux_gemv_f32_bf16_f32_w8", self.gemv_f32_bf16_f32_w8),
-            ("aux_mtp_concat_rmsnorm", self.mtp_concat_rmsnorm),
-            ("aux_add_rmsnorm", self.add_rmsnorm),
-            ("aux_add3_rmsnorm", self.add3_rmsnorm),
-            ("aux_relu2_q8_1_mask", self.relu2_q8_1_mask),
+        let funcs: [(&'static str, &OwnedKernelFn); 12] = [
+            ("aux_gemv_f32_bf16_f32", &self.gemv_f32_bf16_f32),
+            ("aux_gemv_f32_bf16_f32_w4", &self.gemv_f32_bf16_f32_w4),
+            ("aux_gemv_f32_bf16_f32_w8", &self.gemv_f32_bf16_f32_w8),
+            ("aux_mtp_concat_rmsnorm", &self.mtp_concat_rmsnorm),
+            ("aux_add_rmsnorm", &self.add_rmsnorm),
+            ("aux_add3_rmsnorm", &self.add3_rmsnorm),
+            ("aux_relu2_q8_1_mask", &self.relu2_q8_1_mask),
             (
                 "aux_mxfp4_moe_down_colmajor_sparse_ch1",
-                self.mxfp4_moe_down_colmajor_sparse_ch1,
+                &self.mxfp4_moe_down_colmajor_sparse_ch1,
             ),
             (
                 "aux_mxfp4_moe_down_colmajor_sparse_ch2",
-                self.mxfp4_moe_down_colmajor_sparse_ch2,
+                &self.mxfp4_moe_down_colmajor_sparse_ch2,
             ),
-            ("aux_moe_ring_single_graph", self.moe_ring_single_graph),
-            ("aux_moe_merge_wait_prefetch", self.moe_merge_wait_prefetch),
-            ("aux_moe_sort_512", self.moe_sort_512),
+            ("aux_moe_ring_single_graph", &self.moe_ring_single_graph),
+            ("aux_moe_merge_wait_prefetch", &self.moe_merge_wait_prefetch),
+            ("aux_moe_sort_512", &self.moe_sort_512),
         ];
         let mut out = Vec::with_capacity(funcs.len());
         for (name, f) in funcs {
-            out.push((name, self.local_mem_bytes(f)?));
+            out.push((name, f.local_size_bytes()?));
         }
         Ok(out)
-    }
-}
-
-impl Drop for AuxKernelLib<'_> {
-    fn drop(&mut self) {
-        if !self.module.is_null() {
-            unsafe {
-                let _ = (self.rt.api.cu_module_unload)(self.module);
-            }
-        }
     }
 }
 
@@ -2807,7 +2843,7 @@ impl Drop for AuxKernelLib<'_> {
 mod tests {
     use super::*;
     use caldera_cpu::{BellControlBlock, mxfp4_permute_down_colmajor};
-    use caldera_cuda::MappedBellBuffer;
+    use caldera_cuda::{CudaRuntime, GpuBuffer, MappedBellBuffer};
     use std::sync::atomic::Ordering;
 
     fn test_cos_sim(a: &[f32], b: &[f32]) -> f32 {
@@ -2882,36 +2918,41 @@ mod tests {
             let mut w_col = w_row.clone();
             mxfp4_permute_down_colmajor(&mut w_col, n_embd, n_ff);
 
-            let d_w = rt.alloc_bytes(down_bytes).unwrap();
-            let d_tab = rt.alloc_bytes(16).unwrap();
-            let d_x = rt.alloc_bytes(num_tasks * n_ff * 4).unwrap();
-            let d_q8 = rt.alloc_bytes(num_tasks * n_groups * 36).unwrap();
-            let d_mask = rt.alloc_bytes(num_tasks * n_groups * 4).unwrap();
-            let d_eids = rt.alloc_bytes(num_tasks * 4).unwrap();
-            let d_wts = rt.alloc_bytes(num_tasks * 4).unwrap();
-            let d_geids = rt.alloc_bytes(4).unwrap();
-            let d_goffs = rt.alloc_bytes(8).unwrap();
-            let d_stids = rt.alloc_bytes(num_tasks * 4).unwrap();
-            let d_y = rt.alloc_bytes(num_tasks * n_embd * 4).unwrap();
+            let d_w = GpuBuffer::alloc(&rt, down_bytes).unwrap();
+            let d_tab = GpuBuffer::alloc(&rt, 16).unwrap();
+            let d_x = GpuBuffer::alloc(&rt, num_tasks * n_ff * 4).unwrap();
+            let d_q8 = GpuBuffer::alloc(&rt, num_tasks * n_groups * 36).unwrap();
+            let d_mask = GpuBuffer::alloc(&rt, num_tasks * n_groups * 4).unwrap();
+            let d_eids = GpuBuffer::alloc(&rt, num_tasks * 4).unwrap();
+            let d_wts = GpuBuffer::alloc(&rt, num_tasks * 4).unwrap();
+            let d_geids = GpuBuffer::alloc(&rt, 4).unwrap();
+            let d_goffs = GpuBuffer::alloc(&rt, 8).unwrap();
+            let d_stids = GpuBuffer::alloc(&rt, num_tasks * 4).unwrap();
+            let d_y = GpuBuffer::alloc(&rt, num_tasks * n_embd * 4).unwrap();
 
-            rt.copy_htod_sync(d_w, &w_col).unwrap();
-            rt.copy_htod_sync(d_tab, &[d_w, 0u64]).unwrap();
-            rt.copy_htod_sync(d_x, &x_h).unwrap();
-            rt.copy_htod_sync(d_eids, &vec![0u32; num_tasks]).unwrap();
-            rt.copy_htod_sync(d_wts, &weights_h).unwrap();
-            rt.copy_htod_sync(d_geids, &[0u32]).unwrap();
-            rt.copy_htod_sync(d_goffs, &[0u32, num_tasks as u32])
+            d_w.copy_from_slice_sync(0, &w_col).unwrap();
+            d_tab
+                .copy_from_slice_sync(0, &[d_w.dev_ptr(), 0u64])
+                .unwrap();
+            d_x.copy_from_slice_sync(0, &x_h).unwrap();
+            d_eids
+                .copy_from_slice_sync(0, &vec![0u32; num_tasks])
+                .unwrap();
+            d_wts.copy_from_slice_sync(0, &weights_h).unwrap();
+            d_geids.copy_from_slice_sync(0, &[0u32]).unwrap();
+            d_goffs
+                .copy_from_slice_sync(0, &[0u32, num_tasks as u32])
                 .unwrap();
             let stids: Vec<u32> = (0..num_tasks as u32).rev().collect();
-            rt.copy_htod_sync(d_stids, &stids).unwrap();
+            d_stids.copy_from_slice_sync(0, &stids).unwrap();
 
             let stream = rt.compute_stream;
             aux.relu2_q8_1_mask(
                 stream,
-                d_x,
-                d_q8,
-                d_mask,
-                if grouped { d_stids } else { 0 },
+                d_x.dev_ptr(),
+                d_q8.dev_ptr(),
+                d_mask.dev_ptr(),
+                if grouped { d_stids.dev_ptr() } else { 0 },
                 num_tasks as u32,
                 n_ff as u32,
                 enable_pdl,
@@ -2919,15 +2960,15 @@ mod tests {
             .unwrap();
             aux.mxfp4_moe_down_colmajor_sparse(
                 stream,
-                d_q8,
-                d_mask,
-                d_tab,
-                d_eids,
-                d_wts,
-                if grouped { d_geids } else { 0 },
-                if grouped { d_goffs } else { 0 },
-                if grouped { d_stids } else { 0 },
-                d_y,
+                d_q8.dev_ptr(),
+                d_mask.dev_ptr(),
+                d_tab.dev_ptr(),
+                d_eids.dev_ptr(),
+                d_wts.dev_ptr(),
+                if grouped { d_geids.dev_ptr() } else { 0 },
+                if grouped { d_goffs.dev_ptr() } else { 0 },
+                if grouped { d_stids.dev_ptr() } else { 0 },
+                d_y.dev_ptr(),
                 0,
                 if grouped { 1 } else { num_tasks as u32 },
                 num_tasks as u32,
@@ -2942,24 +2983,12 @@ mod tests {
             rt.blocking_sync_compute().unwrap();
 
             let mut got = vec![0.0f32; num_tasks * n_embd];
-            rt.copy_dtoh_sync(&mut got, d_y).unwrap();
+            d_y.copy_to_slice_sync(0, &mut got).unwrap();
             let cos = test_cos_sim(&ref_out, &got);
             assert!(
                 cos >= 0.9999,
                 "colmajor sparse down ({n_embd}x{n_ff}, grouped={grouped}) cos={cos}"
             );
-
-            let _ = rt.free_bytes(d_y);
-            let _ = rt.free_bytes(d_stids);
-            let _ = rt.free_bytes(d_goffs);
-            let _ = rt.free_bytes(d_geids);
-            let _ = rt.free_bytes(d_wts);
-            let _ = rt.free_bytes(d_eids);
-            let _ = rt.free_bytes(d_mask);
-            let _ = rt.free_bytes(d_q8);
-            let _ = rt.free_bytes(d_x);
-            let _ = rt.free_bytes(d_tab);
-            let _ = rt.free_bytes(d_w);
         }
     }
 
@@ -2975,56 +3004,54 @@ mod tests {
         let lat_dim = 64usize;
         let num_tasks = batch * top_k;
 
-        let bell_ctrl =
+        let mut bell_ctrl =
             MappedBellBuffer::allocate(&rt, std::mem::size_of::<BellControlBlock>().max(4096))
                 .expect("bell_ctrl");
-        let bell_payload =
+        let mut bell_payload =
             MappedBellBuffer::allocate(&rt, 160 * lat_dim * 4).expect("bell_payload");
-        unsafe {
-            std::ptr::write_bytes(
-                bell_ctrl.host_ptr(),
-                0,
-                std::mem::size_of::<BellControlBlock>(),
-            );
-            std::ptr::write_bytes(bell_payload.host_ptr(), 0, 160 * lat_dim * 4);
-        }
+        bell_ctrl.zero_all();
+        bell_payload.zero_all();
 
-        let d_lat = rt.alloc_bytes(batch * lat_dim * 4).unwrap();
-        let d_eids = rt.alloc_bytes(num_tasks * 4).unwrap();
-        let d_wts = rt.alloc_bytes(num_tasks * 4).unwrap();
-        let d_tab = rt.alloc_bytes(4 * 8).unwrap();
-        let d_cpu_slot = rt.alloc_bytes(num_tasks * 4).unwrap();
-        let d_seq = rt.alloc_bytes(4).unwrap();
-        let d_layer_seq = rt.alloc_bytes(4).unwrap();
-        let d_gpu_out = rt.alloc_bytes(num_tasks * lat_dim * 4).unwrap();
-        let d_lat_sum = rt.alloc_bytes(batch * lat_dim * 4).unwrap();
-        let d_warm = rt.alloc_bytes(4096).unwrap();
+        let d_lat = GpuBuffer::alloc(&rt, batch * lat_dim * 4).unwrap();
+        let d_eids = GpuBuffer::alloc(&rt, num_tasks * 4).unwrap();
+        let d_wts = GpuBuffer::alloc(&rt, num_tasks * 4).unwrap();
+        let d_tab = GpuBuffer::alloc(&rt, 4 * 8).unwrap();
+        let d_cpu_slot = GpuBuffer::alloc(&rt, num_tasks * 4).unwrap();
+        let d_seq = GpuBuffer::alloc(&rt, 4).unwrap();
+        let d_layer_seq = GpuBuffer::alloc(&rt, 4).unwrap();
+        let d_gpu_out = GpuBuffer::alloc(&rt, num_tasks * lat_dim * 4).unwrap();
+        let d_lat_sum = GpuBuffer::alloc(&rt, batch * lat_dim * 4).unwrap();
+        let d_warm = GpuBuffer::alloc(&rt, 4096).unwrap();
 
         let lat_h: Vec<f32> = (0..batch * lat_dim).map(|i| (i as f32) * 0.1).collect();
         let wts_h = [0.5f32, 0.25, 0.75, 0.5];
         let gpu_out_h: Vec<f32> = (0..num_tasks * lat_dim)
             .map(|i| 1.0 + (i as f32) * 0.01)
             .collect();
-        rt.copy_htod_sync(d_lat, &lat_h).unwrap();
-        rt.copy_htod_sync(d_wts, &wts_h).unwrap();
-        rt.copy_htod_sync(d_gpu_out, &gpu_out_h).unwrap();
-        rt.copy_htod_sync(d_eids, &[0u32, 1u32, 0u32, 1u32])
+        d_lat.copy_from_slice_sync(0, &lat_h).unwrap();
+        d_wts.copy_from_slice_sync(0, &wts_h).unwrap();
+        d_gpu_out.copy_from_slice_sync(0, &gpu_out_h).unwrap();
+        d_eids
+            .copy_from_slice_sync(0, &[0u32, 1u32, 0u32, 1u32])
             .unwrap();
-        rt.copy_htod_sync(d_tab, &[0x1000u64, 0x2000u64, 0u64, 0u64])
+        d_tab
+            .copy_from_slice_sync(0, &[0x1000u64, 0x2000u64, 0u64, 0u64])
             .unwrap();
-        rt.copy_htod_sync(d_seq, &[0u32]).unwrap();
+        d_seq.copy_from_slice_sync(0, &[0u32]).unwrap();
 
         let stream = rt.compute_stream;
+        let ctrl_dev = bell_ctrl.dev_ptr();
+        let payload_dev = bell_payload.dev_ptr();
         aux.moe_ring_single_graph(
             stream,
-            d_lat,
-            d_eids,
-            d_tab,
-            bell_ctrl.dev_ptr(),
-            bell_payload.dev_ptr(),
-            d_cpu_slot,
-            d_seq,
-            d_layer_seq,
+            d_lat.dev_ptr(),
+            d_eids.dev_ptr(),
+            d_tab.dev_ptr(),
+            ctrl_dev,
+            payload_dev,
+            d_cpu_slot.dev_ptr(),
+            d_seq.dev_ptr(),
+            d_layer_seq.dev_ptr(),
             batch as u32,
             top_k as u32,
             0,
@@ -3039,19 +3066,19 @@ mod tests {
         .unwrap();
         aux.moe_merge_wait_prefetch(
             stream,
-            d_gpu_out,
-            bell_ctrl.dev_ptr(),
-            bell_payload.dev_ptr(),
-            d_cpu_slot,
-            d_wts,
-            d_layer_seq,
+            d_gpu_out.dev_ptr(),
+            ctrl_dev,
+            payload_dev,
+            d_cpu_slot.dev_ptr(),
+            d_wts.dev_ptr(),
+            d_layer_seq.dev_ptr(),
             0,
-            d_lat_sum,
+            d_lat_sum.dev_ptr(),
             batch as u32,
             top_k as u32,
             lat_dim as u32,
             1e-5,
-            d_warm,
+            d_warm.dev_ptr(),
             4096,
             enable_pdl,
         )
@@ -3059,10 +3086,12 @@ mod tests {
         rt.blocking_sync_compute().unwrap();
 
         let mut layer_seq_out = [99u32];
-        rt.copy_dtoh_sync(&mut layer_seq_out, d_layer_seq).unwrap();
+        d_layer_seq
+            .copy_to_slice_sync(0, &mut layer_seq_out)
+            .unwrap();
         assert_eq!(layer_seq_out[0], 0);
         let mut sum_hot = vec![0.0f32; batch * lat_dim];
-        rt.copy_dtoh_sync(&mut sum_hot, d_lat_sum).unwrap();
+        d_lat_sum.copy_to_slice_sync(0, &mut sum_hot).unwrap();
         for tok in 0..batch {
             for d in 0..lat_dim {
                 let exp = gpu_out_h[(tok * top_k) * lat_dim + d]
@@ -3071,77 +3100,78 @@ mod tests {
             }
         }
 
-        rt.copy_htod_sync(d_tab, &[0x1000u64, 0u64, 0u64, 0u64])
+        d_tab
+            .copy_from_slice_sync(0, &[0x1000u64, 0u64, 0u64, 0u64])
             .unwrap();
-        let ctrl_ptr_usize = bell_ctrl.host_ptr() as usize;
-        let payload_ptr_usize = bell_payload.host_ptr() as usize;
-        let helper = std::thread::spawn(move || {
-            let ctrl = unsafe { &*(ctrl_ptr_usize as *const BellControlBlock) };
-            let payload = unsafe {
-                std::slice::from_raw_parts_mut(payload_ptr_usize as *mut f32, 160 * lat_dim)
-            };
-            while ctrl.doorbell.load(Ordering::Acquire) < 1 {
-                std::thread::yield_now();
-            }
-            let seq = ctrl.doorbell.load(Ordering::Acquire);
-            assert_eq!(ctrl.num_tasks, 1);
-            assert_eq!(ctrl.tasks[0].batch_count, 2);
-            for slot in 0..2 {
-                let lat_off = slot * lat_dim;
-                let out_off = (80 + slot) * lat_dim;
-                for d in 0..lat_dim {
-                    payload[out_off + d] = payload[lat_off + d] * 2.0 + 3.0;
+        std::thread::scope(|scope| {
+            let bell_ctrl_ref = &bell_ctrl;
+            let bell_payload_ref = &mut bell_payload;
+            let helper = scope.spawn(move || {
+                let ctrl = bell_ctrl_ref.control_block().unwrap();
+                let payload = bell_payload_ref.as_f32_mut();
+                while ctrl.doorbell.load(Ordering::Acquire) < 1 {
+                    std::thread::yield_now();
                 }
-            }
-            ctrl.done_seq.store(seq, Ordering::Release);
+                let seq = ctrl.doorbell.load(Ordering::Acquire);
+                assert_eq!(ctrl.num_tasks, 1);
+                assert_eq!(ctrl.tasks[0].batch_count, 2);
+                for slot in 0..2 {
+                    let lat_off = slot * lat_dim;
+                    let out_off = (80 + slot) * lat_dim;
+                    for d in 0..lat_dim {
+                        payload[out_off + d] = payload[lat_off + d] * 2.0 + 3.0;
+                    }
+                }
+                ctrl.done_seq.store(seq, Ordering::Release);
+            });
+
+            aux.moe_ring_single_graph(
+                stream,
+                d_lat.dev_ptr(),
+                d_eids.dev_ptr(),
+                d_tab.dev_ptr(),
+                ctrl_dev,
+                payload_dev,
+                d_cpu_slot.dev_ptr(),
+                d_seq.dev_ptr(),
+                d_layer_seq.dev_ptr(),
+                batch as u32,
+                top_k as u32,
+                0,
+                lat_dim as u32,
+                128,
+                16.0,
+                false,
+                true,
+                true,
+                enable_pdl,
+            )
+            .unwrap();
+            aux.moe_merge_wait_prefetch(
+                stream,
+                d_gpu_out.dev_ptr(),
+                ctrl_dev,
+                payload_dev,
+                d_cpu_slot.dev_ptr(),
+                d_wts.dev_ptr(),
+                d_layer_seq.dev_ptr(),
+                0,
+                d_lat_sum.dev_ptr(),
+                batch as u32,
+                top_k as u32,
+                lat_dim as u32,
+                1e-5,
+                d_warm.dev_ptr(),
+                4096,
+                enable_pdl,
+            )
+            .unwrap();
+            rt.blocking_sync_compute().unwrap();
+            helper.join().unwrap();
         });
 
-        aux.moe_ring_single_graph(
-            stream,
-            d_lat,
-            d_eids,
-            d_tab,
-            bell_ctrl.dev_ptr(),
-            bell_payload.dev_ptr(),
-            d_cpu_slot,
-            d_seq,
-            d_layer_seq,
-            batch as u32,
-            top_k as u32,
-            0,
-            lat_dim as u32,
-            128,
-            16.0,
-            false,
-            true,
-            true,
-            enable_pdl,
-        )
-        .unwrap();
-        aux.moe_merge_wait_prefetch(
-            stream,
-            d_gpu_out,
-            bell_ctrl.dev_ptr(),
-            bell_payload.dev_ptr(),
-            d_cpu_slot,
-            d_wts,
-            d_layer_seq,
-            0,
-            d_lat_sum,
-            batch as u32,
-            top_k as u32,
-            lat_dim as u32,
-            1e-5,
-            d_warm,
-            4096,
-            enable_pdl,
-        )
-        .unwrap();
-        rt.blocking_sync_compute().unwrap();
-        helper.join().unwrap();
-
         let mut sum_cold = vec![0.0f32; batch * lat_dim];
-        rt.copy_dtoh_sync(&mut sum_cold, d_lat_sum).unwrap();
+        d_lat_sum.copy_to_slice_sync(0, &mut sum_cold).unwrap();
         for tok in 0..batch {
             for d in 0..lat_dim {
                 let gpu_part = gpu_out_h[(tok * top_k) * lat_dim + d];
@@ -3150,17 +3180,6 @@ mod tests {
                 assert!((sum_cold[tok * lat_dim + d] - exp).abs() < 1e-4);
             }
         }
-
-        let _ = rt.free_bytes(d_warm);
-        let _ = rt.free_bytes(d_lat_sum);
-        let _ = rt.free_bytes(d_gpu_out);
-        let _ = rt.free_bytes(d_layer_seq);
-        let _ = rt.free_bytes(d_seq);
-        let _ = rt.free_bytes(d_cpu_slot);
-        let _ = rt.free_bytes(d_tab);
-        let _ = rt.free_bytes(d_wts);
-        let _ = rt.free_bytes(d_eids);
-        let _ = rt.free_bytes(d_lat);
     }
 
     #[test]
@@ -3183,15 +3202,15 @@ mod tests {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
             eids.push(((state >> 32) as usize % num_experts) as u32);
         }
-        let d_eids = rt.alloc_bytes(num_tasks * 4).unwrap();
-        let d_offs = rt.alloc_bytes((num_experts + 1) * 4).unwrap();
-        let d_stids = rt.alloc_bytes(num_tasks * 4).unwrap();
-        rt.copy_htod_sync(d_eids, &eids).unwrap();
+        let d_eids = GpuBuffer::alloc(&rt, num_tasks * 4).unwrap();
+        let d_offs = GpuBuffer::alloc(&rt, (num_experts + 1) * 4).unwrap();
+        let d_stids = GpuBuffer::alloc(&rt, num_tasks * 4).unwrap();
+        d_eids.copy_from_slice_sync(0, &eids).unwrap();
         aux.moe_sort_512(
             rt.compute_stream,
-            d_eids,
-            d_offs,
-            d_stids,
+            d_eids.dev_ptr(),
+            d_offs.dev_ptr(),
+            d_stids.dev_ptr(),
             num_tasks as u32,
             num_experts as u32,
             rt.info.is_sm120(),
@@ -3200,8 +3219,8 @@ mod tests {
         rt.blocking_sync_compute().unwrap();
         let mut offs = vec![0u32; num_experts + 1];
         let mut stids = vec![0u32; num_tasks];
-        rt.copy_dtoh_sync(&mut offs, d_offs).unwrap();
-        rt.copy_dtoh_sync(&mut stids, d_stids).unwrap();
+        d_offs.copy_to_slice_sync(0, &mut offs).unwrap();
+        d_stids.copy_to_slice_sync(0, &mut stids).unwrap();
         assert_eq!(offs[0], 0);
         assert_eq!(offs[num_experts], num_tasks as u32);
         let mut counts = vec![0u32; num_experts];
@@ -3224,8 +3243,5 @@ mod tests {
             run = next;
         }
         assert!(seen.iter().all(|&v| v));
-        let _ = rt.free_bytes(d_stids);
-        let _ = rt.free_bytes(d_offs);
-        let _ = rt.free_bytes(d_eids);
     }
 }

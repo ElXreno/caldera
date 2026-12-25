@@ -25,11 +25,27 @@ pub const BELL_FLAG_SHARED_EXPERT: u32 = 1 << 0;
 pub const BELL_FLAG_ALLOW_MULTI_BATCH: u32 = 1 << 1;
 pub const BELL_FLAG_DOWN_COLMAJOR: u32 = 1 << 2;
 
-const WAVE_CLOSED: u32 = 1 << 31;
-const ACTIVE_WINDOW_FUTEX_TIMEOUT_NS: u64 = 10_000;
+pub(crate) const WAVE_CLOSED: u32 = 1 << 31;
+pub(crate) const ACTIVE_WINDOW_FUTEX_TIMEOUT_NS: u64 = 10_000;
 
 #[repr(align(64))]
-struct CachePadded<T>(T);
+pub(crate) struct CachePadded<T>(pub(crate) T);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BellControlSnapshot {
+    pub doorbell: u32,
+    pub done_seq: u32,
+    pub stop: u32,
+    pub layer: u32,
+    pub num_tasks: u32,
+    pub latent_dim: u32,
+    pub hidden_dim: u32,
+    pub clamp: f32,
+    pub status: u32,
+    pub executed_cpu_count: u32,
+    pub bypassed_gpu_count: u32,
+    pub disk_fallback_count: u32,
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -60,6 +76,126 @@ pub struct BellControlBlock {
     pub disk_fallback_count: AtomicU32,
     pub _pad: [u32; 4],
     pub tasks: [BellExpertTask; MAX_BELL_TASKS],
+}
+
+impl BellControlBlock {
+    pub fn reset(&mut self) {
+        self.doorbell.store(0, Ordering::SeqCst);
+        self.done_seq.store(0, Ordering::SeqCst);
+        self.stop.store(0, Ordering::SeqCst);
+        self.layer = 0;
+        self.num_tasks = 0;
+        self.latent_dim = 0;
+        self.hidden_dim = 0;
+        self.clamp = 0.0;
+        self.status.store(0, Ordering::SeqCst);
+        self.executed_cpu_count.store(0, Ordering::SeqCst);
+        self.bypassed_gpu_count.store(0, Ordering::SeqCst);
+        self.disk_fallback_count.store(0, Ordering::SeqCst);
+        for t in &mut self.tasks {
+            *t = BellExpertTask::default();
+        }
+    }
+
+    pub fn doorbell_seq(&self) -> u32 {
+        self.doorbell.load(Ordering::Acquire)
+    }
+
+    pub fn ring_doorbell(&self, seq: u32) {
+        self.doorbell.store(seq, Ordering::SeqCst);
+    }
+
+    pub fn done_seq(&self) -> u32 {
+        self.done_seq.load(Ordering::Acquire)
+    }
+
+    pub fn set_done_seq(&self, seq: u32) {
+        self.done_seq.store(seq, Ordering::SeqCst);
+    }
+
+    pub fn stop_flag(&self) -> u32 {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    pub fn set_stop_flag(&self, val: u32) {
+        self.stop.store(val, Ordering::SeqCst);
+    }
+
+    pub fn status_code(&self) -> u32 {
+        self.status.load(Ordering::Acquire)
+    }
+
+    pub fn set_status_code(&self, val: u32) {
+        self.status.store(val, Ordering::Release);
+    }
+
+    pub fn executed_cpu_count(&self) -> u32 {
+        self.executed_cpu_count.load(Ordering::Acquire)
+    }
+
+    pub fn bypassed_gpu_count(&self) -> u32 {
+        self.bypassed_gpu_count.load(Ordering::Acquire)
+    }
+
+    pub fn disk_fallback_count(&self) -> u32 {
+        self.disk_fallback_count.load(Ordering::Acquire)
+    }
+
+    pub fn task(&self, idx: usize) -> Option<BellExpertTask> {
+        self.tasks.get(idx).copied()
+    }
+
+    pub fn task_status(&self, idx: usize) -> Option<u32> {
+        self.tasks.get(idx).map(|t| t.status)
+    }
+
+    pub fn set_header(
+        &mut self,
+        layer: u32,
+        num_tasks: u32,
+        latent_dim: u32,
+        hidden_dim: u32,
+        clamp: f32,
+    ) {
+        self.layer = layer;
+        self.num_tasks = num_tasks.min(MAX_BELL_TASKS as u32);
+        self.latent_dim = latent_dim;
+        self.hidden_dim = hidden_dim;
+        self.clamp = clamp;
+    }
+
+    pub fn set_tasks(&mut self, tasks: &[BellExpertTask]) -> Result<(), CpuError> {
+        if tasks.len() > MAX_BELL_TASKS {
+            return Err(CpuError::InvalidDimensions(format!(
+                "bell tasks {} exceeds MAX_BELL_TASKS {}",
+                tasks.len(),
+                MAX_BELL_TASKS
+            )));
+        }
+        self.num_tasks = tasks.len() as u32;
+        for (i, t) in tasks.iter().enumerate() {
+            self.tasks[i] = *t;
+            self.tasks[i].status = BELL_STATUS_PENDING;
+        }
+        Ok(())
+    }
+
+    pub fn snapshot(&self) -> BellControlSnapshot {
+        BellControlSnapshot {
+            doorbell: self.doorbell.load(Ordering::Acquire),
+            done_seq: self.done_seq.load(Ordering::Acquire),
+            stop: self.stop.load(Ordering::Acquire),
+            layer: self.layer,
+            num_tasks: self.num_tasks,
+            latent_dim: self.latent_dim,
+            hidden_dim: self.hidden_dim,
+            clamp: self.clamp,
+            status: self.status.load(Ordering::Acquire),
+            executed_cpu_count: self.executed_cpu_count.load(Ordering::Acquire),
+            bypassed_gpu_count: self.bypassed_gpu_count.load(Ordering::Acquire),
+            disk_fallback_count: self.disk_fallback_count.load(Ordering::Acquire),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -169,6 +305,32 @@ impl OwnedBellRegion {
             ctrl_bytes: self.ctrl_layout.size(),
             payload_ptr: self.payload_ptr,
             payload_bytes: self.payload_layout.size(),
+        }
+    }
+
+    pub fn control_block(&self) -> &BellControlBlock {
+        unsafe { &*(self.ctrl_ptr as *const BellControlBlock) }
+    }
+
+    pub fn control_block_mut(&mut self) -> &mut BellControlBlock {
+        unsafe { &mut *(self.ctrl_ptr as *mut BellControlBlock) }
+    }
+
+    pub fn payload_slice(&self) -> &[f32] {
+        unsafe {
+            std::slice::from_raw_parts(
+                self.payload_ptr as *const f32,
+                self.payload_layout.size() / std::mem::size_of::<f32>(),
+            )
+        }
+    }
+
+    pub fn payload_mut_slice(&mut self) -> &mut [f32] {
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                self.payload_ptr as *mut f32,
+                self.payload_layout.size() / std::mem::size_of::<f32>(),
+            )
         }
     }
 }
@@ -283,15 +445,15 @@ pub struct BellDispatchSummary {
     pub status: u32,
 }
 
-struct ExpertSync {
-    up_left: CachePadded<AtomicU32>,
-    ready: CachePadded<AtomicU32>,
-    waiters_sleeping: CachePadded<AtomicU32>,
-    active_len: CachePadded<AtomicUsize>,
+pub(crate) struct ExpertSync {
+    pub(crate) up_left: CachePadded<AtomicU32>,
+    pub(crate) ready: CachePadded<AtomicU32>,
+    pub(crate) waiters_sleeping: CachePadded<AtomicU32>,
+    pub(crate) active_len: CachePadded<AtomicUsize>,
 }
 
 impl ExpertSync {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             up_left: CachePadded(AtomicU32::new(0)),
             ready: CachePadded(AtomicU32::new(0)),
@@ -301,14 +463,14 @@ impl ExpertSync {
     }
 }
 
-struct Q8Sync {
-    ready: CachePadded<AtomicU32>,
-    waiters_sleeping: CachePadded<AtomicU32>,
-    all_finite: CachePadded<AtomicU32>,
+pub(crate) struct Q8Sync {
+    pub(crate) ready: CachePadded<AtomicU32>,
+    pub(crate) waiters_sleeping: CachePadded<AtomicU32>,
+    pub(crate) all_finite: CachePadded<AtomicU32>,
 }
 
 impl Q8Sync {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             ready: CachePadded(AtomicU32::new(0)),
             waiters_sleeping: CachePadded(AtomicU32::new(0)),
@@ -317,52 +479,52 @@ impl Q8Sync {
     }
 }
 
-struct Q8PackJob {
-    lat_ptr: *const f32,
-    dst_m4: *mut Q8Block4,
+pub(crate) struct Q8PackJob {
+    pub(crate) lat_ptr: *const f32,
+    pub(crate) dst_m4: *mut Q8Block4,
 }
 
 unsafe impl Send for Q8PackJob {}
 unsafe impl Sync for Q8PackJob {}
 
-struct ActiveBellTask {
-    task_idx: usize,
-    batch_count: usize,
-    up_ptr: *const u8,
-    down_ptr: *const u8,
-    lat_ptr: *const f32,
-    out_ptr: *mut f32,
-    hidden_ptr: *mut f32,
-    group_masks_ptr: *mut u32,
-    active_cgs_ptr: *mut u16,
-    active_masks_ptr: *mut u32,
-    q8_m4_ptr: *const Q8Block4,
-    q8_offset: usize,
-    q8_m4_slot: usize,
-    all_finite: bool,
-    use_colmajor: bool,
-    weight: f32,
+pub(crate) struct ActiveBellTask {
+    pub(crate) task_idx: usize,
+    pub(crate) batch_count: usize,
+    pub(crate) up_ptr: *const u8,
+    pub(crate) down_ptr: *const u8,
+    pub(crate) lat_ptr: *const f32,
+    pub(crate) out_ptr: *mut f32,
+    pub(crate) hidden_ptr: *mut f32,
+    pub(crate) group_masks_ptr: *mut u32,
+    pub(crate) active_cgs_ptr: *mut u16,
+    pub(crate) active_masks_ptr: *mut u32,
+    pub(crate) q8_m4_ptr: *const Q8Block4,
+    pub(crate) q8_offset: usize,
+    pub(crate) q8_m4_slot: usize,
+    pub(crate) all_finite: bool,
+    pub(crate) use_colmajor: bool,
+    pub(crate) weight: f32,
 }
 
 unsafe impl Send for ActiveBellTask {}
 unsafe impl Sync for ActiveBellTask {}
 
-struct ActiveBellWork {
-    latent_dim: usize,
-    hidden_dim: usize,
-    up_row_bytes: usize,
-    down_row_bytes: usize,
-    n_groups: usize,
-    clamp: f32,
-    q8_job_total: usize,
-    up_parts: usize,
-    down_parts: usize,
-    down_gran: usize,
-    total_tasks: usize,
-    q8_jobs: Vec<Q8PackJob>,
-    q8_blk_ptrs: Vec<*const Q8Block>,
-    x_fallback_ptrs: Vec<*const f32>,
-    tasks: Vec<ActiveBellTask>,
+pub(crate) struct ActiveBellWork {
+    pub(crate) latent_dim: usize,
+    pub(crate) hidden_dim: usize,
+    pub(crate) up_row_bytes: usize,
+    pub(crate) down_row_bytes: usize,
+    pub(crate) n_groups: usize,
+    pub(crate) clamp: f32,
+    pub(crate) q8_job_total: usize,
+    pub(crate) up_parts: usize,
+    pub(crate) down_parts: usize,
+    pub(crate) down_gran: usize,
+    pub(crate) total_tasks: usize,
+    pub(crate) q8_jobs: Vec<Q8PackJob>,
+    pub(crate) q8_blk_ptrs: Vec<*const Q8Block>,
+    pub(crate) x_fallback_ptrs: Vec<*const f32>,
+    pub(crate) tasks: Vec<ActiveBellTask>,
 }
 
 unsafe impl Send for ActiveBellWork {}
@@ -435,7 +597,7 @@ fn current_tid() -> i32 {
 }
 
 #[inline]
-fn part_row_gran(part: usize, parts: usize, rows: usize, gran: usize) -> usize {
+pub(crate) fn part_row_gran(part: usize, parts: usize, rows: usize, gran: usize) -> usize {
     if gran <= 1 || !rows.is_multiple_of(gran) {
         return (rows * part) / parts;
     }
@@ -530,6 +692,11 @@ fn wait_for_enrolled_workers_exit(st: &BellSharedState) {
 }
 
 fn run_bell_worker_fused(st: &BellSharedState, on_coordinator: bool) {
+    #[cfg(test)]
+    if on_coordinator && st.panic_next_worker_task.load(Ordering::Acquire) {
+        return;
+    }
+    #[cfg(not(test))]
     let _ = on_coordinator;
     let work_opt = unsafe { &*st.work.get() };
     let Some(work) = work_opt.as_ref() else {
@@ -805,25 +972,25 @@ fn dispatch_workers_fused(st: &BellSharedState, n_spawned: usize, total_tasks: u
     wait_for_enrolled_workers_exit(st);
 }
 
-struct CoordinatorScratch {
-    fallback_bufs: Vec<Vec<u8>>,
-    hidden_bufs: Vec<Vec<f32>>,
-    group_masks_bufs: Vec<Vec<u32>>,
-    active_cgs_bufs: Vec<Vec<u16>>,
-    active_masks_bufs: Vec<Vec<u32>>,
-    q8_pool: Vec<Q8TokenBuf>,
-    q8_m4_pool: Vec<Q8Batch4Buf>,
-    q8_m4_seen_ptrs: Vec<*const f32>,
-    q8_jobs: Vec<Q8PackJob>,
-    q8_seen_ptrs: Vec<*const f32>,
-    q8_token_indices: Vec<usize>,
-    q8_blk_ptrs: Vec<*const Q8Block>,
-    x_fallback_ptrs: Vec<*const f32>,
-    active_tasks: Vec<ActiveBellTask>,
+pub(crate) struct CoordinatorScratch {
+    pub(crate) fallback_bufs: Vec<Vec<u8>>,
+    pub(crate) hidden_bufs: Vec<Vec<f32>>,
+    pub(crate) group_masks_bufs: Vec<Vec<u32>>,
+    pub(crate) active_cgs_bufs: Vec<Vec<u16>>,
+    pub(crate) active_masks_bufs: Vec<Vec<u32>>,
+    pub(crate) q8_pool: Vec<Q8TokenBuf>,
+    pub(crate) q8_m4_pool: Vec<Q8Batch4Buf>,
+    pub(crate) q8_m4_seen_ptrs: Vec<*const f32>,
+    pub(crate) q8_jobs: Vec<Q8PackJob>,
+    pub(crate) q8_seen_ptrs: Vec<*const f32>,
+    pub(crate) q8_token_indices: Vec<usize>,
+    pub(crate) q8_blk_ptrs: Vec<*const Q8Block>,
+    pub(crate) x_fallback_ptrs: Vec<*const f32>,
+    pub(crate) active_tasks: Vec<ActiveBellTask>,
 }
 
 impl CoordinatorScratch {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             fallback_bufs: (0..MAX_BELL_TASKS).map(|_| Vec::new()).collect(),
             hidden_bufs: (0..MAX_BELL_TASKS).map(|_| Vec::new()).collect(),
@@ -843,7 +1010,7 @@ impl CoordinatorScratch {
     }
 }
 
-fn prepare_q8_for_wave(
+pub(crate) fn prepare_q8_for_wave(
     scratch: &mut CoordinatorScratch,
     latent_dim: usize,
     allow_parallel_m4: bool,
@@ -1819,6 +1986,55 @@ impl MoeBell {
     pub fn done_seq(&self) -> u32 {
         let ctrl = unsafe { self.state.region.ctrl() };
         ctrl.done_seq.load(Ordering::Acquire)
+    }
+
+    pub fn control_snapshot(&self) -> BellControlSnapshot {
+        let ctrl = unsafe { self.state.region.ctrl() };
+        ctrl.snapshot()
+    }
+
+    pub fn task_snapshot(&self, idx: usize) -> Option<BellExpertTask> {
+        let ctrl = unsafe { self.state.region.ctrl() };
+        ctrl.task(idx)
+    }
+
+    pub fn task_status(&self, idx: usize) -> Option<u32> {
+        let ctrl = unsafe { self.state.region.ctrl() };
+        ctrl.task_status(idx)
+    }
+
+    pub fn write_payload_f32(&self, elem_offset: usize, src: &[f32]) -> Result<(), CpuError> {
+        let cap = self.state.region.payload_elems();
+        let end = elem_offset
+            .checked_add(src.len())
+            .ok_or_else(|| CpuError::InvalidDimensions("payload write offset overflow".into()))?;
+        if end > cap {
+            return Err(CpuError::InvalidDimensions(format!(
+                "payload write end {end} exceeds capacity {cap}"
+            )));
+        }
+        unsafe {
+            let dst = (self.state.region.payload_ptr as *mut f32).add(elem_offset);
+            std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
+        }
+        Ok(())
+    }
+
+    pub fn read_payload_f32(&self, elem_offset: usize, dst: &mut [f32]) -> Result<(), CpuError> {
+        let cap = self.state.region.payload_elems();
+        let end = elem_offset
+            .checked_add(dst.len())
+            .ok_or_else(|| CpuError::InvalidDimensions("payload read offset overflow".into()))?;
+        if end > cap {
+            return Err(CpuError::InvalidDimensions(format!(
+                "payload read end {end} exceeds capacity {cap}"
+            )));
+        }
+        unsafe {
+            let src = (self.state.region.payload_ptr as *const f32).add(elem_offset);
+            std::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len());
+        }
+        Ok(())
     }
 
     pub fn wake_if_sleeping(&self) {

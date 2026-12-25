@@ -1,7 +1,12 @@
+pub mod broker;
 pub mod logging;
 pub mod sleep;
 pub mod vram_watch;
 
+pub use broker::{
+    BrokerClientId, EvictionTier, HostEvictionCallback, HostMemoryBroker, HostMemoryBrokerConfig,
+    HostMemoryBrokerSnapshot,
+};
 pub use logging::{
     LogLevel, format_log_record, format_utc_timestamp, log_debug, log_enabled, log_info, log_level,
     log_line, log_warn, set_log_level,
@@ -769,6 +774,62 @@ pub fn pin_current_thread(cpus: &[usize]) -> Result<(), HalError> {
         }
     }
     Ok(())
+}
+
+pub struct ThreadAffinityGuard {
+    saved: Option<libc::cpu_set_t>,
+    owner_thread: std::thread::ThreadId,
+}
+
+impl ThreadAffinityGuard {
+    pub fn pin(cpus: &[usize]) -> Self {
+        let owner_thread = std::thread::current().id();
+        if cpus.is_empty() {
+            return Self {
+                saved: None,
+                owner_thread,
+            };
+        }
+        let mut orig: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        let got = unsafe {
+            libc::CPU_ZERO(&mut orig);
+            libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut orig)
+        };
+        if got != 0 {
+            return Self {
+                saved: None,
+                owner_thread,
+            };
+        }
+        if pin_current_thread(cpus).is_ok() {
+            Self {
+                saved: Some(orig),
+                owner_thread,
+            }
+        } else {
+            Self {
+                saved: None,
+                owner_thread,
+            }
+        }
+    }
+}
+
+impl Drop for ThreadAffinityGuard {
+    fn drop(&mut self) {
+        if std::thread::current().id() != self.owner_thread {
+            return;
+        }
+        if let Some(ref orig) = self.saved {
+            unsafe {
+                let _ = libc::sched_setaffinity(
+                    0,
+                    std::mem::size_of::<libc::cpu_set_t>(),
+                    orig as *const libc::cpu_set_t,
+                );
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1232,8 +1232,8 @@ fn test_hybrid_swa_nvfp4_int8_and_farkv_spill_parity() {
                 cell_bytes: cell_b,
             },
             FarKvHostSpan {
-                k_host: unsafe { pinned_k.as_slice().as_ptr().add(128 * cell_b) },
-                v_host: unsafe { pinned_v.as_slice().as_ptr().add(128 * cell_b) },
+                k_host: unsafe { pinned_k.as_slice::<u8>().as_ptr().add(128 * cell_b) },
+                v_host: unsafe { pinned_v.as_slice::<u8>().as_ptr().add(128 * cell_b) },
                 kv_base_pos: 128,
                 num_cells: 128,
                 cell_bytes: cell_b,

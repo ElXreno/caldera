@@ -1,11 +1,17 @@
-use caldera_cuda::{CudaRuntime, KernelLibrary, NvrtcGemmBackend};
+use caldera_cuda::{CudaRuntime, KernelLibrary, NvrtcGemmBackend, VramBroker, VramBrokerConfig};
+use caldera_hal::{HostMemoryBroker, HostMemoryBrokerConfig};
+use caldera_io::SharedUringDiskFallback;
+use caldera_kv::KvSlotKind;
 use caldera_models::common::adapters::load_abliteration_adapter;
 use caldera_models::{
-    CpuQwen4Ref, ModelError, Qwen4Config, Qwen4ImageEmbedSpan, Qwen4LoadOptions, Qwen4Model,
-    cosine_similarity_f32, write_synthetic_qwen4_abl2, write_synthetic_qwen4_basalt,
+    CpuQwen4Ref, DraftProposal, ModelBackend, ModelError, PosEncodingKind, PrefixParkable,
+    Qwen4Config, Qwen4ImageEmbedSpan, Qwen4LoadOptions, Qwen4Model, SpeculativeBackend,
+    VramShrinkable, WarmRamStandby, cosine_similarity_f32, write_synthetic_qwen4_abl2,
+    write_synthetic_qwen4_basalt,
 };
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 fn softmax_pmax(xs: &[f32]) -> f32 {
     let mut mx = f32::NEG_INFINITY;
@@ -316,12 +322,12 @@ fn qwen4_synthetic_prefill_decode_dflash2_b2_and_abl2_parity() {
         assert_eq!(sp0.emitted_tokens, vec![stop_tok0]);
         assert_eq!(model.slot_seq_len(0), mm_prompt.len() + 2);
 
-        let shared_kl = KernelLibrary::load(&rt, None).expect("shared kl");
-        let shared_gemm = NvrtcGemmBackend::new(&rt, None).expect("shared gemm");
+        let shared_kl = Arc::new(KernelLibrary::load(&rt, None).expect("shared kl"));
+        let shared_gemm = Arc::new(NvrtcGemmBackend::new(&rt, None).expect("shared gemm"));
         let mut shared_model = Qwen4Model::open_with_shared(
             &rt,
-            &shared_kl,
-            &shared_gemm,
+            shared_kl,
+            shared_gemm,
             &basalt_path,
             Qwen4LoadOptions {
                 max_context_len: 512,
@@ -332,6 +338,352 @@ fn qwen4_synthetic_prefill_decode_dflash2_b2_and_abl2_parity() {
         let shared_logits = shared_model.prefill(0, &prompt).expect("shared prefill");
         assert!(cosine_similarity_f32(&gpu_logits, &shared_logits) >= 0.999999);
     }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn qwen4_synthetic_backend_prefix_park_shrink_and_warm_ram_standby() {
+    let Ok(rt) = CudaRuntime::new(0) else {
+        eprintln!("skipping qwen4 backend synthetic test: no CUDA runtime");
+        return;
+    };
+    if rt.info.cc_major != 12 {
+        eprintln!(
+            "skipping qwen4 backend synthetic test: requires SM120, found {}.{}",
+            rt.info.cc_major, rt.info.cc_minor
+        );
+        return;
+    }
+
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("caldera_qwen4_backend_{pid}"));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let basalt_path = dir.join("qwen4_tiny_backend.basalt");
+
+    let cfg = Qwen4Config::synthetic_tiny();
+    write_synthetic_qwen4_basalt(&basalt_path, &cfg, 0x5177_656e_3400_0009)
+        .expect("write synthetic basalt");
+
+    let broker = VramBroker::new(
+        &rt,
+        VramBrokerConfig {
+            budget_bytes: Some(128 << 20),
+            headroom_bytes: 0,
+            slab_bytes: 2 << 20,
+            enforce_live_headroom: false,
+        },
+    )
+    .expect("create VramBroker");
+    let host_broker = HostMemoryBroker::new(HostMemoryBrokerConfig::manual());
+    let shared_uring = SharedUringDiskFallback::new_arc().expect("create SharedUringDiskFallback");
+
+    {
+        let opts = Qwen4LoadOptions {
+            max_context_len: 1024,
+            vram_broker: Some(Arc::clone(&broker)),
+            shared_uring: Some(shared_uring),
+            host_memory_broker: Some(Arc::clone(&host_broker)),
+            ..Default::default()
+        };
+        let mut model = Qwen4Model::open(&rt, &basalt_path, opts).expect("open Qwen4Model");
+
+        let topo = model.topology().clone();
+        assert_eq!(topo.pos_encoding, PosEncodingKind::MRoPE3D);
+        assert_eq!(topo.max_batch_slots, 2);
+        assert_eq!(topo.residual_streams, cfg.hc_count);
+        assert!(
+            topo.kv_slots
+                .iter()
+                .any(|s| matches!(s.kind, KvSlotKind::SeparateKv { .. }))
+        );
+        assert!(
+            topo.kv_slots
+                .iter()
+                .any(|s| matches!(s.kind, KvSlotKind::SparseIndexer { .. }))
+        );
+        assert!(
+            topo.kv_slots
+                .iter()
+                .any(|s| matches!(s.kind, KvSlotKind::DrafterKv { .. }))
+        );
+        assert!(topo.running_state.region("gdn_conv").is_some());
+        assert!(topo.running_state.region("gdn_state").is_some());
+        assert_eq!(model.park_schema_hash(), topo.v3_schema_hash());
+        assert!(model.as_speculative().is_some());
+        assert!(model.as_prefix_parkable().is_some());
+        assert!(model.as_vram_shrinkable().is_some());
+        assert!(model.as_warm_ram_standby().is_some());
+        assert!(model.as_vision().is_none());
+        assert_eq!(model.max_draft_depth(), 15);
+        assert!(model.owns_kv_cache());
+
+        let prompt_a: Vec<u32> = vec![
+            1, 7, 13, 29, 41, 53, 67, 89, 101, 113, 127, 131, 149, 163, 179, 191, 199, 211, 223,
+        ];
+        let pf_a = model
+            .prefill_chunk(0, &prompt_a, &[])
+            .expect("prefill_chunk prompt_a");
+        assert_eq!(model.seq_len(0), prompt_a.len());
+        let proposal = model
+            .draft_proposal(0, pf_a.argmax_token, 3)
+            .expect("draft_proposal");
+        assert!(matches!(proposal, DraftProposal::Chain { .. }));
+        let outcome = model
+            .verify_proposal(0, &proposal, 0.0, 1.0, &[])
+            .expect("verify_proposal");
+        assert_eq!(
+            outcome.p_max_values.len(),
+            outcome.accepted_tokens.len() + 1
+        );
+        let mut verified_seq = outcome.accepted_tokens.clone();
+        verified_seq.push(outcome.bonus_token);
+
+        let pf_ref = model
+            .prefill_chunk(1, &prompt_a, &[])
+            .expect("prefill_chunk ref slot 1");
+        let mut cur = pf_ref.argmax_token;
+        let mut t1_seq = Vec::with_capacity(verified_seq.len());
+        for _ in 0..verified_seq.len() {
+            let step = model.decode_one(1, cur, false).expect("decode_one ref");
+            t1_seq.push(step.argmax_token);
+            cur = step.argmax_token;
+        }
+        assert_eq!(
+            verified_seq, t1_seq,
+            "SpeculativeBackend chain verify diverged from T=1 decode"
+        );
+
+        model.reset_seq(0).expect("reset slot 0");
+        model.reset_seq(1).expect("reset slot 1");
+        let _ = model
+            .prefill_chunk(0, &prompt_a, &[])
+            .expect("prefill_chunk prompt_a for park");
+        let page0 = model.export_kv_page(0, 0).expect("export_kv_page 0");
+        let state_a = model
+            .export_running_state(0)
+            .expect("export_running_state prompt_a");
+        assert_eq!(state_a.token_count, prompt_a.len());
+
+        let branch_1: Vec<u32> = vec![31, 37, 43, 47, 53];
+        let branch_2: Vec<u32> = vec![101, 103, 107, 109, 113, 127];
+        let out_b1 = model
+            .prefill_chunk(0, &branch_1, &[])
+            .expect("prefill branch 1");
+        let dec_b1 = model
+            .decode_one(0, out_b1.argmax_token, true)
+            .expect("decode branch 1");
+
+        assert!(
+            model
+                .rewind_seq(0, prompt_a.len())
+                .expect("rewind_seq to prompt_a")
+        );
+        assert_eq!(model.seq_len(0), prompt_a.len());
+        let out_b2_rewound = model
+            .prefill_chunk(0, &branch_2, &[])
+            .expect("prefill branch 2 after rewind");
+
+        let _ = model
+            .prefill_chunk(1, &prompt_a, &[])
+            .expect("prefill prompt_a on slot 1");
+        let out_b2_split_ref = model
+            .prefill_chunk(1, &branch_2, &[])
+            .expect("prefill branch 2 on slot 1");
+        let rewind_exact_cos = cosine_similarity_f32(
+            out_b2_rewound.logits_f32.as_ref().unwrap(),
+            out_b2_split_ref.logits_f32.as_ref().unwrap(),
+        );
+        assert!(
+            rewind_exact_cos >= 0.999999,
+            "LCP rewind branch 2 split-exact cos_sim {rewind_exact_cos} < 0.999999"
+        );
+        assert_eq!(out_b2_rewound.argmax_token, out_b2_split_ref.argmax_token);
+
+        model.reset_seq(1).expect("reset slot 1 for full prefill");
+        let mut full_b2 = prompt_a.clone();
+        full_b2.extend_from_slice(&branch_2);
+        let out_b2_ref = model
+            .prefill_chunk(1, &full_b2, &[])
+            .expect("prefill full branch 2 on slot 1");
+        let rewind_cos = cosine_similarity_f32(
+            out_b2_rewound.logits_f32.as_ref().unwrap(),
+            out_b2_ref.logits_f32.as_ref().unwrap(),
+        );
+        assert!(
+            rewind_cos >= 0.9995,
+            "LCP rewind branch 2 vs single-shot GEMM cos_sim {rewind_cos} < 0.9995"
+        );
+        assert_eq!(out_b2_rewound.argmax_token, out_b2_ref.argmax_token);
+
+        model.reset_seq(0).expect("reset slot 0 before restore");
+        let restored_len = model
+            .restore_kv_pages_and_state(0, 0, &[page0.as_slice()], &state_a)
+            .expect("restore_kv_pages_and_state");
+        assert_eq!(restored_len, prompt_a.len());
+        let out_b1_restored = model
+            .prefill_chunk(0, &branch_1, &[])
+            .expect("prefill branch 1 after parked restore");
+        let dec_b1_restored = model
+            .decode_one(0, out_b1_restored.argmax_token, true)
+            .expect("decode branch 1 after parked restore");
+        let park_pf_cos = cosine_similarity_f32(
+            out_b1_restored.logits_f32.as_ref().unwrap(),
+            out_b1.logits_f32.as_ref().unwrap(),
+        );
+        let park_dec_cos = cosine_similarity_f32(
+            dec_b1_restored.logits_f32.as_ref().unwrap(),
+            dec_b1.logits_f32.as_ref().unwrap(),
+        );
+        assert!(
+            park_pf_cos >= 0.999999,
+            "parked restore prefill cos_sim {park_pf_cos} < 0.999999"
+        );
+        assert!(
+            park_dec_cos >= 0.999999,
+            "parked restore decode cos_sim {park_dec_cos} < 0.999999"
+        );
+        assert_eq!(out_b1_restored.argmax_token, out_b1.argmax_token);
+        assert_eq!(dec_b1_restored.argmax_token, dec_b1.argmax_token);
+
+        assert!(
+            model
+                .clone_seq_prefix(0, 1, prompt_a.len())
+                .expect("clone_seq_prefix")
+        );
+        assert_eq!(model.seq_len(1), prompt_a.len());
+        let out_b2_cloned = model
+            .prefill_chunk(1, &branch_2, &[])
+            .expect("prefill branch 2 on cloned slot 1");
+        let clone_exact_cos = cosine_similarity_f32(
+            out_b2_cloned.logits_f32.as_ref().unwrap(),
+            out_b2_split_ref.logits_f32.as_ref().unwrap(),
+        );
+        assert!(
+            clone_exact_cos >= 0.999999,
+            "clone_seq_prefix branch 2 split-exact cos_sim {clone_exact_cos} < 0.999999"
+        );
+        assert_eq!(out_b2_cloned.argmax_token, out_b2_split_ref.argmax_token);
+        let clone_cos = cosine_similarity_f32(
+            out_b2_cloned.logits_f32.as_ref().unwrap(),
+            out_b2_ref.logits_f32.as_ref().unwrap(),
+        );
+        assert!(
+            clone_cos >= 0.9995,
+            "clone_seq_prefix branch 2 vs single-shot GEMM cos_sim {clone_cos} < 0.9995"
+        );
+
+        let long_prompt: Vec<u32> = (0..80u32).map(|i| 1 + (i * 13) % 240).collect();
+        model.reset_seq(0).expect("reset slot 0 for 2-page park");
+        let _ = model
+            .prefill_chunk(0, &long_prompt, &[])
+            .expect("prefill 80 tokens");
+        let lp0 = model.export_kv_page(0, 0).expect("export page 0");
+        let lp1 = model.export_kv_page(0, 1).expect("export page 1");
+        let long_state = model.export_running_state(0).expect("export 80-tok state");
+        let tail_tok = 77u32;
+        let long_ref = model
+            .decode_one(0, tail_tok, true)
+            .expect("decode after 80 tokens");
+        let restored_lcp = model
+            .restore_kv_pages_and_state(0, 1, &[lp1.as_slice()], &long_state)
+            .expect("restore with keep_pages=1");
+        assert_eq!(restored_lcp, 80);
+        let long_after_lcp = model
+            .decode_one(0, tail_tok, true)
+            .expect("decode after keep_pages=1 restore");
+        assert!(
+            cosine_similarity_f32(
+                long_ref.logits_f32.as_ref().unwrap(),
+                long_after_lcp.logits_f32.as_ref().unwrap(),
+            ) >= 0.999999
+        );
+        model
+            .reset_seq(0)
+            .expect("reset slot 0 for full 2-page restore");
+        let restored_full2 = model
+            .restore_kv_pages_and_state(0, 0, &[lp0.as_slice(), lp1.as_slice()], &long_state)
+            .expect("restore 2 pages from scratch");
+        assert_eq!(restored_full2, 80);
+        let long_after_full2 = model
+            .decode_one(0, tail_tok, true)
+            .expect("decode after 2-page restore");
+        assert!(
+            cosine_similarity_f32(
+                long_ref.logits_f32.as_ref().unwrap(),
+                long_after_full2.logits_f32.as_ref().unwrap(),
+            ) >= 0.999999
+        );
+
+        model.reset_seq(1).expect("reset slot 1 for shrink");
+        let elastic = model.vram_elastic_bytes();
+        let min_res = model.vram_min_resident_bytes();
+        assert!(elastic > 0, "expected positive elastic KV VRAM");
+        assert!(min_res > 0, "expected positive min resident VRAM");
+        assert_eq!(min_res + elastic, model.vram_used_bytes());
+        let vram_before = model.vram_used_bytes();
+        let leased_before = broker.snapshot().total_leased_slabs();
+        let freed = model.shrink_vram_bytes(elastic).expect("shrink_vram_bytes");
+        assert_eq!(freed, elastic);
+        assert_eq!(model.vram_used_bytes(), vram_before - freed);
+        assert!(broker.snapshot().total_leased_slabs() < leased_before);
+        let regrown = model.regrow_vram_bytes(freed).expect("regrow_vram_bytes");
+        assert_eq!(regrown, freed);
+        assert_eq!(model.vram_used_bytes(), vram_before);
+
+        model.reset_seq(0).expect("reset slot 0 for warm ram");
+        let ref_warm_logits = model.prefill(0, &prompt_a).expect("prefill before demote");
+        let leased_pre_demote = broker.snapshot().total_leased_slabs();
+        assert!(!model.is_demoted());
+        let freed_warm = model.demote_to_warm_ram().expect("demote_to_warm_ram");
+        assert!(freed_warm > 0);
+        assert!(model.is_demoted());
+        assert!(broker.snapshot().total_leased_slabs() < leased_pre_demote);
+        assert_eq!(broker.snapshot().total_leased_slabs(), 0);
+        assert!(model.prefill(0, &prompt_a).is_err());
+
+        let restored_warm = model
+            .promote_from_warm_ram()
+            .expect("promote_from_warm_ram");
+        assert!(restored_warm > 0 && restored_warm <= freed_warm);
+        assert!(!model.is_demoted());
+        model.reset_seq(0).expect("reset slot 0 after promote");
+        let post_warm_logits = model.prefill(0, &prompt_a).expect("prefill after promote");
+        let warm_cos = cosine_similarity_f32(&ref_warm_logits, &post_warm_logits);
+        assert!(
+            warm_cos >= 0.999999,
+            "warm RAM promote parity cos_sim {warm_cos} < 0.999999"
+        );
+
+        let t_demote2 = std::time::Instant::now();
+        let freed_warm2 = model
+            .demote_to_warm_ram()
+            .expect("repeat demote_to_warm_ram");
+        let demote2_ms = t_demote2.elapsed().as_secs_f64() * 1000.0;
+        assert!(freed_warm2 >= restored_warm && freed_warm2 <= freed_warm);
+        assert_eq!(broker.snapshot().total_leased_slabs(), 0);
+        assert!(model.is_demoted());
+        assert!(
+            demote2_ms < 50.0,
+            "repeat immutable demote took {demote2_ms:.2}ms"
+        );
+        let _ = model
+            .promote_from_warm_ram()
+            .expect("second promote_from_warm_ram");
+        model.reset_seq(0).expect("reset slot 0 after 2nd promote");
+        let post_warm_logits2 = model
+            .prefill(0, &prompt_a)
+            .expect("prefill after 2nd promote");
+        assert!(cosine_similarity_f32(&ref_warm_logits, &post_warm_logits2) >= 0.999999);
+    }
+
+    let _ = broker
+        .release_all_free_slabs()
+        .expect("release_all_free_slabs");
+    let final_snap = broker.snapshot();
+    assert_eq!(final_snap.total_physical_slabs, 0);
+    assert!(broker.is_idle());
 
     let _ = fs::remove_dir_all(&dir);
 }

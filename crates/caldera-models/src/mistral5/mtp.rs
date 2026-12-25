@@ -2,8 +2,8 @@ use super::{
     MAX_BATCH, MAX_DRAFT_CHAIN_DEPTH, MAX_GRAPH_TOKENS, MAX_LOGITS_BATCH, MAX_VERIFY_REPLAY,
     Mistral5Model,
 };
+use crate::common::align_up;
 use crate::common::spec::SpeculativeDrafter;
-use crate::common::{align_up, check_cu};
 use crate::{Mistral5MtpOutput, ModelError};
 use caldera_cuda::{
     CU_STREAM_WAIT_VALUE_EQ, CuDevicePtr, EmbedGatherDevParams, KernelLibrary, LatentCombineParams,
@@ -12,20 +12,20 @@ use caldera_cuda::{
 };
 use caldera_formats::DenseLoraTarget;
 use caldera_hal::DType;
-use std::ffi::c_void;
+use std::sync::Arc;
 use std::time::Instant;
 
-pub struct MtpDrafter<'m, 'a> {
-    model: &'m mut Mistral5Model<'a>,
+pub struct MtpDrafter<'m> {
+    model: &'m mut Mistral5Model,
 }
 
-impl<'m, 'a> MtpDrafter<'m, 'a> {
-    pub fn new(model: &'m mut Mistral5Model<'a>) -> Self {
+impl<'m> MtpDrafter<'m> {
+    pub fn new(model: &'m mut Mistral5Model) -> Self {
         Self { model }
     }
 }
 
-impl SpeculativeDrafter for MtpDrafter<'_, '_> {
+impl SpeculativeDrafter for MtpDrafter<'_> {
     fn max_draft_depth(&self) -> usize {
         MAX_DRAFT_CHAIN_DEPTH
     }
@@ -49,13 +49,14 @@ impl SpeculativeDrafter for MtpDrafter<'_, '_> {
     }
 }
 
-impl<'a> Mistral5Model<'a> {
+impl Mistral5Model {
     pub fn commit_mtp_k0_gpu(
         &mut self,
         seq_slot: usize,
         target_mtp_len: usize,
         token: u32,
     ) -> Result<(), ModelError> {
+        self.ensure_not_demoted()?;
         let t_c = Instant::now();
         self.phase_profile.mtp_commit_calls += 1;
         if seq_slot >= MAX_BATCH {
@@ -139,6 +140,7 @@ impl<'a> Mistral5Model<'a> {
         collect_outputs: bool,
         continue_chain: bool,
     ) -> Result<(Vec<Mistral5MtpOutput>, Vec<Vec<f32>>), ModelError> {
+        self.ensure_not_demoted()?;
         let mtp = self
             .mtp_weights
             .ok_or_else(|| ModelError::InvalidConfig("model has no mtp weights".into()))?;
@@ -170,7 +172,7 @@ impl<'a> Mistral5Model<'a> {
             }
             for b in 0..2 {
                 if self.bell_scatter_in_use[b] {
-                    self.rt.synchronize_event(self.bell_scatter_ev[b])?;
+                    self.bell_scatter_ev[b].synchronize()?;
                     self.bell_scatter_in_use[b] = false;
                 }
             }
@@ -201,7 +203,7 @@ impl<'a> Mistral5Model<'a> {
         let mtp_expert_layer = self.m5_config.expert_layer_count;
 
         if self.mtp_promo_in_use {
-            self.rt.stream_wait_event(stream, self.mtp_promo_ev)?;
+            self.mtp_promo_ev.stream_wait(stream)?;
         }
         if self.mtp_k0_pinned_in_use || self.host_pinned_in_use {
             self.wait_host_pinned_idle()?;
@@ -209,21 +211,11 @@ impl<'a> Mistral5Model<'a> {
         if self.mtp_tab_dirty {
             if let Some(row) = self.expert_cache.layer_vram_table(mtp_expert_layer) {
                 let bytes = row.len() * 8;
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        row.as_ptr() as *const u8,
-                        self.mtp_tab_host.host_ptr(),
-                        bytes,
-                    );
-                }
+                self.mtp_tab_host.as_mut_slice::<u64>()[..row.len()].copy_from_slice(row);
                 let exp_tab = self.step_params.expert_tables
                     + (mtp_expert_layer * self.expert_count * 8) as u64;
-                self.rt.copy_htod_async_raw(
-                    exp_tab,
-                    self.mtp_tab_host.host_ptr() as *const c_void,
-                    bytes,
-                    stream,
-                )?;
+                self.rt
+                    .copy_htod_pinned_async(exp_tab, &self.mtp_tab_host, 0, bytes, stream)?;
             }
             self.mtp_tab_dirty = false;
         }
@@ -234,14 +226,12 @@ impl<'a> Mistral5Model<'a> {
             cur_toks[bi] = start_tok;
             seq_slots[bi] = seq_slot;
             if !continue_chain {
-                unsafe {
-                    check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                        self.scratch.mtp_hn + (bi * e * 4) as u64,
-                        self.seq_states[seq_slot].last_h_final,
-                        e * 4,
-                        stream,
-                    ))?;
-                }
+                self.rt.copy_dtod_async(
+                    self.scratch.mtp_hn + (bi * e * 4) as u64,
+                    self.seq_states[seq_slot].last_h_final,
+                    e * 4,
+                    stream,
+                )?;
             }
         }
 
@@ -257,7 +247,6 @@ impl<'a> Mistral5Model<'a> {
             .collect();
         let mut all_draft_eids = Vec::with_capacity(depth * batch * top_k);
 
-        let rb_base = self.decode_readback_host.host_ptr();
         let rb_val_off = align_up(
             MAX_LOGITS_BATCH.max(MAX_DRAFT_CHAIN_DEPTH * MAX_BATCH) * 4,
             64,
@@ -276,16 +265,17 @@ impl<'a> Mistral5Model<'a> {
             gpu_only_mtp && !self.profile_gpu_phases && self.host_embd.dev_ptr().is_some();
         let bell_done_seq_dev = self.bell_ctrl.dev_ptr() + 4;
 
-        let mtp_scalars_u32 = self.mtp_draft_scalars_host.host_ptr() as *mut u32;
         if batch > 1 && self.last_seq_ids_shape != Some((batch, 1)) {
-            unsafe {
+            {
+                let scalars = self.mtp_draft_scalars_host.as_u32_mut();
                 for bi in 0..batch {
-                    *mtp_scalars_u32.add(40 + bi) = bi as u32;
+                    scalars[40 + bi] = bi as u32;
                 }
             }
-            self.rt.copy_htod_async_raw(
+            self.rt.copy_htod_pinned_async(
                 self.step_params.seq_ids,
-                unsafe { mtp_scalars_u32.add(40) as *const c_void },
+                &self.mtp_draft_scalars_host,
+                40 * 4,
                 batch * 4,
                 stream,
             )?;
@@ -296,17 +286,12 @@ impl<'a> Mistral5Model<'a> {
             if self.head_proxy == 0 && self.draft_vocab.dirty_dyn && self.draft_vocab.dyn_cap > 0 {
                 let dyn_ids = self.draft_vocab.dyn_slice();
                 let bytes = dyn_ids.len() * 4;
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        dyn_ids.as_ptr() as *const u8,
-                        self.draft_vocab_dyn_host.host_ptr(),
-                        bytes,
-                    );
-                }
+                self.draft_vocab_dyn_host.as_u32_mut()[..dyn_ids.len()].copy_from_slice(dyn_ids);
                 let dst = self.step_params.draft_vocab_ids + (self.draft_vocab.base_len * 4) as u64;
-                self.rt.copy_htod_async_raw(
+                self.rt.copy_htod_pinned_async(
                     dst,
-                    self.draft_vocab_dyn_host.host_ptr() as *const c_void,
+                    &self.draft_vocab_dyn_host,
+                    0,
                     bytes,
                     stream,
                 )?;
@@ -326,53 +311,49 @@ impl<'a> Mistral5Model<'a> {
                     let end_kv_len = start_mtp_pos + step_depth;
                     self.ensure_mtp_pages(seq_slot, end_kv_len)?;
                     page_counts[bi] = self.seq_states[seq_slot].mtp_block_table.len();
-                    unsafe {
-                        for s in 0..step_depth {
-                            *mtp_scalars_u32.add(s * MAX_BATCH + bi) = (start_mtp_pos + s) as u32;
-                            *mtp_scalars_u32.add(16 + s * MAX_BATCH + bi) =
-                                (start_mtp_pos + s + 1) as u32;
-                        }
-                        *mtp_scalars_u32.add(32 + bi) = cur_toks[bi];
+                    let scalars = self.mtp_draft_scalars_host.as_u32_mut();
+                    for s in 0..step_depth {
+                        scalars[s * MAX_BATCH + bi] = (start_mtp_pos + s) as u32;
+                        scalars[16 + s * MAX_BATCH + bi] = (start_mtp_pos + s + 1) as u32;
                     }
+                    scalars[32 + bi] = cur_toks[bi];
                     max_end_kv = max_end_kv.max(end_kv_len);
                 }
-                self.rt.copy_htod_async_raw(
+                self.rt.copy_htod_pinned_async(
                     self.step_params.draft_chain_pos,
-                    mtp_scalars_u32 as *const c_void,
+                    &self.mtp_draft_scalars_host,
+                    0,
                     step_depth * MAX_BATCH * 4,
                     stream,
                 )?;
-                self.rt.copy_htod_async_raw(
+                self.rt.copy_htod_pinned_async(
                     self.step_params.draft_chain_kv_len,
-                    unsafe { mtp_scalars_u32.add(16) as *const c_void },
+                    &self.mtp_draft_scalars_host,
+                    16 * 4,
                     step_depth * MAX_BATCH * 4,
                     stream,
                 )?;
-                self.rt.copy_htod_async_raw(
+                self.rt.copy_htod_pinned_async(
                     self.step_params.draft_chain_tokens,
-                    unsafe { mtp_scalars_u32.add(32) as *const c_void },
+                    &self.mtp_draft_scalars_host,
+                    32 * 4,
                     batch * 4,
                     stream,
                 )?;
                 let mtp_bt_key = (batch, seq_slots, page_counts);
                 if self.last_mtp_bt_state != Some(mtp_bt_key) {
                     let stride = self.step_params.mtp_block_table_stride;
-                    let host_base = self.mtp_bt_host.host_ptr() as *mut u32;
                     for (bi, &seq_slot) in seq_slots.iter().enumerate().take(batch) {
                         let mtp_bt = &self.seq_states[seq_slot].mtp_block_table;
                         if !mtp_bt.is_empty() {
-                            let host_dst = unsafe { host_base.add((MAX_BATCH + bi) * stride) };
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(
-                                    mtp_bt.as_ptr(),
-                                    host_dst,
-                                    mtp_bt.len(),
-                                );
-                            }
+                            let u32_off = (MAX_BATCH + bi) * stride;
+                            self.mtp_bt_host.as_u32_mut()[u32_off..u32_off + mtp_bt.len()]
+                                .copy_from_slice(mtp_bt);
                             let dst = self.step_params.mtp_block_table + (bi * stride * 4) as u64;
-                            self.rt.copy_htod_async_raw(
+                            self.rt.copy_htod_pinned_async(
                                 dst,
-                                host_dst as *const c_void,
+                                &self.mtp_bt_host,
+                                u32_off * 4,
                                 mtp_bt.len() * 4,
                                 stream,
                             )?;
@@ -397,12 +378,11 @@ impl<'a> Mistral5Model<'a> {
                     self.capture_draft_chain_graph(batch, step_depth, kv_bucket, record_eids)?;
                 }
                 if !mtp_all_on_card && self.bell.is_some() {
-                    unsafe {
-                        *mtp_scalars_u32.add(48) = self.bell_seq;
-                    }
-                    self.rt.copy_htod_async_raw(
+                    self.mtp_draft_scalars_host.as_u32_mut()[48] = self.bell_seq;
+                    self.rt.copy_htod_pinned_async(
                         self.step_params.seq_counter,
-                        unsafe { mtp_scalars_u32.add(48) as *const c_void },
+                        &self.mtp_draft_scalars_host,
+                        48 * 4,
                         4,
                         stream,
                     )?;
@@ -423,30 +403,34 @@ impl<'a> Mistral5Model<'a> {
                                 e as u32,
                             ));
                 self.draft_chain_graphs[&gkey].launch_segment(0, stream)?;
-                self.rt.copy_dtoh_async_raw(
-                    rb_base as *mut c_void,
+                let rt = Arc::clone(&self.rt);
+                rt.copy_dtoh_pinned_async(
+                    &mut self.decode_readback_host,
+                    0,
                     self.step_params.draft_chain_tokens + (batch * 4) as u64,
                     step_depth * batch * 4,
                     stream,
                 )?;
                 if has_chain_probs {
-                    self.rt.copy_dtoh_async_raw(
-                        unsafe { rb_base.add(rb_val_off) as *mut c_void },
+                    rt.copy_dtoh_pinned_async(
+                        &mut self.decode_readback_host,
+                        rb_val_off,
                         self.step_params.draft_chain_probs,
                         step_depth * batch * 4,
                         stream,
                     )?;
                 }
                 if record_eids {
-                    self.rt.copy_dtoh_async_raw(
-                        unsafe { rb_base.add(rb_mtp_eids_off) as *mut c_void },
+                    rt.copy_dtoh_pinned_async(
+                        &mut self.decode_readback_host,
+                        rb_mtp_eids_off,
                         self.step_params.draft_chain_eids,
                         step_depth * batch * top_k * 4,
                         stream,
                     )?;
                 }
-                self.rt.record_event(self.decode_done_ev, stream)?;
-                self.rt.synchronize_event(self.decode_done_ev)?;
+                self.decode_done_ev.record(stream)?;
+                self.decode_done_ev.synchronize()?;
                 drop(_mtp_bell_window);
                 if !mtp_all_on_card && let Some(ref bell) = self.bell {
                     self.bell_seq = bell.doorbell_seq();
@@ -456,21 +440,21 @@ impl<'a> Mistral5Model<'a> {
                 self.phase_profile.mtp_draft_compute_ns += t_mtp_step.elapsed().as_nanos() as u64;
 
                 if record_eids {
-                    let eids_slice = unsafe {
-                        std::slice::from_raw_parts(
-                            rb_base.add(rb_mtp_eids_off) as *const u32,
-                            step_depth * batch * top_k,
-                        )
-                    };
+                    let eids_u32_off = rb_mtp_eids_off / 4;
+                    let eids_slice = &self.decode_readback_host.as_u32_slice()
+                        [eids_u32_off..eids_u32_off + step_depth * batch * top_k];
                     for &eid in eids_slice {
                         all_draft_eids.push(eid as usize);
                     }
                 }
+                let rb_u32 = self.decode_readback_host.as_u32_slice();
+                let rb_f32 = self.decode_readback_host.as_f32_slice();
+                let val_f32_off = rb_val_off / 4;
                 for s in 0..step_depth {
                     for bi in 0..batch {
-                        let best_id = unsafe { *(rb_base as *const u32).add(s * batch + bi) };
+                        let best_id = rb_u32[s * batch + bi];
                         let prob = if has_chain_probs {
-                            unsafe { *(rb_base.add(rb_val_off) as *const f32).add(s * batch + bi) }
+                            rb_f32[val_f32_off + s * batch + bi]
                         } else {
                             1.0
                         };
@@ -499,10 +483,9 @@ impl<'a> Mistral5Model<'a> {
                     let new_kv_len = mtp_pos + 1;
                     self.ensure_mtp_pages(seq_slot, new_kv_len)?;
                     page_counts[bi] = self.seq_states[seq_slot].mtp_block_table.len();
-                    unsafe {
-                        *mtp_scalars_u32.add(bi) = mtp_pos as u32;
-                        *mtp_scalars_u32.add(8 + bi) = new_kv_len as u32;
-                    }
+                    let scalars = self.mtp_draft_scalars_host.as_u32_mut();
+                    scalars[bi] = mtp_pos as u32;
+                    scalars[8 + bi] = new_kv_len as u32;
                     max_new_kv = max_new_kv.max(new_kv_len);
                 }
 
@@ -512,31 +495,33 @@ impl<'a> Mistral5Model<'a> {
                     self.host_embd
                         .gather_rows_into(&cur_toks[..batch], gather_slice);
                 }
-                self.rt.copy_htod_async_raw(
+                self.rt.copy_htod_pinned_async(
                     self.scratch.embd_bf16,
-                    self.mtp_draft_embd_host.host_ptr() as *const c_void,
+                    &self.mtp_draft_embd_host,
+                    0,
                     batch * e * 2,
                     stream,
                 )?;
-                self.rt.copy_htod_async_raw(
+                self.rt.copy_htod_pinned_async(
                     self.step_params.mtp_pos,
-                    mtp_scalars_u32 as *const c_void,
+                    &self.mtp_draft_scalars_host,
+                    0,
                     batch * 4,
                     stream,
                 )?;
-                self.rt.copy_htod_async_raw(
+                self.rt.copy_htod_pinned_async(
                     self.step_params.mtp_kv_len,
-                    unsafe { mtp_scalars_u32.add(8) as *const c_void },
+                    &self.mtp_draft_scalars_host,
+                    8 * 4,
                     batch * 4,
                     stream,
                 )?;
                 if use_bell {
-                    unsafe {
-                        *mtp_scalars_u32.add(48) = self.bell_seq;
-                    }
-                    self.rt.copy_htod_async_raw(
+                    self.mtp_draft_scalars_host.as_u32_mut()[48] = self.bell_seq;
+                    self.rt.copy_htod_pinned_async(
                         self.step_params.seq_counter,
-                        unsafe { mtp_scalars_u32.add(48) as *const c_void },
+                        &self.mtp_draft_scalars_host,
+                        48 * 4,
                         4,
                         stream,
                     )?;
@@ -544,22 +529,17 @@ impl<'a> Mistral5Model<'a> {
                 let mtp_bt_key = (batch, seq_slots, page_counts);
                 if self.last_mtp_bt_state != Some(mtp_bt_key) {
                     let stride = self.step_params.mtp_block_table_stride;
-                    let host_base = self.mtp_bt_host.host_ptr() as *mut u32;
                     for (bi, &seq_slot) in seq_slots.iter().enumerate().take(batch) {
                         let mtp_bt = &self.seq_states[seq_slot].mtp_block_table;
                         if !mtp_bt.is_empty() {
-                            let host_dst = unsafe { host_base.add((MAX_BATCH + bi) * stride) };
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(
-                                    mtp_bt.as_ptr(),
-                                    host_dst,
-                                    mtp_bt.len(),
-                                );
-                            }
+                            let u32_off = (MAX_BATCH + bi) * stride;
+                            self.mtp_bt_host.as_u32_mut()[u32_off..u32_off + mtp_bt.len()]
+                                .copy_from_slice(mtp_bt);
                             let dst = self.step_params.mtp_block_table + (bi * stride * 4) as u64;
-                            self.rt.copy_htod_async_raw(
+                            self.rt.copy_htod_pinned_async(
                                 dst,
-                                host_dst as *const c_void,
+                                &self.mtp_bt_host,
+                                u32_off * 4,
                                 mtp_bt.len() * 4,
                                 stream,
                             )?;
@@ -688,8 +668,10 @@ impl<'a> Mistral5Model<'a> {
                 )?;
 
                 if !mtp_all_on_card {
-                    self.rt.copy_dtoh_async_raw(
-                        unsafe { rb_base.add(rb_mtp_eids_off) as *mut c_void },
+                    let rt = Arc::clone(&self.rt);
+                    rt.copy_dtoh_pinned_async(
+                        &mut self.decode_readback_host,
+                        rb_mtp_eids_off,
                         self.scratch.moe_expert_ids,
                         batch * top_k * 4,
                         stream,
@@ -720,7 +702,7 @@ impl<'a> Mistral5Model<'a> {
                             enable_pdl,
                         },
                     )?;
-                    self.rt.record_event(self.ring_ev, stream)?;
+                    self.ring_ev.record(stream)?;
                     self.bell_seq = self.bell_seq.wrapping_add(1);
                     expected_seq = self.bell_seq;
                 }
@@ -825,7 +807,7 @@ impl<'a> Mistral5Model<'a> {
                         if let Some(ref bell) = self.bell {
                             let db = bell.doorbell_seq();
                             if (db.wrapping_sub(expected_seq) as i32) < 0 {
-                                self.rt.synchronize_event(self.ring_ev)?;
+                                self.ring_ev.synchronize()?;
                             }
                             let dn = bell.done_seq();
                             if (dn.wrapping_sub(expected_seq) as i32) < 0 {
@@ -839,7 +821,7 @@ impl<'a> Mistral5Model<'a> {
                             CU_STREAM_WAIT_VALUE_EQ,
                         )?;
                     } else {
-                        self.rt.synchronize_event(self.ring_ev)?;
+                        self.ring_ev.synchronize()?;
                         if let Some(ref bell) = self.bell {
                             bell.wake_if_sleeping();
                             bell.wait_done(expected_seq);
@@ -963,48 +945,50 @@ impl<'a> Mistral5Model<'a> {
                         enable_pdl,
                     )?;
                 }
-                self.rt.copy_dtoh_async_raw(
-                    rb_base as *mut c_void,
-                    self.scratch.argmax_idx,
-                    batch * 4,
-                    stream,
-                )?;
-                self.rt.record_event(self.decode_done_ev, stream)?;
-                self.rt.synchronize_event(self.decode_done_ev)?;
+                {
+                    let rt = Arc::clone(&self.rt);
+                    rt.copy_dtoh_pinned_async(
+                        &mut self.decode_readback_host,
+                        0,
+                        self.scratch.argmax_idx,
+                        batch * 4,
+                        stream,
+                    )?;
+                }
+                self.decode_done_ev.record(stream)?;
+                self.decode_done_ev.synchronize()?;
                 self.host_pinned_in_use = false;
                 self.phase_profile.mtp_draft_compute_ns += t_mtp_step.elapsed().as_nanos() as u64;
 
                 if !mtp_all_on_card {
-                    let eids_slice = unsafe {
-                        std::slice::from_raw_parts(
-                            rb_base.add(rb_mtp_eids_off) as *const u32,
-                            batch * top_k,
-                        )
-                    };
+                    let eids_u32_off = rb_mtp_eids_off / 4;
+                    let eids_slice = &self.decode_readback_host.as_u32_slice()
+                        [eids_u32_off..eids_u32_off + batch * top_k];
                     for &eid in eids_slice {
                         all_draft_eids.push(eid as usize);
                     }
                 }
 
+                let best_ids: [u32; MAX_BATCH] = {
+                    let rb_u32 = self.decode_readback_host.as_u32_slice();
+                    let mut arr = [0u32; MAX_BATCH];
+                    arr[..batch].copy_from_slice(&rb_u32[..batch]);
+                    arr
+                };
                 for bi in 0..batch {
-                    let best_id = unsafe { *(rb_base as *const u32).add(bi) };
+                    let best_id = best_ids[bi];
                     if collect_outputs {
                         let t_mtp_copy = Instant::now();
                         let mut step_logits = vec![0.0f32; self.m5_config.vocab_size];
                         let mut step_h = vec![0.0f32; e];
-                        unsafe {
-                            check_cu((self.rt.api.cu_memcpy_dtoh)(
-                                step_logits.as_mut_ptr() as *mut c_void,
-                                self.scratch.logits_f32
-                                    + (bi * self.m5_config.vocab_size * 4) as u64,
-                                self.m5_config.vocab_size * 4,
-                            ))?;
-                            check_cu((self.rt.api.cu_memcpy_dtoh)(
-                                step_h.as_mut_ptr() as *mut c_void,
-                                self.scratch.mtp_hn + (bi * e * 4) as u64,
-                                e * 4,
-                            ))?;
-                        }
+                        self.rt.copy_dtoh_sync(
+                            &mut step_logits,
+                            self.scratch.logits_f32 + (bi * self.m5_config.vocab_size * 4) as u64,
+                        )?;
+                        self.rt.copy_dtoh_sync(
+                            &mut step_h,
+                            self.scratch.mtp_hn + (bi * e * 4) as u64,
+                        )?;
                         self.phase_profile.mtp_draft_dtoh_ns +=
                             t_mtp_copy.elapsed().as_nanos() as u64;
                         logits_per_step[bi].push(step_logits);
@@ -1083,14 +1067,8 @@ impl<'a> Mistral5Model<'a> {
         }
 
         if let Some(dev_ptr) = h_prev_dev {
-            unsafe {
-                check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                    self.scratch.mtp_hn,
-                    dev_ptr,
-                    e * 4,
-                    stream,
-                ))?;
-            }
+            self.rt
+                .copy_dtod_async(self.scratch.mtp_hn, dev_ptr, e * 4, stream)?;
         } else if let Some(h_prev) = h_prev_host {
             if h_prev.len() != e {
                 return Err(ModelError::ShapeMismatch(format!(
@@ -1107,31 +1085,34 @@ impl<'a> Mistral5Model<'a> {
                 &mut self.embd_gather_host.as_bytes_mut()[embd_off..embd_off + e * 2];
             self.host_embd.gather_rows_into(&[tok], gather_slice);
         }
-        self.rt.copy_htod_async_raw(
+        self.rt.copy_htod_pinned_async(
             self.scratch.embd_bf16,
-            unsafe { self.embd_gather_host.host_ptr().add(embd_off) as *const c_void },
+            &self.embd_gather_host,
+            embd_off,
             e * 2,
             stream,
         )?;
         let scalar_idx = 34 + pinned_slot * 2;
-        let scalars_u32 = self.step_scalars_host.host_ptr() as *mut u32;
-        unsafe {
-            *scalars_u32.add(scalar_idx) = mtp_pos as u32;
-            *scalars_u32.add(scalar_idx + 1) = new_kv_len as u32;
+        {
+            let scalars = self.step_scalars_host.as_u32_mut();
+            scalars[scalar_idx] = mtp_pos as u32;
+            scalars[scalar_idx + 1] = new_kv_len as u32;
         }
-        self.rt.copy_htod_async_raw(
+        self.rt.copy_htod_pinned_async(
             self.step_params.mtp_pos,
-            unsafe { scalars_u32.add(scalar_idx) as *const c_void },
+            &self.step_scalars_host,
+            scalar_idx * 4,
             4,
             stream,
         )?;
-        self.rt.copy_htod_async_raw(
+        self.rt.copy_htod_pinned_async(
             self.step_params.mtp_kv_len,
-            unsafe { scalars_u32.add(scalar_idx + 1) as *const c_void },
+            &self.step_scalars_host,
+            (scalar_idx + 1) * 4,
             4,
             stream,
         )?;
-        self.rt.record_event(self.host_pinned_ev, stream)?;
+        self.host_pinned_ev.record(stream)?;
         self.host_pinned_in_use = true;
         self.aux.bf16_to_f32_vec(
             stream,
@@ -1220,18 +1201,17 @@ impl<'a> Mistral5Model<'a> {
         if self.last_mtp_bt_state != Some(mtp_bt_key) {
             if !mtp_bt.is_empty() {
                 let stride = self.step_params.mtp_block_table_stride;
-                let host_dst =
-                    unsafe { (self.mtp_bt_host.host_ptr() as *mut u32).add(seq_slot * stride) };
-                unsafe {
-                    std::ptr::copy_nonoverlapping(mtp_bt.as_ptr(), host_dst, mtp_bt.len());
-                }
-                self.rt.copy_htod_async_raw(
+                let u32_off = seq_slot * stride;
+                self.mtp_bt_host.as_u32_mut()[u32_off..u32_off + mtp_bt.len()]
+                    .copy_from_slice(mtp_bt);
+                self.rt.copy_htod_pinned_async(
                     self.step_params.mtp_block_table,
-                    host_dst as *const c_void,
+                    &self.mtp_bt_host,
+                    u32_off * 4,
                     mtp_bt.len() * 4,
                     stream,
                 )?;
-                self.rt.record_event(self.host_pinned_ev, stream)?;
+                self.host_pinned_ev.record(stream)?;
                 self.host_pinned_in_use = true;
             }
             self.last_mtp_bt_state = Some(mtp_bt_key);
@@ -1368,16 +1348,11 @@ impl<'a> Mistral5Model<'a> {
             }
             if use_dev_gather {
                 let embd_dev = self.host_embd.dev_ptr().unwrap();
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        tokens[off..off + b].as_ptr(),
-                        self.embd_gather_host.host_ptr() as *mut u32,
-                        b,
-                    );
-                }
-                self.rt.copy_htod_async_raw(
+                self.embd_gather_host.as_u32_mut()[..b].copy_from_slice(&tokens[off..off + b]);
+                self.rt.copy_htod_pinned_async(
                     self.scratch.embd_bf16,
-                    self.embd_gather_host.host_ptr() as *const c_void,
+                    &self.embd_gather_host,
+                    0,
                     b * 4,
                     stream,
                 )?;
@@ -1397,35 +1372,42 @@ impl<'a> Mistral5Model<'a> {
                     },
                 )?;
             } else if use_mtp_buf {
-                let gather_slice = &mut self.mtp_draft_embd_host.as_bytes_mut()[..b * e * 2];
-                self.host_embd
-                    .gather_rows_into(&tokens[off..off + b], gather_slice);
-                self.rt.copy_htod_async_raw(
+                {
+                    let gather_slice = &mut self.mtp_draft_embd_host.as_bytes_mut()[..b * e * 2];
+                    self.host_embd
+                        .gather_rows_into(&tokens[off..off + b], gather_slice);
+                }
+                self.rt.copy_htod_pinned_async(
                     self.scratch.embd_bf16,
-                    self.mtp_draft_embd_host.host_ptr() as *const c_void,
+                    &self.mtp_draft_embd_host,
+                    0,
                     b * e * 2,
                     stream,
                 )?;
             } else {
-                let gather_slice = &mut self.embd_gather_host.as_bytes_mut()[..b * e * 2];
-                self.host_embd
-                    .gather_rows_into(&tokens[off..off + b], gather_slice);
-                self.rt.copy_htod_async_raw(
+                {
+                    let gather_slice = &mut self.embd_gather_host.as_bytes_mut()[..b * e * 2];
+                    self.host_embd
+                        .gather_rows_into(&tokens[off..off + b], gather_slice);
+                }
+                self.rt.copy_htod_pinned_async(
                     self.scratch.embd_bf16,
-                    self.embd_gather_host.host_ptr() as *const c_void,
+                    &self.embd_gather_host,
+                    0,
                     b * e * 2,
                     stream,
                 )?;
             }
-            let scalars_u32 = self.step_scalars_host.host_ptr() as *mut u32;
-            unsafe {
+            {
+                let scalars = self.step_scalars_host.as_u32_mut();
                 for i in 0..b {
-                    *scalars_u32.add(64 + i) = (mtp_pos + i) as u32;
+                    scalars[64 + i] = (mtp_pos + i) as u32;
                 }
             }
-            self.rt.copy_htod_async_raw(
+            self.rt.copy_htod_pinned_async(
                 self.step_params.prefill_positions,
-                unsafe { scalars_u32.add(64) as *const c_void },
+                &self.step_scalars_host,
+                64 * 4,
                 b * 4,
                 stream,
             )?;
@@ -1434,21 +1416,20 @@ impl<'a> Mistral5Model<'a> {
             if self.last_mtp_bt_state != Some(mtp_bt_key) {
                 if !mtp_bt.is_empty() {
                     let stride = self.step_params.mtp_block_table_stride;
-                    let host_dst =
-                        unsafe { (self.mtp_bt_host.host_ptr() as *mut u32).add(seq_slot * stride) };
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(mtp_bt.as_ptr(), host_dst, mtp_bt.len());
-                    }
-                    self.rt.copy_htod_async_raw(
+                    let u32_off = seq_slot * stride;
+                    self.mtp_bt_host.as_u32_mut()[u32_off..u32_off + mtp_bt.len()]
+                        .copy_from_slice(mtp_bt);
+                    self.rt.copy_htod_pinned_async(
                         self.step_params.mtp_block_table,
-                        host_dst as *const c_void,
+                        &self.mtp_bt_host,
+                        u32_off * 4,
                         mtp_bt.len() * 4,
                         stream,
                     )?;
                 }
                 self.last_mtp_bt_state = Some(mtp_bt_key);
             }
-            self.rt.record_event(self.host_pinned_ev, stream)?;
+            self.host_pinned_ev.record(stream)?;
             if use_mtp_buf {
                 self.mtp_k0_pinned_in_use = true;
             } else {
@@ -1596,6 +1577,7 @@ impl<'a> Mistral5Model<'a> {
         mtp_pos_before: usize,
         verify_tokens: &[u32],
     ) -> Result<bool, ModelError> {
+        self.ensure_not_demoted()?;
         let t_c = Instant::now();
         self.phase_profile.mtp_commit_calls += 1;
         if seq_slot >= MAX_BATCH {
@@ -1649,6 +1631,7 @@ impl<'a> Mistral5Model<'a> {
         target_mtp_len: usize,
         tail_pairs: &[(u32, &[f32])],
     ) -> Result<(), ModelError> {
+        self.ensure_not_demoted()?;
         let t_c = Instant::now();
         self.phase_profile.mtp_commit_calls += 1;
         if seq_slot >= MAX_BATCH {

@@ -1,6 +1,6 @@
 use crate::dialect::{ChatDialect, ChatRenderRequest};
 use crate::template::{ChatTemplateRenderer, TokenizerConfig};
-use crate::vision::{MistralVisionTokenSpec, stage_rendered_images};
+use crate::vision::{MistralVisionTokenSpec, PendingImageEntry};
 use crate::{ChatCodec, CodecError, EncodedChat};
 use llguidance::toktrie::{TokEnv, TokRxInfo, TokTrie, TokenId, TokenizerEnv};
 use serde_json::Value;
@@ -364,9 +364,7 @@ impl ChatCodec for HfChatCodec {
     }
 
     fn encode(&self, text: &str) -> Result<Vec<u32>, CodecError> {
-        let ids = self.encode_with_options(text, false, false)?;
-        crate::vision::promote_staged_images_for_tokens(text, &ids);
-        Ok(ids)
+        self.encode_with_options(text, false, false)
     }
 
     fn decode(&self, tokens: &[u32]) -> Result<String, CodecError> {
@@ -382,13 +380,16 @@ impl ChatCodec for HfChatCodec {
     }
 
     fn render_chat(&self, request: &ChatRenderRequest) -> Result<String, CodecError> {
-        let (rendered, entries) = self
-            .template
-            .render_with_vision_spec(request, Some(self.vision_spec))?;
-        if !entries.is_empty() {
-            stage_rendered_images(&rendered, entries);
-        }
+        let (rendered, _) = self.render_chat_with_images(request)?;
         Ok(rendered)
+    }
+
+    fn render_chat_with_images(
+        &self,
+        request: &ChatRenderRequest,
+    ) -> Result<(String, Vec<PendingImageEntry>), CodecError> {
+        self.template
+            .render_with_vision_spec(request, Some(self.vision_spec))
     }
 
     fn tok_env(&self) -> Result<TokEnv, CodecError> {
@@ -396,9 +397,7 @@ impl ChatCodec for HfChatCodec {
     }
 
     fn encode_chat(&self, request: &ChatRenderRequest) -> Result<EncodedChat, CodecError> {
-        let (rendered, images) = self
-            .template
-            .render_with_vision_spec(request, Some(self.vision_spec))?;
+        let (rendered, images) = self.render_chat_with_images(request)?;
         let tokens = self.encode_with_options(&rendered, false, false)?;
         Ok(EncodedChat {
             rendered,

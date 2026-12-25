@@ -1,18 +1,18 @@
 use crate::ModelError;
 use crate::common::vision::{
-    CachedVisionEmbedding, DecodedImage, ImagePlan, VisionMediaCache, decode_image_bytes,
-    plan_image,
+    CachedVisionEmbedding, DecodedImage, ImagePlan, VisionMediaCache,
+    borrow_vision_transient_workspace, decode_image_bytes, plan_image,
 };
-use crate::common::{TENSOR_ALIGN, align_up, check_cu};
+use crate::common::{TENSOR_ALIGN, align_up};
 use caldera_cpu::bf16_to_f32;
 use caldera_cuda::{
-    CuDevicePtr, CuEvent, CuFunction, CuModule, CuStream, CudaError, CudaRuntime, GemmExOp,
-    HostMmapBuffer, NvrtcApi, NvrtcGemmBackend, PinnedHostMmap,
+    CuDevicePtr, CuStream, CudaError, CudaRuntime, CudaRuntimeRef, GemmExOp, GpuBuffer,
+    HostMmapBuffer, KernelArg, NvrtcGemmBackend, OwnedCuEvent, OwnedCuModule, OwnedKernelFn,
+    PinnedHostMmap, VramBroker,
 };
 use caldera_formats::GgufFile;
 use caldera_hal::DType;
 use caldera_io::{DIRECT_IO_ALIGN, DirectFile, DirectUringReader};
-use std::ffi::{CString, c_void};
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
@@ -722,108 +722,60 @@ impl Qwen4VisionGlobalOffsets {
     }
 }
 
-struct Qwen4VisionKernelLib<'a> {
-    rt: &'a CudaRuntime,
-    module: CuModule,
-    add_bias_pos_f32: CuFunction,
-    layer_norm_bf16: CuFunction,
-    qkv_bias_rope_bf16: CuFunction,
-    flash_attn_bf16_hd72: CuFunction,
-    flash_attn_bf16_generic: CuFunction,
-    add_bias_f32: CuFunction,
-    bias_gelu_bf16: CuFunction,
+struct Qwen4VisionKernelLib {
+    _module: Arc<OwnedCuModule>,
+    add_bias_pos_f32: OwnedKernelFn,
+    layer_norm_bf16: OwnedKernelFn,
+    qkv_bias_rope_bf16: OwnedKernelFn,
+    flash_attn_bf16_hd72: OwnedKernelFn,
+    flash_attn_bf16_generic: OwnedKernelFn,
+    add_bias_f32: OwnedKernelFn,
+    bias_gelu_bf16: OwnedKernelFn,
 }
 
-unsafe impl Send for Qwen4VisionKernelLib<'_> {}
-unsafe impl Sync for Qwen4VisionKernelLib<'_> {}
-
-fn load_fn(rt: &CudaRuntime, module: CuModule, name: &str) -> Result<CuFunction, CudaError> {
-    let cname = CString::new(name).unwrap();
-    let mut f: CuFunction = std::ptr::null_mut();
-    unsafe {
-        check_cu((rt.api.cu_module_get_function)(
-            &mut f,
-            module,
-            cname.as_ptr(),
-        ))?;
-    }
-    Ok(f)
-}
-
-impl<'a> Qwen4VisionKernelLib<'a> {
-    fn load(rt: &'a CudaRuntime, cache_dir: Option<&Path>) -> Result<Self, CudaError> {
-        let nvrtc = NvrtcApi::load()?;
-        let default_cache = if cache_dir.is_none() {
-            caldera_cuda::default_nvrtc_cache_dir()
-        } else {
-            None
-        };
-        let eff_cache = cache_dir.or(default_cache.as_deref());
-        let arch = rt.info.arch_accelerated();
-        let prog = nvrtc.compile_cached_with_driver(
+impl Qwen4VisionKernelLib {
+    fn load(rt: impl CudaRuntimeRef, cache_dir: Option<&Path>) -> Result<Self, CudaError> {
+        let rt = rt.into_runtime_arc();
+        let module = OwnedCuModule::compile_and_load(
+            &rt,
+            "qwen4_vision_kernels",
             QWEN4_VISION_KERNELS_SRC,
-            &arch,
-            rt.info.driver_version,
-            eff_cache,
+            &[],
+            cache_dir,
         )?;
-        let mut module: CuModule = std::ptr::null_mut();
-        unsafe {
-            check_cu((rt.api.cu_module_load_data)(
-                &mut module,
-                prog.image.as_ptr() as *const c_void,
-            ))?;
-        }
-        let res = (|| -> Result<Self, CudaError> {
-            Ok(Self {
-                rt,
-                module,
-                add_bias_pos_f32: load_fn(rt, module, "qwen4_vision_add_bias_pos_f32")?,
-                layer_norm_bf16: load_fn(rt, module, "qwen4_vision_layer_norm_bf16")?,
-                qkv_bias_rope_bf16: load_fn(rt, module, "qwen4_vision_qkv_bias_rope_bf16")?,
-                flash_attn_bf16_hd72: load_fn(rt, module, "qwen4_vision_flash_attn_bf16_hd72")?,
-                flash_attn_bf16_generic: load_fn(
-                    rt,
-                    module,
-                    "qwen4_vision_flash_attn_bf16_generic",
-                )?,
-                add_bias_f32: load_fn(rt, module, "qwen4_vision_add_bias_f32")?,
-                bias_gelu_bf16: load_fn(rt, module, "qwen4_vision_bias_gelu_bf16")?,
-            })
-        })();
-        if res.is_err() {
-            unsafe {
-                let _ = (rt.api.cu_module_unload)(module);
-            }
-        }
-        res
+        Ok(Self {
+            add_bias_pos_f32: module.get_function("qwen4_vision_add_bias_pos_f32")?,
+            layer_norm_bf16: module.get_function("qwen4_vision_layer_norm_bf16")?,
+            qkv_bias_rope_bf16: module.get_function("qwen4_vision_qkv_bias_rope_bf16")?,
+            flash_attn_bf16_hd72: module.get_function("qwen4_vision_flash_attn_bf16_hd72")?,
+            flash_attn_bf16_generic: module.get_function("qwen4_vision_flash_attn_bf16_generic")?,
+            add_bias_f32: module.get_function("qwen4_vision_add_bias_f32")?,
+            bias_gelu_bf16: module.get_function("qwen4_vision_bias_gelu_bf16")?,
+            _module: module,
+        })
     }
 
     pub fn kernel_resource_stats(&self) -> Vec<(&'static str, i32, i32, i32)> {
-        let funcs: [(&'static str, CuFunction); 7] = [
-            ("qwen4_vision_add_bias_pos_f32", self.add_bias_pos_f32),
-            ("qwen4_vision_layer_norm_bf16", self.layer_norm_bf16),
-            ("qwen4_vision_qkv_bias_rope_bf16", self.qkv_bias_rope_bf16),
+        let funcs: [(&'static str, &OwnedKernelFn); 7] = [
+            ("qwen4_vision_add_bias_pos_f32", &self.add_bias_pos_f32),
+            ("qwen4_vision_layer_norm_bf16", &self.layer_norm_bf16),
+            ("qwen4_vision_qkv_bias_rope_bf16", &self.qkv_bias_rope_bf16),
             (
                 "qwen4_vision_flash_attn_bf16_hd72",
-                self.flash_attn_bf16_hd72,
+                &self.flash_attn_bf16_hd72,
             ),
             (
                 "qwen4_vision_flash_attn_bf16_generic",
-                self.flash_attn_bf16_generic,
+                &self.flash_attn_bf16_generic,
             ),
-            ("qwen4_vision_add_bias_f32", self.add_bias_f32),
-            ("qwen4_vision_bias_gelu_bf16", self.bias_gelu_bf16),
+            ("qwen4_vision_add_bias_f32", &self.add_bias_f32),
+            ("qwen4_vision_bias_gelu_bf16", &self.bias_gelu_bf16),
         ];
         let mut out = Vec::with_capacity(funcs.len());
         for (name, f) in funcs {
-            let mut regs = 0i32;
-            let mut local = 0i32;
-            let mut smem = 0i32;
-            unsafe {
-                let _ = (self.rt.api.cu_func_get_attribute)(&mut regs, 4, f);
-                let _ = (self.rt.api.cu_func_get_attribute)(&mut local, 3, f);
-                let _ = (self.rt.api.cu_func_get_attribute)(&mut smem, 1, f);
-            }
+            let regs = f.num_regs().unwrap_or(0);
+            let local = f.local_size_bytes().unwrap_or(0);
+            let smem = f.shared_size_bytes().unwrap_or(0);
             out.push((name, regs, local, smem));
         }
         out
@@ -833,260 +785,187 @@ impl<'a> Qwen4VisionKernelLib<'a> {
     fn launch_add_bias_pos_f32(
         &self,
         stream: CuStream,
-        mut x: CuDevicePtr,
-        mut bias: CuDevicePtr,
-        mut pos_tbl: CuDevicePtr,
-        mut gx: u32,
-        mut gy: u32,
-        mut pos_grid: u32,
-        mut e_dim: u32,
+        x: CuDevicePtr,
+        bias: CuDevicePtr,
+        pos_tbl: CuDevicePtr,
+        gx: u32,
+        gy: u32,
+        pos_grid: u32,
+        e_dim: u32,
         n: u32,
     ) -> Result<(), CudaError> {
-        let mut args: [*mut c_void; 7] = [
-            &mut x as *mut CuDevicePtr as *mut c_void,
-            &mut bias as *mut CuDevicePtr as *mut c_void,
-            &mut pos_tbl as *mut CuDevicePtr as *mut c_void,
-            &mut gx as *mut u32 as *mut c_void,
-            &mut gy as *mut u32 as *mut c_void,
-            &mut pos_grid as *mut u32 as *mut c_void,
-            &mut e_dim as *mut u32 as *mut c_void,
-        ];
-        unsafe {
-            check_cu((self.rt.api.cu_launch_kernel)(
-                self.add_bias_pos_f32,
-                n,
-                1,
-                1,
-                256,
-                1,
-                1,
-                0,
-                stream,
-                args.as_mut_ptr(),
-                std::ptr::null_mut(),
-            ))
-        }
+        self.add_bias_pos_f32.launch(
+            stream,
+            (n, 1, 1),
+            (256, 1, 1),
+            0,
+            &[
+                KernelArg::Ptr(x),
+                KernelArg::Ptr(bias),
+                KernelArg::Ptr(pos_tbl),
+                KernelArg::U32(gx),
+                KernelArg::U32(gy),
+                KernelArg::U32(pos_grid),
+                KernelArg::U32(e_dim),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn launch_layer_norm_bf16(
         &self,
         stream: CuStream,
-        mut x: CuDevicePtr,
-        mut w: CuDevicePtr,
-        mut b: CuDevicePtr,
-        mut out: CuDevicePtr,
+        x: CuDevicePtr,
+        w: CuDevicePtr,
+        b: CuDevicePtr,
+        out: CuDevicePtr,
         rows: u32,
-        mut cols: u32,
-        mut eps: f32,
+        cols: u32,
+        eps: f32,
     ) -> Result<(), CudaError> {
-        let mut args: [*mut c_void; 6] = [
-            &mut x as *mut CuDevicePtr as *mut c_void,
-            &mut w as *mut CuDevicePtr as *mut c_void,
-            &mut b as *mut CuDevicePtr as *mut c_void,
-            &mut out as *mut CuDevicePtr as *mut c_void,
-            &mut cols as *mut u32 as *mut c_void,
-            &mut eps as *mut f32 as *mut c_void,
-        ];
-        unsafe {
-            check_cu((self.rt.api.cu_launch_kernel)(
-                self.layer_norm_bf16,
-                rows,
-                1,
-                1,
-                256,
-                1,
-                1,
-                0,
-                stream,
-                args.as_mut_ptr(),
-                std::ptr::null_mut(),
-            ))
-        }
+        self.layer_norm_bf16.launch(
+            stream,
+            (rows, 1, 1),
+            (256, 1, 1),
+            0,
+            &[
+                KernelArg::Ptr(x),
+                KernelArg::Ptr(w),
+                KernelArg::Ptr(b),
+                KernelArg::Ptr(out),
+                KernelArg::U32(cols),
+                KernelArg::F32(eps),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn launch_qkv_bias_rope_bf16(
         &self,
         stream: CuStream,
-        mut qkv: CuDevicePtr,
-        mut bias: CuDevicePtr,
-        mut q: CuDevicePtr,
-        mut k: CuDevicePtr,
-        mut v: CuDevicePtr,
-        mut r0: u32,
+        qkv: CuDevicePtr,
+        bias: CuDevicePtr,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        r0: u32,
         rc: u32,
-        mut n_total: u32,
-        mut gx: u32,
-        mut heads: u32,
-        mut hd: u32,
+        n_total: u32,
+        gx: u32,
+        heads: u32,
+        hd: u32,
     ) -> Result<(), CudaError> {
-        let mut args: [*mut c_void; 10] = [
-            &mut qkv as *mut CuDevicePtr as *mut c_void,
-            &mut bias as *mut CuDevicePtr as *mut c_void,
-            &mut q as *mut CuDevicePtr as *mut c_void,
-            &mut k as *mut CuDevicePtr as *mut c_void,
-            &mut v as *mut CuDevicePtr as *mut c_void,
-            &mut r0 as *mut u32 as *mut c_void,
-            &mut n_total as *mut u32 as *mut c_void,
-            &mut gx as *mut u32 as *mut c_void,
-            &mut heads as *mut u32 as *mut c_void,
-            &mut hd as *mut u32 as *mut c_void,
-        ];
-        unsafe {
-            check_cu((self.rt.api.cu_launch_kernel)(
-                self.qkv_bias_rope_bf16,
-                rc,
-                3,
-                1,
-                256,
-                1,
-                1,
-                0,
-                stream,
-                args.as_mut_ptr(),
-                std::ptr::null_mut(),
-            ))
-        }
+        self.qkv_bias_rope_bf16.launch(
+            stream,
+            (rc, 3, 1),
+            (256, 1, 1),
+            0,
+            &[
+                KernelArg::Ptr(qkv),
+                KernelArg::Ptr(bias),
+                KernelArg::Ptr(q),
+                KernelArg::Ptr(k),
+                KernelArg::Ptr(v),
+                KernelArg::U32(r0),
+                KernelArg::U32(n_total),
+                KernelArg::U32(gx),
+                KernelArg::U32(heads),
+                KernelArg::U32(hd),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn launch_flash_attn_bf16(
         &self,
         stream: CuStream,
-        mut q: CuDevicePtr,
-        mut k: CuDevicePtr,
-        mut v: CuDevicePtr,
-        mut o: CuDevicePtr,
-        mut n: u32,
-        mut heads: u32,
-        mut hd: u32,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        o: CuDevicePtr,
+        n: u32,
+        heads: u32,
+        hd: u32,
     ) -> Result<(), CudaError> {
-        let mut scale = 1.0f32 / (hd as f32).sqrt();
+        let scale = 1.0f32 / (hd as f32).sqrt();
         if hd == 72 {
-            let mut args: [*mut c_void; 7] = [
-                &mut q as *mut CuDevicePtr as *mut c_void,
-                &mut k as *mut CuDevicePtr as *mut c_void,
-                &mut v as *mut CuDevicePtr as *mut c_void,
-                &mut o as *mut CuDevicePtr as *mut c_void,
-                &mut n as *mut u32 as *mut c_void,
-                &mut heads as *mut u32 as *mut c_void,
-                &mut scale as *mut f32 as *mut c_void,
-            ];
-            unsafe {
-                check_cu((self.rt.api.cu_launch_kernel)(
-                    self.flash_attn_bf16_hd72,
-                    n.div_ceil(64),
-                    heads,
-                    1,
-                    128,
-                    1,
-                    1,
-                    0,
-                    stream,
-                    args.as_mut_ptr(),
-                    std::ptr::null_mut(),
-                ))
-            }
+            self.flash_attn_bf16_hd72.launch(
+                stream,
+                (n.div_ceil(64), heads, 1),
+                (128, 1, 1),
+                0,
+                &[
+                    KernelArg::Ptr(q),
+                    KernelArg::Ptr(k),
+                    KernelArg::Ptr(v),
+                    KernelArg::Ptr(o),
+                    KernelArg::U32(n),
+                    KernelArg::U32(heads),
+                    KernelArg::F32(scale),
+                ],
+            )
         } else {
-            let mut args: [*mut c_void; 8] = [
-                &mut q as *mut CuDevicePtr as *mut c_void,
-                &mut k as *mut CuDevicePtr as *mut c_void,
-                &mut v as *mut CuDevicePtr as *mut c_void,
-                &mut o as *mut CuDevicePtr as *mut c_void,
-                &mut n as *mut u32 as *mut c_void,
-                &mut heads as *mut u32 as *mut c_void,
-                &mut hd as *mut u32 as *mut c_void,
-                &mut scale as *mut f32 as *mut c_void,
-            ];
-            unsafe {
-                check_cu((self.rt.api.cu_launch_kernel)(
-                    self.flash_attn_bf16_generic,
-                    n,
-                    heads,
-                    1,
-                    128,
-                    1,
-                    1,
-                    0,
-                    stream,
-                    args.as_mut_ptr(),
-                    std::ptr::null_mut(),
-                ))
-            }
+            self.flash_attn_bf16_generic.launch(
+                stream,
+                (n, heads, 1),
+                (128, 1, 1),
+                0,
+                &[
+                    KernelArg::Ptr(q),
+                    KernelArg::Ptr(k),
+                    KernelArg::Ptr(v),
+                    KernelArg::Ptr(o),
+                    KernelArg::U32(n),
+                    KernelArg::U32(heads),
+                    KernelArg::U32(hd),
+                    KernelArg::F32(scale),
+                ],
+            )
         }
     }
 
     fn launch_add_bias_f32(
         &self,
         stream: CuStream,
-        mut x: CuDevicePtr,
-        mut bias: CuDevicePtr,
+        x: CuDevicePtr,
+        bias: CuDevicePtr,
         rows: u32,
-        mut cols: u32,
+        cols: u32,
     ) -> Result<(), CudaError> {
-        let mut args: [*mut c_void; 3] = [
-            &mut x as *mut CuDevicePtr as *mut c_void,
-            &mut bias as *mut CuDevicePtr as *mut c_void,
-            &mut cols as *mut u32 as *mut c_void,
-        ];
-        unsafe {
-            check_cu((self.rt.api.cu_launch_kernel)(
-                self.add_bias_f32,
-                rows,
-                1,
-                1,
-                256,
-                1,
-                1,
-                0,
-                stream,
-                args.as_mut_ptr(),
-                std::ptr::null_mut(),
-            ))
-        }
+        self.add_bias_f32.launch(
+            stream,
+            (rows, 1, 1),
+            (256, 1, 1),
+            0,
+            &[
+                KernelArg::Ptr(x),
+                KernelArg::Ptr(bias),
+                KernelArg::U32(cols),
+            ],
+        )
     }
 
     fn launch_bias_gelu_bf16(
         &self,
         stream: CuStream,
-        mut x: CuDevicePtr,
-        mut bias: CuDevicePtr,
-        mut out: CuDevicePtr,
+        x: CuDevicePtr,
+        bias: CuDevicePtr,
+        out: CuDevicePtr,
         rows: u32,
-        mut cols: u32,
+        cols: u32,
     ) -> Result<(), CudaError> {
-        let mut args: [*mut c_void; 4] = [
-            &mut x as *mut CuDevicePtr as *mut c_void,
-            &mut bias as *mut CuDevicePtr as *mut c_void,
-            &mut out as *mut CuDevicePtr as *mut c_void,
-            &mut cols as *mut u32 as *mut c_void,
-        ];
-        unsafe {
-            check_cu((self.rt.api.cu_launch_kernel)(
-                self.bias_gelu_bf16,
-                rows,
-                1,
-                1,
-                256,
-                1,
-                1,
-                0,
-                stream,
-                args.as_mut_ptr(),
-                std::ptr::null_mut(),
-            ))
-        }
-    }
-}
-
-impl Drop for Qwen4VisionKernelLib<'_> {
-    fn drop(&mut self) {
-        if !self.module.is_null() {
-            unsafe {
-                let _ = (self.rt.api.cu_module_unload)(self.module);
-            }
-        }
+        self.bias_gelu_bf16.launch(
+            stream,
+            (rows, 1, 1),
+            (256, 1, 1),
+            0,
+            &[
+                KernelArg::Ptr(x),
+                KernelArg::Ptr(bias),
+                KernelArg::Ptr(out),
+                KernelArg::U32(cols),
+            ],
+        )
     }
 }
 
@@ -1106,21 +985,18 @@ struct Qwen4VisionWorkspace {
     total_bytes: usize,
 }
 
-pub struct Qwen4VisionEncoder<'a> {
-    rt: &'a CudaRuntime,
+pub struct Qwen4VisionEncoder {
+    rt: Arc<CudaRuntime>,
     cfg: Qwen4VisionConfig,
     gs: Qwen4VisionGlobalOffsets,
     ls: Qwen4VisionLayerOffsets,
-    weights_host: PinnedHostMmap<'a>,
-    io_host: PinnedHostMmap<'a>,
-    kernels: Qwen4VisionKernelLib<'a>,
-    ready_evs: [CuEvent; 2],
-    freed_evs: [CuEvent; 2],
-    done_ev: CuEvent,
+    weights_host: PinnedHostMmap,
+    io_host: PinnedHostMmap,
+    kernels: Qwen4VisionKernelLib,
+    ready_evs: [OwnedCuEvent; 2],
+    freed_evs: [OwnedCuEvent; 2],
+    done_ev: OwnedCuEvent,
 }
-
-unsafe impl Send for Qwen4VisionEncoder<'_> {}
-unsafe impl Sync for Qwen4VisionEncoder<'_> {}
 
 fn read_direct_span(path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, ModelError> {
     let df =
@@ -1132,23 +1008,17 @@ fn read_direct_span(path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, Mod
     let aligned_off = offset - lead as u64;
     let read_len =
         align_up(lead + len, DIRECT_IO_ALIGN).min(file_len.saturating_sub(aligned_off as usize));
-    let mut buf = HostMmapBuffer::alloc(read_len.max(DIRECT_IO_ALIGN), 0)?;
+    let mut buf = HostMmapBuffer::alloc(read_len.max(DIRECT_IO_ALIGN), 0)
+        .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
     let mut ring = DirectUringReader::new(16, 64 << 10)
         .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
     let mut done = 0usize;
     let step = 32 << 20;
     while done < read_len {
         let take = (read_len - done).min(step);
-        let got = unsafe {
-            ring.read_fd_direct_into_raw(
-                &df,
-                aligned_off + done as u64,
-                buf.as_mut_ptr().add(done),
-                buf.len() - done,
-                take,
-            )
-        }
-        .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+        let got = ring
+            .read_into_mmap(&df, aligned_off + done as u64, &mut buf, done, take)
+            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
         if got != take {
             return Err(ModelError::InvalidConfig(
                 "short direct read on vision mmproj".into(),
@@ -1156,8 +1026,7 @@ fn read_direct_span(path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, Mod
         }
         done += take;
     }
-    let slice = unsafe { std::slice::from_raw_parts(buf.as_ptr().add(lead), len) };
-    Ok(slice.to_vec())
+    Ok(buf.as_slice()[lead..lead + len].to_vec())
 }
 
 pub fn read_mmproj_plan_params_from_bytes(
@@ -1492,9 +1361,9 @@ pub fn preprocess_qwen3vl_merge_patches(src: &DecodedImage, plan: ImagePlan) -> 
         .expect("qwen4 vision preprocess requires non-zero even patch grid")
 }
 
-impl<'a> Qwen4VisionEncoder<'a> {
+impl Qwen4VisionEncoder {
     pub fn load_from_span(
-        rt: &'a CudaRuntime,
+        rt: impl CudaRuntimeRef,
         part_path: &Path,
         sec_off: u64,
         sec_len: usize,
@@ -1506,11 +1375,12 @@ impl<'a> Qwen4VisionEncoder<'a> {
     }
 
     pub fn from_mmproj_bytes(
-        rt: &'a CudaRuntime,
+        rt: impl CudaRuntimeRef,
         mmproj_bytes: &[u8],
         target_hidden: usize,
         nvrtc_cache_dir: Option<&Path>,
     ) -> Result<Self, ModelError> {
+        let rt = rt.into_runtime_arc();
         rt.bind_current_thread()?;
         let mut cur = Cursor::new(mmproj_bytes);
         let gf = GgufFile::read_from(&mut cur)?;
@@ -1656,12 +1526,14 @@ impl<'a> Qwen4VisionEncoder<'a> {
             Ok(&mmproj_bytes[td.file_offset as usize..(td.file_offset + td.byte_len) as usize])
         };
 
-        let mut host_buf = HostMmapBuffer::alloc(gs.total_host_bytes, 0)?;
+        let mut host_buf = HostMmapBuffer::alloc(gs.total_host_bytes, 0)
+            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
         let dst = host_buf.as_mut_slice();
         let write_f32 = |buf: &mut [u8], off: usize, vals: &[f32]| {
-            let bytes =
-                unsafe { std::slice::from_raw_parts(vals.as_ptr() as *const u8, vals.len() * 4) };
-            buf[off..off + bytes.len()].copy_from_slice(bytes);
+            let slice = &mut buf[off..off + vals.len() * 4];
+            for (dst_c, &v) in slice.as_chunks_mut::<4>().0.iter_mut().zip(vals.iter()) {
+                *dst_c = v.to_le_bytes();
+            }
         };
 
         let pp = cfg.patch_elems();
@@ -1738,19 +1610,25 @@ impl<'a> Qwen4VisionEncoder<'a> {
             dst[base + ls.down_w..base + ls.down_w + wdn.len()].copy_from_slice(wdn);
         }
 
-        let weights_host = PinnedHostMmap::register_existing(rt, host_buf)?;
+        let weights_host = PinnedHostMmap::register_existing(&rt, host_buf)?;
         let max_cells = (image_size / (patch_size * merge_size)).max(1);
         let max_n = max_cells * max_cells * merge_size * merge_size;
         let io_bytes = align_up(
             (max_n * pp * 4).max((max_n / 4).max(1) * target_hidden * 4),
             DIRECT_IO_ALIGN,
         );
-        let io_host = PinnedHostMmap::alloc_and_register(rt, io_bytes, 0)?;
+        let io_host = PinnedHostMmap::alloc_and_register(&rt, io_bytes, 0)?;
 
-        let kernels = Qwen4VisionKernelLib::load(rt, nvrtc_cache_dir)?;
-        let ready_evs = [rt.create_blocking_event()?, rt.create_blocking_event()?];
-        let freed_evs = [rt.create_blocking_event()?, rt.create_blocking_event()?];
-        let done_ev = rt.create_blocking_event()?;
+        let kernels = Qwen4VisionKernelLib::load(&rt, nvrtc_cache_dir)?;
+        let ready_evs = [
+            OwnedCuEvent::new_blocking(&rt)?,
+            OwnedCuEvent::new_blocking(&rt)?,
+        ];
+        let freed_evs = [
+            OwnedCuEvent::new_blocking(&rt)?,
+            OwnedCuEvent::new_blocking(&rt)?,
+        ];
+        let done_ev = OwnedCuEvent::new_blocking(&rt)?;
 
         Ok(Self {
             rt,
@@ -1768,6 +1646,10 @@ impl<'a> Qwen4VisionEncoder<'a> {
 
     pub fn config(&self) -> Qwen4VisionConfig {
         self.cfg
+    }
+
+    pub fn host_pinned_bytes(&self) -> usize {
+        self.weights_host.len() + self.io_host.len()
     }
 
     pub fn kernel_resource_stats(&self) -> Vec<(&'static str, i32, i32, i32)> {
@@ -1836,10 +1718,31 @@ impl<'a> Qwen4VisionEncoder<'a> {
 
     pub fn encode_decoded(
         &mut self,
-        gemm: &NvrtcGemmBackend<'_>,
+        gemm: &NvrtcGemmBackend,
         img: &DecodedImage,
         plan: ImagePlan,
         borrowed_arena: Option<(CuDevicePtr, usize)>,
+    ) -> Result<Vec<f32>, ModelError> {
+        self.encode_decoded_inner(gemm, img, plan, borrowed_arena, None)
+    }
+
+    pub fn encode_decoded_with_broker(
+        &mut self,
+        broker: &VramBroker,
+        gemm: &NvrtcGemmBackend,
+        img: &DecodedImage,
+        plan: ImagePlan,
+    ) -> Result<Vec<f32>, ModelError> {
+        self.encode_decoded_inner(gemm, img, plan, None, Some(broker))
+    }
+
+    fn encode_decoded_inner(
+        &mut self,
+        gemm: &NvrtcGemmBackend,
+        img: &DecodedImage,
+        plan: ImagePlan,
+        borrowed_arena: Option<(CuDevicePtr, usize)>,
+        broker: Option<&VramBroker>,
     ) -> Result<Vec<f32>, ModelError> {
         self.rt.bind_current_thread()?;
         let gx = plan.grid_x();
@@ -1864,30 +1767,42 @@ impl<'a> Qwen4VisionEncoder<'a> {
         let out_bytes = out_elems * 4;
         let need_io = align_up(patches_bytes.max(out_bytes), DIRECT_IO_ALIGN);
         if self.io_host.len() < need_io {
-            self.io_host = PinnedHostMmap::alloc_and_register(self.rt, need_io, 0)?;
+            self.io_host = PinnedHostMmap::alloc_and_register(&self.rt, need_io, 0)?;
         }
 
         let need_ws = self.workspace_bytes_for_patches(n);
-        let (arena_ptr, owned_arena) = match borrowed_arena {
-            Some((ptr, cap)) if ptr != 0 && cap >= need_ws => (ptr, false),
-            _ => (self.rt.alloc_bytes(need_ws)?, true),
+        if let Some(b) = broker {
+            let lease = borrow_vision_transient_workspace(b, need_ws)?;
+            let res = self.encode_patches_in_arena(gemm, lease.dev_ptr(), &patches, gx, gy, n, nm);
+            let _ = self.rt.blocking_sync_compute();
+            let _ = self.rt.blocking_sync_copy();
+            drop(lease);
+            return res;
+        }
+
+        let owned_buf = match borrowed_arena {
+            Some((ptr, cap)) if ptr != 0 && cap >= need_ws => None,
+            _ => Some(GpuBuffer::alloc(&self.rt, need_ws)?),
+        };
+        let arena_ptr = match (&owned_buf, borrowed_arena) {
+            (Some(buf), _) => buf.dev_ptr(),
+            (None, Some((ptr, _))) => ptr,
+            (None, None) => unreachable!(),
         };
 
         let res = self.encode_patches_in_arena(gemm, arena_ptr, &patches, gx, gy, n, nm);
-        if res.is_err() || owned_arena {
+        if res.is_err() || owned_buf.is_some() {
             let _ = self.rt.blocking_sync_compute();
             let _ = self.rt.blocking_sync_copy();
         }
-        if owned_arena {
-            let _ = self.rt.free_bytes(arena_ptr);
-        }
+        drop(owned_buf);
         res
     }
 
     #[allow(clippy::too_many_arguments)]
     fn encode_patches_in_arena(
         &mut self,
-        gemm: &NvrtcGemmBackend<'_>,
+        gemm: &NvrtcGemmBackend,
         arena_base: CuDevicePtr,
         patches: &[f32],
         gx: usize,
@@ -1902,14 +1817,14 @@ impl<'a> Qwen4VisionEncoder<'a> {
         let m4 = 4 * e;
         let s = self.rt.compute_stream;
         let cs = self.rt.copy_stream;
-        let w_base = self.weights_host.as_ptr();
 
-        self.rt.record_event(self.done_ev, s)?;
-        self.rt.stream_wait_event(cs, self.done_ev)?;
+        self.done_ev.record(s)?;
+        self.done_ev.stream_wait(cs)?;
 
-        self.rt.copy_htod_async_raw(
+        self.rt.copy_htod_pinned_async(
             ws.small_globals,
-            w_base as *const c_void,
+            &self.weights_host,
+            0,
             self.gs.small_bytes,
             s,
         )?;
@@ -1917,16 +1832,17 @@ impl<'a> Qwen4VisionEncoder<'a> {
         let fetch_layer = |l: usize| -> Result<(), ModelError> {
             let b = l & 1;
             if l >= 2 {
-                self.rt.stream_wait_event(cs, self.freed_evs[b])?;
+                self.freed_evs[b].stream_wait(cs)?;
             }
-            let src = unsafe { w_base.add(self.gs.layers_host_base + l * self.gs.layer_stride) };
-            self.rt.copy_htod_async_raw(
+            let src_off = self.gs.layers_host_base + l * self.gs.layer_stride;
+            self.rt.copy_htod_pinned_async(
                 ws.layer[b],
-                src as *const c_void,
+                &self.weights_host,
+                src_off,
                 self.gs.layer_stride,
                 cs,
             )?;
-            self.rt.record_event(self.ready_evs[b], cs)?;
+            self.ready_evs[b].record(cs)?;
             Ok(())
         };
 
@@ -1938,32 +1854,24 @@ impl<'a> Qwen4VisionEncoder<'a> {
         }
 
         let patches_bytes = patches.len() * 4;
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                patches.as_ptr() as *const u8,
-                self.io_host.as_mut_ptr(),
-                patches_bytes,
-            );
-        }
+        self.io_host.as_f32_mut()[..patches.len()].copy_from_slice(patches);
         let patches_dev = ws.big;
         let patch_w_dev = patches_dev + align_up(patches_bytes, TENSOR_ALIGN) as u64;
         let pos_tbl_dev = patch_w_dev + align_up(self.gs.patch_w_bytes, TENSOR_ALIGN) as u64;
 
-        self.rt.copy_htod_async_raw(
-            patches_dev,
-            self.io_host.as_ptr() as *const c_void,
-            patches_bytes,
-            s,
-        )?;
-        self.rt.copy_htod_async_raw(
+        self.rt
+            .copy_htod_pinned_async(patches_dev, &self.io_host, 0, patches_bytes, s)?;
+        self.rt.copy_htod_pinned_async(
             patch_w_dev,
-            unsafe { w_base.add(self.gs.patch_w_host) as *const c_void },
+            &self.weights_host,
+            self.gs.patch_w_host,
             self.gs.patch_w_bytes,
             s,
         )?;
-        self.rt.copy_htod_async_raw(
+        self.rt.copy_htod_pinned_async(
             pos_tbl_dev,
-            unsafe { w_base.add(self.gs.pos_tbl_host) as *const c_void },
+            &self.weights_host,
+            self.gs.pos_tbl_host,
             self.gs.pos_tbl_bytes,
             s,
         )?;
@@ -2006,7 +1914,7 @@ impl<'a> Qwen4VisionEncoder<'a> {
         let ls = self.ls;
         for l in 0..self.cfg.num_layers {
             let b = l & 1;
-            self.rt.stream_wait_event(s, self.ready_evs[b])?;
+            self.ready_evs[b].stream_wait(s)?;
             let lb = ws.layer[b];
 
             self.kernels.launch_layer_norm_bf16(
@@ -2176,7 +2084,7 @@ impl<'a> Qwen4VisionEncoder<'a> {
             self.kernels
                 .launch_add_bias_f32(s, ws.x, lb + ls.down_b as u64, n as u32, e as u32)?;
 
-            self.rt.record_event(self.freed_evs[b], s)?;
+            self.freed_evs[b].record(s)?;
             if l + 2 < self.cfg.num_layers {
                 fetch_layer(l + 2)?;
             }
@@ -2197,9 +2105,10 @@ impl<'a> Qwen4VisionEncoder<'a> {
         let mid_bf16 = mid_f32 + align_up(nm * m4 * 4, TENSOR_ALIGN) as u64;
         let out_f32 = mid_bf16 + align_up(nm * m4 * 2, TENSOR_ALIGN) as u64;
 
-        self.rt.copy_htod_async_raw(
+        self.rt.copy_htod_pinned_async(
             ws.stage,
-            unsafe { w_base.add(self.gs.mm0_w_host) as *const c_void },
+            &self.weights_host,
+            self.gs.mm0_w_host,
             self.gs.mm0_w_bytes,
             s,
         )?;
@@ -2235,9 +2144,10 @@ impl<'a> Qwen4VisionEncoder<'a> {
             m4 as u32,
         )?;
 
-        self.rt.copy_htod_async_raw(
+        self.rt.copy_htod_pinned_async(
             ws.stage,
-            unsafe { w_base.add(self.gs.mm2_w_host) as *const c_void },
+            &self.weights_host,
+            self.gs.mm2_w_host,
             self.gs.mm2_w_bytes,
             s,
         )?;
@@ -2274,45 +2184,26 @@ impl<'a> Qwen4VisionEncoder<'a> {
 
         let out_elems = nm * self.cfg.target_hidden;
         let out_bytes = out_elems * 4;
-        self.rt.copy_dtoh_async_raw(
-            self.io_host.as_mut_ptr() as *mut c_void,
-            out_f32,
-            out_bytes,
-            s,
-        )?;
-        self.rt.record_event(self.done_ev, s)?;
-        self.rt.synchronize_event(self.done_ev)?;
+        self.rt
+            .copy_dtoh_pinned_async(&mut self.io_host, 0, out_f32, out_bytes, s)?;
+        self.done_ev.record(s)?;
+        self.done_ev.synchronize()?;
 
-        let mut out = vec![0.0f32; out_elems];
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                self.io_host.as_ptr() as *const f32,
-                out.as_mut_ptr(),
-                out_elems,
-            );
-        }
-        Ok(out)
+        Ok(self.io_host.as_f32_slice()[..out_elems].to_vec())
     }
 }
 
-impl Drop for Qwen4VisionEncoder<'_> {
+impl Drop for Qwen4VisionEncoder {
     fn drop(&mut self) {
         let _ = self.rt.blocking_sync_compute();
         let _ = self.rt.blocking_sync_copy();
-        for ev in self.ready_evs {
-            let _ = self.rt.destroy_event(ev);
-        }
-        for ev in self.freed_evs {
-            let _ = self.rt.destroy_event(ev);
-        }
-        let _ = self.rt.destroy_event(self.done_ev);
     }
 }
 
 pub fn encode_qwen4_image_cached_arc_with_hash(
-    encoder: &mut Qwen4VisionEncoder<'_>,
+    encoder: &mut Qwen4VisionEncoder,
     cache: &mut VisionMediaCache,
-    gemm: &NvrtcGemmBackend<'_>,
+    gemm: &NvrtcGemmBackend,
     image_bytes: &[u8],
     hash: [u8; 32],
     borrowed_arena: Option<(CuDevicePtr, usize)>,
@@ -2340,10 +2231,41 @@ pub fn encode_qwen4_image_cached_arc_with_hash(
     Ok(entry)
 }
 
-pub fn encode_qwen4_image_cached_arc(
-    encoder: &mut Qwen4VisionEncoder<'_>,
+pub fn encode_qwen4_image_cached_arc_with_broker(
+    encoder: &mut Qwen4VisionEncoder,
     cache: &mut VisionMediaCache,
-    gemm: &NvrtcGemmBackend<'_>,
+    broker: &VramBroker,
+    gemm: &NvrtcGemmBackend,
+    image_bytes: &[u8],
+    hash: [u8; 32],
+) -> Result<Arc<CachedVisionEmbedding>, ModelError> {
+    if let Some(hit) = cache.get(&hash) {
+        return Ok(hit);
+    }
+    let cfg = encoder.config();
+    let img = decode_image_bytes(image_bytes)?;
+    let plan = plan_image(
+        img.width,
+        img.height,
+        cfg.image_size,
+        cfg.patch_size,
+        cfg.merge_size,
+    )?;
+    let rows_f32 = encoder.encode_decoded_with_broker(broker, gemm, &img, plan)?;
+    let entry = Arc::new(CachedVisionEmbedding {
+        hash,
+        plan,
+        hidden_size: cfg.target_hidden,
+        rows_f32,
+    });
+    cache.insert(Arc::clone(&entry));
+    Ok(entry)
+}
+
+pub fn encode_qwen4_image_cached_arc(
+    encoder: &mut Qwen4VisionEncoder,
+    cache: &mut VisionMediaCache,
+    gemm: &NvrtcGemmBackend,
     image_bytes: &[u8],
     borrowed_arena: Option<(CuDevicePtr, usize)>,
 ) -> Result<Arc<CachedVisionEmbedding>, ModelError> {
@@ -2352,9 +2274,9 @@ pub fn encode_qwen4_image_cached_arc(
 }
 
 pub fn encode_qwen4_image_cached(
-    encoder: &mut Qwen4VisionEncoder<'_>,
+    encoder: &mut Qwen4VisionEncoder,
     cache: &mut VisionMediaCache,
-    gemm: &NvrtcGemmBackend<'_>,
+    gemm: &NvrtcGemmBackend,
     image_bytes: &[u8],
     borrowed_arena: Option<(CuDevicePtr, usize)>,
 ) -> Result<(ImagePlan, Vec<f32>), ModelError> {
@@ -3057,6 +2979,27 @@ mod tests {
                 "case {ci} hd={} cos={cos:.6} max_abs={max_abs:.6}",
                 cfg.hd
             );
+            if ci == 0 {
+                let broker = VramBroker::new(
+                    &rt,
+                    caldera_cuda::VramBrokerConfig {
+                        budget_bytes: Some(64 << 20),
+                        headroom_bytes: 0,
+                        slab_bytes: 2 << 20,
+                        enforce_live_headroom: false,
+                    },
+                )
+                .unwrap();
+                let gpu_b = enc
+                    .encode_decoded_with_broker(&broker, &gemm, &img, plan)
+                    .unwrap();
+                let snap = broker.snapshot();
+                assert_eq!(snap.transient_slabs, 0);
+                assert_eq!(snap.total_leased_slabs(), 0);
+                assert!(cosine_sim(&gpu_b, &gpu) > 0.999999);
+                let _ = broker.release_all_free_slabs().unwrap();
+                assert_eq!(broker.snapshot().total_physical_slabs, 0);
+            }
         }
     }
 

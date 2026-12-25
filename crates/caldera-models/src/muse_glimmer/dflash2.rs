@@ -1,7 +1,5 @@
 use crate::ModelError;
-use crate::muse_glimmer::loader::{
-    DFlashDraftGraphKey, GlimmerHostIoPage, MuseGlimmerModel, PendingDraftTree,
-};
+use crate::muse_glimmer::loader::{DFlashDraftGraphKey, MuseGlimmerModel, PendingDraftTree};
 use crate::muse_glimmer::tree_kernels::{
     GLIMMER_TREE_MAX_NODES, GlDraftTreeOutHost, WgemmMatrixSpec,
 };
@@ -13,7 +11,6 @@ use caldera_cuda::{
     DFlash2QkPrepParams, GemmExOp, NvFp4DecodeGemvParams, NvFp4Epilogue, NvFp4PrefillGemmParams,
 };
 use caldera_hal::DType;
-use std::ffi::c_void;
 use std::time::Instant;
 
 pub(crate) fn build_single_root_tree(base_pos: usize, anchor_token: u32) -> PendingDraftTree {
@@ -33,6 +30,78 @@ pub(crate) fn build_single_root_tree(base_pos: usize, anchor_token: u32) -> Pend
         depth,
         anc_off,
     }
+}
+
+pub(crate) fn build_pending_tree_from_explicit(
+    base_pos: usize,
+    tree_tokens: &[u32],
+    tree_parents: &[i32],
+    tree_depths: &[u32],
+    pad_nodes: usize,
+) -> Result<PendingDraftTree, ModelError> {
+    let n = tree_tokens.len().min(GLIMMER_MAX_VERIFY_ROWS);
+    if n == 0 || tree_parents.len() < n || tree_depths.len() < n {
+        return Err(ModelError::InvalidConfig(
+            "invalid explicit draft tree lengths".to_string(),
+        ));
+    }
+    let mut tokens = [0u32; GLIMMER_MAX_VERIFY_ROWS];
+    let mut parent = [-1i32; GLIMMER_MAX_VERIFY_ROWS];
+    let mut depth = [0u32; GLIMMER_MAX_VERIFY_ROWS];
+    let mut anc_off = [0u8; GLIMMER_MAX_VERIFY_ROWS * 16];
+    tokens[..n].copy_from_slice(&tree_tokens[..n]);
+    parent[..n].copy_from_slice(&tree_parents[..n]);
+    depth[..n].copy_from_slice(&tree_depths[..n]);
+
+    let mut prim_len = 0usize;
+    while prim_len + 1 < n
+        && parent[prim_len + 1] == (prim_len as i32)
+        && depth[prim_len + 1] == (prim_len + 1) as u32
+    {
+        prim_len += 1;
+    }
+
+    for t in 0..n {
+        let mut cur = t as i32;
+        let mut steps = 0usize;
+        while cur >= 0 {
+            let cu = cur as usize;
+            if cu >= n || steps > n {
+                return Err(ModelError::InvalidConfig(
+                    "cyclic or out-of-range explicit draft tree parent".to_string(),
+                ));
+            }
+            let d = depth[cu] as usize;
+            if d < 16 {
+                anc_off[t * 16 + d] = cu as u8;
+            }
+            cur = parent[cu];
+            steps += 1;
+        }
+    }
+
+    let valid_nodes = n;
+    let mut n_nodes = n;
+    let target_pad = pad_nodes.clamp(valid_nodes, GLIMMER_MAX_VERIFY_ROWS);
+    let anchor_token = tokens[0];
+    while n_nodes < target_pad {
+        tokens[n_nodes] = anchor_token;
+        parent[n_nodes] = -1;
+        depth[n_nodes] = 0;
+        anc_off[n_nodes * 16] = n_nodes as u8;
+        n_nodes += 1;
+    }
+
+    Ok(PendingDraftTree {
+        base_pos,
+        n_nodes,
+        valid_nodes,
+        prim_len,
+        tokens,
+        parent,
+        depth,
+        anc_off,
+    })
 }
 
 pub(crate) fn find_suffix_graft_tokens(
@@ -271,7 +340,7 @@ pub(crate) fn build_pending_draft_tree(
     }
 }
 
-impl<'a> MuseGlimmerModel<'a> {
+impl MuseGlimmerModel {
     pub(crate) fn commit_dflash_context_rows(
         &mut self,
         slot: usize,
@@ -515,7 +584,6 @@ impl<'a> MuseGlimmerModel<'a> {
             )?;
             if b_len <= 16 && e.is_multiple_of(64) {
                 self.gl_kernels.tree.launch_bf16_small_nt(
-                    self.rt,
                     stream,
                     self.scratch.df_xn_bf16,
                     layer.conv_a,
@@ -694,7 +762,7 @@ impl<'a> MuseGlimmerModel<'a> {
             )?;
 
             self.gl_kernels.nvfp4_decode_gemv(
-                self.kernels,
+                &self.kernels,
                 stream,
                 NvFp4DecodeGemvParams {
                     x: self.scratch.df_battn,
@@ -754,7 +822,6 @@ impl<'a> MuseGlimmerModel<'a> {
             )?;
             if b_len <= 16 && e.is_multiple_of(64) {
                 self.gl_kernels.tree.launch_bf16_small_nt(
-                    self.rt,
                     stream,
                     self.scratch.df_xn_bf16,
                     layer.conv_f,
@@ -818,7 +885,7 @@ impl<'a> MuseGlimmerModel<'a> {
             )?;
 
             self.gl_kernels.nvfp4_decode_gemv(
-                self.kernels,
+                &self.kernels,
                 stream,
                 NvFp4DecodeGemvParams {
                     x: self.scratch.df_bh,
@@ -842,7 +909,7 @@ impl<'a> MuseGlimmerModel<'a> {
                 },
             )?;
             self.gl_kernels.nvfp4_decode_gemv(
-                self.kernels,
+                &self.kernels,
                 stream,
                 NvFp4DecodeGemvParams {
                     x: self.scratch.df_ffn_act,
@@ -909,7 +976,7 @@ impl<'a> MuseGlimmerModel<'a> {
         )?;
 
         self.gl_kernels.nvfp4_decode_gemv(
-            self.kernels,
+            &self.kernels,
             stream,
             NvFp4DecodeGemvParams {
                 x: self.scratch.df_draft_norm_bf16,
@@ -931,7 +998,6 @@ impl<'a> MuseGlimmerModel<'a> {
 
         if eff_depth <= 16 && e.is_multiple_of(64) {
             self.gl_kernels.tree.launch_bf16_small_nt(
-                self.rt,
                 stream,
                 self.scratch.df_draft_norm_bf16,
                 df.sel_h,
@@ -1005,7 +1071,6 @@ impl<'a> MuseGlimmerModel<'a> {
         )?;
 
         self.gl_kernels.tree.launch_dflash_candidate_tree(
-            self.rt,
             stream,
             self.scratch.df_top_ids,
             self.scratch.df_top_lps,
@@ -1034,33 +1099,10 @@ impl<'a> MuseGlimmerModel<'a> {
     ) -> Result<(Vec<(u32, f32)>, PendingDraftTree), ModelError> {
         let st = self.rt.compute_stream;
         let min_pos = self.seqs[slot].df_min_pos.min(pos0) as u32;
-        {
-            let io = self.scratch.io_page_mut();
-            io.df_anchors[0] = anchor_token;
-            io.df_pos0[0] = pos0 as u32;
-            io.df_min_pos[0] = min_pos;
-        }
-        unsafe {
-            let io_ptr: *const GlimmerHostIoPage = self.scratch.io_page();
-            self.rt.copy_htod_async_raw(
-                self.scratch.df_anchors_dev,
-                (&(*io_ptr).df_anchors[0]) as *const u32 as *const c_void,
-                4,
-                st,
-            )?;
-            self.rt.copy_htod_async_raw(
-                self.scratch.df_pos0_dev,
-                (&(*io_ptr).df_pos0[0]) as *const u32 as *const c_void,
-                4,
-                st,
-            )?;
-            self.rt.copy_htod_async_raw(
-                self.scratch.df_min_pos_dev,
-                (&(*io_ptr).df_min_pos[0]) as *const u32 as *const c_void,
-                4,
-                st,
-            )?;
-        }
+        self.scratch.df_anchors_mut()[0] = anchor_token;
+        self.scratch.df_pos0_mut()[0] = pos0 as u32;
+        self.scratch.df_min_pos_mut()[0] = min_pos;
+        self.scratch.copy_df_inputs_htod(&self.rt, st)?;
 
         let graph_depth = self
             .dflash
@@ -1075,34 +1117,14 @@ impl<'a> MuseGlimmerModel<'a> {
         };
         if !self.dflash_graphs.contains_key(&key) {
             let graph =
-                CapturedGraph::capture(self.rt, st, CU_STREAM_CAPTURE_MODE_RELAXED, |cap_st| {
+                CapturedGraph::capture(&self.rt, st, CU_STREAM_CAPTURE_MODE_RELAXED, |cap_st| {
                     self.record_dflash2_single_slot(cap_st, slot, graph_depth)
                 })?;
             self.dflash_graphs.insert(key, graph);
         }
         self.dflash_graphs.get(&key).unwrap().launch(st)?;
 
-        unsafe {
-            let io_mut: *mut GlimmerHostIoPage = self.scratch.io_page_mut();
-            self.rt.copy_dtoh_async_raw(
-                (&mut (*io_mut).df_draft_ids[0]) as *mut u32 as *mut c_void,
-                self.scratch.df_out_ids,
-                eff_depth * 4,
-                st,
-            )?;
-            self.rt.copy_dtoh_async_raw(
-                (&mut (*io_mut).df_draft_confs[0]) as *mut f32 as *mut c_void,
-                self.scratch.df_out_confs,
-                eff_depth * 4,
-                st,
-            )?;
-            self.rt.copy_dtoh_async_raw(
-                (&mut (*io_mut).df_tree_out) as *mut GlDraftTreeOutHost as *mut c_void,
-                self.scratch.d_df_tree_out,
-                std::mem::size_of::<GlDraftTreeOutHost>(),
-                st,
-            )?;
-        }
+        self.scratch.copy_df_outputs_dtoh(&self.rt, eff_depth, st)?;
         self.rt.blocking_sync_compute()?;
 
         let desired_nodes = 16usize;
@@ -1131,18 +1153,20 @@ impl<'a> MuseGlimmerModel<'a> {
             Vec::new()
         };
         let (out, tree) = {
-            let io = self.scratch.io_page();
+            let draft_ids = self.scratch.df_draft_ids_slice();
+            let draft_confs = self.scratch.df_draft_confs_slice();
+            let raw_tree = self.scratch.read_df_tree_out();
             let mut pairs = Vec::with_capacity(eff_depth);
             let mut walk_ids = Vec::with_capacity(eff_depth);
             for i in 0..eff_depth {
-                walk_ids.push(io.df_draft_ids[i]);
-                pairs.push((io.df_draft_ids[i], io.df_draft_confs[i]));
+                walk_ids.push(draft_ids[i]);
+                pairs.push((draft_ids[i], draft_confs[i]));
             }
             let tree = build_pending_draft_tree(
                 pos0,
                 anchor_token,
                 &walk_ids,
-                &io.df_tree_out,
+                &raw_tree,
                 max_nodes,
                 pad_nodes,
                 &suffix_cont,
@@ -1158,6 +1182,7 @@ impl<'a> MuseGlimmerModel<'a> {
         anchor_token: u32,
         depth: usize,
     ) -> Result<Vec<(u32, f32)>, ModelError> {
+        self.ensure_not_demoted()?;
         if slot >= GLIMMER_MAX_BATCH {
             return Err(ModelError::InvalidConfig(format!("invalid slot {slot}")));
         }
@@ -1231,6 +1256,7 @@ impl<'a> MuseGlimmerModel<'a> {
         pos0: usize,
         dacc_host: &[f32],
     ) -> Result<(), ModelError> {
+        self.ensure_not_demoted()?;
         let e = self.cfg.hidden_size;
         if slot >= GLIMMER_MAX_BATCH || dacc_host.is_empty() || !dacc_host.len().is_multiple_of(e) {
             return Err(ModelError::InvalidConfig(
@@ -1246,27 +1272,15 @@ impl<'a> MuseGlimmerModel<'a> {
         while c0 < total_rows {
             let rows = (total_rows - c0).min(crate::muse_glimmer::GLIMMER_PREFILL_CHUNK);
             let slice = &dacc_host[c0 * e..(c0 + rows) * e];
-            self.rt.copy_htod_async_raw(
-                self.scratch.d_dacc,
-                slice.as_ptr() as *const c_void,
-                slice.len() * 4,
-                st,
-            )?;
+            self.rt
+                .copy_htod_slice_async(self.scratch.d_dacc, slice, st)?;
             {
-                let io = self.scratch.io_page_mut();
-                for r in 0..rows {
-                    io.positions[r] = (pos0 + c0 + r) as u32;
+                let pos_mut = self.scratch.positions_mut();
+                for (r, p) in pos_mut.iter_mut().enumerate().take(rows) {
+                    *p = (pos0 + c0 + r) as u32;
                 }
             }
-            unsafe {
-                let io_ptr: *const GlimmerHostIoPage = self.scratch.io_page();
-                self.rt.copy_htod_async_raw(
-                    self.scratch.d_positions,
-                    (&(*io_ptr).positions[0]) as *const u32 as *const c_void,
-                    rows * 4,
-                    st,
-                )?;
-            }
+            self.scratch.copy_positions_htod(&self.rt, 0, rows, st)?;
             self.commit_dflash_context_rows(
                 slot,
                 self.scratch.d_dacc,
@@ -1282,6 +1296,7 @@ impl<'a> MuseGlimmerModel<'a> {
     }
 
     pub fn copy_last_dflash_raw_logits(&self, rows: usize) -> Result<Vec<f32>, ModelError> {
+        self.ensure_not_demoted()?;
         let max_rows = self
             .dflash
             .as_ref()
@@ -1295,10 +1310,9 @@ impl<'a> MuseGlimmerModel<'a> {
         }
         self.rt.bind_current_thread()?;
         let mut raw_padded = vec![0.0f32; eff_rows * v_rows];
-        self.rt.copy_dtoh_async_raw(
-            raw_padded.as_mut_ptr() as *mut c_void,
+        self.rt.copy_dtoh_slice_async(
+            &mut raw_padded,
             self.scratch.d_hraw,
-            raw_padded.len() * 4,
             self.rt.compute_stream,
         )?;
         self.rt.blocking_sync_compute()?;

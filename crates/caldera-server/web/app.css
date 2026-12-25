@@ -409,6 +409,28 @@ body {
   border: 1px solid var(--border);
 }
 
+.res-badge.Loading {
+  background: rgba(56, 189, 248, 0.16);
+  color: var(--cyan);
+  border: 1px solid rgba(56, 189, 248, 0.4);
+}
+
+.res-badge.Demoting {
+  background: rgba(167, 139, 250, 0.16);
+  color: var(--violet);
+  border: 1px solid rgba(167, 139, 250, 0.4);
+}
+
+.res-badge.Promoting {
+  background: rgba(56, 189, 248, 0.2);
+  color: var(--cyan);
+  border: 1px solid rgba(52, 211, 153, 0.45);
+}
+
+.model-card.is-warm {
+  border-color: rgba(251, 191, 36, 0.45);
+}
+
 .model-metrics {
   display: flex;
   gap: 10px;
@@ -583,6 +605,41 @@ body {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.hw-block-wide {
+  grid-column: 1 / -1;
+}
+
+.hw-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+  gap: 8px;
+}
+
+.hw-kv {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hw-kv-label {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.hw-kv-val {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
 }
 
 .hw-head {
@@ -772,6 +829,11 @@ body {
 .btn-danger-ghost {
   color: var(--rose);
   border-color: rgba(251, 113, 133, 0.35);
+}
+
+.btn-warn-ghost {
+  color: var(--amber);
+  border-color: rgba(251, 191, 36, 0.35);
 }
 
 .monitor-toolbar {

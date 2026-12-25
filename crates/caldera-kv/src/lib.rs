@@ -1,5 +1,9 @@
+#![forbid(unsafe_code)]
+
 mod allocator;
 mod cache_bank;
+pub mod checkpoint_pool;
+pub mod schema;
 
 use caldera_cuda::CudaError;
 use serde::{Deserialize, Serialize};
@@ -7,17 +11,26 @@ use std::collections::HashMap;
 use thiserror::Error;
 
 pub use allocator::{
-    GdpCheckpointMeta, GdpCheckpointPool, KvPageLayout, MAX_KV_PAGE_BYTES, MIN_KV_PAGE_BYTES,
-    MISTRAL5_GDP_CHECKPOINT_BYTES, MISTRAL5_SDSA_IDX_REGION_BYTES, MISTRAL5_SDSA_IDX_ROW_BYTES,
-    MISTRAL5_SDSA_KV_REGION_BYTES, MISTRAL5_SDSA_KV_ROW_BYTES, MISTRAL5_SDSA_MAIN_LAYERS,
-    MISTRAL5_SDSA_PAGE_BYTES, MISTRAL5_SDSA_TAIL_PAD_BYTES, MISTRAL5_SDSA_TOKENS_PER_PAGE,
-    PagedKvAllocator, ParkedGdpCheckpointMeta, ParkedKvBlockMeta,
+    GdpCheckpointMeta, GdpCheckpointPool, KvPageLayout, KvPageLease, MAX_KV_PAGE_BYTES,
+    MIN_KV_PAGE_BYTES, MISTRAL5_GDP_CHECKPOINT_BYTES, MISTRAL5_SDSA_IDX_REGION_BYTES,
+    MISTRAL5_SDSA_IDX_ROW_BYTES, MISTRAL5_SDSA_KV_REGION_BYTES, MISTRAL5_SDSA_KV_ROW_BYTES,
+    MISTRAL5_SDSA_MAIN_LAYERS, MISTRAL5_SDSA_PAGE_BYTES, MISTRAL5_SDSA_TAIL_PAD_BYTES,
+    MISTRAL5_SDSA_TOKENS_PER_PAGE, PagedKvAllocator, ParkedGdpCheckpointMeta, ParkedKvBlockMeta,
+    assert_arena_invariants,
 };
 pub use cache_bank::{
     AsyncPromotionOp, CachePhase, ExpertCacheBank, ExpertCacheTelemetry, K_ADMIT_USES,
     K_CLAIMS_PER_ROW, K_LAYER_SLOT_WEIGHTS, K_VICTIM_HALF_LIFE, LayerPromotionOp,
     MISTRAL5_EXPERT_BLOB_BYTES, MISTRAL5_EXPERT_LAYERS, MISTRAL5_EXPERTS_PER_LAYER, SeededSlot,
     allocate_weighted_slots,
+};
+pub use checkpoint_pool::{
+    DEFAULT_CHECKPOINT_ALIGN_BYTES, ParkedStateCheckpointMeta, StateCheckpointHandle,
+    StateCheckpointMeta, StateCheckpointPool,
+};
+pub use schema::{
+    KvSlotKind, KvSlotSchema, RunningStateRegion, RunningStateSchema, combined_v3_schema_hash,
+    schema_hex8, v3_ckpt_rel_path, v3_page_rel_path,
 };
 
 #[derive(Debug, Error)]
@@ -29,20 +42,34 @@ pub enum KvError {
     },
     #[error("invalid checkpoint slot size {0}")]
     InvalidSlotSize(usize),
+    #[error("invalid schema: {0}")]
+    InvalidSchema(String),
     #[error("arena base or superblock size does not match allocator")]
     ArenaMismatch,
+    #[error(
+        "arena invariant violated: expert_hi={expert_hi}, kv_lo={kv_lo}, total_blocks={total_blocks}"
+    )]
+    ArenaInvariantViolation {
+        expert_hi: usize,
+        kv_lo: usize,
+        total_blocks: usize,
+    },
     #[error("cuda arena error: {0}")]
     Cuda(#[from] CudaError),
     #[error("invalid kv page handle {0}")]
     InvalidPageHandle(u32),
     #[error("kv page handle {0} already freed")]
     DoubleFreePage(u32),
+    #[error("kv page handle {0} refcount overflow")]
+    RefcountOverflow(u32),
     #[error("out of gdp checkpoint slots")]
     OutOfCheckpoints,
     #[error("invalid gdp checkpoint handle {0}")]
     InvalidCheckpointHandle(u32),
     #[error("gdp checkpoint handle {0} already freed")]
     DoubleFreeCheckpoint(u32),
+    #[error("checkpoint slot {0} is pinned")]
+    PinnedCheckpoint(u32),
     #[error("prefix dag node not found")]
     MissingPrefixNode,
     #[error("layer {layer} out of range for bank with {num_layers} layers")]
@@ -181,7 +208,10 @@ impl PrefixDag {
     pub fn insert(&mut self, node: PrefixNode) {
         self.nodes
             .entry(node.hash)
-            .and_modify(|n| n.refcount += 1)
+            .and_modify(|n| {
+                assert!(n.refcount < u32::MAX, "prefix node refcount overflow");
+                n.refcount += 1;
+            })
             .or_insert(node);
     }
 
@@ -342,6 +372,7 @@ impl PrefixDag {
         let mut cur = tip;
         while cur != BlockHash::ROOT {
             if let Some(node) = self.nodes.get_mut(&cur) {
+                assert!(node.refcount < u32::MAX, "prefix node refcount overflow");
                 node.refcount += 1;
                 chain.push(cur);
                 cur = node.parent;
@@ -358,7 +389,8 @@ impl PrefixDag {
         let mut cur = tip;
         while cur != BlockHash::ROOT {
             let (parent, remove) = if let Some(node) = self.nodes.get_mut(&cur) {
-                node.refcount = node.refcount.saturating_sub(1);
+                assert!(node.refcount > 0, "prefix node refcount underflow");
+                node.refcount -= 1;
                 (node.parent, node.refcount == 0)
             } else {
                 break;
@@ -382,7 +414,8 @@ impl PrefixDag {
         let mut cur = tip;
         while cur != BlockHash::ROOT {
             let (parent, remove) = if let Some(node) = self.nodes.get_mut(&cur) {
-                node.refcount = node.refcount.saturating_sub(1);
+                assert!(node.refcount > 0, "prefix node refcount underflow");
+                node.refcount -= 1;
                 (node.parent, node.refcount == 0)
             } else {
                 break;
@@ -1807,6 +1840,136 @@ mod tests {
                 }
                 prop_assert_eq!(kv.allocated_pages(), 0);
                 prop_assert_eq!(gdp.allocated_slots(), 0);
+                prop_assert_eq!(arena.kv_lo, arena.total_blocks);
+            }
+        }
+    }
+
+    #[test]
+    fn kv_page_lease_raii_clone_release_and_arena_invariant_checks() {
+        use std::sync::{Arc, Mutex};
+
+        let sb = 4 << 20;
+        let mut arena = TwoSidedSuperblockArena::new(0x3000_0000, 4 * sb, sb);
+        let alloc = Arc::new(Mutex::new(
+            PagedKvAllocator::for_mistral5_sdsa(&arena).unwrap(),
+        ));
+
+        let lease1 = KvPageLease::alloc(&alloc, &mut arena).unwrap();
+        let h = lease1.handle();
+        assert_eq!(lease1.refcount(), 1);
+        assert_ne!(lease1.device_ptr().unwrap(), 0);
+
+        let lease2 = lease1.try_clone().unwrap();
+        assert_eq!(lease2.handle(), h);
+        assert_eq!(lease1.refcount(), 2);
+
+        drop(lease1);
+        assert_eq!(lease2.refcount(), 1);
+        lease2.release().unwrap();
+        assert_eq!(alloc.lock().unwrap().allocated_pages(), 0);
+        assert!(matches!(
+            alloc.lock().unwrap().free_page(h),
+            Err(KvError::DoubleFreePage(_))
+        ));
+        assert_eq!(
+            alloc.lock().unwrap().reclaim_empty_superblocks(&mut arena),
+            1
+        );
+        assert_eq!(arena.kv_lo, arena.total_blocks);
+
+        let batch = KvPageLease::alloc_batch(&alloc, &mut arena, 4).unwrap();
+        assert_eq!(alloc.lock().unwrap().allocated_pages(), 4);
+        assert!(KvPageLease::alloc_batch(&alloc, &mut arena, 1000).is_err());
+        assert_eq!(alloc.lock().unwrap().allocated_pages(), 4);
+        drop(batch);
+        assert_eq!(alloc.lock().unwrap().allocated_pages(), 0);
+        assert_eq!(
+            alloc.lock().unwrap().reclaim_empty_superblocks(&mut arena),
+            1
+        );
+
+        let mut broken = TwoSidedSuperblockArena::new(0x3000_0000, 4 * sb, sb);
+        broken.expert_hi = 3;
+        broken.kv_lo = 2;
+        assert!(matches!(
+            KvPageLease::alloc(&alloc, &mut broken),
+            Err(KvError::ArenaInvariantViolation { .. })
+        ));
+    }
+
+    mod lease_proptests {
+        use super::*;
+        use proptest::prelude::*;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Debug, Clone)]
+        enum LeaseOp {
+            Alloc,
+            Clone(usize),
+            DropLease(usize),
+            ReleaseLease(usize),
+            Reclaim,
+        }
+
+        fn lease_op_strategy() -> impl Strategy<Value = LeaseOp> {
+            prop_oneof![
+                Just(LeaseOp::Alloc),
+                (0usize..32).prop_map(LeaseOp::Clone),
+                (0usize..32).prop_map(LeaseOp::DropLease),
+                (0usize..32).prop_map(LeaseOp::ReleaseLease),
+                Just(LeaseOp::Reclaim),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+            #[test]
+            fn prop_kv_page_lease_raii_preserves_refcounts_and_arena(
+                ops in proptest::collection::vec(lease_op_strategy(), 200)
+            ) {
+                let sb = 1usize << 20;
+                let mut arena = TwoSidedSuperblockArena::new(0x6000_0000, 6 * sb, sb);
+                let alloc = Arc::new(Mutex::new(
+                    PagedKvAllocator::new(arena.base_ptr, arena.superblock_bytes, 256 << 10)
+                        .unwrap(),
+                ));
+                let mut leases: Vec<KvPageLease> = Vec::new();
+                for op in ops {
+                    match op {
+                        LeaseOp::Alloc => {
+                            if let Ok(l) = KvPageLease::alloc(&alloc, &mut arena) {
+                                leases.push(l);
+                            }
+                        }
+                        LeaseOp::Clone(idx) => {
+                            if !leases.is_empty() {
+                                let cloned = leases[idx % leases.len()].try_clone().unwrap();
+                                leases.push(cloned);
+                            }
+                        }
+                        LeaseOp::DropLease(idx) => {
+                            if !leases.is_empty() {
+                                let l = leases.swap_remove(idx % leases.len());
+                                drop(l);
+                            }
+                        }
+                        LeaseOp::ReleaseLease(idx) => {
+                            if !leases.is_empty() {
+                                let l = leases.swap_remove(idx % leases.len());
+                                l.release().unwrap();
+                            }
+                        }
+                        LeaseOp::Reclaim => {
+                            let _ = alloc.lock().unwrap().reclaim_empty_superblocks(&mut arena);
+                        }
+                    }
+                    prop_assert!(arena.expert_hi <= arena.kv_lo);
+                    prop_assert!(arena.kv_lo <= arena.total_blocks);
+                }
+                drop(leases);
+                prop_assert_eq!(alloc.lock().unwrap().allocated_pages(), 0);
+                let _ = alloc.lock().unwrap().reclaim_empty_superblocks(&mut arena);
                 prop_assert_eq!(arena.kv_lo, arena.total_blocks);
             }
         }

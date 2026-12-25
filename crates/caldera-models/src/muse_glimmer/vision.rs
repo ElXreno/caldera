@@ -1,20 +1,22 @@
 use crate::ModelError;
+use crate::backend::{EncodedMedia, VramShrinkable};
 use crate::common::vision::{
-    CachedVisionEmbedding, DecodedImage, ImagePlan, VisionMediaCache, decode_image_bytes,
+    CachedVisionEmbedding, DecodedImage, ImagePlan, VisionEmbeddingCache, VisionMediaCache,
+    decode_image_bytes,
 };
-use crate::common::{TENSOR_ALIGN, align_up, check_cu};
+use crate::common::{TENSOR_ALIGN, align_up};
 use crate::muse_glimmer::MuseGlimmerVisionConfig;
 use crate::muse_glimmer::loader::MuseGlimmerModel;
 use caldera_cpu::bf16_to_f32;
 use caldera_cuda::{
-    CuDevicePtr, CuEvent, CudaRuntime, GemmExOp, HostMmapBuffer, MxFp8DensePlanesParams,
-    PinnedHostMmap, mxfp8_planes_bytes, mxfp8_planes_scale_offset, nvfp4_planes_bytes,
+    CuDevicePtr, CudaError, CudaRuntime, GemmExOp, GpuBuffer, HostMmapBuffer, KernelArg,
+    MxFp8DensePlanesParams, OwnedCuEvent, PinnedHostMmap, TransientVramLease, VramBroker,
+    mxfp8_planes_bytes, mxfp8_planes_scale_offset, nvfp4_planes_bytes,
 };
 use caldera_formats::BasaltFile;
 use caldera_hal::DType;
 use caldera_io::{DIRECT_IO_ALIGN, DirectFile, DirectUringReader};
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
@@ -366,10 +368,9 @@ fn read_direct_tensor_vision(
         let pad = (cur_off - aligned) as usize;
         let take = (len - done).min(cap);
         let raw_need = ((cur_off + take as u64).min(flen) - aligned) as usize;
-        let got = unsafe {
-            ring.read_fd_direct_into_raw(df, aligned, stage.as_mut_ptr(), stage.len(), raw_need)
-        }
-        .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+        let got = ring
+            .read_into_mmap(df, aligned, stage, 0, raw_need)
+            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
         if pad + take > got {
             return Err(ModelError::InvalidConfig(format!(
                 "short direct read on {name}"
@@ -392,6 +393,19 @@ fn widen_bf16_bytes_to_f32_bytes(raw: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; raw.len() * 2];
     widen_bf16_bytes_to_f32_into(raw, &mut out);
     out
+}
+
+fn copy_u32_slice_into_mmap(dst: &mut PinnedHostMmap, byte_off: usize, vals: &[u32]) {
+    let word_off = byte_off / 4;
+    dst.as_u32_mut()[word_off..word_off + vals.len()].copy_from_slice(vals);
+}
+
+fn copy_i32_slice_into_mmap(dst: &mut PinnedHostMmap, byte_off: usize, vals: &[i32]) {
+    let word_off = byte_off / 4;
+    let out = &mut dst.as_u32_mut()[word_off..word_off + vals.len()];
+    for (o, &v) in out.iter_mut().zip(vals.iter()) {
+        *o = v as u32;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -566,19 +580,19 @@ struct GlimmerVisionWorkspace {
     total_bytes: usize,
 }
 
-pub(crate) struct MuseGlimmerVisionState<'a> {
-    rt: &'a CudaRuntime,
+pub(crate) struct MuseGlimmerVisionState {
+    rt: Arc<CudaRuntime>,
     gs: GlimmerVisionGlobalLayout,
     ls: GlimmerVisionLayerLayout,
     up_scales: Vec<f32>,
-    weights_host: PinnedHostMmap<'a>,
-    io_host: PinnedHostMmap<'a>,
-    ready_evs: [CuEvent; 2],
-    freed_evs: [CuEvent; 2],
-    small_ready_ev: CuEvent,
-    proj_ready_ev: CuEvent,
-    start_ev: CuEvent,
-    done_ev: CuEvent,
+    weights_host: PinnedHostMmap,
+    io_host: PinnedHostMmap,
+    ready_evs: [OwnedCuEvent; 2],
+    freed_evs: [OwnedCuEvent; 2],
+    small_ready_ev: OwnedCuEvent,
+    proj_ready_ev: OwnedCuEvent,
+    start_ev: OwnedCuEvent,
+    done_ev: OwnedCuEvent,
 }
 
 enum VisionJobKind {
@@ -607,9 +621,13 @@ struct VisionDiskJob {
     kind: VisionJobKind,
 }
 
-impl<'a> MuseGlimmerVisionState<'a> {
+impl MuseGlimmerVisionState {
+    pub(crate) fn host_bytes(&self) -> usize {
+        self.weights_host.len() + self.io_host.len()
+    }
+
     fn load(
-        rt: &'a CudaRuntime,
+        rt: &Arc<CudaRuntime>,
         basalt: &BasaltFile,
         vcfg: &MuseGlimmerVisionConfig,
         text_hidden: usize,
@@ -819,7 +837,8 @@ impl<'a> MuseGlimmerVisionState<'a> {
 
         jobs.sort_by_key(|j| (j.part, j.file_offset));
 
-        let mut host_buf = HostMmapBuffer::alloc(gs.total_host_bytes, 0)?;
+        let mut host_buf = HostMmapBuffer::alloc(gs.total_host_bytes, 0)
+            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
         for j in 0..24 {
             let freq = 1.0f32 / (vcfg.rope_theta as f32).powf((2 * j) as f32 / 48.0f32);
             let off = gs.g_inv_freq + j * 4;
@@ -840,7 +859,8 @@ impl<'a> MuseGlimmerVisionState<'a> {
         }
 
         let win_cap = 32 << 20;
-        let mut stage = HostMmapBuffer::alloc(win_cap + 2 * DIRECT_IO_ALIGN, 0)?;
+        let mut stage = HostMmapBuffer::alloc(win_cap + 2 * DIRECT_IO_ALIGN, 0)
+            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
         let mut idx = 0usize;
         while idx < jobs.len() {
             let p = jobs[idx].part;
@@ -866,16 +886,9 @@ impl<'a> MuseGlimmerVisionState<'a> {
                     let take = (job.byte_len - done).min(win_cap);
                     let raw_need = align_up(pad + take, DIRECT_IO_ALIGN)
                         .min((flen.saturating_sub(aligned)) as usize);
-                    let got = unsafe {
-                        ring.read_fd_direct_into_raw(
-                            df,
-                            aligned,
-                            stage.as_mut_ptr(),
-                            stage.len(),
-                            raw_need,
-                        )
-                    }
-                    .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+                    let got = ring
+                        .read_into_mmap(df, aligned, &mut stage, 0, raw_need)
+                        .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
                     if pad + take > got {
                         return Err(ModelError::InvalidConfig(format!(
                             "short direct read on {}",
@@ -907,10 +920,9 @@ impl<'a> MuseGlimmerVisionState<'a> {
             }
             let read_len = align_up((raw_end - win_off) as usize, DIRECT_IO_ALIGN)
                 .min((flen.saturating_sub(win_off)) as usize);
-            let got = unsafe {
-                ring.read_fd_direct_into_raw(df, win_off, stage.as_mut_ptr(), stage.len(), read_len)
-            }
-            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+            let got = ring
+                .read_into_mmap(df, win_off, &mut stage, 0, read_len)
+                .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
             if got < (raw_end - win_off) as usize {
                 return Err(ModelError::InvalidConfig(
                     "short direct window read loading vision weights".to_string(),
@@ -972,34 +984,25 @@ impl<'a> MuseGlimmerVisionState<'a> {
         let init_io = align_up((max_toks * text_hidden * 4).max(32 << 20), DIRECT_IO_ALIGN);
         let io_host = PinnedHostMmap::alloc_and_register(rt, init_io, 0)?;
 
-        let mut evs: [CuEvent; 8] = [std::ptr::null_mut(); 8];
-        for slot in &mut evs {
-            match rt.create_event_disable_timing() {
-                Ok(ev) => *slot = ev,
-                Err(err) => {
-                    for &prev in &evs {
-                        if !prev.is_null() {
-                            let _ = rt.destroy_event(prev);
-                        }
-                    }
-                    return Err(ModelError::Cuda(err));
-                }
-            }
-        }
-
         Ok(Self {
-            rt,
+            rt: Arc::clone(rt),
             gs,
             ls,
             up_scales,
             weights_host,
             io_host,
-            ready_evs: [evs[0], evs[1]],
-            freed_evs: [evs[2], evs[3]],
-            small_ready_ev: evs[4],
-            proj_ready_ev: evs[5],
-            start_ev: evs[6],
-            done_ev: evs[7],
+            ready_evs: [
+                OwnedCuEvent::new_disable_timing(rt)?,
+                OwnedCuEvent::new_disable_timing(rt)?,
+            ],
+            freed_evs: [
+                OwnedCuEvent::new_disable_timing(rt)?,
+                OwnedCuEvent::new_disable_timing(rt)?,
+            ],
+            small_ready_ev: OwnedCuEvent::new_disable_timing(rt)?,
+            proj_ready_ev: OwnedCuEvent::new_disable_timing(rt)?,
+            start_ev: OwnedCuEvent::new_disable_timing(rt)?,
+            done_ev: OwnedCuEvent::new_disable_timing(rt)?,
         })
     }
 
@@ -1084,36 +1087,102 @@ impl<'a> MuseGlimmerVisionState<'a> {
     }
 }
 
-impl Drop for MuseGlimmerVisionState<'_> {
+impl Drop for MuseGlimmerVisionState {
     fn drop(&mut self) {
         let _ = self.rt.blocking_sync_compute();
         let _ = self.rt.blocking_sync_copy();
-        for ev in self.ready_evs {
-            if !ev.is_null() {
-                let _ = self.rt.destroy_event(ev);
-            }
-        }
-        for ev in self.freed_evs {
-            if !ev.is_null() {
-                let _ = self.rt.destroy_event(ev);
-            }
-        }
-        if !self.small_ready_ev.is_null() {
-            let _ = self.rt.destroy_event(self.small_ready_ev);
-        }
-        if !self.proj_ready_ev.is_null() {
-            let _ = self.rt.destroy_event(self.proj_ready_ev);
-        }
-        if !self.start_ev.is_null() {
-            let _ = self.rt.destroy_event(self.start_ev);
-        }
-        if !self.done_ev.is_null() {
-            let _ = self.rt.destroy_event(self.done_ev);
+    }
+}
+
+struct VisionWorkspaceLease {
+    transient: Option<TransientVramLease>,
+    fallback: Option<GpuBuffer>,
+    reclaim_on_drop: Option<(Arc<VramBroker>, usize)>,
+}
+
+impl VisionWorkspaceLease {
+    fn dev_ptr(&self) -> CuDevicePtr {
+        if let Some(ref t) = self.transient {
+            t.dev_ptr()
+        } else if let Some(ref b) = self.fallback {
+            b.dev_ptr()
+        } else {
+            0
         }
     }
 }
 
-impl<'a> MuseGlimmerModel<'a> {
+impl Drop for VisionWorkspaceLease {
+    fn drop(&mut self) {
+        drop(self.transient.take());
+        drop(self.fallback.take());
+        if let Some((broker, count)) = self.reclaim_on_drop.take() {
+            let _ = broker.reclaim_free_slabs(count);
+        }
+    }
+}
+
+impl MuseGlimmerModel {
+    fn borrow_vision_workspace(
+        &mut self,
+        arena_bytes: usize,
+        broker_override: Option<&VramBroker>,
+    ) -> Result<VisionWorkspaceLease, ModelError> {
+        let explicit_broker = broker_override.is_some();
+        let slab_bytes = broker_override
+            .map(VramBroker::slab_bytes)
+            .unwrap_or_else(|| self.vram_broker.slab_bytes());
+        let n_slabs = arena_bytes.div_ceil(slab_bytes).max(1);
+        let pre_free = broker_override
+            .map(|b| b.snapshot().free_physical_slabs)
+            .unwrap_or_else(|| self.vram_broker.snapshot().free_physical_slabs);
+
+        let first_try = match broker_override {
+            Some(b) => b.borrow_transient(n_slabs),
+            None => self.vram_broker.borrow_transient(n_slabs),
+        };
+        let lease_res = match first_try {
+            Ok(l) => Ok(l),
+            Err(CudaError::OutOfArena) => {
+                let _ = self.shrink_vram_bytes(n_slabs * slab_bytes);
+                match broker_override {
+                    Some(b) => b.borrow_transient(n_slabs),
+                    None => self.vram_broker.borrow_transient(n_slabs),
+                }
+            }
+            Err(e) => Err(e),
+        };
+
+        match lease_res {
+            Ok(lease) => {
+                let reclaim_count = if self.owns_private_vram_broker {
+                    n_slabs
+                } else {
+                    n_slabs.saturating_sub(pre_free)
+                };
+                let reclaim_on_drop = if !explicit_broker && reclaim_count > 0 {
+                    Some((Arc::clone(&self.vram_broker), reclaim_count))
+                } else {
+                    None
+                };
+                Ok(VisionWorkspaceLease {
+                    transient: Some(lease),
+                    fallback: None,
+                    reclaim_on_drop,
+                })
+            }
+            Err(CudaError::OutOfArena) if !explicit_broker && self.owns_private_vram_broker => {
+                let buf = GpuBuffer::alloc(&self.rt, arena_bytes)?;
+                Ok(VisionWorkspaceLease {
+                    transient: None,
+                    fallback: Some(buf),
+                    reclaim_on_drop: None,
+                })
+            }
+            Err(e) => Err(ModelError::Cuda(e)),
+        }
+    }
+
     pub fn vision_arena_bytes_for_patches(&self, n_patches: usize) -> Result<usize, ModelError> {
         let vcfg = self.cfg.vision.as_ref().ok_or_else(|| {
             ModelError::InvalidConfig("model pack has no museglimmer.vision metadata".to_string())
@@ -1169,9 +1238,46 @@ impl<'a> MuseGlimmerModel<'a> {
         Ok(align_up(cur, TENSOR_ALIGN))
     }
 
+    pub fn encode_vision_image(
+        &mut self,
+        raw_bytes: &[u8],
+    ) -> Result<Arc<EncodedMedia>, ModelError> {
+        let hash = VisionEmbeddingCache::hash_bytes(raw_bytes);
+        if let Some(hit) = self.vision_embed_cache.get(&hash) {
+            return Ok(hit);
+        }
+        let cached = self.encode_images_cached_with_broker(&[raw_bytes], None)?;
+        let media = Arc::new(cached[0].to_encoded_media());
+        self.vision_embed_cache.insert(Arc::clone(&media));
+        Ok(media)
+    }
+
+    pub fn encode_image_with_broker(
+        &mut self,
+        raw_bytes: &[u8],
+        broker: &VramBroker,
+    ) -> Result<Arc<EncodedMedia>, ModelError> {
+        let hash = VisionEmbeddingCache::hash_bytes(raw_bytes);
+        if let Some(hit) = self.vision_embed_cache.get(&hash) {
+            return Ok(hit);
+        }
+        let cached = self.encode_images_cached_with_broker(&[raw_bytes], Some(broker))?;
+        let media = Arc::new(cached[0].to_encoded_media());
+        self.vision_embed_cache.insert(Arc::clone(&media));
+        Ok(media)
+    }
+
     pub fn encode_images_cached(
         &mut self,
         image_bytes: &[&[u8]],
+    ) -> Result<Vec<Arc<CachedVisionEmbedding>>, ModelError> {
+        self.encode_images_cached_with_broker(image_bytes, None)
+    }
+
+    pub fn encode_images_cached_with_broker(
+        &mut self,
+        image_bytes: &[&[u8]],
+        broker_override: Option<&VramBroker>,
     ) -> Result<Vec<Arc<CachedVisionEmbedding>>, ModelError> {
         if image_bytes.is_empty() {
             return Ok(Vec::new());
@@ -1208,7 +1314,7 @@ impl<'a> MuseGlimmerModel<'a> {
 
         if self.vision_state.is_none() {
             self.vision_state = Some(MuseGlimmerVisionState::load(
-                self.rt,
+                &self.rt,
                 &self.basalt,
                 &vcfg,
                 self.cfg.hidden_size,
@@ -1228,7 +1334,8 @@ impl<'a> MuseGlimmerModel<'a> {
             let state = self.vision_state.as_ref().unwrap();
             state.carve_workspace(0, max_patches, &vcfg, e).total_bytes
         };
-        let arena = self.rt.alloc_bytes(arena_bytes)?;
+        let arena_lease = self.borrow_vision_workspace(arena_bytes, broker_override)?;
+        let arena = arena_lease.dev_ptr();
 
         let run_res = (|| -> Result<(), ModelError> {
             let state = self.vision_state.as_mut().unwrap();
@@ -1241,14 +1348,13 @@ impl<'a> MuseGlimmerModel<'a> {
             if state.io_host.len() < need_io {
                 self.rt.blocking_sync_compute()?;
                 self.rt.blocking_sync_copy()?;
-                state.io_host = PinnedHostMmap::alloc_and_register(self.rt, need_io, 0)?;
+                state.io_host = PinnedHostMmap::alloc_and_register(&self.rt, need_io, 0)?;
             }
 
             let st = self.rt.compute_stream;
             let cs = self.rt.copy_stream;
             let gs = state.gs;
             let ls = state.ls;
-            let w_base = state.weights_host.as_ptr();
             let proj_all_bytes = (gs.g_proj_host + gs.g_proj_bytes) - gs.g_fc1_host;
             let proj_chunks = 4usize;
             let proj_step = align_up(proj_all_bytes.div_ceil(proj_chunks), DIRECT_IO_ALIGN);
@@ -1269,65 +1375,67 @@ impl<'a> MuseGlimmerModel<'a> {
                     proj_all_bytes
                 };
 
-                let queue_proj_chunk = |copied: &mut usize| -> Result<(), ModelError> {
+                let queue_proj_chunk = |state: &MuseGlimmerVisionState,
+                                        copied: &mut usize|
+                 -> Result<(), ModelError> {
                     if *copied >= proj_all_bytes {
                         return Ok(());
                     }
                     let take_b = (proj_all_bytes - *copied).min(proj_step);
-                    unsafe {
-                        self.rt.copy_htod_raw_async(
-                            ws.proj_stage + (*copied as u64),
-                            w_base.add(gs.g_fc1_host + *copied),
-                            take_b,
-                            cs,
-                        )?;
-                    }
+                    self.rt.copy_htod_pinned_async(
+                        ws.proj_stage + (*copied as u64),
+                        &state.weights_host,
+                        gs.g_fc1_host + *copied,
+                        take_b,
+                        cs,
+                    )?;
                     *copied += take_b;
                     if *copied >= proj_all_bytes {
-                        self.rt.record_event(state.proj_ready_ev, cs)?;
+                        state.proj_ready_ev.record(cs)?;
                     }
                     Ok(())
                 };
 
-                let fetch_layer = |l: usize| -> Result<(), ModelError> {
-                    let bi = l & 1;
-                    if l >= 2 {
-                        self.rt.stream_wait_event(cs, state.freed_evs[bi])?;
-                    }
-                    let src_off = gs.layers_host_base + l * ls.total_bytes;
-                    unsafe {
-                        self.rt.copy_htod_raw_async(
+                let fetch_layer =
+                    |state: &MuseGlimmerVisionState, l: usize| -> Result<(), ModelError> {
+                        let bi = l & 1;
+                        if l >= 2 {
+                            state.freed_evs[bi].stream_wait(cs)?;
+                        }
+                        let src_off = gs.layers_host_base + l * ls.total_bytes;
+                        self.rt.copy_htod_pinned_async(
                             ws.layer[bi],
-                            w_base.add(src_off),
+                            &state.weights_host,
+                            src_off,
                             ls.total_bytes,
                             cs,
                         )?;
-                    }
-                    self.rt.record_event(state.ready_evs[bi], cs)?;
-                    Ok(())
-                };
+                        state.ready_evs[bi].record(cs)?;
+                        Ok(())
+                    };
 
                 if miss_ord > 0 {
-                    self.rt.record_event(state.start_ev, st)?;
-                    self.rt.stream_wait_event(cs, state.start_ev)?;
+                    state.start_ev.record(st)?;
+                    state.start_ev.stream_wait(cs)?;
                 } else {
-                    self.rt.copy_htod_async_raw(
+                    self.rt.copy_htod_pinned_async(
                         ws.small_globals,
-                        w_base as *const c_void,
+                        &state.weights_host,
+                        0,
                         gs.small_bytes,
                         cs,
                     )?;
-                    self.rt.record_event(state.small_ready_ev, cs)?;
+                    state.small_ready_ev.record(cs)?;
                 }
                 if vcfg.block_count > 0 {
-                    fetch_layer(0)?;
+                    fetch_layer(state, 0)?;
                 }
                 if vcfg.block_count > 1 {
-                    fetch_layer(1)?;
+                    fetch_layer(state, 1)?;
                 }
                 if miss_ord == 0 && vcfg.block_count <= 2 {
                     while proj_copied < proj_all_bytes {
-                        queue_proj_chunk(&mut proj_copied)?;
+                        queue_proj_chunk(state, &mut proj_copied)?;
                     }
                 }
 
@@ -1395,7 +1503,7 @@ impl<'a> MuseGlimmerModel<'a> {
                     && src_plus_axes + max_meta_bytes <= state.io_host.len();
 
                 if use_gpu_resize {
-                    let pack_axis = |dst_base: *mut u8,
+                    let pack_axis = |io_mmap: &mut PinnedHostMmap,
                                      base_off: usize,
                                      ax: &LanczosAxis|
                      -> (usize, usize, usize, usize) {
@@ -1408,38 +1516,23 @@ impl<'a> MuseGlimmerModel<'a> {
                         let w_off = align_up(c_off + c_len, 16);
                         let w_len = ax.weights.len() * 4;
                         let end_off = align_up(w_off + w_len, 16);
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                start_u32.as_ptr() as *const u8,
-                                dst_base.add(s_off),
-                                s_len,
-                            );
-                            std::ptr::copy_nonoverlapping(
-                                cnt_u32.as_ptr() as *const u8,
-                                dst_base.add(c_off),
-                                c_len,
-                            );
-                            std::ptr::copy_nonoverlapping(
-                                ax.weights.as_ptr() as *const u8,
-                                dst_base.add(w_off),
-                                w_len,
-                            );
-                        }
+                        copy_u32_slice_into_mmap(io_mmap, s_off, &start_u32);
+                        copy_u32_slice_into_mmap(io_mmap, c_off, &cnt_u32);
+                        copy_i32_slice_into_mmap(io_mmap, w_off, &ax.weights);
                         (s_off, c_off, w_off, end_off)
                     };
 
-                    let io_dst = state.io_host.as_mut_ptr();
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(dec.rgb.as_ptr(), io_dst, src_rgb_len);
-                    }
+                    state
+                        .io_host
+                        .copy_from_slice_at(0, &dec.rgb[..src_rgb_len])?;
                     let mut cur_io = align_up(src_rgb_len, 16);
                     let x_offs = ax_x.as_ref().map(|ax| {
-                        let (s, c, w_o, end) = pack_axis(io_dst, cur_io, ax);
+                        let (s, c, w_o, end) = pack_axis(&mut state.io_host, cur_io, ax);
                         cur_io = end;
                         (s, c, w_o)
                     });
                     let y_offs = ax_y.as_ref().map(|ax| {
-                        let (s, c, w_o, end) = pack_axis(io_dst, cur_io, ax);
+                        let (s, c, w_o, end) = pack_axis(&mut state.io_host, cur_io, ax);
                         cur_io = end;
                         (s, c, w_o)
                     });
@@ -1451,75 +1544,57 @@ impl<'a> MuseGlimmerModel<'a> {
                     let at_len = at_place.len() * 4;
                     let tab_off = align_up(at_off + at_len, 16);
                     let tab_len = tab_win.len() * 4;
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            order.as_ptr() as *const u8,
-                            io_dst.add(ord_off),
-                            ord_len,
-                        );
-                        std::ptr::copy_nonoverlapping(
-                            at_place.as_ptr() as *const u8,
-                            io_dst.add(at_off),
-                            at_len,
-                        );
-                        std::ptr::copy_nonoverlapping(
-                            tab_win.as_ptr() as *const u8,
-                            io_dst.add(tab_off),
-                            tab_len,
-                        );
-                        let io_src = state.io_host.as_ptr();
-                        self.rt
-                            .copy_htod_raw_async(ws.big1, io_src, big1_copy_len, st)?;
-                        self.rt
-                            .copy_htod_raw_async(ws.order, io_src.add(ord_off), ord_len, st)?;
-                        self.rt
-                            .copy_htod_raw_async(ws.at, io_src.add(at_off), at_len, st)?;
-                        self.rt
-                            .copy_htod_raw_async(ws.blocks, io_src.add(tab_off), tab_len, st)?;
-                    }
+                    copy_u32_slice_into_mmap(&mut state.io_host, ord_off, &order);
+                    copy_u32_slice_into_mmap(&mut state.io_host, at_off, &at_place);
+                    copy_u32_slice_into_mmap(&mut state.io_host, tab_off, &tab_win);
+
+                    self.rt.copy_htod_pinned_async(
+                        ws.big1,
+                        &state.io_host,
+                        0,
+                        big1_copy_len,
+                        st,
+                    )?;
+                    self.rt.copy_htod_pinned_async(
+                        ws.order,
+                        &state.io_host,
+                        ord_off,
+                        ord_len,
+                        st,
+                    )?;
+                    self.rt
+                        .copy_htod_pinned_async(ws.at, &state.io_host, at_off, at_len, st)?;
+                    self.rt.copy_htod_pinned_async(
+                        ws.blocks,
+                        &state.io_host,
+                        tab_off,
+                        tab_len,
+                        st,
+                    )?;
 
                     let launch_h = |src_p: CuDevicePtr,
                                     dst_p: CuDevicePtr,
                                     ax: &LanczosAxis,
                                     offs: (usize, usize, usize)|
                      -> Result<(), ModelError> {
-                        let mut p_src = src_p;
-                        let mut p_dst = dst_p;
-                        let mut p_st = ws.big1 + offs.0 as u64;
-                        let mut p_cn = ws.big1 + offs.1 as u64;
-                        let mut p_wt = ws.big1 + offs.2 as u64;
-                        let mut p_sw = sw as u32;
-                        let mut p_sh = sh as u32;
-                        let mut p_ow = ow as u32;
-                        let mut p_taps = ax.taps as u32;
-                        let mut p_prec = ax.precision;
-                        let mut args: [*mut c_void; 10] = [
-                            &mut p_src as *mut CuDevicePtr as *mut c_void,
-                            &mut p_dst as *mut CuDevicePtr as *mut c_void,
-                            &mut p_st as *mut CuDevicePtr as *mut c_void,
-                            &mut p_cn as *mut CuDevicePtr as *mut c_void,
-                            &mut p_wt as *mut CuDevicePtr as *mut c_void,
-                            &mut p_sw as *mut u32 as *mut c_void,
-                            &mut p_sh as *mut u32 as *mut c_void,
-                            &mut p_ow as *mut u32 as *mut c_void,
-                            &mut p_taps as *mut u32 as *mut c_void,
-                            &mut p_prec as *mut u32 as *mut c_void,
-                        ];
-                        unsafe {
-                            check_cu((self.rt.api.cu_launch_kernel)(
-                                self.gl_kernels.vis_lanczos_h,
-                                (ow as u32).div_ceil(256),
-                                sh as u32,
-                                1,
-                                256,
-                                1,
-                                1,
-                                0,
-                                st,
-                                args.as_mut_ptr(),
-                                std::ptr::null_mut(),
-                            ))?;
-                        }
+                        self.gl_kernels.vis_lanczos_h.launch(
+                            st,
+                            ((ow as u32).div_ceil(256), sh as u32, 1),
+                            (256, 1, 1),
+                            0,
+                            &[
+                                KernelArg::Ptr(src_p),
+                                KernelArg::Ptr(dst_p),
+                                KernelArg::Ptr(ws.big1 + offs.0 as u64),
+                                KernelArg::Ptr(ws.big1 + offs.1 as u64),
+                                KernelArg::Ptr(ws.big1 + offs.2 as u64),
+                                KernelArg::U32(sw as u32),
+                                KernelArg::U32(sh as u32),
+                                KernelArg::U32(ow as u32),
+                                KernelArg::U32(ax.taps as u32),
+                                KernelArg::U32(ax.precision),
+                            ],
+                        )?;
                         Ok(())
                     };
 
@@ -1530,41 +1605,23 @@ impl<'a> MuseGlimmerModel<'a> {
                                     offs: (usize, usize, usize)|
                      -> Result<(), ModelError> {
                         let row_stride = (cur_w * 3) as u32;
-                        let mut p_src = src_p;
-                        let mut p_dst = dst_p;
-                        let mut p_st = ws.big1 + offs.0 as u64;
-                        let mut p_cn = ws.big1 + offs.1 as u64;
-                        let mut p_wt = ws.big1 + offs.2 as u64;
-                        let mut p_rs = row_stride;
-                        let mut p_oh = oh as u32;
-                        let mut p_taps = ax.taps as u32;
-                        let mut p_prec = ax.precision;
-                        let mut args: [*mut c_void; 9] = [
-                            &mut p_src as *mut CuDevicePtr as *mut c_void,
-                            &mut p_dst as *mut CuDevicePtr as *mut c_void,
-                            &mut p_st as *mut CuDevicePtr as *mut c_void,
-                            &mut p_cn as *mut CuDevicePtr as *mut c_void,
-                            &mut p_wt as *mut CuDevicePtr as *mut c_void,
-                            &mut p_rs as *mut u32 as *mut c_void,
-                            &mut p_oh as *mut u32 as *mut c_void,
-                            &mut p_taps as *mut u32 as *mut c_void,
-                            &mut p_prec as *mut u32 as *mut c_void,
-                        ];
-                        unsafe {
-                            check_cu((self.rt.api.cu_launch_kernel)(
-                                self.gl_kernels.vis_lanczos_v,
-                                row_stride.div_ceil(256),
-                                oh as u32,
-                                1,
-                                256,
-                                1,
-                                1,
-                                0,
-                                st,
-                                args.as_mut_ptr(),
-                                std::ptr::null_mut(),
-                            ))?;
-                        }
+                        self.gl_kernels.vis_lanczos_v.launch(
+                            st,
+                            (row_stride.div_ceil(256), oh as u32, 1),
+                            (256, 1, 1),
+                            0,
+                            &[
+                                KernelArg::Ptr(src_p),
+                                KernelArg::Ptr(dst_p),
+                                KernelArg::Ptr(ws.big1 + offs.0 as u64),
+                                KernelArg::Ptr(ws.big1 + offs.1 as u64),
+                                KernelArg::Ptr(ws.big1 + offs.2 as u64),
+                                KernelArg::U32(row_stride),
+                                KernelArg::U32(oh as u32),
+                                KernelArg::U32(ax.taps as u32),
+                                KernelArg::U32(ax.precision),
+                            ],
+                        )?;
                         Ok(())
                     };
 
@@ -1594,67 +1651,48 @@ impl<'a> MuseGlimmerModel<'a> {
                     let at_len = at_place.len() * 4;
                     let tab_off = align_up(at_off + at_len, 16);
                     let tab_len = tab_win.len() * 4;
-                    unsafe {
-                        let io_dst = state.io_host.as_mut_ptr();
-                        std::ptr::copy_nonoverlapping(rgb.as_ptr(), io_dst, rgb_len);
-                        std::ptr::copy_nonoverlapping(
-                            order.as_ptr() as *const u8,
-                            io_dst.add(ord_off),
-                            ord_len,
-                        );
-                        std::ptr::copy_nonoverlapping(
-                            at_place.as_ptr() as *const u8,
-                            io_dst.add(at_off),
-                            at_len,
-                        );
-                        std::ptr::copy_nonoverlapping(
-                            tab_win.as_ptr() as *const u8,
-                            io_dst.add(tab_off),
-                            tab_len,
-                        );
-                        let io_src = state.io_host.as_ptr();
-                        self.rt.copy_htod_raw_async(ws.rgb, io_src, rgb_len, st)?;
-                        self.rt
-                            .copy_htod_raw_async(ws.order, io_src.add(ord_off), ord_len, st)?;
-                        self.rt
-                            .copy_htod_raw_async(ws.at, io_src.add(at_off), at_len, st)?;
-                        self.rt
-                            .copy_htod_raw_async(ws.blocks, io_src.add(tab_off), tab_len, st)?;
-                    }
+                    state.io_host.copy_from_slice_at(0, &rgb)?;
+                    copy_u32_slice_into_mmap(&mut state.io_host, ord_off, &order);
+                    copy_u32_slice_into_mmap(&mut state.io_host, at_off, &at_place);
+                    copy_u32_slice_into_mmap(&mut state.io_host, tab_off, &tab_win);
+
+                    self.rt
+                        .copy_htod_pinned_async(ws.rgb, &state.io_host, 0, rgb_len, st)?;
+                    self.rt.copy_htod_pinned_async(
+                        ws.order,
+                        &state.io_host,
+                        ord_off,
+                        ord_len,
+                        st,
+                    )?;
+                    self.rt
+                        .copy_htod_pinned_async(ws.at, &state.io_host, at_off, at_len, st)?;
+                    self.rt.copy_htod_pinned_async(
+                        ws.blocks,
+                        &state.io_host,
+                        tab_off,
+                        tab_len,
+                        st,
+                    )?;
                 }
 
                 let patch_rows_dev = ws.big1;
                 let emb_dev = ws.big2;
-                {
-                    let mut p_rgb_a = ws.rgb;
-                    let mut p_rgb_b: CuDevicePtr = 0;
-                    let mut p_gw = gw as u32;
-                    let mut p_out = patch_rows_dev;
-                    let mut args: [*mut c_void; 4] = [
-                        &mut p_rgb_a as *mut CuDevicePtr as *mut c_void,
-                        &mut p_rgb_b as *mut CuDevicePtr as *mut c_void,
-                        &mut p_gw as *mut u32 as *mut c_void,
-                        &mut p_out as *mut CuDevicePtr as *mut c_void,
-                    ];
-                    unsafe {
-                        check_cu((self.rt.api.cu_launch_kernel)(
-                            self.gl_kernels.vis_patch_rows,
-                            n as u32,
-                            1,
-                            1,
-                            256,
-                            1,
-                            1,
-                            0,
-                            st,
-                            args.as_mut_ptr(),
-                            std::ptr::null_mut(),
-                        ))?;
-                    }
-                }
+                self.gl_kernels.vis_patch_rows.launch(
+                    st,
+                    (n as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &[
+                        KernelArg::Ptr(ws.rgb),
+                        KernelArg::Ptr(0),
+                        KernelArg::U32(gw as u32),
+                        KernelArg::Ptr(patch_rows_dev),
+                    ],
+                )?;
 
                 if miss_ord == 0 {
-                    self.rt.stream_wait_event(st, state.small_ready_ev)?;
+                    state.small_ready_ev.stream_wait(st)?;
                 }
                 self.gemm.matmul_ex(
                     st,
@@ -1680,47 +1718,25 @@ impl<'a> MuseGlimmerModel<'a> {
                     },
                 )?;
 
-                {
-                    let mut p_emb = emb_dev;
-                    let mut p_ord = ws.order;
-                    let mut p_pos = ws.small_globals + gs.g_pos as u64;
-                    let mut p_lnw = ws.small_globals + gs.g_pre_w as u64;
-                    let mut p_lnb = ws.small_globals + gs.g_pre_b as u64;
-                    let mut p_x = ws.x;
-                    let mut p_grid = grid as u32;
-                    let mut p_w = w as u32;
-                    let mut p_gh = gh as u32;
-                    let mut p_gw = gw as u32;
-                    let mut p_eps = vcfg.layer_norm_eps as f32;
-                    let mut args: [*mut c_void; 11] = [
-                        &mut p_emb as *mut CuDevicePtr as *mut c_void,
-                        &mut p_ord as *mut CuDevicePtr as *mut c_void,
-                        &mut p_pos as *mut CuDevicePtr as *mut c_void,
-                        &mut p_lnw as *mut CuDevicePtr as *mut c_void,
-                        &mut p_lnb as *mut CuDevicePtr as *mut c_void,
-                        &mut p_x as *mut CuDevicePtr as *mut c_void,
-                        &mut p_grid as *mut u32 as *mut c_void,
-                        &mut p_w as *mut u32 as *mut c_void,
-                        &mut p_gh as *mut u32 as *mut c_void,
-                        &mut p_gw as *mut u32 as *mut c_void,
-                        &mut p_eps as *mut f32 as *mut c_void,
-                    ];
-                    unsafe {
-                        check_cu((self.rt.api.cu_launch_kernel)(
-                            self.gl_kernels.vis_pos_ln_pre,
-                            n as u32,
-                            1,
-                            1,
-                            256,
-                            1,
-                            1,
-                            0,
-                            st,
-                            args.as_mut_ptr(),
-                            std::ptr::null_mut(),
-                        ))?;
-                    }
-                }
+                self.gl_kernels.vis_pos_ln_pre.launch(
+                    st,
+                    (n as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &[
+                        KernelArg::Ptr(emb_dev),
+                        KernelArg::Ptr(ws.order),
+                        KernelArg::Ptr(ws.small_globals + gs.g_pos as u64),
+                        KernelArg::Ptr(ws.small_globals + gs.g_pre_w as u64),
+                        KernelArg::Ptr(ws.small_globals + gs.g_pre_b as u64),
+                        KernelArg::Ptr(ws.x),
+                        KernelArg::U32(grid as u32),
+                        KernelArg::U32(w as u32),
+                        KernelArg::U32(gh as u32),
+                        KernelArg::U32(gw as u32),
+                        KernelArg::F32(vcfg.layer_norm_eps as f32),
+                    ],
+                )?;
 
                 let q_dev = ws.big1;
                 let k_dev = q_dev + (n * w * 2) as u64;
@@ -1740,40 +1756,23 @@ impl<'a> MuseGlimmerModel<'a> {
                     let sc_off = mxfp8_planes_scale_offset(rows as u32, pad_cols as u32) as u64;
                     let codes = ws.mx8_scratch;
                     let scales = codes + sc_off;
-                    let mut p_x = x_ptr;
-                    let mut p_b = bias_ptr;
-                    let mut p_c = codes;
-                    let mut p_s = scales;
-                    let mut p_rows = rows as u32;
-                    let mut p_vc = valid_cols as u32;
-                    let mut p_pc = pad_cols as u32;
-                    let mut p_gelu = apply_gelu;
-                    let mut args: [*mut c_void; 8] = [
-                        &mut p_x as *mut CuDevicePtr as *mut c_void,
-                        &mut p_b as *mut CuDevicePtr as *mut c_void,
-                        &mut p_c as *mut CuDevicePtr as *mut c_void,
-                        &mut p_s as *mut CuDevicePtr as *mut c_void,
-                        &mut p_rows as *mut u32 as *mut c_void,
-                        &mut p_vc as *mut u32 as *mut c_void,
-                        &mut p_pc as *mut u32 as *mut c_void,
-                        &mut p_gelu as *mut u32 as *mut c_void,
-                    ];
                     let bx = ((pad_cols / 128) as u32).div_ceil(8);
-                    unsafe {
-                        check_cu((self.rt.api.cu_launch_kernel)(
-                            self.gl_kernels.vis_quant_mx8_1term,
-                            bx,
-                            rows as u32,
-                            1,
-                            256,
-                            1,
-                            1,
-                            0,
-                            st,
-                            args.as_mut_ptr(),
-                            std::ptr::null_mut(),
-                        ))?;
-                    }
+                    self.gl_kernels.vis_quant_mx8_1term.launch(
+                        st,
+                        (bx, rows as u32, 1),
+                        (256, 1, 1),
+                        0,
+                        &[
+                            KernelArg::Ptr(x_ptr),
+                            KernelArg::Ptr(bias_ptr),
+                            KernelArg::Ptr(codes),
+                            KernelArg::Ptr(scales),
+                            KernelArg::U32(rows as u32),
+                            KernelArg::U32(valid_cols as u32),
+                            KernelArg::U32(pad_cols as u32),
+                            KernelArg::U32(apply_gelu),
+                        ],
+                    )?;
                     self.kernels.mxfp8_dense_planes(
                         st,
                         MxFp8DensePlanesParams {
@@ -1794,7 +1793,7 @@ impl<'a> MuseGlimmerModel<'a> {
 
                 for l in 0..vcfg.block_count {
                     let bi = l & 1;
-                    self.rt.stream_wait_event(st, state.ready_evs[bi])?;
+                    state.ready_evs[bi].stream_wait(st)?;
                     let lb = ws.layer[bi];
                     let up_scale = state.up_scales[l];
 
@@ -1804,39 +1803,21 @@ impl<'a> MuseGlimmerModel<'a> {
                         let sc_off = mxfp8_planes_scale_offset(rc as u32, w as u32) as u64;
                         let codes = ws.mx8_scratch;
                         let scales = codes + sc_off;
-                        {
-                            let mut p_x = ws.x + (r0 * w * 4) as u64;
-                            let mut p_w_ln = lb + ls.ln1w as u64;
-                            let mut p_b_ln = lb + ls.ln1b as u64;
-                            let mut p_c = codes;
-                            let mut p_s = scales;
-                            let mut p_wdim = w as u32;
-                            let mut p_eps = vcfg.layer_norm_eps as f32;
-                            let mut args: [*mut c_void; 7] = [
-                                &mut p_x as *mut CuDevicePtr as *mut c_void,
-                                &mut p_w_ln as *mut CuDevicePtr as *mut c_void,
-                                &mut p_b_ln as *mut CuDevicePtr as *mut c_void,
-                                &mut p_c as *mut CuDevicePtr as *mut c_void,
-                                &mut p_s as *mut CuDevicePtr as *mut c_void,
-                                &mut p_wdim as *mut u32 as *mut c_void,
-                                &mut p_eps as *mut f32 as *mut c_void,
-                            ];
-                            unsafe {
-                                check_cu((self.rt.api.cu_launch_kernel)(
-                                    self.gl_kernels.vis_ln_mx8,
-                                    rc as u32,
-                                    1,
-                                    1,
-                                    256,
-                                    1,
-                                    1,
-                                    0,
-                                    st,
-                                    args.as_mut_ptr(),
-                                    std::ptr::null_mut(),
-                                ))?;
-                            }
-                        }
+                        self.gl_kernels.vis_ln_mx8.launch(
+                            st,
+                            (rc as u32, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &[
+                                KernelArg::Ptr(ws.x + (r0 * w * 4) as u64),
+                                KernelArg::Ptr(lb + ls.ln1w as u64),
+                                KernelArg::Ptr(lb + ls.ln1b as u64),
+                                KernelArg::Ptr(codes),
+                                KernelArg::Ptr(scales),
+                                KernelArg::U32(w as u32),
+                                KernelArg::F32(vcfg.layer_norm_eps as f32),
+                            ],
+                        )?;
 
                         self.kernels.mxfp8_dense_planes(
                             st,
@@ -1854,47 +1835,25 @@ impl<'a> MuseGlimmerModel<'a> {
                             },
                         )?;
 
-                        {
-                            let mut p_qkv = ws.cbuf;
-                            let mut p_bias = lb + ls.qkv_b as u64;
-                            let mut p_ord = ws.order;
-                            let mut p_inv = ws.small_globals + gs.g_inv_freq as u64;
-                            let mut p_q = q_dev;
-                            let mut p_k = k_dev;
-                            let mut p_v = v_dev;
-                            let mut p_gw = gw as u32;
-                            let mut p_r0 = r0 as u32;
-                            let mut p_nt = n as u32;
-                            let mut p_heads = heads as u32;
-                            let mut args: [*mut c_void; 11] = [
-                                &mut p_qkv as *mut CuDevicePtr as *mut c_void,
-                                &mut p_bias as *mut CuDevicePtr as *mut c_void,
-                                &mut p_ord as *mut CuDevicePtr as *mut c_void,
-                                &mut p_inv as *mut CuDevicePtr as *mut c_void,
-                                &mut p_q as *mut CuDevicePtr as *mut c_void,
-                                &mut p_k as *mut CuDevicePtr as *mut c_void,
-                                &mut p_v as *mut CuDevicePtr as *mut c_void,
-                                &mut p_gw as *mut u32 as *mut c_void,
-                                &mut p_r0 as *mut u32 as *mut c_void,
-                                &mut p_nt as *mut u32 as *mut c_void,
-                                &mut p_heads as *mut u32 as *mut c_void,
-                            ];
-                            unsafe {
-                                check_cu((self.rt.api.cu_launch_kernel)(
-                                    self.gl_kernels.vis_qkv_rope2d_bf16,
-                                    rc as u32,
-                                    1,
-                                    1,
-                                    256,
-                                    1,
-                                    1,
-                                    0,
-                                    st,
-                                    args.as_mut_ptr(),
-                                    std::ptr::null_mut(),
-                                ))?;
-                            }
-                        }
+                        self.gl_kernels.vis_qkv_rope2d_bf16.launch(
+                            st,
+                            (rc as u32, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &[
+                                KernelArg::Ptr(ws.cbuf),
+                                KernelArg::Ptr(lb + ls.qkv_b as u64),
+                                KernelArg::Ptr(ws.order),
+                                KernelArg::Ptr(ws.small_globals + gs.g_inv_freq as u64),
+                                KernelArg::Ptr(q_dev),
+                                KernelArg::Ptr(k_dev),
+                                KernelArg::Ptr(v_dev),
+                                KernelArg::U32(gw as u32),
+                                KernelArg::U32(r0 as u32),
+                                KernelArg::U32(n as u32),
+                                KernelArg::U32(heads as u32),
+                            ],
+                        )?;
                         r0 += rc;
                     }
 
@@ -1904,74 +1863,40 @@ impl<'a> MuseGlimmerModel<'a> {
                     } else {
                         (ws.blocks, n_win_blocks as u32)
                     };
-                    {
-                        let mut p_q = q_dev;
-                        let mut p_k = k_dev;
-                        let mut p_v = v_dev;
-                        let mut p_tab = tab_ptr;
-                        let mut p_out = att_out_dev;
-                        let mut p_nt = n as u32;
-                        let mut p_heads = heads as u32;
-                        let mut p_scale = 1.0f32 / (96.0f32).sqrt();
-                        let mut args: [*mut c_void; 8] = [
-                            &mut p_q as *mut CuDevicePtr as *mut c_void,
-                            &mut p_k as *mut CuDevicePtr as *mut c_void,
-                            &mut p_v as *mut CuDevicePtr as *mut c_void,
-                            &mut p_tab as *mut CuDevicePtr as *mut c_void,
-                            &mut p_out as *mut CuDevicePtr as *mut c_void,
-                            &mut p_nt as *mut u32 as *mut c_void,
-                            &mut p_heads as *mut u32 as *mut c_void,
-                            &mut p_scale as *mut f32 as *mut c_void,
-                        ];
-                        unsafe {
-                            check_cu((self.rt.api.cu_launch_kernel)(
-                                self.gl_kernels.vis_attn_hd96_tc,
-                                blk_cnt.max(1),
-                                heads as u32,
-                                1,
-                                128,
-                                1,
-                                1,
-                                0,
-                                st,
-                                args.as_mut_ptr(),
-                                std::ptr::null_mut(),
-                            ))?;
-                        }
-                    }
+                    self.gl_kernels.vis_attn_hd96_tc.launch(
+                        st,
+                        (blk_cnt.max(1), heads as u32, 1),
+                        (128, 1, 1),
+                        0,
+                        &[
+                            KernelArg::Ptr(q_dev),
+                            KernelArg::Ptr(k_dev),
+                            KernelArg::Ptr(v_dev),
+                            KernelArg::Ptr(tab_ptr),
+                            KernelArg::Ptr(att_out_dev),
+                            KernelArg::U32(n as u32),
+                            KernelArg::U32(heads as u32),
+                            KernelArg::F32(1.0f32 / (96.0f32).sqrt()),
+                        ],
+                    )?;
 
-                    {
-                        let mut p_src = lb + ls.up_w as u64;
-                        let mut p_dst = ws.w_bf16_up;
-                        let mut p_rows = f as u32;
-                        let mut p_cols = w as u32;
-                        let work_items = if (w & 63) == 0 {
-                            ((f * w) / 16) as u64
-                        } else {
-                            ((f * w) / 2) as u64
-                        };
-                        let mut args: [*mut c_void; 4] = [
-                            &mut p_src as *mut CuDevicePtr as *mut c_void,
-                            &mut p_dst as *mut CuDevicePtr as *mut c_void,
-                            &mut p_rows as *mut u32 as *mut c_void,
-                            &mut p_cols as *mut u32 as *mut c_void,
-                        ];
-                        unsafe {
-                            check_cu((self.rt.api.cu_launch_kernel)(
-                                self.gl_kernels.vis_nvfp4_to_bf16,
-                                work_items.div_ceil(256) as u32,
-                                1,
-                                1,
-                                256,
-                                1,
-                                1,
-                                0,
-                                st,
-                                args.as_mut_ptr(),
-                                std::ptr::null_mut(),
-                            ))?;
-                        }
-                    }
+                    let work_items = if (w & 63) == 0 {
+                        ((f * w) / 16) as u64
+                    } else {
+                        ((f * w) / 2) as u64
+                    };
+                    self.gl_kernels.vis_nvfp4_to_bf16.launch(
+                        st,
+                        (work_items.div_ceil(256) as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &[
+                            KernelArg::Ptr(lb + ls.up_w as u64),
+                            KernelArg::Ptr(ws.w_bf16_up),
+                            KernelArg::U32(f as u32),
+                            KernelArg::U32(w as u32),
+                        ],
+                    )?;
 
                     let mut fr0 = 0usize;
                     while fr0 < n {
@@ -1987,85 +1912,45 @@ impl<'a> MuseGlimmerModel<'a> {
                             w,
                             0,
                         )?;
-                        {
-                            let mut p_x = ws.x + (fr0 * w * 4) as u64;
-                            let mut p_g = ws.cbuf;
-                            let mut p_rb = lb + ls.out_b as u64;
-                            let mut p_w_ln = lb + ls.ln2w as u64;
-                            let mut p_b_ln = lb + ls.ln2b as u64;
-                            let mut p_hb = ws.hb;
-                            let mut p_wdim = w as u32;
-                            let mut p_eps = vcfg.layer_norm_eps as f32;
-                            let mut args: [*mut c_void; 8] = [
-                                &mut p_x as *mut CuDevicePtr as *mut c_void,
-                                &mut p_g as *mut CuDevicePtr as *mut c_void,
-                                &mut p_rb as *mut CuDevicePtr as *mut c_void,
-                                &mut p_w_ln as *mut CuDevicePtr as *mut c_void,
-                                &mut p_b_ln as *mut CuDevicePtr as *mut c_void,
-                                &mut p_hb as *mut CuDevicePtr as *mut c_void,
-                                &mut p_wdim as *mut u32 as *mut c_void,
-                                &mut p_eps as *mut f32 as *mut c_void,
-                            ];
-                            unsafe {
-                                check_cu((self.rt.api.cu_launch_kernel)(
-                                    self.gl_kernels.vis_bias_res_ln_bf16,
-                                    rc as u32,
-                                    1,
-                                    1,
-                                    256,
-                                    1,
-                                    1,
-                                    0,
-                                    st,
-                                    args.as_mut_ptr(),
-                                    std::ptr::null_mut(),
-                                ))?;
-                            }
-                        }
+                        self.gl_kernels.vis_bias_res_ln_bf16.launch(
+                            st,
+                            (rc as u32, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &[
+                                KernelArg::Ptr(ws.x + (fr0 * w * 4) as u64),
+                                KernelArg::Ptr(ws.cbuf),
+                                KernelArg::Ptr(lb + ls.out_b as u64),
+                                KernelArg::Ptr(lb + ls.ln2w as u64),
+                                KernelArg::Ptr(lb + ls.ln2b as u64),
+                                KernelArg::Ptr(ws.hb),
+                                KernelArg::U32(w as u32),
+                                KernelArg::F32(vcfg.layer_norm_eps as f32),
+                            ],
+                        )?;
 
                         let sc_off = mxfp8_planes_scale_offset(rc as u32, ls.f_pad as u32) as u64;
                         let codes = ws.mx8_scratch;
                         let scales = codes + sc_off;
-                        {
-                            let mut p_a = ws.hb;
-                            let mut p_b = ws.w_bf16_up;
-                            let mut p_ub = lb + ls.up_b as u64;
-                            let mut p_c = codes;
-                            let mut p_s = scales;
-                            let mut p_m = rc as u32;
-                            let mut p_n = f as u32;
-                            let mut p_k = w as u32;
-                            let mut p_pc = ls.f_pad as u32;
-                            let mut p_al = up_scale;
-                            let grid_up = (rc as u32).div_ceil(128) * ((f as u32) / 128);
-                            let mut args: [*mut c_void; 10] = [
-                                &mut p_a as *mut CuDevicePtr as *mut c_void,
-                                &mut p_b as *mut CuDevicePtr as *mut c_void,
-                                &mut p_ub as *mut CuDevicePtr as *mut c_void,
-                                &mut p_c as *mut CuDevicePtr as *mut c_void,
-                                &mut p_s as *mut CuDevicePtr as *mut c_void,
-                                &mut p_m as *mut u32 as *mut c_void,
-                                &mut p_n as *mut u32 as *mut c_void,
-                                &mut p_k as *mut u32 as *mut c_void,
-                                &mut p_pc as *mut u32 as *mut c_void,
-                                &mut p_al as *mut f32 as *mut c_void,
-                            ];
-                            unsafe {
-                                check_cu((self.rt.api.cu_launch_kernel)(
-                                    self.gl_kernels.vis_bf16_up_gelu_mx8,
-                                    grid_up,
-                                    1,
-                                    1,
-                                    256,
-                                    1,
-                                    1,
-                                    0,
-                                    st,
-                                    args.as_mut_ptr(),
-                                    std::ptr::null_mut(),
-                                ))?;
-                            }
-                        }
+                        let grid_up = (rc as u32).div_ceil(128) * ((f as u32) / 128);
+                        self.gl_kernels.vis_bf16_up_gelu_mx8.launch(
+                            st,
+                            (grid_up, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &[
+                                KernelArg::Ptr(ws.hb),
+                                KernelArg::Ptr(ws.w_bf16_up),
+                                KernelArg::Ptr(lb + ls.up_b as u64),
+                                KernelArg::Ptr(codes),
+                                KernelArg::Ptr(scales),
+                                KernelArg::U32(rc as u32),
+                                KernelArg::U32(f as u32),
+                                KernelArg::U32(w as u32),
+                                KernelArg::U32(ls.f_pad as u32),
+                                KernelArg::F32(up_scale),
+                            ],
+                        )?;
 
                         self.kernels.mxfp8_dense_planes(
                             st,
@@ -2083,95 +1968,61 @@ impl<'a> MuseGlimmerModel<'a> {
                             },
                         )?;
 
-                        {
-                            let mut p_x = ws.x + (fr0 * w * 4) as u64;
-                            let mut p_g = ws.cbuf;
-                            let mut p_b = lb + ls.down_b as u64;
-                            let mut p_tot = (rc * w) as u64;
-                            let mut p_cols = w as u32;
-                            let mut args: [*mut c_void; 5] = [
-                                &mut p_x as *mut CuDevicePtr as *mut c_void,
-                                &mut p_g as *mut CuDevicePtr as *mut c_void,
-                                &mut p_b as *mut CuDevicePtr as *mut c_void,
-                                &mut p_tot as *mut u64 as *mut c_void,
-                                &mut p_cols as *mut u32 as *mut c_void,
-                            ];
-                            unsafe {
-                                check_cu((self.rt.api.cu_launch_kernel)(
-                                    self.gl_kernels.vis_bias_res,
-                                    p_tot.div_ceil(256) as u32,
-                                    1,
-                                    1,
-                                    256,
-                                    1,
-                                    1,
-                                    0,
-                                    st,
-                                    args.as_mut_ptr(),
-                                    std::ptr::null_mut(),
-                                ))?;
-                            }
-                        }
+                        let p_tot = (rc * w) as u64;
+                        self.gl_kernels.vis_bias_res.launch(
+                            st,
+                            (p_tot.div_ceil(256) as u32, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &[
+                                KernelArg::Ptr(ws.x + (fr0 * w * 4) as u64),
+                                KernelArg::Ptr(ws.cbuf),
+                                KernelArg::Ptr(lb + ls.down_b as u64),
+                                KernelArg::U64(p_tot),
+                                KernelArg::U32(w as u32),
+                            ],
+                        )?;
                         fr0 += rc;
                     }
 
-                    self.rt.record_event(state.freed_evs[bi], st)?;
+                    state.freed_evs[bi].record(st)?;
                     if l + 2 < vcfg.block_count {
-                        fetch_layer(l + 2)?;
+                        fetch_layer(state, l + 2)?;
                     }
                     if miss_ord == 0 && proj_copied < proj_all_bytes && (l & 1) == 1 {
-                        queue_proj_chunk(&mut proj_copied)?;
+                        queue_proj_chunk(state, &mut proj_copied)?;
                     }
                     if miss_ord == 0 && l + 1 == vcfg.block_count {
                         while proj_copied < proj_all_bytes {
-                            queue_proj_chunk(&mut proj_copied)?;
+                            queue_proj_chunk(state, &mut proj_copied)?;
                         }
                     }
                 }
 
                 if miss_ord == 0 {
-                    self.rt.stream_wait_event(st, state.proj_ready_ev)?;
+                    state.proj_ready_ev.stream_wait(st)?;
                 }
                 let fc1_dev = ws.proj_stage;
                 let fc2_dev = ws.proj_stage + (gs.g_fc2_host - gs.g_fc1_host) as u64;
                 let proj_w_dev = ws.proj_stage + (gs.g_proj_host - gs.g_fc1_host) as u64;
 
                 let shuf_dev = ws.big1;
-                {
-                    let mut p_x = ws.x;
-                    let mut p_at = ws.at;
-                    let mut p_w_ln = ws.small_globals + gs.g_post_w as u64;
-                    let mut p_b_ln = ws.small_globals + gs.g_post_b as u64;
-                    let mut p_shuf = shuf_dev;
-                    let mut p_wdim = w as u32;
-                    let mut p_gw = gw as u32;
-                    let mut p_eps = vcfg.layer_norm_eps as f32;
-                    let mut args: [*mut c_void; 8] = [
-                        &mut p_x as *mut CuDevicePtr as *mut c_void,
-                        &mut p_at as *mut CuDevicePtr as *mut c_void,
-                        &mut p_w_ln as *mut CuDevicePtr as *mut c_void,
-                        &mut p_b_ln as *mut CuDevicePtr as *mut c_void,
-                        &mut p_shuf as *mut CuDevicePtr as *mut c_void,
-                        &mut p_wdim as *mut u32 as *mut c_void,
-                        &mut p_gw as *mut u32 as *mut c_void,
-                        &mut p_eps as *mut f32 as *mut c_void,
-                    ];
-                    unsafe {
-                        check_cu((self.rt.api.cu_launch_kernel)(
-                            self.gl_kernels.vis_post_shuffle,
-                            n as u32,
-                            1,
-                            1,
-                            256,
-                            1,
-                            1,
-                            0,
-                            st,
-                            args.as_mut_ptr(),
-                            std::ptr::null_mut(),
-                        ))?;
-                    }
-                }
+                self.gl_kernels.vis_post_shuffle.launch(
+                    st,
+                    (n as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &[
+                        KernelArg::Ptr(ws.x),
+                        KernelArg::Ptr(ws.at),
+                        KernelArg::Ptr(ws.small_globals + gs.g_post_w as u64),
+                        KernelArg::Ptr(ws.small_globals + gs.g_post_b as u64),
+                        KernelArg::Ptr(shuf_dev),
+                        KernelArg::U32(w as u32),
+                        KernelArg::U32(gw as u32),
+                        KernelArg::F32(vcfg.layer_norm_eps as f32),
+                    ],
+                )?;
 
                 let proj_f32_dev = ws.big2;
                 let proj_bf16_dev = ws.x;
@@ -2198,35 +2049,20 @@ impl<'a> MuseGlimmerModel<'a> {
                         d_scale: None,
                     },
                 )?;
-                {
-                    let mut p_x = proj_f32_dev;
-                    let mut p_b: CuDevicePtr = 0;
-                    let mut p_hb = proj_bf16_dev;
-                    let mut p_tot = (nm * p_dim) as u64;
-                    let mut p_cols = p_dim as u32;
-                    let mut args: [*mut c_void; 5] = [
-                        &mut p_x as *mut CuDevicePtr as *mut c_void,
-                        &mut p_b as *mut CuDevicePtr as *mut c_void,
-                        &mut p_hb as *mut CuDevicePtr as *mut c_void,
-                        &mut p_tot as *mut u64 as *mut c_void,
-                        &mut p_cols as *mut u32 as *mut c_void,
-                    ];
-                    unsafe {
-                        check_cu((self.rt.api.cu_launch_kernel)(
-                            self.gl_kernels.vis_bias_gelu_bf16,
-                            p_tot.div_ceil(256) as u32,
-                            1,
-                            1,
-                            256,
-                            1,
-                            1,
-                            0,
-                            st,
-                            args.as_mut_ptr(),
-                            std::ptr::null_mut(),
-                        ))?;
-                    }
-                }
+                let p_tot = (nm * p_dim) as u64;
+                self.gl_kernels.vis_bias_gelu_bf16.launch(
+                    st,
+                    (p_tot.div_ceil(256) as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &[
+                        KernelArg::Ptr(proj_f32_dev),
+                        KernelArg::Ptr(0),
+                        KernelArg::Ptr(proj_bf16_dev),
+                        KernelArg::U64(p_tot),
+                        KernelArg::U32(p_dim as u32),
+                    ],
+                )?;
 
                 self.gemm.matmul_ex(
                     st,
@@ -2251,35 +2087,19 @@ impl<'a> MuseGlimmerModel<'a> {
                         d_scale: None,
                     },
                 )?;
-                {
-                    let mut p_x = proj_f32_dev;
-                    let mut p_b: CuDevicePtr = 0;
-                    let mut p_hb = proj_bf16_dev;
-                    let mut p_tot = (nm * p_dim) as u64;
-                    let mut p_cols = p_dim as u32;
-                    let mut args: [*mut c_void; 5] = [
-                        &mut p_x as *mut CuDevicePtr as *mut c_void,
-                        &mut p_b as *mut CuDevicePtr as *mut c_void,
-                        &mut p_hb as *mut CuDevicePtr as *mut c_void,
-                        &mut p_tot as *mut u64 as *mut c_void,
-                        &mut p_cols as *mut u32 as *mut c_void,
-                    ];
-                    unsafe {
-                        check_cu((self.rt.api.cu_launch_kernel)(
-                            self.gl_kernels.vis_bias_gelu_bf16,
-                            p_tot.div_ceil(256) as u32,
-                            1,
-                            1,
-                            256,
-                            1,
-                            1,
-                            0,
-                            st,
-                            args.as_mut_ptr(),
-                            std::ptr::null_mut(),
-                        ))?;
-                    }
-                }
+                self.gl_kernels.vis_bias_gelu_bf16.launch(
+                    st,
+                    (p_tot.div_ceil(256) as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &[
+                        KernelArg::Ptr(proj_f32_dev),
+                        KernelArg::Ptr(0),
+                        KernelArg::Ptr(proj_bf16_dev),
+                        KernelArg::U64(p_tot),
+                        KernelArg::U32(p_dim as u32),
+                    ],
+                )?;
 
                 let out_dev = ws.big1;
                 self.gemm.matmul_ex(
@@ -2305,52 +2125,25 @@ impl<'a> MuseGlimmerModel<'a> {
                         d_scale: None,
                     },
                 )?;
-                {
-                    let mut p_y = out_dev;
-                    let mut p_cols = e as u32;
-                    let mut p_eps = self.cfg.rms_eps as f32;
-                    let mut args: [*mut c_void; 3] = [
-                        &mut p_y as *mut CuDevicePtr as *mut c_void,
-                        &mut p_cols as *mut u32 as *mut c_void,
-                        &mut p_eps as *mut f32 as *mut c_void,
-                    ];
-                    unsafe {
-                        check_cu((self.rt.api.cu_launch_kernel)(
-                            self.gl_kernels.vis_rms_inplace,
-                            nm as u32,
-                            1,
-                            1,
-                            256,
-                            1,
-                            1,
-                            0,
-                            st,
-                            args.as_mut_ptr(),
-                            std::ptr::null_mut(),
-                        ))?;
-                    }
-                }
+                self.gl_kernels.vis_rms_inplace.launch(
+                    st,
+                    (nm as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &[
+                        KernelArg::Ptr(out_dev),
+                        KernelArg::U32(e as u32),
+                        KernelArg::F32(self.cfg.rms_eps as f32),
+                    ],
+                )?;
 
                 let out_elems = nm * e;
                 let out_bytes = out_elems * 4;
-                self.rt.copy_dtoh_async_raw(
-                    state.io_host.as_mut_ptr() as *mut c_void,
-                    out_dev,
-                    out_bytes,
-                    st,
-                )?;
-                self.rt.record_event(state.done_ev, st)?;
-                let mut out_rows: Vec<f32> = Vec::with_capacity(out_elems);
-                self.rt.synchronize_event(state.done_ev)?;
-
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        state.io_host.as_ptr() as *const f32,
-                        out_rows.as_mut_ptr(),
-                        out_elems,
-                    );
-                    out_rows.set_len(out_elems);
-                }
+                self.rt
+                    .copy_dtoh_pinned_async(&mut state.io_host, 0, out_dev, out_bytes, st)?;
+                state.done_ev.record(st)?;
+                state.done_ev.synchronize()?;
+                let out_rows = state.io_host.as_f32_slice()[..out_elems].to_vec();
 
                 let arc_entry = Arc::new(CachedVisionEmbedding {
                     hash: h,
@@ -2372,7 +2165,7 @@ impl<'a> MuseGlimmerModel<'a> {
 
         let _ = self.rt.blocking_sync_compute();
         let _ = self.rt.blocking_sync_copy();
-        let _ = self.rt.free_bytes(arena);
+        drop(arena_lease);
         run_res?;
 
         self.profile.vision_ns = self
@@ -2384,6 +2177,7 @@ impl<'a> MuseGlimmerModel<'a> {
 
     pub fn clear_vision_cache(&mut self) {
         self.vision_cache = VisionMediaCache::default();
+        self.vision_embed_cache.clear();
     }
 
     pub fn encode_images_dynamic(
@@ -2414,7 +2208,7 @@ impl<'a> MuseGlimmerModel<'a> {
         self.rt.bind_current_thread()?;
         if self.vision_state.is_none() {
             self.vision_state = Some(MuseGlimmerVisionState::load(
-                self.rt,
+                &self.rt,
                 &self.basalt,
                 &vcfg,
                 self.cfg.hidden_size,
@@ -2451,7 +2245,8 @@ impl<'a> MuseGlimmerModel<'a> {
             let state = self.vision_state.as_ref().unwrap();
             state.carve_workspace(0, max_patches, &vcfg, e).total_bytes
         };
-        let arena = self.rt.alloc_bytes(arena_bytes)?;
+        let arena_lease = self.borrow_vision_workspace(arena_bytes, None)?;
+        let arena = arena_lease.dev_ptr();
         let mut out_all: Vec<Option<Vec<f32>>> = vec![None; image_bytes.len()];
 
         let run_res = (|| -> Result<(), ModelError> {
@@ -2460,23 +2255,22 @@ impl<'a> MuseGlimmerModel<'a> {
             let st = self.rt.compute_stream;
             let gs = state.gs;
             let ls = state.ls;
-            let w_base = state.weights_host.as_ptr();
 
-            self.rt.copy_htod_async_raw(
+            self.rt.copy_htod_pinned_async(
                 ws.small_globals,
-                w_base as *const c_void,
+                &state.weights_host,
+                0,
                 gs.small_bytes,
                 st,
             )?;
             let proj_all_bytes = (gs.g_proj_host + gs.g_proj_bytes) - gs.g_fc1_host;
-            unsafe {
-                self.rt.copy_htod_raw_async(
-                    ws.proj_stage,
-                    w_base.add(gs.g_fc1_host),
-                    proj_all_bytes,
-                    st,
-                )?;
-            }
+            self.rt.copy_htod_pinned_async(
+                ws.proj_stage,
+                &state.weights_host,
+                gs.g_fc1_host,
+                proj_all_bytes,
+                st,
+            )?;
             self.rt.blocking_sync_compute()?;
             let d_res = ws.small_globals;
             let fc1_dev = ws.proj_stage;
@@ -2517,59 +2311,24 @@ impl<'a> MuseGlimmerModel<'a> {
                 }
                 let n_full_blocks = (tab_win.len() / 4) - n_win_blocks;
 
-                self.rt.copy_htod_async_raw(
-                    ws.rgb,
-                    rgb.as_ptr() as *const c_void,
-                    rgb.len(),
-                    st,
-                )?;
-                self.rt.copy_htod_async_raw(
-                    ws.order,
-                    order.as_ptr() as *const c_void,
-                    order.len() * 4,
-                    st,
-                )?;
-                self.rt.copy_htod_async_raw(
-                    ws.at,
-                    at_place.as_ptr() as *const c_void,
-                    at_place.len() * 4,
-                    st,
-                )?;
-                self.rt.copy_htod_async_raw(
-                    ws.blocks,
-                    tab_win.as_ptr() as *const c_void,
-                    tab_win.len() * 4,
-                    st,
-                )?;
+                self.rt.copy_htod_slice_async(ws.rgb, &rgb, st)?;
+                self.rt.copy_htod_slice_async(ws.order, &order, st)?;
+                self.rt.copy_htod_slice_async(ws.at, &at_place, st)?;
+                self.rt.copy_htod_slice_async(ws.blocks, &tab_win, st)?;
                 self.rt.blocking_sync_compute()?;
 
-                {
-                    let mut p_rgb_a = ws.rgb;
-                    let mut p_rgb_b: CuDevicePtr = 0;
-                    let mut p_gw = gw as u32;
-                    let mut p_out = ws.big1;
-                    let mut args: [*mut c_void; 4] = [
-                        &mut p_rgb_a as *mut CuDevicePtr as *mut c_void,
-                        &mut p_rgb_b as *mut CuDevicePtr as *mut c_void,
-                        &mut p_gw as *mut u32 as *mut c_void,
-                        &mut p_out as *mut CuDevicePtr as *mut c_void,
-                    ];
-                    unsafe {
-                        check_cu((self.rt.api.cu_launch_kernel)(
-                            self.gl_kernels.vis_patch_rows,
-                            n as u32,
-                            1,
-                            1,
-                            256,
-                            1,
-                            1,
-                            0,
-                            st,
-                            args.as_mut_ptr(),
-                            std::ptr::null_mut(),
-                        ))?;
-                    }
-                }
+                self.gl_kernels.vis_patch_rows.launch(
+                    st,
+                    (n as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &[
+                        KernelArg::Ptr(ws.rgb),
+                        KernelArg::Ptr(0),
+                        KernelArg::U32(gw as u32),
+                        KernelArg::Ptr(ws.big1),
+                    ],
+                )?;
                 self.gemm.matmul_ex(
                     st,
                     GemmExOp {
@@ -2593,47 +2352,25 @@ impl<'a> MuseGlimmerModel<'a> {
                         d_scale: None,
                     },
                 )?;
-                {
-                    let mut p_emb = ws.big2;
-                    let mut p_ord = ws.order;
-                    let mut p_pos = d_res + gs.g_pos as u64;
-                    let mut p_lnw = d_res + gs.g_pre_w as u64;
-                    let mut p_lnb = d_res + gs.g_pre_b as u64;
-                    let mut p_x = ws.x;
-                    let mut p_grid = grid as u32;
-                    let mut p_w = w as u32;
-                    let mut p_gh = gh as u32;
-                    let mut p_gw = gw as u32;
-                    let mut p_eps = vcfg.layer_norm_eps as f32;
-                    let mut args: [*mut c_void; 11] = [
-                        &mut p_emb as *mut CuDevicePtr as *mut c_void,
-                        &mut p_ord as *mut CuDevicePtr as *mut c_void,
-                        &mut p_pos as *mut CuDevicePtr as *mut c_void,
-                        &mut p_lnw as *mut CuDevicePtr as *mut c_void,
-                        &mut p_lnb as *mut CuDevicePtr as *mut c_void,
-                        &mut p_x as *mut CuDevicePtr as *mut c_void,
-                        &mut p_grid as *mut u32 as *mut c_void,
-                        &mut p_w as *mut u32 as *mut c_void,
-                        &mut p_gh as *mut u32 as *mut c_void,
-                        &mut p_gw as *mut u32 as *mut c_void,
-                        &mut p_eps as *mut f32 as *mut c_void,
-                    ];
-                    unsafe {
-                        check_cu((self.rt.api.cu_launch_kernel)(
-                            self.gl_kernels.vis_pos_ln_pre,
-                            n as u32,
-                            1,
-                            1,
-                            256,
-                            1,
-                            1,
-                            0,
-                            st,
-                            args.as_mut_ptr(),
-                            std::ptr::null_mut(),
-                        ))?;
-                    }
-                }
+                self.gl_kernels.vis_pos_ln_pre.launch(
+                    st,
+                    (n as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &[
+                        KernelArg::Ptr(ws.big2),
+                        KernelArg::Ptr(ws.order),
+                        KernelArg::Ptr(d_res + gs.g_pos as u64),
+                        KernelArg::Ptr(d_res + gs.g_pre_w as u64),
+                        KernelArg::Ptr(d_res + gs.g_pre_b as u64),
+                        KernelArg::Ptr(ws.x),
+                        KernelArg::U32(grid as u32),
+                        KernelArg::U32(w as u32),
+                        KernelArg::U32(gh as u32),
+                        KernelArg::U32(gw as u32),
+                        KernelArg::F32(vcfg.layer_norm_eps as f32),
+                    ],
+                )?;
 
                 let q_dev = ws.big1;
                 let k_dev = q_dev + (n * w * 2) as u64;
@@ -2643,14 +2380,13 @@ impl<'a> MuseGlimmerModel<'a> {
 
                 for l in 0..vcfg.block_count {
                     let lb = ws.layer[0];
-                    unsafe {
-                        self.rt.copy_htod_raw_async(
-                            lb,
-                            w_base.add(gs.layers_host_base + l * ls.total_bytes),
-                            ls.total_bytes,
-                            st,
-                        )?;
-                    }
+                    self.rt.copy_htod_pinned_async(
+                        lb,
+                        &state.weights_host,
+                        gs.layers_host_base + l * ls.total_bytes,
+                        ls.total_bytes,
+                        st,
+                    )?;
                     self.rt.blocking_sync_compute()?;
                     let up_scale = state.up_scales[l];
 
@@ -2660,39 +2396,21 @@ impl<'a> MuseGlimmerModel<'a> {
                         let sc_off = mxfp8_planes_scale_offset(rc as u32, w as u32) as u64;
                         let codes = ws.mx8_scratch;
                         let scales = codes + sc_off;
-                        {
-                            let mut p_x = ws.x + (r0 * w * 4) as u64;
-                            let mut p_w_ln = lb + ls.ln1w as u64;
-                            let mut p_b_ln = lb + ls.ln1b as u64;
-                            let mut p_c = codes;
-                            let mut p_s = scales;
-                            let mut p_wdim = w as u32;
-                            let mut p_eps = vcfg.layer_norm_eps as f32;
-                            let mut args: [*mut c_void; 7] = [
-                                &mut p_x as *mut CuDevicePtr as *mut c_void,
-                                &mut p_w_ln as *mut CuDevicePtr as *mut c_void,
-                                &mut p_b_ln as *mut CuDevicePtr as *mut c_void,
-                                &mut p_c as *mut CuDevicePtr as *mut c_void,
-                                &mut p_s as *mut CuDevicePtr as *mut c_void,
-                                &mut p_wdim as *mut u32 as *mut c_void,
-                                &mut p_eps as *mut f32 as *mut c_void,
-                            ];
-                            unsafe {
-                                check_cu((self.rt.api.cu_launch_kernel)(
-                                    self.gl_kernels.vis_ln_mx8,
-                                    rc as u32,
-                                    1,
-                                    1,
-                                    256,
-                                    1,
-                                    1,
-                                    0,
-                                    st,
-                                    args.as_mut_ptr(),
-                                    std::ptr::null_mut(),
-                                ))?;
-                            }
-                        }
+                        self.gl_kernels.vis_ln_mx8.launch(
+                            st,
+                            (rc as u32, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &[
+                                KernelArg::Ptr(ws.x + (r0 * w * 4) as u64),
+                                KernelArg::Ptr(lb + ls.ln1w as u64),
+                                KernelArg::Ptr(lb + ls.ln1b as u64),
+                                KernelArg::Ptr(codes),
+                                KernelArg::Ptr(scales),
+                                KernelArg::U32(w as u32),
+                                KernelArg::F32(vcfg.layer_norm_eps as f32),
+                            ],
+                        )?;
                         self.kernels.mxfp8_dense_planes(
                             st,
                             MxFp8DensePlanesParams {
@@ -2708,47 +2426,25 @@ impl<'a> MuseGlimmerModel<'a> {
                                 enable_pdl: false,
                             },
                         )?;
-                        {
-                            let mut p_qkv = ws.cbuf;
-                            let mut p_bias = lb + ls.qkv_b as u64;
-                            let mut p_ord = ws.order;
-                            let mut p_inv = ws.small_globals + gs.g_inv_freq as u64;
-                            let mut p_q = q_dev;
-                            let mut p_k = k_dev;
-                            let mut p_v = v_dev;
-                            let mut p_gw = gw as u32;
-                            let mut p_r0 = r0 as u32;
-                            let mut p_nt = n as u32;
-                            let mut p_heads = heads as u32;
-                            let mut args: [*mut c_void; 11] = [
-                                &mut p_qkv as *mut CuDevicePtr as *mut c_void,
-                                &mut p_bias as *mut CuDevicePtr as *mut c_void,
-                                &mut p_ord as *mut CuDevicePtr as *mut c_void,
-                                &mut p_inv as *mut CuDevicePtr as *mut c_void,
-                                &mut p_q as *mut CuDevicePtr as *mut c_void,
-                                &mut p_k as *mut CuDevicePtr as *mut c_void,
-                                &mut p_v as *mut CuDevicePtr as *mut c_void,
-                                &mut p_gw as *mut u32 as *mut c_void,
-                                &mut p_r0 as *mut u32 as *mut c_void,
-                                &mut p_nt as *mut u32 as *mut c_void,
-                                &mut p_heads as *mut u32 as *mut c_void,
-                            ];
-                            unsafe {
-                                check_cu((self.rt.api.cu_launch_kernel)(
-                                    self.gl_kernels.vis_qkv_rope2d_bf16,
-                                    rc as u32,
-                                    1,
-                                    1,
-                                    256,
-                                    1,
-                                    1,
-                                    0,
-                                    st,
-                                    args.as_mut_ptr(),
-                                    std::ptr::null_mut(),
-                                ))?;
-                            }
-                        }
+                        self.gl_kernels.vis_qkv_rope2d_bf16.launch(
+                            st,
+                            (rc as u32, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &[
+                                KernelArg::Ptr(ws.cbuf),
+                                KernelArg::Ptr(lb + ls.qkv_b as u64),
+                                KernelArg::Ptr(ws.order),
+                                KernelArg::Ptr(ws.small_globals + gs.g_inv_freq as u64),
+                                KernelArg::Ptr(q_dev),
+                                KernelArg::Ptr(k_dev),
+                                KernelArg::Ptr(v_dev),
+                                KernelArg::U32(gw as u32),
+                                KernelArg::U32(r0 as u32),
+                                KernelArg::U32(n as u32),
+                                KernelArg::U32(heads as u32),
+                            ],
+                        )?;
                         r0 += rc;
                     }
 
@@ -2758,41 +2454,22 @@ impl<'a> MuseGlimmerModel<'a> {
                     } else {
                         (ws.blocks, n_win_blocks as u32)
                     };
-                    {
-                        let mut p_q = q_dev;
-                        let mut p_k = k_dev;
-                        let mut p_v = v_dev;
-                        let mut p_tab = tab_ptr;
-                        let mut p_out = att_out_dev;
-                        let mut p_nt = n as u32;
-                        let mut p_heads = heads as u32;
-                        let mut p_scale = 1.0f32 / (96.0f32).sqrt();
-                        let mut args: [*mut c_void; 8] = [
-                            &mut p_q as *mut CuDevicePtr as *mut c_void,
-                            &mut p_k as *mut CuDevicePtr as *mut c_void,
-                            &mut p_v as *mut CuDevicePtr as *mut c_void,
-                            &mut p_tab as *mut CuDevicePtr as *mut c_void,
-                            &mut p_out as *mut CuDevicePtr as *mut c_void,
-                            &mut p_nt as *mut u32 as *mut c_void,
-                            &mut p_heads as *mut u32 as *mut c_void,
-                            &mut p_scale as *mut f32 as *mut c_void,
-                        ];
-                        unsafe {
-                            check_cu((self.rt.api.cu_launch_kernel)(
-                                self.gl_kernels.vis_attn_hd96_tc,
-                                blk_cnt.max(1),
-                                heads as u32,
-                                1,
-                                128,
-                                1,
-                                1,
-                                0,
-                                st,
-                                args.as_mut_ptr(),
-                                std::ptr::null_mut(),
-                            ))?;
-                        }
-                    }
+                    self.gl_kernels.vis_attn_hd96_tc.launch(
+                        st,
+                        (blk_cnt.max(1), heads as u32, 1),
+                        (128, 1, 1),
+                        0,
+                        &[
+                            KernelArg::Ptr(q_dev),
+                            KernelArg::Ptr(k_dev),
+                            KernelArg::Ptr(v_dev),
+                            KernelArg::Ptr(tab_ptr),
+                            KernelArg::Ptr(att_out_dev),
+                            KernelArg::U32(n as u32),
+                            KernelArg::U32(heads as u32),
+                            KernelArg::F32(1.0f32 / (96.0f32).sqrt()),
+                        ],
+                    )?;
 
                     let mut ar0 = 0usize;
                     while ar0 < n {
@@ -2800,42 +2477,23 @@ impl<'a> MuseGlimmerModel<'a> {
                         let sc_off = mxfp8_planes_scale_offset(rc as u32, w as u32) as u64;
                         let codes = ws.mx8_scratch;
                         let scales = codes + sc_off;
-                        {
-                            let mut p_x = att_out_dev + (ar0 * w * 4) as u64;
-                            let mut p_b: CuDevicePtr = 0;
-                            let mut p_c = codes;
-                            let mut p_s = scales;
-                            let mut p_rows = rc as u32;
-                            let mut p_vc = w as u32;
-                            let mut p_pc = w as u32;
-                            let mut p_gelu = 0u32;
-                            let mut args: [*mut c_void; 8] = [
-                                &mut p_x as *mut CuDevicePtr as *mut c_void,
-                                &mut p_b as *mut CuDevicePtr as *mut c_void,
-                                &mut p_c as *mut CuDevicePtr as *mut c_void,
-                                &mut p_s as *mut CuDevicePtr as *mut c_void,
-                                &mut p_rows as *mut u32 as *mut c_void,
-                                &mut p_vc as *mut u32 as *mut c_void,
-                                &mut p_pc as *mut u32 as *mut c_void,
-                                &mut p_gelu as *mut u32 as *mut c_void,
-                            ];
-                            let bx = ((w / 128) as u32).div_ceil(8);
-                            unsafe {
-                                check_cu((self.rt.api.cu_launch_kernel)(
-                                    self.gl_kernels.vis_quant_mx8_1term,
-                                    bx,
-                                    rc as u32,
-                                    1,
-                                    256,
-                                    1,
-                                    1,
-                                    0,
-                                    st,
-                                    args.as_mut_ptr(),
-                                    std::ptr::null_mut(),
-                                ))?;
-                            }
-                        }
+                        let bx = ((w / 128) as u32).div_ceil(8);
+                        self.gl_kernels.vis_quant_mx8_1term.launch(
+                            st,
+                            (bx, rc as u32, 1),
+                            (256, 1, 1),
+                            0,
+                            &[
+                                KernelArg::Ptr(att_out_dev + (ar0 * w * 4) as u64),
+                                KernelArg::Ptr(0),
+                                KernelArg::Ptr(codes),
+                                KernelArg::Ptr(scales),
+                                KernelArg::U32(rc as u32),
+                                KernelArg::U32(w as u32),
+                                KernelArg::U32(w as u32),
+                                KernelArg::U32(0),
+                            ],
+                        )?;
                         self.kernels.mxfp8_dense_planes(
                             st,
                             MxFp8DensePlanesParams {
@@ -2851,101 +2509,54 @@ impl<'a> MuseGlimmerModel<'a> {
                                 enable_pdl: false,
                             },
                         )?;
-                        {
-                            let mut p_x = ws.x + (ar0 * w * 4) as u64;
-                            let mut p_g = ws.cbuf;
-                            let mut p_b = lb + ls.out_b as u64;
-                            let mut p_tot = (rc * w) as u64;
-                            let mut p_cols = w as u32;
-                            let mut args: [*mut c_void; 5] = [
-                                &mut p_x as *mut CuDevicePtr as *mut c_void,
-                                &mut p_g as *mut CuDevicePtr as *mut c_void,
-                                &mut p_b as *mut CuDevicePtr as *mut c_void,
-                                &mut p_tot as *mut u64 as *mut c_void,
-                                &mut p_cols as *mut u32 as *mut c_void,
-                            ];
-                            unsafe {
-                                check_cu((self.rt.api.cu_launch_kernel)(
-                                    self.gl_kernels.vis_bias_res,
-                                    p_tot.div_ceil(256) as u32,
-                                    1,
-                                    1,
-                                    256,
-                                    1,
-                                    1,
-                                    0,
-                                    st,
-                                    args.as_mut_ptr(),
-                                    std::ptr::null_mut(),
-                                ))?;
-                            }
-                        }
+                        let p_tot = (rc * w) as u64;
+                        self.gl_kernels.vis_bias_res.launch(
+                            st,
+                            (p_tot.div_ceil(256) as u32, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &[
+                                KernelArg::Ptr(ws.x + (ar0 * w * 4) as u64),
+                                KernelArg::Ptr(ws.cbuf),
+                                KernelArg::Ptr(lb + ls.out_b as u64),
+                                KernelArg::U64(p_tot),
+                                KernelArg::U32(w as u32),
+                            ],
+                        )?;
                         ar0 += rc;
                     }
 
-                    {
-                        let mut p_src = lb + ls.up_w as u64;
-                        let mut p_dst = ws.w_bf16_up;
-                        let mut p_rows = f as u32;
-                        let mut p_cols = w as u32;
-                        let pairs = ((f * w) / 2) as u64;
-                        let mut args: [*mut c_void; 4] = [
-                            &mut p_src as *mut CuDevicePtr as *mut c_void,
-                            &mut p_dst as *mut CuDevicePtr as *mut c_void,
-                            &mut p_rows as *mut u32 as *mut c_void,
-                            &mut p_cols as *mut u32 as *mut c_void,
-                        ];
-                        unsafe {
-                            check_cu((self.rt.api.cu_launch_kernel)(
-                                self.gl_kernels.vis_nvfp4_to_bf16,
-                                pairs.div_ceil(256) as u32,
-                                1,
-                                1,
-                                256,
-                                1,
-                                1,
-                                0,
-                                st,
-                                args.as_mut_ptr(),
-                                std::ptr::null_mut(),
-                            ))?;
-                        }
-                    }
+                    let pairs = ((f * w) / 2) as u64;
+                    self.gl_kernels.vis_nvfp4_to_bf16.launch(
+                        st,
+                        (pairs.div_ceil(256) as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &[
+                            KernelArg::Ptr(lb + ls.up_w as u64),
+                            KernelArg::Ptr(ws.w_bf16_up),
+                            KernelArg::U32(f as u32),
+                            KernelArg::U32(w as u32),
+                        ],
+                    )?;
 
                     let mut fr0 = 0usize;
                     while fr0 < n {
                         let rc = (n - fr0).min(ref_chunk);
-                        {
-                            let mut p_x = ws.x + (fr0 * w * 4) as u64;
-                            let mut p_w_ln = lb + ls.ln2w as u64;
-                            let mut p_b_ln = lb + ls.ln2b as u64;
-                            let mut p_hb = ws.hb;
-                            let mut p_wdim = w as u32;
-                            let mut p_eps = vcfg.layer_norm_eps as f32;
-                            let mut args: [*mut c_void; 6] = [
-                                &mut p_x as *mut CuDevicePtr as *mut c_void,
-                                &mut p_w_ln as *mut CuDevicePtr as *mut c_void,
-                                &mut p_b_ln as *mut CuDevicePtr as *mut c_void,
-                                &mut p_hb as *mut CuDevicePtr as *mut c_void,
-                                &mut p_wdim as *mut u32 as *mut c_void,
-                                &mut p_eps as *mut f32 as *mut c_void,
-                            ];
-                            unsafe {
-                                check_cu((self.rt.api.cu_launch_kernel)(
-                                    self.gl_kernels.vis_ln_bf16,
-                                    rc as u32,
-                                    1,
-                                    1,
-                                    256,
-                                    1,
-                                    1,
-                                    0,
-                                    st,
-                                    args.as_mut_ptr(),
-                                    std::ptr::null_mut(),
-                                ))?;
-                            }
-                        }
+                        self.gl_kernels.vis_ln_bf16.launch(
+                            st,
+                            (rc as u32, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &[
+                                KernelArg::Ptr(ws.x + (fr0 * w * 4) as u64),
+                                KernelArg::Ptr(lb + ls.ln2w as u64),
+                                KernelArg::Ptr(lb + ls.ln2b as u64),
+                                KernelArg::Ptr(ws.hb),
+                                KernelArg::U32(w as u32),
+                                KernelArg::F32(vcfg.layer_norm_eps as f32),
+                            ],
+                        )?;
                         self.gemm.matmul_ex(
                             st,
                             GemmExOp {
@@ -2972,42 +2583,23 @@ impl<'a> MuseGlimmerModel<'a> {
                         let sc_off = mxfp8_planes_scale_offset(rc as u32, ls.f_pad as u32) as u64;
                         let codes = ws.mx8_scratch;
                         let scales = codes + sc_off;
-                        {
-                            let mut p_x = ws.cbuf;
-                            let mut p_b = lb + ls.up_b as u64;
-                            let mut p_c = codes;
-                            let mut p_s = scales;
-                            let mut p_rows = rc as u32;
-                            let mut p_vc = f as u32;
-                            let mut p_pc = ls.f_pad as u32;
-                            let mut p_gelu = 1u32;
-                            let mut args: [*mut c_void; 8] = [
-                                &mut p_x as *mut CuDevicePtr as *mut c_void,
-                                &mut p_b as *mut CuDevicePtr as *mut c_void,
-                                &mut p_c as *mut CuDevicePtr as *mut c_void,
-                                &mut p_s as *mut CuDevicePtr as *mut c_void,
-                                &mut p_rows as *mut u32 as *mut c_void,
-                                &mut p_vc as *mut u32 as *mut c_void,
-                                &mut p_pc as *mut u32 as *mut c_void,
-                                &mut p_gelu as *mut u32 as *mut c_void,
-                            ];
-                            let bx = ((ls.f_pad / 128) as u32).div_ceil(8);
-                            unsafe {
-                                check_cu((self.rt.api.cu_launch_kernel)(
-                                    self.gl_kernels.vis_quant_mx8_1term,
-                                    bx,
-                                    rc as u32,
-                                    1,
-                                    256,
-                                    1,
-                                    1,
-                                    0,
-                                    st,
-                                    args.as_mut_ptr(),
-                                    std::ptr::null_mut(),
-                                ))?;
-                            }
-                        }
+                        let bx = ((ls.f_pad / 128) as u32).div_ceil(8);
+                        self.gl_kernels.vis_quant_mx8_1term.launch(
+                            st,
+                            (bx, rc as u32, 1),
+                            (256, 1, 1),
+                            0,
+                            &[
+                                KernelArg::Ptr(ws.cbuf),
+                                KernelArg::Ptr(lb + ls.up_b as u64),
+                                KernelArg::Ptr(codes),
+                                KernelArg::Ptr(scales),
+                                KernelArg::U32(rc as u32),
+                                KernelArg::U32(f as u32),
+                                KernelArg::U32(ls.f_pad as u32),
+                                KernelArg::U32(1),
+                            ],
+                        )?;
                         self.kernels.mxfp8_dense_planes(
                             st,
                             MxFp8DensePlanesParams {
@@ -3023,76 +2615,42 @@ impl<'a> MuseGlimmerModel<'a> {
                                 enable_pdl: false,
                             },
                         )?;
-                        {
-                            let mut p_x = ws.x + (fr0 * w * 4) as u64;
-                            let mut p_g = ws.cbuf;
-                            let mut p_b = lb + ls.down_b as u64;
-                            let mut p_tot = (rc * w) as u64;
-                            let mut p_cols = w as u32;
-                            let mut args: [*mut c_void; 5] = [
-                                &mut p_x as *mut CuDevicePtr as *mut c_void,
-                                &mut p_g as *mut CuDevicePtr as *mut c_void,
-                                &mut p_b as *mut CuDevicePtr as *mut c_void,
-                                &mut p_tot as *mut u64 as *mut c_void,
-                                &mut p_cols as *mut u32 as *mut c_void,
-                            ];
-                            unsafe {
-                                check_cu((self.rt.api.cu_launch_kernel)(
-                                    self.gl_kernels.vis_bias_res,
-                                    p_tot.div_ceil(256) as u32,
-                                    1,
-                                    1,
-                                    256,
-                                    1,
-                                    1,
-                                    0,
-                                    st,
-                                    args.as_mut_ptr(),
-                                    std::ptr::null_mut(),
-                                ))?;
-                            }
-                        }
+                        let p_tot = (rc * w) as u64;
+                        self.gl_kernels.vis_bias_res.launch(
+                            st,
+                            (p_tot.div_ceil(256) as u32, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &[
+                                KernelArg::Ptr(ws.x + (fr0 * w * 4) as u64),
+                                KernelArg::Ptr(ws.cbuf),
+                                KernelArg::Ptr(lb + ls.down_b as u64),
+                                KernelArg::U64(p_tot),
+                                KernelArg::U32(w as u32),
+                            ],
+                        )?;
                         fr0 += rc;
                     }
                     self.rt.blocking_sync_compute()?;
                 }
 
                 let shuf_dev = ws.big1;
-                {
-                    let mut p_x = ws.x;
-                    let mut p_at = ws.at;
-                    let mut p_w_ln = d_res + gs.g_post_w as u64;
-                    let mut p_b_ln = d_res + gs.g_post_b as u64;
-                    let mut p_shuf = shuf_dev;
-                    let mut p_wdim = w as u32;
-                    let mut p_gw = gw as u32;
-                    let mut p_eps = vcfg.layer_norm_eps as f32;
-                    let mut args: [*mut c_void; 8] = [
-                        &mut p_x as *mut CuDevicePtr as *mut c_void,
-                        &mut p_at as *mut CuDevicePtr as *mut c_void,
-                        &mut p_w_ln as *mut CuDevicePtr as *mut c_void,
-                        &mut p_b_ln as *mut CuDevicePtr as *mut c_void,
-                        &mut p_shuf as *mut CuDevicePtr as *mut c_void,
-                        &mut p_wdim as *mut u32 as *mut c_void,
-                        &mut p_gw as *mut u32 as *mut c_void,
-                        &mut p_eps as *mut f32 as *mut c_void,
-                    ];
-                    unsafe {
-                        check_cu((self.rt.api.cu_launch_kernel)(
-                            self.gl_kernels.vis_post_shuffle,
-                            n as u32,
-                            1,
-                            1,
-                            256,
-                            1,
-                            1,
-                            0,
-                            st,
-                            args.as_mut_ptr(),
-                            std::ptr::null_mut(),
-                        ))?;
-                    }
-                }
+                self.gl_kernels.vis_post_shuffle.launch(
+                    st,
+                    (n as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &[
+                        KernelArg::Ptr(ws.x),
+                        KernelArg::Ptr(ws.at),
+                        KernelArg::Ptr(d_res + gs.g_post_w as u64),
+                        KernelArg::Ptr(d_res + gs.g_post_b as u64),
+                        KernelArg::Ptr(shuf_dev),
+                        KernelArg::U32(w as u32),
+                        KernelArg::U32(gw as u32),
+                        KernelArg::F32(vcfg.layer_norm_eps as f32),
+                    ],
+                )?;
                 let proj_f32_dev = ws.big2;
                 let proj_bf16_dev = ws.x;
                 self.gemm.matmul_ex(
@@ -3118,35 +2676,20 @@ impl<'a> MuseGlimmerModel<'a> {
                         d_scale: None,
                     },
                 )?;
-                {
-                    let mut p_x = proj_f32_dev;
-                    let mut p_b: CuDevicePtr = 0;
-                    let mut p_hb = proj_bf16_dev;
-                    let mut p_tot = (nm * p_dim) as u64;
-                    let mut p_cols = p_dim as u32;
-                    let mut args: [*mut c_void; 5] = [
-                        &mut p_x as *mut CuDevicePtr as *mut c_void,
-                        &mut p_b as *mut CuDevicePtr as *mut c_void,
-                        &mut p_hb as *mut CuDevicePtr as *mut c_void,
-                        &mut p_tot as *mut u64 as *mut c_void,
-                        &mut p_cols as *mut u32 as *mut c_void,
-                    ];
-                    unsafe {
-                        check_cu((self.rt.api.cu_launch_kernel)(
-                            self.gl_kernels.vis_bias_gelu_bf16,
-                            p_tot.div_ceil(256) as u32,
-                            1,
-                            1,
-                            256,
-                            1,
-                            1,
-                            0,
-                            st,
-                            args.as_mut_ptr(),
-                            std::ptr::null_mut(),
-                        ))?;
-                    }
-                }
+                let p_tot = (nm * p_dim) as u64;
+                self.gl_kernels.vis_bias_gelu_bf16.launch(
+                    st,
+                    (p_tot.div_ceil(256) as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &[
+                        KernelArg::Ptr(proj_f32_dev),
+                        KernelArg::Ptr(0),
+                        KernelArg::Ptr(proj_bf16_dev),
+                        KernelArg::U64(p_tot),
+                        KernelArg::U32(p_dim as u32),
+                    ],
+                )?;
                 self.gemm.matmul_ex(
                     st,
                     GemmExOp {
@@ -3170,35 +2713,19 @@ impl<'a> MuseGlimmerModel<'a> {
                         d_scale: None,
                     },
                 )?;
-                {
-                    let mut p_x = proj_f32_dev;
-                    let mut p_b: CuDevicePtr = 0;
-                    let mut p_hb = proj_bf16_dev;
-                    let mut p_tot = (nm * p_dim) as u64;
-                    let mut p_cols = p_dim as u32;
-                    let mut args: [*mut c_void; 5] = [
-                        &mut p_x as *mut CuDevicePtr as *mut c_void,
-                        &mut p_b as *mut CuDevicePtr as *mut c_void,
-                        &mut p_hb as *mut CuDevicePtr as *mut c_void,
-                        &mut p_tot as *mut u64 as *mut c_void,
-                        &mut p_cols as *mut u32 as *mut c_void,
-                    ];
-                    unsafe {
-                        check_cu((self.rt.api.cu_launch_kernel)(
-                            self.gl_kernels.vis_bias_gelu_bf16,
-                            p_tot.div_ceil(256) as u32,
-                            1,
-                            1,
-                            256,
-                            1,
-                            1,
-                            0,
-                            st,
-                            args.as_mut_ptr(),
-                            std::ptr::null_mut(),
-                        ))?;
-                    }
-                }
+                self.gl_kernels.vis_bias_gelu_bf16.launch(
+                    st,
+                    (p_tot.div_ceil(256) as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &[
+                        KernelArg::Ptr(proj_f32_dev),
+                        KernelArg::Ptr(0),
+                        KernelArg::Ptr(proj_bf16_dev),
+                        KernelArg::U64(p_tot),
+                        KernelArg::U32(p_dim as u32),
+                    ],
+                )?;
                 let out_dev = ws.big1;
                 self.gemm.matmul_ex(
                     st,
@@ -3223,38 +2750,19 @@ impl<'a> MuseGlimmerModel<'a> {
                         d_scale: None,
                     },
                 )?;
-                {
-                    let mut p_y = out_dev;
-                    let mut p_cols = e as u32;
-                    let mut p_eps = self.cfg.rms_eps as f32;
-                    let mut args: [*mut c_void; 3] = [
-                        &mut p_y as *mut CuDevicePtr as *mut c_void,
-                        &mut p_cols as *mut u32 as *mut c_void,
-                        &mut p_eps as *mut f32 as *mut c_void,
-                    ];
-                    unsafe {
-                        check_cu((self.rt.api.cu_launch_kernel)(
-                            self.gl_kernels.vis_rms_inplace,
-                            nm as u32,
-                            1,
-                            1,
-                            256,
-                            1,
-                            1,
-                            0,
-                            st,
-                            args.as_mut_ptr(),
-                            std::ptr::null_mut(),
-                        ))?;
-                    }
-                }
-                let mut out_rows = vec![0.0f32; nm * e];
-                self.rt.copy_dtoh_async_raw(
-                    out_rows.as_mut_ptr() as *mut c_void,
-                    out_dev,
-                    out_rows.len() * 4,
+                self.gl_kernels.vis_rms_inplace.launch(
                     st,
+                    (nm as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &[
+                        KernelArg::Ptr(out_dev),
+                        KernelArg::U32(e as u32),
+                        KernelArg::F32(self.cfg.rms_eps as f32),
+                    ],
                 )?;
+                let mut out_rows = vec![0.0f32; nm * e];
+                self.rt.copy_dtoh_slice_async(&mut out_rows, out_dev, st)?;
                 self.rt.blocking_sync_compute()?;
                 out_all[idx] = Some(out_rows);
             }
@@ -3262,7 +2770,7 @@ impl<'a> MuseGlimmerModel<'a> {
         })();
 
         let _ = self.rt.blocking_sync_compute();
-        let _ = self.rt.free_bytes(arena);
+        drop(arena_lease);
         run_res?;
         Ok(out_all.into_iter().map(|r| r.unwrap()).collect())
     }
@@ -3356,14 +2864,16 @@ impl<'a> MuseGlimmerModel<'a> {
         let o_shuf = take(max_nm * 4 * w * 2);
 
         let arena_bytes = align_up(cur, TENSOR_ALIGN);
-        let arena = self.rt.alloc_bytes(arena_bytes)?;
+        let arena_lease = self.borrow_vision_workspace(arena_bytes, None)?;
+        let arena = arena_lease.dev_ptr();
         let mut results: Vec<Option<Vec<f32>>> = vec![None; image_bytes.len()];
 
         let run_res = (|| -> Result<(), ModelError> {
             let mut ring = DirectUringReader::new(8, 64 << 10)
                 .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
             let mut parts: HashMap<u8, DirectFile> = HashMap::new();
-            let mut io_stage = HostMmapBuffer::alloc((16 << 20) + 2 * DIRECT_IO_ALIGN, 0)?;
+            let mut io_stage = HostMmapBuffer::alloc((16 << 20) + 2 * DIRECT_IO_ALIGN, 0)
+                .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
             let pinned_cap = align_up(
                 raw_w_max
                     .max(w * patch_row * 4)
@@ -3376,17 +2886,13 @@ impl<'a> MuseGlimmerModel<'a> {
                     .max(max_tab_bytes),
                 DIRECT_IO_ALIGN,
             );
-            let mut pinned = PinnedHostMmap::alloc_and_register(self.rt, pinned_cap, 0)?;
+            let mut pinned = PinnedHostMmap::alloc_and_register(&self.rt, pinned_cap, 0)?;
             let st = self.rt.compute_stream;
 
             let mut upload_sync = |dst: CuDevicePtr, bytes: &[u8]| -> Result<(), ModelError> {
-                pinned.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
-                self.rt.copy_htod_async_raw(
-                    dst,
-                    pinned.as_ptr() as *const c_void,
-                    bytes.len(),
-                    st,
-                )?;
+                pinned.copy_from_slice_at(0, bytes)?;
+                self.rt
+                    .copy_htod_pinned_async(dst, &pinned, 0, bytes.len(), st)?;
                 self.rt.blocking_sync_compute()?;
                 Ok(())
             };
@@ -3489,33 +2995,18 @@ impl<'a> MuseGlimmerModel<'a> {
                 let tab_bytes: Vec<u8> = tab_win.iter().flat_map(|v| v.to_le_bytes()).collect();
                 upload_sync(arena + o_blocks as u64, &tab_bytes)?;
 
-                {
-                    let mut p_rgb_a = arena + o_rgb as u64;
-                    let mut p_rgb_b: CuDevicePtr = 0;
-                    let mut p_gw = gw as u32;
-                    let mut p_out = arena + o_patch_rows as u64;
-                    let mut args: [*mut c_void; 4] = [
-                        &mut p_rgb_a as *mut CuDevicePtr as *mut c_void,
-                        &mut p_rgb_b as *mut CuDevicePtr as *mut c_void,
-                        &mut p_gw as *mut u32 as *mut c_void,
-                        &mut p_out as *mut CuDevicePtr as *mut c_void,
-                    ];
-                    unsafe {
-                        check_cu((self.rt.api.cu_launch_kernel)(
-                            self.gl_kernels.vis_patch_rows,
-                            n as u32,
-                            1,
-                            1,
-                            256,
-                            1,
-                            1,
-                            0,
-                            st,
-                            args.as_mut_ptr(),
-                            std::ptr::null_mut(),
-                        ))?;
-                    }
-                }
+                self.gl_kernels.vis_patch_rows.launch(
+                    st,
+                    (n as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &[
+                        KernelArg::Ptr(arena + o_rgb as u64),
+                        KernelArg::Ptr(0),
+                        KernelArg::U32(gw as u32),
+                        KernelArg::Ptr(arena + o_patch_rows as u64),
+                    ],
+                )?;
 
                 self.gemm.matmul_ex(
                     st,
@@ -3541,47 +3032,25 @@ impl<'a> MuseGlimmerModel<'a> {
                     },
                 )?;
 
-                {
-                    let mut p_emb = arena + o_emb as u64;
-                    let mut p_ord = arena + o_order as u64;
-                    let mut p_pos = arena + o_g_pos as u64;
-                    let mut p_lnw = arena + o_g_pre_w as u64;
-                    let mut p_lnb = arena + o_g_pre_b as u64;
-                    let mut p_x = arena + o_x as u64;
-                    let mut p_grid = grid as u32;
-                    let mut p_w = w as u32;
-                    let mut p_gh = gh as u32;
-                    let mut p_gw = gw as u32;
-                    let mut p_eps = vcfg.layer_norm_eps as f32;
-                    let mut args: [*mut c_void; 11] = [
-                        &mut p_emb as *mut CuDevicePtr as *mut c_void,
-                        &mut p_ord as *mut CuDevicePtr as *mut c_void,
-                        &mut p_pos as *mut CuDevicePtr as *mut c_void,
-                        &mut p_lnw as *mut CuDevicePtr as *mut c_void,
-                        &mut p_lnb as *mut CuDevicePtr as *mut c_void,
-                        &mut p_x as *mut CuDevicePtr as *mut c_void,
-                        &mut p_grid as *mut u32 as *mut c_void,
-                        &mut p_w as *mut u32 as *mut c_void,
-                        &mut p_gh as *mut u32 as *mut c_void,
-                        &mut p_gw as *mut u32 as *mut c_void,
-                        &mut p_eps as *mut f32 as *mut c_void,
-                    ];
-                    unsafe {
-                        check_cu((self.rt.api.cu_launch_kernel)(
-                            self.gl_kernels.vis_pos_ln_pre,
-                            n as u32,
-                            1,
-                            1,
-                            256,
-                            1,
-                            1,
-                            0,
-                            st,
-                            args.as_mut_ptr(),
-                            std::ptr::null_mut(),
-                        ))?;
-                    }
-                }
+                self.gl_kernels.vis_pos_ln_pre.launch(
+                    st,
+                    (n as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &[
+                        KernelArg::Ptr(arena + o_emb as u64),
+                        KernelArg::Ptr(arena + o_order as u64),
+                        KernelArg::Ptr(arena + o_g_pos as u64),
+                        KernelArg::Ptr(arena + o_g_pre_w as u64),
+                        KernelArg::Ptr(arena + o_g_pre_b as u64),
+                        KernelArg::Ptr(arena + o_x as u64),
+                        KernelArg::U32(grid as u32),
+                        KernelArg::U32(w as u32),
+                        KernelArg::U32(gh as u32),
+                        KernelArg::U32(gw as u32),
+                        KernelArg::F32(vcfg.layer_norm_eps as f32),
+                    ],
+                )?;
 
                 for l in 0..vcfg.block_count {
                     let pfx = format!("v.blk.{l}");
@@ -3614,66 +3083,34 @@ impl<'a> MuseGlimmerModel<'a> {
                     )?;
                     upload_sync(arena + o_l_raw as u64, &qkv_raw)?;
 
-                    {
-                        let mut p_x = arena + o_x as u64;
-                        let mut p_w_ln = arena + o_l_ln1w as u64;
-                        let mut p_b_ln = arena + o_l_ln1b as u64;
-                        let mut p_hb = arena + o_hb as u64;
-                        let mut p_wdim = w as u32;
-                        let mut p_eps = vcfg.layer_norm_eps as f32;
-                        let mut args: [*mut c_void; 6] = [
-                            &mut p_x as *mut CuDevicePtr as *mut c_void,
-                            &mut p_w_ln as *mut CuDevicePtr as *mut c_void,
-                            &mut p_b_ln as *mut CuDevicePtr as *mut c_void,
-                            &mut p_hb as *mut CuDevicePtr as *mut c_void,
-                            &mut p_wdim as *mut u32 as *mut c_void,
-                            &mut p_eps as *mut f32 as *mut c_void,
-                        ];
-                        unsafe {
-                            check_cu((self.rt.api.cu_launch_kernel)(
-                                self.gl_kernels.vis_ln_bf16,
-                                n as u32,
-                                1,
-                                1,
-                                256,
-                                1,
-                                1,
-                                0,
-                                st,
-                                args.as_mut_ptr(),
-                                std::ptr::null_mut(),
-                            ))?;
-                        }
-                    }
+                    self.gl_kernels.vis_ln_bf16.launch(
+                        st,
+                        (n as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &[
+                            KernelArg::Ptr(arena + o_x as u64),
+                            KernelArg::Ptr(arena + o_l_ln1w as u64),
+                            KernelArg::Ptr(arena + o_l_ln1b as u64),
+                            KernelArg::Ptr(arena + o_hb as u64),
+                            KernelArg::U32(w as u32),
+                            KernelArg::F32(vcfg.layer_norm_eps as f32),
+                        ],
+                    )?;
 
-                    {
-                        let mut p_src = arena + o_l_raw as u64;
-                        let mut p_dst = arena + o_w_bf16 as u64;
-                        let mut p_rows = (3 * w) as u32;
-                        let mut p_cols = w as u32;
-                        let total = (3 * w * w) as u64;
-                        let mut args: [*mut c_void; 4] = [
-                            &mut p_src as *mut CuDevicePtr as *mut c_void,
-                            &mut p_dst as *mut CuDevicePtr as *mut c_void,
-                            &mut p_rows as *mut u32 as *mut c_void,
-                            &mut p_cols as *mut u32 as *mut c_void,
-                        ];
-                        unsafe {
-                            check_cu((self.rt.api.cu_launch_kernel)(
-                                self.gl_kernels.vis_mxfp8_to_bf16,
-                                total.div_ceil(256) as u32,
-                                1,
-                                1,
-                                256,
-                                1,
-                                1,
-                                0,
-                                st,
-                                args.as_mut_ptr(),
-                                std::ptr::null_mut(),
-                            ))?;
-                        }
-                    }
+                    let total_qkv = (3 * w * w) as u64;
+                    self.gl_kernels.vis_mxfp8_to_bf16.launch(
+                        st,
+                        (total_qkv.div_ceil(256) as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &[
+                            KernelArg::Ptr(arena + o_l_raw as u64),
+                            KernelArg::Ptr(arena + o_w_bf16 as u64),
+                            KernelArg::U32((3 * w) as u32),
+                            KernelArg::U32(w as u32),
+                        ],
+                    )?;
 
                     self.gemm.matmul_ex(
                         st,
@@ -3699,47 +3136,25 @@ impl<'a> MuseGlimmerModel<'a> {
                         },
                     )?;
 
-                    {
-                        let mut p_qkv = arena + o_cbuf as u64;
-                        let mut p_bias = arena + o_l_qkv_b as u64;
-                        let mut p_ord = arena + o_order as u64;
-                        let mut p_inv = arena + o_inv_freq as u64;
-                        let mut p_q = arena + o_q as u64;
-                        let mut p_k = arena + o_k as u64;
-                        let mut p_v = arena + o_v as u64;
-                        let mut p_gw = gw as u32;
-                        let mut p_r0 = 0u32;
-                        let mut p_nt = n as u32;
-                        let mut p_heads = heads as u32;
-                        let mut args: [*mut c_void; 11] = [
-                            &mut p_qkv as *mut CuDevicePtr as *mut c_void,
-                            &mut p_bias as *mut CuDevicePtr as *mut c_void,
-                            &mut p_ord as *mut CuDevicePtr as *mut c_void,
-                            &mut p_inv as *mut CuDevicePtr as *mut c_void,
-                            &mut p_q as *mut CuDevicePtr as *mut c_void,
-                            &mut p_k as *mut CuDevicePtr as *mut c_void,
-                            &mut p_v as *mut CuDevicePtr as *mut c_void,
-                            &mut p_gw as *mut u32 as *mut c_void,
-                            &mut p_r0 as *mut u32 as *mut c_void,
-                            &mut p_nt as *mut u32 as *mut c_void,
-                            &mut p_heads as *mut u32 as *mut c_void,
-                        ];
-                        unsafe {
-                            check_cu((self.rt.api.cu_launch_kernel)(
-                                self.gl_kernels.vis_qkv_rope2d,
-                                n as u32,
-                                1,
-                                1,
-                                256,
-                                1,
-                                1,
-                                0,
-                                st,
-                                args.as_mut_ptr(),
-                                std::ptr::null_mut(),
-                            ))?;
-                        }
-                    }
+                    self.gl_kernels.vis_qkv_rope2d.launch(
+                        st,
+                        (n as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &[
+                            KernelArg::Ptr(arena + o_cbuf as u64),
+                            KernelArg::Ptr(arena + o_l_qkv_b as u64),
+                            KernelArg::Ptr(arena + o_order as u64),
+                            KernelArg::Ptr(arena + o_inv_freq as u64),
+                            KernelArg::Ptr(arena + o_q as u64),
+                            KernelArg::Ptr(arena + o_k as u64),
+                            KernelArg::Ptr(arena + o_v as u64),
+                            KernelArg::U32(gw as u32),
+                            KernelArg::U32(0),
+                            KernelArg::U32(n as u32),
+                            KernelArg::U32(heads as u32),
+                        ],
+                    )?;
 
                     let is_full = vcfg.full_attention_pattern.get(l).copied().unwrap_or(false);
                     let (tab_ptr, blk_cnt) = if is_full {
@@ -3750,41 +3165,22 @@ impl<'a> MuseGlimmerModel<'a> {
                     } else {
                         (arena + o_blocks as u64, n_win_blocks as u32)
                     };
-                    {
-                        let mut p_q = arena + o_q as u64;
-                        let mut p_k = arena + o_k as u64;
-                        let mut p_v = arena + o_v as u64;
-                        let mut p_tab = tab_ptr;
-                        let mut p_out = arena + o_hb as u64;
-                        let mut p_nt = n as u32;
-                        let mut p_heads = heads as u32;
-                        let mut p_scale = 1.0f32 / (96.0f32).sqrt();
-                        let mut args: [*mut c_void; 8] = [
-                            &mut p_q as *mut CuDevicePtr as *mut c_void,
-                            &mut p_k as *mut CuDevicePtr as *mut c_void,
-                            &mut p_v as *mut CuDevicePtr as *mut c_void,
-                            &mut p_tab as *mut CuDevicePtr as *mut c_void,
-                            &mut p_out as *mut CuDevicePtr as *mut c_void,
-                            &mut p_nt as *mut u32 as *mut c_void,
-                            &mut p_heads as *mut u32 as *mut c_void,
-                            &mut p_scale as *mut f32 as *mut c_void,
-                        ];
-                        unsafe {
-                            check_cu((self.rt.api.cu_launch_kernel)(
-                                self.gl_kernels.vis_attn_hd96,
-                                blk_cnt.max(1),
-                                heads as u32,
-                                1,
-                                96,
-                                1,
-                                1,
-                                0,
-                                st,
-                                args.as_mut_ptr(),
-                                std::ptr::null_mut(),
-                            ))?;
-                        }
-                    }
+                    self.gl_kernels.vis_attn_hd96.launch(
+                        st,
+                        (blk_cnt.max(1), heads as u32, 1),
+                        (96, 1, 1),
+                        0,
+                        &[
+                            KernelArg::Ptr(arena + o_q as u64),
+                            KernelArg::Ptr(arena + o_k as u64),
+                            KernelArg::Ptr(arena + o_v as u64),
+                            KernelArg::Ptr(tab_ptr),
+                            KernelArg::Ptr(arena + o_hb as u64),
+                            KernelArg::U32(n as u32),
+                            KernelArg::U32(heads as u32),
+                            KernelArg::F32(1.0f32 / (96.0f32).sqrt()),
+                        ],
+                    )?;
 
                     let out_raw = read_direct_tensor_vision(
                         &mut ring,
@@ -3794,34 +3190,19 @@ impl<'a> MuseGlimmerModel<'a> {
                         &format!("{pfx}.attn_out.weight"),
                     )?;
                     upload_sync(arena + o_l_raw as u64, &out_raw)?;
-                    {
-                        let mut p_src = arena + o_l_raw as u64;
-                        let mut p_dst = arena + o_w_bf16 as u64;
-                        let mut p_rows = w as u32;
-                        let mut p_cols = w as u32;
-                        let total = (w * w) as u64;
-                        let mut args: [*mut c_void; 4] = [
-                            &mut p_src as *mut CuDevicePtr as *mut c_void,
-                            &mut p_dst as *mut CuDevicePtr as *mut c_void,
-                            &mut p_rows as *mut u32 as *mut c_void,
-                            &mut p_cols as *mut u32 as *mut c_void,
-                        ];
-                        unsafe {
-                            check_cu((self.rt.api.cu_launch_kernel)(
-                                self.gl_kernels.vis_mxfp8_to_bf16,
-                                total.div_ceil(256) as u32,
-                                1,
-                                1,
-                                256,
-                                1,
-                                1,
-                                0,
-                                st,
-                                args.as_mut_ptr(),
-                                std::ptr::null_mut(),
-                            ))?;
-                        }
-                    }
+                    let total_out = (w * w) as u64;
+                    self.gl_kernels.vis_mxfp8_to_bf16.launch(
+                        st,
+                        (total_out.div_ceil(256) as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &[
+                            KernelArg::Ptr(arena + o_l_raw as u64),
+                            KernelArg::Ptr(arena + o_w_bf16 as u64),
+                            KernelArg::U32(w as u32),
+                            KernelArg::U32(w as u32),
+                        ],
+                    )?;
                     self.gemm.matmul_ex(
                         st,
                         GemmExOp {
@@ -3845,35 +3226,20 @@ impl<'a> MuseGlimmerModel<'a> {
                             d_scale: None,
                         },
                     )?;
-                    {
-                        let mut p_x = arena + o_x as u64;
-                        let mut p_g = arena + o_cbuf as u64;
-                        let mut p_b = arena + o_l_out_b as u64;
-                        let mut p_tot = (n * w) as u64;
-                        let mut p_cols = w as u32;
-                        let mut args: [*mut c_void; 5] = [
-                            &mut p_x as *mut CuDevicePtr as *mut c_void,
-                            &mut p_g as *mut CuDevicePtr as *mut c_void,
-                            &mut p_b as *mut CuDevicePtr as *mut c_void,
-                            &mut p_tot as *mut u64 as *mut c_void,
-                            &mut p_cols as *mut u32 as *mut c_void,
-                        ];
-                        unsafe {
-                            check_cu((self.rt.api.cu_launch_kernel)(
-                                self.gl_kernels.vis_bias_res,
-                                p_tot.div_ceil(256) as u32,
-                                1,
-                                1,
-                                256,
-                                1,
-                                1,
-                                0,
-                                st,
-                                args.as_mut_ptr(),
-                                std::ptr::null_mut(),
-                            ))?;
-                        }
-                    }
+                    let nw_tot = (n * w) as u64;
+                    self.gl_kernels.vis_bias_res.launch(
+                        st,
+                        (nw_tot.div_ceil(256) as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &[
+                            KernelArg::Ptr(arena + o_x as u64),
+                            KernelArg::Ptr(arena + o_cbuf as u64),
+                            KernelArg::Ptr(arena + o_l_out_b as u64),
+                            KernelArg::U64(nw_tot),
+                            KernelArg::U32(w as u32),
+                        ],
+                    )?;
 
                     let up_raw = read_direct_tensor_vision(
                         &mut ring,
@@ -3903,66 +3269,34 @@ impl<'a> MuseGlimmerModel<'a> {
                     ]);
                     upload_sync(arena + o_l_raw as u64, &up_raw)?;
 
-                    {
-                        let mut p_x = arena + o_x as u64;
-                        let mut p_w_ln = arena + o_l_ln2w as u64;
-                        let mut p_b_ln = arena + o_l_ln2b as u64;
-                        let mut p_hb = arena + o_hb as u64;
-                        let mut p_wdim = w as u32;
-                        let mut p_eps = vcfg.layer_norm_eps as f32;
-                        let mut args: [*mut c_void; 6] = [
-                            &mut p_x as *mut CuDevicePtr as *mut c_void,
-                            &mut p_w_ln as *mut CuDevicePtr as *mut c_void,
-                            &mut p_b_ln as *mut CuDevicePtr as *mut c_void,
-                            &mut p_hb as *mut CuDevicePtr as *mut c_void,
-                            &mut p_wdim as *mut u32 as *mut c_void,
-                            &mut p_eps as *mut f32 as *mut c_void,
-                        ];
-                        unsafe {
-                            check_cu((self.rt.api.cu_launch_kernel)(
-                                self.gl_kernels.vis_ln_bf16,
-                                n as u32,
-                                1,
-                                1,
-                                256,
-                                1,
-                                1,
-                                0,
-                                st,
-                                args.as_mut_ptr(),
-                                std::ptr::null_mut(),
-                            ))?;
-                        }
-                    }
+                    self.gl_kernels.vis_ln_bf16.launch(
+                        st,
+                        (n as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &[
+                            KernelArg::Ptr(arena + o_x as u64),
+                            KernelArg::Ptr(arena + o_l_ln2w as u64),
+                            KernelArg::Ptr(arena + o_l_ln2b as u64),
+                            KernelArg::Ptr(arena + o_hb as u64),
+                            KernelArg::U32(w as u32),
+                            KernelArg::F32(vcfg.layer_norm_eps as f32),
+                        ],
+                    )?;
 
-                    {
-                        let mut p_src = arena + o_l_raw as u64;
-                        let mut p_dst = arena + o_w_bf16 as u64;
-                        let mut p_rows = f as u32;
-                        let mut p_cols = w as u32;
-                        let pairs = ((f * w) / 2) as u64;
-                        let mut args: [*mut c_void; 4] = [
-                            &mut p_src as *mut CuDevicePtr as *mut c_void,
-                            &mut p_dst as *mut CuDevicePtr as *mut c_void,
-                            &mut p_rows as *mut u32 as *mut c_void,
-                            &mut p_cols as *mut u32 as *mut c_void,
-                        ];
-                        unsafe {
-                            check_cu((self.rt.api.cu_launch_kernel)(
-                                self.gl_kernels.vis_nvfp4_to_bf16,
-                                pairs.div_ceil(256) as u32,
-                                1,
-                                1,
-                                256,
-                                1,
-                                1,
-                                0,
-                                st,
-                                args.as_mut_ptr(),
-                                std::ptr::null_mut(),
-                            ))?;
-                        }
-                    }
+                    let pairs = ((f * w) / 2) as u64;
+                    self.gl_kernels.vis_nvfp4_to_bf16.launch(
+                        st,
+                        (pairs.div_ceil(256) as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &[
+                            KernelArg::Ptr(arena + o_l_raw as u64),
+                            KernelArg::Ptr(arena + o_w_bf16 as u64),
+                            KernelArg::U32(f as u32),
+                            KernelArg::U32(w as u32),
+                        ],
+                    )?;
 
                     self.gemm.matmul_ex(
                         st,
@@ -3988,35 +3322,20 @@ impl<'a> MuseGlimmerModel<'a> {
                         },
                     )?;
 
-                    {
-                        let mut p_x = arena + o_cbuf as u64;
-                        let mut p_b = arena + o_l_up_b as u64;
-                        let mut p_hb = arena + o_hb as u64;
-                        let mut p_tot = (n * f) as u64;
-                        let mut p_cols = f as u32;
-                        let mut args: [*mut c_void; 5] = [
-                            &mut p_x as *mut CuDevicePtr as *mut c_void,
-                            &mut p_b as *mut CuDevicePtr as *mut c_void,
-                            &mut p_hb as *mut CuDevicePtr as *mut c_void,
-                            &mut p_tot as *mut u64 as *mut c_void,
-                            &mut p_cols as *mut u32 as *mut c_void,
-                        ];
-                        unsafe {
-                            check_cu((self.rt.api.cu_launch_kernel)(
-                                self.gl_kernels.vis_bias_gelu_bf16,
-                                p_tot.div_ceil(256) as u32,
-                                1,
-                                1,
-                                256,
-                                1,
-                                1,
-                                0,
-                                st,
-                                args.as_mut_ptr(),
-                                std::ptr::null_mut(),
-                            ))?;
-                        }
-                    }
+                    let nf_tot = (n * f) as u64;
+                    self.gl_kernels.vis_bias_gelu_bf16.launch(
+                        st,
+                        (nf_tot.div_ceil(256) as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &[
+                            KernelArg::Ptr(arena + o_cbuf as u64),
+                            KernelArg::Ptr(arena + o_l_up_b as u64),
+                            KernelArg::Ptr(arena + o_hb as u64),
+                            KernelArg::U64(nf_tot),
+                            KernelArg::U32(f as u32),
+                        ],
+                    )?;
 
                     let down_raw = read_direct_tensor_vision(
                         &mut ring,
@@ -4026,34 +3345,19 @@ impl<'a> MuseGlimmerModel<'a> {
                         &format!("{pfx}.ffn_down.weight"),
                     )?;
                     upload_sync(arena + o_l_raw as u64, &down_raw)?;
-                    {
-                        let mut p_src = arena + o_l_raw as u64;
-                        let mut p_dst = arena + o_w_bf16 as u64;
-                        let mut p_rows = w as u32;
-                        let mut p_cols = f as u32;
-                        let total = (w * f) as u64;
-                        let mut args: [*mut c_void; 4] = [
-                            &mut p_src as *mut CuDevicePtr as *mut c_void,
-                            &mut p_dst as *mut CuDevicePtr as *mut c_void,
-                            &mut p_rows as *mut u32 as *mut c_void,
-                            &mut p_cols as *mut u32 as *mut c_void,
-                        ];
-                        unsafe {
-                            check_cu((self.rt.api.cu_launch_kernel)(
-                                self.gl_kernels.vis_mxfp8_to_bf16,
-                                total.div_ceil(256) as u32,
-                                1,
-                                1,
-                                256,
-                                1,
-                                1,
-                                0,
-                                st,
-                                args.as_mut_ptr(),
-                                std::ptr::null_mut(),
-                            ))?;
-                        }
-                    }
+                    let wf_tot = (w * f) as u64;
+                    self.gl_kernels.vis_mxfp8_to_bf16.launch(
+                        st,
+                        (wf_tot.div_ceil(256) as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &[
+                            KernelArg::Ptr(arena + o_l_raw as u64),
+                            KernelArg::Ptr(arena + o_w_bf16 as u64),
+                            KernelArg::U32(w as u32),
+                            KernelArg::U32(f as u32),
+                        ],
+                    )?;
                     self.gemm.matmul_ex(
                         st,
                         GemmExOp {
@@ -4077,72 +3381,37 @@ impl<'a> MuseGlimmerModel<'a> {
                             d_scale: None,
                         },
                     )?;
-                    {
-                        let mut p_x = arena + o_x as u64;
-                        let mut p_g = arena + o_cbuf as u64;
-                        let mut p_b = arena + o_l_down_b as u64;
-                        let mut p_tot = (n * w) as u64;
-                        let mut p_cols = w as u32;
-                        let mut args: [*mut c_void; 5] = [
-                            &mut p_x as *mut CuDevicePtr as *mut c_void,
-                            &mut p_g as *mut CuDevicePtr as *mut c_void,
-                            &mut p_b as *mut CuDevicePtr as *mut c_void,
-                            &mut p_tot as *mut u64 as *mut c_void,
-                            &mut p_cols as *mut u32 as *mut c_void,
-                        ];
-                        unsafe {
-                            check_cu((self.rt.api.cu_launch_kernel)(
-                                self.gl_kernels.vis_bias_res,
-                                p_tot.div_ceil(256) as u32,
-                                1,
-                                1,
-                                256,
-                                1,
-                                1,
-                                0,
-                                st,
-                                args.as_mut_ptr(),
-                                std::ptr::null_mut(),
-                            ))?;
-                        }
-                    }
+                    self.gl_kernels.vis_bias_res.launch(
+                        st,
+                        (nw_tot.div_ceil(256) as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &[
+                            KernelArg::Ptr(arena + o_x as u64),
+                            KernelArg::Ptr(arena + o_cbuf as u64),
+                            KernelArg::Ptr(arena + o_l_down_b as u64),
+                            KernelArg::U64(nw_tot),
+                            KernelArg::U32(w as u32),
+                        ],
+                    )?;
                 }
 
-                {
-                    let mut p_x = arena + o_x as u64;
-                    let mut p_at = arena + o_at as u64;
-                    let mut p_w_ln = arena + o_g_post_w as u64;
-                    let mut p_b_ln = arena + o_g_post_b as u64;
-                    let mut p_shuf = arena + o_shuf as u64;
-                    let mut p_wdim = w as u32;
-                    let mut p_gw = gw as u32;
-                    let mut p_eps = vcfg.layer_norm_eps as f32;
-                    let mut args: [*mut c_void; 8] = [
-                        &mut p_x as *mut CuDevicePtr as *mut c_void,
-                        &mut p_at as *mut CuDevicePtr as *mut c_void,
-                        &mut p_w_ln as *mut CuDevicePtr as *mut c_void,
-                        &mut p_b_ln as *mut CuDevicePtr as *mut c_void,
-                        &mut p_shuf as *mut CuDevicePtr as *mut c_void,
-                        &mut p_wdim as *mut u32 as *mut c_void,
-                        &mut p_gw as *mut u32 as *mut c_void,
-                        &mut p_eps as *mut f32 as *mut c_void,
-                    ];
-                    unsafe {
-                        check_cu((self.rt.api.cu_launch_kernel)(
-                            self.gl_kernels.vis_post_shuffle,
-                            n as u32,
-                            1,
-                            1,
-                            256,
-                            1,
-                            1,
-                            0,
-                            st,
-                            args.as_mut_ptr(),
-                            std::ptr::null_mut(),
-                        ))?;
-                    }
-                }
+                self.gl_kernels.vis_post_shuffle.launch(
+                    st,
+                    (n as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &[
+                        KernelArg::Ptr(arena + o_x as u64),
+                        KernelArg::Ptr(arena + o_at as u64),
+                        KernelArg::Ptr(arena + o_g_post_w as u64),
+                        KernelArg::Ptr(arena + o_g_post_b as u64),
+                        KernelArg::Ptr(arena + o_shuf as u64),
+                        KernelArg::U32(w as u32),
+                        KernelArg::U32(gw as u32),
+                        KernelArg::F32(vcfg.layer_norm_eps as f32),
+                    ],
+                )?;
 
                 self.gemm.matmul_ex(
                     st,
@@ -4167,35 +3436,20 @@ impl<'a> MuseGlimmerModel<'a> {
                         d_scale: None,
                     },
                 )?;
-                {
-                    let mut p_x = arena + o_cbuf as u64;
-                    let mut p_b: CuDevicePtr = 0;
-                    let mut p_hb = arena + o_hb as u64;
-                    let mut p_tot = (nm * p_dim) as u64;
-                    let mut p_cols = p_dim as u32;
-                    let mut args: [*mut c_void; 5] = [
-                        &mut p_x as *mut CuDevicePtr as *mut c_void,
-                        &mut p_b as *mut CuDevicePtr as *mut c_void,
-                        &mut p_hb as *mut CuDevicePtr as *mut c_void,
-                        &mut p_tot as *mut u64 as *mut c_void,
-                        &mut p_cols as *mut u32 as *mut c_void,
-                    ];
-                    unsafe {
-                        check_cu((self.rt.api.cu_launch_kernel)(
-                            self.gl_kernels.vis_bias_gelu_bf16,
-                            p_tot.div_ceil(256) as u32,
-                            1,
-                            1,
-                            256,
-                            1,
-                            1,
-                            0,
-                            st,
-                            args.as_mut_ptr(),
-                            std::ptr::null_mut(),
-                        ))?;
-                    }
-                }
+                let np_tot = (nm * p_dim) as u64;
+                self.gl_kernels.vis_bias_gelu_bf16.launch(
+                    st,
+                    (np_tot.div_ceil(256) as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &[
+                        KernelArg::Ptr(arena + o_cbuf as u64),
+                        KernelArg::Ptr(0),
+                        KernelArg::Ptr(arena + o_hb as u64),
+                        KernelArg::U64(np_tot),
+                        KernelArg::U32(p_dim as u32),
+                    ],
+                )?;
 
                 self.gemm.matmul_ex(
                     st,
@@ -4220,35 +3474,19 @@ impl<'a> MuseGlimmerModel<'a> {
                         d_scale: None,
                     },
                 )?;
-                {
-                    let mut p_x = arena + o_cbuf as u64;
-                    let mut p_b: CuDevicePtr = 0;
-                    let mut p_hb = arena + o_hb as u64;
-                    let mut p_tot = (nm * p_dim) as u64;
-                    let mut p_cols = p_dim as u32;
-                    let mut args: [*mut c_void; 5] = [
-                        &mut p_x as *mut CuDevicePtr as *mut c_void,
-                        &mut p_b as *mut CuDevicePtr as *mut c_void,
-                        &mut p_hb as *mut CuDevicePtr as *mut c_void,
-                        &mut p_tot as *mut u64 as *mut c_void,
-                        &mut p_cols as *mut u32 as *mut c_void,
-                    ];
-                    unsafe {
-                        check_cu((self.rt.api.cu_launch_kernel)(
-                            self.gl_kernels.vis_bias_gelu_bf16,
-                            p_tot.div_ceil(256) as u32,
-                            1,
-                            1,
-                            256,
-                            1,
-                            1,
-                            0,
-                            st,
-                            args.as_mut_ptr(),
-                            std::ptr::null_mut(),
-                        ))?;
-                    }
-                }
+                self.gl_kernels.vis_bias_gelu_bf16.launch(
+                    st,
+                    (np_tot.div_ceil(256) as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &[
+                        KernelArg::Ptr(arena + o_cbuf as u64),
+                        KernelArg::Ptr(0),
+                        KernelArg::Ptr(arena + o_hb as u64),
+                        KernelArg::U64(np_tot),
+                        KernelArg::U32(p_dim as u32),
+                    ],
+                )?;
 
                 self.gemm.matmul_ex(
                     st,
@@ -4273,39 +3511,21 @@ impl<'a> MuseGlimmerModel<'a> {
                         d_scale: None,
                     },
                 )?;
-                {
-                    let mut p_y = arena + o_cbuf as u64;
-                    let mut p_cols = e as u32;
-                    let mut p_eps = self.cfg.rms_eps as f32;
-                    let mut args: [*mut c_void; 3] = [
-                        &mut p_y as *mut CuDevicePtr as *mut c_void,
-                        &mut p_cols as *mut u32 as *mut c_void,
-                        &mut p_eps as *mut f32 as *mut c_void,
-                    ];
-                    unsafe {
-                        check_cu((self.rt.api.cu_launch_kernel)(
-                            self.gl_kernels.vis_rms_inplace,
-                            nm as u32,
-                            1,
-                            1,
-                            256,
-                            1,
-                            1,
-                            0,
-                            st,
-                            args.as_mut_ptr(),
-                            std::ptr::null_mut(),
-                        ))?;
-                    }
-                }
+                self.gl_kernels.vis_rms_inplace.launch(
+                    st,
+                    (nm as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &[
+                        KernelArg::Ptr(arena + o_cbuf as u64),
+                        KernelArg::U32(e as u32),
+                        KernelArg::F32(self.cfg.rms_eps as f32),
+                    ],
+                )?;
 
                 let mut out_rows = vec![0.0f32; nm * e];
-                self.rt.copy_dtoh_async_raw(
-                    out_rows.as_mut_ptr() as *mut c_void,
-                    arena + o_cbuf as u64,
-                    out_rows.len() * 4,
-                    st,
-                )?;
+                self.rt
+                    .copy_dtoh_slice_async(&mut out_rows, arena + o_cbuf as u64, st)?;
                 self.rt.blocking_sync_compute()?;
                 results[idx] = Some(out_rows);
             }
@@ -4314,7 +3534,7 @@ impl<'a> MuseGlimmerModel<'a> {
         })();
 
         let _ = self.rt.blocking_sync_compute();
-        let _ = self.rt.free_bytes(arena);
+        drop(arena_lease);
         run_res?;
 
         Ok((

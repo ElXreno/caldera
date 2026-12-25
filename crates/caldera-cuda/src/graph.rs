@@ -1,8 +1,10 @@
 use crate::{
-    CUDA_SUCCESS, CuDevicePtr, CuEvent, CuFunction, CuStream, CudaError, CudaRuntime, cu_ok,
+    CUDA_SUCCESS, CuDevicePtr, CuEvent, CuFunction, CuStream, CudaError, CudaRuntime,
+    CudaRuntimeRef, cu_ok,
 };
 use caldera_hal::DType;
 use std::ffi::{c_int, c_uint, c_void};
+use std::sync::Arc;
 
 pub type CuGraph = *mut c_void;
 pub type CuGraphExec = *mut c_void;
@@ -105,26 +107,29 @@ impl PdlLaunchConfig {
     }
 }
 
-pub struct SideStreamForkJoin<'a> {
-    rt: &'a CudaRuntime,
+pub struct SideStreamForkJoin {
+    rt: Arc<CudaRuntime>,
     side_stream: CuStream,
     owns_stream: bool,
     fork_ev: CuEvent,
     join_ev: CuEvent,
 }
 
-unsafe impl Send for SideStreamForkJoin<'_> {}
-unsafe impl Sync for SideStreamForkJoin<'_> {}
+unsafe impl Send for SideStreamForkJoin {}
+unsafe impl Sync for SideStreamForkJoin {}
 
-impl<'a> SideStreamForkJoin<'a> {
-    pub fn for_runtime_side_stream(rt: &'a CudaRuntime) -> Result<Self, CudaError> {
-        Self::with_stream(rt, rt.side_stream, false)
+impl SideStreamForkJoin {
+    pub fn for_runtime_side_stream(rt: impl CudaRuntimeRef) -> Result<Self, CudaError> {
+        let rt = rt.into_runtime_arc();
+        let side = rt.side_stream;
+        Self::with_stream(rt, side, false)
     }
 
-    pub fn new_dedicated(rt: &'a CudaRuntime) -> Result<Self, CudaError> {
+    pub fn new_dedicated(rt: impl CudaRuntimeRef) -> Result<Self, CudaError> {
+        let rt = rt.into_runtime_arc();
         rt.bind_current_thread()?;
         let stream = rt.create_stream()?;
-        match Self::with_stream(rt, stream, true) {
+        match Self::with_stream(Arc::clone(&rt), stream, true) {
             Ok(s) => Ok(s),
             Err(e) => {
                 let _ = rt.destroy_stream(stream);
@@ -134,7 +139,7 @@ impl<'a> SideStreamForkJoin<'a> {
     }
 
     fn with_stream(
-        rt: &'a CudaRuntime,
+        rt: Arc<CudaRuntime>,
         side_stream: CuStream,
         owns_stream: bool,
     ) -> Result<Self, CudaError> {
@@ -154,6 +159,10 @@ impl<'a> SideStreamForkJoin<'a> {
             fork_ev,
             join_ev,
         })
+    }
+
+    pub fn runtime(&self) -> &Arc<CudaRuntime> {
+        &self.rt
     }
 
     pub fn side_stream(&self) -> CuStream {
@@ -191,7 +200,7 @@ impl<'a> SideStreamForkJoin<'a> {
     }
 }
 
-impl Drop for SideStreamForkJoin<'_> {
+impl Drop for SideStreamForkJoin {
     fn drop(&mut self) {
         let _ = self.rt.bind_current_thread();
         let _ = self.rt.destroy_event(self.join_ev);
@@ -223,15 +232,18 @@ impl Drop for StreamCaptureGuard<'_> {
     }
 }
 
-pub struct CapturedGraph<'a> {
-    rt: &'a CudaRuntime,
+pub struct CapturedGraph {
+    rt: Arc<CudaRuntime>,
     graph: CuGraph,
     exec: CuGraphExec,
 }
 
-impl<'a> CapturedGraph<'a> {
+unsafe impl Send for CapturedGraph {}
+unsafe impl Sync for CapturedGraph {}
+
+impl CapturedGraph {
     pub fn capture<F>(
-        rt: &'a CudaRuntime,
+        rt: impl CudaRuntimeRef,
         stream: CuStream,
         mode: c_int,
         record_fn: F,
@@ -239,16 +251,18 @@ impl<'a> CapturedGraph<'a> {
     where
         F: FnOnce(CuStream) -> Result<(), CudaError>,
     {
+        let rt = rt.into_runtime_arc();
         rt.bind_current_thread()?;
         unsafe {
             cu_ok((rt.api.cu_stream_begin_capture)(stream, mode))?;
             let mut cap_guard = StreamCaptureGuard {
-                rt,
+                rt: &rt,
                 stream,
                 active: true,
             };
             let rec_res = record_fn(stream);
             cap_guard.active = false;
+            drop(cap_guard);
             let mut graph: CuGraph = std::ptr::null_mut();
             let end_rc = (rt.api.cu_stream_end_capture)(stream, &mut graph);
             if let Err(err) = rec_res {
@@ -269,15 +283,16 @@ impl<'a> CapturedGraph<'a> {
     }
 
     pub fn capture_with_side_stream<F>(
-        rt: &'a CudaRuntime,
+        rt: impl CudaRuntimeRef,
         main_stream: CuStream,
         mode: c_int,
         record_fn: F,
     ) -> Result<Self, CudaError>
     where
-        F: FnOnce(CuStream, &SideStreamForkJoin<'a>) -> Result<(), CudaError>,
+        F: FnOnce(CuStream, &SideStreamForkJoin) -> Result<(), CudaError>,
     {
-        let fj = SideStreamForkJoin::for_runtime_side_stream(rt)?;
+        let rt = rt.into_runtime_arc();
+        let fj = SideStreamForkJoin::for_runtime_side_stream(Arc::clone(&rt))?;
         Self::capture(rt, main_stream, mode, |s| record_fn(s, &fj))
     }
 
@@ -292,9 +307,13 @@ impl<'a> CapturedGraph<'a> {
     pub fn exec_handle(&self) -> CuGraphExec {
         self.exec
     }
+
+    pub fn runtime(&self) -> &Arc<CudaRuntime> {
+        &self.rt
+    }
 }
 
-impl Drop for CapturedGraph<'_> {
+impl Drop for CapturedGraph {
     fn drop(&mut self) {
         let _ = self.rt.bind_current_thread();
         unsafe {
@@ -304,30 +323,30 @@ impl Drop for CapturedGraph<'_> {
     }
 }
 
-pub struct SegmentedCudaGraph<'a> {
-    segments: Vec<CapturedGraph<'a>>,
+pub struct SegmentedCudaGraph {
+    segments: Vec<CapturedGraph>,
 }
 
-impl<'a> Default for SegmentedCudaGraph<'a> {
+impl Default for SegmentedCudaGraph {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<'a> SegmentedCudaGraph<'a> {
+impl SegmentedCudaGraph {
     pub fn new() -> Self {
         Self {
             segments: Vec::new(),
         }
     }
 
-    pub fn push_segment(&mut self, segment: CapturedGraph<'a>) {
+    pub fn push_segment(&mut self, segment: CapturedGraph) {
         self.segments.push(segment);
     }
 
     pub fn capture_segment<F>(
         &mut self,
-        rt: &'a CudaRuntime,
+        rt: impl CudaRuntimeRef,
         stream: CuStream,
         record_fn: F,
     ) -> Result<usize, CudaError>
@@ -343,12 +362,12 @@ impl<'a> SegmentedCudaGraph<'a> {
 
     pub fn capture_segment_with_side_stream<F>(
         &mut self,
-        rt: &'a CudaRuntime,
+        rt: impl CudaRuntimeRef,
         stream: CuStream,
         record_fn: F,
     ) -> Result<usize, CudaError>
     where
-        F: FnOnce(CuStream, &SideStreamForkJoin<'a>) -> Result<(), CudaError>,
+        F: FnOnce(CuStream, &SideStreamForkJoin) -> Result<(), CudaError>,
     {
         let seg = CapturedGraph::capture_with_side_stream(
             rt,

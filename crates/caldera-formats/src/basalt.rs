@@ -296,6 +296,10 @@ pub fn basalt_type_id_to_dtype(type_id: u32) -> Result<DType, FormatError> {
     }
 }
 
+pub fn basalt_type_id_to_weight_format(type_id: u32) -> Result<crate::WeightFormat, FormatError> {
+    crate::WeightFormat::from_basalt_type_id(type_id)
+}
+
 fn basalt_tensor_expected_bytes(
     dtype: DType,
     type_id: u32,
@@ -2373,6 +2377,10 @@ impl BasaltFile {
             tokenizer_json,
             pattern,
         })
+    }
+
+    pub fn read_tokenizer_bundle(&self) -> Result<crate::BasaltTokenizerBundle, FormatError> {
+        crate::BasaltTokenizerBundle::from_basalt_file(self)
     }
 }
 

@@ -1,7 +1,8 @@
 use crate::router::AppState;
 use crate::service::{
-    CompletedToolCall, GenerationMetrics, HardwareMemoryState, InferenceService, ModelRuntimeState,
-    SlotState, TokenUsage,
+    CompletedToolCall, GenerationMetrics, GpuSchedulerTelemetry, HardwareMemoryState,
+    HostMemoryBrokerTelemetry, InferenceService, ModelRuntimeState, SlotState, TokenUsage,
+    VramBrokerTelemetry,
 };
 use crate::{ServerError, TelemetryMetadata, resolve_request_id, with_request_id};
 use axum::Json;
@@ -949,6 +950,9 @@ impl ApiMonitor {
             models: snap.models,
             slots: snap.slots,
             hardware: snap.hardware,
+            vram_broker: snap.vram_broker,
+            host_memory_broker: snap.host_memory_broker,
+            gpu_scheduler: snap.gpu_scheduler,
             stats: stats.clone(),
             decode_tok_s: dec,
             avg_decode_tok_s: stats.avg_decode_tok_s,
@@ -997,6 +1001,9 @@ pub struct UiStateResponse {
     pub models: Vec<ModelRuntimeState>,
     pub slots: Vec<SlotState>,
     pub hardware: HardwareMemoryState,
+    pub vram_broker: Option<VramBrokerTelemetry>,
+    pub host_memory_broker: Option<HostMemoryBrokerTelemetry>,
+    pub gpu_scheduler: Option<GpuSchedulerTelemetry>,
     pub stats: MonitorStats,
     pub decode_tok_s: f64,
     pub avg_decode_tok_s: f64,
@@ -1100,6 +1107,9 @@ pub async fn get_ui_events<S: InferenceService>(
                         "models": snap.models,
                         "slots": snap.slots,
                         "hardware": snap.hardware,
+                        "vram_broker": snap.vram_broker,
+                        "host_memory_broker": snap.host_memory_broker,
+                        "gpu_scheduler": snap.gpu_scheduler,
                         "stats": stats,
                         "decode_tok_s": dec,
                         "avg_decode_tok_s": stats.avg_decode_tok_s,
@@ -1141,7 +1151,7 @@ pub async fn get_ui_events<S: InferenceService>(
     with_request_id(resp, &req_id)
 }
 
-fn parse_query_params(raw: Option<&str>) -> HashMap<String, String> {
+pub(crate) fn parse_query_params(raw: Option<&str>) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let Some(qs) = raw else {
         return map;
@@ -1336,6 +1346,39 @@ pub async fn unload_ui_model<S: InferenceService>(
                 "WARN",
                 "models",
                 &format!("unload failed model={id}: {err}"),
+            );
+            map_ui_model_error(err)
+        }
+    };
+    with_request_id(resp, &req_id)
+}
+
+pub async fn demote_ui_model<S: InferenceService>(
+    State(state): State<AppState<S>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let req_id = resolve_request_id(&headers);
+    let svc = Arc::clone(&state.service);
+    let model_id = id.clone();
+    let res = match tokio::task::spawn_blocking(move || svc.demote_model(&model_id)).await {
+        Ok(r) => r,
+        Err(e) => Err(ServerError::Internal(format!("demote worker failed: {e}"))),
+    };
+    let resp = match res {
+        Ok(model_state) => {
+            state
+                .monitor
+                .push_log("INFO", "models", &format!("demoted model={id}"));
+            let models = state.service.models_state();
+            state.monitor.broadcast_models_changed(&models);
+            (StatusCode::OK, Json(model_state)).into_response()
+        }
+        Err(err) => {
+            state.monitor.push_log(
+                "WARN",
+                "models",
+                &format!("demote failed model={id}: {err}"),
             );
             map_ui_model_error(err)
         }

@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+
+pub mod backend;
 pub mod common;
 pub mod dense_gqa;
 pub mod embedder;
@@ -17,10 +20,17 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use thiserror::Error;
 
+pub use backend::{
+    DraftProposal, EncodedMedia, EncodedMediaSpan, ForwardStepOutput, MediaInput, ModelBackend,
+    ModelTopology, ParkedPageBlob, ParkedRunningStateBlob, PlannedMedia, PosEncodingKind,
+    PrefixParkable, SideTableSchema, SpeculativeBackend, StepBatchItem, VerifyOutcome,
+    VisionBackend, VramShrinkable, WarmRamStandby, compute_argmax_and_pmax,
+    find_delimited_media_spans, find_media_spans,
+};
 pub use dense_gqa::{DenseGqaModel, DenseGqaScratch};
 pub use embedder::{
     AuxQwen3Config, CpuEmbedderRef, EmbedBatchResult, EmbedderModel, GgufBpeTokenizer,
-    cosine_similarity_f32, l2_normalize_f32, qwen2_pretokenize,
+    NvrtcGemmRef, cosine_similarity_f32, l2_normalize_f32, qwen2_pretokenize,
 };
 pub use mistral5::{
     MemAuditSnapshot, Mistral5LoadOptions, Mistral5Model, Mistral5PhaseProfile, capture_mem_audit,

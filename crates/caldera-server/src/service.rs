@@ -20,6 +20,22 @@ pub enum ModelResidency {
     CoResidentVram,
     WarmRam,
     Cold,
+    Loading,
+    Demoting,
+    Promoting,
+}
+
+impl ModelResidency {
+    pub const fn as_snake_str(self) -> &'static str {
+        match self {
+            Self::Cold => "cold",
+            Self::Loading => "loading",
+            Self::CoResidentVram => "co_resident_vram",
+            Self::Demoting => "demoting",
+            Self::WarmRam => "warm_ram",
+            Self::Promoting => "promoting",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -29,11 +45,102 @@ pub struct ModelRuntimeState {
     pub active: bool,
     pub vram_mib: u64,
     pub ram_mib: u64,
+    #[serde(default)]
+    pub host_ram_mib: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ctx_size: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kv_dtype: Option<String>,
     pub active_requests: usize,
+    #[serde(default)]
+    pub last_used_ms: u64,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelSlotTelemetry {
+    pub id: String,
+    pub state: String,
+    pub vram_mib: u64,
+    pub host_ram_mib: u64,
+    pub active_requests: usize,
+    pub last_used_ms: u64,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+impl ModelSlotTelemetry {
+    pub fn from_runtime_state(m: &ModelRuntimeState) -> Self {
+        Self {
+            id: m.id.clone(),
+            state: m.residency.as_snake_str().to_string(),
+            vram_mib: m.vram_mib,
+            host_ram_mib: if m.host_ram_mib > 0 {
+                m.host_ram_mib
+            } else {
+                m.ram_mib
+            },
+            active_requests: m.active_requests,
+            last_used_ms: m.last_used_ms,
+            aliases: m.aliases.clone(),
+            is_default: m.is_default,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VramBrokerTelemetry {
+    pub budget_mib: u64,
+    pub headroom_mib: u64,
+    pub total_physical_slabs: usize,
+    pub free_physical_slabs: usize,
+    pub transient_slabs: usize,
+    pub swap_count: u64,
+    pub reclaim_count: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct HostMemoryBrokerTelemetry {
+    pub cgroup_max_mib: Option<u64>,
+    pub cgroup_current_mib: Option<u64>,
+    pub mem_available_mib: u64,
+    pub psi_some_avg10: Option<f64>,
+    pub tier_mib: [usize; 4],
+    pub evictions_by_tier: [u64; 4],
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuSchedulerTelemetry {
+    pub queued_interactive: usize,
+    pub queued_aux: usize,
+    pub queued_background: usize,
+    pub total_quanta: u64,
+    pub aux_promotions: u64,
+    pub round_robin_switches: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlTelemetryResponse {
+    pub active_model: String,
+    pub vram_used_mib: u64,
+    pub vram_free_mib: u64,
+    pub ram_pool_mib: u64,
+    pub expert_hit_pct: f32,
+    pub active_requests: usize,
+    pub loop_breaker_events: u64,
+    #[serde(default)]
+    pub models: Vec<ModelSlotTelemetry>,
+    #[serde(default)]
+    pub vram_broker: Option<VramBrokerTelemetry>,
+    #[serde(default)]
+    pub host_memory_broker: Option<HostMemoryBrokerTelemetry>,
+    #[serde(default)]
+    pub gpu_scheduler: Option<GpuSchedulerTelemetry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -74,6 +181,12 @@ pub struct ServiceUiSnapshot {
     pub models: Vec<ModelRuntimeState>,
     pub slots: Vec<SlotState>,
     pub hardware: HardwareMemoryState,
+    #[serde(default)]
+    pub vram_broker: Option<VramBrokerTelemetry>,
+    #[serde(default)]
+    pub host_memory_broker: Option<HostMemoryBrokerTelemetry>,
+    #[serde(default)]
+    pub gpu_scheduler: Option<GpuSchedulerTelemetry>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,6 +335,8 @@ pub struct GenerationRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SwapAbl4Request {
     #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
     pub path: Option<String>,
     #[serde(default)]
     pub scale: Option<f32>,
@@ -230,9 +345,17 @@ pub struct SwapAbl4Request {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SwapLoraRequest {
     #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
     pub path: Option<String>,
     #[serde(default)]
     pub scale: Option<f32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdleReleaseRequest {
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -252,6 +375,8 @@ pub struct IdleReleaseAck {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DebugTapConfig {
+    #[serde(default)]
+    pub model: Option<String>,
     pub enabled: bool,
     #[serde(default)]
     pub layers: Vec<usize>,
@@ -282,10 +407,34 @@ pub trait InferenceService: Send + Sync + 'static {
     }
     fn list_models(&self) -> Vec<ModelDescriptor>;
     fn telemetry(&self) -> TelemetryMetadata;
+    fn control_telemetry(&self) -> ControlTelemetryResponse {
+        let base = self.telemetry();
+        let models = self
+            .models_state()
+            .iter()
+            .map(ModelSlotTelemetry::from_runtime_state)
+            .collect();
+        ControlTelemetryResponse {
+            active_model: base.active_model,
+            vram_used_mib: base.vram_used_mib,
+            vram_free_mib: base.vram_free_mib,
+            ram_pool_mib: base.ram_pool_mib,
+            expert_hit_pct: base.expert_hit_pct,
+            active_requests: base.active_requests,
+            loop_breaker_events: base.loop_breaker_events,
+            models,
+            vram_broker: None,
+            host_memory_broker: None,
+            gpu_scheduler: None,
+        }
+    }
     fn swap_abl4(&self, req: SwapAbl4Request) -> Result<ControlAck, ServerError>;
     fn swap_lora(&self, req: SwapLoraRequest) -> Result<ControlAck, ServerError>;
     fn set_debug_taps(&self, req: DebugTapConfig) -> Result<DebugTapStatus, ServerError>;
     fn get_debug_taps(&self) -> DebugTapStatus;
+    fn get_debug_taps_for(&self, _model: Option<&str>) -> DebugTapStatus {
+        self.get_debug_taps()
+    }
     fn idle_release(&self) -> Result<IdleReleaseAck, ServerError> {
         Ok(IdleReleaseAck {
             released: false,
@@ -293,6 +442,12 @@ pub trait InferenceService: Send + Sync + 'static {
             active_requests: 0,
             vram_used_mib: 0,
         })
+    }
+    fn idle_release_model(&self, model: Option<&str>) -> Result<IdleReleaseAck, ServerError> {
+        match model.map(str::trim).filter(|m| !m.is_empty()) {
+            Some(id) => self.unload_model(id),
+            None => self.idle_release(),
+        }
     }
     fn generate(&self, req: GenerationRequest) -> Result<GenerationStream, ServerError>;
     fn embeddings(&self, _req: EmbeddingsRequest) -> Result<EmbeddingsResponse, ServerError> {
@@ -313,8 +468,10 @@ pub trait InferenceService: Send + Sync + 'static {
         let loaded = self.is_loaded();
         self.list_models()
             .into_iter()
-            .map(|m| {
+            .enumerate()
+            .map(|(idx, m)| {
                 let active = loaded && (tel.active_model == m.id || tel.active_model.is_empty());
+                let ram = if active { tel.ram_pool_mib } else { 0 };
                 ModelRuntimeState {
                     id: m.id,
                     residency: if active {
@@ -326,10 +483,14 @@ pub trait InferenceService: Send + Sync + 'static {
                     },
                     active,
                     vram_mib: if active { tel.vram_used_mib } else { 0 },
-                    ram_mib: if active { tel.ram_pool_mib } else { 0 },
+                    ram_mib: ram,
+                    host_ram_mib: ram,
                     ctx_size: None,
                     kv_dtype: None,
                     active_requests: if active { tel.active_requests } else { 0 },
+                    last_used_ms: 0,
+                    aliases: Vec::new(),
+                    is_default: idx == 0,
                 }
             })
             .collect()
@@ -351,6 +512,9 @@ pub trait InferenceService: Send + Sync + 'static {
             models,
             slots: Vec::new(),
             hardware,
+            vram_broker: None,
+            host_memory_broker: None,
+            gpu_scheduler: None,
         }
     }
     fn load_model(&self, model_id: &str) -> Result<ModelRuntimeState, ServerError> {
@@ -360,6 +524,11 @@ pub trait InferenceService: Send + Sync + 'static {
     }
     fn unload_model(&self, _model_id: &str) -> Result<IdleReleaseAck, ServerError> {
         self.idle_release()
+    }
+    fn demote_model(&self, model_id: &str) -> Result<ModelRuntimeState, ServerError> {
+        Err(ServerError::NotFound(format!(
+            "warm RAM demotion not supported for model '{model_id}'"
+        )))
     }
 }
 

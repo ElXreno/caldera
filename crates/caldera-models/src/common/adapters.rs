@@ -1,15 +1,19 @@
 use crate::ModelError;
 use crate::common::{TENSOR_ALIGN, align_up};
-use caldera_cuda::{Abl4VramHeader, CuDevicePtr, CudaRuntime, LoraSlotDesc};
+use caldera_cuda::{
+    Abl4VramHeader, CuDevicePtr, CudaRuntime, CudaRuntimeRef, GpuBuffer, LoraSlotDesc,
+};
 use caldera_formats::{
     ABL4_MAX_LAYERS, ABL4_MAX_RANK, Abl4File, Abl4Header, Abl4Layer, DenseLoraFile,
     DenseLoraTarget, SafetensorsModel,
 };
 use caldera_hal::DType;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
+use std::sync::Arc;
 
 pub const ABL4_SLOT_BYTES: usize = 2 << 20;
 pub const LORA_TARGET_SLOTS_PER_LAYER: usize = 18;
@@ -146,6 +150,29 @@ pub fn lora_target_slot_offset(target: DenseLoraTarget) -> usize {
     }
 }
 
+pub fn lora_target_name(target: DenseLoraTarget) -> &'static str {
+    match target {
+        DenseLoraTarget::AttnQkv => "attn_qkv",
+        DenseLoraTarget::AttnQ => "attn_q",
+        DenseLoraTarget::AttnK => "attn_k",
+        DenseLoraTarget::AttnV => "attn_v",
+        DenseLoraTarget::AttnOut => "attn_out",
+        DenseLoraTarget::IdxQ => "idx_q",
+        DenseLoraTarget::IdxKw => "idx_kw",
+        DenseLoraTarget::GdpIn => "gdp_in",
+        DenseLoraTarget::GdpAb => "gdp_ab",
+        DenseLoraTarget::GdpOut => "gdp_out",
+        DenseLoraTarget::ShexpUp => "shexp_up",
+        DenseLoraTarget::ShexpDown => "shexp_down",
+        DenseLoraTarget::FfnGate => "ffn_gate",
+        DenseLoraTarget::FfnUp => "ffn_up",
+        DenseLoraTarget::FfnDown => "ffn_down",
+        DenseLoraTarget::MoeLatDown => "moe_lat_down",
+        DenseLoraTarget::MoeLatUp => "moe_lat_up",
+        DenseLoraTarget::MtpEhProj => "mtp_eh_proj",
+    }
+}
+
 pub fn lora_slot_index(
     block_count: usize,
     layer_index: usize,
@@ -158,6 +185,57 @@ pub fn lora_slot_index(
     } else {
         None
     }
+}
+
+pub fn required_abl4_vram_bytes(abl: &Abl4File) -> usize {
+    let h = abl.header.hidden_size;
+    let kmax = abl.header.max_rank;
+    let nl = abl.header.num_layers;
+    let layer_stride = 4 + (2 * kmax * kmax + h * kmax) * 4;
+    16 + nl * layer_stride
+}
+
+fn encode_abl4_vram_header(hdr: Abl4VramHeader) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&hdr.hidden_size.to_le_bytes());
+    out[4..8].copy_from_slice(&hdr.num_layers.to_le_bytes());
+    out[8..12].copy_from_slice(&hdr.max_rank.to_le_bytes());
+    out[12..16].copy_from_slice(&hdr.scale.to_le_bytes());
+    out
+}
+
+fn serialize_abl4_vram_payload(abl: &Abl4File, scale: f32) -> Vec<u8> {
+    let h = abl.header.hidden_size;
+    let kmax = abl.header.max_rank;
+    let nl = abl.header.num_layers;
+    let layer_stride = 4 + (2 * kmax * kmax + h * kmax) * 4;
+    let total = 16 + nl * layer_stride;
+    let mut buf = vec![0u8; total];
+    let hdr_bytes = encode_abl4_vram_header(Abl4VramHeader {
+        hidden_size: h as u32,
+        num_layers: nl as u32,
+        max_rank: kmax as u32,
+        scale,
+    });
+    buf[0..16].copy_from_slice(&hdr_bytes);
+    for (idx, layer) in abl.layers.iter().enumerate() {
+        let base = 16 + idx * layer_stride;
+        buf[base..base + 4].copy_from_slice(&(layer.rank as u32).to_le_bytes());
+        let mut off = base + 4;
+        for &v in &layer.attn_matrix {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            off += 4;
+        }
+        for &v in &layer.mlp_matrix {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            off += 4;
+        }
+        for &v in &layer.basis {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            off += 4;
+        }
+    }
+    buf
 }
 
 fn read_u32_le<R: Read>(r: &mut R) -> Result<u32, ModelError> {
@@ -574,7 +652,310 @@ pub fn load_abliteration_adapter(
     Ok(loaded)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AdapterKey {
+    pub layer_index: usize,
+    pub site: String,
+}
+
+impl AdapterKey {
+    pub fn new(layer_index: usize, site: impl Into<String>) -> Self {
+        Self {
+            layer_index,
+            site: site.into(),
+        }
+    }
+
+    pub fn global(site: impl Into<String>) -> Self {
+        Self {
+            layer_index: usize::MAX,
+            site: site.into(),
+        }
+    }
+
+    pub fn from_dense_lora(layer_index: usize, target: DenseLoraTarget) -> Self {
+        if target == DenseLoraTarget::MtpEhProj {
+            Self::global(lora_target_name(target))
+        } else {
+            Self::new(layer_index, lora_target_name(target))
+        }
+    }
+}
+
+pub struct AdapterSlot {
+    pub slot_id: u32,
+    pub weights_buf: GpuBuffer,
+    pub desc: LoraSlotDesc,
+}
+
+pub struct AdapterSlotMap {
+    rt: Arc<CudaRuntime>,
+    slots: HashMap<AdapterKey, AdapterSlot>,
+    ordered_keys: Vec<AdapterKey>,
+    descs_buf: GpuBuffer,
+    abl4_buf: GpuBuffer,
+    abl4_active: bool,
+    lora_active: bool,
+    abl4_hash: AdapterIdentityHash,
+    lora_hash: AdapterIdentityHash,
+    identity_hash: AdapterIdentityHash,
+}
+
+impl AdapterSlotMap {
+    pub fn new(rt: impl CudaRuntimeRef) -> Self {
+        let rt = rt.into_runtime_arc();
+        let abl4_hash = compute_abl4_identity_hash(None, 0.0);
+        let lora_hash = compute_lora_identity_hash(None, 0.0);
+        Self {
+            descs_buf: GpuBuffer::empty(&rt),
+            abl4_buf: GpuBuffer::empty(&rt),
+            rt,
+            slots: HashMap::new(),
+            ordered_keys: Vec::new(),
+            abl4_active: false,
+            lora_active: false,
+            abl4_hash,
+            lora_hash,
+            identity_hash: combine_adapter_identity_hashes(abl4_hash, lora_hash),
+        }
+    }
+
+    pub fn runtime(&self) -> &Arc<CudaRuntime> {
+        &self.rt
+    }
+
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    pub fn slot(&self, key: &AdapterKey) -> Option<&AdapterSlot> {
+        self.slots.get(key)
+    }
+
+    pub fn slot_id(&self, key: &AdapterKey) -> Option<u32> {
+        self.slots.get(key).map(|s| s.slot_id)
+    }
+
+    pub fn descs_dev_ptr(&self) -> CuDevicePtr {
+        self.descs_buf.dev_ptr()
+    }
+
+    pub fn desc_count(&self) -> usize {
+        self.ordered_keys.len()
+    }
+
+    pub fn abl4_dev_ptr(&self) -> CuDevicePtr {
+        self.abl4_buf.dev_ptr()
+    }
+
+    pub fn abl4_bytes(&self) -> usize {
+        self.abl4_buf.len()
+    }
+
+    pub fn abl4_active(&self) -> bool {
+        self.abl4_active
+    }
+
+    pub fn lora_active(&self) -> bool {
+        self.lora_active
+    }
+
+    pub fn identity_hash(&self) -> AdapterIdentityHash {
+        self.identity_hash
+    }
+
+    pub fn register_slot(
+        &mut self,
+        key: AdapterKey,
+        initial_weight_bytes: usize,
+    ) -> Result<u32, ModelError> {
+        if let Some(existing) = self.slots.get(&key) {
+            return Ok(existing.slot_id);
+        }
+        let slot_id = u32::try_from(self.ordered_keys.len())
+            .map_err(|_| ModelError::InvalidConfig("AdapterSlotMap slot_id overflow".into()))?;
+        let weights_buf = if initial_weight_bytes > 0 {
+            GpuBuffer::alloc(&self.rt, initial_weight_bytes)?
+        } else {
+            GpuBuffer::empty(&self.rt)
+        };
+        self.ordered_keys.push(key.clone());
+        self.slots.insert(
+            key,
+            AdapterSlot {
+                slot_id,
+                weights_buf,
+                desc: LoraSlotDesc::default(),
+            },
+        );
+        self.sync_descs()?;
+        Ok(slot_id)
+    }
+
+    fn sync_descs(&mut self) -> Result<(), ModelError> {
+        let count = self.ordered_keys.len();
+        if count == 0 {
+            return Ok(());
+        }
+        let needed_bytes = count * std::mem::size_of::<LoraSlotDesc>();
+        if self.descs_buf.len() < needed_bytes {
+            self.descs_buf = GpuBuffer::alloc(&self.rt, needed_bytes.next_power_of_two())?;
+        }
+        let mut descs = Vec::with_capacity(count);
+        let mut any_active = false;
+        for key in &self.ordered_keys {
+            let slot = self.slots.get(key).expect("ordered_keys invariant");
+            if slot.desc.rank > 0 && slot.desc.a_ptr != 0 && slot.desc.b_ptr != 0 {
+                any_active = true;
+            }
+            descs.push(slot.desc);
+        }
+        self.descs_buf
+            .copy_from_slice_async(0, &descs, self.rt.compute_stream)?;
+        self.lora_active = any_active;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_lora_slot(
+        &mut self,
+        key: AdapterKey,
+        in_features: usize,
+        out_features: usize,
+        rank: usize,
+        scale: f32,
+        lora_a: &[f32],
+        lora_b: &[f32],
+    ) -> Result<u32, ModelError> {
+        if lora_a.len() != rank * in_features || lora_b.len() != out_features * rank {
+            return Err(ModelError::ShapeMismatch(format!(
+                "LoRA slot {:?} shape mismatch: a={} (expected {}), b={} (expected {})",
+                key,
+                lora_a.len(),
+                rank * in_features,
+                lora_b.len(),
+                out_features * rank
+            )));
+        }
+        let slot_id = self.register_slot(key.clone(), 0)?;
+        let a_bytes = lora_a.len() * 4;
+        let b_off = align_up(a_bytes, TENSOR_ALIGN);
+        let total_bytes = align_up(b_off + lora_b.len() * 4, TENSOR_ALIGN);
+        {
+            let slot = self.slots.get_mut(&key).expect("registered above");
+            if total_bytes == 0 || rank == 0 {
+                slot.desc = LoraSlotDesc::default();
+            } else {
+                if slot.weights_buf.len() < total_bytes {
+                    slot.weights_buf = GpuBuffer::alloc(&self.rt, total_bytes)?;
+                }
+                slot.weights_buf
+                    .copy_from_slice_async(0, lora_a, self.rt.compute_stream)?;
+                slot.weights_buf
+                    .copy_from_slice_async(b_off, lora_b, self.rt.compute_stream)?;
+                slot.desc = LoraSlotDesc {
+                    a_ptr: slot.weights_buf.dev_ptr(),
+                    b_ptr: slot.weights_buf.ptr_at(b_off)?,
+                    in_features: in_features as u32,
+                    out_features: out_features as u32,
+                    rank: rank as u32,
+                    scale,
+                };
+            }
+        }
+        self.sync_descs()?;
+        Ok(slot_id)
+    }
+
+    pub fn upload_dense_lora(
+        &mut self,
+        lora: Option<&DenseLoraFile>,
+        scale: f32,
+    ) -> Result<(), ModelError> {
+        for slot in self.slots.values_mut() {
+            slot.desc = LoraSlotDesc::default();
+        }
+        if let Some(lf) = lora {
+            for layer in &lf.layers {
+                let key = AdapterKey::from_dense_lora(layer.layer_index, layer.target);
+                self.upload_lora_slot(
+                    key,
+                    layer.in_features,
+                    layer.out_features,
+                    layer.rank,
+                    layer.scale * scale,
+                    &layer.lora_a,
+                    &layer.lora_b,
+                )?;
+            }
+        }
+        self.sync_descs()?;
+        self.lora_hash = compute_lora_identity_hash(lora, scale);
+        self.identity_hash = combine_adapter_identity_hashes(self.abl4_hash, self.lora_hash);
+        Ok(())
+    }
+
+    pub fn clear_lora(&mut self) -> Result<(), ModelError> {
+        self.upload_dense_lora(None, 0.0)
+    }
+
+    pub fn upload_abl4(
+        &mut self,
+        hidden_size: usize,
+        abl: Option<&Abl4File>,
+        scale: f32,
+    ) -> Result<CuDevicePtr, ModelError> {
+        self.rt.bind_current_thread()?;
+        let Some(abl) = abl else {
+            self.abl4_active = false;
+            let hdr_bytes = encode_abl4_vram_header(Abl4VramHeader {
+                hidden_size: hidden_size as u32,
+                num_layers: 0,
+                max_rank: 0,
+                scale: 0.0,
+            });
+            if self.abl4_buf.len() < hdr_bytes.len() {
+                self.abl4_buf = GpuBuffer::alloc(&self.rt, hdr_bytes.len())?;
+            }
+            self.abl4_buf
+                .copy_from_slice_async(0, &hdr_bytes, self.rt.compute_stream)?;
+            self.abl4_hash = compute_abl4_identity_hash(None, 0.0);
+            self.identity_hash = combine_adapter_identity_hashes(self.abl4_hash, self.lora_hash);
+            return Ok(self.abl4_buf.dev_ptr());
+        };
+        if abl.header.hidden_size != hidden_size {
+            return Err(ModelError::ShapeMismatch(format!(
+                "abl4 hidden_size {} != {hidden_size}",
+                abl.header.hidden_size
+            )));
+        }
+        let payload = serialize_abl4_vram_payload(abl, scale);
+        if self.abl4_buf.len() < payload.len() {
+            self.abl4_buf = GpuBuffer::alloc(&self.rt, align_up(payload.len(), TENSOR_ALIGN))?;
+        }
+        self.abl4_buf
+            .copy_from_slice_async(0, &payload, self.rt.compute_stream)?;
+        self.abl4_active = true;
+        self.abl4_hash = compute_abl4_identity_hash(Some(abl), scale);
+        self.identity_hash = combine_adapter_identity_hashes(self.abl4_hash, self.lora_hash);
+        Ok(self.abl4_buf.dev_ptr())
+    }
+
+    pub fn clear_abl4(&mut self, hidden_size: usize) -> Result<(), ModelError> {
+        let _ = self.upload_abl4(hidden_size, None, 0.0)?;
+        Ok(())
+    }
+}
+
 pub struct RuntimeAdapterSlots {
+    rt: Arc<CudaRuntime>,
+    abl4_buf: GpuBuffer,
+    lora_weights_buf: GpuBuffer,
+    lora_descs_buf: GpuBuffer,
     pub abl4_slot: CuDevicePtr,
     pub abl4_slot_bytes: usize,
     pub abl4_active: bool,
@@ -591,7 +972,7 @@ pub struct RuntimeAdapterSlots {
 
 impl RuntimeAdapterSlots {
     pub fn alloc(
-        rt: &CudaRuntime,
+        rt: impl CudaRuntimeRef,
         block_count: usize,
         hidden_size: usize,
     ) -> Result<Self, ModelError> {
@@ -599,38 +980,33 @@ impl RuntimeAdapterSlots {
     }
 
     pub fn alloc_with_abl4_bytes(
-        rt: &CudaRuntime,
+        rt: impl CudaRuntimeRef,
         block_count: usize,
         hidden_size: usize,
         abl4_slot_bytes: usize,
     ) -> Result<Self, ModelError> {
+        let rt = rt.into_runtime_arc();
         let abl4_bytes = abl4_slot_bytes.max(std::mem::size_of::<Abl4VramHeader>());
-        let abl4_slot = rt.alloc_bytes(abl4_bytes)?;
+        let abl4_buf = GpuBuffer::alloc(&rt, abl4_bytes)?;
         let lora_weights_bytes = if hidden_size >= 2048 {
             32 << 20
         } else {
             2 << 20
         };
-        let lora_weights_slot = match rt.alloc_bytes(lora_weights_bytes) {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = rt.free_bytes(abl4_slot);
-                return Err(ModelError::Cuda(e));
-            }
-        };
+        let lora_weights_buf = GpuBuffer::alloc(&rt, lora_weights_bytes)?;
         let lora_desc_count = block_count * LORA_TARGET_SLOTS_PER_LAYER + 1;
-        let lora_descs_slot =
-            match rt.alloc_bytes(lora_desc_count * std::mem::size_of::<LoraSlotDesc>()) {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = rt.free_bytes(lora_weights_slot);
-                    let _ = rt.free_bytes(abl4_slot);
-                    return Err(ModelError::Cuda(e));
-                }
-            };
+        let lora_descs_buf =
+            GpuBuffer::alloc(&rt, lora_desc_count * std::mem::size_of::<LoraSlotDesc>())?;
         let abl4_hash = compute_abl4_identity_hash(None, 0.0);
         let lora_hash = compute_lora_identity_hash(None, 0.0);
+        let abl4_slot = abl4_buf.dev_ptr();
+        let lora_weights_slot = lora_weights_buf.dev_ptr();
+        let lora_descs_slot = lora_descs_buf.dev_ptr();
         Ok(Self {
+            rt,
+            abl4_buf,
+            lora_weights_buf,
+            lora_descs_buf,
             abl4_slot,
             abl4_slot_bytes: abl4_bytes,
             abl4_active: false,
@@ -646,12 +1022,21 @@ impl RuntimeAdapterSlots {
         })
     }
 
-    pub fn alloc_abl4_only(rt: &CudaRuntime, abl4_slot_bytes: usize) -> Result<Self, ModelError> {
+    pub fn alloc_abl4_only(
+        rt: impl CudaRuntimeRef,
+        abl4_slot_bytes: usize,
+    ) -> Result<Self, ModelError> {
+        let rt = rt.into_runtime_arc();
         let abl4_bytes = abl4_slot_bytes.max(std::mem::size_of::<Abl4VramHeader>());
-        let abl4_slot = rt.alloc_bytes(abl4_bytes)?;
+        let abl4_buf = GpuBuffer::alloc(&rt, abl4_bytes)?;
+        let abl4_slot = abl4_buf.dev_ptr();
         let abl4_hash = compute_abl4_identity_hash(None, 0.0);
         let lora_hash = compute_lora_identity_hash(None, 0.0);
         Ok(Self {
+            lora_weights_buf: GpuBuffer::empty(&rt),
+            lora_descs_buf: GpuBuffer::empty(&rt),
+            rt,
+            abl4_buf,
             abl4_slot,
             abl4_slot_bytes: abl4_bytes,
             abl4_active: false,
@@ -667,6 +1052,10 @@ impl RuntimeAdapterSlots {
         })
     }
 
+    pub fn runtime(&self) -> &Arc<CudaRuntime> {
+        &self.rt
+    }
+
     pub fn set_abl4_identity(&mut self, abl: Option<&Abl4File>, scale: f32) {
         self.abl4_hash = compute_abl4_identity_hash(abl, scale);
         self.identity_hash = combine_adapter_identity_hashes(self.abl4_hash, self.lora_hash);
@@ -675,6 +1064,16 @@ impl RuntimeAdapterSlots {
     pub fn set_lora_identity(&mut self, lora: Option<&DenseLoraFile>, scale: f32) {
         self.lora_hash = compute_lora_identity_hash(lora, scale);
         self.identity_hash = combine_adapter_identity_hashes(self.abl4_hash, self.lora_hash);
+    }
+
+    pub fn update_abl4(
+        &mut self,
+        hidden_size: usize,
+        abl: Option<&Abl4File>,
+        scale: f32,
+    ) -> Result<(), ModelError> {
+        let rt = Arc::clone(&self.rt);
+        self.swap_abl4(&rt, hidden_size, abl, scale)
     }
 
     pub fn swap_abl4(
@@ -692,19 +1091,13 @@ impl RuntimeAdapterSlots {
         }
         let Some(abl) = abl else {
             self.abl4_active = false;
-            let hdr = Abl4VramHeader {
+            let hdr_bytes = encode_abl4_vram_header(Abl4VramHeader {
                 hidden_size: hidden_size as u32,
                 num_layers: 0,
                 max_rank: 0,
                 scale: 0.0,
-            };
-            let bytes = unsafe {
-                std::slice::from_raw_parts(
-                    &hdr as *const Abl4VramHeader as *const u8,
-                    std::mem::size_of::<Abl4VramHeader>(),
-                )
-            };
-            rt.copy_htod_async(self.abl4_slot, bytes, rt.compute_stream)?;
+            });
+            rt.copy_htod_slice_async(self.abl4_slot, &hdr_bytes, rt.compute_stream)?;
             self.set_abl4_identity(None, 0.0);
             return Ok(());
         };
@@ -714,52 +1107,34 @@ impl RuntimeAdapterSlots {
                 abl.header.hidden_size
             )));
         }
-        let h = abl.header.hidden_size;
-        let kmax = abl.header.max_rank;
-        let nl = abl.header.num_layers;
-        let layer_stride = 4 + (2 * kmax * kmax + h * kmax) * 4;
-        let total = 16 + nl * layer_stride;
-        if total > self.abl4_slot_bytes {
-            return Err(ModelError::InvalidConfig(format!(
-                "abl4 payload {total} exceeds slot capacity {}",
-                self.abl4_slot_bytes
-            )));
-        }
-        let mut buf = vec![0u8; total];
-        let hdr = Abl4VramHeader {
-            hidden_size: h as u32,
-            num_layers: nl as u32,
-            max_rank: kmax as u32,
-            scale,
-        };
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                &hdr as *const Abl4VramHeader as *const u8,
-                buf.as_mut_ptr(),
-                16,
-            );
-        }
-        for (idx, layer) in abl.layers.iter().enumerate() {
-            let base = 16 + idx * layer_stride;
-            buf[base..base + 4].copy_from_slice(&(layer.rank as u32).to_le_bytes());
-            let mut off = base + 4;
-            for &v in &layer.attn_matrix {
-                buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
-                off += 4;
+        let buf = serialize_abl4_vram_payload(abl, scale);
+        if buf.len() > self.abl4_slot_bytes {
+            if self.force_adapter_nodes {
+                return Err(ModelError::InvalidConfig(format!(
+                    "abl4 payload {} exceeds graph-pinned slot capacity {}",
+                    buf.len(),
+                    self.abl4_slot_bytes
+                )));
             }
-            for &v in &layer.mlp_matrix {
-                buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
-                off += 4;
-            }
-            for &v in &layer.basis {
-                buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
-                off += 4;
-            }
+            let grown = align_up(buf.len(), TENSOR_ALIGN);
+            self.abl4_buf = GpuBuffer::alloc(&self.rt, grown)?;
+            self.abl4_slot = self.abl4_buf.dev_ptr();
+            self.abl4_slot_bytes = grown;
         }
-        rt.copy_htod_async(self.abl4_slot, &buf, rt.compute_stream)?;
+        rt.copy_htod_slice_async(self.abl4_slot, &buf, rt.compute_stream)?;
         self.abl4_active = true;
         self.set_abl4_identity(Some(abl), scale);
         Ok(())
+    }
+
+    pub fn update_lora(
+        &mut self,
+        block_count: usize,
+        lora: Option<&DenseLoraFile>,
+        scale: f32,
+    ) -> Result<(), ModelError> {
+        let rt = Arc::clone(&self.rt);
+        self.swap_lora(&rt, block_count, lora, scale)
     }
 
     pub fn swap_lora(
@@ -799,11 +1174,23 @@ impl RuntimeAdapterSlots {
                     weight_buf.extend_from_slice(&v.to_le_bytes());
                 }
                 if weight_buf.len() > self.lora_weights_bytes {
-                    return Err(ModelError::InvalidConfig(format!(
-                        "dense LoRA weights {} exceed fixed slot {}",
-                        weight_buf.len(),
-                        self.lora_weights_bytes
-                    )));
+                    if self.force_adapter_nodes {
+                        return Err(ModelError::InvalidConfig(format!(
+                            "dense LoRA weights {} exceed fixed slot {}",
+                            weight_buf.len(),
+                            self.lora_weights_bytes
+                        )));
+                    }
+                    let grown = weight_buf.len().next_power_of_two().max(TENSOR_ALIGN);
+                    self.lora_weights_buf = GpuBuffer::alloc(&self.rt, grown)?;
+                    self.lora_weights_slot = self.lora_weights_buf.dev_ptr();
+                    self.lora_weights_bytes = grown;
+                    for prev in &mut descs {
+                        if prev.rank > 0 {
+                            prev.a_ptr = 0;
+                            prev.b_ptr = 0;
+                        }
+                    }
                 }
                 descs[slot_idx as usize] = LoraSlotDesc {
                     a_ptr: self.lora_weights_slot + a_off as u64,
@@ -814,32 +1201,57 @@ impl RuntimeAdapterSlots {
                     scale: layer.scale * scale,
                 };
             }
+            if descs.iter().any(|d| d.rank > 0 && d.a_ptr == 0) {
+                weight_buf.clear();
+                for layer in &lf.layers {
+                    let Some(slot_idx) =
+                        lora_slot_index(block_count, layer.layer_index, layer.target)
+                    else {
+                        continue;
+                    };
+                    let a_off = align_up(weight_buf.len(), TENSOR_ALIGN);
+                    weight_buf.resize(a_off, 0);
+                    for &v in &layer.lora_a {
+                        weight_buf.extend_from_slice(&v.to_le_bytes());
+                    }
+                    let b_off = align_up(weight_buf.len(), TENSOR_ALIGN);
+                    weight_buf.resize(b_off, 0);
+                    for &v in &layer.lora_b {
+                        weight_buf.extend_from_slice(&v.to_le_bytes());
+                    }
+                    descs[slot_idx as usize] = LoraSlotDesc {
+                        a_ptr: self.lora_weights_slot + a_off as u64,
+                        b_ptr: self.lora_weights_slot + b_off as u64,
+                        in_features: layer.in_features as u32,
+                        out_features: layer.out_features as u32,
+                        rank: layer.rank as u32,
+                        scale: layer.scale * scale,
+                    };
+                }
+            }
             if !weight_buf.is_empty() {
-                rt.copy_htod_async(self.lora_weights_slot, &weight_buf, rt.compute_stream)?;
+                rt.copy_htod_slice_async(self.lora_weights_slot, &weight_buf, rt.compute_stream)?;
             }
         }
-        let desc_bytes = unsafe {
-            std::slice::from_raw_parts(
-                descs.as_ptr() as *const u8,
-                descs.len() * std::mem::size_of::<LoraSlotDesc>(),
-            )
-        };
-        rt.copy_htod_async(self.lora_descs_slot, desc_bytes, rt.compute_stream)?;
+        rt.copy_htod_slice_async(self.lora_descs_slot, &descs, rt.compute_stream)?;
         self.lora_active = lora.is_some_and(|lf| !lf.layers.is_empty());
         self.set_lora_identity(lora, scale);
         Ok(())
     }
 
-    pub fn free(&self, rt: &CudaRuntime) {
-        if self.lora_descs_slot != 0 {
-            let _ = rt.free_bytes(self.lora_descs_slot);
-        }
-        if self.lora_weights_slot != 0 {
-            let _ = rt.free_bytes(self.lora_weights_slot);
-        }
-        if self.abl4_slot != 0 {
-            let _ = rt.free_bytes(self.abl4_slot);
-        }
+    pub fn release(&mut self) {
+        self.lora_descs_buf = GpuBuffer::empty(&self.rt);
+        self.lora_weights_buf = GpuBuffer::empty(&self.rt);
+        self.abl4_buf = GpuBuffer::empty(&self.rt);
+        self.lora_descs_slot = 0;
+        self.lora_weights_slot = 0;
+        self.abl4_slot = 0;
+        self.lora_active = false;
+        self.abl4_active = false;
+    }
+
+    pub fn free(&mut self, _rt: &CudaRuntime) {
+        self.release();
     }
 }
 

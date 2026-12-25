@@ -678,8 +678,9 @@ impl CpuQwen4Ref {
             .map(|p| p.get().min(16))
             .unwrap_or(4);
         let rows_per = n.div_ceil(n_threads).max(1);
-        let out_ptr = out.as_mut_ptr() as usize;
+        let mut partials: Vec<(usize, usize, Vec<f32>)> = Vec::with_capacity(n_threads);
         std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(n_threads);
             for ti in 0..n_threads {
                 let r0 = ti * rows_per;
                 if r0 >= n {
@@ -689,9 +690,12 @@ impl CpuQwen4Ref {
                 let codes_ref = &codes;
                 let scales_ref = &scales;
                 let q_acts_ref = &q_acts;
-                scope.spawn(move || {
+                handles.push(scope.spawn(move || {
+                    let width = r1 - r0;
+                    let mut local = vec![0.0f32; m * width];
                     for (t, (qx, asc)) in q_acts_ref.iter().enumerate() {
-                        for r in r0..r1 {
+                        let dst_row = &mut local[t * width..(t + 1) * width];
+                        for (idx, r) in (r0..r1).enumerate() {
                             let wr = &codes_ref[r * k..(r + 1) * k];
                             let mut acc = 0.0f32;
                             for (b, &bs) in asc.iter().enumerate() {
@@ -706,14 +710,22 @@ impl CpuQwen4Ref {
                                 }
                                 acc = (isum as f32).mul_add(bs, acc);
                             }
-                            unsafe {
-                                *(out_ptr as *mut f32).add(t * n + r) = acc * scales_ref[r];
-                            }
+                            dst_row[idx] = acc * scales_ref[r];
                         }
                     }
-                });
+                    (r0, r1, local)
+                }));
+            }
+            for h in handles {
+                partials.push(h.join().expect("matmul_dense_i8 worker panicked"));
             }
         });
+        for (r0, r1, local) in partials {
+            let width = r1 - r0;
+            for t in 0..m {
+                out[t * n + r0..t * n + r1].copy_from_slice(&local[t * width..(t + 1) * width]);
+            }
+        }
         Ok(out)
     }
 
@@ -739,8 +751,9 @@ impl CpuQwen4Ref {
                 .map(|p| p.get().min(16))
                 .unwrap_or(4);
             let rows_per = n.div_ceil(n_threads).max(1);
-            let out_ptr = out.as_mut_ptr() as usize;
+            let mut partials: Vec<(usize, usize, Vec<f32>)> = Vec::with_capacity(n_threads);
             std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(n_threads);
                 for ti in 0..n_threads {
                     let r0 = ti * rows_per;
                     if r0 >= n {
@@ -748,23 +761,34 @@ impl CpuQwen4Ref {
                     }
                     let r1 = (r0 + rows_per).min(n);
                     let w_ref = &w;
-                    scope.spawn(move || {
+                    handles.push(scope.spawn(move || {
+                        let width = r1 - r0;
+                        let mut local = vec![0.0f32; m * width];
                         for t in 0..m {
                             let xt = &x[t * k..(t + 1) * k];
-                            for r in r0..r1 {
+                            let dst_row = &mut local[t * width..(t + 1) * width];
+                            for (idx, r) in (r0..r1).enumerate() {
                                 let wr = &w_ref[r * k..(r + 1) * k];
                                 let mut acc = 0.0f32;
                                 for c in 0..k {
                                     acc += xt[c] * wr[c];
                                 }
-                                unsafe {
-                                    *(out_ptr as *mut f32).add(t * n + r) = acc;
-                                }
+                                dst_row[idx] = acc;
                             }
                         }
-                    });
+                        (r0, r1, local)
+                    }));
+                }
+                for h in handles {
+                    partials.push(h.join().expect("matmul_bf16_dense worker panicked"));
                 }
             });
+            for (r0, r1, local) in partials {
+                let width = r1 - r0;
+                for t in 0..m {
+                    out[t * n + r0..t * n + r1].copy_from_slice(&local[t * width..(t + 1) * width]);
+                }
+            }
         } else {
             for t in 0..m {
                 let xt = &x[t * k..(t + 1) * k];

@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+
+pub mod daemon;
 pub mod engine;
 pub mod sampler;
 
@@ -8,12 +11,22 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 pub use caldera_hal::{LogLevel, log_debug, log_info, log_warn, set_log_level};
-pub use caldera_models::CapturedTrace;
+pub use caldera_models::{CapturedTrace, ModelTopology};
+pub use daemon::{
+    AUX_PROMOTION_WAIT, DaemonRuntime, DaemonRuntimeConfig, DaemonRuntimeSnapshot, GpuQuantumLease,
+    GpuScheduler, GpuSchedulerSnapshot, SchedulerClass, SleepGate, default_nvrtc_cache_dir,
+};
 pub use engine::{
-    Abl4State, CalderaEngine, DebugTapSettings, EngineSlotSnapshot, EngineStartupInfo,
+    Abl4State, BackendRuntimeView, BackendSlotHost, BatchCoordinator, CalderaEngine,
+    DebugTapSettings, DecodeStepOut, DraftChanceCalib, EngineSlotSnapshot, EngineStartupInfo,
     EngineTelemetry, EngineUiSnapshot, IdleReleaseResult, LoraState, Mistral5EngineProfile,
-    MtpBenchStats, RunResult, SleepGate, StepTokenInfo, TokenStepDecision,
-    capture_cpu_golden_trace,
+    MtpBenchStats, ParkedLegacyEntry, ParkedV3Hit, PriorityGate, PriorityLease, RunResult,
+    SeqSlotLease, SeqSlotTracker, StepTokenInfo, TokenStepDecision, V3_CKPT_MAGIC, V3_PAGE_MAGIC,
+    V3CheckpointHeader, V3DiskCkpt, V3PagedPrefixStore, V3ParkWriteOp, V3ParkWriter,
+    VerifySessionGuard, VramPressureState, capture_cpu_golden_trace, decode_v3_ckpt_bytes,
+    decode_v3_page_bytes, encode_v3_ckpt_bytes, encode_v3_page_bytes, find_best_parked_v3,
+    park_prefix_v3, poll_vram_pressure_for_model, restore_prefix_v3, run_generation_generic,
+    sanitize_model_id, v3_ckpt_path, v3_model_root, v3_page_path, vram_exceeds_quota,
 };
 pub use sampler::{
     SamplingParams, apply_token_penalties, sample_next_token, sample_next_token_checked,

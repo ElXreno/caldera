@@ -109,6 +109,10 @@ fn build_router_inner<S: InferenceService>(
             post(monitor::load_ui_model::<S>),
         )
         .route(
+            "/api/ui/models/{id}/demote",
+            post(monitor::demote_ui_model::<S>),
+        )
+        .route(
             "/api/ui/models/{id}/unload",
             post(monitor::unload_ui_model::<S>),
         )
@@ -127,6 +131,18 @@ fn build_router_inner<S: InferenceService>(
             get(control::get_debug_taps::<S>).post(control::set_debug_taps::<S>),
         )
         .route("/v1/control/idle-release", post(control::idle_release::<S>))
+        .route(
+            "/v1/control/models/{id}/load",
+            post(control::load_model::<S>),
+        )
+        .route(
+            "/v1/control/models/{id}/demote",
+            post(control::demote_model::<S>),
+        )
+        .route(
+            "/v1/control/models/{id}/unload",
+            post(control::unload_model::<S>),
+        )
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(state);
 

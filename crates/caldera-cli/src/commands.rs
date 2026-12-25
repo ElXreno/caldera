@@ -752,17 +752,42 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
                 let load_t0 = Instant::now();
                 let eff_embed = embed_model_path.or_else(|| serve_cfg.embed_model.clone());
                 let eff_rerank = rerank_model_path.or_else(|| serve_cfg.rerank_model.clone());
+                let shared_daemon = if eff_embed.is_some()
+                    || eff_rerank.is_some()
+                    || !serve_cfg.preload.is_empty()
+                {
+                    let dcfg = ModelRegistryService::daemon_config_for(&serve_cfg);
+                    Some(
+                        caldera_core::DaemonRuntime::new(dcfg)
+                            .map_err(|e| format!("daemon runtime init failed: {e}"))?,
+                    )
+                } else {
+                    None
+                };
                 let aux = if eff_embed.is_some() || eff_rerank.is_some() {
-                    Some(Arc::new(AuxModelsHost::load(
+                    let daemon = shared_daemon
+                        .as_ref()
+                        .expect("shared_daemon initialized when aux models are configured");
+                    Some(Arc::new(AuxModelsHost::load_with_daemon(
+                        Arc::clone(daemon),
                         eff_embed.as_deref(),
                         eff_rerank.as_deref(),
                     )?))
                 } else {
                     None
                 };
-                let registry = Arc::new(ModelRegistryService::from_config(&serve_cfg, aux.clone())?);
+                let registry = Arc::new(ModelRegistryService::from_config_with_daemon(
+                    &serve_cfg,
+                    shared_daemon,
+                    aux.clone(),
+                )?);
                 let wall_load_s = load_t0.elapsed().as_secs_f64();
                 let models_csv = registry.model_ids().join(",");
+                let preload_label = if serve_cfg.preload.is_empty() {
+                    "none".to_string()
+                } else {
+                    serve_cfg.preload.join(",")
+                };
                 let embed_label = aux
                     .as_ref()
                     .and_then(|a| a.embed_model_id())
@@ -781,7 +806,7 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
                         "{} mode=registry models=\"{}\" preload=\"{}\" embed_model=\"{}\" rerank_model=\"{}\" aux_ram_mib={} load_s={:.3} listen={bound_addr}",
                         version_string(),
                         models_csv,
-                        serve_cfg.preload.as_deref().unwrap_or("none"),
+                        preload_label,
                         embed_label,
                         rerank_label,
                         aux_ram_mib,
@@ -908,7 +933,8 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
                         .map_err(|e| format!("failed to load model: {e}"))?,
                 );
                 let aux = if embed_model_path.is_some() || rerank_model_path.is_some() {
-                    Some(Arc::new(AuxModelsHost::load(
+                    Some(Arc::new(AuxModelsHost::load_with_daemon(
+                        Arc::clone(engine.daemon()),
                         embed_model_path.as_deref(),
                         rerank_model_path.as_deref(),
                     )?))

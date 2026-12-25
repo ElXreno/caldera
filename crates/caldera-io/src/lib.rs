@@ -1,5 +1,7 @@
 pub mod flatcake;
+pub mod mmap;
 pub mod parking;
+pub mod shared_uring;
 pub mod uring;
 pub mod zfs_guard;
 
@@ -44,6 +46,7 @@ pub use flatcake::{
     FLATCAKE_DEFAULT_EXTENT_ALIGN, FLATCAKE_MAGIC, FLATCAKE_MIN_EXTENT_ALIGN, FLATCAKE_VERSION,
     FlatCakeEntry, FlatCakeManifest, FlatCakeReader, FlatCakeWriter,
 };
+pub use mmap::{HOST_MMAP_ALIGN_BYTES, HostMmapBuffer};
 pub use parking::{
     DEFAULT_PARKING_DIR, MISTRAL5_GDP_CHECKPOINT_BYTES, MISTRAL5_GDP_LAYER_CONV_BYTES,
     MISTRAL5_GDP_LAYER_STATE_BYTES, MISTRAL5_GDP_LAYERS, MISTRAL5_SDSA_KV_EXTENT_BYTES,
@@ -51,6 +54,7 @@ pub use parking::{
     PrefixParkReader, PrefixParkWriter, park_bundle_path, park_gdp_extent_key, park_kv_extent_key,
     park_manifest_extent_key,
 };
+pub use shared_uring::{DEFAULT_SHARED_URING_STAGING_BYTES, SharedUringDiskFallback};
 pub use uring::{
     BASALT_EXPERT_BLOB_BYTES, BASALT_EXPERT_BLOCKS_4K, BASALT_EXPERT_LAYER_BYTES,
     BASALT_EXPERTS_PER_LAYER, DEFAULT_QUEUE_DEPTH, DIRECT_IO_ALIGN, DIRECT_STREAM_SQE_BYTES,

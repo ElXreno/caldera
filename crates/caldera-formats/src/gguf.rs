@@ -306,6 +306,10 @@ pub fn parse_ggml_dtype(raw: u32) -> Result<DType, FormatError> {
     }
 }
 
+pub fn parse_ggml_weight_format(raw: u32) -> Result<crate::WeightFormat, FormatError> {
+    crate::WeightFormat::from_ggml_type_id(raw)
+}
+
 fn ggml_tensor_byte_len(dtype: DType, dims: &[usize]) -> Result<u64, FormatError> {
     if dims.is_empty() {
         return Err(FormatError::Invalid("tensor has 0 dimensions".into()));

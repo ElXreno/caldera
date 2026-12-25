@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod anthropic;
 pub mod aux_api;
 pub mod control;
@@ -12,12 +14,13 @@ pub use router::{
     serve_listener, serve_listener_with_config, serve_with_config,
 };
 pub use service::{
-    AbortReason, CompletedToolCall, ControlAck, DebugTapConfig, DebugTapStatus, EmbeddingItem,
-    EmbeddingsRequest, EmbeddingsResponse, GenerationEvent, GenerationMetrics, GenerationRequest,
-    GenerationStop, GenerationStream, GenerationSummary, HardwareMemoryState, IdleReleaseAck,
-    InferenceService, ModelDescriptor, ModelResidency, ModelRuntimeState, RerankRequest,
-    RerankResponse, RerankResultItem, ServiceUiSnapshot, SlotState, SwapAbl4Request,
-    SwapLoraRequest, TokenUsage, ToolChoice,
+    AbortReason, CompletedToolCall, ControlAck, ControlTelemetryResponse, DebugTapConfig,
+    DebugTapStatus, EmbeddingItem, EmbeddingsRequest, EmbeddingsResponse, GenerationEvent,
+    GenerationMetrics, GenerationRequest, GenerationStop, GenerationStream, GenerationSummary,
+    GpuSchedulerTelemetry, HardwareMemoryState, HostMemoryBrokerTelemetry, IdleReleaseAck,
+    IdleReleaseRequest, InferenceService, ModelDescriptor, ModelResidency, ModelRuntimeState,
+    ModelSlotTelemetry, RerankRequest, RerankResponse, RerankResultItem, ServiceUiSnapshot,
+    SlotState, SwapAbl4Request, SwapLoraRequest, TokenUsage, ToolChoice, VramBrokerTelemetry,
 };
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
@@ -353,6 +356,10 @@ mod tests {
                 "expert_hit_pct",
                 "active_requests",
                 "loop_breaker_events",
+                "models",
+                "vram_broker",
+                "host_memory_broker",
+                "gpu_scheduler",
             ],
         );
 

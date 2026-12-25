@@ -87,7 +87,7 @@
             (lib.fileset.maybeMissing ./docs)
           ];
         }}
-        if rg -n '/mnt/models|/home/[a-zA-Z0-9_-]+/|STRATA_|\b(SMOK|KURWA|BIMBA|GRATE|smok-rtx5090m)\b' "$src/crates" "$src/scripts" "$src/AGENTS.md" "$src/README.md" "$src/Cargo.toml" $(test -d "$src/docs" && echo "$src/docs"); then
+        if rg -n "/mnt/""models|/""home/[a-zA-Z0-9_-]+/|STRAT""A_|\b(SM""OK|KUR""WA|BIM""BA|GRA""TE|smok-rtx""5090m)\b" "$src/crates" "$src/scripts" "$src/AGENTS.md" "$src/README.md" "$src/Cargo.toml" "$src/flake.nix" $(test -d "$src/docs" && echo "$src/docs"); then
           echo "privacy leak detected" >&2
           exit 1
         fi

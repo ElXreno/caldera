@@ -3,19 +3,15 @@ use crate::hf::HfTokEnv;
 use crate::parser::{ParseEvent, ParsedToolCall};
 use crate::schema::{resolve_json_pointer, validate_json_schema};
 use crate::template::{build_jinja_environment, format_tool_value};
-use crate::vision::{
-    ChatContentPart, ImageAttachment, PendingImageEntry, probe_image_dimensions,
-    promote_staged_images_for_tokens, stage_rendered_images,
-};
+use crate::vision::{ChatContentPart, ImageAttachment, PendingImageEntry, probe_image_dimensions};
 use crate::{ChatCodec, CodecError, EncodedChat};
+use caldera_formats::BasaltTokenizerBundle;
 use llguidance::toktrie::{TokEnv, TokTrie};
 use minijinja::value::Serde;
 use minijinja::{Environment, context};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use tokenizers::decoders::{ByteLevelDecoder, Decoder};
 use tokenizers::models::bpe::{BPE, BpeConfig};
@@ -1409,15 +1405,29 @@ impl MuseGlimmerCodec {
         chat_template_override: Option<&str>,
     ) -> Result<Self, CodecError> {
         let path = path.as_ref();
-        let secs = read_glimmer_basalt_sections(path)?;
-        let meta: Value = serde_json::from_slice(&secs.meta)
+        let bundle =
+            BasaltTokenizerBundle::open(path).map_err(|e| CodecError::Invalid(e.to_string()))?;
+        let meta_raw = bundle
+            .meta
+            .as_deref()
+            .ok_or_else(|| CodecError::Invalid("missing basalt section meta".to_string()))?;
+        let vocab_json = bundle.vocab_json.as_deref().ok_or_else(|| {
+            CodecError::Invalid("missing basalt section tokenizer/vocab.json".to_string())
+        })?;
+        let merges_txt = bundle.merges_txt.as_deref().ok_or_else(|| {
+            CodecError::Invalid("missing basalt section tokenizer/merges.txt".to_string())
+        })?;
+        let token_type_json = bundle.token_type_json.as_deref().ok_or_else(|| {
+            CodecError::Invalid("missing basalt section tokenizer/token_type.json".to_string())
+        })?;
+        let meta: Value = serde_json::from_slice(meta_raw)
             .map_err(|e| CodecError::Tokenizer(format!("invalid basalt meta json: {e}")))?;
         let kv = meta
             .get("gguf_kv")
             .and_then(Value::as_object)
             .ok_or_else(|| CodecError::Tokenizer("basalt meta missing gguf_kv".to_string()))?;
 
-        let tok_meta: Option<Value> = secs
+        let tok_meta: Option<Value> = bundle
             .tokenizer_json
             .as_deref()
             .and_then(|b| serde_json::from_slice(b).ok());
@@ -1458,12 +1468,8 @@ impl MuseGlimmerCodec {
             eos_ids.push(eos as u32);
         }
 
-        let pack_jinja = secs
-            .chat_template_jinja
-            .as_deref()
-            .and_then(|b| std::str::from_utf8(b).ok());
         let tpl = chat_template_override
-            .or(pack_jinja)
+            .or(bundle.chat_template.as_deref())
             .or_else(|| kv.get("tokenizer.chat_template").and_then(Value::as_str));
 
         let patch_size = kv
@@ -1480,9 +1486,9 @@ impl MuseGlimmerCodec {
             .unwrap_or(4096) as usize;
 
         let mut codec = Self::from_basalt_parts(
-            &secs.vocab_json,
-            &secs.merges_txt,
-            &secs.token_type_json,
+            vocab_json,
+            merges_txt,
+            token_type_json,
             pattern,
             &eos_ids,
             bos_token_id,
@@ -1721,9 +1727,7 @@ impl ChatCodec for MuseGlimmerCodec {
     }
 
     fn encode(&self, text: &str) -> Result<Vec<u32>, CodecError> {
-        let ids = self.encode_with_options(text, false, false)?;
-        promote_staged_images_for_tokens(text, &ids);
-        Ok(ids)
+        self.encode_with_options(text, false, false)
     }
 
     fn decode(&self, tokens: &[u32]) -> Result<String, CodecError> {
@@ -1765,17 +1769,21 @@ impl ChatCodec for MuseGlimmerCodec {
     }
 
     fn render_chat(&self, request: &ChatRenderRequest) -> Result<String, CodecError> {
-        let (rendered, pending_images) = render_muse_glimmer_with_env(
+        let (rendered, _) = self.render_chat_with_images(request)?;
+        Ok(rendered)
+    }
+
+    fn render_chat_with_images(
+        &self,
+        request: &ChatRenderRequest,
+    ) -> Result<(String, Vec<PendingImageEntry>), CodecError> {
+        render_muse_glimmer_with_env(
             &self.env,
             &self.bos_token_str,
             request,
             self.max_image_tokens,
             self.cell_px,
-        )?;
-        if !pending_images.is_empty() {
-            stage_rendered_images(&rendered, pending_images);
-        }
-        Ok(rendered)
+        )
     }
 
     fn tok_env(&self) -> Result<TokEnv, CodecError> {
@@ -1788,13 +1796,7 @@ impl ChatCodec for MuseGlimmerCodec {
     }
 
     fn encode_chat(&self, request: &ChatRenderRequest) -> Result<EncodedChat, CodecError> {
-        let (rendered, images) = render_muse_glimmer_with_env(
-            &self.env,
-            &self.bos_token_str,
-            request,
-            self.max_image_tokens,
-            self.cell_px,
-        )?;
+        let (rendered, images) = self.render_chat_with_images(request)?;
         let tokens = self.encode_with_options(&rendered, false, false)?;
         Ok(EncodedChat {
             rendered,
@@ -2143,107 +2145,6 @@ fn build_byte_level_char_table() -> [u16; 324] {
         }
     }
     table
-}
-
-struct GlimmerBasaltSections {
-    vocab_json: Vec<u8>,
-    merges_txt: Vec<u8>,
-    token_type_json: Vec<u8>,
-    tokenizer_json: Option<Vec<u8>>,
-    chat_template_jinja: Option<Vec<u8>>,
-    meta: Vec<u8>,
-}
-
-struct SectionLoc {
-    offset: u64,
-    bytes: u64,
-    part: u8,
-}
-
-fn read_glimmer_basalt_sections(path: &Path) -> Result<GlimmerBasaltSections, CodecError> {
-    let mut file = File::open(path)?;
-    let mut hdr = [0u8; 64];
-    file.read_exact(&mut hdr)?;
-    if &hdr[0..8] != b"BASALTMF" {
-        return Err(CodecError::Invalid("not a BASALTMF file".to_string()));
-    }
-    let version = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-    if version != 2 && version != 3 {
-        return Err(CodecError::Invalid(format!(
-            "unsupported BASALTMF version: {version}"
-        )));
-    }
-    let n_sections = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
-    if n_sections > 511 {
-        return Err(CodecError::Invalid(format!(
-            "too many BASALTMF sections: {n_sections}"
-        )));
-    }
-
-    let mut sections: HashMap<String, SectionLoc> = HashMap::with_capacity(n_sections);
-    let mut entry = [0u8; 128];
-    for _ in 0..n_sections {
-        file.read_exact(&mut entry)?;
-        let name_end = entry[..64].iter().position(|&b| b == 0).unwrap_or(64);
-        let name = std::str::from_utf8(&entry[..name_end])
-            .map_err(|e| CodecError::Invalid(format!("invalid basalt section name: {e}")))?
-            .to_string();
-        let offset = u64::from_le_bytes(entry[64..72].try_into().unwrap());
-        let bytes = u64::from_le_bytes(entry[72..80].try_into().unwrap());
-        let part = entry[112];
-        sections.insert(
-            name,
-            SectionLoc {
-                offset,
-                bytes,
-                part,
-            },
-        );
-    }
-
-    let read_opt = |sec_name: &str| -> Result<Option<Vec<u8>>, CodecError> {
-        let Some(sec) = sections.get(sec_name) else {
-            return Ok(None);
-        };
-        let part_path = basalt_part_path(path, sec.part)?;
-        let mut f = File::open(&part_path)?;
-        f.seek(SeekFrom::Start(sec.offset))?;
-        let len = usize::try_from(sec.bytes)
-            .map_err(|_| CodecError::Invalid(format!("section {sec_name} too large")))?;
-        let mut buf = vec![0u8; len];
-        f.read_exact(&mut buf)?;
-        Ok(Some(buf))
-    };
-
-    let read_req = |sec_name: &str| -> Result<Vec<u8>, CodecError> {
-        read_opt(sec_name)?
-            .ok_or_else(|| CodecError::Invalid(format!("missing basalt section {sec_name}")))
-    };
-
-    Ok(GlimmerBasaltSections {
-        vocab_json: read_req("tokenizer/vocab.json")?,
-        merges_txt: read_req("tokenizer/merges.txt")?,
-        token_type_json: read_req("tokenizer/token_type.json")?,
-        tokenizer_json: read_opt("tokenizer/tokenizer.json")?,
-        chat_template_jinja: read_opt("tokenizer/chat_template.jinja")?,
-        meta: read_req("meta")?,
-    })
-}
-
-fn basalt_part_path(base: &Path, part: u8) -> Result<PathBuf, CodecError> {
-    if part == 0 {
-        return Ok(base.to_path_buf());
-    }
-    let parent = base.parent().unwrap_or_else(|| Path::new("."));
-    let stem = base
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| CodecError::Invalid("invalid basalt filename".to_string()))?;
-    let ext = base
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("basalt");
-    Ok(parent.join(format!("{stem}-{:02}.{ext}", part + 1)))
 }
 
 #[cfg(test)]

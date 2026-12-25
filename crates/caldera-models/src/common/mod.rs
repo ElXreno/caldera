@@ -1,7 +1,11 @@
 pub mod adapters;
 pub mod arena_host;
+pub mod dflash2;
+pub mod graph;
+pub mod io;
 pub mod kv;
 pub mod moe;
+pub mod readback;
 pub mod spec;
 pub mod vision;
 

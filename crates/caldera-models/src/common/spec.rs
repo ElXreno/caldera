@@ -27,6 +27,252 @@ pub trait SpeculativeDrafter {
     fn observe_tokens(&mut self, tokens: &[u32]);
 }
 
+#[derive(Debug, Clone)]
+pub struct CascadeUtilityGate {
+    pub min_utility_ratio: f64,
+    pub ema_accepted: f64,
+    pub ema_verify_cost_ratio: f64,
+    pub base_ver_ms: Vec<f64>,
+    pub ver_ms: Vec<f64>,
+    ver_seen: Vec<bool>,
+    ver_hi_streak: Vec<u8>,
+    disabled_steps: u64,
+    probe_interval: u64,
+    spec_samples: u64,
+    has_real_d1: bool,
+    consecutive_low: u32,
+}
+
+impl Default for CascadeUtilityGate {
+    fn default() -> Self {
+        Self::new(4)
+    }
+}
+
+impl CascadeUtilityGate {
+    const WARMUP_SAMPLES: u64 = 4;
+    const HYSTERESIS_STEPS: u32 = 3;
+    const DEFAULT_CURVE: [f64; 6] = [0.0, 8.10, 9.48, 11.65, 15.20, 19.40];
+
+    fn default_base_for_verify_tokens(t: usize) -> f64 {
+        if t < Self::DEFAULT_CURVE.len() {
+            Self::DEFAULT_CURVE[t]
+        } else {
+            let extra = (t - (Self::DEFAULT_CURVE.len() - 1)) as f64;
+            19.40 + 4.20 * extra
+        }
+    }
+
+    pub fn new(max_draft_depth: usize) -> Self {
+        let len = max_draft_depth.saturating_add(2).max(2);
+        let base_ver_ms: Vec<f64> = (0..len).map(Self::default_base_for_verify_tokens).collect();
+        let ver_ms = base_ver_ms.clone();
+        Self {
+            min_utility_ratio: 1.0,
+            ema_accepted: 2.2,
+            ema_verify_cost_ratio: 1.5,
+            base_ver_ms,
+            ver_ms,
+            ver_seen: vec![false; len],
+            ver_hi_streak: vec![0u8; len],
+            disabled_steps: 0,
+            probe_interval: 16,
+            spec_samples: 0,
+            has_real_d1: false,
+            consecutive_low: 0,
+        }
+    }
+
+    pub fn with_base_ver_ms(mut base_ver_ms: Vec<f64>) -> Self {
+        if base_ver_ms.len() < 2 {
+            base_ver_ms = vec![0.0, 8.10];
+        }
+        let len = base_ver_ms.len();
+        let ver_ms = base_ver_ms.clone();
+        Self {
+            min_utility_ratio: 1.0,
+            ema_accepted: 2.2,
+            ema_verify_cost_ratio: 1.5,
+            base_ver_ms,
+            ver_ms,
+            ver_seen: vec![false; len],
+            ver_hi_streak: vec![0u8; len],
+            disabled_steps: 0,
+            probe_interval: 16,
+            spec_samples: 0,
+            has_real_d1: false,
+            consecutive_low: 0,
+        }
+    }
+
+    pub fn ensure_verify_tokens(&mut self, verify_tokens: usize) {
+        let need_len = verify_tokens.saturating_add(1).max(2);
+        if self.ver_ms.len() >= need_len {
+            return;
+        }
+        let scale = if self.base_ver_ms.get(1).copied().unwrap_or(0.0) > 0.0 {
+            self.ver_ms.get(1).copied().unwrap_or(8.10) / self.base_ver_ms[1]
+        } else {
+            1.0
+        };
+        for t in self.ver_ms.len()..need_len {
+            let base = Self::default_base_for_verify_tokens(t);
+            self.base_ver_ms.push(base);
+            self.ver_ms.push(base * scale);
+            self.ver_seen.push(false);
+            self.ver_hi_streak.push(0);
+        }
+    }
+
+    pub fn verify_cost_ms(&self, verify_tokens: usize) -> f64 {
+        if let Some(&v) = self.ver_ms.get(verify_tokens) {
+            return v;
+        }
+        let scale = if self.base_ver_ms.get(1).copied().unwrap_or(0.0) > 0.0 {
+            self.ver_ms.get(1).copied().unwrap_or(8.10) / self.base_ver_ms[1]
+        } else {
+            1.0
+        };
+        Self::default_base_for_verify_tokens(verify_tokens) * scale
+    }
+
+    pub fn observe_verify_latency(&mut self, verify_tokens: usize, observed_ms: f64) {
+        if verify_tokens == 0 || observed_ms <= 0.0 || !observed_ms.is_finite() {
+            return;
+        }
+        self.ensure_verify_tokens(verify_tokens);
+        let is_spike = observed_ms > self.ver_ms[verify_tokens] * 1.45;
+        let accept_ms = if is_spike {
+            self.ver_hi_streak[verify_tokens] = self.ver_hi_streak[verify_tokens].saturating_add(1);
+            self.ver_hi_streak[verify_tokens] >= 2
+        } else {
+            self.ver_hi_streak[verify_tokens] = 0;
+            true
+        };
+        if !accept_ms {
+            return;
+        }
+        if !self.ver_seen[verify_tokens] {
+            self.ver_ms[verify_tokens] = observed_ms;
+            self.ver_seen[verify_tokens] = true;
+        } else {
+            self.ver_ms[verify_tokens] = 0.75 * self.ver_ms[verify_tokens] + 0.25 * observed_ms;
+        }
+        let base_ref = self.base_ver_ms[verify_tokens];
+        if base_ref > 0.0 {
+            let scale = self.ver_ms[verify_tokens] / base_ref;
+            for j in 1..self.ver_ms.len() {
+                if j == verify_tokens {
+                    continue;
+                }
+                let implied = self.base_ver_ms[j] * scale;
+                if !self.ver_seen[j] {
+                    self.ver_ms[j] = implied;
+                } else {
+                    self.ver_ms[j] = 0.88 * self.ver_ms[j] + 0.12 * implied;
+                }
+            }
+        }
+    }
+
+    pub fn reset(&mut self) {
+        let max_depth = self.ver_ms.len().saturating_sub(2).max(1);
+        self.reset_for_depth(max_depth);
+    }
+
+    pub fn reset_for_depth(&mut self, max_draft_depth: usize) {
+        let min_utility_ratio = self.min_utility_ratio;
+        let probe_interval = self.probe_interval;
+        let mut fresh = Self::new(max_draft_depth);
+        fresh.min_utility_ratio = min_utility_ratio;
+        fresh.probe_interval = probe_interval;
+        *self = fresh;
+    }
+
+    pub fn reset_for_k2(&mut self) {
+        self.reset();
+        self.ema_accepted = 1.70;
+        self.ema_verify_cost_ratio = 1.35;
+    }
+
+    pub fn reset_for_k1(&mut self) {
+        self.reset();
+        self.ema_accepted = 1.40;
+        self.ema_verify_cost_ratio = 1.12;
+    }
+
+    pub fn probe_interval(&self) -> u64 {
+        self.probe_interval
+    }
+
+    pub fn set_probe_interval(&mut self, interval: u64) {
+        self.probe_interval = interval;
+    }
+
+    pub fn has_real_decode1_baseline(&self) -> bool {
+        self.has_real_d1
+    }
+
+    pub fn is_disabled(&self) -> bool {
+        self.spec_samples >= Self::WARMUP_SAMPLES
+            && self.consecutive_low >= Self::HYSTERESIS_STEPS
+            && !self.is_utility_met()
+    }
+
+    pub fn record(&mut self, accepted: f64, verify_ms: f64, decode1_ms: f64) {
+        let was_probing = self.is_disabled() && self.disabled_steps > 0;
+        self.spec_samples = self.spec_samples.saturating_add(1);
+        self.ema_accepted = 0.80 * self.ema_accepted + 0.20 * accepted;
+        let step_ratio = if decode1_ms > 0.0 && verify_ms > 0.0 {
+            let ratio = (verify_ms / decode1_ms).clamp(0.5, 8.0);
+            if !self.has_real_d1 {
+                self.ema_verify_cost_ratio = ratio;
+                self.has_real_d1 = true;
+            } else {
+                self.ema_verify_cost_ratio = 0.80 * self.ema_verify_cost_ratio + 0.20 * ratio;
+            }
+            ratio
+        } else {
+            self.ema_verify_cost_ratio
+        };
+
+        if was_probing && (accepted / step_ratio.max(0.1)) >= self.min_utility_ratio {
+            self.ema_accepted = self.ema_accepted.max(accepted);
+            self.ema_verify_cost_ratio = step_ratio;
+            self.disabled_steps = 0;
+            self.consecutive_low = 0;
+            return;
+        }
+
+        if self.is_utility_met() {
+            self.disabled_steps = 0;
+            self.consecutive_low = 0;
+        } else {
+            self.consecutive_low = self.consecutive_low.saturating_add(1);
+            if was_probing {
+                self.disabled_steps = 0;
+            }
+        }
+    }
+
+    pub fn record_k0_step(&mut self) {
+        self.disabled_steps = self.disabled_steps.saturating_add(1);
+    }
+
+    fn is_utility_met(&self) -> bool {
+        (self.ema_accepted / self.ema_verify_cost_ratio.max(0.1)) >= self.min_utility_ratio
+    }
+
+    pub fn should_draft(&self) -> bool {
+        if !self.is_disabled() {
+            return true;
+        }
+        self.probe_interval > 0
+            && self.disabled_steps > 0
+            && self.disabled_steps.is_multiple_of(self.probe_interval)
+    }
+}
+
 pub struct DraftVocabState {
     pub vocab_size: usize,
     pub base_len: usize,
@@ -208,6 +454,59 @@ impl<const MAX_BATCH: usize> PendingVerifyRouting<MAX_BATCH> {
     }
 }
 
+pub struct DynamicPendingVerifyRouting {
+    pub layer_experts: Vec<Vec<usize>>,
+    pub tokens_per_seq: usize,
+    pub seq_slots: Vec<usize>,
+    pub accepted_lens: Vec<usize>,
+    pub resolved: Vec<bool>,
+}
+
+impl DynamicPendingVerifyRouting {
+    pub fn new(
+        layer_experts: Vec<Vec<usize>>,
+        tokens_per_seq: usize,
+        seq_slots: Vec<usize>,
+    ) -> Self {
+        let batch = seq_slots.len();
+        Self {
+            layer_experts,
+            tokens_per_seq,
+            seq_slots,
+            accepted_lens: vec![tokens_per_seq; batch],
+            resolved: vec![false; batch],
+        }
+    }
+
+    pub fn resolve_slot(&mut self, seq_slot: usize, accepted_len: usize) -> bool {
+        for bi in 0..self.seq_slots.len() {
+            if self.seq_slots[bi] == seq_slot && !self.resolved[bi] {
+                self.accepted_lens[bi] = accepted_len.clamp(1, self.tokens_per_seq);
+                self.resolved[bi] = true;
+            }
+        }
+        self.resolved.iter().all(|&r| r)
+    }
+
+    pub fn drop_slot(&mut self, seq_slot: usize) -> bool {
+        for bi in 0..self.seq_slots.len() {
+            if self.seq_slots[bi] == seq_slot && !self.resolved[bi] {
+                self.accepted_lens[bi] = 0;
+                self.resolved[bi] = true;
+            }
+        }
+        self.resolved.iter().all(|&r| r)
+    }
+
+    pub fn build_row_kept(&self) -> Vec<bool> {
+        build_row_kept_mask(
+            self.seq_slots.len(),
+            self.tokens_per_seq,
+            &self.accepted_lens,
+        )
+    }
+}
+
 pub fn build_row_kept_mask(
     batch: usize,
     tokens_per_seq: usize,
@@ -274,5 +573,16 @@ mod tests {
             vec![true, true, false, false, true, true, true, false]
         );
         assert_eq!(kept_token_count(&mask), 5);
+    }
+
+    #[test]
+    fn cascade_utility_gate_dynamic_ver_ms_scales_to_arbitrary_depth() {
+        let mut gate = CascadeUtilityGate::new(16);
+        assert_eq!(gate.ver_ms.len(), 18);
+        gate.observe_verify_latency(1, 4.05);
+        assert!((gate.ver_ms[1] - 4.05).abs() < 1e-6);
+        gate.observe_verify_latency(24, 60.0);
+        assert!(gate.ver_ms.len() >= 25);
+        assert!(gate.verify_cost_ms(24) > 0.0);
     }
 }

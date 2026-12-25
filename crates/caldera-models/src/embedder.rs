@@ -2,27 +2,55 @@ use crate::ModelError;
 use crate::common::arena_host::{
     VramShortLease, borrow_arena_short_lease, lend_free_sbs_to_experts, release_arena_short_lease,
 };
-use crate::common::{SUPERBLOCK_BYTES, TENSOR_ALIGN, align_up, check_cu};
+use crate::common::{SUPERBLOCK_BYTES, TENSOR_ALIGN, align_up};
 use caldera_cpu::{bf16_to_f32, f16_to_f32};
 use caldera_cuda::{
-    CuDevicePtr, CuEvent, CuFunction, CuModule, CuStream, CudaError, CudaRuntime, GemmOp,
-    HostMmapBuffer, NvrtcApi, NvrtcGemmBackend, PinnedHostMmap, TwoSidedSuperblockArena,
+    CuDevicePtr, CuStream, CudaError, CudaRuntime, CudaRuntimeRef, GemmOp, GpuBuffer,
+    HostMmapBuffer, KernelArg, NvrtcGemmBackend, OwnedCuEvent, OwnedCuModule, OwnedKernelFn,
+    PinnedHostMmap, TwoSidedSuperblockArena, VramBroker,
 };
 use caldera_formats::{GgufFile, GgufValue};
 use caldera_hal::DType;
 use caldera_kv::ExpertCacheBank;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
-use std::ffi::{CString, c_void};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
 const MAX_AUX_MICROBATCH_TOKENS: usize = 8192;
 const AUX_STAGING_HOST_BYTES: usize = 16 << 20;
+
+pub trait NvrtcGemmRef {
+    fn into_gemm_arc(self) -> Arc<NvrtcGemmBackend>;
+}
+
+impl NvrtcGemmRef for Arc<NvrtcGemmBackend> {
+    fn into_gemm_arc(self) -> Arc<NvrtcGemmBackend> {
+        self
+    }
+}
+
+impl NvrtcGemmRef for &Arc<NvrtcGemmBackend> {
+    fn into_gemm_arc(self) -> Arc<NvrtcGemmBackend> {
+        Arc::clone(self)
+    }
+}
+
+impl NvrtcGemmRef for &&Arc<NvrtcGemmBackend> {
+    fn into_gemm_arc(self) -> Arc<NvrtcGemmBackend> {
+        Arc::clone(self)
+    }
+}
+
+impl NvrtcGemmRef for NvrtcGemmBackend {
+    fn into_gemm_arc(self) -> Arc<NvrtcGemmBackend> {
+        Arc::new(self)
+    }
+}
 
 const AUX_QWEN3_KERNELS_SRC: &str = r#"
 typedef unsigned char u8;
@@ -587,111 +615,71 @@ extern "C" __global__ __launch_bounds__(256, 4) void aux_qwen3_last_token_rerank
 }
 "#;
 
-fn load_kernel_fn(rt: &CudaRuntime, module: CuModule, name: &str) -> Result<CuFunction, CudaError> {
-    let cname = CString::new(name).unwrap();
-    let mut f: CuFunction = std::ptr::null_mut();
-    unsafe {
-        check_cu((rt.api.cu_module_get_function)(
-            &mut f,
-            module,
-            cname.as_ptr(),
-        ))?;
-    }
-    Ok(f)
+pub(crate) struct AuxQwen3Kernels {
+    _module: Arc<OwnedCuModule>,
+    rmsnorm_f16: OwnedKernelFn,
+    rmsnorm_bf16: OwnedKernelFn,
+    qknorm_rope_f16: OwnedKernelFn,
+    qknorm_rope_bf16: OwnedKernelFn,
+    flash_attn_f16: OwnedKernelFn,
+    flash_attn_bf16: OwnedKernelFn,
+    swiglu_f16: OwnedKernelFn,
+    swiglu_bf16: OwnedKernelFn,
+    last_l2norm_f16: OwnedKernelFn,
+    last_l2norm_bf16: OwnedKernelFn,
+    last_rerank_f16: OwnedKernelFn,
+    last_rerank_bf16: OwnedKernelFn,
 }
 
-pub(crate) struct AuxQwen3Kernels<'a> {
-    rt: &'a CudaRuntime,
-    module: CuModule,
-    rmsnorm_f16: CuFunction,
-    rmsnorm_bf16: CuFunction,
-    qknorm_rope_f16: CuFunction,
-    qknorm_rope_bf16: CuFunction,
-    flash_attn_f16: CuFunction,
-    flash_attn_bf16: CuFunction,
-    swiglu_f16: CuFunction,
-    swiglu_bf16: CuFunction,
-    last_l2norm_f16: CuFunction,
-    last_l2norm_bf16: CuFunction,
-    last_rerank_f16: CuFunction,
-    last_rerank_bf16: CuFunction,
-}
-
-unsafe impl Send for AuxQwen3Kernels<'_> {}
-unsafe impl Sync for AuxQwen3Kernels<'_> {}
-
-impl<'a> AuxQwen3Kernels<'a> {
-    pub(crate) fn load(rt: &'a CudaRuntime, cache_dir: Option<&Path>) -> Result<Self, CudaError> {
-        rt.bind_current_thread()?;
-        let nvrtc = NvrtcApi::load()?;
-        let default_cache = if cache_dir.is_none() {
-            caldera_cuda::default_nvrtc_cache_dir()
-        } else {
-            None
-        };
-        let eff_cache = cache_dir.or(default_cache.as_deref());
-        let arch = rt.info.arch_accelerated();
-        let prog = nvrtc.compile_cached_with_driver(
+impl AuxQwen3Kernels {
+    pub(crate) fn load(
+        rt: impl CudaRuntimeRef,
+        cache_dir: Option<&Path>,
+    ) -> Result<Self, CudaError> {
+        let rt = rt.into_runtime_arc();
+        let arch_opt = format!("--gpu-architecture={}", rt.info.arch_accelerated());
+        let module = OwnedCuModule::compile_and_load(
+            &rt,
+            "aux_qwen3_kernels",
             AUX_QWEN3_KERNELS_SRC,
-            &arch,
-            rt.info.driver_version,
-            eff_cache,
+            &[&arch_opt],
+            cache_dir,
         )?;
-        let mut module: CuModule = std::ptr::null_mut();
-        unsafe {
-            check_cu((rt.api.cu_module_load_data)(
-                &mut module,
-                prog.image.as_ptr() as *const c_void,
-            ))?;
-        }
-        let res = (|| -> Result<Self, CudaError> {
-            Ok(Self {
-                rt,
-                module,
-                rmsnorm_f16: load_kernel_fn(rt, module, "aux_qwen3_rmsnorm_f16")?,
-                rmsnorm_bf16: load_kernel_fn(rt, module, "aux_qwen3_rmsnorm_bf16")?,
-                qknorm_rope_f16: load_kernel_fn(rt, module, "aux_qwen3_qknorm_rope_f16")?,
-                qknorm_rope_bf16: load_kernel_fn(rt, module, "aux_qwen3_qknorm_rope_bf16")?,
-                flash_attn_f16: load_kernel_fn(rt, module, "aux_qwen3_flash_attn_f16")?,
-                flash_attn_bf16: load_kernel_fn(rt, module, "aux_qwen3_flash_attn_bf16")?,
-                swiglu_f16: load_kernel_fn(rt, module, "aux_qwen3_swiglu_f16")?,
-                swiglu_bf16: load_kernel_fn(rt, module, "aux_qwen3_swiglu_bf16")?,
-                last_l2norm_f16: load_kernel_fn(rt, module, "aux_qwen3_last_token_l2norm_f16")?,
-                last_l2norm_bf16: load_kernel_fn(rt, module, "aux_qwen3_last_token_l2norm_bf16")?,
-                last_rerank_f16: load_kernel_fn(rt, module, "aux_qwen3_last_token_rerank_f16")?,
-                last_rerank_bf16: load_kernel_fn(rt, module, "aux_qwen3_last_token_rerank_bf16")?,
-            })
-        })();
-        if res.is_err() {
-            unsafe {
-                let _ = (rt.api.cu_module_unload)(module);
-            }
-        }
-        res
+        Ok(Self {
+            rmsnorm_f16: module.get_function("aux_qwen3_rmsnorm_f16")?,
+            rmsnorm_bf16: module.get_function("aux_qwen3_rmsnorm_bf16")?,
+            qknorm_rope_f16: module.get_function("aux_qwen3_qknorm_rope_f16")?,
+            qknorm_rope_bf16: module.get_function("aux_qwen3_qknorm_rope_bf16")?,
+            flash_attn_f16: module.get_function("aux_qwen3_flash_attn_f16")?,
+            flash_attn_bf16: module.get_function("aux_qwen3_flash_attn_bf16")?,
+            swiglu_f16: module.get_function("aux_qwen3_swiglu_f16")?,
+            swiglu_bf16: module.get_function("aux_qwen3_swiglu_bf16")?,
+            last_l2norm_f16: module.get_function("aux_qwen3_last_token_l2norm_f16")?,
+            last_l2norm_bf16: module.get_function("aux_qwen3_last_token_l2norm_bf16")?,
+            last_rerank_f16: module.get_function("aux_qwen3_last_token_rerank_f16")?,
+            last_rerank_bf16: module.get_function("aux_qwen3_last_token_rerank_bf16")?,
+            _module: module,
+        })
     }
 
     pub(crate) fn verify_zero_local_spills(&self) -> Result<Vec<(&'static str, i32)>, CudaError> {
-        let funcs: [(&'static str, CuFunction); 12] = [
-            ("aux_qwen3_rmsnorm_f16", self.rmsnorm_f16),
-            ("aux_qwen3_rmsnorm_bf16", self.rmsnorm_bf16),
-            ("aux_qwen3_qknorm_rope_f16", self.qknorm_rope_f16),
-            ("aux_qwen3_qknorm_rope_bf16", self.qknorm_rope_bf16),
-            ("aux_qwen3_flash_attn_f16", self.flash_attn_f16),
-            ("aux_qwen3_flash_attn_bf16", self.flash_attn_bf16),
-            ("aux_qwen3_swiglu_f16", self.swiglu_f16),
-            ("aux_qwen3_swiglu_bf16", self.swiglu_bf16),
-            ("aux_qwen3_last_token_l2norm_f16", self.last_l2norm_f16),
-            ("aux_qwen3_last_token_l2norm_bf16", self.last_l2norm_bf16),
-            ("aux_qwen3_last_token_rerank_f16", self.last_rerank_f16),
-            ("aux_qwen3_last_token_rerank_bf16", self.last_rerank_bf16),
+        let funcs: [(&'static str, &OwnedKernelFn); 12] = [
+            ("aux_qwen3_rmsnorm_f16", &self.rmsnorm_f16),
+            ("aux_qwen3_rmsnorm_bf16", &self.rmsnorm_bf16),
+            ("aux_qwen3_qknorm_rope_f16", &self.qknorm_rope_f16),
+            ("aux_qwen3_qknorm_rope_bf16", &self.qknorm_rope_bf16),
+            ("aux_qwen3_flash_attn_f16", &self.flash_attn_f16),
+            ("aux_qwen3_flash_attn_bf16", &self.flash_attn_bf16),
+            ("aux_qwen3_swiglu_f16", &self.swiglu_f16),
+            ("aux_qwen3_swiglu_bf16", &self.swiglu_bf16),
+            ("aux_qwen3_last_token_l2norm_f16", &self.last_l2norm_f16),
+            ("aux_qwen3_last_token_l2norm_bf16", &self.last_l2norm_bf16),
+            ("aux_qwen3_last_token_rerank_f16", &self.last_rerank_f16),
+            ("aux_qwen3_last_token_rerank_bf16", &self.last_rerank_bf16),
         ];
         let mut out = Vec::with_capacity(funcs.len());
         for (name, f) in funcs {
-            let mut local = 0i32;
-            unsafe {
-                check_cu((self.rt.api.cu_func_get_attribute)(&mut local, 3, f))?;
-            }
-            out.push((name, local));
+            out.push((name, f.local_size_bytes()?));
         }
         Ok(out)
     }
@@ -701,49 +689,40 @@ impl<'a> AuxQwen3Kernels<'a> {
         &self,
         stream: CuStream,
         dtype: DType,
-        mut x: CuDevicePtr,
-        mut weight: CuDevicePtr,
-        mut out: CuDevicePtr,
-        mut res_in: CuDevicePtr,
-        mut res_out: CuDevicePtr,
-        mut rows: u32,
-        mut hidden_size: u32,
-        mut eps: f32,
+        x: CuDevicePtr,
+        weight: CuDevicePtr,
+        out: CuDevicePtr,
+        res_in: CuDevicePtr,
+        res_out: CuDevicePtr,
+        rows: u32,
+        hidden_size: u32,
+        eps: f32,
     ) -> Result<(), CudaError> {
         let f = match dtype {
-            DType::F16 => self.rmsnorm_f16,
-            DType::Bf16 => self.rmsnorm_bf16,
+            DType::F16 => &self.rmsnorm_f16,
+            DType::Bf16 => &self.rmsnorm_bf16,
             other => {
                 return Err(CudaError::Unsupported(format!(
                     "aux rmsnorm unsupported dtype {other:?}"
                 )));
             }
         };
-        let mut args: [*mut c_void; 8] = [
-            &mut x as *mut CuDevicePtr as *mut c_void,
-            &mut weight as *mut CuDevicePtr as *mut c_void,
-            &mut out as *mut CuDevicePtr as *mut c_void,
-            &mut res_in as *mut CuDevicePtr as *mut c_void,
-            &mut res_out as *mut CuDevicePtr as *mut c_void,
-            &mut rows as *mut u32 as *mut c_void,
-            &mut hidden_size as *mut u32 as *mut c_void,
-            &mut eps as *mut f32 as *mut c_void,
-        ];
-        unsafe {
-            check_cu((self.rt.api.cu_launch_kernel)(
-                f,
-                rows,
-                1,
-                1,
-                128,
-                1,
-                1,
-                0,
-                stream,
-                args.as_mut_ptr(),
-                std::ptr::null_mut(),
-            ))
-        }
+        f.launch(
+            stream,
+            (rows, 1, 1),
+            (128, 1, 1),
+            0,
+            &[
+                KernelArg::Ptr(x),
+                KernelArg::Ptr(weight),
+                KernelArg::Ptr(out),
+                KernelArg::Ptr(res_in),
+                KernelArg::Ptr(res_out),
+                KernelArg::U32(rows),
+                KernelArg::U32(hidden_size),
+                KernelArg::F32(eps),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -751,21 +730,21 @@ impl<'a> AuxQwen3Kernels<'a> {
         &self,
         stream: CuStream,
         dtype: DType,
-        mut qkv: CuDevicePtr,
-        mut q_norm: CuDevicePtr,
-        mut k_norm: CuDevicePtr,
-        mut inv_freq: CuDevicePtr,
-        mut token_pos: CuDevicePtr,
-        mut total_tokens: u32,
-        mut num_q_heads: u32,
-        mut num_kv_heads: u32,
-        mut head_dim: u32,
-        mut qkv_stride: u32,
-        mut eps: f32,
+        qkv: CuDevicePtr,
+        q_norm: CuDevicePtr,
+        k_norm: CuDevicePtr,
+        inv_freq: CuDevicePtr,
+        token_pos: CuDevicePtr,
+        total_tokens: u32,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        qkv_stride: u32,
+        eps: f32,
     ) -> Result<(), CudaError> {
         let f = match dtype {
-            DType::F16 => self.qknorm_rope_f16,
-            DType::Bf16 => self.qknorm_rope_bf16,
+            DType::F16 => &self.qknorm_rope_f16,
+            DType::Bf16 => &self.qknorm_rope_bf16,
             other => {
                 return Err(CudaError::Unsupported(format!(
                     "aux qknorm_rope unsupported dtype {other:?}"
@@ -773,34 +752,25 @@ impl<'a> AuxQwen3Kernels<'a> {
             }
         };
         let grid_y = (num_q_heads + num_kv_heads).div_ceil(4);
-        let mut args: [*mut c_void; 11] = [
-            &mut qkv as *mut CuDevicePtr as *mut c_void,
-            &mut q_norm as *mut CuDevicePtr as *mut c_void,
-            &mut k_norm as *mut CuDevicePtr as *mut c_void,
-            &mut inv_freq as *mut CuDevicePtr as *mut c_void,
-            &mut token_pos as *mut CuDevicePtr as *mut c_void,
-            &mut total_tokens as *mut u32 as *mut c_void,
-            &mut num_q_heads as *mut u32 as *mut c_void,
-            &mut num_kv_heads as *mut u32 as *mut c_void,
-            &mut head_dim as *mut u32 as *mut c_void,
-            &mut qkv_stride as *mut u32 as *mut c_void,
-            &mut eps as *mut f32 as *mut c_void,
-        ];
-        unsafe {
-            check_cu((self.rt.api.cu_launch_kernel)(
-                f,
-                total_tokens,
-                grid_y,
-                1,
-                128,
-                1,
-                1,
-                0,
-                stream,
-                args.as_mut_ptr(),
-                std::ptr::null_mut(),
-            ))
-        }
+        f.launch(
+            stream,
+            (total_tokens, grid_y, 1),
+            (128, 1, 1),
+            0,
+            &[
+                KernelArg::Ptr(qkv),
+                KernelArg::Ptr(q_norm),
+                KernelArg::Ptr(k_norm),
+                KernelArg::Ptr(inv_freq),
+                KernelArg::Ptr(token_pos),
+                KernelArg::U32(total_tokens),
+                KernelArg::U32(num_q_heads),
+                KernelArg::U32(num_kv_heads),
+                KernelArg::U32(head_dim),
+                KernelArg::U32(qkv_stride),
+                KernelArg::F32(eps),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -808,70 +778,60 @@ impl<'a> AuxQwen3Kernels<'a> {
         &self,
         stream: CuStream,
         dtype: DType,
-        mut qkv: CuDevicePtr,
-        mut out: CuDevicePtr,
-        mut seq_offsets: CuDevicePtr,
-        mut num_seqs: u32,
+        qkv: CuDevicePtr,
+        out: CuDevicePtr,
+        seq_offsets: CuDevicePtr,
+        num_seqs: u32,
         max_seq_len: u32,
-        mut num_q_heads: u32,
-        mut num_kv_heads: u32,
-        mut head_dim: u32,
-        mut qkv_stride: u32,
-        mut scale: f32,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        qkv_stride: u32,
+        scale: f32,
         causal: bool,
     ) -> Result<(), CudaError> {
         let f = match dtype {
-            DType::F16 => self.flash_attn_f16,
-            DType::Bf16 => self.flash_attn_bf16,
+            DType::F16 => &self.flash_attn_f16,
+            DType::Bf16 => &self.flash_attn_bf16,
             other => {
                 return Err(CudaError::Unsupported(format!(
                     "aux flash_attn unsupported dtype {other:?}"
                 )));
             }
         };
-        let mut causal_u32 = u32::from(causal);
         let grid_x = max_seq_len.div_ceil(4).max(1);
-        let mut args: [*mut c_void; 10] = [
-            &mut qkv as *mut CuDevicePtr as *mut c_void,
-            &mut out as *mut CuDevicePtr as *mut c_void,
-            &mut seq_offsets as *mut CuDevicePtr as *mut c_void,
-            &mut num_seqs as *mut u32 as *mut c_void,
-            &mut num_q_heads as *mut u32 as *mut c_void,
-            &mut num_kv_heads as *mut u32 as *mut c_void,
-            &mut head_dim as *mut u32 as *mut c_void,
-            &mut qkv_stride as *mut u32 as *mut c_void,
-            &mut scale as *mut f32 as *mut c_void,
-            &mut causal_u32 as *mut u32 as *mut c_void,
-        ];
-        unsafe {
-            check_cu((self.rt.api.cu_launch_kernel)(
-                f,
-                grid_x,
-                num_q_heads,
-                num_seqs,
-                128,
-                1,
-                1,
-                0,
-                stream,
-                args.as_mut_ptr(),
-                std::ptr::null_mut(),
-            ))
-        }
+        f.launch(
+            stream,
+            (grid_x, num_q_heads, num_seqs),
+            (128, 1, 1),
+            0,
+            &[
+                KernelArg::Ptr(qkv),
+                KernelArg::Ptr(out),
+                KernelArg::Ptr(seq_offsets),
+                KernelArg::U32(num_seqs),
+                KernelArg::U32(num_q_heads),
+                KernelArg::U32(num_kv_heads),
+                KernelArg::U32(head_dim),
+                KernelArg::U32(qkv_stride),
+                KernelArg::F32(scale),
+                KernelArg::U32(u32::from(causal)),
+            ],
+        )
     }
 
     pub(crate) fn swiglu(
         &self,
         stream: CuStream,
         dtype: DType,
-        mut gate_up: CuDevicePtr,
-        mut out: CuDevicePtr,
-        mut total_tokens: u32,
-        mut inter: u32,
+        gate_up: CuDevicePtr,
+        out: CuDevicePtr,
+        total_tokens: u32,
+        inter: u32,
     ) -> Result<(), CudaError> {
         let f = match dtype {
-            DType::F16 => self.swiglu_f16,
-            DType::Bf16 => self.swiglu_bf16,
+            DType::F16 => &self.swiglu_f16,
+            DType::Bf16 => &self.swiglu_bf16,
             other => {
                 return Err(CudaError::Unsupported(format!(
                     "aux swiglu unsupported dtype {other:?}"
@@ -879,27 +839,18 @@ impl<'a> AuxQwen3Kernels<'a> {
             }
         };
         let grid_y = inter.div_ceil(256);
-        let mut args: [*mut c_void; 4] = [
-            &mut gate_up as *mut CuDevicePtr as *mut c_void,
-            &mut out as *mut CuDevicePtr as *mut c_void,
-            &mut total_tokens as *mut u32 as *mut c_void,
-            &mut inter as *mut u32 as *mut c_void,
-        ];
-        unsafe {
-            check_cu((self.rt.api.cu_launch_kernel)(
-                f,
-                total_tokens,
-                grid_y,
-                1,
-                256,
-                1,
-                1,
-                0,
-                stream,
-                args.as_mut_ptr(),
-                std::ptr::null_mut(),
-            ))
-        }
+        f.launch(
+            stream,
+            (total_tokens, grid_y, 1),
+            (256, 1, 1),
+            0,
+            &[
+                KernelArg::Ptr(gate_up),
+                KernelArg::Ptr(out),
+                KernelArg::U32(total_tokens),
+                KernelArg::U32(inter),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -907,52 +858,42 @@ impl<'a> AuxQwen3Kernels<'a> {
         &self,
         stream: CuStream,
         dtype: DType,
-        mut hidden: CuDevicePtr,
-        mut res_in: CuDevicePtr,
-        mut output_norm: CuDevicePtr,
-        mut seq_offsets: CuDevicePtr,
-        mut out_embd: CuDevicePtr,
-        mut num_seqs: u32,
-        mut hidden_size: u32,
-        mut eps: f32,
+        hidden: CuDevicePtr,
+        res_in: CuDevicePtr,
+        output_norm: CuDevicePtr,
+        seq_offsets: CuDevicePtr,
+        out_embd: CuDevicePtr,
+        num_seqs: u32,
+        hidden_size: u32,
+        eps: f32,
         do_l2_norm: bool,
     ) -> Result<(), CudaError> {
         let f = match dtype {
-            DType::F16 => self.last_l2norm_f16,
-            DType::Bf16 => self.last_l2norm_bf16,
+            DType::F16 => &self.last_l2norm_f16,
+            DType::Bf16 => &self.last_l2norm_bf16,
             other => {
                 return Err(CudaError::Unsupported(format!(
                     "aux last_token_l2norm unsupported dtype {other:?}"
                 )));
             }
         };
-        let mut norm_u32 = u32::from(do_l2_norm);
-        let mut args: [*mut c_void; 9] = [
-            &mut hidden as *mut CuDevicePtr as *mut c_void,
-            &mut res_in as *mut CuDevicePtr as *mut c_void,
-            &mut output_norm as *mut CuDevicePtr as *mut c_void,
-            &mut seq_offsets as *mut CuDevicePtr as *mut c_void,
-            &mut out_embd as *mut CuDevicePtr as *mut c_void,
-            &mut num_seqs as *mut u32 as *mut c_void,
-            &mut hidden_size as *mut u32 as *mut c_void,
-            &mut eps as *mut f32 as *mut c_void,
-            &mut norm_u32 as *mut u32 as *mut c_void,
-        ];
-        unsafe {
-            check_cu((self.rt.api.cu_launch_kernel)(
-                f,
-                num_seqs,
-                1,
-                1,
-                256,
-                1,
-                1,
-                0,
-                stream,
-                args.as_mut_ptr(),
-                std::ptr::null_mut(),
-            ))
-        }
+        f.launch(
+            stream,
+            (num_seqs, 1, 1),
+            (256, 1, 1),
+            0,
+            &[
+                KernelArg::Ptr(hidden),
+                KernelArg::Ptr(res_in),
+                KernelArg::Ptr(output_norm),
+                KernelArg::Ptr(seq_offsets),
+                KernelArg::Ptr(out_embd),
+                KernelArg::U32(num_seqs),
+                KernelArg::U32(hidden_size),
+                KernelArg::F32(eps),
+                KernelArg::U32(u32::from(do_l2_norm)),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -960,62 +901,42 @@ impl<'a> AuxQwen3Kernels<'a> {
         &self,
         stream: CuStream,
         dtype: DType,
-        mut hidden: CuDevicePtr,
-        mut res_in: CuDevicePtr,
-        mut output_norm: CuDevicePtr,
-        mut cls_weight: CuDevicePtr,
-        mut seq_offsets: CuDevicePtr,
-        mut out_scores: CuDevicePtr,
-        mut num_seqs: u32,
-        mut hidden_size: u32,
-        mut eps: f32,
+        hidden: CuDevicePtr,
+        res_in: CuDevicePtr,
+        output_norm: CuDevicePtr,
+        cls_weight: CuDevicePtr,
+        seq_offsets: CuDevicePtr,
+        out_scores: CuDevicePtr,
+        num_seqs: u32,
+        hidden_size: u32,
+        eps: f32,
     ) -> Result<(), CudaError> {
         let f = match dtype {
-            DType::F16 => self.last_rerank_f16,
-            DType::Bf16 => self.last_rerank_bf16,
+            DType::F16 => &self.last_rerank_f16,
+            DType::Bf16 => &self.last_rerank_bf16,
             other => {
                 return Err(CudaError::Unsupported(format!(
                     "aux last_token_rerank unsupported dtype {other:?}"
                 )));
             }
         };
-        let mut args: [*mut c_void; 9] = [
-            &mut hidden as *mut CuDevicePtr as *mut c_void,
-            &mut res_in as *mut CuDevicePtr as *mut c_void,
-            &mut output_norm as *mut CuDevicePtr as *mut c_void,
-            &mut cls_weight as *mut CuDevicePtr as *mut c_void,
-            &mut seq_offsets as *mut CuDevicePtr as *mut c_void,
-            &mut out_scores as *mut CuDevicePtr as *mut c_void,
-            &mut num_seqs as *mut u32 as *mut c_void,
-            &mut hidden_size as *mut u32 as *mut c_void,
-            &mut eps as *mut f32 as *mut c_void,
-        ];
-        unsafe {
-            check_cu((self.rt.api.cu_launch_kernel)(
-                f,
-                num_seqs,
-                1,
-                1,
-                256,
-                1,
-                1,
-                0,
-                stream,
-                args.as_mut_ptr(),
-                std::ptr::null_mut(),
-            ))
-        }
-    }
-}
-
-impl Drop for AuxQwen3Kernels<'_> {
-    fn drop(&mut self) {
-        if !self.module.is_null() {
-            let _ = self.rt.bind_current_thread();
-            unsafe {
-                let _ = (self.rt.api.cu_module_unload)(self.module);
-            }
-        }
+        f.launch(
+            stream,
+            (num_seqs, 1, 1),
+            (256, 1, 1),
+            0,
+            &[
+                KernelArg::Ptr(hidden),
+                KernelArg::Ptr(res_in),
+                KernelArg::Ptr(output_norm),
+                KernelArg::Ptr(cls_weight),
+                KernelArg::Ptr(seq_offsets),
+                KernelArg::Ptr(out_scores),
+                KernelArg::U32(num_seqs),
+                KernelArg::U32(hidden_size),
+                KernelArg::F32(eps),
+            ],
+        )
     }
 }
 
@@ -1035,7 +956,7 @@ fn gpt2_byte_to_unicode() -> [char; 256] {
     }
     let mut table = ['\0'; 256];
     for (b, c) in bs.into_iter().zip(cs) {
-        table[b as usize] = char::from_u32(c).unwrap();
+        table[b as usize] = char::from_u32(c).expect("valid gpt2 unicode point");
     }
     table
 }
@@ -1074,7 +995,7 @@ pub fn qwen2_pretokenize(text: &str) -> Vec<&str> {
             continue;
         }
         let mut iter = rest.char_indices();
-        let (_, c0) = iter.next().unwrap();
+        let (_, c0) = iter.next().expect("pos < len");
         let c0_len = c0.len_utf8();
 
         if c0.is_alphabetic() {
@@ -1547,7 +1468,7 @@ impl GgufBpeTokenizer {
                     pos += mlen;
                     plain_start = pos;
                 } else {
-                    let ch = rem.chars().next().unwrap();
+                    let ch = rem.chars().next().expect("pos < text.len()");
                     pos += ch.len_utf8();
                 }
             }
@@ -1632,7 +1553,7 @@ impl GgufBpeTokenizer {
                     pos += mlen;
                     plain_start = pos;
                 } else {
-                    let ch = rem.chars().next().unwrap();
+                    let ch = rem.chars().next().expect("pos < text.len()");
                     pos += ch.len_utf8();
                 }
             }
@@ -1926,22 +1847,20 @@ fn read_norm_f32_into(
 }
 
 pub(crate) struct AuxExecState {
-    staging_host: PinnedHostMmap<'static>,
-    copy_done_ev: [CuEvent; 2],
-    comp_done_ev: [CuEvent; 2],
+    staging_host: PinnedHostMmap,
+    copy_done_ev: [OwnedCuEvent; 2],
+    comp_done_ev: [OwnedCuEvent; 2],
 }
 
-unsafe impl Send for AuxExecState {}
-
-pub(crate) struct AuxQwen3HostWeights<'a> {
-    pub(crate) rt: &'a CudaRuntime,
-    pub(crate) gemm: &'a NvrtcGemmBackend<'a>,
-    pub(crate) kernels: AuxQwen3Kernels<'a>,
+pub(crate) struct AuxQwen3HostWeights {
+    pub(crate) rt: Arc<CudaRuntime>,
+    pub(crate) gemm: Arc<NvrtcGemmBackend>,
+    pub(crate) kernels: AuxQwen3Kernels,
     pub(crate) config: AuxQwen3Config,
     pub(crate) tokenizer: GgufBpeTokenizer,
     pub(crate) layout: LayerBlobLayout,
-    pub(crate) token_embd: PinnedHostMmap<'a>,
-    pub(crate) layers_blob: PinnedHostMmap<'a>,
+    pub(crate) token_embd: PinnedHostMmap,
+    pub(crate) layers_blob: PinnedHostMmap,
     pub(crate) output_norm_f32: Vec<f32>,
     pub(crate) rope_inv_freq_f32: Vec<f32>,
     pub(crate) cls_output_raw: Option<Vec<u8>>,
@@ -1949,13 +1868,10 @@ pub(crate) struct AuxQwen3HostWeights<'a> {
     pub(crate) exec_state: Mutex<AuxExecState>,
 }
 
-unsafe impl Send for AuxQwen3HostWeights<'_> {}
-unsafe impl Sync for AuxQwen3HostWeights<'_> {}
-
-impl<'a> AuxQwen3HostWeights<'a> {
+impl AuxQwen3HostWeights {
     pub(crate) fn load_gguf(
-        rt: &'a CudaRuntime,
-        gemm: &'a NvrtcGemmBackend<'a>,
+        rt: Arc<CudaRuntime>,
+        gemm: Arc<NvrtcGemmBackend>,
         path: &Path,
         want_cls_head: bool,
     ) -> Result<(Self, GgufFile), ModelError> {
@@ -1964,7 +1880,7 @@ impl<'a> AuxQwen3HostWeights<'a> {
         let config = AuxQwen3Config::from_gguf(&gguf, path)?;
         config.validate_for_role(want_cls_head)?;
         let tokenizer = GgufBpeTokenizer::from_gguf(&gguf)?;
-        let kernels = AuxQwen3Kernels::load(rt, None)?;
+        let kernels = AuxQwen3Kernels::load(&rt, None)?;
         let layout = LayerBlobLayout::for_config(&config);
 
         let h = config.hidden_size;
@@ -1977,11 +1893,13 @@ impl<'a> AuxQwen3HostWeights<'a> {
         let layers_bytes = config.num_layers * layout.total_bytes;
         let total_pin = embd_bytes + layers_bytes + AUX_STAGING_HOST_BYTES;
 
-        let mut embd_buf = HostMmapBuffer::alloc(embd_bytes.max(4096), total_pin)?;
+        let mut embd_buf = HostMmapBuffer::alloc(embd_bytes.max(4096), total_pin)
+            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
         let mut layers_buf = HostMmapBuffer::alloc(
             layers_bytes.max(4096),
             layers_bytes + AUX_STAGING_HOST_BYTES,
-        )?;
+        )
+        .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
 
         let mut file = File::open(path)?;
         read_tensor_into(
@@ -2178,29 +2096,22 @@ impl<'a> AuxQwen3HostWeights<'a> {
             None
         };
 
-        let token_embd = PinnedHostMmap::register_existing(rt, embd_buf)?;
-        let layers_blob = PinnedHostMmap::register_existing(rt, layers_buf)?;
+        let token_embd = PinnedHostMmap::register_existing(&rt, embd_buf)?;
+        let layers_blob = PinnedHostMmap::register_existing(&rt, layers_buf)?;
         let stage_bytes = if h >= 1024 {
             AUX_STAGING_HOST_BYTES
         } else {
             256 << 10
         };
-        let rt_static: &'static CudaRuntime = unsafe { &*(rt as *const CudaRuntime) };
-        let staging_host = PinnedHostMmap::alloc_and_register(rt_static, stage_bytes, stage_bytes)?;
-        let mut created_evs = Vec::with_capacity(4);
-        for _ in 0..4 {
-            match rt.create_blocking_event() {
-                Ok(ev) => created_evs.push(ev),
-                Err(e) => {
-                    for prev in created_evs {
-                        let _ = rt.destroy_event(prev);
-                    }
-                    return Err(ModelError::Cuda(e));
-                }
-            }
-        }
-        let copy_done_ev = [created_evs[0], created_evs[1]];
-        let comp_done_ev = [created_evs[2], created_evs[3]];
+        let staging_host = PinnedHostMmap::alloc_and_register(&rt, stage_bytes, stage_bytes)?;
+        let copy_done_ev = [
+            OwnedCuEvent::new_blocking(&rt)?,
+            OwnedCuEvent::new_blocking(&rt)?,
+        ];
+        let comp_done_ev = [
+            OwnedCuEvent::new_blocking(&rt)?,
+            OwnedCuEvent::new_blocking(&rt)?,
+        ];
         let pinned_host_bytes = token_embd.len() + layers_blob.len() + staging_host.len();
 
         let rope_half = config.head_dim / 2;
@@ -2360,37 +2271,34 @@ impl<'a> AuxQwen3HostWeights<'a> {
             seq_offsets.push(cur_off);
         }
 
-        let mut exec = self.exec_state.lock().unwrap();
+        let mut exec = self.exec_state.lock().unwrap_or_else(|e| e.into_inner());
         let row_bytes = h * 2;
         let embd_in_bytes = total_tokens * row_bytes;
-        let embd_src = self.token_embd.as_ptr();
+        let embd_src_bytes = self.token_embd.as_bytes();
         let vocab_size = self.config.vocab_size;
 
         if embd_in_bytes <= exec.staging_host.len() {
-            let dst = exec.staging_host.as_mut_ptr();
-            let mut t_idx = 0usize;
-            for seq in sequences {
-                for &tok in *seq {
-                    let dst_row = unsafe { dst.add(t_idx * row_bytes) };
-                    if (tok as usize) < vocab_size {
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                embd_src.add((tok as usize) * row_bytes),
-                                dst_row,
-                                row_bytes,
-                            );
+            {
+                let dst_bytes = exec.staging_host.as_bytes_mut();
+                let mut t_idx = 0usize;
+                for seq in sequences {
+                    for &tok in *seq {
+                        let dst_row = &mut dst_bytes[t_idx * row_bytes..(t_idx + 1) * row_bytes];
+                        let t = tok as usize;
+                        if t < vocab_size {
+                            let src_off = t * row_bytes;
+                            dst_row.copy_from_slice(&embd_src_bytes[src_off..src_off + row_bytes]);
+                        } else {
+                            dst_row.fill(0);
                         }
-                    } else {
-                        unsafe {
-                            std::ptr::write_bytes(dst_row, 0, row_bytes);
-                        }
+                        t_idx += 1;
                     }
-                    t_idx += 1;
                 }
             }
-            self.rt.copy_htod_async_raw(
+            self.rt.copy_htod_pinned_async(
                 d_hidden,
-                exec.staging_host.as_ptr() as *const c_void,
+                &exec.staging_host,
+                0,
                 embd_in_bytes,
                 self.rt.compute_stream,
             )?;
@@ -2399,15 +2307,11 @@ impl<'a> AuxQwen3HostWeights<'a> {
             let mut t_idx = 0usize;
             for seq in sequences {
                 for &tok in *seq {
-                    let out_slice = &mut tmp[t_idx * row_bytes..(t_idx + 1) * row_bytes];
-                    if (tok as usize) < vocab_size {
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                embd_src.add((tok as usize) * row_bytes),
-                                out_slice.as_mut_ptr(),
-                                row_bytes,
-                            );
-                        }
+                    let t = tok as usize;
+                    if t < vocab_size {
+                        let src_off = t * row_bytes;
+                        tmp[t_idx * row_bytes..(t_idx + 1) * row_bytes]
+                            .copy_from_slice(&embd_src_bytes[src_off..src_off + row_bytes]);
                     }
                     t_idx += 1;
                 }
@@ -2424,7 +2328,6 @@ impl<'a> AuxQwen3HostWeights<'a> {
             self.rt.copy_htod_sync(d_cls, cls_raw)?;
         }
 
-        let layers_base = self.layers_blob.as_ptr();
         let layer_bytes = self.layout.total_bytes;
         let num_layers = self.config.num_layers;
         let dtype = self.config.weight_dtype;
@@ -2432,36 +2335,33 @@ impl<'a> AuxQwen3HostWeights<'a> {
         let scale = 1.0f32 / (self.config.head_dim as f32).sqrt();
 
         if num_layers > 0 {
-            self.rt.copy_htod_async_raw(
+            self.rt.copy_htod_pinned_async(
                 w_slots[0],
-                layers_base as *const c_void,
+                &self.layers_blob,
+                0,
                 layer_bytes,
                 self.rt.copy_stream,
             )?;
-            self.rt
-                .record_event(exec.copy_done_ev[0], self.rt.copy_stream)?;
+            exec.copy_done_ev[0].record(self.rt.copy_stream)?;
         }
 
         for l in 0..num_layers {
             let cur = l & 1;
             let next = cur ^ 1;
-            self.rt
-                .stream_wait_event(self.rt.compute_stream, exec.copy_done_ev[cur])?;
+            exec.copy_done_ev[cur].stream_wait(self.rt.compute_stream)?;
 
             if l + 1 < num_layers {
                 if l >= 1 {
-                    self.rt
-                        .stream_wait_event(self.rt.copy_stream, exec.comp_done_ev[next])?;
+                    exec.comp_done_ev[next].stream_wait(self.rt.copy_stream)?;
                 }
-                let src_next = unsafe { layers_base.add((l + 1) * layer_bytes) };
-                self.rt.copy_htod_async_raw(
+                self.rt.copy_htod_pinned_async(
                     w_slots[next],
-                    src_next as *const c_void,
+                    &self.layers_blob,
+                    (l + 1) * layer_bytes,
                     layer_bytes,
                     self.rt.copy_stream,
                 )?;
-                self.rt
-                    .record_event(exec.copy_done_ev[next], self.rt.copy_stream)?;
+                exec.copy_done_ev[next].record(self.rt.copy_stream)?;
             }
 
             let wb = w_slots[cur];
@@ -2598,8 +2498,7 @@ impl<'a> AuxQwen3HostWeights<'a> {
                 },
             )?;
 
-            self.rt
-                .record_event(exec.comp_done_ev[cur], self.rt.compute_stream)?;
+            exec.comp_done_ev[cur].record(self.rt.compute_stream)?;
         }
 
         let final_res = if num_layers > 0 { d_proj_out } else { 0 };
@@ -2700,15 +2599,20 @@ impl<'a> AuxQwen3HostWeights<'a> {
         let slab_bytes = self.slab_bytes_for_batch(peak_tokens, peak_seqs, out_floats);
 
         let t_borrow = Instant::now();
-        let slab_ptr = self.rt.alloc_bytes(slab_bytes)?;
+        let slab = GpuBuffer::alloc(&self.rt, slab_bytes)?;
         let borrow_ms = t_borrow.elapsed().as_secs_f64() * 1000.0;
 
         let t_comp = Instant::now();
         let mut all_out = Vec::with_capacity(sequences.len() * out_floats);
         let res = (|| -> Result<(), ModelError> {
             for chunk in &chunks {
-                let part = self
-                    .run_microbatch_in_slab(slab_ptr, slab_bytes, chunk, is_rerank, do_l2_norm)?;
+                let part = self.run_microbatch_in_slab(
+                    slab.dev_ptr(),
+                    slab_bytes,
+                    chunk,
+                    is_rerank,
+                    do_l2_norm,
+                )?;
                 all_out.extend_from_slice(&part);
             }
             Ok(())
@@ -2718,9 +2622,104 @@ impl<'a> AuxQwen3HostWeights<'a> {
             let _ = self.rt.blocking_sync_compute();
             let _ = self.rt.blocking_sync_copy();
         }
-        let _ = self.rt.free_bytes(slab_ptr);
+        drop(slab);
         res?;
         Ok((all_out, borrow_ms, comp_ms, slab_bytes))
+    }
+
+    pub(crate) fn run_batched_with_broker(
+        &self,
+        broker: &VramBroker,
+        sequences: &[Vec<u32>],
+        is_rerank: bool,
+        do_l2_norm: bool,
+    ) -> Result<(Vec<f32>, f64, f64, usize), ModelError> {
+        if sequences.is_empty() {
+            return Ok((Vec::new(), 0.0, 0.0, 0));
+        }
+        if sequences.iter().any(|s| s.is_empty()) {
+            return Err(ModelError::InvalidConfig(
+                "empty token sequence in aux broker batch".into(),
+            ));
+        }
+        let max_ctx = self.config.max_context_len.max(1);
+        let clamped: Vec<&[u32]> = sequences
+            .iter()
+            .map(|s| &s[..s.len().min(max_ctx)])
+            .collect();
+        let total_tokens: usize = clamped.iter().map(|s| s.len()).sum();
+        if total_tokens == 0 {
+            return Err(ModelError::InvalidConfig(
+                "aux broker batch has total_tokens == 0".into(),
+            ));
+        }
+        let out_floats = if is_rerank {
+            1
+        } else {
+            self.config.hidden_size
+        };
+
+        let slab_bytes = broker.slab_bytes().max(1);
+        let max_single = clamped.iter().map(|s| s.len()).max().unwrap_or(1);
+        let mut token_cap = MAX_AUX_MICROBATCH_TOKENS;
+        while token_cap > 64
+            && self.slab_bytes_for_batch(token_cap, clamped.len().min(token_cap), out_floats)
+                > slab_bytes
+        {
+            token_cap /= 2;
+        }
+        token_cap = token_cap.max(max_single);
+
+        let chunks = partition_microbatches(&clamped, token_cap);
+        let peak_tokens = chunks
+            .iter()
+            .map(|c| c.iter().map(|s| s.len()).sum::<usize>())
+            .max()
+            .unwrap_or(1);
+        let peak_seqs = chunks.iter().map(|c| c.len()).max().unwrap_or(1);
+        let needed_bytes = self.slab_bytes_for_batch(peak_tokens, peak_seqs, out_floats);
+        let n_slabs = needed_bytes.div_ceil(slab_bytes).max(1);
+
+        let t_borrow = Instant::now();
+        self.rt.bind_current_thread()?;
+        let pre_free = broker.snapshot().free_physical_slabs;
+        let lease = match broker.borrow_transient(n_slabs) {
+            Ok(l) => l,
+            Err(CudaError::OutOfArena) => {
+                return self.run_batched_standalone(sequences, is_rerank, do_l2_norm);
+            }
+            Err(e) => return Err(ModelError::Cuda(e)),
+        };
+        let borrow_ms = t_borrow.elapsed().as_secs_f64() * 1000.0;
+
+        let leased_bytes = lease.byte_len();
+        let t_comp = Instant::now();
+        let mut all_out = Vec::with_capacity(sequences.len() * out_floats);
+        let res = (|| -> Result<(), ModelError> {
+            for chunk in &chunks {
+                let part = self.run_microbatch_in_slab(
+                    lease.dev_ptr(),
+                    leased_bytes,
+                    chunk,
+                    is_rerank,
+                    do_l2_norm,
+                )?;
+                all_out.extend_from_slice(&part);
+            }
+            Ok(())
+        })();
+        let comp_ms = t_comp.elapsed().as_secs_f64() * 1000.0;
+        if res.is_err() {
+            let _ = self.rt.blocking_sync_compute();
+            let _ = self.rt.blocking_sync_copy();
+        }
+        drop(lease);
+        let post_free = broker.snapshot().free_physical_slabs;
+        if post_free > pre_free {
+            let _ = broker.reclaim_free_slabs(post_free - pre_free);
+        }
+        res?;
+        Ok((all_out, borrow_ms, comp_ms, leased_bytes))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2830,19 +2829,6 @@ impl<'a> AuxQwen3HostWeights<'a> {
     }
 }
 
-impl Drop for AuxQwen3HostWeights<'_> {
-    fn drop(&mut self) {
-        let _ = self.rt.bind_current_thread();
-        let exec = self.exec_state.get_mut().unwrap();
-        for ev in exec.copy_done_ev {
-            let _ = self.rt.destroy_event(ev);
-        }
-        for ev in exec.comp_done_ev {
-            let _ = self.rt.destroy_event(ev);
-        }
-    }
-}
-
 fn partition_microbatches<'a>(seqs: &[&'a [u32]], token_cap: usize) -> Vec<Vec<&'a [u32]>> {
     let mut chunks: Vec<Vec<&'a [u32]>> = Vec::new();
     let mut cur: Vec<&'a [u32]> = Vec::new();
@@ -2872,18 +2858,38 @@ pub struct EmbedBatchResult {
     pub borrowed_bytes: usize,
 }
 
-pub struct EmbedderModel<'a> {
-    backbone: AuxQwen3HostWeights<'a>,
+pub struct EmbedderModel {
+    pub(crate) backbone: AuxQwen3HostWeights,
 }
 
-impl<'a> EmbedderModel<'a> {
+impl EmbedderModel {
     pub fn open(
-        rt: &'a CudaRuntime,
-        gemm: &'a NvrtcGemmBackend<'a>,
+        rt: impl CudaRuntimeRef,
+        gemm: impl NvrtcGemmRef,
         gguf_path: impl AsRef<Path>,
     ) -> Result<Self, ModelError> {
-        let (backbone, _) = AuxQwen3HostWeights::load_gguf(rt, gemm, gguf_path.as_ref(), false)?;
-        Ok(Self { backbone })
+        let (model, _) = Self::open_with_role(rt, gemm, gguf_path.as_ref(), false)?;
+        Ok(model)
+    }
+
+    pub(crate) fn open_with_role(
+        rt: impl CudaRuntimeRef,
+        gemm: impl NvrtcGemmRef,
+        gguf_path: &Path,
+        want_cls_head: bool,
+    ) -> Result<(Self, GgufFile), ModelError> {
+        let rt = rt.into_runtime_arc();
+        let gemm = gemm.into_gemm_arc();
+        let (backbone, gguf) = AuxQwen3HostWeights::load_gguf(rt, gemm, gguf_path, want_cls_head)?;
+        Ok((Self { backbone }, gguf))
+    }
+
+    pub fn runtime(&self) -> &Arc<CudaRuntime> {
+        &self.backbone.rt
+    }
+
+    pub fn gemm(&self) -> &Arc<NvrtcGemmBackend> {
+        &self.backbone.gemm
     }
 
     pub fn config(&self) -> &AuxQwen3Config {
@@ -2937,6 +2943,38 @@ impl<'a> EmbedderModel<'a> {
     pub fn embed_texts(&self, texts: &[&str]) -> Result<EmbedBatchResult, ModelError> {
         let seqs = self.tokenize_texts(texts)?;
         self.embed_token_batches(&seqs, true)
+    }
+
+    pub fn embed_token_batches_with_broker(
+        &self,
+        broker: &VramBroker,
+        sequences: &[Vec<u32>],
+        normalize: bool,
+    ) -> Result<EmbedBatchResult, ModelError> {
+        let t0 = Instant::now();
+        let total_tokens: usize = sequences.iter().map(Vec::len).sum();
+        let (flat, borrow_ms, h2d_compute_ms, borrowed_bytes) = self
+            .backbone
+            .run_batched_with_broker(broker, sequences, false, normalize)?;
+        let h = self.backbone.config.hidden_size;
+        let embeddings = flat.chunks_exact(h).map(|c| c.to_vec()).collect();
+        Ok(EmbedBatchResult {
+            embeddings,
+            total_tokens,
+            borrow_ms,
+            h2d_compute_ms,
+            total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            borrowed_bytes,
+        })
+    }
+
+    pub fn embed_texts_with_broker(
+        &self,
+        broker: &VramBroker,
+        texts: &[&str],
+    ) -> Result<EmbedBatchResult, ModelError> {
+        let seqs = self.tokenize_texts(texts)?;
+        self.embed_token_batches_with_broker(broker, &seqs, true)
     }
 
     #[allow(clippy::too_many_arguments)]

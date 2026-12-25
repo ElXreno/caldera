@@ -4,19 +4,21 @@ use super::{
     Mistral5Model, VisionEncodeStats, VisionMediaCache, WidePrefillLoan, decode_image_bytes,
     plan_image, preprocess_mistral5,
 };
+use crate::backend::EncodedMediaSpan;
 use crate::common::moe::select_prefill_cpu_cold_groups;
-use crate::common::{SUPERBLOCK_BYTES, TENSOR_ALIGN, align_up, check_cu};
+use crate::common::vision::borrow_vision_transient_workspace;
+use crate::common::{SUPERBLOCK_BYTES, TENSOR_ALIGN, align_up};
 use crate::{CapturedLayerOutput, CapturedTrace, Mistral5ForwardOutput, ModelError};
 use caldera_cpu::{
     BELL_FLAG_ALLOW_MULTI_BATCH, BELL_FLAG_DOWN_COLMAJOR, BELL_STATUS_PENDING, BellExpertTask,
     MAX_BELL_TASKS, mxfp4_sparse_down_fits,
 };
 use caldera_cuda::{
-    Abl4FullRxrRowsParams, CU_STREAM_WAIT_VALUE_EQ, CuDevicePtr, CuEvent, CuStream, EagerDebugTap,
-    HostExpertDiskFallback, MXFP4_QUANT3_BLOCK_BYTES, MxFp4MoePrefillGroupedGemmParams,
-    MxFp4MoePrefillGroupedGemmPrequantParams, MxFp4MoeW4A8Params, MxFp4QuantizeXParams,
-    MxFp4W4A8PlanBlocksParams, MxFp8DensePlanesParams, MxFp8DenseRelu2Params,
-    MxFp8QuantizePlanesParams, MxVheadParams, Relu2Q81Params, TapRequest,
+    Abl4FullRxrRowsParams, CU_STREAM_WAIT_VALUE_EQ, CuDevicePtr, CuEvent, CuStream, CudaError,
+    EagerDebugTap, GpuBuffer, HostExpertDiskFallback, MXFP4_QUANT3_BLOCK_BYTES,
+    MxFp4MoePrefillGroupedGemmParams, MxFp4MoePrefillGroupedGemmPrequantParams, MxFp4MoeW4A8Params,
+    MxFp4QuantizeXParams, MxFp4W4A8PlanBlocksParams, MxFp8DensePlanesParams, MxFp8DenseRelu2Params,
+    MxFp8QuantizePlanesParams, MxVheadParams, OwnedCuEvent, Relu2Q81Params, TapRequest,
     WideResidualStepAbl4Params, WideResidualStepParams, mxfp4_w4a8_block_tokens,
     mxfp8_planes_bytes, mxfp8_planes_scale_offset,
 };
@@ -70,7 +72,7 @@ pub fn find_mistral_image_blocks(
     blocks
 }
 
-impl<'a> Mistral5Model<'a> {
+impl Mistral5Model {
     pub(super) fn pack_and_upload_prefill_meta(
         &mut self,
         meta_slot: usize,
@@ -80,45 +82,42 @@ impl<'a> Mistral5Model<'a> {
         let prefill_max_groups = self.expert_count.max(1);
         let eids_bytes = align_up(prefill_max_groups * 4, 64);
         let offs_bytes = align_up((prefill_max_groups + 1) * 4, 64);
-        let base_ptr = self.prefill_meta_host[meta_slot].host_ptr();
-        let eids_ptr = base_ptr as *mut u32;
-        let offs_ptr = unsafe { base_ptr.add(eids_bytes) as *mut u32 };
-        let tids_ptr = unsafe { base_ptr.add(eids_bytes + offs_bytes) as *mut u32 };
+        let offs_u32 = eids_bytes / 4;
+        let tids_u32 = (eids_bytes + offs_bytes) / 4;
 
         let mut total_tasks = 0usize;
         let mut max_glen = 0usize;
-        unsafe {
-            *offs_ptr = 0;
-        }
-        for (gi, (eid, tasks)) in groups.iter().enumerate() {
-            unsafe {
-                *eids_ptr.add(gi) = *eid as u32;
-                std::ptr::copy_nonoverlapping(
-                    tasks.as_ptr(),
-                    tids_ptr.add(total_tasks),
-                    tasks.len(),
-                );
+        {
+            let meta_u32 = self.prefill_meta_host[meta_slot].as_u32_mut();
+            meta_u32[offs_u32] = 0;
+            for (gi, (eid, tasks)) in groups.iter().enumerate() {
+                meta_u32[gi] = *eid as u32;
+                meta_u32[tids_u32 + total_tasks..tids_u32 + total_tasks + tasks.len()]
+                    .copy_from_slice(tasks);
                 total_tasks += tasks.len();
-                *offs_ptr.add(gi + 1) = total_tasks as u32;
+                meta_u32[offs_u32 + gi + 1] = total_tasks as u32;
+                max_glen = max_glen.max(tasks.len());
             }
-            max_glen = max_glen.max(tasks.len());
         }
 
-        self.rt.copy_htod_async_raw(
+        self.rt.copy_htod_pinned_async(
             self.scratch.prefill_group_eids[meta_slot],
-            eids_ptr as *const c_void,
+            &self.prefill_meta_host[meta_slot],
+            0,
             groups.len() * 4,
             upload_stream,
         )?;
-        self.rt.copy_htod_async_raw(
+        self.rt.copy_htod_pinned_async(
             self.scratch.prefill_group_offs[meta_slot],
-            offs_ptr as *const c_void,
+            &self.prefill_meta_host[meta_slot],
+            eids_bytes,
             (groups.len() + 1) * 4,
             upload_stream,
         )?;
-        self.rt.copy_htod_async_raw(
+        self.rt.copy_htod_pinned_async(
             self.scratch.prefill_sorted_tids[meta_slot],
-            tids_ptr as *const c_void,
+            &self.prefill_meta_host[meta_slot],
+            eids_bytes + offs_bytes,
             total_tasks * 4,
             upload_stream,
         )?;
@@ -134,31 +133,26 @@ impl<'a> Mistral5Model<'a> {
         let t_h2d = Instant::now();
         let bank_cap = (self.staging_slots.len() / 2).max(1);
         if self.prefill_bank_in_use[bank_idx] {
-            self.rt
-                .synchronize_event(self.prefill_bank_copy_ev[bank_idx])?;
-            for cidx in self.prefill_bank_pins[bank_idx].drain(..) {
-                self.expert_store.unpin_chunk(cidx);
-            }
+            self.prefill_bank_copy_ev[bank_idx].synchronize()?;
+            self.prefill_bank_leases[bank_idx].clear();
             if self.prefill_bank_comp_in_use[bank_idx] {
-                self.rt
-                    .stream_wait_event(self.rt.copy_stream, self.prefill_bank_comp_ev[bank_idx])?;
+                self.prefill_bank_comp_ev[bank_idx].stream_wait(self.rt.copy_stream)?;
             }
             self.prefill_bank_in_use[bank_idx] = false;
         }
 
         let tab_bytes = self.expert_count * 8;
-        let tab_host_u64 = self.prefill_tab_host[bank_idx].host_ptr() as *mut u64;
-        if let Some(hot_row) = self.expert_cache.layer_vram_table(moe_idx) {
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    hot_row.as_ptr(),
-                    tab_host_u64,
-                    hot_row.len().min(self.expert_count),
-                );
-            }
-        } else {
-            unsafe {
-                std::ptr::write_bytes(tab_host_u64, 0, self.expert_count);
+        {
+            let tab_u64 =
+                &mut self.prefill_tab_host[bank_idx].as_mut_slice::<u64>()[..self.expert_count];
+            if let Some(hot_row) = self.expert_cache.layer_vram_table(moe_idx) {
+                let copy_len = hot_row.len().min(self.expert_count);
+                tab_u64[..copy_len].copy_from_slice(&hot_row[..copy_len]);
+                if copy_len < self.expert_count {
+                    tab_u64[copy_len..].fill(0);
+                }
+            } else {
+                tab_u64.fill(0);
             }
         }
 
@@ -169,16 +163,25 @@ impl<'a> Mistral5Model<'a> {
             let mut batch_sizes: Vec<usize> = Vec::with_capacity(cold_chunk.len());
             for (slot_i, (eid, _)) in cold_chunk.iter().enumerate() {
                 let dst = self.staging_slots[bank_idx * bank_cap + slot_i];
-                unsafe {
-                    *tab_host_u64.add(*eid) = dst;
-                }
-                if let Some(pinned) = self.expert_store.try_pin_expert(moe_idx, *eid)? {
+                self.prefill_tab_host[bank_idx].as_mut_slice::<u64>()[*eid] = dst;
+                let coord = self.expert_store.locate(moe_idx, *eid)?;
+                if let Ok(lease) = self.expert_store.pin_chunk_lease(coord.chunk_idx) {
+                    let end = coord
+                        .offset_in_chunk
+                        .checked_add(self.expert_blob_bytes)
+                        .ok_or_else(|| {
+                            ModelError::InvalidConfig("expert slice offset overflow".into())
+                        })?;
+                    let chunk_slice = lease.as_slice();
+                    if end > chunk_slice.len() {
+                        drop(lease);
+                        return Err(ModelError::Cuda(CudaError::OutOfArena));
+                    }
+                    let exp_slice = &chunk_slice[coord.offset_in_chunk..end];
                     batch_dsts.push(dst);
-                    batch_srcs.push(pinned.as_ptr() as *const c_void);
-                    batch_sizes.push(pinned.len());
-                    let cidx = pinned.chunk_idx();
-                    std::mem::forget(pinned);
-                    self.prefill_bank_pins[bank_idx].push(cidx);
+                    batch_srcs.push(exp_slice.as_ptr() as *const c_void);
+                    batch_sizes.push(self.expert_blob_bytes);
+                    self.prefill_bank_leases[bank_idx].push(lease);
                 } else {
                     if !batch_dsts.is_empty() {
                         self.rt.memcpy_htod_batch_async(
@@ -196,10 +199,9 @@ impl<'a> Mistral5Model<'a> {
                     }
                     self.disk_fallback
                         .read_expert(moe_idx, *eid, &mut fallback_tmp)?;
-                    self.rt.copy_htod_async_raw(
+                    self.rt.copy_htod_slice_async(
                         dst,
-                        fallback_tmp.as_ptr() as *const c_void,
-                        self.expert_blob_bytes,
+                        &fallback_tmp[..self.expert_blob_bytes],
                         self.rt.copy_stream,
                     )?;
                     self.rt.blocking_sync_copy()?;
@@ -216,16 +218,16 @@ impl<'a> Mistral5Model<'a> {
                 )?;
             }
 
-            self.rt.copy_htod_async_raw(
+            self.rt.copy_htod_pinned_async(
                 self.scratch.prefill_exp_tab[bank_idx],
-                tab_host_u64 as *const c_void,
+                &self.prefill_tab_host[bank_idx],
+                0,
                 tab_bytes,
                 self.rt.copy_stream,
             )?;
             let meta =
                 self.pack_and_upload_prefill_meta(1 + bank_idx, cold_chunk, self.rt.copy_stream)?;
-            self.rt
-                .record_event(self.prefill_bank_copy_ev[bank_idx], self.rt.copy_stream)?;
+            self.prefill_bank_copy_ev[bank_idx].record(self.rt.copy_stream)?;
             Ok(meta)
         })();
 
@@ -237,9 +239,7 @@ impl<'a> Mistral5Model<'a> {
             }
             Err(e) => {
                 let _ = self.rt.blocking_sync_copy();
-                for cidx in self.prefill_bank_pins[bank_idx].drain(..) {
-                    self.expert_store.unpin_chunk(cidx);
-                }
+                self.prefill_bank_leases[bank_idx].clear();
                 Err(e)
             }
         }
@@ -601,7 +601,7 @@ impl<'a> Mistral5Model<'a> {
         let bank = self.bell_next_bank;
         self.bell_next_bank ^= 1;
         if self.bell_scatter_in_use[bank] {
-            self.rt.synchronize_event(self.bell_scatter_ev[bank])?;
+            self.bell_scatter_ev[bank].synchronize()?;
             self.bell_scatter_in_use[bank] = false;
         }
         let exp_ff = self.m5_config.expert_feed_forward_length;
@@ -617,44 +617,44 @@ impl<'a> Mistral5Model<'a> {
         let bank_elems = 2 * self.bell_bank_tasks * exp_lat;
         let lat_base = bank * bank_elems;
         let out_base = lat_base + self.bell_bank_tasks * exp_lat;
-        let lat_src = self.prefill_lat_host.host_ptr() as *const f32;
-        let payload_dst = self.bell_payload.host_ptr() as *mut f32;
-        let tids_dst = self.prefill_scatter_tids_host[bank].host_ptr() as *mut u32;
+        let down_colmajor = self.down_colmajor;
         let mut bell_tasks = Vec::with_capacity(groups.len());
         let mut slot = 0usize;
-        for (eid, tasks) in groups {
-            let start_slot = slot;
-            for &t_idx in tasks {
-                let tok = (t_idx as usize) / top_k;
-                let src_row = match tok_to_compact {
-                    Some(map) => map[tok] as usize,
-                    None => tok,
-                };
-                unsafe {
-                    *tids_dst.add(slot) = t_idx;
-                    std::ptr::copy_nonoverlapping(
-                        lat_src.add(src_row * exp_lat),
-                        payload_dst.add(lat_base + slot * exp_lat),
-                        exp_lat,
-                    );
+        {
+            let lat_src = self.prefill_lat_host.as_f32_slice();
+            let payload_dst = self.bell_payload.as_f32_mut();
+            let tids_dst = self.prefill_scatter_tids_host[bank].as_u32_mut();
+            for (eid, tasks) in groups {
+                let start_slot = slot;
+                for &t_idx in tasks {
+                    let tok = (t_idx as usize) / top_k;
+                    let src_row = match tok_to_compact {
+                        Some(map) => map[tok] as usize,
+                        None => tok,
+                    };
+                    tids_dst[slot] = t_idx;
+                    let src_off = src_row * exp_lat;
+                    let dst_off = lat_base + slot * exp_lat;
+                    payload_dst[dst_off..dst_off + exp_lat]
+                        .copy_from_slice(&lat_src[src_off..src_off + exp_lat]);
+                    slot += 1;
                 }
-                slot += 1;
+                bell_tasks.push(BellExpertTask {
+                    expert_id: *eid as u32,
+                    batch_count: tasks.len() as u32,
+                    lat_offset_elems: (lat_base + start_slot * exp_lat) as u32,
+                    out_offset_elems: (out_base + start_slot * exp_lat) as u32,
+                    weight: 1.0,
+                    flags: BELL_FLAG_ALLOW_MULTI_BATCH
+                        | if down_colmajor {
+                            BELL_FLAG_DOWN_COLMAJOR
+                        } else {
+                            0
+                        },
+                    status: BELL_STATUS_PENDING,
+                    reserved: 0,
+                });
             }
-            bell_tasks.push(BellExpertTask {
-                expert_id: *eid as u32,
-                batch_count: tasks.len() as u32,
-                lat_offset_elems: (lat_base + start_slot * exp_lat) as u32,
-                out_offset_elems: (out_base + start_slot * exp_lat) as u32,
-                weight: 1.0,
-                flags: BELL_FLAG_ALLOW_MULTI_BATCH
-                    | if self.down_colmajor {
-                        BELL_FLAG_DOWN_COLMAJOR
-                    } else {
-                        0
-                    },
-                status: BELL_STATUS_PENDING,
-                reserved: 0,
-            });
         }
         self.bell_seq = self.bell_seq.wrapping_add(1);
         let next_seq = self.bell_seq;
@@ -693,9 +693,10 @@ impl<'a> Mistral5Model<'a> {
         enable_pdl: bool,
     ) -> Result<(), ModelError> {
         let exp_lat = self.m5_config.expert_latent_length;
-        self.rt.copy_htod_async_raw(
+        self.rt.copy_htod_pinned_async(
             self.scratch.prefill_scatter_tids[bank],
-            self.prefill_scatter_tids_host[bank].host_ptr() as *const c_void,
+            &self.prefill_scatter_tids_host[bank],
+            0,
             n_tasks * 4,
             stream,
         )?;
@@ -717,7 +718,7 @@ impl<'a> Mistral5Model<'a> {
             exp_lat as u32,
             enable_pdl,
         )?;
-        self.rt.record_event(self.bell_scatter_ev[bank], stream)?;
+        self.bell_scatter_ev[bank].record(stream)?;
         self.bell_scatter_in_use[bank] = true;
         Ok(())
     }
@@ -739,40 +740,40 @@ impl<'a> Mistral5Model<'a> {
         let exp_tab = self.step_params.expert_tables + (moe_idx * self.expert_count * 8) as u64;
 
         let t_ms = Instant::now();
-        self.rt.synchronize_event(self.meta_ev)?;
+        self.meta_ev.synchronize()?;
         self.phase_profile.prefill_meta_sync_ns += t_ms.elapsed().as_nanos() as u64;
-
-        let eids_slice = unsafe {
-            std::slice::from_raw_parts(self.prefill_eids_host.host_ptr() as *const u32, num_tasks)
-        };
-        self.record_prefill_layer_eids(eids_slice, chunk_len, dedup_subwindows, layer_eids_out);
 
         let mut eid_to_group = vec![u32::MAX; self.expert_count];
         let mut hot_groups: Vec<(usize, Vec<u32>)> = Vec::new();
         let mut cold_groups: Vec<(usize, Vec<u32>)> = Vec::new();
 
-        for (t_idx, &eid_u32) in eids_slice.iter().enumerate() {
-            let eid = eid_u32 as usize;
-            if eid >= self.expert_count {
-                continue;
-            }
-            let tag = eid_to_group[eid];
-            if tag == u32::MAX {
-                if self.expert_cache.vram_slot_ptr(moe_idx, eid) != 0 {
-                    let gi = hot_groups.len() as u32;
-                    eid_to_group[eid] = gi;
-                    hot_groups.push((eid, vec![t_idx as u32]));
-                } else {
-                    let gi = cold_groups.len() as u32;
-                    eid_to_group[eid] = 0x8000_0000 | gi;
-                    cold_groups.push((eid, vec![t_idx as u32]));
+        {
+            let eids_slice = &self.prefill_eids_host.as_u32_slice()[..num_tasks];
+            self.record_prefill_layer_eids(eids_slice, chunk_len, dedup_subwindows, layer_eids_out);
+
+            for (t_idx, &eid_u32) in eids_slice.iter().enumerate() {
+                let eid = eid_u32 as usize;
+                if eid >= self.expert_count {
+                    continue;
                 }
-            } else if (tag & 0x8000_0000) == 0 {
-                hot_groups[tag as usize].1.push(t_idx as u32);
-            } else {
-                cold_groups[(tag & 0x7fff_ffff) as usize]
-                    .1
-                    .push(t_idx as u32);
+                let tag = eid_to_group[eid];
+                if tag == u32::MAX {
+                    if self.expert_cache.vram_slot_ptr(moe_idx, eid) != 0 {
+                        let gi = hot_groups.len() as u32;
+                        eid_to_group[eid] = gi;
+                        hot_groups.push((eid, vec![t_idx as u32]));
+                    } else {
+                        let gi = cold_groups.len() as u32;
+                        eid_to_group[eid] = 0x8000_0000 | gi;
+                        cold_groups.push((eid, vec![t_idx as u32]));
+                    }
+                } else if (tag & 0x8000_0000) == 0 {
+                    hot_groups[tag as usize].1.push(t_idx as u32);
+                } else {
+                    cold_groups[(tag & 0x7fff_ffff) as usize]
+                        .1
+                        .push(t_idx as u32);
+                }
             }
         }
 
@@ -808,24 +809,20 @@ impl<'a> Mistral5Model<'a> {
                 let use_direct = unique_toks.len() == chunk_len
                     && chunk_len * exp_lat * 4 <= self.prefill_lat_host.bytes();
                 if use_direct {
-                    self.rt.copy_dtoh_async_raw(
-                        self.prefill_lat_host.host_ptr() as *mut c_void,
-                        self.scratch.moe_lat,
-                        chunk_len * exp_lat * 4,
-                        self.rt.copy_stream,
+                    let rt = Arc::clone(&self.rt);
+                    let copy_stream = rt.copy_stream;
+                    let moe_lat = self.scratch.moe_lat;
+                    rt.copy_dtoh_slice_async(
+                        &mut self.prefill_lat_host.as_f32_mut()[..chunk_len * exp_lat],
+                        moe_lat,
+                        copy_stream,
                     )?;
-                    self.rt.record_event(self.cpu_lat_ev, self.rt.copy_stream)?;
-                    self.rt.synchronize_event(self.cpu_lat_ev)?;
+                    self.cpu_lat_ev.record(copy_stream)?;
+                    self.cpu_lat_ev.synchronize()?;
                     Some(self.dispatch_cpu_cold_batch(moe_idx, &cpu_groups, None)?)
                 } else {
-                    let tids_dst = self.cpu_lat_tids_host.host_ptr() as *mut u32;
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            unique_toks.as_ptr(),
-                            tids_dst,
-                            unique_toks.len(),
-                        );
-                    }
+                    self.cpu_lat_tids_host.as_u32_mut()[..unique_toks.len()]
+                        .copy_from_slice(&unique_toks);
                     self.aux.gather_rows_f32(
                         self.rt.copy_stream,
                         self.scratch.moe_lat,
@@ -835,8 +832,8 @@ impl<'a> Mistral5Model<'a> {
                         exp_lat as u32,
                         false,
                     )?;
-                    self.rt.record_event(self.cpu_lat_ev, self.rt.copy_stream)?;
-                    self.rt.synchronize_event(self.cpu_lat_ev)?;
+                    self.cpu_lat_ev.record(self.rt.copy_stream)?;
+                    self.cpu_lat_ev.synchronize()?;
                     Some(self.dispatch_cpu_cold_batch(
                         moe_idx,
                         &cpu_groups,
@@ -850,12 +847,11 @@ impl<'a> Mistral5Model<'a> {
 
         let hot_meta = if !hot_groups.is_empty() {
             if self.prefill_hot_meta_in_use {
-                self.rt.synchronize_event(self.prefill_hot_meta_ev)?;
+                self.prefill_hot_meta_ev.synchronize()?;
                 self.prefill_hot_meta_in_use = false;
             }
             let meta = self.pack_and_upload_prefill_meta(0, &hot_groups, self.rt.copy_stream)?;
-            self.rt
-                .record_event(self.prefill_hot_meta_ev, self.rt.copy_stream)?;
+            self.prefill_hot_meta_ev.record(self.rt.copy_stream)?;
             self.prefill_hot_meta_in_use = true;
             Some(meta)
         } else {
@@ -931,8 +927,7 @@ impl<'a> Mistral5Model<'a> {
 
         if let Some((ng, max_glen, sub_tasks)) = hot_meta {
             let t_hot = Instant::now();
-            self.rt
-                .stream_wait_event(stream, self.prefill_hot_meta_ev)?;
+            self.prefill_hot_meta_ev.stream_wait(stream)?;
             self.launch_prefill_moe_grouped(
                 stream, exp_tab, 0, ng, max_glen, sub_tasks, num_tasks, qx_pair, w4a8_lat, true,
                 enable_pdl,
@@ -947,8 +942,7 @@ impl<'a> Mistral5Model<'a> {
             let bank_idx = (base_bank + ci) & 1;
             let (ng, max_glen, sub_tasks) = chunk_metas[ci];
             let t_cold = Instant::now();
-            self.rt
-                .stream_wait_event(stream, self.prefill_bank_copy_ev[bank_idx])?;
+            self.prefill_bank_copy_ev[bank_idx].stream_wait(stream)?;
             self.launch_prefill_moe_grouped(
                 stream,
                 self.scratch.prefill_exp_tab[bank_idx],
@@ -962,8 +956,7 @@ impl<'a> Mistral5Model<'a> {
                 false,
                 enable_pdl,
             )?;
-            self.rt
-                .record_event(self.prefill_bank_comp_ev[bank_idx], stream)?;
+            self.prefill_bank_comp_ev[bank_idx].record(stream)?;
             self.prefill_bank_comp_in_use[bank_idx] = true;
             if self.profile_gpu_phases {
                 self.rt.blocking_sync_compute()?;
@@ -999,20 +992,20 @@ impl<'a> Mistral5Model<'a> {
     ) -> Result<bool, ModelError> {
         let top_k = self.m5_config.expert_used_count;
         let num_tasks = total_t * top_k;
-        let eids_slice = unsafe {
-            std::slice::from_raw_parts(self.prefill_eids_host.host_ptr() as *const u32, num_tasks)
-        };
 
         let mut cold_groups: Vec<(usize, Vec<u32>)> = Vec::new();
-        for (t_idx, &eid_u32) in eids_slice.iter().enumerate() {
-            let eid = eid_u32 as usize;
-            if eid >= self.expert_count || self.expert_cache.vram_slot_ptr(moe_idx, eid) != 0 {
-                continue;
-            }
-            if let Some(entry) = cold_groups.iter_mut().find(|(e, _)| *e == eid) {
-                entry.1.push(t_idx as u32);
-            } else {
-                cold_groups.push((eid, vec![t_idx as u32]));
+        {
+            let eids_slice = &self.prefill_eids_host.as_u32_slice()[..num_tasks];
+            for (t_idx, &eid_u32) in eids_slice.iter().enumerate() {
+                let eid = eid_u32 as usize;
+                if eid >= self.expert_count || self.expert_cache.vram_slot_ptr(moe_idx, eid) != 0 {
+                    continue;
+                }
+                if let Some(entry) = cold_groups.iter_mut().find(|(e, _)| *e == eid) {
+                    entry.1.push(t_idx as u32);
+                } else {
+                    cold_groups.push((eid, vec![t_idx as u32]));
+                }
             }
         }
         if cold_groups.is_empty() {
@@ -1090,8 +1083,7 @@ impl<'a> Mistral5Model<'a> {
             for ci in 0..n_chunks {
                 let bank_idx = (base_bank + ci) & 1;
                 let (ng, max_glen, sub_tasks) = chunk_metas[ci];
-                self.rt
-                    .stream_wait_event(stream, self.prefill_bank_copy_ev[bank_idx])?;
+                self.prefill_bank_copy_ev[bank_idx].stream_wait(stream)?;
                 let w4a8_lat = if total_t > 8
                     && self.rt.info.is_sm120()
                     && exp_lat.is_multiple_of(128)
@@ -1133,8 +1125,7 @@ impl<'a> Mistral5Model<'a> {
                     false,
                     enable_pdl,
                 )?;
-                self.rt
-                    .record_event(self.prefill_bank_comp_ev[bank_idx], stream)?;
+                self.prefill_bank_comp_ev[bank_idx].record(stream)?;
                 self.prefill_bank_comp_in_use[bank_idx] = true;
                 if ci + 2 < n_chunks {
                     let next_ci = ci + 2;
@@ -1222,6 +1213,7 @@ impl<'a> Mistral5Model<'a> {
             &[u32],
         ) -> Result<T, ModelError>,
     {
+        self.ensure_not_demoted()?;
         self.rt.bind_current_thread()?;
         self.flush_pending_verify_routing()?;
         self.poll_and_sync_promotions(true)?;
@@ -1257,6 +1249,7 @@ impl<'a> Mistral5Model<'a> {
         &mut self,
         raw_bytes: &[u8],
     ) -> Result<(ImagePlan, Vec<f32>, VisionEncodeStats), ModelError> {
+        self.ensure_not_demoted()?;
         self.rt.bind_current_thread()?;
         self.poll_and_sync_promotions(true)?;
         let _ = self.expert_cache.drain_pending_promotions();
@@ -1305,6 +1298,51 @@ impl<'a> Mistral5Model<'a> {
                 vst.encoder.workspace_bytes_for_patches(plan.patch_count()),
             )
         };
+
+        let aligned_out = align_up(out_bytes, TENSOR_ALIGN);
+        let aligned_work = align_up(work_bytes, TENSOR_ALIGN);
+        if self.is_shared_vram_broker
+            && let Ok(lease) =
+                borrow_vision_transient_workspace(&self.vram_broker, aligned_out + aligned_work)
+        {
+            let out_base = lease.dev_ptr();
+            let work_base = out_base + aligned_out as u64;
+            let work_cap = lease.byte_len().saturating_sub(aligned_out);
+            let encode_res: Result<Vec<f32>, ModelError> = (|| {
+                let vst = self.vision.as_mut().unwrap();
+                let done_ev = vst.encoder.encode_planar_into_borrowed_arena(
+                    &self.gemm, work_base, work_cap, &planar, plan, out_base,
+                )?;
+                self.rt.synchronize_event(done_ev)?;
+                let mut rows_f32 = vec![0.0f32; plan.merged_count() * v_cfg.text_hidden_size];
+                self.rt.copy_dtoh_sync(&mut rows_f32, out_base)?;
+                vst.cache.insert(Arc::new(CachedVisionEmbedding {
+                    hash,
+                    plan,
+                    hidden_size: v_cfg.text_hidden_size,
+                    rows_f32: rows_f32.clone(),
+                }));
+                Ok(rows_f32)
+            })();
+            let _ = self.rt.blocking_sync_compute();
+            drop(lease);
+            let rows_f32 = encode_res?;
+            let (free_after, _) = self.rt.free_vram()?;
+            let vram_delta_bytes = (free_before as i64) - (free_after as i64);
+            return Ok((
+                plan,
+                rows_f32,
+                VisionEncodeStats {
+                    plan,
+                    encode_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    cache_hit: false,
+                    borrowed_sbs: 0,
+                    shrunk_expert_sbs: 0,
+                    vram_delta_bytes,
+                },
+            ));
+        }
+
         let out_sbs = out_bytes.div_ceil(SUPERBLOCK_BYTES).max(1);
         let work_sbs = work_bytes.div_ceil(SUPERBLOCK_BYTES).max(1);
         let need_sbs = out_sbs + work_sbs;
@@ -1351,7 +1389,7 @@ impl<'a> Mistral5Model<'a> {
         let encode_res: Result<Vec<f32>, ModelError> = (|| {
             let vst = self.vision.as_mut().unwrap();
             let done_ev = vst.encoder.encode_planar_into_borrowed_arena(
-                self.gemm,
+                &self.gemm,
                 work_base,
                 work_sbs * SUPERBLOCK_BYTES,
                 &planar,
@@ -1482,6 +1520,110 @@ impl<'a> Mistral5Model<'a> {
         mapped_hi.saturating_sub(self.arena.expert_hi)
     }
 
+    pub(super) fn prefill_chunk_with_media_spans(
+        &mut self,
+        seq_slot: usize,
+        tokens: &[u32],
+        media: &[EncodedMediaSpan],
+    ) -> Result<Mistral5ForwardOutput, ModelError> {
+        self.ensure_not_demoted()?;
+        let populate_mtp = self.mtp_weights.is_some();
+        let mut no_tap = EagerDebugTap::disabled();
+        if media.is_empty() {
+            let (mut outs, _) =
+                self.run_seq_tokens(seq_slot, tokens, false, false, populate_mtp, &mut no_tap)?;
+            return Ok(outs.pop().unwrap());
+        }
+        let v_cfg = *self
+            .vision
+            .as_ref()
+            .ok_or_else(|| ModelError::InvalidConfig("model has no vision encoder".into()))?
+            .encoder
+            .config();
+        let h = self.m5_config.hidden_size;
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        let mut total_rows = 0usize;
+        for span in media {
+            if span.token_start >= span.token_end || span.token_end > tokens.len() {
+                return Err(ModelError::InvalidConfig(format!(
+                    "invalid EncodedMediaSpan [{}..{}) for chunk len {}",
+                    span.token_start,
+                    span.token_end,
+                    tokens.len()
+                )));
+            }
+            if span.media.hidden_size != h {
+                return Err(ModelError::ShapeMismatch(format!(
+                    "EncodedMedia hidden_size {} != model hidden_size {h}",
+                    span.media.hidden_size
+                )));
+            }
+            if span.media.embeddings_f32.len() != span.media.token_count * h {
+                return Err(ModelError::ShapeMismatch(format!(
+                    "EncodedMedia embeddings len {} != token_count {} * {h}",
+                    span.media.embeddings_f32.len(),
+                    span.media.token_count
+                )));
+            }
+            let mut positions: Vec<usize> = (span.token_start..span.token_end)
+                .filter(|&idx| tokens[idx] == v_cfg.image_token_id)
+                .collect();
+            if positions.is_empty() && span.token_end - span.token_start == span.media.token_count {
+                positions.extend(span.token_start..span.token_end);
+            }
+            if positions.len() != span.media.token_count {
+                return Err(ModelError::ShapeMismatch(format!(
+                    "EncodedMediaSpan [{}..{}) has {} image positions != media token_count {}",
+                    span.token_start,
+                    span.token_end,
+                    positions.len(),
+                    span.media.token_count
+                )));
+            }
+            for (r, tok_idx) in positions.into_iter().enumerate() {
+                pairs.push((tok_idx, total_rows + r));
+            }
+            total_rows += span.media.token_count;
+        }
+        pairs.sort_unstable_by_key(|&(t, _)| t);
+        let mut flat_f32 = Vec::with_capacity(total_rows * h);
+        for span in media {
+            flat_f32.extend_from_slice(&span.media.embeddings_f32);
+        }
+        self.rt.bind_current_thread()?;
+        let media_buf = GpuBuffer::alloc(&self.rt, (flat_f32.len() * 4).max(TENSOR_ALIGN))?;
+        if !flat_f32.is_empty() {
+            self.rt.copy_htod_sync(media_buf.dev_ptr(), &flat_f32)?;
+        }
+        let media_ev = OwnedCuEvent::new_blocking(&self.rt)?;
+        media_ev.record(self.rt.compute_stream)?;
+        let splice = VisionSplicePlan {
+            out_dev_ptr: media_buf.dev_ptr(),
+            done_ev: media_ev.raw(),
+            pairs: &pairs,
+        };
+        let run_res = self.run_seq_tokens_with_vision(
+            seq_slot,
+            tokens,
+            false,
+            false,
+            populate_mtp,
+            &mut no_tap,
+            Some(splice),
+        );
+        if let Some(ref mut vst) = self.vision
+            && vst.splice_in_use
+        {
+            let _ = vst.splice_ev.synchronize();
+            vst.splice_in_use = false;
+        }
+        let _ = self.rt.blocking_sync_compute();
+        drop(media_ev);
+        drop(media_buf);
+        let (mut outs, _) = run_res?;
+        Ok(outs.pop().unwrap())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn prefill_seq_multimodal_window(
         &mut self,
@@ -1494,6 +1636,7 @@ impl<'a> Mistral5Model<'a> {
         populate_mtp: bool,
         tap: &mut EagerDebugTap,
     ) -> Result<MultimodalPrefillOutput, ModelError> {
+        self.ensure_not_demoted()?;
         if start_idx >= end_idx || end_idx > full_prompt.len() {
             return Err(ModelError::InvalidConfig(
                 "invalid multimodal prefill window".into(),
@@ -1695,7 +1838,7 @@ impl<'a> Mistral5Model<'a> {
                     PreparedImage::Encode { hash, plan, planar } => {
                         let vst = self.vision.as_mut().unwrap();
                         let ev = vst.encoder.encode_planar_into_borrowed_arena(
-                            self.gemm,
+                            &self.gemm,
                             work_base,
                             work_sbs * SUPERBLOCK_BYTES,
                             planar,
@@ -1742,7 +1885,7 @@ impl<'a> Mistral5Model<'a> {
         if let Some(ref mut vst) = self.vision
             && vst.splice_in_use
         {
-            let _ = self.rt.synchronize_event(vst.splice_ev);
+            let _ = vst.splice_ev.synchronize();
             vst.splice_in_use = false;
         }
         let _ = self.rt.blocking_sync_compute();
@@ -2246,14 +2389,12 @@ impl<'a> Mistral5Model<'a> {
             && !self.verify_logits_exact
         {
             let h = self.m5_config.hidden_size;
-            unsafe {
-                check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                    saved_scratch.x_attn,
-                    self.scratch.x_attn,
-                    h * 4,
-                    self.rt.compute_stream,
-                ))?;
-            }
+            self.rt.copy_dtod_async(
+                saved_scratch.x_attn,
+                self.scratch.x_attn,
+                h * 4,
+                self.rt.compute_stream,
+            )?;
         }
         self.drain_prefill_banks()?;
         self.rt.blocking_sync_compute()?;
@@ -2284,28 +2425,23 @@ impl<'a> Mistral5Model<'a> {
         let t_h2d = Instant::now();
         let bank_cap = (self.staging_slots.len() / 2).max(1);
         if self.prefill_bank_comp_in_use[bank_idx] {
-            self.rt
-                .stream_wait_event(self.rt.copy_stream, self.prefill_bank_comp_ev[bank_idx])?;
+            self.prefill_bank_comp_ev[bank_idx].stream_wait(self.rt.copy_stream)?;
         }
 
         let tab_bytes = self.expert_count * 8;
         let tab_slot = moe_idx.min(self._n_expert_layers.saturating_sub(1));
-        let tab_host_u64 = unsafe {
-            self.prefill_tab_host[bank_idx]
-                .host_ptr()
-                .add(tab_slot * tab_bytes)
-        } as *mut u64;
-        if let Some(hot_row) = self.expert_cache.layer_vram_table(moe_idx) {
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    hot_row.as_ptr(),
-                    tab_host_u64,
-                    hot_row.len().min(self.expert_count),
-                );
-            }
-        } else {
-            unsafe {
-                std::ptr::write_bytes(tab_host_u64, 0, self.expert_count);
+        let tab_u64_off = tab_slot * self.expert_count;
+        {
+            let tab_u64 = &mut self.prefill_tab_host[bank_idx].as_mut_slice::<u64>()
+                [tab_u64_off..tab_u64_off + self.expert_count];
+            if let Some(hot_row) = self.expert_cache.layer_vram_table(moe_idx) {
+                let copy_len = hot_row.len().min(self.expert_count);
+                tab_u64[..copy_len].copy_from_slice(&hot_row[..copy_len]);
+                if copy_len < self.expert_count {
+                    tab_u64[copy_len..].fill(0);
+                }
+            } else {
+                tab_u64.fill(0);
             }
         }
 
@@ -2316,16 +2452,25 @@ impl<'a> Mistral5Model<'a> {
             let mut batch_sizes: Vec<usize> = Vec::with_capacity(cold_eids.len());
             for (slot_i, &eid) in cold_eids.iter().enumerate() {
                 let dst = self.staging_slots[bank_idx * bank_cap + slot_i];
-                unsafe {
-                    *tab_host_u64.add(eid) = dst;
-                }
-                if let Some(pinned) = self.expert_store.try_pin_expert(moe_idx, eid)? {
+                self.prefill_tab_host[bank_idx].as_mut_slice::<u64>()[tab_u64_off + eid] = dst;
+                let coord = self.expert_store.locate(moe_idx, eid)?;
+                if let Ok(lease) = self.expert_store.pin_chunk_lease(coord.chunk_idx) {
+                    let end = coord
+                        .offset_in_chunk
+                        .checked_add(self.expert_blob_bytes)
+                        .ok_or_else(|| {
+                            ModelError::InvalidConfig("expert slice offset overflow".into())
+                        })?;
+                    let chunk_slice = lease.as_slice();
+                    if end > chunk_slice.len() {
+                        drop(lease);
+                        return Err(ModelError::Cuda(CudaError::OutOfArena));
+                    }
+                    let exp_slice = &chunk_slice[coord.offset_in_chunk..end];
                     batch_dsts.push(dst);
-                    batch_srcs.push(pinned.as_ptr() as *const c_void);
-                    batch_sizes.push(pinned.len());
-                    let cidx = pinned.chunk_idx();
-                    std::mem::forget(pinned);
-                    self.prefill_bank_pins[bank_idx].push(cidx);
+                    batch_srcs.push(exp_slice.as_ptr() as *const c_void);
+                    batch_sizes.push(self.expert_blob_bytes);
+                    self.prefill_bank_leases[bank_idx].push(lease);
                 } else {
                     if !batch_dsts.is_empty() {
                         self.rt.memcpy_htod_batch_async(
@@ -2343,10 +2488,9 @@ impl<'a> Mistral5Model<'a> {
                     }
                     self.disk_fallback
                         .read_expert(moe_idx, eid, &mut fallback_tmp)?;
-                    self.rt.copy_htod_async_raw(
+                    self.rt.copy_htod_slice_async(
                         dst,
-                        fallback_tmp.as_ptr() as *const c_void,
-                        self.expert_blob_bytes,
+                        &fallback_tmp[..self.expert_blob_bytes],
                         self.rt.copy_stream,
                     )?;
                     self.rt.blocking_sync_copy()?;
@@ -2363,14 +2507,14 @@ impl<'a> Mistral5Model<'a> {
                 )?;
             }
 
-            self.rt.copy_htod_async_raw(
+            self.rt.copy_htod_pinned_async(
                 self.scratch.prefill_exp_tab[bank_idx],
-                tab_host_u64 as *const c_void,
+                &self.prefill_tab_host[bank_idx],
+                tab_slot * tab_bytes,
                 tab_bytes,
                 self.rt.copy_stream,
             )?;
-            self.rt
-                .record_event(self.prefill_bank_copy_ev[bank_idx], self.rt.copy_stream)?;
+            self.prefill_bank_copy_ev[bank_idx].record(self.rt.copy_stream)?;
             Ok(())
         })();
 
@@ -2382,9 +2526,7 @@ impl<'a> Mistral5Model<'a> {
             }
             Err(e) => {
                 let _ = self.rt.blocking_sync_copy();
-                for cidx in self.prefill_bank_pins[bank_idx].drain(..) {
-                    self.expert_store.unpin_chunk(cidx);
-                }
+                self.prefill_bank_leases[bank_idx].clear();
                 Err(e)
             }
         }
@@ -2452,8 +2594,7 @@ impl<'a> Mistral5Model<'a> {
                     enable_pdl,
                 },
             )?;
-            self.rt
-                .stream_wait_event(stream, self.prefill_bank_copy_ev[bank_idx])?;
+            self.prefill_bank_copy_ev[bank_idx].stream_wait(stream)?;
             let mid_sc_off = mxfp8_planes_scale_offset(num_tasks as u32, exp_ff as u32);
             let mid_codes = self.scratch.moe_exp_h;
             let mid_scales = self.scratch.moe_exp_h + mid_sc_off as u64;
@@ -2525,8 +2666,7 @@ impl<'a> Mistral5Model<'a> {
                     enable_pdl,
                 },
             )?;
-            self.rt
-                .record_event(self.prefill_bank_comp_ev[bank_idx], stream)?;
+            self.prefill_bank_comp_ev[bank_idx].record(stream)?;
             self.prefill_bank_comp_in_use[bank_idx] = true;
             if self.profile_gpu_phases {
                 self.rt.blocking_sync_compute()?;
@@ -2544,40 +2684,40 @@ impl<'a> Mistral5Model<'a> {
 
         let exp_tab = self.step_params.expert_tables + (moe_idx * self.expert_count * 8) as u64;
         let t_ms = Instant::now();
-        self.rt.synchronize_event(self.meta_ev)?;
+        self.meta_ev.synchronize()?;
         self.phase_profile.prefill_meta_sync_ns += t_ms.elapsed().as_nanos() as u64;
-
-        let eids_slice = unsafe {
-            std::slice::from_raw_parts(self.prefill_eids_host.host_ptr() as *const u32, num_tasks)
-        };
-        self.record_prefill_layer_eids(eids_slice, chunk_len, dedup_subwindows, layer_eids_out);
 
         let mut eid_to_group = vec![u32::MAX; self.expert_count];
         let mut hot_groups: Vec<(usize, Vec<u32>)> = Vec::new();
         let mut cold_groups: Vec<(usize, Vec<u32>)> = Vec::new();
 
-        for (t_idx, &eid_u32) in eids_slice.iter().enumerate() {
-            let eid = eid_u32 as usize;
-            if eid >= self.expert_count {
-                continue;
-            }
-            let tag = eid_to_group[eid];
-            if tag == u32::MAX {
-                if self.expert_cache.vram_slot_ptr(moe_idx, eid) != 0 {
-                    let gi = hot_groups.len() as u32;
-                    eid_to_group[eid] = gi;
-                    hot_groups.push((eid, vec![t_idx as u32]));
-                } else {
-                    let gi = cold_groups.len() as u32;
-                    eid_to_group[eid] = 0x8000_0000 | gi;
-                    cold_groups.push((eid, vec![t_idx as u32]));
+        {
+            let eids_slice = &self.prefill_eids_host.as_u32_slice()[..num_tasks];
+            self.record_prefill_layer_eids(eids_slice, chunk_len, dedup_subwindows, layer_eids_out);
+
+            for (t_idx, &eid_u32) in eids_slice.iter().enumerate() {
+                let eid = eid_u32 as usize;
+                if eid >= self.expert_count {
+                    continue;
                 }
-            } else if (tag & 0x8000_0000) == 0 {
-                hot_groups[tag as usize].1.push(t_idx as u32);
-            } else {
-                cold_groups[(tag & 0x7fff_ffff) as usize]
-                    .1
-                    .push(t_idx as u32);
+                let tag = eid_to_group[eid];
+                if tag == u32::MAX {
+                    if self.expert_cache.vram_slot_ptr(moe_idx, eid) != 0 {
+                        let gi = hot_groups.len() as u32;
+                        eid_to_group[eid] = gi;
+                        hot_groups.push((eid, vec![t_idx as u32]));
+                    } else {
+                        let gi = cold_groups.len() as u32;
+                        eid_to_group[eid] = 0x8000_0000 | gi;
+                        cold_groups.push((eid, vec![t_idx as u32]));
+                    }
+                } else if (tag & 0x8000_0000) == 0 {
+                    hot_groups[tag as usize].1.push(t_idx as u32);
+                } else {
+                    cold_groups[(tag & 0x7fff_ffff) as usize]
+                        .1
+                        .push(t_idx as u32);
+                }
             }
         }
 
@@ -2609,12 +2749,12 @@ impl<'a> Mistral5Model<'a> {
         if !hot_groups.is_empty() {
             let t_hot = Instant::now();
             if self.prefill_hot_meta_in_use {
-                self.rt.synchronize_event(self.prefill_hot_meta_ev)?;
+                self.prefill_hot_meta_ev.synchronize()?;
                 self.prefill_hot_meta_in_use = false;
             }
             let (ng, max_glen, sub_tasks) =
                 self.pack_and_upload_prefill_meta(0, &hot_groups, stream)?;
-            self.rt.record_event(self.prefill_hot_meta_ev, stream)?;
+            self.prefill_hot_meta_ev.record(stream)?;
             self.prefill_hot_meta_in_use = true;
             self.launch_prefill_moe_grouped(
                 stream, exp_tab, 0, ng, max_glen, sub_tasks, num_tasks, qx_pair, None, true,
@@ -2629,14 +2769,12 @@ impl<'a> Mistral5Model<'a> {
         if !cold_groups.is_empty() {
             let t_cold = Instant::now();
             if self.prefill_bank_comp_in_use[bank_idx] {
-                self.rt
-                    .synchronize_event(self.prefill_bank_comp_ev[bank_idx])?;
+                self.prefill_bank_comp_ev[bank_idx].synchronize()?;
                 self.prefill_bank_comp_in_use[bank_idx] = false;
             }
             let (ng, max_glen, sub_tasks) =
                 self.pack_and_upload_prefill_meta(1 + bank_idx, &cold_groups, stream)?;
-            self.rt
-                .stream_wait_event(stream, self.prefill_bank_copy_ev[bank_idx])?;
+            self.prefill_bank_copy_ev[bank_idx].stream_wait(stream)?;
             self.launch_prefill_moe_grouped(
                 stream,
                 self.scratch.prefill_exp_tab[bank_idx],
@@ -2656,8 +2794,7 @@ impl<'a> Mistral5Model<'a> {
             self.phase_profile.prefill_moe_cold_gemm_ns += t_cold.elapsed().as_nanos() as u64;
         }
 
-        self.rt
-            .record_event(self.prefill_bank_comp_ev[bank_idx], stream)?;
+        self.prefill_bank_comp_ev[bank_idx].record(stream)?;
         self.prefill_bank_comp_in_use[bank_idx] = true;
 
         if moe_idx + 2 < layer_cold_lists.len() {
@@ -2697,6 +2834,7 @@ impl<'a> Mistral5Model<'a> {
         tap: &mut EagerDebugTap,
         vision_splice: Option<VisionSplicePlan<'_>>,
     ) -> Result<ForwardOutputs, ModelError> {
+        self.ensure_not_demoted()?;
         if tokens.is_empty() {
             return Err(ModelError::InvalidConfig(
                 "prefill_seq requires at least 1 token".into(),
@@ -2989,9 +3127,10 @@ impl<'a> Mistral5Model<'a> {
                         &mut self.embd_gather_host.as_bytes_mut()[..chunk_len * h * 2];
                     self.host_embd.gather_rows_into(chunk, gather_slice);
                 }
-                self.rt.copy_htod_async_raw(
+                self.rt.copy_htod_pinned_async(
                     self.scratch.embd_bf16,
-                    self.embd_gather_host.host_ptr() as *const c_void,
+                    &self.embd_gather_host,
+                    0,
                     chunk_len * h * 2,
                     stream,
                 )?;
@@ -3013,15 +3152,15 @@ impl<'a> Mistral5Model<'a> {
                             ModelError::InvalidConfig("missing vision encoder for splice".into())
                         })?;
                         if vst.splice_in_use {
-                            self.rt.synchronize_event(vst.splice_ev)?;
+                            vst.splice_ev.synchronize()?;
                             vst.splice_in_use = false;
                         }
-                        let src_ptr = vst.splice_src_host.host_ptr() as *mut u32;
-                        let dst_ptr = vst.splice_dst_host.host_ptr() as *mut u32;
-                        for (i, &(tok_idx, src_row)) in vs.pairs[lo..hi].iter().enumerate() {
-                            unsafe {
-                                *src_ptr.add(i) = src_row as u32;
-                                *dst_ptr.add(i) = (tok_idx - offset) as u32;
+                        {
+                            let src_u32 = vst.splice_src_host.as_u32_mut();
+                            let dst_u32 = vst.splice_dst_host.as_u32_mut();
+                            for (i, &(tok_idx, src_row)) in vs.pairs[lo..hi].iter().enumerate() {
+                                src_u32[i] = src_row as u32;
+                                dst_u32[i] = (tok_idx - offset) as u32;
                             }
                         }
                         self.rt.stream_wait_event(stream, vs.done_ev)?;
@@ -3034,27 +3173,29 @@ impl<'a> Mistral5Model<'a> {
                             count as u32,
                             h as u32,
                         )?;
-                        self.rt.record_event(vst.splice_ev, stream)?;
+                        vst.splice_ev.record(stream)?;
                         vst.splice_in_use = true;
                     }
                 }
 
-                let scalars_u32 = self.step_scalars_host.host_ptr() as *mut u32;
-                unsafe {
+                {
+                    let scalars = self.step_scalars_host.as_u32_mut();
                     for i in 0..chunk_len {
-                        *scalars_u32.add(64 + i) = (start_pos + i) as u32;
+                        scalars[64 + i] = (start_pos + i) as u32;
                     }
-                    *scalars_u32.add(16) = new_kv_len as u32;
+                    scalars[16] = new_kv_len as u32;
                 }
-                self.rt.copy_htod_async_raw(
+                self.rt.copy_htod_pinned_async(
                     self.step_params.prefill_positions,
-                    unsafe { scalars_u32.add(64) as *const c_void },
+                    &self.step_scalars_host,
+                    64 * 4,
                     chunk_len * 4,
                     stream,
                 )?;
-                self.rt.copy_htod_async_raw(
+                self.rt.copy_htod_pinned_async(
                     self.step_params.kv_lens,
-                    unsafe { scalars_u32.add(16) as *const c_void },
+                    &self.step_scalars_host,
+                    16 * 4,
                     4,
                     stream,
                 )?;
@@ -3080,33 +3221,35 @@ impl<'a> Mistral5Model<'a> {
                 let s_key = (1usize, [seq_slot, 0]);
                 if self.n_gdp > 0 && self.last_s_ptrs_state != Some(s_key) {
                     let n_u64 = self.n_gdp * MAX_BATCH;
-                    let ptrs_base = self.s_ptrs_host.host_ptr() as *mut u64;
                     let layer_stride = self.s_state_layer_bytes + self.conv_state_layer_bytes;
-                    unsafe {
-                        std::ptr::write_bytes(ptrs_base, 0, n_u64 * 2);
+                    let seq_s_base = self.seq_states[seq_slot].s_state_buf;
+                    let s_layer_bytes = self.s_state_layer_bytes as u64;
+                    {
+                        let ptrs_u64 = &mut self.s_ptrs_host.as_mut_slice::<u64>()[..n_u64 * 2];
+                        ptrs_u64.fill(0);
                         for g in 0..self.n_gdp {
-                            let base =
-                                self.seq_states[seq_slot].s_state_buf + (g * layer_stride) as u64;
-                            *ptrs_base.add(g * MAX_BATCH) = base;
-                            *ptrs_base.add(n_u64 + g * MAX_BATCH) =
-                                base + self.s_state_layer_bytes as u64;
+                            let base = seq_s_base + (g * layer_stride) as u64;
+                            ptrs_u64[g * MAX_BATCH] = base;
+                            ptrs_u64[n_u64 + g * MAX_BATCH] = base + s_layer_bytes;
                         }
                     }
-                    self.rt.copy_htod_async_raw(
+                    self.rt.copy_htod_pinned_async(
                         self.step_params.s_state_ptrs,
-                        ptrs_base as *const c_void,
+                        &self.s_ptrs_host,
+                        0,
                         n_u64 * 8,
                         stream,
                     )?;
-                    self.rt.copy_htod_async_raw(
+                    self.rt.copy_htod_pinned_async(
                         self.step_params.conv_state_ptrs,
-                        unsafe { ptrs_base.add(n_u64) as *const c_void },
+                        &self.s_ptrs_host,
+                        n_u64 * 8,
                         n_u64 * 8,
                         stream,
                     )?;
                     self.last_s_ptrs_state = Some(s_key);
                 }
-                self.rt.record_event(self.host_pinned_ev, stream)?;
+                self.host_pinned_ev.record(stream)?;
                 self.host_pinned_in_use = true;
                 if sync_phases {
                     self.rt.blocking_sync_compute()?;
@@ -3199,34 +3342,34 @@ impl<'a> Mistral5Model<'a> {
                                 if full_layer_w4a8 {
                                     let tail_len = chunk_len.min(256);
                                     let tail_start = chunk_len - tail_len;
-                                    self.rt.copy_dtoh_async_raw(
-                                        unsafe {
-                                            self.prefill_tail_eids_host
-                                                .host_ptr()
-                                                .add(m.moe_idx * 256 * top_k * 4)
-                                                as *mut c_void
-                                        },
+                                    let rt = Arc::clone(&self.rt);
+                                    rt.copy_dtoh_pinned_async(
+                                        &mut self.prefill_tail_eids_host,
+                                        m.moe_idx * 256 * top_k * 4,
                                         self.scratch.moe_expert_ids
                                             + (tail_start * top_k * 4) as u64,
                                         tail_len * top_k * 4,
                                         stream,
                                     )?;
                                 } else {
-                                    self.rt.copy_dtoh_async_raw(
-                                        self.prefill_eids_host.host_ptr() as *mut c_void,
+                                    let rt = Arc::clone(&self.rt);
+                                    rt.copy_dtoh_pinned_async(
+                                        &mut self.prefill_eids_host,
+                                        0,
                                         self.scratch.moe_expert_ids,
                                         num_tasks * 4,
                                         stream,
                                     )?;
                                     if lat_preloaded {
-                                        self.rt.copy_dtoh_async_raw(
-                                            self.prefill_lat_host.host_ptr() as *mut c_void,
-                                            self.scratch.moe_lat,
-                                            chunk_len * exp_lat * 4,
+                                        let moe_lat = self.scratch.moe_lat;
+                                        rt.copy_dtoh_slice_async(
+                                            &mut self.prefill_lat_host.as_f32_mut()
+                                                [..chunk_len * exp_lat],
+                                            moe_lat,
                                             stream,
                                         )?;
                                     }
-                                    self.rt.record_event(self.meta_ev, stream)?;
+                                    self.meta_ev.record(stream)?;
                                 }
                                 let t_gdp = Instant::now();
                                 self.emit_gdp_compute(
@@ -3378,7 +3521,7 @@ impl<'a> Mistral5Model<'a> {
                                     t_fin.elapsed().as_nanos() as u64;
                                 if is_last_chunk && tap.is_enabled() {
                                     tap.tap_if_enabled(
-                                        self.rt,
+                                        &self.rt,
                                         stream,
                                         TapRequest {
                                             layer: b_idx,
@@ -3390,7 +3533,7 @@ impl<'a> Mistral5Model<'a> {
                                         },
                                     )?;
                                     tap.tap_if_enabled(
-                                        self.rt,
+                                        &self.rt,
                                         stream,
                                         TapRequest {
                                             layer: b_idx,
@@ -3402,7 +3545,7 @@ impl<'a> Mistral5Model<'a> {
                                         },
                                     )?;
                                     tap.tap_if_enabled(
-                                        self.rt,
+                                        &self.rt,
                                         stream,
                                         TapRequest {
                                             layer: b_idx,
@@ -3419,7 +3562,7 @@ impl<'a> Mistral5Model<'a> {
                                         },
                                     )?;
                                     tap.tap_if_enabled(
-                                        self.rt,
+                                        &self.rt,
                                         stream,
                                         TapRequest {
                                             layer: b_idx,
@@ -3562,34 +3705,34 @@ impl<'a> Mistral5Model<'a> {
                                 if full_layer_w4a8 {
                                     let tail_len = chunk_len.min(256);
                                     let tail_start = chunk_len - tail_len;
-                                    self.rt.copy_dtoh_async_raw(
-                                        unsafe {
-                                            self.prefill_tail_eids_host
-                                                .host_ptr()
-                                                .add(m.moe_idx * 256 * top_k * 4)
-                                                as *mut c_void
-                                        },
+                                    let rt = Arc::clone(&self.rt);
+                                    rt.copy_dtoh_pinned_async(
+                                        &mut self.prefill_tail_eids_host,
+                                        m.moe_idx * 256 * top_k * 4,
                                         self.scratch.moe_expert_ids
                                             + (tail_start * top_k * 4) as u64,
                                         tail_len * top_k * 4,
                                         stream,
                                     )?;
                                 } else {
-                                    self.rt.copy_dtoh_async_raw(
-                                        self.prefill_eids_host.host_ptr() as *mut c_void,
+                                    let rt = Arc::clone(&self.rt);
+                                    rt.copy_dtoh_pinned_async(
+                                        &mut self.prefill_eids_host,
+                                        0,
                                         self.scratch.moe_expert_ids,
                                         num_tasks * 4,
                                         stream,
                                     )?;
                                     if lat_preloaded {
-                                        self.rt.copy_dtoh_async_raw(
-                                            self.prefill_lat_host.host_ptr() as *mut c_void,
-                                            self.scratch.moe_lat,
-                                            chunk_len * exp_lat * 4,
+                                        let moe_lat = self.scratch.moe_lat;
+                                        rt.copy_dtoh_slice_async(
+                                            &mut self.prefill_lat_host.as_f32_mut()
+                                                [..chunk_len * exp_lat],
+                                            moe_lat,
                                             stream,
                                         )?;
                                     }
-                                    self.rt.record_event(self.meta_ev, stream)?;
+                                    self.meta_ev.record(stream)?;
                                 }
                                 let t_sdsa = Instant::now();
                                 self.emit_sdsa_compute(
@@ -3748,7 +3891,7 @@ impl<'a> Mistral5Model<'a> {
                                     t_fin.elapsed().as_nanos() as u64;
                                 if is_last_chunk && tap.is_enabled() {
                                     tap.tap_if_enabled(
-                                        self.rt,
+                                        &self.rt,
                                         stream,
                                         TapRequest {
                                             layer: b_idx,
@@ -3760,7 +3903,7 @@ impl<'a> Mistral5Model<'a> {
                                         },
                                     )?;
                                     tap.tap_if_enabled(
-                                        self.rt,
+                                        &self.rt,
                                         stream,
                                         TapRequest {
                                             layer: b_idx,
@@ -3772,7 +3915,7 @@ impl<'a> Mistral5Model<'a> {
                                         },
                                     )?;
                                     tap.tap_if_enabled(
-                                        self.rt,
+                                        &self.rt,
                                         stream,
                                         TapRequest {
                                             layer: b_idx,
@@ -3789,7 +3932,7 @@ impl<'a> Mistral5Model<'a> {
                                         },
                                     )?;
                                     tap.tap_if_enabled(
-                                        self.rt,
+                                        &self.rt,
                                         stream,
                                         TapRequest {
                                             layer: b_idx,
@@ -4047,7 +4190,7 @@ impl<'a> Mistral5Model<'a> {
                         let last_stream_ptr =
                             self.scratch.streams + ((chunk_len - 1) * s_cnt * h * 4) as u64;
                         tap.tap_if_enabled(
-                            self.rt,
+                            &self.rt,
                             stream,
                             TapRequest {
                                 layer: b_idx,
@@ -4093,31 +4236,26 @@ impl<'a> Mistral5Model<'a> {
                         enable_pdl,
                     )?;
                     if record_gdp_replay {
-                        unsafe {
-                            check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                                self.scratch.verify_h_finals,
-                                self.scratch.x_attn,
-                                chunk_len * h * 4,
-                                stream,
-                            ))?;
-                        }
+                        self.rt.copy_dtod_async(
+                            self.scratch.verify_h_finals,
+                            self.scratch.x_attn,
+                            chunk_len * h * 4,
+                            stream,
+                        )?;
                         self.verify_gdp_replay_slots[0] = seq_slot;
                         self.verify_gdp_replay_lens = [chunk_len, 0];
                     }
                     if is_last_chunk {
                         let src_last = self.scratch.x_attn + ((chunk_len - 1) * h * 4) as u64;
-                        unsafe {
-                            check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                                self.seq_states[seq_slot].last_h_final,
-                                src_last,
-                                h * 4,
-                                stream,
-                            ))?;
-                        }
+                        self.rt.copy_dtod_async(
+                            self.seq_states[seq_slot].last_h_final,
+                            src_last,
+                            h * 4,
+                            stream,
+                        )?;
                         self.seq_states[seq_slot].has_last_h = true;
                     }
 
-                    let rb_base = self.decode_readback_host.host_ptr();
                     let rb_val_off = align_up(MAX_LOGITS_BATCH * 4, 64);
 
                     if greedy_only {
@@ -4140,27 +4278,31 @@ impl<'a> Mistral5Model<'a> {
                                 vocab as u32,
                                 enable_pdl,
                             )?;
-                            self.rt.copy_dtoh_async_raw(
-                                rb_base as *mut c_void,
-                                self.scratch.argmax_idx,
-                                b * 4,
-                                stream,
-                            )?;
-                            self.rt.copy_dtoh_async_raw(
-                                unsafe { rb_base.add(rb_val_off) as *mut c_void },
-                                self.scratch.argmax_val,
-                                b * 4,
-                                stream,
-                            )?;
-                            self.rt.record_event(self.decode_done_ev, stream)?;
-                            self.rt.synchronize_event(self.decode_done_ev)?;
+                            {
+                                let rt = Arc::clone(&self.rt);
+                                rt.copy_dtoh_pinned_async(
+                                    &mut self.decode_readback_host,
+                                    0,
+                                    self.scratch.argmax_idx,
+                                    b * 4,
+                                    stream,
+                                )?;
+                                rt.copy_dtoh_pinned_async(
+                                    &mut self.decode_readback_host,
+                                    rb_val_off,
+                                    self.scratch.argmax_val,
+                                    b * 4,
+                                    stream,
+                                )?;
+                            }
+                            self.decode_done_ev.record(stream)?;
+                            self.decode_done_ev.synchronize()?;
                             self.host_pinned_in_use = false;
-                            let idx_ptr = rb_base as *const u32;
-                            let val_ptr = unsafe { rb_base.add(rb_val_off) as *const f32 };
+                            let idx_slice = self.decode_readback_host.as_u32_slice();
+                            let val_slice = self.decode_readback_host.as_f32_slice();
+                            let val_f32_off = rb_val_off / 4;
                             for i in 0..b {
-                                unsafe {
-                                    all_greedy.push((*idx_ptr.add(i), *val_ptr.add(i)));
-                                }
+                                all_greedy.push((idx_slice[i], val_slice[val_f32_off + i]));
                             }
                         }
                         if offset == 0 && is_last_chunk && chunk_len <= MAX_LOGITS_BATCH {
@@ -4267,27 +4409,23 @@ impl<'a> Mistral5Model<'a> {
                             )?;
                         }
                         let src_last = self.scratch.w_upd + ((chunk_len - 1) * h * 4) as u64;
-                        unsafe {
-                            check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                                self.seq_states[seq_slot].last_h_final,
-                                src_last,
-                                h * 4,
-                                stream,
-                            ))?;
-                        }
+                        self.rt.copy_dtod_async(
+                            self.seq_states[seq_slot].last_h_final,
+                            src_last,
+                            h * 4,
+                            stream,
+                        )?;
                         self.seq_states[seq_slot].has_last_h = true;
                     }
                     if is_last_chunk {
                         let t_lm = Instant::now();
                         if do_mtp {
-                            unsafe {
-                                check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                                    self.scratch.x_attn,
-                                    self.seq_states[seq_slot].last_h_final,
-                                    h * 4,
-                                    stream,
-                                ))?;
-                            }
+                            self.rt.copy_dtod_async(
+                                self.scratch.x_attn,
+                                self.seq_states[seq_slot].last_h_final,
+                                h * 4,
+                                stream,
+                            )?;
                         } else {
                             let row_off = ((chunk_len - 1) * h * 4) as u64;
                             let last_stream_ptr =
@@ -4344,18 +4482,15 @@ impl<'a> Mistral5Model<'a> {
                                     },
                                 )?;
                             }
-                            unsafe {
-                                check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                                    self.seq_states[seq_slot].last_h_final,
-                                    self.scratch.x_attn,
-                                    h * 4,
-                                    stream,
-                                ))?;
-                            }
+                            self.rt.copy_dtod_async(
+                                self.seq_states[seq_slot].last_h_final,
+                                self.scratch.x_attn,
+                                h * 4,
+                                stream,
+                            )?;
                             self.seq_states[seq_slot].has_last_h = true;
                         }
                         if greedy_only {
-                            let rb_base = self.decode_readback_host.host_ptr();
                             let rb_val_off = align_up(MAX_LOGITS_BATCH * 4, 64);
                             if self.head_proxy != 0 {
                                 self.kernels.mx_vhead(
@@ -4405,23 +4540,28 @@ impl<'a> Mistral5Model<'a> {
                                 )?;
                                 self.verify_logits_exact = true;
                             }
-                            self.rt.copy_dtoh_async_raw(
-                                rb_base as *mut c_void,
-                                self.scratch.argmax_idx,
-                                4,
-                                stream,
-                            )?;
-                            self.rt.copy_dtoh_async_raw(
-                                unsafe { rb_base.add(rb_val_off) as *mut c_void },
-                                self.scratch.argmax_val,
-                                4,
-                                stream,
-                            )?;
-                            self.rt.record_event(self.decode_done_ev, stream)?;
-                            self.rt.synchronize_event(self.decode_done_ev)?;
+                            {
+                                let rt = Arc::clone(&self.rt);
+                                rt.copy_dtoh_pinned_async(
+                                    &mut self.decode_readback_host,
+                                    0,
+                                    self.scratch.argmax_idx,
+                                    4,
+                                    stream,
+                                )?;
+                                rt.copy_dtoh_pinned_async(
+                                    &mut self.decode_readback_host,
+                                    rb_val_off,
+                                    self.scratch.argmax_val,
+                                    4,
+                                    stream,
+                                )?;
+                            }
+                            self.decode_done_ev.record(stream)?;
+                            self.decode_done_ev.synchronize()?;
                             self.host_pinned_in_use = false;
-                            let tok = unsafe { *(rb_base as *const u32) };
-                            let pmax = unsafe { *(rb_base.add(rb_val_off) as *const f32) };
+                            let tok = self.decode_readback_host.as_u32_slice()[0];
+                            let pmax = self.decode_readback_host.as_f32_slice()[rb_val_off / 4];
                             all_greedy.push((tok, pmax));
                         } else {
                             self.linear_mxfp8(
@@ -4433,23 +4573,14 @@ impl<'a> Mistral5Model<'a> {
                                 enable_pdl,
                             )?;
                             self.verify_logits_exact = true;
-                            self.rt.record_event(self.decode_done_ev, stream)?;
-                            self.rt.synchronize_event(self.decode_done_ev)?;
+                            self.decode_done_ev.record(stream)?;
+                            self.decode_done_ev.synchronize()?;
                             self.host_pinned_in_use = false;
                             let mut h_final = vec![0.0f32; h];
                             let mut logits = vec![0.0f32; vocab];
-                            unsafe {
-                                check_cu((self.rt.api.cu_memcpy_dtoh)(
-                                    h_final.as_mut_ptr() as *mut c_void,
-                                    self.scratch.x_attn,
-                                    h * 4,
-                                ))?;
-                                check_cu((self.rt.api.cu_memcpy_dtoh)(
-                                    logits.as_mut_ptr() as *mut c_void,
-                                    self.scratch.logits_f32,
-                                    vocab * 4,
-                                ))?;
-                            }
+                            self.rt.copy_dtoh_sync(&mut h_final, self.scratch.x_attn)?;
+                            self.rt
+                                .copy_dtoh_sync(&mut logits, self.scratch.logits_f32)?;
                             all_outputs.push(Mistral5ForwardOutput {
                                 logits,
                                 h_final,
@@ -4464,16 +4595,12 @@ impl<'a> Mistral5Model<'a> {
                     self.drain_prefill_banks()?;
                     if full_layer_w4a8 && self.n_moe > 0 {
                         let tail_len = chunk_len.min(256);
-                        let tail_base = self.prefill_tail_eids_host.host_ptr() as *const u32;
+                        let tail_u32 = self.prefill_tail_eids_host.as_u32_slice();
                         for (m_idx, layer_eids) in
                             chunk_layer_experts.iter_mut().enumerate().take(self.n_moe)
                         {
-                            let eids_slice = unsafe {
-                                std::slice::from_raw_parts(
-                                    tail_base.add(m_idx * 256 * top_k),
-                                    tail_len * top_k,
-                                )
-                            };
+                            let base = m_idx * 256 * top_k;
+                            let eids_slice = &tail_u32[base..base + tail_len * top_k];
                             self.record_prefill_layer_eids(
                                 eids_slice,
                                 tail_len,
@@ -4556,20 +4683,18 @@ impl<'a> Mistral5Model<'a> {
         }
         if used_host_bell && body_res.is_err() {
             let _ = self.wait_host_pinned_idle();
-            let scalars_u32 = self.step_scalars_host.host_ptr() as *mut u32;
-            unsafe {
-                *scalars_u32.add(48) = self.bell_seq;
-            }
+            self.step_scalars_host.as_u32_mut()[48] = self.bell_seq;
             if self
                 .rt
-                .copy_htod_async_raw(
+                .copy_htod_pinned_async(
                     self.step_params.seq_counter,
-                    unsafe { scalars_u32.add(48) as *const c_void },
+                    &self.step_scalars_host,
+                    48 * 4,
                     4,
                     stream,
                 )
                 .is_ok()
-                && self.rt.record_event(self.host_pinned_ev, stream).is_ok()
+                && self.host_pinned_ev.record(stream).is_ok()
             {
                 self.host_pinned_in_use = true;
             }
@@ -4620,17 +4745,15 @@ impl<'a> Mistral5Model<'a> {
 
         if used_host_bell {
             self.wait_host_pinned_idle()?;
-            let scalars_u32 = self.step_scalars_host.host_ptr() as *mut u32;
-            unsafe {
-                *scalars_u32.add(48) = self.bell_seq;
-            }
-            self.rt.copy_htod_async_raw(
+            self.step_scalars_host.as_u32_mut()[48] = self.bell_seq;
+            self.rt.copy_htod_pinned_async(
                 self.step_params.seq_counter,
-                unsafe { scalars_u32.add(48) as *const c_void },
+                &self.step_scalars_host,
+                48 * 4,
                 4,
                 stream,
             )?;
-            self.rt.record_event(self.host_pinned_ev, stream)?;
+            self.host_pinned_ev.record(stream)?;
             self.host_pinned_in_use = true;
         }
 

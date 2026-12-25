@@ -1,5 +1,6 @@
 pub mod bell;
 mod kernels;
+pub mod shared_bell;
 mod wait;
 
 use caldera_hal::{CpuTopology, DType, futex_wake_all, pin_current_thread};
@@ -10,11 +11,11 @@ use std::thread::{self, JoinHandle};
 use thiserror::Error;
 
 pub use bell::{
-    BELL_FLAG_ALLOW_MULTI_BATCH, BELL_FLAG_DOWN_COLMAJOR, BELL_FLAG_SHARED_EXPERT,
-    BELL_STATUS_BYPASSED_GPU, BELL_STATUS_ERROR, BELL_STATUS_EXECUTED_CPU, BELL_STATUS_PENDING,
-    BellControlBlock, BellDispatchSummary, BellExpertTask, BellStats, BellTimingStats,
-    CallbackExpertSource, ExpertWeightSource, ExpertWeights, MAX_BELL_TASKS, MappedBellRegion,
-    MoeBell, OwnedBellRegion, PinnedChunkPtr,
+    ActiveWindowGuard, BELL_FLAG_ALLOW_MULTI_BATCH, BELL_FLAG_DOWN_COLMAJOR,
+    BELL_FLAG_SHARED_EXPERT, BELL_STATUS_BYPASSED_GPU, BELL_STATUS_ERROR, BELL_STATUS_EXECUTED_CPU,
+    BELL_STATUS_PENDING, BellControlBlock, BellControlSnapshot, BellDispatchSummary,
+    BellExpertTask, BellStats, BellTimingStats, CallbackExpertSource, ExpertWeightSource,
+    ExpertWeights, MAX_BELL_TASKS, MappedBellRegion, MoeBell, OwnedBellRegion, PinnedChunkPtr,
 };
 pub use kernels::{
     MISTRAL5_EXPERT_BLOB_BYTES, MISTRAL5_EXPERT_DOWN_BYTES, MISTRAL5_EXPERT_UP_BYTES,
@@ -27,6 +28,10 @@ pub use kernels::{
     mxfp4_moe_expert_f32, mxfp4_moe_expert_f32_scalar, mxfp4_permute_down_colmajor,
     mxfp4_permute_down_colmajor_into, mxfp4_sparse_down_fits, mxfp4_unpermute_down_rowmajor,
     q8_0_dot, q8_0_dot_avx2, q8_0_dot_avxvnni, q8_0_dot_scalar, relu2_clamped,
+};
+pub use shared_bell::{
+    BellSourceId, BellSourceLayout, ExpertHostSource, FallbackExpertHostSource,
+    SharedBellActiveWindowGuard, SharedBellClient, SharedMoeBell,
 };
 pub use wait::{
     MAX_UMWAIT_US, UMWAIT_CTRL_C02, WaitOutcome, has_waitpkg, rdtsc, tsc_ticks_per_us,

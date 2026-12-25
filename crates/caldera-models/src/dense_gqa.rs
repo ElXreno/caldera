@@ -1,19 +1,24 @@
+use crate::backend::{
+    EncodedMediaSpan, ForwardStepOutput, ModelBackend, ModelTopology, PosEncodingKind,
+    VramShrinkable, compute_argmax_and_pmax,
+};
+use crate::common::readback::PinnedReadbackBuf;
+use crate::common::{COARSE_VRAM_SLAB_BYTES, SUPERBLOCK_BYTES, TENSOR_ALIGN, align_up};
 use crate::{CapturedLayerOutput, ForwardOutput, Model, ModelConfig, ModelError};
 use caldera_cpu::{bf16_to_f32, f16_to_f32, f32_to_bf16};
 use caldera_cuda::{
-    AddBiasParams, CuDevicePtr, CudaRuntime, DecodeGemvParams, EagerDebugTap, EmbedLookupParams,
-    GemmOp, KernelLibrary, KvAppendParams, NvrtcGemmBackend, PagedAttentionParams, RmsNormParams,
-    RopeParams, SwigluParams, TapRequest,
+    AddBiasParams, BrokeredVmmArena, CoarseVmmPool, CuDevicePtr, CudaError, CudaRuntime,
+    CudaRuntimeRef, DecodeGemvParams, EagerDebugTap, EmbedLookupParams, GemmOp, GpuBuffer,
+    KernelLibrary, KvAppendParams, NvrtcGemmBackend, PagedAttentionParams, PinnedHostMmap,
+    RmsNormParams, RopeParams, SwigluParams, TapRequest, TwoSidedSuperblockArena, VramBroker,
 };
 use caldera_formats::{Abl4File, SafetensorsModel};
 use caldera_hal::DType;
-
-const TENSOR_ALIGN: usize = 256;
-
-fn align_up(v: usize, align: usize) -> usize {
-    let rem = v % align;
-    if rem == 0 { v } else { v + (align - rem) }
-}
+use caldera_kv::{
+    KvPageHandle, KvSlotKind, KvSlotSchema, MAX_KV_PAGE_BYTES, MIN_KV_PAGE_BYTES, PagedKvAllocator,
+    RunningStateSchema,
+};
+use std::sync::Arc;
 
 fn elem_bytes(dtype: DType) -> Result<usize, ModelError> {
     match dtype {
@@ -22,6 +27,74 @@ fn elem_bytes(dtype: DType) -> Result<usize, ModelError> {
         other => Err(ModelError::InvalidConfig(format!(
             "unsupported compute dtype {other:?}"
         ))),
+    }
+}
+
+fn kv_elem_bytes_and_bits(dtype: DType) -> (usize, u8) {
+    match dtype {
+        DType::Fp8E4m3 => (1, 8),
+        DType::F32 => (4, 32),
+        _ => (2, 16),
+    }
+}
+
+fn choose_dense_kv_page_geometry(
+    config: &ModelConfig,
+    kv_dtype: DType,
+) -> Result<(usize, usize), ModelError> {
+    let (kv_elem, _) = kv_elem_bytes_and_bits(kv_dtype);
+    let row_bytes = config
+        .num_kv_heads
+        .max(1)
+        .saturating_mul(config.head_dim.max(1))
+        .saturating_mul(kv_elem)
+        .max(1);
+    let mut page_bytes = MIN_KV_PAGE_BYTES;
+    while page_bytes < MAX_KV_PAGE_BYTES && (page_bytes / row_bytes) < 32 {
+        page_bytes *= 2;
+    }
+    let page_tokens = page_bytes / row_bytes;
+    if page_tokens == 0 {
+        return Err(ModelError::InvalidConfig(format!(
+            "KV row_bytes {row_bytes} exceeds MAX_KV_PAGE_BYTES {MAX_KV_PAGE_BYTES}"
+        )));
+    }
+    Ok((page_bytes, page_tokens))
+}
+
+fn build_dense_topology(
+    config: &ModelConfig,
+    max_batch_slots: usize,
+    page_tokens: usize,
+) -> ModelTopology {
+    let (_, bits) = kv_elem_bytes_and_bits(config.kv_dtype);
+    let kv_slot = KvSlotSchema {
+        name: "gqa_kv".to_string(),
+        layer_indices: (0..config.num_layers).collect(),
+        kind: KvSlotKind::SeparateKv {
+            k_dtype: config.kv_dtype,
+            v_dtype: config.kv_dtype,
+            kv_heads: config.num_kv_heads.max(1),
+            head_dim: config.head_dim.max(1),
+            k_bits: bits,
+            v_bits: bits,
+        },
+        page_tokens: page_tokens.max(1),
+        sliding_window: config.sliding_window,
+    };
+    ModelTopology {
+        model_id: config.model_id.clone(),
+        num_weight_layers: config.num_layers,
+        num_exec_slots: config.num_layers,
+        residual_streams: 1,
+        max_batch_slots: max_batch_slots.max(1),
+        max_context_len: config.max_context_len,
+        vocab_size: config.vocab_size,
+        pos_encoding: PosEncodingKind::Linear1D,
+        kv_slots: vec![kv_slot],
+        running_state: RunningStateSchema::default(),
+        side_tables: Vec::new(),
+        expert_layout: None,
     }
 }
 
@@ -117,7 +190,7 @@ struct Abl4LayerPtrs {
 }
 
 pub struct DenseGqaScratch {
-    slab_ptr: CuDevicePtr,
+    slab_buf: GpuBuffer,
     max_tokens: usize,
     max_pages_per_layer: usize,
     hidden_a: CuDevicePtr,
@@ -138,12 +211,13 @@ pub struct DenseGqaScratch {
 
 impl DenseGqaScratch {
     pub fn alloc(
-        rt: &CudaRuntime,
+        rt: impl CudaRuntimeRef,
         config: &ModelConfig,
         compute_dtype: DType,
         max_tokens: usize,
         max_pages_per_layer: usize,
     ) -> Result<Self, ModelError> {
+        let rt = rt.into_runtime_arc();
         let eb = elem_bytes(compute_dtype)?;
         let m = max_tokens.max(1);
         let h = config.hidden_size;
@@ -174,9 +248,10 @@ impl DenseGqaScratch {
         let off_block_tables = reserve(config.num_layers * pages_cap * 4);
         let off_logits = reserve(config.vocab_size * 4);
 
-        let slab_ptr = rt.alloc_bytes(offset)?;
+        let slab_buf = GpuBuffer::alloc(&rt, offset)?;
+        let slab_ptr = slab_buf.dev_ptr();
         Ok(Self {
-            slab_ptr,
+            slab_buf,
             max_tokens: m,
             max_pages_per_layer: pages_cap,
             hidden_a: slab_ptr + off_hidden_a as u64,
@@ -196,6 +271,10 @@ impl DenseGqaScratch {
         })
     }
 
+    pub fn byte_len(&self) -> usize {
+        self.slab_buf.len()
+    }
+
     pub fn max_tokens(&self) -> usize {
         self.max_tokens
     }
@@ -204,29 +283,240 @@ impl DenseGqaScratch {
         self.max_pages_per_layer
     }
 
-    pub fn free(&mut self, rt: &CudaRuntime) {
-        if self.slab_ptr != 0 {
-            let _ = rt.free_bytes(self.slab_ptr);
-            self.slab_ptr = 0;
+    pub fn release(&mut self) {
+        let rt = Arc::clone(self.slab_buf.runtime());
+        self.slab_buf = GpuBuffer::empty(rt);
+    }
+
+    pub fn free(&mut self, _rt: &CudaRuntime) {
+        self.release();
+    }
+}
+
+enum DenseKvVmm {
+    Brokered(BrokeredVmmArena),
+    Coarse(CoarseVmmPool),
+}
+
+impl DenseKvVmm {
+    fn base_ptr(&self) -> CuDevicePtr {
+        match self {
+            Self::Brokered(a) => a.base_ptr(),
+            Self::Coarse(p) => p.base_ptr(),
+        }
+    }
+
+    fn slab_bytes(&self) -> usize {
+        match self {
+            Self::Brokered(a) => a.slab_bytes(),
+            Self::Coarse(p) => p.slab_bytes(),
+        }
+    }
+
+    fn mapped_bytes(&self) -> usize {
+        match self {
+            Self::Brokered(a) => a.mapped_bytes(),
+            Self::Coarse(p) => p.mapped_bytes(),
+        }
+    }
+
+    fn is_slab_mapped(&self, idx: usize) -> bool {
+        match self {
+            Self::Brokered(a) => a.is_slab_mapped(idx),
+            Self::Coarse(p) => p.is_slab_mapped(idx),
+        }
+    }
+
+    fn map_slab(&mut self, idx: usize) -> Result<CuDevicePtr, CudaError> {
+        match self {
+            Self::Brokered(a) => a.map_slab(idx),
+            Self::Coarse(p) => p.map_slab(idx),
+        }
+    }
+
+    fn unmap_slab(&mut self, idx: usize) -> Result<(), CudaError> {
+        match self {
+            Self::Brokered(a) => a.unmap_slab(idx),
+            Self::Coarse(p) => p.unmap_and_release_slab(idx),
         }
     }
 }
 
+struct DenseGqaSeqSlot {
+    seq_len: usize,
+    layer_pages: Vec<Vec<KvPageHandle>>,
+}
+
+impl DenseGqaSeqSlot {
+    fn new(num_layers: usize) -> Self {
+        Self {
+            seq_len: 0,
+            layer_pages: (0..num_layers).map(|_| Vec::new()).collect(),
+        }
+    }
+}
+
+struct DenseGqaBackendState {
+    vmm: DenseKvVmm,
+    half_slabs: usize,
+    k_cache_base: CuDevicePtr,
+    v_cache_base: CuDevicePtr,
+    kv_page_bytes: usize,
+    kv_page_tokens: usize,
+    kv_arena: TwoSidedSuperblockArena,
+    kv_allocator: PagedKvAllocator,
+    scratch: DenseGqaScratch,
+    readback: PinnedReadbackBuf,
+    seq_slots: Vec<DenseGqaSeqSlot>,
+}
+
+impl DenseGqaBackendState {
+    fn new(
+        rt: &Arc<CudaRuntime>,
+        broker: Option<&VramBroker>,
+        config: &ModelConfig,
+        compute_dtype: DType,
+        max_batch_slots: usize,
+        kv_vram_budget_bytes: Option<usize>,
+    ) -> Result<Self, ModelError> {
+        let (kv_page_bytes, kv_page_tokens) =
+            choose_dense_kv_page_geometry(config, config.kv_dtype)?;
+        let slab_bytes = broker
+            .map(VramBroker::slab_bytes)
+            .unwrap_or(COARSE_VRAM_SLAB_BYTES)
+            .max(COARSE_VRAM_SLAB_BYTES);
+        let desired_pages = config
+            .max_context_len
+            .max(kv_page_tokens)
+            .div_ceil(kv_page_tokens)
+            .saturating_mul(config.num_layers.max(1));
+        let desired_half_bytes = desired_pages.saturating_mul(kv_page_bytes);
+        let desired_half_slabs = desired_half_bytes.div_ceil(slab_bytes).max(1);
+
+        let max_half_slabs = if let Some(budget) = kv_vram_budget_bytes {
+            (budget / (2 * slab_bytes)).max(1)
+        } else if let Some(b) = broker {
+            let snap = b.snapshot();
+            let avail_slabs = b
+                .max_slabs()
+                .saturating_sub(snap.total_leased_slabs() + snap.transient_slabs);
+            (avail_slabs / 2).max(1)
+        } else {
+            let (free_vram, _) = rt.free_vram()?;
+            let headroom = if free_vram > (4 << 30) {
+                1536 << 20
+            } else {
+                256 << 20
+            };
+            (free_vram.saturating_sub(headroom) / (2 * slab_bytes)).max(1)
+        };
+        let half_slabs = desired_half_slabs.min(max_half_slabs).clamp(1, 8);
+        let total_vmm_bytes = half_slabs * 2 * slab_bytes;
+
+        let mut vmm = if let Some(b) = broker {
+            let owner = b.register_owner(&config.model_id);
+            DenseKvVmm::Brokered(b.create_arena(owner, total_vmm_bytes)?)
+        } else {
+            DenseKvVmm::Coarse(CoarseVmmPool::new_vram(rt, total_vmm_bytes, slab_bytes)?)
+        };
+        for idx in 0..(half_slabs * 2) {
+            vmm.map_slab(idx)?;
+        }
+
+        let kv_half_bytes = half_slabs * slab_bytes;
+        let k_cache_base = vmm.base_ptr();
+        let v_cache_base = k_cache_base + kv_half_bytes as u64;
+        let kv_arena = TwoSidedSuperblockArena::new(k_cache_base, kv_half_bytes, SUPERBLOCK_BYTES);
+        let kv_allocator = PagedKvAllocator::for_arena(&kv_arena, kv_page_bytes)?;
+
+        let max_pages_per_layer =
+            ((kv_half_bytes / kv_page_bytes) / config.num_layers.max(1)).max(1);
+        let max_chunk_tokens = if config.hidden_size >= 2048 { 128 } else { 256 };
+        let scratch = DenseGqaScratch::alloc(
+            rt,
+            config,
+            compute_dtype,
+            max_chunk_tokens,
+            max_pages_per_layer,
+        )?;
+        let readback = PinnedReadbackBuf::for_vocab(rt, 1, config.vocab_size)?;
+        let slots_n = max_batch_slots.max(1);
+        let seq_slots = (0..slots_n)
+            .map(|_| DenseGqaSeqSlot::new(config.num_layers))
+            .collect();
+
+        Ok(Self {
+            vmm,
+            half_slabs,
+            k_cache_base,
+            v_cache_base,
+            kv_page_bytes,
+            kv_page_tokens,
+            kv_arena,
+            kv_allocator,
+            scratch,
+            readback,
+            seq_slots,
+        })
+    }
+
+    fn ensure_slab_pair_for_next_kv_alloc(&mut self) -> Result<(), ModelError> {
+        let sbs_per_slab = (self.vmm.slab_bytes() / SUPERBLOCK_BYTES).max(1);
+        let target_sb = self.kv_arena.kv_lo.saturating_sub(1);
+        let k_slab = (target_sb / sbs_per_slab).min(self.half_slabs.saturating_sub(1));
+        if !self.vmm.is_slab_mapped(k_slab) {
+            self.vmm.map_slab(k_slab)?;
+        }
+        let v_slab = self.half_slabs + k_slab;
+        if !self.vmm.is_slab_mapped(v_slab) {
+            self.vmm.map_slab(v_slab)?;
+        }
+        Ok(())
+    }
+
+    fn alloc_kv_page(&mut self) -> Result<KvPageHandle, ModelError> {
+        self.ensure_slab_pair_for_next_kv_alloc()?;
+        Ok(self.kv_allocator.alloc_page(&mut self.kv_arena)?)
+    }
+
+    fn copy_kv_page_dtod(
+        &self,
+        rt: &CudaRuntime,
+        src: KvPageHandle,
+        dst: KvPageHandle,
+    ) -> Result<(), ModelError> {
+        let src_k = self.kv_allocator.page_ptr(src)?;
+        let dst_k = self.kv_allocator.page_ptr(dst)?;
+        let src_off = src_k - self.k_cache_base;
+        let dst_off = dst_k - self.k_cache_base;
+        rt.copy_dtod_async(dst_k, src_k, self.kv_page_bytes, rt.compute_stream)?;
+        rt.copy_dtod_async(
+            self.v_cache_base + dst_off,
+            self.v_cache_base + src_off,
+            self.kv_page_bytes,
+            rt.compute_stream,
+        )?;
+        Ok(())
+    }
+}
+
 pub struct DenseGqaModel {
+    rt: Arc<CudaRuntime>,
+    kernels: Option<Arc<KernelLibrary>>,
+    gemm: Option<Arc<NvrtcGemmBackend>>,
     config: ModelConfig,
+    topology: ModelTopology,
     compute_dtype: DType,
-    weights_slab: CuDevicePtr,
+    weights_buf: GpuBuffer,
     weights_bytes: u64,
     embed_tokens: CuDevicePtr,
     final_norm: CuDevicePtr,
     lm_head: CuDevicePtr,
     layers: Vec<DenseGqaLayerPtrs>,
-    abl4_slab: CuDevicePtr,
+    abl4_buf: GpuBuffer,
     abl4_layers: Vec<Abl4LayerPtrs>,
+    backend: Option<DenseGqaBackendState>,
 }
-
-unsafe impl Send for DenseGqaModel {}
-unsafe impl Sync for DenseGqaModel {}
 
 struct PlannedTensor {
     name: String,
@@ -237,10 +527,11 @@ struct PlannedTensor {
 
 impl DenseGqaModel {
     pub fn load_safetensors(
-        rt: &CudaRuntime,
+        rt: impl CudaRuntimeRef,
         st: &SafetensorsModel,
         config: ModelConfig,
     ) -> Result<Self, ModelError> {
+        let rt = rt.into_runtime_arc();
         let compute_dtype = match config.weight_dtype {
             DType::F32 => DType::F32,
             DType::Bf16 | DType::F16 => DType::Bf16,
@@ -370,27 +661,44 @@ impl DenseGqaModel {
         }
 
         let total_bytes = align_up(cursor, TENSOR_ALIGN);
-        let weights_slab = rt.alloc_bytes(total_bytes)?;
-        let upload_res = (|| -> Result<(), ModelError> {
-            for pt in &planned {
-                let _ = &pt.expected_shape;
-                let tref = st.get(&pt.name).unwrap();
-                let raw = st.read_tensor_bytes(&pt.name)?;
-                let ready = convert_bytes_for_compute(&raw, tref.desc.dtype, compute_dtype)?;
-                if ready.len() != pt.dst_bytes {
-                    return Err(ModelError::ShapeMismatch(format!(
-                        "converted byte len mismatch for {}",
-                        pt.name
-                    )));
-                }
-                rt.copy_htod_sync(weights_slab + pt.offset as u64, &ready)?;
+        let weights_buf = GpuBuffer::alloc(&rt, total_bytes)?;
+        let weights_slab = weights_buf.dev_ptr();
+        let max_tensor_bytes = planned
+            .iter()
+            .map(|p| p.dst_bytes)
+            .max()
+            .unwrap_or(4096)
+            .clamp(4096, 64 << 20);
+        let mut stage_pinned =
+            PinnedHostMmap::alloc_and_register(&rt, max_tensor_bytes, max_tensor_bytes)?;
+
+        for pt in &planned {
+            let _ = &pt.expected_shape;
+            let tref = st.get(&pt.name).expect("checked during plan");
+            let raw = st.read_tensor_bytes(&pt.name)?;
+            let ready = convert_bytes_for_compute(&raw, tref.desc.dtype, compute_dtype)?;
+            if ready.len() != pt.dst_bytes {
+                return Err(ModelError::ShapeMismatch(format!(
+                    "converted byte len mismatch for {}",
+                    pt.name
+                )));
             }
-            Ok(())
-        })();
-        if let Err(e) = upload_res {
-            let _ = rt.free_bytes(weights_slab);
-            return Err(e);
+            let mut copied = 0usize;
+            while copied < ready.len() {
+                let take = (ready.len() - copied).min(stage_pinned.len());
+                stage_pinned.copy_from_slice_at(0, &ready[copied..copied + take])?;
+                rt.copy_htod_pinned_async(
+                    weights_slab + (pt.offset + copied) as u64,
+                    &stage_pinned,
+                    0,
+                    take,
+                    rt.copy_stream,
+                )?;
+                rt.blocking_sync_copy()?;
+                copied += take;
+            }
         }
+        drop(stage_pinned);
 
         let ptr_of = |off: usize| weights_slab + off as u64;
         let layers = layer_offs
@@ -413,19 +721,108 @@ impl DenseGqaModel {
             })
             .collect();
 
+        let (_, page_tokens) = choose_dense_kv_page_geometry(&config, config.kv_dtype)?;
+        let topology = build_dense_topology(&config, 2, page_tokens);
         let num_layers = config.num_layers;
+        let abl4_buf = GpuBuffer::empty(&rt);
         Ok(Self {
+            rt,
+            kernels: None,
+            gemm: None,
             config,
+            topology,
             compute_dtype,
-            weights_slab,
+            weights_buf,
             weights_bytes: total_bytes as u64,
             embed_tokens: ptr_of(off_embed),
             final_norm: ptr_of(off_final_norm),
             lm_head: ptr_of(off_lm_head),
             layers,
-            abl4_slab: 0,
+            abl4_buf,
             abl4_layers: vec![Abl4LayerPtrs::default(); num_layers],
+            backend: None,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_backend(
+        rt: impl CudaRuntimeRef,
+        kernels: Arc<KernelLibrary>,
+        gemm: Arc<NvrtcGemmBackend>,
+        broker: Option<&VramBroker>,
+        st: &SafetensorsModel,
+        config: ModelConfig,
+        max_batch_slots: usize,
+        kv_vram_budget_bytes: Option<usize>,
+    ) -> Result<Self, ModelError> {
+        let mut model = Self::load_safetensors(rt, st, config)?;
+        model.attach_runtime_backends(
+            kernels,
+            gemm,
+            broker,
+            max_batch_slots,
+            kv_vram_budget_bytes,
+        )?;
+        Ok(model)
+    }
+
+    pub fn attach_runtime_backends(
+        &mut self,
+        kernels: Arc<KernelLibrary>,
+        gemm: Arc<NvrtcGemmBackend>,
+        broker: Option<&VramBroker>,
+        max_batch_slots: usize,
+        kv_vram_budget_bytes: Option<usize>,
+    ) -> Result<(), ModelError> {
+        let state = DenseGqaBackendState::new(
+            &self.rt,
+            broker,
+            &self.config,
+            self.compute_dtype,
+            max_batch_slots,
+            kv_vram_budget_bytes,
+        )?;
+        self.topology =
+            build_dense_topology(&self.config, max_batch_slots.max(1), state.kv_page_tokens);
+        self.kernels = Some(kernels);
+        self.gemm = Some(gemm);
+        self.backend = Some(state);
+        Ok(())
+    }
+
+    fn ensure_backend_ready(&mut self) -> Result<(), ModelError> {
+        if self.kernels.is_none() {
+            self.kernels = Some(Arc::new(KernelLibrary::load(&self.rt, None)?));
+        }
+        if self.gemm.is_none() {
+            self.gemm = Some(Arc::new(NvrtcGemmBackend::new(&self.rt, None)?));
+        }
+        if self.backend.is_none() {
+            let max_slots = self.topology.max_batch_slots.max(1);
+            let state = DenseGqaBackendState::new(
+                &self.rt,
+                None,
+                &self.config,
+                self.compute_dtype,
+                max_slots,
+                None,
+            )?;
+            self.topology = build_dense_topology(&self.config, max_slots, state.kv_page_tokens);
+            self.backend = Some(state);
+        }
+        Ok(())
+    }
+
+    pub fn runtime(&self) -> &Arc<CudaRuntime> {
+        &self.rt
+    }
+
+    pub fn kernels(&self) -> Option<&Arc<KernelLibrary>> {
+        self.kernels.as_ref()
+    }
+
+    pub fn gemm(&self) -> Option<&Arc<NvrtcGemmBackend>> {
+        self.gemm.as_ref()
     }
 
     pub fn compute_dtype(&self) -> DType {
@@ -436,19 +833,20 @@ impl DenseGqaModel {
         self.weights_bytes
     }
 
-    pub fn clear_abl4(&mut self, rt: &CudaRuntime) {
-        if self.abl4_slab != 0 {
-            let _ = rt.free_bytes(self.abl4_slab);
-            self.abl4_slab = 0;
-        }
+    pub fn clear_abl4_self(&mut self) {
+        self.abl4_buf = GpuBuffer::empty(&self.rt);
         for l in &mut self.abl4_layers {
             *l = Abl4LayerPtrs::default();
         }
     }
 
+    pub fn clear_abl4(&mut self, _rt: &CudaRuntime) {
+        self.clear_abl4_self();
+    }
+
     pub fn load_abl4(
         &mut self,
-        rt: &CudaRuntime,
+        _rt: &CudaRuntime,
         abl: &Abl4File,
         scale: f32,
     ) -> Result<(), ModelError> {
@@ -541,29 +939,23 @@ impl DenseGqaModel {
             });
         }
         if entries.is_empty() {
-            self.clear_abl4(rt);
+            self.clear_abl4_self();
             return Ok(());
         }
         let total = align_up(cursor, TENSOR_ALIGN);
-        let slab = rt.alloc_bytes(total)?;
-        let res = (|| -> Result<(), ModelError> {
-            for e in &entries {
-                rt.copy_htod_sync(slab + e.u_off as u64, &e.u_cols)?;
-                if let Some(off) = e.attn_s_off {
-                    rt.copy_htod_sync(slab + off as u64, &e.attn_scales)?;
-                }
-                if let Some(off) = e.mlp_s_off {
-                    rt.copy_htod_sync(slab + off as u64, &e.mlp_scales)?;
-                }
+        let slab_buf = GpuBuffer::alloc(&self.rt, total)?;
+        let slab = slab_buf.dev_ptr();
+        for e in &entries {
+            slab_buf.copy_from_slice_sync(e.u_off, &e.u_cols)?;
+            if let Some(off) = e.attn_s_off {
+                slab_buf.copy_from_slice_sync(off, &e.attn_scales)?;
             }
-            Ok(())
-        })();
-        if let Err(e) = res {
-            let _ = rt.free_bytes(slab);
-            return Err(e);
+            if let Some(off) = e.mlp_s_off {
+                slab_buf.copy_from_slice_sync(off, &e.mlp_scales)?;
+            }
         }
-        self.clear_abl4(rt);
-        self.abl4_slab = slab;
+        self.clear_abl4_self();
+        self.abl4_buf = slab_buf;
         for e in entries {
             let lp = &mut self.abl4_layers[e.layer];
             if let Some(off) = e.attn_s_off {
@@ -580,20 +972,18 @@ impl DenseGqaModel {
         Ok(())
     }
 
-    pub fn free_weights(&mut self, rt: &CudaRuntime) {
-        self.clear_abl4(rt);
-        if self.weights_slab != 0 {
-            let _ = rt.free_bytes(self.weights_slab);
-            self.weights_slab = 0;
-        }
+    pub fn free_weights(&mut self, _rt: &CudaRuntime) {
+        self.clear_abl4_self();
+        self.weights_buf = GpuBuffer::empty(&self.rt);
+        self.backend = None;
     }
 
     #[allow(clippy::too_many_arguments)]
     fn linear_proj(
         &self,
         rt: &CudaRuntime,
-        kernels: &KernelLibrary<'_>,
-        gemm: &NvrtcGemmBackend<'_>,
+        kernels: &KernelLibrary,
+        gemm: &NvrtcGemmBackend,
         x: CuDevicePtr,
         w: CuDevicePtr,
         y: CuDevicePtr,
@@ -635,11 +1025,11 @@ impl DenseGqaModel {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_tokens(
+    fn enqueue_forward_chunks(
         &self,
         rt: &CudaRuntime,
-        kernels: &KernelLibrary<'_>,
-        gemm: &NvrtcGemmBackend<'_>,
+        kernels: &KernelLibrary,
+        gemm: &NvrtcGemmBackend,
         scratch: &DenseGqaScratch,
         tokens: &[u32],
         past_len: usize,
@@ -649,7 +1039,7 @@ impl DenseGqaModel {
         kv_page_tokens: usize,
         kv_dtype: DType,
         tap: &mut EagerDebugTap,
-    ) -> Result<ForwardOutput, ModelError> {
+    ) -> Result<(), ModelError> {
         if tokens.is_empty() {
             return Err(ModelError::InvalidConfig(
                 "forward_tokens requires at least 1 token".to_string(),
@@ -682,7 +1072,7 @@ impl DenseGqaModel {
             let dst_off = l * scratch.max_pages_per_layer;
             flat_bt[dst_off..dst_off + needed_pages].copy_from_slice(&bt[..needed_pages]);
         }
-        rt.copy_htod_async(scratch.block_tables, &flat_bt, rt.compute_stream)?;
+        rt.copy_htod_slice_async(scratch.block_tables, &flat_bt, rt.compute_stream)?;
 
         let eb = elem_bytes(self.compute_dtype)?;
         let h = self.config.hidden_size;
@@ -705,7 +1095,7 @@ impl DenseGqaModel {
             let chunk_len = (total_tokens - offset).min(scratch.max_tokens);
             let is_last_chunk = offset + chunk_len == total_tokens;
             let chunk = &tokens[offset..offset + chunk_len];
-            rt.copy_htod_async(scratch.token_ids, chunk, rt.compute_stream)?;
+            rt.copy_htod_slice_async(scratch.token_ids, chunk, rt.compute_stream)?;
 
             kernels.embed_lookup(
                 rt.compute_stream,
@@ -1084,6 +1474,39 @@ impl DenseGqaModel {
             cur_past += chunk_len;
             offset += chunk_len;
         }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_tokens(
+        &self,
+        rt: &CudaRuntime,
+        kernels: &KernelLibrary,
+        gemm: &NvrtcGemmBackend,
+        scratch: &DenseGqaScratch,
+        tokens: &[u32],
+        past_len: usize,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        layer_block_tables: &[Vec<u32>],
+        kv_page_tokens: usize,
+        kv_dtype: DType,
+        tap: &mut EagerDebugTap,
+    ) -> Result<ForwardOutput, ModelError> {
+        self.enqueue_forward_chunks(
+            rt,
+            kernels,
+            gemm,
+            scratch,
+            tokens,
+            past_len,
+            k_cache,
+            v_cache,
+            layer_block_tables,
+            kv_page_tokens,
+            kv_dtype,
+            tap,
+        )?;
 
         let mut logits = vec![0.0f32; self.config.vocab_size];
         rt.copy_dtoh_sync(&mut logits, scratch.logits_f32)?;
@@ -1107,6 +1530,125 @@ impl DenseGqaModel {
             layers: layers_out,
         })
     }
+
+    fn step_tokens_internal(
+        &mut self,
+        seq_slot: usize,
+        tokens: &[u32],
+        want_logits: bool,
+    ) -> Result<ForwardStepOutput, ModelError> {
+        if tokens.is_empty() {
+            return Err(ModelError::InvalidConfig(
+                "step_tokens_internal requires non-empty tokens".into(),
+            ));
+        }
+        self.rt.bind_current_thread()?;
+        self.ensure_backend_ready()?;
+
+        let num_layers = self.config.num_layers;
+        let kv_dtype = self.config.kv_dtype;
+        let vocab_size = self.config.vocab_size;
+        let rt = Arc::clone(&self.rt);
+        let kernels = Arc::clone(self.kernels.as_ref().expect("ensured above"));
+        let gemm = Arc::clone(self.gemm.as_ref().expect("ensured above"));
+
+        let (past_len, k_cache, v_cache, kv_page_tokens, block_tables, logits_dev_ptr) = {
+            let state = self.backend.as_mut().expect("ensured above");
+            if seq_slot >= state.seq_slots.len() {
+                return Err(ModelError::InvalidConfig(format!(
+                    "seq_slot {seq_slot} out of bounds {}",
+                    state.seq_slots.len()
+                )));
+            }
+            let past_len = state.seq_slots[seq_slot].seq_len;
+            let new_len = past_len.checked_add(tokens.len()).ok_or_else(|| {
+                ModelError::InvalidConfig("sequence token length overflow".into())
+            })?;
+            if new_len > self.config.max_context_len {
+                return Err(ModelError::InvalidConfig(format!(
+                    "sequence length {new_len} exceeds max_context_len {}",
+                    self.config.max_context_len
+                )));
+            }
+            let page_tokens = state.kv_page_tokens;
+            let needed_pages = new_len.div_ceil(page_tokens);
+
+            if past_len > 0 && !past_len.is_multiple_of(page_tokens) {
+                let tail_page_idx = past_len / page_tokens;
+                for l in 0..num_layers {
+                    let cur_h = state.seq_slots[seq_slot].layer_pages[l][tail_page_idx];
+                    if state.kv_allocator.page_refcount(cur_h) > 1 {
+                        let fresh = state.alloc_kv_page()?;
+                        state.copy_kv_page_dtod(&rt, cur_h, fresh)?;
+                        state.kv_allocator.free_page(cur_h)?;
+                        state.seq_slots[seq_slot].layer_pages[l][tail_page_idx] = fresh;
+                    }
+                }
+            }
+
+            for l in 0..num_layers {
+                while state.seq_slots[seq_slot].layer_pages[l].len() < needed_pages {
+                    let h = state.alloc_kv_page()?;
+                    state.seq_slots[seq_slot].layer_pages[l].push(h);
+                }
+            }
+
+            let mut tables = Vec::with_capacity(num_layers);
+            for l in 0..num_layers {
+                tables.push(
+                    state
+                        .kv_allocator
+                        .block_table_from_handles(&state.seq_slots[seq_slot].layer_pages[l])?,
+                );
+            }
+            (
+                past_len,
+                state.k_cache_base,
+                state.v_cache_base,
+                page_tokens,
+                tables,
+                state.scratch.logits_f32,
+            )
+        };
+
+        let mut tap = EagerDebugTap::disabled();
+        {
+            let state = self.backend.as_ref().expect("ensured above");
+            self.enqueue_forward_chunks(
+                &rt,
+                &kernels,
+                &gemm,
+                &state.scratch,
+                tokens,
+                past_len,
+                k_cache,
+                v_cache,
+                &block_tables,
+                kv_page_tokens,
+                kv_dtype,
+                &mut tap,
+            )?;
+        }
+
+        let state = self.backend.as_mut().expect("ensured above");
+        let (argmax_token, p_max, logits_f32) = state.readback.read_argmax_and_pmax_from_logits(
+            logits_dev_ptr,
+            vocab_size,
+            &[],
+            want_logits,
+            rt.compute_stream,
+        )?;
+        state.seq_slots[seq_slot].seq_len = past_len + tokens.len();
+
+        let _ = compute_argmax_and_pmax;
+        Ok(ForwardStepOutput {
+            logits_f32,
+            argmax_token,
+            p_max,
+            expert_hits: 0,
+            expert_misses: 0,
+        })
+    }
 }
 
 impl Model for DenseGqaModel {
@@ -1119,11 +1661,277 @@ impl Model for DenseGqaModel {
     }
 
     fn estimated_kv_bytes_per_token(&self) -> usize {
-        let kv_elem = match self.config.kv_dtype {
-            DType::Fp8E4m3 => 1,
-            DType::F32 => 4,
-            _ => 2,
-        };
+        let (kv_elem, _) = kv_elem_bytes_and_bits(self.config.kv_dtype);
         self.config.num_layers * 2 * self.config.kv_dim() * kv_elem
+    }
+}
+
+impl VramShrinkable for DenseGqaModel {
+    fn shrink_vram_bytes(&mut self, target_bytes: usize) -> Result<usize, ModelError> {
+        if target_bytes == 0 {
+            return Ok(0);
+        }
+        let Some(ref mut state) = self.backend else {
+            return Ok(0);
+        };
+        self.rt.bind_current_thread()?;
+        self.rt.blocking_sync_compute()?;
+        let _ = state
+            .kv_allocator
+            .reclaim_empty_superblocks(&mut state.kv_arena);
+        let slab_bytes = state.vmm.slab_bytes();
+        let sbs_per_slab = (slab_bytes / SUPERBLOCK_BYTES).max(1);
+        let mut released = 0usize;
+        for k_slab in 0..state.half_slabs.saturating_sub(1) {
+            if released >= target_bytes {
+                break;
+            }
+            let slab_hi_sb = (k_slab + 1) * sbs_per_slab;
+            if slab_hi_sb <= state.kv_arena.kv_lo {
+                let v_slab = state.half_slabs + k_slab;
+                if state.vmm.is_slab_mapped(k_slab) {
+                    state.vmm.unmap_slab(k_slab)?;
+                    released += slab_bytes;
+                }
+                if state.vmm.is_slab_mapped(v_slab) {
+                    state.vmm.unmap_slab(v_slab)?;
+                    released += slab_bytes;
+                }
+            }
+        }
+        Ok(released)
+    }
+
+    fn regrow_vram_bytes(&mut self, target_bytes: usize) -> Result<usize, ModelError> {
+        if target_bytes == 0 {
+            return Ok(0);
+        }
+        let Some(ref mut state) = self.backend else {
+            return Ok(0);
+        };
+        self.rt.bind_current_thread()?;
+        let slab_bytes = state.vmm.slab_bytes();
+        let mut added = 0usize;
+        for k_slab in (0..state.half_slabs).rev() {
+            if added >= target_bytes {
+                break;
+            }
+            let v_slab = state.half_slabs + k_slab;
+            if !state.vmm.is_slab_mapped(k_slab) {
+                state.vmm.map_slab(k_slab)?;
+                added += slab_bytes;
+            }
+            if !state.vmm.is_slab_mapped(v_slab) {
+                state.vmm.map_slab(v_slab)?;
+                added += slab_bytes;
+            }
+        }
+        Ok(added)
+    }
+
+    fn vram_min_resident_bytes(&self) -> usize {
+        let base = self.weights_buf.len() + self.abl4_buf.len();
+        if let Some(ref state) = self.backend {
+            base + state.scratch.byte_len() + 2 * state.vmm.slab_bytes()
+        } else {
+            base
+        }
+    }
+
+    fn vram_elastic_bytes(&self) -> usize {
+        let Some(ref state) = self.backend else {
+            return 0;
+        };
+        let slab_bytes = state.vmm.slab_bytes();
+        let sbs_per_slab = (slab_bytes / SUPERBLOCK_BYTES).max(1);
+        let mut elastic = 0usize;
+        for k_slab in 0..state.half_slabs.saturating_sub(1) {
+            if (k_slab + 1) * sbs_per_slab <= state.kv_arena.kv_lo {
+                if state.vmm.is_slab_mapped(k_slab) {
+                    elastic += slab_bytes;
+                }
+                if state.vmm.is_slab_mapped(state.half_slabs + k_slab) {
+                    elastic += slab_bytes;
+                }
+            }
+        }
+        elastic
+    }
+}
+
+impl ModelBackend for DenseGqaModel {
+    fn topology(&self) -> &ModelTopology {
+        &self.topology
+    }
+
+    fn seq_len(&self, seq_slot: usize) -> usize {
+        self.backend
+            .as_ref()
+            .and_then(|s| s.seq_slots.get(seq_slot))
+            .map_or(0, |slot| slot.seq_len)
+    }
+
+    fn reset_seq(&mut self, seq_slot: usize) -> Result<(), ModelError> {
+        let Some(ref mut state) = self.backend else {
+            return Ok(());
+        };
+        let num_slots = state.seq_slots.len();
+        let slot = state.seq_slots.get_mut(seq_slot).ok_or_else(|| {
+            ModelError::InvalidConfig(format!("seq_slot {seq_slot} out of bounds {num_slots}"))
+        })?;
+        for pages in &mut slot.layer_pages {
+            for h in pages.drain(..) {
+                state.kv_allocator.free_page(h)?;
+            }
+        }
+        slot.seq_len = 0;
+        let _ = state
+            .kv_allocator
+            .reclaim_empty_superblocks(&mut state.kv_arena);
+        Ok(())
+    }
+
+    fn rewind_seq(&mut self, seq_slot: usize, target_len: usize) -> Result<bool, ModelError> {
+        let Some(ref mut state) = self.backend else {
+            return Ok(target_len == 0);
+        };
+        if seq_slot >= state.seq_slots.len() {
+            return Err(ModelError::InvalidConfig(format!(
+                "seq_slot {seq_slot} out of bounds {}",
+                state.seq_slots.len()
+            )));
+        }
+        let cur_len = state.seq_slots[seq_slot].seq_len;
+        if target_len > cur_len {
+            return Ok(false);
+        }
+        if target_len == cur_len {
+            return Ok(true);
+        }
+        let keep_pages = target_len.div_ceil(state.kv_page_tokens);
+        for pages in &mut state.seq_slots[seq_slot].layer_pages {
+            while pages.len() > keep_pages {
+                if let Some(h) = pages.pop() {
+                    state.kv_allocator.free_page(h)?;
+                }
+            }
+        }
+        state.seq_slots[seq_slot].seq_len = target_len;
+        let _ = state
+            .kv_allocator
+            .reclaim_empty_superblocks(&mut state.kv_arena);
+        Ok(true)
+    }
+
+    fn clone_seq_prefix(
+        &mut self,
+        src_slot: usize,
+        dst_slot: usize,
+        prefix_len: usize,
+    ) -> Result<bool, ModelError> {
+        self.ensure_backend_ready()?;
+        if src_slot == dst_slot {
+            return self.rewind_seq(src_slot, prefix_len);
+        }
+        let rt = Arc::clone(&self.rt);
+        rt.bind_current_thread()?;
+        let state = self.backend.as_mut().expect("ensured above");
+        if src_slot >= state.seq_slots.len() || dst_slot >= state.seq_slots.len() {
+            return Err(ModelError::InvalidConfig(format!(
+                "clone_seq_prefix slot ({src_slot}, {dst_slot}) out of bounds {}",
+                state.seq_slots.len()
+            )));
+        }
+        if prefix_len > state.seq_slots[src_slot].seq_len {
+            return Ok(false);
+        }
+
+        for pages in &mut state.seq_slots[dst_slot].layer_pages {
+            for h in pages.drain(..) {
+                state.kv_allocator.free_page(h)?;
+            }
+        }
+        state.seq_slots[dst_slot].seq_len = 0;
+
+        if prefix_len == 0 {
+            let _ = state
+                .kv_allocator
+                .reclaim_empty_superblocks(&mut state.kv_arena);
+            return Ok(true);
+        }
+
+        let page_tokens = state.kv_page_tokens;
+        let full_pages = prefix_len / page_tokens;
+        let has_partial = !prefix_len.is_multiple_of(page_tokens);
+        let num_layers = self.config.num_layers;
+
+        for l in 0..num_layers {
+            for p_idx in 0..full_pages {
+                let h = state.seq_slots[src_slot].layer_pages[l][p_idx];
+                state.kv_allocator.retain_page(h)?;
+                state.seq_slots[dst_slot].layer_pages[l].push(h);
+            }
+            if has_partial {
+                let src_h = state.seq_slots[src_slot].layer_pages[l][full_pages];
+                let dst_h = state.alloc_kv_page()?;
+                state.copy_kv_page_dtod(&rt, src_h, dst_h)?;
+                state.seq_slots[dst_slot].layer_pages[l].push(dst_h);
+            }
+        }
+        state.seq_slots[dst_slot].seq_len = prefix_len;
+        Ok(true)
+    }
+
+    fn prefill_chunk(
+        &mut self,
+        seq_slot: usize,
+        tokens: &[u32],
+        media: &[EncodedMediaSpan],
+    ) -> Result<ForwardStepOutput, ModelError> {
+        if !media.is_empty() {
+            return Err(ModelError::UnsupportedArch(
+                "DenseGqaModel does not support multimodal vision spans".into(),
+            ));
+        }
+        self.step_tokens_internal(seq_slot, tokens, true)
+    }
+
+    fn decode_one(
+        &mut self,
+        seq_slot: usize,
+        token: u32,
+        want_logits: bool,
+    ) -> Result<ForwardStepOutput, ModelError> {
+        self.step_tokens_internal(seq_slot, std::slice::from_ref(&token), want_logits)
+    }
+
+    fn bind_current_thread(&self) -> Result<(), ModelError> {
+        self.rt.bind_current_thread()?;
+        Ok(())
+    }
+
+    fn sync_streams(&self) -> Result<(), ModelError> {
+        self.rt.blocking_sync_compute()?;
+        self.rt.blocking_sync_copy()?;
+        Ok(())
+    }
+
+    fn vram_used_bytes(&self) -> usize {
+        let base = self.weights_buf.len() + self.abl4_buf.len();
+        if let Some(ref state) = self.backend {
+            base + state.scratch.byte_len() + state.vmm.mapped_bytes()
+        } else {
+            base
+        }
+    }
+
+    fn host_ram_used_bytes(&self) -> usize {
+        self.backend
+            .as_ref()
+            .map_or(0, |state| state.readback.host_bytes())
+    }
+
+    fn as_vram_shrinkable(&mut self) -> Option<&mut dyn VramShrinkable> {
+        Some(self)
     }
 }

@@ -1,23 +1,19 @@
 use crate::ModelError;
-use crate::common::check_cu;
-use crate::muse_glimmer::{
-    CU_FUNC_ATTR_LOCAL_BYTES, CU_FUNC_ATTR_NUM_REGS, CU_FUNC_ATTR_SHARED_BYTES, load_glimmer_fn,
-};
+use crate::muse_glimmer::load_glimmer_fn;
+use crate::muse_glimmer::loader::FarKvPinnedChunk;
 use caldera_cuda::{
-    CU_TENSOR_MAP_DATA_TYPE_UINT8, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
-    CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_SWIZZLE_128B,
-    CuDevicePtr, CuFunction, CuModule, CuStream, CuTensorMap, CudaError, CudaRuntime,
-    FarKvHostSpan, HYBRID_ATTN_PASS_FINALIZE, HYBRID_ATTN_PASS_INIT, HybridKvFormat,
-    PdlLaunchConfig,
+    CU_TENSOR_MAP_DATA_TYPE_UINT8, CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_SWIZZLE_128B,
+    CuDevicePtr, CuStream, CudaError, CudaRuntime, GpuBuffer, HYBRID_ATTN_PASS_FINALIZE,
+    HYBRID_ATTN_PASS_INIT, HybridKvFormat, KernelArg, OwnedCuEvent, OwnedCuModule, OwnedKernelFn,
 };
 use caldera_hal::DType;
 use std::collections::HashMap;
-use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub const GLIMMER_WGEMM_SMEM_BYTES: u32 = 4 * 18_432 + 1024;
 pub const GLIMMER_TREE_MAX_NODES: usize = 32;
 pub const GLIMMER_TREE_MAX_SPLITS: u32 = 128;
+const GLIMMER_TMA_CACHE_CAP: usize = 8192;
 
 pub const GLIMMER_WGEMM_TREE_SRC: &str = r#"
 #if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
@@ -174,38 +170,41 @@ __device__ __forceinline__ void gl_bulk_copy(
         : "memory");
 }
 
-struct __align__(64) GlWgemmTmaArgs {
-    GlTmaDesc wmap[3];
-    u64 sp[3];
-    u64 y[3];
-    u64 residual[3];
-    u64 scale_ptr[3];
-    u64 act;
-    u64 act_out;
-    u64 partial;
-    u64 tickets;
-    u32 rows[3];
-    u32 ld_y[3];
-    u32 row_off[3];
-    u32 tile0[4];
-    float scale_val[3];
-    u32 n_mat;
-    u32 k_cols;
-    u32 part_rows;
-    u32 m_cols;
-    u32 tiles;
-    u32 ks;
-    u32 cps;
-    u32 nchunks;
-    u32 epi_mode;
-    u32 res_bf16;
-    u32 out_bf16;
-    u32 pdl;
-    u32 _pad[4];
-};
-
 template <int NM, int ST, int NT, int MW>
-__device__ __forceinline__ void gl_wgemm_nvfp4_tma_impl(const GlWgemmTmaArgs& p) {
+__device__ __forceinline__ void gl_wgemm_nvfp4_tma_impl(
+    const GlTmaDesc* wmap0,
+    const GlTmaDesc* wmap1,
+    const GlTmaDesc* wmap2,
+    u64 sp0_arg,
+    u64 sp1_arg,
+    u64 sp2_arg,
+    u64 y0_arg,
+    u64 y1_arg,
+    u64 y2_arg,
+    u64 res0_arg,
+    u64 res1_arg,
+    u64 res2_arg,
+    u64 scale_ptr0,
+    u64 scale_ptr1,
+    u64 scale_ptr2,
+    u64 act,
+    u64 act_out,
+    u64 partial,
+    u64 tickets,
+    u32 rows0,
+    u32 rows1,
+    u32 rows2,
+    u32 ld_y0,
+    u32 ld_y1,
+    u32 ld_y2,
+    float scale_val0,
+    float scale_val1,
+    float scale_val2,
+    u32 k_cols,
+    u32 m_cols,
+    u32 ks_cps,
+    u32 flags
+) {
     constexpr int RS = 128;
     constexpr int CH = 256;
     constexpr int CB = 128;
@@ -221,25 +220,48 @@ __device__ __forceinline__ void gl_wgemm_nvfp4_tma_impl(const GlWgemmTmaArgs& p)
     extern __shared__ __align__(16) u8 smem_wgemm_raw[];
     u8* const smem = smem_wgemm_raw + ((1024u - (gl_smem_u32(smem_wgemm_raw) & 1023u)) & 1023u);
 
+    const u32 n_mat = flags & 3u;
+    const u32 epi_mode = (flags >> 2) & 7u;
+    const u32 res_bf16 = (flags >> 5) & 1u;
+    const u32 out_bf16 = (flags >> 6) & 1u;
+    const u32 pdl = (flags >> 7) & 1u;
+    const u32 ks_u = ks_cps & 0xffffu;
+    const u32 cps = ks_cps >> 16;
+    const u32 nchunks = k_cols >> 8;
+    const u32 t0_1 = rows0 >> 7;
+    const u32 t0_2 = (rows0 + rows1) >> 7;
+    const u32 total_rows_sum = rows0 + (n_mat > 1u ? rows1 : 0u) + (n_mat > 2u ? rows2 : 0u);
+    const u32 tiles = kPair ? (rows0 >> 7) : (total_rows_sum >> 7);
+    const u32 part_rows = kPair ? (rows0 << 1) : total_rows_sum;
+
     const i32 warp = (i32)(threadIdx.x >> 5);
     const i32 lane = (i32)(threadIdx.x & 31u);
     const i32 g = lane >> 2;
     const i32 c = lane & 3;
-    const i32 ks = (i32)p.ks;
-    const i32 items = (i32)(p.tiles * p.ks);
+    const i32 ks = (i32)ks_u;
+    const i32 items = (i32)(tiles * ks_u);
     const i32 G = (i32)gridDim.x;
 
     auto matrix_of = [&](i32 tile) -> i32 {
         i32 mi = 0;
         if constexpr (!kPair) {
-            if (p.n_mat > 1u && (u32)tile >= p.tile0[1]) mi = 1;
-            if (p.n_mat > 2u && (u32)tile >= p.tile0[2]) mi = 2;
+            if (n_mat > 1u && (u32)tile >= t0_1) mi = 1;
+            if (n_mat > 2u && (u32)tile >= t0_2) mi = 2;
         }
         return mi;
     };
+    auto tile0_of = [&](i32 mi) -> i32 {
+        return (mi == 0) ? 0 : ((mi == 1) ? (i32)t0_1 : (i32)t0_2);
+    };
+    auto row_off_of = [&](i32 mi) -> u32 {
+        return (mi == 0) ? 0u : ((mi == 1) ? rows0 : (rows0 + rows1));
+    };
+    auto rows_of = [&](i32 mi) -> u32 {
+        return (mi == 0) ? rows0 : ((mi == 1) ? rows1 : rows2);
+    };
     auto chunks_of = [&](i32 item) -> i32 {
-        i32 rem = (i32)p.nchunks - (item % ks) * (i32)p.cps;
-        return rem < (i32)p.cps ? rem : (i32)p.cps;
+        i32 rem = (i32)nchunks - (item % ks) * (i32)cps;
+        return rem < (i32)cps ? rem : (i32)cps;
     };
 
     i32 s_mat = 0;
@@ -249,8 +271,8 @@ __device__ __forceinline__ void gl_wgemm_nvfp4_tma_impl(const GlWgemmTmaArgs& p)
         i32 tile = item / ks;
         i32 mi = matrix_of(tile);
         s_mat = mi;
-        s_row = (tile - (i32)p.tile0[mi]) * RS;
-        s_k0 = (item % ks) * (i32)p.cps;
+        s_row = (tile - tile0_of(mi)) * RS;
+        s_k0 = (item % ks) * (i32)cps;
     };
 
     auto issue = [&](i32 i, i32 stage) {
@@ -261,14 +283,14 @@ __device__ __forceinline__ void gl_wgemm_nvfp4_tma_impl(const GlWgemmTmaArgs& p)
             i32 mat = kPair ? (stage & 1) : s_mat;
             i32 kc = s_k0 + i;
             if (mat == 0) {
-                gl_tma_2d(st, &p.wmap[0], kc * CB, s_row, &full[stage]);
+                gl_tma_2d(st, wmap0, kc * CB, s_row, &full[stage]);
             } else if (mat == 1) {
-                gl_tma_2d(st, &p.wmap[1], kc * CB, s_row, &full[stage]);
+                gl_tma_2d(st, wmap1, kc * CB, s_row, &full[stage]);
             } else {
-                gl_tma_2d(st, &p.wmap[2], kc * CB, s_row, &full[stage]);
+                gl_tma_2d(st, wmap2, kc * CB, s_row, &full[stage]);
             }
-            const u8* sp_ptr = (const u8*)p.sp[mat];
-            u64 sp_off = (((u64)(s_row >> 7) * (u64)(p.k_cols >> 6) + (u64)(kc * KB)) << 9);
+            const u8* sp_ptr = (const u8*)((mat == 0) ? sp0_arg : ((mat == 1) ? sp1_arg : sp2_arg));
+            u64 sp_off = (((u64)(s_row >> 7) * (u64)(k_cols >> 6) + (u64)(kc * KB)) << 9);
             gl_bulk_copy(st + RS * CB, sp_ptr + sp_off, (u32)(KB * 512), &full[stage]);
         }
     };
@@ -309,18 +331,18 @@ __device__ __forceinline__ void gl_wgemm_nvfp4_tma_impl(const GlWgemmTmaArgs& p)
     for (int i = 0; i < kStages - 1; ++i) {
         issue_next();
     }
-    gl_pdl_wait_u32(p.pdl);
-    gl_pdl_launch_u32(p.pdl);
+    gl_pdl_wait_u32(pdl);
+    gl_pdl_launch_u32(pdl);
 
-    const u16* act_base = (const u16*)p.act;
-    const i32 T = (i32)p.m_cols;
+    const u16* act_base = (const u16*)act;
+    const i32 T = (i32)m_cols;
     bool live[NT];
     const u16* xcol[NT];
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
         i32 col = t * 8 + g;
         live[t] = (col < T);
-        xcol[t] = act_base + (u64)col * (u64)p.k_cols + (u64)(16 * c);
+        xcol[t] = act_base + (u64)col * (u64)k_cols + (u64)(16 * c);
     }
 
     auto tile_row = [&](int mt) -> i32 {
@@ -332,9 +354,9 @@ __device__ __forceinline__ void gl_wgemm_nvfp4_tma_impl(const GlWgemmTmaArgs& p)
         const i32 tile = item / ks;
         const i32 slice = item % ks;
         const i32 mi = matrix_of(tile);
-        const i32 row0 = (tile - (i32)p.tile0[mi]) * RS;
+        const i32 row0 = (tile - tile0_of(mi)) * RS;
         const i32 n = chunks_of(item);
-        const u64 k0 = (u64)slice * (u64)p.cps * (u64)CH;
+        const u64 k0 = (u64)slice * (u64)cps * (u64)CH;
 
         float acc[MW][NT][4];
 #pragma unroll
@@ -465,16 +487,17 @@ __device__ __forceinline__ void gl_wgemm_nvfp4_tma_impl(const GlWgemmTmaArgs& p)
             __syncthreads();
         }
 
-        const u32 rows_m = p.rows[mi];
+        const u32 rows_m = rows_of(mi);
+        const u32 row_off_m = row_off_of(mi);
         bool final_block = true;
         if (ks > 1) {
             constexpr u64 width = (u64)(NT * 8);
-            const u64 slice_stride = (u64)p.part_rows * width;
-            float* const gpart = (float*)p.partial;
-            u32* const gtick = (u32*)p.tickets;
+            const u64 slice_stride = (u64)part_rows * width;
+            float* const gpart = (float*)partial;
+            u32* const gtick = (u32*)tickets;
 
             auto frag_idx = [&](int mt, int t, int j) -> u64 {
-                u64 r_base = (u64)p.row_off[mi] + (u64)(row0 + tile_row(mt) - g)
+                u64 r_base = (u64)row_off_m + (u64)(row0 + tile_row(mt) - g)
                     + ((kPair && mt >= kTiles) ? (u64)rows_m : 0ull);
                 return r_base * width + (u64)((t * 4 + j) * 32 + lane);
             };
@@ -537,13 +560,13 @@ __device__ __forceinline__ void gl_wgemm_nvfp4_tma_impl(const GlWgemmTmaArgs& p)
         if (!final_block) continue;
 
         if constexpr (kPair) {
-            const float* sp0 = (const float*)p.scale_ptr[0];
-            const float* sp1 = (const float*)p.scale_ptr[1];
-            const float sg = p.scale_val[0] * (sp0 ? *sp0 : 1.0f);
-            const float su = p.scale_val[1] * (sp1 ? *sp1 : 1.0f);
-            void* y_dst = (void*)p.y[0];
-            u16* act_dst = (u16*)p.act_out;
-            const u64 ld = (u64)p.ld_y[0];
+            const float* sp0_s = (const float*)scale_ptr0;
+            const float* sp1_s = (const float*)scale_ptr1;
+            const float sg = scale_val0 * (sp0_s ? *sp0_s : 1.0f);
+            const float su = scale_val1 * (sp1_s ? *sp1_s : 1.0f);
+            void* y_dst = (void*)y0_arg;
+            u16* act_dst = (u16*)act_out;
+            const u64 ld = (u64)ld_y0;
 #pragma unroll
             for (int mt = 0; mt < kTiles; ++mt) {
 #pragma unroll
@@ -558,7 +581,7 @@ __device__ __forceinline__ void gl_wgemm_nvfp4_tma_impl(const GlWgemmTmaArgs& p)
                         const float hv = __fmul_rn(gv / (1.0f + expf(-gv)), uv);
                         const u64 out_idx = (u64)col * ld + (u64)r;
                         if (y_dst) {
-                            if (p.out_bf16) {
+                            if (out_bf16) {
                                 ((u16*)y_dst)[out_idx] = f32_to_bf16(hv);
                             } else {
                                 ((float*)y_dst)[out_idx] = hv;
@@ -571,11 +594,12 @@ __device__ __forceinline__ void gl_wgemm_nvfp4_tma_impl(const GlWgemmTmaArgs& p)
                 }
             }
         } else {
-            const float* spm = (const float*)p.scale_ptr[mi];
-            const float sc = p.scale_val[mi] * (spm ? *spm : 1.0f);
-            void* y_dst = (void*)p.y[mi];
-            const void* res_ptr = (const void*)p.residual[mi];
-            const u64 ld = (u64)p.ld_y[mi];
+            const float* spm = (const float*)((mi == 0) ? scale_ptr0 : ((mi == 1) ? scale_ptr1 : scale_ptr2));
+            const float svm = (mi == 0) ? scale_val0 : ((mi == 1) ? scale_val1 : scale_val2);
+            const float sc = svm * (spm ? *spm : 1.0f);
+            void* y_dst = (void*)((mi == 0) ? y0_arg : ((mi == 1) ? y1_arg : y2_arg));
+            const void* res_ptr = (const void*)((mi == 0) ? res0_arg : ((mi == 1) ? res1_arg : res2_arg));
+            const u64 ld = (u64)((mi == 0) ? ld_y0 : ((mi == 1) ? ld_y1 : ld_y2));
 #pragma unroll
             for (int mt = 0; mt < MW; ++mt) {
 #pragma unroll
@@ -587,13 +611,13 @@ __device__ __forceinline__ void gl_wgemm_nvfp4_tma_impl(const GlWgemmTmaArgs& p)
                         if (col >= T || r >= rows_m) continue;
                         float v = __fmul_rn(acc[mt][t][j], sc);
                         const u64 out_idx = (u64)col * ld + (u64)r;
-                        if (p.epi_mode == 1u && res_ptr) {
-                            float rv = p.res_bf16
+                        if (epi_mode == 1u && res_ptr) {
+                            float rv = res_bf16
                                 ? bf16_to_f32(((const u16*)res_ptr)[out_idx])
                                 : ((const float*)res_ptr)[out_idx];
                             v = __fadd_rn(rv, v);
                         }
-                        if (p.out_bf16) {
+                        if (out_bf16) {
                             ((u16*)y_dst)[out_idx] = f32_to_bf16(v);
                         } else {
                             ((float*)y_dst)[out_idx] = v;
@@ -605,52 +629,54 @@ __device__ __forceinline__ void gl_wgemm_nvfp4_tma_impl(const GlWgemmTmaArgs& p)
     }
 }
 
-extern "C" __global__ __launch_bounds__(128, 1) void gl_wgemm_nvfp4_nt1(
-    const __grid_constant__ GlWgemmTmaArgs p
-) {
-    gl_wgemm_nvfp4_tma_impl<1, 4, 1, 2>(p);
+#define GL_WGEMM_SIG \
+    const GlTmaDesc* wmap0, const GlTmaDesc* wmap1, const GlTmaDesc* wmap2, \
+    u64 sp0, u64 sp1, u64 sp2, \
+    u64 y0, u64 y1, u64 y2, \
+    u64 res0, u64 res1, u64 res2, \
+    u64 scale_ptr0, u64 scale_ptr1, u64 scale_ptr2, \
+    u64 act, u64 act_out, u64 partial, u64 tickets, \
+    u32 rows0, u32 rows1, u32 rows2, \
+    u32 ld_y0, u32 ld_y1, u32 ld_y2, \
+    float scale_val0, float scale_val1, float scale_val2, \
+    u32 k_cols, u32 m_cols, u32 ks_cps, u32 flags
+
+#define GL_WGEMM_PASS \
+    wmap0, wmap1, wmap2, sp0, sp1, sp2, y0, y1, y2, res0, res1, res2, \
+    scale_ptr0, scale_ptr1, scale_ptr2, act, act_out, partial, tickets, \
+    rows0, rows1, rows2, ld_y0, ld_y1, ld_y2, scale_val0, scale_val1, scale_val2, \
+    k_cols, m_cols, ks_cps, flags
+
+extern "C" __global__ __launch_bounds__(128, 1) void gl_wgemm_nvfp4_nt1(GL_WGEMM_SIG) {
+    gl_wgemm_nvfp4_tma_impl<1, 4, 1, 2>(GL_WGEMM_PASS);
 }
 
-extern "C" __global__ __launch_bounds__(128, 1) void gl_wgemm_nvfp4_nt2(
-    const __grid_constant__ GlWgemmTmaArgs p
-) {
-    gl_wgemm_nvfp4_tma_impl<1, 4, 2, 2>(p);
+extern "C" __global__ __launch_bounds__(128, 1) void gl_wgemm_nvfp4_nt2(GL_WGEMM_SIG) {
+    gl_wgemm_nvfp4_tma_impl<1, 4, 2, 2>(GL_WGEMM_PASS);
 }
 
-extern "C" __global__ __launch_bounds__(128, 1) void gl_wgemm_nvfp4_nt3(
-    const __grid_constant__ GlWgemmTmaArgs p
-) {
-    gl_wgemm_nvfp4_tma_impl<1, 4, 3, 2>(p);
+extern "C" __global__ __launch_bounds__(128, 1) void gl_wgemm_nvfp4_nt3(GL_WGEMM_SIG) {
+    gl_wgemm_nvfp4_tma_impl<1, 4, 3, 2>(GL_WGEMM_PASS);
 }
 
-extern "C" __global__ __launch_bounds__(128, 1) void gl_wgemm_nvfp4_nt4(
-    const __grid_constant__ GlWgemmTmaArgs p
-) {
-    gl_wgemm_nvfp4_tma_impl<1, 4, 4, 2>(p);
+extern "C" __global__ __launch_bounds__(128, 1) void gl_wgemm_nvfp4_nt4(GL_WGEMM_SIG) {
+    gl_wgemm_nvfp4_tma_impl<1, 4, 4, 2>(GL_WGEMM_PASS);
 }
 
-extern "C" __global__ __launch_bounds__(128, 1) void gl_wgemm_nvfp4_swiglu_nt1(
-    const __grid_constant__ GlWgemmTmaArgs p
-) {
-    gl_wgemm_nvfp4_tma_impl<2, 2, 1, 4>(p);
+extern "C" __global__ __launch_bounds__(128, 1) void gl_wgemm_nvfp4_swiglu_nt1(GL_WGEMM_SIG) {
+    gl_wgemm_nvfp4_tma_impl<2, 2, 1, 4>(GL_WGEMM_PASS);
 }
 
-extern "C" __global__ __launch_bounds__(128, 1) void gl_wgemm_nvfp4_swiglu_nt2(
-    const __grid_constant__ GlWgemmTmaArgs p
-) {
-    gl_wgemm_nvfp4_tma_impl<2, 2, 2, 4>(p);
+extern "C" __global__ __launch_bounds__(128, 1) void gl_wgemm_nvfp4_swiglu_nt2(GL_WGEMM_SIG) {
+    gl_wgemm_nvfp4_tma_impl<2, 2, 2, 4>(GL_WGEMM_PASS);
 }
 
-extern "C" __global__ __launch_bounds__(256, 1) void gl_wgemm_nvfp4_swiglu_nt3(
-    const __grid_constant__ GlWgemmTmaArgs p
-) {
-    gl_wgemm_nvfp4_tma_impl<2, 2, 3, 2>(p);
+extern "C" __global__ __launch_bounds__(256, 1) void gl_wgemm_nvfp4_swiglu_nt3(GL_WGEMM_SIG) {
+    gl_wgemm_nvfp4_tma_impl<2, 2, 3, 2>(GL_WGEMM_PASS);
 }
 
-extern "C" __global__ __launch_bounds__(256, 1) void gl_wgemm_nvfp4_swiglu_nt4(
-    const __grid_constant__ GlWgemmTmaArgs p
-) {
-    gl_wgemm_nvfp4_tma_impl<2, 2, 4, 2>(p);
+extern "C" __global__ __launch_bounds__(256, 1) void gl_wgemm_nvfp4_swiglu_nt4(GL_WGEMM_SIG) {
+    gl_wgemm_nvfp4_tma_impl<2, 2, 4, 2>(GL_WGEMM_PASS);
 }
 
 extern "C" __global__ __launch_bounds__(128) void gl_wgemm_nvfp4_fallback(
@@ -2672,39 +2698,9 @@ extern "C" __global__ __launch_bounds__(128) void gl_bf16_small_nt(
 }
 "#;
 
-#[repr(C, align(64))]
-#[derive(Clone, Copy)]
-pub(crate) struct GlWgemmTmaArgsHost {
-    pub wmap: [CuTensorMap; 3],
-    pub sp: [u64; 3],
-    pub y: [u64; 3],
-    pub residual: [u64; 3],
-    pub scale_ptr: [u64; 3],
-    pub act: u64,
-    pub act_out: u64,
-    pub partial: u64,
-    pub tickets: u64,
-    pub rows: [u32; 3],
-    pub ld_y: [u32; 3],
-    pub row_off: [u32; 3],
-    pub tile0: [u32; 4],
-    pub scale_val: [f32; 3],
-    pub n_mat: u32,
-    pub k_cols: u32,
-    pub part_rows: u32,
-    pub m_cols: u32,
-    pub tiles: u32,
-    pub ks: u32,
-    pub cps: u32,
-    pub nchunks: u32,
-    pub epi_mode: u32,
-    pub res_bf16: u32,
-    pub out_bf16: u32,
-    pub pdl: u32,
-    pub _pad: [u32; 4],
-}
+pub(crate) const GL_DRAFT_TREE_OUT_WORDS: usize = 1 + 32 * 5;
+pub(crate) const GL_DRAFT_TREE_OUT_BYTES: usize = GL_DRAFT_TREE_OUT_WORDS * 4;
 
-#[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct GlDraftTreeOutHost {
     pub n_nodes: u32,
@@ -2713,6 +2709,23 @@ pub(crate) struct GlDraftTreeOutHost {
     pub depth: [u32; 32],
     pub score: [f32; 32],
     pub edge_p: [f32; 32],
+}
+
+impl GlDraftTreeOutHost {
+    pub fn from_u32_words(words: &[u32]) -> Self {
+        let mut out = Self {
+            n_nodes: words.first().copied().unwrap_or(0),
+            ..Self::default()
+        };
+        for i in 0..32 {
+            out.tokens[i] = words.get(1 + i).copied().unwrap_or(0);
+            out.parent[i] = words.get(33 + i).copied().unwrap_or(u32::MAX) as i32;
+            out.depth[i] = words.get(65 + i).copied().unwrap_or(0);
+            out.score[i] = f32::from_bits(words.get(97 + i).copied().unwrap_or(0));
+            out.edge_p[i] = f32::from_bits(words.get(129 + i).copied().unwrap_or(0));
+        }
+        out
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2760,42 +2773,50 @@ pub(crate) struct GlimmerTreeAttnParams {
     pub enable_pdl: bool,
 }
 
+#[derive(Default)]
+struct TmaDescCache {
+    map: HashMap<(u64, u32, u32), CuDevicePtr>,
+    next_slot: usize,
+}
+
 pub(crate) struct GlimmerTreeFuncs {
-    pub wgemm_nt1: CuFunction,
-    pub wgemm_nt2: CuFunction,
-    pub wgemm_nt3: CuFunction,
-    pub wgemm_nt4: CuFunction,
-    pub wgemm_swiglu_nt1: CuFunction,
-    pub wgemm_swiglu_nt2: CuFunction,
-    pub wgemm_swiglu_nt3: CuFunction,
-    pub wgemm_swiglu_nt4: CuFunction,
-    pub wgemm_fallback: CuFunction,
-    pub abl4_proj_part: CuFunction,
-    pub abl4_apply_batched: CuFunction,
-    pub abl4_post_norm_add_next: CuFunction,
-    pub tree_kv_append: CuFunction,
-    pub tree_decode_nvfp4: CuFunction,
-    pub tree_decode_fp16: CuFunction,
-    pub tree_decode_general: CuFunction,
-    pub tree_decode_merge: CuFunction,
-    pub dflash_pairs_tree: CuFunction,
-    pub dflash_tree_32: CuFunction,
-    pub tree_compact_all: CuFunction,
-    pub bf16_small_nt: CuFunction,
-    pub tma_cache: Mutex<HashMap<(u64, u32, u32), CuTensorMap>>,
+    pub wgemm_nt1: OwnedKernelFn,
+    pub wgemm_nt2: OwnedKernelFn,
+    pub wgemm_nt3: OwnedKernelFn,
+    pub wgemm_nt4: OwnedKernelFn,
+    pub wgemm_swiglu_nt1: OwnedKernelFn,
+    pub wgemm_swiglu_nt2: OwnedKernelFn,
+    pub wgemm_swiglu_nt3: OwnedKernelFn,
+    pub wgemm_swiglu_nt4: OwnedKernelFn,
+    pub wgemm_fallback: OwnedKernelFn,
+    pub abl4_proj_part: OwnedKernelFn,
+    pub abl4_apply_batched: OwnedKernelFn,
+    pub abl4_post_norm_add_next: OwnedKernelFn,
+    pub tree_kv_append: OwnedKernelFn,
+    pub tree_decode_nvfp4: OwnedKernelFn,
+    pub tree_decode_fp16: OwnedKernelFn,
+    pub tree_decode_general: OwnedKernelFn,
+    pub tree_decode_merge: OwnedKernelFn,
+    pub dflash_pairs_tree: OwnedKernelFn,
+    pub dflash_tree_32: OwnedKernelFn,
+    pub tree_compact_all: OwnedKernelFn,
+    pub bf16_small_nt: OwnedKernelFn,
+    tma_desc_buf: GpuBuffer,
+    tma_cache: Mutex<TmaDescCache>,
 }
 
 impl GlimmerTreeFuncs {
-    pub fn load(rt: &CudaRuntime, module: CuModule) -> Result<Self, ModelError> {
-        let load_wgemm = |name: &'static str| -> Result<CuFunction, ModelError> {
-            let f = load_glimmer_fn(rt, module, name)?;
-            rt.set_func_max_dynamic_smem(f, GLIMMER_WGEMM_SMEM_BYTES as usize)?;
+    pub fn load(rt: &Arc<CudaRuntime>, module: &Arc<OwnedCuModule>) -> Result<Self, ModelError> {
+        let load_wgemm = |name: &'static str| -> Result<OwnedKernelFn, ModelError> {
+            let f = load_glimmer_fn(module, name)?;
+            f.set_max_dynamic_smem(GLIMMER_WGEMM_SMEM_BYTES)?;
             Ok(f)
         };
-        let tree_decode_nvfp4 = load_glimmer_fn(rt, module, "gl_tree_decode_nvfp4_2kv128_chunks")?;
-        rt.set_func_max_dynamic_smem(tree_decode_nvfp4, 16_384)?;
-        let tree_decode_fp16 = load_glimmer_fn(rt, module, "gl_tree_decode_fp16_2kv128_chunks")?;
-        rt.set_func_max_dynamic_smem(tree_decode_fp16, 18_432)?;
+        let tree_decode_nvfp4 = load_glimmer_fn(module, "gl_tree_decode_nvfp4_2kv128_chunks")?;
+        tree_decode_nvfp4.set_max_dynamic_smem(16_384)?;
+        let tree_decode_fp16 = load_glimmer_fn(module, "gl_tree_decode_fp16_2kv128_chunks")?;
+        tree_decode_fp16.set_max_dynamic_smem(18_432)?;
+        let tma_desc_buf = GpuBuffer::alloc(rt, GLIMMER_TMA_CACHE_CAP * 128)?;
         Ok(Self {
             wgemm_nt1: load_wgemm("gl_wgemm_nvfp4_nt1")?,
             wgemm_nt2: load_wgemm("gl_wgemm_nvfp4_nt2")?,
@@ -2805,111 +2826,111 @@ impl GlimmerTreeFuncs {
             wgemm_swiglu_nt2: load_wgemm("gl_wgemm_nvfp4_swiglu_nt2")?,
             wgemm_swiglu_nt3: load_wgemm("gl_wgemm_nvfp4_swiglu_nt3")?,
             wgemm_swiglu_nt4: load_wgemm("gl_wgemm_nvfp4_swiglu_nt4")?,
-            wgemm_fallback: load_glimmer_fn(rt, module, "gl_wgemm_nvfp4_fallback")?,
-            abl4_proj_part: load_glimmer_fn(rt, module, "gl_abl4_proj_part")?,
-            abl4_apply_batched: load_glimmer_fn(rt, module, "gl_abl4_apply_batched")?,
-            abl4_post_norm_add_next: load_glimmer_fn(rt, module, "gl_abl4_post_norm_add_next")?,
-            tree_kv_append: load_glimmer_fn(rt, module, "gl_tree_kv_append")?,
+            wgemm_fallback: load_glimmer_fn(module, "gl_wgemm_nvfp4_fallback")?,
+            abl4_proj_part: load_glimmer_fn(module, "gl_abl4_proj_part")?,
+            abl4_apply_batched: load_glimmer_fn(module, "gl_abl4_apply_batched")?,
+            abl4_post_norm_add_next: load_glimmer_fn(module, "gl_abl4_post_norm_add_next")?,
+            tree_kv_append: load_glimmer_fn(module, "gl_tree_kv_append")?,
             tree_decode_nvfp4,
             tree_decode_fp16,
-            tree_decode_general: load_glimmer_fn(rt, module, "gl_tree_decode_general_chunks_128")?,
-            tree_decode_merge: load_glimmer_fn(rt, module, "gl_tree_decode_attn_merge")?,
-            dflash_pairs_tree: load_glimmer_fn(rt, module, "gl_dflash_candidate_pairs_tree")?,
-            dflash_tree_32: load_glimmer_fn(rt, module, "gl_dflash_candidate_tree_32")?,
-            tree_compact_all: load_glimmer_fn(rt, module, "gl_tree_compact_all")?,
-            bf16_small_nt: load_glimmer_fn(rt, module, "gl_bf16_small_nt")?,
-            tma_cache: Mutex::new(HashMap::new()),
+            tree_decode_general: load_glimmer_fn(module, "gl_tree_decode_general_chunks_128")?,
+            tree_decode_merge: load_glimmer_fn(module, "gl_tree_decode_attn_merge")?,
+            dflash_pairs_tree: load_glimmer_fn(module, "gl_dflash_candidate_pairs_tree")?,
+            dflash_tree_32: load_glimmer_fn(module, "gl_dflash_candidate_tree_32")?,
+            tree_compact_all: load_glimmer_fn(module, "gl_tree_compact_all")?,
+            bf16_small_nt: load_glimmer_fn(module, "gl_bf16_small_nt")?,
+            tma_desc_buf,
+            tma_cache: Mutex::new(TmaDescCache::default()),
         })
     }
 
-    pub fn push_resource_usage(
-        &self,
-        rt: &CudaRuntime,
-        out: &mut Vec<(&'static str, i32, i32, i32)>,
-    ) {
-        let funcs: &[(&'static str, CuFunction)] = &[
-            ("gl_wgemm_nvfp4_nt1", self.wgemm_nt1),
-            ("gl_wgemm_nvfp4_nt2", self.wgemm_nt2),
-            ("gl_wgemm_nvfp4_nt3", self.wgemm_nt3),
-            ("gl_wgemm_nvfp4_nt4", self.wgemm_nt4),
-            ("gl_wgemm_nvfp4_swiglu_nt1", self.wgemm_swiglu_nt1),
-            ("gl_wgemm_nvfp4_swiglu_nt2", self.wgemm_swiglu_nt2),
-            ("gl_wgemm_nvfp4_swiglu_nt3", self.wgemm_swiglu_nt3),
-            ("gl_wgemm_nvfp4_swiglu_nt4", self.wgemm_swiglu_nt4),
-            ("gl_wgemm_nvfp4_fallback", self.wgemm_fallback),
-            ("gl_abl4_proj_part", self.abl4_proj_part),
-            ("gl_abl4_apply_batched", self.abl4_apply_batched),
-            ("gl_abl4_post_norm_add_next", self.abl4_post_norm_add_next),
-            ("gl_tree_kv_append", self.tree_kv_append),
-            ("gl_tree_decode_nvfp4_2kv128_chunks", self.tree_decode_nvfp4),
-            ("gl_tree_decode_fp16_2kv128_chunks", self.tree_decode_fp16),
+    pub fn clear_tma_cache(&self) {
+        let mut guard = self.tma_cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.map.clear();
+        guard.next_slot = 0;
+    }
+
+    pub fn push_resource_usage(&self, out: &mut Vec<(&'static str, i32, i32, i32)>) {
+        let funcs: &[(&'static str, &OwnedKernelFn)] = &[
+            ("gl_wgemm_nvfp4_nt1", &self.wgemm_nt1),
+            ("gl_wgemm_nvfp4_nt2", &self.wgemm_nt2),
+            ("gl_wgemm_nvfp4_nt3", &self.wgemm_nt3),
+            ("gl_wgemm_nvfp4_nt4", &self.wgemm_nt4),
+            ("gl_wgemm_nvfp4_swiglu_nt1", &self.wgemm_swiglu_nt1),
+            ("gl_wgemm_nvfp4_swiglu_nt2", &self.wgemm_swiglu_nt2),
+            ("gl_wgemm_nvfp4_swiglu_nt3", &self.wgemm_swiglu_nt3),
+            ("gl_wgemm_nvfp4_swiglu_nt4", &self.wgemm_swiglu_nt4),
+            ("gl_wgemm_nvfp4_fallback", &self.wgemm_fallback),
+            ("gl_abl4_proj_part", &self.abl4_proj_part),
+            ("gl_abl4_apply_batched", &self.abl4_apply_batched),
+            ("gl_abl4_post_norm_add_next", &self.abl4_post_norm_add_next),
+            ("gl_tree_kv_append", &self.tree_kv_append),
+            (
+                "gl_tree_decode_nvfp4_2kv128_chunks",
+                &self.tree_decode_nvfp4,
+            ),
+            ("gl_tree_decode_fp16_2kv128_chunks", &self.tree_decode_fp16),
             (
                 "gl_tree_decode_general_chunks_128",
-                self.tree_decode_general,
+                &self.tree_decode_general,
             ),
-            ("gl_tree_decode_attn_merge", self.tree_decode_merge),
-            ("gl_dflash_candidate_pairs_tree", self.dflash_pairs_tree),
-            ("gl_dflash_candidate_tree_32", self.dflash_tree_32),
-            ("gl_tree_compact_all", self.tree_compact_all),
-            ("gl_bf16_small_nt", self.bf16_small_nt),
+            ("gl_tree_decode_attn_merge", &self.tree_decode_merge),
+            ("gl_dflash_candidate_pairs_tree", &self.dflash_pairs_tree),
+            ("gl_dflash_candidate_tree_32", &self.dflash_tree_32),
+            ("gl_tree_compact_all", &self.tree_compact_all),
+            ("gl_bf16_small_nt", &self.bf16_small_nt),
         ];
         for &(name, f) in funcs {
-            let mut regs = 0i32;
-            let mut local = 0i32;
-            let mut smem = 0i32;
-            unsafe {
-                let _ = (rt.api.cu_func_get_attribute)(&mut regs, CU_FUNC_ATTR_NUM_REGS, f);
-                let _ = (rt.api.cu_func_get_attribute)(&mut local, CU_FUNC_ATTR_LOCAL_BYTES, f);
-                let _ = (rt.api.cu_func_get_attribute)(&mut smem, CU_FUNC_ATTR_SHARED_BYTES, f);
-            }
+            let regs = f.num_regs().unwrap_or(0);
+            let local = f.local_size_bytes().unwrap_or(0);
+            let smem = f.shared_size_bytes().unwrap_or(0);
             out.push((name, regs, local, smem));
         }
     }
 
-    pub fn get_or_encode_wmap(
+    pub fn get_or_encode_wmap_ptr(
         &self,
         rt: &CudaRuntime,
         w_ptr: CuDevicePtr,
         rows: u32,
         k_cols: u32,
-    ) -> Result<CuTensorMap, CudaError> {
+    ) -> Result<CuDevicePtr, CudaError> {
         let key = (w_ptr, rows, k_cols);
         {
-            let guard = self.tma_cache.lock().unwrap();
-            if let Some(&m) = guard.get(&key) {
-                return Ok(m);
+            let guard = self.tma_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&ptr) = guard.map.get(&key) {
+                return Ok(ptr);
             }
         }
-        let enc = rt.api.cu_tensor_map_encode_tiled.ok_or_else(|| {
-            CudaError::Unsupported("cuTensorMapEncodeTiled unavailable".to_string())
-        })?;
-        let mut tmap = CuTensorMap::default();
-        let dim: [u64; 2] = [(k_cols / 2) as u64, rows as u64];
-        let stride: [u64; 1] = [(k_cols / 2) as u64];
-        let box_dim: [u32; 2] = [128, 128];
-        let elem_stride: [u32; 2] = [1, 1];
-        let rc = unsafe {
-            enc(
-                &mut tmap,
-                CU_TENSOR_MAP_DATA_TYPE_UINT8,
-                2,
-                w_ptr as usize as *mut c_void,
-                dim.as_ptr(),
-                stride.as_ptr(),
-                box_dim.as_ptr(),
-                elem_stride.as_ptr(),
-                CU_TENSOR_MAP_INTERLEAVE_NONE,
-                CU_TENSOR_MAP_SWIZZLE_128B,
-                CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
-                CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
-            )
-        };
-        if rc != caldera_cuda::CUDA_SUCCESS {
-            return Err(CudaError::Driver(rc));
+        let tmap = rt.encode_tensor_map_2d(
+            CU_TENSOR_MAP_DATA_TYPE_UINT8,
+            w_ptr,
+            (k_cols / 2) as u64,
+            rows as u64,
+            (k_cols / 2) as u64,
+            128,
+            128,
+            CU_TENSOR_MAP_SWIZZLE_128B,
+            CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+        )?;
+        let mut guard = self.tma_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&ptr) = guard.map.get(&key) {
+            return Ok(ptr);
         }
-        let mut guard = self.tma_cache.lock().unwrap();
-        guard.insert(key, tmap);
-        Ok(tmap)
+        if guard.next_slot >= GLIMMER_TMA_CACHE_CAP {
+            rt.blocking_sync_compute()?;
+            guard.map.clear();
+            guard.next_slot = 0;
+        }
+        let slot = guard.next_slot;
+        let byte_off = slot * 128;
+        self.tma_desc_buf
+            .copy_from_slice_async(byte_off, &tmap.opaque, rt.copy_stream)?;
+        rt.blocking_sync_copy()?;
+        let dev_ptr = self.tma_desc_buf.ptr_at(byte_off)?;
+        guard.next_slot = slot + 1;
+        guard.map.insert(key, dev_ptr);
+        Ok(dev_ptr)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2975,296 +2996,328 @@ impl GlimmerTreeFuncs {
         if m_cols == 0 || mats.is_empty() || k_cols == 0 {
             return Ok(());
         }
-        let mut args = GlWgemmTmaArgsHost {
-            wmap: [CuTensorMap::default(); 3],
-            sp: [0; 3],
-            y: [0; 3],
-            residual: [0; 3],
-            scale_ptr: [0; 3],
-            act: act_bf16,
-            act_out: act_out_bf16,
-            partial: partial_ptr,
-            tickets: tickets_ptr,
-            rows: [0; 3],
-            ld_y: [0; 3],
-            row_off: [0; 3],
-            tile0: [0; 4],
-            scale_val: [1.0; 3],
-            n_mat: if is_swiglu { 1 } else { mats.len() as u32 },
-            k_cols,
-            part_rows: 0,
-            m_cols,
-            tiles: 0,
-            ks: 1,
-            cps: k_cols / 256,
-            nchunks: k_cols / 256,
-            epi_mode,
-            res_bf16,
-            out_bf16,
-            pdl: u32::from(enable_pdl),
-            _pad: [0; 4],
-        };
+        let mut wmap = [0u64; 3];
+        let mut sp = [0u64; 3];
+        let mut y = [0u64; 3];
+        let mut residual = [0u64; 3];
+        let mut scale_ptr = [0u64; 3];
+        let mut rows = [0u32; 3];
+        let mut ld_y = [0u32; 3];
+        let mut scale_val = [1.0f32; 3];
 
         let mut t0 = 0u32;
         let mut r_off = 0u32;
         for (i, ms) in mats.iter().enumerate() {
-            args.wmap[i] = self.get_or_encode_wmap(rt, ms.w_ptr, ms.rows, k_cols)?;
-            args.sp[i] = ms.w_ptr + (ms.rows as u64) * ((k_cols / 2) as u64);
-            args.y[i] = ms.y_ptr;
-            args.residual[i] = ms.residual_ptr;
-            args.scale_ptr[i] = ms.scale_ptr;
-            args.scale_val[i] = ms.scale_val;
-            args.rows[i] = ms.rows;
-            args.ld_y[i] = ms.ld_y;
-            args.row_off[i] = r_off;
-            args.tile0[i] = t0;
+            wmap[i] = self.get_or_encode_wmap_ptr(rt, ms.w_ptr, ms.rows, k_cols)?;
+            sp[i] = ms.w_ptr + (ms.rows as u64) * ((k_cols / 2) as u64);
+            y[i] = ms.y_ptr;
+            residual[i] = ms.residual_ptr;
+            scale_ptr[i] = ms.scale_ptr;
+            scale_val[i] = ms.scale_val;
+            rows[i] = ms.rows;
+            ld_y[i] = ms.ld_y;
             r_off += ms.rows;
             if !is_swiglu {
                 t0 += ms.rows / 128;
             }
         }
+        for i in mats.len()..3 {
+            wmap[i] = wmap[0];
+        }
         let tiles = if is_swiglu { mats[0].rows / 128 } else { t0 };
         let part_rows = if is_swiglu { 2 * mats[0].rows } else { r_off };
-        args.tile0[mats.len()] = tiles;
-        args.tiles = tiles;
-        args.part_rows = part_rows;
+        let n_mat = if is_swiglu { 1u32 } else { mats.len() as u32 };
 
         let sm_count = (rt.info.sm_count.max(1) as u32).min(256);
         let (ks, cps, grid) = Self::plan_wgemm(sm_count, tiles, k_cols, part_rows, partial_bytes);
-        args.ks = ks;
-        args.cps = cps;
+        let ks_cps = (ks & 0xffff) | (cps << 16);
+        let flags = (n_mat & 3)
+            | ((epi_mode & 7) << 2)
+            | ((res_bf16 & 1) << 5)
+            | ((out_bf16 & 1) << 6)
+            | (u32::from(enable_pdl) << 7);
 
         let (func, threads) = if is_swiglu {
             if m_cols > 24 {
-                (self.wgemm_swiglu_nt4, 256u32)
+                (&self.wgemm_swiglu_nt4, 256u32)
             } else if m_cols > 16 {
-                (self.wgemm_swiglu_nt3, 256u32)
+                (&self.wgemm_swiglu_nt3, 256u32)
             } else if m_cols > 8 {
-                (self.wgemm_swiglu_nt2, 128u32)
+                (&self.wgemm_swiglu_nt2, 128u32)
             } else {
-                (self.wgemm_swiglu_nt1, 128u32)
+                (&self.wgemm_swiglu_nt1, 128u32)
             }
         } else if m_cols > 24 {
-            (self.wgemm_nt4, 128u32)
+            (&self.wgemm_nt4, 128u32)
         } else if m_cols > 16 {
-            (self.wgemm_nt3, 128u32)
+            (&self.wgemm_nt3, 128u32)
         } else if m_cols > 8 {
-            (self.wgemm_nt2, 128u32)
+            (&self.wgemm_nt2, 128u32)
         } else {
-            (self.wgemm_nt1, 128u32)
+            (&self.wgemm_nt1, 128u32)
         };
 
-        let mut raw_args: [*mut c_void; 1] = [&mut args as *mut GlWgemmTmaArgsHost as *mut c_void];
-        let cfg = PdlLaunchConfig::new(
-            [grid, 1, 1],
-            [threads, 1, 1],
+        func.launch_pdl(
+            stream,
+            (grid, 1, 1),
+            (threads, 1, 1),
             GLIMMER_WGEMM_SMEM_BYTES,
             enable_pdl,
-        );
-        unsafe { cfg.launch(rt, func, stream, &mut raw_args) }
+            &[
+                KernelArg::Ptr(wmap[0]),
+                KernelArg::Ptr(wmap[1]),
+                KernelArg::Ptr(wmap[2]),
+                KernelArg::Ptr(sp[0]),
+                KernelArg::Ptr(sp[1]),
+                KernelArg::Ptr(sp[2]),
+                KernelArg::Ptr(y[0]),
+                KernelArg::Ptr(y[1]),
+                KernelArg::Ptr(y[2]),
+                KernelArg::Ptr(residual[0]),
+                KernelArg::Ptr(residual[1]),
+                KernelArg::Ptr(residual[2]),
+                KernelArg::Ptr(scale_ptr[0]),
+                KernelArg::Ptr(scale_ptr[1]),
+                KernelArg::Ptr(scale_ptr[2]),
+                KernelArg::Ptr(act_bf16),
+                KernelArg::Ptr(act_out_bf16),
+                KernelArg::Ptr(partial_ptr),
+                KernelArg::Ptr(tickets_ptr),
+                KernelArg::U32(rows[0]),
+                KernelArg::U32(rows[1]),
+                KernelArg::U32(rows[2]),
+                KernelArg::U32(ld_y[0]),
+                KernelArg::U32(ld_y[1]),
+                KernelArg::U32(ld_y[2]),
+                KernelArg::F32(scale_val[0]),
+                KernelArg::F32(scale_val[1]),
+                KernelArg::F32(scale_val[2]),
+                KernelArg::U32(k_cols),
+                KernelArg::U32(m_cols),
+                KernelArg::U32(ks_cps),
+                KernelArg::U32(flags),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn launch_bf16_small_nt(
         &self,
-        rt: &CudaRuntime,
         stream: CuStream,
-        mut act_bf16: CuDevicePtr,
-        mut weight_bf16: CuDevicePtr,
-        mut out_f32: CuDevicePtr,
-        mut m: u32,
-        mut n: u32,
-        mut k: u32,
+        act_bf16: CuDevicePtr,
+        weight_bf16: CuDevicePtr,
+        out_f32: CuDevicePtr,
+        m: u32,
+        n: u32,
+        k: u32,
         enable_pdl: bool,
     ) -> Result<(), CudaError> {
         if m == 0 || n == 0 || k == 0 {
             return Ok(());
         }
-        let mut pdl = u32::from(enable_pdl);
-        let mut args: [*mut c_void; 7] = [
-            &mut act_bf16 as *mut CuDevicePtr as *mut c_void,
-            &mut weight_bf16 as *mut CuDevicePtr as *mut c_void,
-            &mut out_f32 as *mut CuDevicePtr as *mut c_void,
-            &mut m as *mut u32 as *mut c_void,
-            &mut n as *mut u32 as *mut c_void,
-            &mut k as *mut u32 as *mut c_void,
-            &mut pdl as *mut u32 as *mut c_void,
-        ];
-        let cfg = PdlLaunchConfig::new([n.div_ceil(8), 1, 1], [128, 1, 1], 0, enable_pdl);
-        unsafe { cfg.launch(rt, self.bf16_small_nt, stream, &mut args) }
+        let pdl = u32::from(enable_pdl);
+        self.bf16_small_nt.launch_pdl(
+            stream,
+            (n.div_ceil(8), 1, 1),
+            (128, 1, 1),
+            0,
+            enable_pdl,
+            &[
+                KernelArg::Ptr(act_bf16),
+                KernelArg::Ptr(weight_bf16),
+                KernelArg::Ptr(out_f32),
+                KernelArg::U32(m),
+                KernelArg::U32(n),
+                KernelArg::U32(k),
+                KernelArg::U32(pdl),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn launch_batched_abl4(
         &self,
-        rt: &CudaRuntime,
         stream: CuStream,
-        mut proj_f32: CuDevicePtr,
-        mut residual: CuDevicePtr,
-        mut abl_slot: CuDevicePtr,
-        mut part_dot: CuDevicePtr,
-        mut y_out: CuDevicePtr,
-        mut layer_index: u32,
-        mut site: u32,
-        mut rows: u32,
-        mut hidden_size: u32,
-        mut scale_override: f32,
-        mut res_bf16: u32,
-        mut out_bf16: u32,
+        proj_f32: CuDevicePtr,
+        residual: CuDevicePtr,
+        abl_slot: CuDevicePtr,
+        part_dot: CuDevicePtr,
+        y_out: CuDevicePtr,
+        layer_index: u32,
+        site: u32,
+        rows: u32,
+        hidden_size: u32,
+        scale_override: f32,
+        res_bf16: u32,
+        out_bf16: u32,
         enable_pdl: bool,
     ) -> Result<(), CudaError> {
         if rows == 0 || hidden_size == 0 {
             return Ok(());
         }
-        let mut num_ctas = hidden_size.div_ceil(256);
-        let mut pdl = u32::from(enable_pdl);
-        let mut p_args: [*mut c_void; 8] = [
-            &mut proj_f32 as *mut CuDevicePtr as *mut c_void,
-            &mut abl_slot as *mut CuDevicePtr as *mut c_void,
-            &mut part_dot as *mut CuDevicePtr as *mut c_void,
-            &mut layer_index as *mut u32 as *mut c_void,
-            &mut rows as *mut u32 as *mut c_void,
-            &mut hidden_size as *mut u32 as *mut c_void,
-            &mut scale_override as *mut f32 as *mut c_void,
-            &mut pdl as *mut u32 as *mut c_void,
-        ];
-        let p_cfg = PdlLaunchConfig::new([num_ctas, 1, 1], [256, 1, 1], 0, enable_pdl);
-        unsafe {
-            p_cfg.launch(rt, self.abl4_proj_part, stream, &mut p_args)?;
-        }
-
-        let mut a_args: [*mut c_void; 14] = [
-            &mut proj_f32 as *mut CuDevicePtr as *mut c_void,
-            &mut residual as *mut CuDevicePtr as *mut c_void,
-            &mut abl_slot as *mut CuDevicePtr as *mut c_void,
-            &mut part_dot as *mut CuDevicePtr as *mut c_void,
-            &mut y_out as *mut CuDevicePtr as *mut c_void,
-            &mut layer_index as *mut u32 as *mut c_void,
-            &mut site as *mut u32 as *mut c_void,
-            &mut rows as *mut u32 as *mut c_void,
-            &mut hidden_size as *mut u32 as *mut c_void,
-            &mut num_ctas as *mut u32 as *mut c_void,
-            &mut scale_override as *mut f32 as *mut c_void,
-            &mut res_bf16 as *mut u32 as *mut c_void,
-            &mut out_bf16 as *mut u32 as *mut c_void,
-            &mut pdl as *mut u32 as *mut c_void,
-        ];
-        let a_cfg = PdlLaunchConfig::new([num_ctas, 1, 1], [256, 1, 1], 0, enable_pdl);
-        unsafe { a_cfg.launch(rt, self.abl4_apply_batched, stream, &mut a_args) }
+        let num_ctas = hidden_size.div_ceil(256);
+        let pdl = u32::from(enable_pdl);
+        self.abl4_proj_part.launch_pdl(
+            stream,
+            (num_ctas, 1, 1),
+            (256, 1, 1),
+            0,
+            enable_pdl,
+            &[
+                KernelArg::Ptr(proj_f32),
+                KernelArg::Ptr(abl_slot),
+                KernelArg::Ptr(part_dot),
+                KernelArg::U32(layer_index),
+                KernelArg::U32(rows),
+                KernelArg::U32(hidden_size),
+                KernelArg::F32(scale_override),
+                KernelArg::U32(pdl),
+            ],
+        )?;
+        self.abl4_apply_batched.launch_pdl(
+            stream,
+            (num_ctas, 1, 1),
+            (256, 1, 1),
+            0,
+            enable_pdl,
+            &[
+                KernelArg::Ptr(proj_f32),
+                KernelArg::Ptr(residual),
+                KernelArg::Ptr(abl_slot),
+                KernelArg::Ptr(part_dot),
+                KernelArg::Ptr(y_out),
+                KernelArg::U32(layer_index),
+                KernelArg::U32(site),
+                KernelArg::U32(rows),
+                KernelArg::U32(hidden_size),
+                KernelArg::U32(num_ctas),
+                KernelArg::F32(scale_override),
+                KernelArg::U32(res_bf16),
+                KernelArg::U32(out_bf16),
+                KernelArg::U32(pdl),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn launch_abl4_post_norm_add_next(
         &self,
-        rt: &CudaRuntime,
         stream: CuStream,
-        mut x: CuDevicePtr,
-        mut sub: CuDevicePtr,
-        mut abl_slot: CuDevicePtr,
-        mut post_w: CuDevicePtr,
-        mut next_w: CuDevicePtr,
-        mut next_out: CuDevicePtr,
-        mut x_bf16_out: CuDevicePtr,
-        mut layer_index: u32,
-        mut site: u32,
-        mut rows: u32,
-        mut hidden_size: u32,
-        mut post_eps: f32,
-        mut next_eps: f32,
+        x: CuDevicePtr,
+        sub: CuDevicePtr,
+        abl_slot: CuDevicePtr,
+        post_w: CuDevicePtr,
+        next_w: CuDevicePtr,
+        next_out: CuDevicePtr,
+        x_bf16_out: CuDevicePtr,
+        layer_index: u32,
+        site: u32,
+        rows: u32,
+        hidden_size: u32,
+        post_eps: f32,
+        next_eps: f32,
         next_bf16: bool,
         enable_pdl: bool,
     ) -> Result<(), CudaError> {
         if rows == 0 || hidden_size == 0 {
             return Ok(());
         }
-        let mut nb = u32::from(next_bf16);
-        let mut pdl = u32::from(enable_pdl);
-        let mut args: [*mut c_void; 15] = [
-            &mut x as *mut CuDevicePtr as *mut c_void,
-            &mut sub as *mut CuDevicePtr as *mut c_void,
-            &mut abl_slot as *mut CuDevicePtr as *mut c_void,
-            &mut post_w as *mut CuDevicePtr as *mut c_void,
-            &mut next_w as *mut CuDevicePtr as *mut c_void,
-            &mut next_out as *mut CuDevicePtr as *mut c_void,
-            &mut x_bf16_out as *mut CuDevicePtr as *mut c_void,
-            &mut layer_index as *mut u32 as *mut c_void,
-            &mut site as *mut u32 as *mut c_void,
-            &mut rows as *mut u32 as *mut c_void,
-            &mut hidden_size as *mut u32 as *mut c_void,
-            &mut post_eps as *mut f32 as *mut c_void,
-            &mut next_eps as *mut f32 as *mut c_void,
-            &mut nb as *mut u32 as *mut c_void,
-            &mut pdl as *mut u32 as *mut c_void,
-        ];
-        let cfg = PdlLaunchConfig::new([rows, 1, 1], [256, 1, 1], 0, enable_pdl);
-        unsafe { cfg.launch(rt, self.abl4_post_norm_add_next, stream, &mut args) }
+        let nb = u32::from(next_bf16);
+        let pdl = u32::from(enable_pdl);
+        self.abl4_post_norm_add_next.launch_pdl(
+            stream,
+            (rows, 1, 1),
+            (256, 1, 1),
+            0,
+            enable_pdl,
+            &[
+                KernelArg::Ptr(x),
+                KernelArg::Ptr(sub),
+                KernelArg::Ptr(abl_slot),
+                KernelArg::Ptr(post_w),
+                KernelArg::Ptr(next_w),
+                KernelArg::Ptr(next_out),
+                KernelArg::Ptr(x_bf16_out),
+                KernelArg::U32(layer_index),
+                KernelArg::U32(site),
+                KernelArg::U32(rows),
+                KernelArg::U32(hidden_size),
+                KernelArg::F32(post_eps),
+                KernelArg::F32(next_eps),
+                KernelArg::U32(nb),
+                KernelArg::U32(pdl),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn launch_tree_kv_append(
         &self,
-        rt: &CudaRuntime,
         stream: CuStream,
-        mut k_in: CuDevicePtr,
-        mut v_in: CuDevicePtr,
-        mut k_cache: CuDevicePtr,
-        mut v_cache: CuDevicePtr,
-        mut positions: CuDevicePtr,
-        mut tree_w0_dev: CuDevicePtr,
+        k_in: CuDevicePtr,
+        v_in: CuDevicePtr,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        positions: CuDevicePtr,
+        tree_w0_dev: CuDevicePtr,
         use_tree_phys: bool,
-        mut num_tokens: u32,
-        mut n_kv: u32,
-        mut hd: u32,
-        mut k_in_stride: u32,
-        mut v_in_stride: u32,
-        mut k_cell_stride: u64,
-        mut v_cell_stride: u64,
-        mut kv_base_pos: u32,
-        mut ring_cells: u32,
+        num_tokens: u32,
+        n_kv: u32,
+        hd: u32,
+        k_in_stride: u32,
+        v_in_stride: u32,
+        k_cell_stride: u64,
+        v_cell_stride: u64,
+        kv_base_pos: u32,
+        ring_cells: u32,
         kv_format: HybridKvFormat,
         enable_pdl: bool,
     ) -> Result<(), CudaError> {
         if num_tokens == 0 {
             return Ok(());
         }
-        let mut utp = u32::from(use_tree_phys);
-        let mut kvf = match kv_format {
+        let utp = u32::from(use_tree_phys);
+        let kvf = match kv_format {
             HybridKvFormat::Fp16 => 0u32,
             HybridKvFormat::NvFp4 => 1u32,
             HybridKvFormat::Int8 => 2u32,
         };
-        let mut pdl = u32::from(enable_pdl);
+        let pdl = u32::from(enable_pdl);
         let total_items = num_tokens * n_kv * 2;
         let grid_x = total_items.div_ceil(8);
-        let mut args: [*mut c_void; 18] = [
-            &mut k_in as *mut CuDevicePtr as *mut c_void,
-            &mut v_in as *mut CuDevicePtr as *mut c_void,
-            &mut k_cache as *mut CuDevicePtr as *mut c_void,
-            &mut v_cache as *mut CuDevicePtr as *mut c_void,
-            &mut positions as *mut CuDevicePtr as *mut c_void,
-            &mut tree_w0_dev as *mut CuDevicePtr as *mut c_void,
-            &mut utp as *mut u32 as *mut c_void,
-            &mut num_tokens as *mut u32 as *mut c_void,
-            &mut n_kv as *mut u32 as *mut c_void,
-            &mut hd as *mut u32 as *mut c_void,
-            &mut k_in_stride as *mut u32 as *mut c_void,
-            &mut v_in_stride as *mut u32 as *mut c_void,
-            &mut k_cell_stride as *mut u64 as *mut c_void,
-            &mut v_cell_stride as *mut u64 as *mut c_void,
-            &mut kv_base_pos as *mut u32 as *mut c_void,
-            &mut ring_cells as *mut u32 as *mut c_void,
-            &mut kvf as *mut u32 as *mut c_void,
-            &mut pdl as *mut u32 as *mut c_void,
-        ];
-        let cfg = PdlLaunchConfig::new([grid_x, 1, 1], [256, 1, 1], 0, enable_pdl);
-        unsafe { cfg.launch(rt, self.tree_kv_append, stream, &mut args) }
+        self.tree_kv_append.launch_pdl(
+            stream,
+            (grid_x, 1, 1),
+            (256, 1, 1),
+            0,
+            enable_pdl,
+            &[
+                KernelArg::Ptr(k_in),
+                KernelArg::Ptr(v_in),
+                KernelArg::Ptr(k_cache),
+                KernelArg::Ptr(v_cache),
+                KernelArg::Ptr(positions),
+                KernelArg::Ptr(tree_w0_dev),
+                KernelArg::U32(utp),
+                KernelArg::U32(num_tokens),
+                KernelArg::U32(n_kv),
+                KernelArg::U32(hd),
+                KernelArg::U32(k_in_stride),
+                KernelArg::U32(v_in_stride),
+                KernelArg::U64(k_cell_stride),
+                KernelArg::U64(v_cell_stride),
+                KernelArg::U32(kv_base_pos),
+                KernelArg::U32(ring_cells),
+                KernelArg::U32(kvf),
+                KernelArg::U32(pdl),
+            ],
+        )
     }
 
     pub fn launch_tree_decode_attn(
         &self,
-        rt: &CudaRuntime,
         stream: CuStream,
-        mut p: GlimmerTreeAttnParams,
+        p: GlimmerTreeAttnParams,
     ) -> Result<(), CudaError> {
         if p.num_queries == 0 {
             return Ok(());
@@ -3283,7 +3336,7 @@ impl GlimmerTreeFuncs {
         } else {
             32
         };
-        let mut num_splits = eff_span
+        let num_splits = eff_span
             .div_ceil(keys_per_split)
             .clamp(1, GLIMMER_TREE_MAX_SPLITS);
         let part_o_floats = (p.num_queries as usize)
@@ -3300,122 +3353,116 @@ impl GlimmerTreeFuncs {
                 part_o_bytes + part_ml_bytes
             )));
         }
-        let mut part_o = p.scratch;
-        let mut part_ml = p.scratch + part_o_bytes as u64;
-        let mut pdl = u32::from(p.enable_pdl);
+        let part_o = p.scratch;
+        let part_ml = p.scratch + part_o_bytes as u64;
+        let pdl = u32::from(p.enable_pdl);
 
         if p.kv_format == HybridKvFormat::NvFp4 && p.num_kv_heads == 2 && p.head_dim == 128 {
             let smem =
                 std::mem::size_of::<[u8; 4608]>() + std::mem::size_of::<[u16; 2 * 16 * 136]>();
-            let mut c_args: [*mut c_void; 21] = [
-                &mut p.q as *mut CuDevicePtr as *mut c_void,
-                &mut p.k_cache as *mut CuDevicePtr as *mut c_void,
-                &mut p.v_cache as *mut CuDevicePtr as *mut c_void,
-                &mut p.positions as *mut CuDevicePtr as *mut c_void,
-                &mut p.tree_anc as *mut CuDevicePtr as *mut c_void,
-                &mut p.tree_w0_dev as *mut CuDevicePtr as *mut c_void,
-                &mut part_o as *mut CuDevicePtr as *mut c_void,
-                &mut part_ml as *mut CuDevicePtr as *mut c_void,
-                &mut p.num_queries as *mut u32 as *mut c_void,
-                &mut p.num_q_heads as *mut u32 as *mut c_void,
-                &mut p.q_stride as *mut u32 as *mut c_void,
-                &mut p.k_cell_stride as *mut u64 as *mut c_void,
-                &mut p.v_cell_stride as *mut u64 as *mut c_void,
-                &mut p.kv_base_pos as *mut u32 as *mut c_void,
-                &mut p.ring_cells as *mut u32 as *mut c_void,
-                &mut p.window as *mut u32 as *mut c_void,
-                &mut p.key_lo as *mut u32 as *mut c_void,
-                &mut p.key_hi as *mut u32 as *mut c_void,
-                &mut p.scale as *mut f32 as *mut c_void,
-                &mut num_splits as *mut u32 as *mut c_void,
-                &mut pdl as *mut u32 as *mut c_void,
-            ];
-            let cfg = PdlLaunchConfig::new(
-                [num_splits, p.num_queries, 1],
-                [64, 1, 1],
+            self.tree_decode_nvfp4.launch_pdl(
+                stream,
+                (num_splits, p.num_queries, 1),
+                (64, 1, 1),
                 smem as u32,
                 p.enable_pdl,
-            );
-            unsafe {
-                cfg.launch(rt, self.tree_decode_nvfp4, stream, &mut c_args)?;
-            }
+                &[
+                    KernelArg::Ptr(p.q),
+                    KernelArg::Ptr(p.k_cache),
+                    KernelArg::Ptr(p.v_cache),
+                    KernelArg::Ptr(p.positions),
+                    KernelArg::Ptr(p.tree_anc),
+                    KernelArg::Ptr(p.tree_w0_dev),
+                    KernelArg::Ptr(part_o),
+                    KernelArg::Ptr(part_ml),
+                    KernelArg::U32(p.num_queries),
+                    KernelArg::U32(p.num_q_heads),
+                    KernelArg::U32(p.q_stride),
+                    KernelArg::U64(p.k_cell_stride),
+                    KernelArg::U64(p.v_cell_stride),
+                    KernelArg::U32(p.kv_base_pos),
+                    KernelArg::U32(p.ring_cells),
+                    KernelArg::U32(p.window),
+                    KernelArg::U32(p.key_lo),
+                    KernelArg::U32(p.key_hi),
+                    KernelArg::F32(p.scale),
+                    KernelArg::U32(num_splits),
+                    KernelArg::U32(pdl),
+                ],
+            )?;
         } else if p.kv_format == HybridKvFormat::Fp16 && p.num_kv_heads == 2 && p.head_dim == 128 {
             let smem = std::mem::size_of::<[u16; 2 * 2 * 16 * 136]>();
-            let mut c_args: [*mut c_void; 21] = [
-                &mut p.q as *mut CuDevicePtr as *mut c_void,
-                &mut p.k_cache as *mut CuDevicePtr as *mut c_void,
-                &mut p.v_cache as *mut CuDevicePtr as *mut c_void,
-                &mut p.positions as *mut CuDevicePtr as *mut c_void,
-                &mut p.tree_anc as *mut CuDevicePtr as *mut c_void,
-                &mut p.tree_w0_dev as *mut CuDevicePtr as *mut c_void,
-                &mut part_o as *mut CuDevicePtr as *mut c_void,
-                &mut part_ml as *mut CuDevicePtr as *mut c_void,
-                &mut p.num_queries as *mut u32 as *mut c_void,
-                &mut p.num_q_heads as *mut u32 as *mut c_void,
-                &mut p.q_stride as *mut u32 as *mut c_void,
-                &mut p.k_cell_stride as *mut u64 as *mut c_void,
-                &mut p.v_cell_stride as *mut u64 as *mut c_void,
-                &mut p.kv_base_pos as *mut u32 as *mut c_void,
-                &mut p.ring_cells as *mut u32 as *mut c_void,
-                &mut p.window as *mut u32 as *mut c_void,
-                &mut p.key_lo as *mut u32 as *mut c_void,
-                &mut p.key_hi as *mut u32 as *mut c_void,
-                &mut p.scale as *mut f32 as *mut c_void,
-                &mut num_splits as *mut u32 as *mut c_void,
-                &mut pdl as *mut u32 as *mut c_void,
-            ];
-            let cfg = PdlLaunchConfig::new(
-                [num_splits, p.num_queries, 1],
-                [64, 1, 1],
+            self.tree_decode_fp16.launch_pdl(
+                stream,
+                (num_splits, p.num_queries, 1),
+                (64, 1, 1),
                 smem as u32,
                 p.enable_pdl,
-            );
-            unsafe {
-                cfg.launch(rt, self.tree_decode_fp16, stream, &mut c_args)?;
-            }
+                &[
+                    KernelArg::Ptr(p.q),
+                    KernelArg::Ptr(p.k_cache),
+                    KernelArg::Ptr(p.v_cache),
+                    KernelArg::Ptr(p.positions),
+                    KernelArg::Ptr(p.tree_anc),
+                    KernelArg::Ptr(p.tree_w0_dev),
+                    KernelArg::Ptr(part_o),
+                    KernelArg::Ptr(part_ml),
+                    KernelArg::U32(p.num_queries),
+                    KernelArg::U32(p.num_q_heads),
+                    KernelArg::U32(p.q_stride),
+                    KernelArg::U64(p.k_cell_stride),
+                    KernelArg::U64(p.v_cell_stride),
+                    KernelArg::U32(p.kv_base_pos),
+                    KernelArg::U32(p.ring_cells),
+                    KernelArg::U32(p.window),
+                    KernelArg::U32(p.key_lo),
+                    KernelArg::U32(p.key_hi),
+                    KernelArg::F32(p.scale),
+                    KernelArg::U32(num_splits),
+                    KernelArg::U32(pdl),
+                ],
+            )?;
         } else {
-            let mut kvf = match p.kv_format {
+            let kvf = match p.kv_format {
                 HybridKvFormat::Fp16 => 0u32,
                 HybridKvFormat::NvFp4 => 1u32,
                 HybridKvFormat::Int8 => 2u32,
             };
-            let mut c_args: [*mut c_void; 23] = [
-                &mut p.q as *mut CuDevicePtr as *mut c_void,
-                &mut p.k_cache as *mut CuDevicePtr as *mut c_void,
-                &mut p.v_cache as *mut CuDevicePtr as *mut c_void,
-                &mut p.positions as *mut CuDevicePtr as *mut c_void,
-                &mut p.tree_anc as *mut CuDevicePtr as *mut c_void,
-                &mut p.tree_w0_dev as *mut CuDevicePtr as *mut c_void,
-                &mut part_o as *mut CuDevicePtr as *mut c_void,
-                &mut part_ml as *mut CuDevicePtr as *mut c_void,
-                &mut p.num_queries as *mut u32 as *mut c_void,
-                &mut p.num_q_heads as *mut u32 as *mut c_void,
-                &mut p.num_kv_heads as *mut u32 as *mut c_void,
-                &mut p.q_stride as *mut u32 as *mut c_void,
-                &mut p.k_cell_stride as *mut u64 as *mut c_void,
-                &mut p.v_cell_stride as *mut u64 as *mut c_void,
-                &mut p.kv_base_pos as *mut u32 as *mut c_void,
-                &mut p.ring_cells as *mut u32 as *mut c_void,
-                &mut p.window as *mut u32 as *mut c_void,
-                &mut p.key_lo as *mut u32 as *mut c_void,
-                &mut p.key_hi as *mut u32 as *mut c_void,
-                &mut p.scale as *mut f32 as *mut c_void,
-                &mut num_splits as *mut u32 as *mut c_void,
-                &mut kvf as *mut u32 as *mut c_void,
-                &mut pdl as *mut u32 as *mut c_void,
-            ];
-            let cfg = PdlLaunchConfig::new(
-                [num_splits, p.num_queries * p.num_kv_heads, 1],
-                [32, 1, 1],
+            self.tree_decode_general.launch_pdl(
+                stream,
+                (num_splits, p.num_queries * p.num_kv_heads, 1),
+                (32, 1, 1),
                 0,
                 p.enable_pdl,
-            );
-            unsafe {
-                cfg.launch(rt, self.tree_decode_general, stream, &mut c_args)?;
-            }
+                &[
+                    KernelArg::Ptr(p.q),
+                    KernelArg::Ptr(p.k_cache),
+                    KernelArg::Ptr(p.v_cache),
+                    KernelArg::Ptr(p.positions),
+                    KernelArg::Ptr(p.tree_anc),
+                    KernelArg::Ptr(p.tree_w0_dev),
+                    KernelArg::Ptr(part_o),
+                    KernelArg::Ptr(part_ml),
+                    KernelArg::U32(p.num_queries),
+                    KernelArg::U32(p.num_q_heads),
+                    KernelArg::U32(p.num_kv_heads),
+                    KernelArg::U32(p.q_stride),
+                    KernelArg::U64(p.k_cell_stride),
+                    KernelArg::U64(p.v_cell_stride),
+                    KernelArg::U32(p.kv_base_pos),
+                    KernelArg::U32(p.ring_cells),
+                    KernelArg::U32(p.window),
+                    KernelArg::U32(p.key_lo),
+                    KernelArg::U32(p.key_hi),
+                    KernelArg::F32(p.scale),
+                    KernelArg::U32(num_splits),
+                    KernelArg::U32(kvf),
+                    KernelArg::U32(pdl),
+                ],
+            )?;
         }
 
-        let mut out_bf16 = match p.out_dtype {
+        let out_bf16 = match p.out_dtype {
             DType::Bf16 => 1u32,
             DType::F32 => 0u32,
             other => {
@@ -3424,29 +3471,29 @@ impl GlimmerTreeFuncs {
                 )));
             }
         };
-        let mut m_args: [*mut c_void; 14] = [
-            &mut part_o as *mut CuDevicePtr as *mut c_void,
-            &mut part_ml as *mut CuDevicePtr as *mut c_void,
-            &mut p.acc_o as *mut CuDevicePtr as *mut c_void,
-            &mut p.acc_ml as *mut CuDevicePtr as *mut c_void,
-            &mut p.gate as *mut CuDevicePtr as *mut c_void,
-            &mut p.out as *mut CuDevicePtr as *mut c_void,
-            &mut p.num_queries as *mut u32 as *mut c_void,
-            &mut p.num_q_heads as *mut u32 as *mut c_void,
-            &mut p.head_dim as *mut u32 as *mut c_void,
-            &mut p.gate_stride as *mut u32 as *mut c_void,
-            &mut num_splits as *mut u32 as *mut c_void,
-            &mut p.pass_flags as *mut u32 as *mut c_void,
-            &mut out_bf16 as *mut u32 as *mut c_void,
-            &mut pdl as *mut u32 as *mut c_void,
-        ];
-        let m_cfg = PdlLaunchConfig::new(
-            [p.num_queries * p.num_q_heads, 1, 1],
-            [256, 1, 1],
+        self.tree_decode_merge.launch_pdl(
+            stream,
+            (p.num_queries * p.num_q_heads, 1, 1),
+            (256, 1, 1),
             0,
             p.enable_pdl,
-        );
-        unsafe { m_cfg.launch(rt, self.tree_decode_merge, stream, &mut m_args) }
+            &[
+                KernelArg::Ptr(part_o),
+                KernelArg::Ptr(part_ml),
+                KernelArg::Ptr(p.acc_o),
+                KernelArg::Ptr(p.acc_ml),
+                KernelArg::Ptr(p.gate),
+                KernelArg::Ptr(p.out),
+                KernelArg::U32(p.num_queries),
+                KernelArg::U32(p.num_q_heads),
+                KernelArg::U32(p.head_dim),
+                KernelArg::U32(p.gate_stride),
+                KernelArg::U32(num_splits),
+                KernelArg::U32(p.pass_flags),
+                KernelArg::U32(out_bf16),
+                KernelArg::U32(pdl),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3457,9 +3504,11 @@ impl GlimmerTreeFuncs {
         stage_k: [CuDevicePtr; 2],
         stage_v: [CuDevicePtr; 2],
         stage_cap_bytes: usize,
-        far_chunks: &[FarKvHostSpan],
-        copy_done: [caldera_cuda::CuEvent; 2],
-        stage_free: [caldera_cuda::CuEvent; 2],
+        far_chunks: &[FarKvPinnedChunk],
+        global_layer_idx: usize,
+        cell_bytes: usize,
+        copy_done: &[OwnedCuEvent; 2],
+        stage_free: &[OwnedCuEvent; 2],
     ) -> Result<(), CudaError> {
         let has_resident = base.key_hi > base.key_lo;
         let total_passes = far_chunks.len() + usize::from(has_resident);
@@ -3469,53 +3518,43 @@ impl GlimmerTreeFuncs {
 
         let compute = rt.compute_stream;
         let copy = rt.copy_stream;
-        for &ev in &stage_free {
-            rt.record_event(ev, compute)?;
+        for ev in stage_free {
+            ev.record(compute)?;
         }
-        if !far_chunks.is_empty() {
-            let c0 = &far_chunks[0];
-            let bytes0 = (c0.num_cells as usize) * c0.cell_bytes;
+        if let Some(c0) = far_chunks.first() {
+            let bytes0 = (c0.num_cells as usize) * cell_bytes;
             if bytes0 > stage_cap_bytes {
                 return Err(CudaError::InvalidArg(format!(
                     "FarKv chunk bytes {} > stage_cap_bytes {}",
                     bytes0, stage_cap_bytes
                 )));
             }
-            rt.stream_wait_event(copy, stage_free[0])?;
-            rt.copy_htod_async_raw(stage_k[0], c0.k_host as *const c_void, bytes0, copy)?;
-            rt.copy_htod_async_raw(stage_v[0], c0.v_host as *const c_void, bytes0, copy)?;
-            rt.record_event(copy_done[0], copy)?;
+            let (k_off0, v_off0) = c0.layer_offsets(global_layer_idx);
+            stage_free[0].stream_wait(copy)?;
+            rt.copy_htod_pinned_async(stage_k[0], &c0.buf, k_off0, bytes0, copy)?;
+            rt.copy_htod_pinned_async(stage_v[0], &c0.buf, v_off0, bytes0, copy)?;
+            copy_done[0].record(copy)?;
         }
 
         for (idx, chunk) in far_chunks.iter().enumerate() {
             let buf = idx & 1;
-            if idx + 1 < far_chunks.len() {
-                let nxt = &far_chunks[idx + 1];
+            if let Some(nxt) = far_chunks.get(idx + 1) {
                 let nxt_buf = buf ^ 1;
-                let nbytes = (nxt.num_cells as usize) * nxt.cell_bytes;
+                let nbytes = (nxt.num_cells as usize) * cell_bytes;
                 if nbytes > stage_cap_bytes {
                     return Err(CudaError::InvalidArg(format!(
                         "FarKv chunk bytes {} > stage_cap_bytes {}",
                         nbytes, stage_cap_bytes
                     )));
                 }
-                rt.stream_wait_event(copy, stage_free[nxt_buf])?;
-                rt.copy_htod_async_raw(
-                    stage_k[nxt_buf],
-                    nxt.k_host as *const c_void,
-                    nbytes,
-                    copy,
-                )?;
-                rt.copy_htod_async_raw(
-                    stage_v[nxt_buf],
-                    nxt.v_host as *const c_void,
-                    nbytes,
-                    copy,
-                )?;
-                rt.record_event(copy_done[nxt_buf], copy)?;
+                let (nk_off, nv_off) = nxt.layer_offsets(global_layer_idx);
+                stage_free[nxt_buf].stream_wait(copy)?;
+                rt.copy_htod_pinned_async(stage_k[nxt_buf], &nxt.buf, nk_off, nbytes, copy)?;
+                rt.copy_htod_pinned_async(stage_v[nxt_buf], &nxt.buf, nv_off, nbytes, copy)?;
+                copy_done[nxt_buf].record(copy)?;
             }
 
-            rt.stream_wait_event(compute, copy_done[buf])?;
+            copy_done[buf].stream_wait(compute)?;
             let mut flags = 0u32;
             if idx == 0 {
                 flags |= HYBRID_ATTN_PASS_INIT;
@@ -3526,8 +3565,8 @@ impl GlimmerTreeFuncs {
             let mut sub = base;
             sub.k_cache = stage_k[buf];
             sub.v_cache = stage_v[buf];
-            sub.k_cell_stride = chunk.cell_bytes as u64;
-            sub.v_cell_stride = chunk.cell_bytes as u64;
+            sub.k_cell_stride = cell_bytes as u64;
+            sub.v_cell_stride = cell_bytes as u64;
             sub.kv_base_pos = chunk.kv_base_pos;
             sub.ring_cells = 0;
             sub.key_lo = chunk.kv_base_pos;
@@ -3536,8 +3575,8 @@ impl GlimmerTreeFuncs {
             sub.tree_w0_dev = 0;
             sub.pass_flags = flags;
             sub.enable_pdl = false;
-            self.launch_tree_decode_attn(rt, compute, sub)?;
-            rt.record_event(stage_free[buf], compute)?;
+            self.launch_tree_decode_attn(compute, sub)?;
+            stage_free[buf].record(compute)?;
         }
 
         if has_resident {
@@ -3548,7 +3587,7 @@ impl GlimmerTreeFuncs {
             let mut sub = base;
             sub.pass_flags = flags;
             sub.enable_pdl = false;
-            self.launch_tree_decode_attn(rt, compute, sub)?;
+            self.launch_tree_decode_attn(compute, sub)?;
         }
         Ok(())
     }
@@ -3556,77 +3595,82 @@ impl GlimmerTreeFuncs {
     #[allow(clippy::too_many_arguments)]
     pub fn launch_dflash_candidate_tree(
         &self,
-        rt: &CudaRuntime,
         stream: CuStream,
-        mut top_ids: CuDevicePtr,
-        mut top_lps: CuDevicePtr,
-        mut sel_h: CuDevicePtr,
-        mut pred: CuDevicePtr,
-        mut succ: CuDevicePtr,
-        mut anchor_tokens: CuDevicePtr,
-        mut pairs_buf: CuDevicePtr,
-        mut tree_out: CuDevicePtr,
-        mut max_depth: u32,
-        mut n_nodes: u32,
-        mut top_k: u32,
-        mut rank: u32,
-        mut vocab_size: u32,
-        mut u_scale: f32,
-        mut c_scale: f32,
+        top_ids: CuDevicePtr,
+        top_lps: CuDevicePtr,
+        sel_h: CuDevicePtr,
+        pred: CuDevicePtr,
+        succ: CuDevicePtr,
+        anchor_tokens: CuDevicePtr,
+        pairs_buf: CuDevicePtr,
+        tree_out: CuDevicePtr,
+        max_depth: u32,
+        n_nodes: u32,
+        top_k: u32,
+        rank: u32,
+        vocab_size: u32,
+        u_scale: f32,
+        c_scale: f32,
     ) -> Result<(), CudaError> {
         if max_depth == 0 || n_nodes == 0 {
             return Ok(());
         }
         let eff_k = top_k.min(16);
-        let mut p_args: [*mut c_void; 12] = [
-            &mut top_ids as *mut CuDevicePtr as *mut c_void,
-            &mut top_lps as *mut CuDevicePtr as *mut c_void,
-            &mut sel_h as *mut CuDevicePtr as *mut c_void,
-            &mut pred as *mut CuDevicePtr as *mut c_void,
-            &mut succ as *mut CuDevicePtr as *mut c_void,
-            &mut anchor_tokens as *mut CuDevicePtr as *mut c_void,
-            &mut pairs_buf as *mut CuDevicePtr as *mut c_void,
-            &mut top_k as *mut u32 as *mut c_void,
-            &mut rank as *mut u32 as *mut c_void,
-            &mut vocab_size as *mut u32 as *mut c_void,
-            &mut u_scale as *mut f32 as *mut c_void,
-            &mut c_scale as *mut f32 as *mut c_void,
-        ];
-        let p_cfg = PdlLaunchConfig::new([eff_k, max_depth, 1], [eff_k * 32, 1, 1], 0, true);
-        unsafe {
-            p_cfg.launch(rt, self.dflash_pairs_tree, stream, &mut p_args)?;
-        }
-
-        let mut t_args: [*mut c_void; 7] = [
-            &mut top_ids as *mut CuDevicePtr as *mut c_void,
-            &mut anchor_tokens as *mut CuDevicePtr as *mut c_void,
-            &mut pairs_buf as *mut CuDevicePtr as *mut c_void,
-            &mut tree_out as *mut CuDevicePtr as *mut c_void,
-            &mut max_depth as *mut u32 as *mut c_void,
-            &mut n_nodes as *mut u32 as *mut c_void,
-            &mut top_k as *mut u32 as *mut c_void,
-        ];
-        let t_cfg = PdlLaunchConfig::new([1, 1, 1], [32, 1, 1], 0, true);
-        unsafe { t_cfg.launch(rt, self.dflash_tree_32, stream, &mut t_args) }
+        self.dflash_pairs_tree.launch_pdl(
+            stream,
+            (eff_k, max_depth, 1),
+            (eff_k * 32, 1, 1),
+            0,
+            true,
+            &[
+                KernelArg::Ptr(top_ids),
+                KernelArg::Ptr(top_lps),
+                KernelArg::Ptr(sel_h),
+                KernelArg::Ptr(pred),
+                KernelArg::Ptr(succ),
+                KernelArg::Ptr(anchor_tokens),
+                KernelArg::Ptr(pairs_buf),
+                KernelArg::U32(top_k),
+                KernelArg::U32(rank),
+                KernelArg::U32(vocab_size),
+                KernelArg::F32(u_scale),
+                KernelArg::F32(c_scale),
+            ],
+        )?;
+        self.dflash_tree_32.launch_pdl(
+            stream,
+            (1, 1, 1),
+            (32, 1, 1),
+            0,
+            true,
+            &[
+                KernelArg::Ptr(top_ids),
+                KernelArg::Ptr(anchor_tokens),
+                KernelArg::Ptr(pairs_buf),
+                KernelArg::Ptr(tree_out),
+                KernelArg::U32(max_depth),
+                KernelArg::U32(n_nodes),
+                KernelArg::U32(top_k),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn launch_tree_compact_all(
         &self,
-        rt: &CudaRuntime,
         stream: CuStream,
-        mut kv_ptrs: CuDevicePtr,
-        mut layer_is_swa: CuDevicePtr,
-        mut dacc: CuDevicePtr,
-        mut slot: u32,
-        mut block_count: u32,
-        mut hidden_size: u32,
-        mut w0: u32,
-        mut near_base: u32,
-        mut swa_ring_cells: u32,
-        mut swa_cell_bytes: u64,
-        mut global_cell_bytes: u64,
-        mut dacc_row_offset: u32,
+        kv_ptrs: CuDevicePtr,
+        layer_is_swa: CuDevicePtr,
+        dacc: CuDevicePtr,
+        slot: u32,
+        block_count: u32,
+        hidden_size: u32,
+        w0: u32,
+        near_base: u32,
+        swa_ring_cells: u32,
+        swa_cell_bytes: u64,
+        global_cell_bytes: u64,
+        dacc_row_offset: u32,
         path: &[u8],
     ) -> Result<(), CudaError> {
         if path.len() <= 1 {
@@ -3640,7 +3684,7 @@ impl GlimmerTreeFuncs {
         if !any_move {
             return Ok(());
         }
-        let mut path_len = path.len().min(16) as u32;
+        let path_len = path.len().min(16) as u32;
         let mut pack0 = 0u64;
         let mut pack1 = 0u64;
         for (k, &node) in path.iter().take(16).enumerate() {
@@ -3650,37 +3694,28 @@ impl GlimmerTreeFuncs {
                 pack1 |= (node as u64) << ((k - 8) * 8);
             }
         }
-        let mut args: [*mut c_void; 15] = [
-            &mut kv_ptrs as *mut CuDevicePtr as *mut c_void,
-            &mut layer_is_swa as *mut CuDevicePtr as *mut c_void,
-            &mut dacc as *mut CuDevicePtr as *mut c_void,
-            &mut slot as *mut u32 as *mut c_void,
-            &mut block_count as *mut u32 as *mut c_void,
-            &mut hidden_size as *mut u32 as *mut c_void,
-            &mut w0 as *mut u32 as *mut c_void,
-            &mut near_base as *mut u32 as *mut c_void,
-            &mut swa_ring_cells as *mut u32 as *mut c_void,
-            &mut swa_cell_bytes as *mut u64 as *mut c_void,
-            &mut global_cell_bytes as *mut u64 as *mut c_void,
-            &mut dacc_row_offset as *mut u32 as *mut c_void,
-            &mut path_len as *mut u32 as *mut c_void,
-            &mut pack0 as *mut u64 as *mut c_void,
-            &mut pack1 as *mut u64 as *mut c_void,
-        ];
-        unsafe {
-            check_cu((rt.api.cu_launch_kernel)(
-                self.tree_compact_all,
-                block_count + 1,
-                2,
-                1,
-                256,
-                1,
-                1,
-                0,
-                stream,
-                args.as_mut_ptr(),
-                std::ptr::null_mut(),
-            ))
-        }
+        self.tree_compact_all.launch(
+            stream,
+            (block_count + 1, 2, 1),
+            (256, 1, 1),
+            0,
+            &[
+                KernelArg::Ptr(kv_ptrs),
+                KernelArg::Ptr(layer_is_swa),
+                KernelArg::Ptr(dacc),
+                KernelArg::U32(slot),
+                KernelArg::U32(block_count),
+                KernelArg::U32(hidden_size),
+                KernelArg::U32(w0),
+                KernelArg::U32(near_base),
+                KernelArg::U32(swa_ring_cells),
+                KernelArg::U64(swa_cell_bytes),
+                KernelArg::U64(global_cell_bytes),
+                KernelArg::U32(dacc_row_offset),
+                KernelArg::U32(path_len),
+                KernelArg::U64(pack0),
+                KernelArg::U64(pack1),
+            ],
+        )
     }
 }

@@ -1,16 +1,26 @@
-use caldera_cuda::{CudaRuntime, EagerDebugTap, KernelLibrary, NvrtcGemmBackend};
+use caldera_cpu::SharedMoeBell;
+use caldera_cuda::{
+    CudaRuntime, EagerDebugTap, GpuBuffer, KernelLibrary, NvrtcGemmBackend, VramBroker,
+};
 use caldera_formats::{
     Abl4File, Abl4Header, Abl4Layer, BASALT_FILE_HEADER_BYTES, BASALT_MAGIC, BASALT_SECTION_ALIGN,
     BASALT_SECTION_ENTRY_BYTES, BASALT_TENSOR_ALIGN, BasaltFile, DenseLoraFile, DenseLoraLayer,
     DenseLoraTarget, sha256,
 };
+use caldera_hal::{HardwareCaps, HostMemoryBroker, HostMemoryBrokerConfig};
+use caldera_io::SharedUringDiskFallback;
 use caldera_kv::BlockHash;
+use caldera_models::backend::{
+    DraftProposal, ModelBackend, PosEncodingKind, PrefixParkable, SpeculativeBackend,
+    VramShrinkable, WarmRamStandby,
+};
 use caldera_models::{
     CapturedLayerOutput, CapturedTrace, CpuMistral5Ref, Mistral5Config, Mistral5LoadOptions,
     Mistral5Model,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn shared_nvrtc_cache_dir() -> PathBuf {
@@ -51,26 +61,27 @@ impl Drop for TempDir {
 }
 
 struct GpuCtx {
-    gemm: Box<NvrtcGemmBackend<'static>>,
-    kernels: Box<KernelLibrary<'static>>,
-    rt: Box<CudaRuntime>,
+    gemm: Arc<NvrtcGemmBackend>,
+    kernels: Arc<KernelLibrary>,
+    rt: Arc<CudaRuntime>,
 }
 
 impl GpuCtx {
     fn new(nvrtc_cache: Option<&Path>) -> Self {
-        let rt = Box::new(CudaRuntime::new(0).expect("CUDA runtime required"));
-        let rt_static: &'static CudaRuntime = unsafe { &*((&*rt) as *const CudaRuntime) };
-        let kernels = Box::new(
-            KernelLibrary::load(rt_static, nvrtc_cache).expect("NVRTC kernel compile failed"),
-        );
-        let gemm = Box::new(
-            NvrtcGemmBackend::new(rt_static, nvrtc_cache).expect("NVRTC GEMM init failed"),
-        );
+        let rt = CudaRuntime::new(0).expect("CUDA runtime required");
+        let kernels =
+            Arc::new(KernelLibrary::load(&rt, nvrtc_cache).expect("NVRTC kernel compile failed"));
+        let gemm =
+            Arc::new(NvrtcGemmBackend::new(&rt, nvrtc_cache).expect("NVRTC GEMM init failed"));
         Self { gemm, kernels, rt }
     }
 
-    fn refs(&self) -> (&CudaRuntime, &KernelLibrary<'_>, &NvrtcGemmBackend<'_>) {
-        (&self.rt, &self.kernels, &self.gemm)
+    fn refs(&self) -> (Arc<CudaRuntime>, Arc<KernelLibrary>, Arc<NvrtcGemmBackend>) {
+        (
+            Arc::clone(&self.rt),
+            Arc::clone(&self.kernels),
+            Arc::clone(&self.gemm),
+        )
     }
 }
 
@@ -2073,9 +2084,9 @@ fn synthetic_mistral5_draft_chain_row_kept_and_decode_telemetry() {
     let (rt, kernels, gemm) = gpu.refs();
 
     let mut all_res = Mistral5Model::open(
-        rt,
-        kernels,
-        gemm,
+        &rt,
+        Arc::clone(&kernels),
+        Arc::clone(&gemm),
         &basalt_path,
         Mistral5LoadOptions {
             nvrtc_cache_dir: Some(nvrtc_cache.clone()),
@@ -2225,9 +2236,9 @@ fn synthetic_mistral5_nvml_shrink_storm_cow_restore_and_mtp_batch_parity() {
 
     let ref_after_storm = {
         let mut ref_m = Mistral5Model::open(
-            rt,
-            kernels,
-            gemm,
+            &rt,
+            Arc::clone(&kernels),
+            Arc::clone(&gemm),
             &basalt_path,
             Mistral5LoadOptions {
                 nvrtc_cache_dir: Some(nvrtc_cache.clone()),
@@ -2485,16 +2496,16 @@ fn mx_vhead_soundness_and_unskewed_pmax_across_diverse_hidden_states() {
         x_host[3 * k + i] = next_f() * 3.5;
     }
 
-    let d_w = rt.alloc_bytes(w_raw.len()).unwrap();
-    rt.copy_htod_sync(d_w, &w_raw).unwrap();
+    let d_w = GpuBuffer::alloc(&rt, w_raw.len()).unwrap();
+    rt.copy_htod_sync(d_w.dev_ptr(), &w_raw).unwrap();
     let proxy_bytes = caldera_cuda::mx_head_proxy_bytes(vocab as u32, k as u32);
-    let d_proxy = rt.alloc_bytes(proxy_bytes).unwrap();
+    let d_proxy = GpuBuffer::alloc(&rt, proxy_bytes).unwrap();
     kernels
         .mx_head_proxy_pack(
             rt.compute_stream,
             MxHeadProxyPackParams {
-                head_mxfp8: d_w,
-                proxy_buf: d_proxy,
+                head_mxfp8: d_w.dev_ptr(),
+                proxy_buf: d_proxy.dev_ptr(),
                 vocab: vocab as u32,
                 k: k as u32,
                 enable_pdl: false,
@@ -2502,25 +2513,25 @@ fn mx_vhead_soundness_and_unskewed_pmax_across_diverse_hidden_states() {
         )
         .unwrap();
 
-    let d_x = rt.alloc_bytes(x_host.len() * 4).unwrap();
-    rt.copy_htod_sync(d_x, &x_host).unwrap();
-    let d_y = rt.alloc_bytes(m * vocab * 4).unwrap();
+    let d_x = GpuBuffer::alloc(&rt, x_host.len() * 4).unwrap();
+    rt.copy_htod_sync(d_x.dev_ptr(), &x_host).unwrap();
+    let d_y = GpuBuffer::alloc(&rt, m * vocab * 4).unwrap();
     let scratch_bytes = KernelLibrary::mx_vhead_scratch_bytes(m as u32, k as u32);
-    let d_scratch = rt.alloc_bytes(scratch_bytes).unwrap();
-    let d_ids = rt.alloc_bytes(m * 4).unwrap();
+    let d_scratch = GpuBuffer::alloc(&rt, scratch_bytes).unwrap();
+    let d_ids = GpuBuffer::alloc(&rt, m * 4).unwrap();
 
     kernels
         .mx_vhead(
             rt.compute_stream,
             MxVheadParams {
-                w_mxfp8: d_w,
-                proxy_buf: d_proxy,
-                x: d_x,
-                y: d_y,
+                w_mxfp8: d_w.dev_ptr(),
+                proxy_buf: d_proxy.dev_ptr(),
+                x: d_x.dev_ptr(),
+                y: d_y.dev_ptr(),
                 ld_y: vocab as u64,
-                scratch: d_scratch,
+                scratch: d_scratch.dev_ptr(),
                 scratch_bytes,
-                out_token_ids: d_ids,
+                out_token_ids: d_ids.dev_ptr(),
                 m: m as u32,
                 vocab: vocab as u32,
                 k: k as u32,
@@ -2532,15 +2543,15 @@ fn mx_vhead_soundness_and_unskewed_pmax_across_diverse_hidden_states() {
 
     let mut got_ids = vec![0u32; m];
     let mut got_y = vec![0.0f32; m * vocab];
-    rt.copy_dtoh_sync(&mut got_ids, d_ids).unwrap();
-    rt.copy_dtoh_sync(&mut got_y, d_y).unwrap();
+    rt.copy_dtoh_sync(&mut got_ids, d_ids.dev_ptr()).unwrap();
+    rt.copy_dtoh_sync(&mut got_y, d_y.dev_ptr()).unwrap();
 
-    let _ = rt.free_bytes(d_ids);
-    let _ = rt.free_bytes(d_scratch);
-    let _ = rt.free_bytes(d_y);
-    let _ = rt.free_bytes(d_x);
-    let _ = rt.free_bytes(d_proxy);
-    let _ = rt.free_bytes(d_w);
+    drop(d_ids);
+    drop(d_scratch);
+    drop(d_y);
+    drop(d_x);
+    drop(d_proxy);
+    drop(d_w);
 
     for c in 0..m {
         let xc = &x_host[c * k..(c + 1) * k];
@@ -2585,4 +2596,135 @@ fn mx_vhead_soundness_and_unskewed_pmax_across_diverse_hidden_states() {
             "mx_vhead col={c} pmax skewed: got={got_pmax} ref={ref_pmax}"
         );
     }
+}
+
+#[test]
+fn synthetic_mistral5_backend_traits_park_shrink_and_warm_ram_standby() {
+    let dir = TempDir::new("m5_backend_traits_standby");
+    let basalt_path = build_synthetic_mistral5_basalt(&dir.path);
+    let nvrtc_cache = shared_nvrtc_cache_dir();
+    let gpu = GpuCtx::new(Some(&nvrtc_cache));
+    let (rt, kernels, gemm) = gpu.refs();
+
+    let vram_broker = VramBroker::with_budget(&rt, 768 << 20, 0).unwrap();
+    let caps = HardwareCaps::detect();
+    let shared_bell = SharedMoeBell::from_topology(&caps.cpu).unwrap();
+    let shared_uring = SharedUringDiskFallback::new_arc().unwrap();
+    let host_broker = HostMemoryBroker::new(HostMemoryBrokerConfig::manual());
+
+    let mut model = Mistral5Model::load_basalt(
+        &rt,
+        kernels,
+        gemm,
+        &basalt_path,
+        Mistral5LoadOptions {
+            expert_cache_slots: Some(6),
+            max_vram_arena_bytes: Some(512 << 20),
+            nvrtc_cache_dir: Some(nvrtc_cache),
+            vram_broker: Some(Arc::clone(&vram_broker)),
+            shared_bell: Some(Arc::clone(&shared_bell)),
+            shared_uring: Some(Arc::clone(&shared_uring)),
+            host_memory_broker: Some(Arc::clone(&host_broker)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert_eq!(shared_bell.active_source_count(), 1);
+    assert_eq!(vram_broker.snapshot().total_leased_slabs(), 2);
+    assert!(host_broker.snapshot().total_tracked_bytes() > 0);
+
+    let topo = ModelBackend::topology(&model);
+    assert_eq!(topo.pos_encoding, PosEncodingKind::Linear1D);
+    assert_eq!(topo.max_batch_slots, 2);
+    assert_eq!(topo.kv_slots.len(), 3);
+    assert_eq!(
+        topo.running_state.total_bytes().unwrap(),
+        model.ckpt_bytes()
+    );
+    assert!(topo.expert_layout.is_some());
+
+    let page_prompt: Vec<u32> = (0..384).map(|i| ((i * 7 + 3) % 64) as u32).collect();
+    let pre_step = ModelBackend::prefill_chunk(&mut model, 0, &page_prompt, &[]).unwrap();
+    assert_eq!(ModelBackend::seq_len(&model, 0), 384);
+    assert!(ModelBackend::clone_seq_prefix(&mut model, 0, 1, 384).unwrap());
+    assert_eq!(ModelBackend::seq_len(&model, 1), 384);
+
+    let page0 = PrefixParkable::export_kv_page(&mut model, 0, 0).unwrap();
+    let state0 = PrefixParkable::export_running_state(&mut model, 0).unwrap();
+    assert_eq!(PrefixParkable::park_page_tokens(&model), 384);
+    assert_eq!(
+        PrefixParkable::park_schema_hash(&model),
+        model.topology().v3_schema_hash()
+    );
+
+    let expected_next = ModelBackend::decode_one(&mut model, 0, 19, true).unwrap();
+    ModelBackend::reset_seq(&mut model, 0).unwrap();
+    ModelBackend::reset_seq(&mut model, 1).unwrap();
+    assert_eq!(ModelBackend::seq_len(&model, 0), 0);
+
+    let restored_len =
+        PrefixParkable::restore_kv_pages_and_state(&mut model, 0, 0, &[&page0], &state0).unwrap();
+    assert_eq!(restored_len, 384);
+    let actual_next = ModelBackend::decode_one(&mut model, 0, 19, true).unwrap();
+    assert_logits_parity(
+        expected_next.logits_f32.as_ref().unwrap(),
+        actual_next.logits_f32.as_ref().unwrap(),
+        "prefix_parkable_restore_parity",
+    );
+
+    let proposal =
+        SpeculativeBackend::draft_proposal(&mut model, 0, actual_next.argmax_token, 3).unwrap();
+    assert!(matches!(proposal, DraftProposal::Chain { .. }));
+    assert_eq!(proposal.len(), 3);
+    let outcome =
+        SpeculativeBackend::verify_proposal(&mut model, 0, &proposal, 0.0, 1.0, &[]).unwrap();
+    assert!(outcome.accepted_tokens.len() <= 3);
+    assert_eq!(
+        outcome.p_max_values.len(),
+        outcome.accepted_tokens.len() + 1
+    );
+
+    ModelBackend::reset_seq(&mut model, 0).unwrap();
+    assert_eq!(VramShrinkable::vram_elastic_bytes(&model), 256 << 20);
+    let shrunk = VramShrinkable::shrink_vram_bytes(&mut model, 256 << 20).unwrap();
+    assert_eq!(shrunk, 256 << 20);
+    assert_eq!(vram_broker.snapshot().total_leased_slabs(), 1);
+    let regrown = VramShrinkable::regrow_vram_bytes(&mut model, 256 << 20).unwrap();
+    assert_eq!(regrown, 256 << 20);
+    assert_eq!(vram_broker.snapshot().total_leased_slabs(), 2);
+
+    let short_prompt = [1u32, 5, 9, 13, 17];
+    ModelBackend::reset_seq(&mut model, 0).unwrap();
+    let baseline = ModelBackend::prefill_chunk(&mut model, 0, &short_prompt, &[]).unwrap();
+    let baseline_logits = baseline.logits_f32.unwrap();
+    let baseline_tok = pre_step.argmax_token;
+    assert!(baseline_tok < model.mistral5_config().vocab_size as u32);
+
+    let demoted_bytes = WarmRamStandby::demote_to_warm_ram(&mut model).unwrap();
+    assert!(demoted_bytes > 0);
+    assert!(WarmRamStandby::is_demoted(&model));
+    assert_eq!(ModelBackend::vram_used_bytes(&model), 0);
+    assert_eq!(vram_broker.snapshot().total_leased_slabs(), 0);
+
+    let promoted_bytes = WarmRamStandby::promote_from_warm_ram(&mut model).unwrap();
+    assert!(promoted_bytes > 0);
+    assert!(!WarmRamStandby::is_demoted(&model));
+    assert!(vram_broker.snapshot().total_leased_slabs() >= 1);
+
+    let _ = WarmRamStandby::demote_to_warm_ram(&mut model).unwrap();
+    assert!(model.warm_ram_bundle().skipped_demote_count() >= 1);
+    let _ = WarmRamStandby::promote_from_warm_ram(&mut model).unwrap();
+
+    let after_standby = ModelBackend::prefill_chunk(&mut model, 0, &short_prompt, &[]).unwrap();
+    assert_eq!(after_standby.argmax_token, baseline.argmax_token);
+    assert_logits_parity(
+        &baseline_logits,
+        after_standby.logits_f32.as_ref().unwrap(),
+        "warm_ram_standby_roundtrip",
+    );
+
+    drop(model);
+    assert_eq!(shared_bell.active_source_count(), 0);
+    assert_eq!(vram_broker.snapshot().total_leased_slabs(), 0);
 }

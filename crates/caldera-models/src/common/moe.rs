@@ -1,11 +1,12 @@
 use crate::ModelError;
 use caldera_cpu::{
-    CpuError, ExpertWeightSource, ExpertWeights, MAX_BELL_TASKS, MappedBellRegion, MoeBell,
-    mxfp4_permute_down_colmajor, mxfp4_sparse_down_fits,
+    BellSourceLayout, CallbackExpertSource, CpuError, ExpertHostSource, ExpertWeightSource,
+    FallbackExpertHostSource, MAX_BELL_TASKS, MoeBell, PinnedChunkPtr, SharedBellClient,
+    SharedMoeBell, mxfp4_permute_down_colmajor, mxfp4_sparse_down_fits,
 };
 use caldera_cuda::{
-    CuDevicePtr, CuEvent, CuStream, CudaError, CudaRuntime, HostExpertDiskFallback,
-    HostVmmExpertStore, MappedBellBuffer, SideStreamForkJoin,
+    ChunkPinLease, CuDevicePtr, CuStream, CudaError, CudaRuntime, HostExpertDiskFallback,
+    HostVmmExpertStore, MappedBellBuffer, OwnedCuEvent, PinnedHostMmap, SideStreamForkJoin,
 };
 use caldera_hal::HardwareCaps;
 use caldera_kv::{AsyncPromotionOp, ExpertCacheBank, SeededSlot};
@@ -70,92 +71,74 @@ pub fn permute_expert_chunk_down_colmajor(
 
 pub struct InFlightPromotionBatch {
     pub ops: Vec<AsyncPromotionOp>,
-    pub pinned_chunks: Vec<usize>,
-    pub event: CuEvent,
+    pub leases: Vec<ChunkPinLease>,
+    pub event: OwnedCuEvent,
 }
 
-pub struct HostVmmBellSource {
-    store_ptr: usize,
+impl Drop for InFlightPromotionBatch {
+    fn drop(&mut self) {
+        if !self.leases.is_empty() {
+            let _ = self.event.synchronize();
+            self.leases.clear();
+        }
+    }
+}
+
+pub fn build_bell_weight_source(
+    expert_store: Arc<HostVmmExpertStore>,
     fallback: Arc<dyn HostExpertDiskFallback>,
     blob_bytes: usize,
-}
-
-unsafe impl Send for HostVmmBellSource {}
-unsafe impl Sync for HostVmmBellSource {}
-
-impl HostVmmBellSource {
-    pub fn new(
-        expert_store: &HostVmmExpertStore<'_>,
-        fallback: Arc<dyn HostExpertDiskFallback>,
-        blob_bytes: usize,
-    ) -> Self {
-        Self {
-            store_ptr: (expert_store as *const HostVmmExpertStore<'_>) as usize,
-            fallback,
-            blob_bytes,
-        }
-    }
-}
-
-impl ExpertWeightSource for HostVmmBellSource {
-    fn acquire_expert(
-        &self,
-        layer: u32,
-        expert_id: u32,
-        fallback_buf: &mut Vec<u8>,
-    ) -> Result<ExpertWeights<'_>, CpuError> {
-        let store = unsafe { &*(self.store_ptr as *const HostVmmExpertStore<'static>) };
-        match store.try_pin_expert(layer as usize, expert_id as usize) {
-            Ok(Some(pinned)) => {
-                let ptr = pinned.as_ptr();
-                let len = pinned.len();
-                let chunk_id = pinned.chunk_idx() as u32;
-                std::mem::forget(pinned);
-                let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-                Ok(ExpertWeights::PinnedChunk { bytes, chunk_id })
+) -> Arc<dyn ExpertWeightSource> {
+    let store_for_pin = Arc::clone(&expert_store);
+    let store_for_unpin = expert_store;
+    Arc::new(CallbackExpertSource::new(
+        move |layer: u32, expert_id: u32| -> Option<PinnedChunkPtr> {
+            let coord = store_for_pin
+                .locate(layer as usize, expert_id as usize)
+                .ok()?;
+            let (chunk_addr, chunk_len) = store_for_pin.pin_chunk(coord.chunk_idx)?;
+            let end = coord.offset_in_chunk.checked_add(blob_bytes)?;
+            if end > chunk_len {
+                store_for_pin.unpin_chunk(coord.chunk_idx);
+                return None;
             }
-            Ok(None) => {
-                if fallback_buf.len() < self.blob_bytes {
-                    fallback_buf.resize(self.blob_bytes, 0);
-                }
-                let n = self
-                    .fallback
-                    .read_expert(layer as usize, expert_id as usize, fallback_buf)
-                    .map_err(|e| CpuError::InvalidDimensions(e.to_string()))?;
-                Ok(ExpertWeights::DiskFallback { len: n })
+            Some(PinnedChunkPtr {
+                ptr: (chunk_addr + coord.offset_in_chunk as u64) as *const u8,
+                len: blob_bytes,
+                chunk_id: coord.chunk_idx as u32,
+            })
+        },
+        move |chunk_id: u32| {
+            store_for_unpin.unpin_chunk(chunk_id as usize);
+        },
+        move |layer: u32, expert_id: u32, fallback_buf: &mut Vec<u8>| -> Result<usize, CpuError> {
+            if fallback_buf.len() < blob_bytes {
+                fallback_buf.resize(blob_bytes, 0);
             }
-            Err(e) => Err(CpuError::InvalidDimensions(e.to_string())),
-        }
-    }
-
-    fn unpin_chunk(&self, chunk_id: u32) {
-        let store = unsafe { &*(self.store_ptr as *const HostVmmExpertStore<'static>) };
-        store.unpin_chunk(chunk_id as usize);
-    }
+            fallback
+                .read_expert(
+                    layer as usize,
+                    expert_id as usize,
+                    &mut fallback_buf[..blob_bytes],
+                )
+                .map_err(|e| CpuError::InvalidDimensions(e.to_string()))
+        },
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn create_moe_bell_for_store<'a>(
+pub fn create_moe_bell_for_store(
     caps: &HardwareCaps,
-    bell_ctrl: &MappedBellBuffer<'a>,
-    bell_payload: &MappedBellBuffer<'a>,
-    expert_store: &HostVmmExpertStore<'a>,
+    bell_ctrl: &MappedBellBuffer,
+    bell_payload: &MappedBellBuffer,
+    expert_store: Arc<HostVmmExpertStore>,
     disk_fallback: Arc<dyn HostExpertDiskFallback>,
     expert_blob_bytes: usize,
     worker_cores: Vec<usize>,
     down_colmajor: bool,
 ) -> Result<MoeBell, ModelError> {
-    let bell_region = MappedBellRegion {
-        ctrl_ptr: bell_ctrl.host_ptr(),
-        ctrl_bytes: bell_ctrl.bytes(),
-        payload_ptr: bell_payload.host_ptr(),
-        payload_bytes: bell_payload.bytes(),
-    };
-    let bell_source: Arc<dyn ExpertWeightSource> = Arc::new(HostVmmBellSource::new(
-        expert_store,
-        disk_fallback,
-        expert_blob_bytes,
-    ));
+    let bell_region = bell_ctrl.as_bell_region(bell_payload)?;
+    let bell_source = build_bell_weight_source(expert_store, disk_fallback, expert_blob_bytes);
     let bell = MoeBell::with_cores(
         bell_region,
         worker_cores,
@@ -168,62 +151,168 @@ pub fn create_moe_bell_for_store<'a>(
     Ok(bell)
 }
 
+pub struct SharedBellRegistration {
+    client: SharedBellClient,
+}
+
+impl SharedBellRegistration {
+    pub fn client(&self) -> &SharedBellClient {
+        &self.client
+    }
+}
+
+impl std::ops::Deref for SharedBellRegistration {
+    type Target = SharedBellClient;
+
+    fn deref(&self) -> &Self::Target {
+        &self.client
+    }
+}
+
+impl Drop for SharedBellRegistration {
+    fn drop(&mut self) {
+        self.client
+            .shared_bell()
+            .unregister_source(self.client.source_id());
+    }
+}
+
+pub fn register_store_on_shared_bell(
+    shared_bell: &Arc<SharedMoeBell>,
+    bell_ctrl: &MappedBellBuffer,
+    bell_payload: &MappedBellBuffer,
+    expert_store: Arc<HostVmmExpertStore>,
+    disk_fallback: Arc<dyn HostExpertDiskFallback>,
+    down_colmajor: bool,
+) -> Result<SharedBellRegistration, ModelError> {
+    let region = bell_ctrl.as_bell_region(bell_payload)?;
+    let layout = BellSourceLayout::new(
+        expert_store.num_layers(),
+        expert_store.experts_per_layer(),
+        expert_store.expert_blob_bytes(),
+        expert_store.chunk_bytes(),
+    )
+    .with_region(region)
+    .with_down_colmajor(down_colmajor);
+    let primary: Arc<dyn ExpertHostSource> = expert_store;
+    let source = Arc::new(FallbackExpertHostSource::new(
+        primary,
+        move |layer, expert_id, dst| {
+            disk_fallback
+                .read_expert(layer, expert_id, dst)
+                .map_err(|e| CpuError::InvalidDimensions(e.to_string()))
+        },
+    ));
+    let id = shared_bell
+        .try_register_source(source, layout)
+        .map_err(|e| ModelError::InvalidConfig(format!("failed to register SharedMoeBell: {e}")))?;
+    Ok(SharedBellRegistration {
+        client: shared_bell.client(id),
+    })
+}
+
 pub fn seed_expert_cache_to_vram(
     rt: &CudaRuntime,
-    expert_store: &HostVmmExpertStore<'_>,
+    expert_store: &HostVmmExpertStore,
     disk_fallback: &dyn HostExpertDiskFallback,
     seeded_slots: Vec<SeededSlot>,
     expert_blob_bytes: usize,
 ) -> Result<(), ModelError> {
-    let mut tmp_expert: Vec<u8> = Vec::new();
-    let mut init_pins = Vec::with_capacity(256);
+    let mut fallback_pinned: Option<PinnedHostMmap> = None;
+    let mut init_leases: Vec<ChunkPinLease> = Vec::with_capacity(256);
     let mut init_dsts: Vec<CuDevicePtr> = Vec::with_capacity(256);
     let mut init_srcs: Vec<*const c_void> = Vec::with_capacity(256);
     let mut init_sizes: Vec<usize> = Vec::with_capacity(256);
+
+    let flush_batch = |leases: &mut Vec<ChunkPinLease>,
+                       dsts: &mut Vec<CuDevicePtr>,
+                       srcs: &mut Vec<*const c_void>,
+                       sizes: &mut Vec<usize>|
+     -> Result<(), ModelError> {
+        if leases.is_empty() {
+            return Ok(());
+        }
+        let copy_res = rt.memcpy_htod_batch_async(dsts, srcs, sizes, rt.copy_stream);
+        let sync_res = rt.blocking_sync_copy();
+        dsts.clear();
+        srcs.clear();
+        sizes.clear();
+        leases.clear();
+        copy_res?;
+        sync_res?;
+        Ok(())
+    };
+
     for slot_info in seeded_slots {
         if slot_info.dst_device_ptr == 0 {
             continue;
         }
-        if let Some(pinned) = expert_store.try_pin_expert(slot_info.layer, slot_info.expert_id)? {
+        let coord = expert_store.locate(slot_info.layer, slot_info.expert_id)?;
+        if let Ok(lease) = expert_store.pin_chunk_lease(coord.chunk_idx) {
+            let end = coord
+                .offset_in_chunk
+                .checked_add(expert_blob_bytes)
+                .ok_or_else(|| ModelError::InvalidConfig("expert slice offset overflow".into()))?;
+            let chunk_slice = lease.as_slice();
+            if end > chunk_slice.len() {
+                drop(lease);
+                return Err(ModelError::Cuda(CudaError::OutOfArena));
+            }
+            let exp_slice = &chunk_slice[coord.offset_in_chunk..end];
             init_dsts.push(slot_info.dst_device_ptr);
-            init_srcs.push(pinned.as_ptr() as *const c_void);
-            init_sizes.push(pinned.len());
-            init_pins.push(pinned);
-            if init_pins.len() >= 256 {
-                rt.memcpy_htod_batch_async(&init_dsts, &init_srcs, &init_sizes, rt.copy_stream)?;
-                rt.blocking_sync_copy()?;
-                init_dsts.clear();
-                init_srcs.clear();
-                init_sizes.clear();
-                init_pins.clear();
+            init_srcs.push(exp_slice.as_ptr() as *const c_void);
+            init_sizes.push(expert_blob_bytes);
+            init_leases.push(lease);
+            if init_leases.len() >= 256 {
+                flush_batch(
+                    &mut init_leases,
+                    &mut init_dsts,
+                    &mut init_srcs,
+                    &mut init_sizes,
+                )?;
             }
         } else {
-            if !init_pins.is_empty() {
-                rt.memcpy_htod_batch_async(&init_dsts, &init_srcs, &init_sizes, rt.copy_stream)?;
-                rt.blocking_sync_copy()?;
-                init_dsts.clear();
-                init_srcs.clear();
-                init_sizes.clear();
-                init_pins.clear();
+            flush_batch(
+                &mut init_leases,
+                &mut init_dsts,
+                &mut init_srcs,
+                &mut init_sizes,
+            )?;
+            if fallback_pinned.is_none() {
+                fallback_pinned = Some(PinnedHostMmap::alloc_and_register(
+                    expert_store.runtime(),
+                    expert_blob_bytes.max(4096),
+                    0,
+                )?);
             }
-            if tmp_expert.len() < expert_blob_bytes {
-                tmp_expert.resize(expert_blob_bytes, 0);
-            }
-            disk_fallback.read_expert(slot_info.layer, slot_info.expert_id, &mut tmp_expert)?;
-            rt.copy_htod_async(slot_info.dst_device_ptr, &tmp_expert, rt.copy_stream)?;
+            let stage = fallback_pinned.as_mut().expect("allocated above");
+            disk_fallback.read_expert(
+                slot_info.layer,
+                slot_info.expert_id,
+                &mut stage.as_bytes_mut()[..expert_blob_bytes],
+            )?;
+            rt.copy_htod_pinned_async(
+                slot_info.dst_device_ptr,
+                stage,
+                0,
+                expert_blob_bytes,
+                rt.copy_stream,
+            )?;
             rt.blocking_sync_copy()?;
         }
     }
-    if !init_pins.is_empty() {
-        rt.memcpy_htod_batch_async(&init_dsts, &init_srcs, &init_sizes, rt.copy_stream)?;
-        rt.blocking_sync_copy()?;
-    }
+    flush_batch(
+        &mut init_leases,
+        &mut init_dsts,
+        &mut init_srcs,
+        &mut init_sizes,
+    )?;
     Ok(())
 }
 
 pub fn poll_and_sync_promotions_common(
-    rt: &CudaRuntime,
-    expert_store: &HostVmmExpertStore<'_>,
+    _rt: &CudaRuntime,
+    _expert_store: &HostVmmExpertStore,
     expert_cache: &mut ExpertCacheBank,
     in_flight_promotions: &mut Vec<InFlightPromotionBatch>,
     sync_all: bool,
@@ -234,9 +323,9 @@ pub fn poll_and_sync_promotions_common(
     let mut remaining = Vec::new();
     let mut any_completed = false;
     let mut iter = std::mem::take(in_flight_promotions).into_iter();
-    while let Some(batch) = iter.next() {
+    while let Some(mut batch) = iter.next() {
         let ready = if sync_all {
-            match rt.synchronize_event(batch.event) {
+            match batch.event.synchronize() {
                 Ok(()) => true,
                 Err(e) => {
                     remaining.push(batch);
@@ -246,7 +335,7 @@ pub fn poll_and_sync_promotions_common(
                 }
             }
         } else {
-            match rt.event_is_ready(batch.event) {
+            match batch.event.query_ready() {
                 Ok(r) => r,
                 Err(e) => {
                     remaining.push(batch);
@@ -257,11 +346,9 @@ pub fn poll_and_sync_promotions_common(
             }
         };
         if ready {
-            let _ = rt.destroy_event(batch.event);
-            for cidx in batch.pinned_chunks {
-                expert_store.unpin_chunk(cidx);
-            }
-            let mut ops_iter = batch.ops.into_iter();
+            batch.leases.clear();
+            let ops = std::mem::take(&mut batch.ops);
+            let mut ops_iter = ops.into_iter();
             while let Some(op) = ops_iter.next() {
                 if let Err(e) = expert_cache.complete_promotion(&op) {
                     expert_cache.abort_promotion(&op);
@@ -282,23 +369,20 @@ pub fn poll_and_sync_promotions_common(
     Ok(any_completed)
 }
 
-struct PromoBatchPinGuard<'a> {
+struct PromoBatchLeaseGuard<'a> {
     rt: &'a CudaRuntime,
     stream: CuStream,
-    store: &'a HostVmmExpertStore<'a>,
-    pins: Vec<usize>,
+    leases: Vec<ChunkPinLease>,
     needs_sync: bool,
 }
 
-impl Drop for PromoBatchPinGuard<'_> {
+impl Drop for PromoBatchLeaseGuard<'_> {
     fn drop(&mut self) {
-        if !self.pins.is_empty() {
+        if !self.leases.is_empty() {
             if self.needs_sync {
                 let _ = self.rt.blocking_sync_stream(self.stream);
             }
-            for cidx in self.pins.drain(..) {
-                self.store.unpin_chunk(cidx);
-            }
+            self.leases.clear();
         }
     }
 }
@@ -307,8 +391,8 @@ impl Drop for PromoBatchPinGuard<'_> {
 pub fn schedule_async_promotions_common(
     rt: &CudaRuntime,
     promo_stream: CuStream,
-    promo_comp_ev: CuEvent,
-    expert_store: &HostVmmExpertStore<'_>,
+    promo_comp_ev: &OwnedCuEvent,
+    expert_store: &HostVmmExpertStore,
     disk_fallback: &dyn HostExpertDiskFallback,
     expert_cache: &mut ExpertCacheBank,
     in_flight_promotions: &mut Vec<InFlightPromotionBatch>,
@@ -319,28 +403,28 @@ pub fn schedule_async_promotions_common(
         return Ok(false);
     }
     const PROMO_SUB_BATCH: usize = 64;
+    let store_rt = expert_store.runtime();
     let mut queued_iter = queued.into_iter();
     let mut batch_ops: Vec<AsyncPromotionOp> = Vec::with_capacity(PROMO_SUB_BATCH);
     let mut cur_op: Option<AsyncPromotionOp> = None;
 
     let res: Result<(), ModelError> = (|| {
-        rt.record_event(promo_comp_ev, rt.compute_stream)?;
-        rt.stream_wait_event(promo_stream, promo_comp_ev)?;
+        promo_comp_ev.record(rt.compute_stream)?;
+        promo_comp_ev.stream_wait(promo_stream)?;
 
-        let mut pin_guard = PromoBatchPinGuard {
+        let mut lease_guard = PromoBatchLeaseGuard {
             rt,
             stream: promo_stream,
-            store: expert_store,
-            pins: Vec::with_capacity(PROMO_SUB_BATCH),
+            leases: Vec::with_capacity(PROMO_SUB_BATCH),
             needs_sync: false,
         };
         let mut batch_dsts: Vec<CuDevicePtr> = Vec::with_capacity(PROMO_SUB_BATCH);
         let mut batch_srcs: Vec<*const c_void> = Vec::with_capacity(PROMO_SUB_BATCH);
         let mut batch_sizes: Vec<usize> = Vec::with_capacity(PROMO_SUB_BATCH);
-        let mut fb_tmp: Vec<u8> = Vec::new();
+        let mut fb_pinned: Option<PinnedHostMmap> = None;
 
         let flush_sub_batch = |batch_ops: &mut Vec<AsyncPromotionOp>,
-                               pin_guard: &mut PromoBatchPinGuard<'_>,
+                               lease_guard: &mut PromoBatchLeaseGuard<'_>,
                                batch_dsts: &mut Vec<CuDevicePtr>,
                                batch_srcs: &mut Vec<*const c_void>,
                                batch_sizes: &mut Vec<usize>,
@@ -349,21 +433,18 @@ pub fn schedule_async_promotions_common(
             if batch_ops.is_empty() {
                 return Ok(());
             }
-            pin_guard.needs_sync = true;
+            lease_guard.needs_sync = true;
             rt.memcpy_htod_batch_async(batch_dsts, batch_srcs, batch_sizes, promo_stream)?;
             batch_dsts.clear();
             batch_srcs.clear();
             batch_sizes.clear();
-            let ev = rt.create_blocking_event()?;
-            if let Err(e) = rt.record_event(ev, promo_stream) {
-                let _ = rt.destroy_event(ev);
-                return Err(ModelError::Cuda(e));
-            }
-            let committed_pins = std::mem::take(&mut pin_guard.pins);
-            pin_guard.needs_sync = false;
+            let ev = OwnedCuEvent::new_blocking(store_rt)?;
+            ev.record(promo_stream)?;
+            let committed_leases = std::mem::take(&mut lease_guard.leases);
+            lease_guard.needs_sync = false;
             in_flight.push(InFlightPromotionBatch {
                 ops: std::mem::take(batch_ops),
-                pinned_chunks: committed_pins,
+                leases: committed_leases,
                 event: ev,
             });
             Ok(())
@@ -378,19 +459,30 @@ pub fn schedule_async_promotions_common(
                 continue;
             }
             cur_op = Some(op);
-            if let Some(pinned) = expert_store.try_pin_expert(op.layer, op.expert_id)? {
+            let coord = expert_store.locate(op.layer, op.expert_id)?;
+            if let Ok(lease) = expert_store.pin_chunk_lease(coord.chunk_idx) {
+                let end = coord
+                    .offset_in_chunk
+                    .checked_add(expert_blob_bytes)
+                    .ok_or_else(|| {
+                        ModelError::InvalidConfig("promotion offset_in_chunk overflow".into())
+                    })?;
+                let slice = lease.as_slice();
+                if end > slice.len() {
+                    drop(lease);
+                    return Err(ModelError::Cuda(CudaError::OutOfArena));
+                }
+                let exp_slice = &slice[coord.offset_in_chunk..end];
                 batch_dsts.push(op.dst_device_ptr);
-                batch_srcs.push(pinned.as_ptr() as *const c_void);
-                batch_sizes.push(pinned.len());
-                let cidx = pinned.chunk_idx();
-                std::mem::forget(pinned);
-                pin_guard.pins.push(cidx);
+                batch_srcs.push(exp_slice.as_ptr() as *const c_void);
+                batch_sizes.push(expert_blob_bytes);
+                lease_guard.leases.push(lease);
                 batch_ops.push(op);
                 cur_op = None;
                 if batch_ops.len() >= PROMO_SUB_BATCH {
                     flush_sub_batch(
                         &mut batch_ops,
-                        &mut pin_guard,
+                        &mut lease_guard,
                         &mut batch_dsts,
                         &mut batch_srcs,
                         &mut batch_sizes,
@@ -400,44 +492,48 @@ pub fn schedule_async_promotions_common(
             } else {
                 flush_sub_batch(
                     &mut batch_ops,
-                    &mut pin_guard,
+                    &mut lease_guard,
                     &mut batch_dsts,
                     &mut batch_srcs,
                     &mut batch_sizes,
                     in_flight_promotions,
                 )?;
-                if fb_tmp.len() < expert_blob_bytes {
-                    fb_tmp.resize(expert_blob_bytes, 0);
+                if fb_pinned.is_none() {
+                    fb_pinned = Some(PinnedHostMmap::alloc_and_register(
+                        store_rt,
+                        expert_blob_bytes.max(4096),
+                        0,
+                    )?);
                 }
-                disk_fallback.read_expert(op.layer, op.expert_id, &mut fb_tmp)?;
-                let ev = rt.create_blocking_event()?;
-                let copy_res = rt.copy_htod_async_raw(
+                let stage = fb_pinned.as_mut().expect("allocated above");
+                disk_fallback.read_expert(
+                    op.layer,
+                    op.expert_id,
+                    &mut stage.as_bytes_mut()[..expert_blob_bytes],
+                )?;
+                let ev = OwnedCuEvent::new_blocking(store_rt)?;
+                if let Err(e) = rt.copy_htod_pinned_async(
                     op.dst_device_ptr,
-                    fb_tmp.as_ptr() as *const c_void,
+                    stage,
+                    0,
                     expert_blob_bytes,
                     promo_stream,
-                );
-                if let Err(e) = copy_res {
+                ) {
                     let _ = rt.blocking_sync_stream(promo_stream);
-                    let _ = rt.destroy_event(ev);
                     return Err(ModelError::Cuda(e));
                 }
-                let rec_res = rt.record_event(ev, promo_stream);
-                let sync_res = if rec_res.is_ok() {
-                    rt.synchronize_event(ev)
-                } else {
+                if let Err(e) = ev.record(promo_stream) {
                     let _ = rt.blocking_sync_stream(promo_stream);
-                    rec_res
-                };
-                let _ = rt.destroy_event(ev);
-                sync_res?;
+                    return Err(ModelError::Cuda(e));
+                }
+                ev.synchronize()?;
                 expert_cache.complete_promotion(&op)?;
                 cur_op = None;
             }
         }
         flush_sub_batch(
             &mut batch_ops,
-            &mut pin_guard,
+            &mut lease_guard,
             &mut batch_dsts,
             &mut batch_srcs,
             &mut batch_sizes,
@@ -540,7 +636,7 @@ pub fn select_prefill_cpu_cold_groups(
 }
 
 pub fn side_stream_overlap_fork_join<F, G>(
-    side_fj: &SideStreamForkJoin<'_>,
+    side_fj: &SideStreamForkJoin,
     compute_stream: CuStream,
     on_side: F,
     on_compute: G,

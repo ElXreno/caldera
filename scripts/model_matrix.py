@@ -1121,6 +1121,8 @@ def run_model_scenarios(
             and r_720_cold["status"] == 200
             and r_720_hit["status"] == 200
             and r_1440_cold["status"] == 200
+            and bool(r_720_cold.get("content", "").strip())
+            and bool(r_1440_cold.get("content", "").strip())
             and t720 < 1000.0
             and t720_hit < 300.0
             and t1440 < 2500.0

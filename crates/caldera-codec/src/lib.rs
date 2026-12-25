@@ -1,8 +1,11 @@
+#![forbid(unsafe_code)]
+
 pub mod dialect;
 pub mod glimmer;
 pub mod grammar;
 pub mod hf;
 pub mod parser;
+pub mod profile;
 pub mod schema;
 pub mod tekken;
 pub mod template;
@@ -27,6 +30,10 @@ pub use parser::{
     ParseEvent, ParsedToolCall, RecoveryAction, StepOutcome, StreamingToolParser, ToolParserConfig,
     unclosed_think_close_tag,
 };
+pub use profile::{
+    DialectProfile, NoVocab, ProfileStreamParser, ReplyForm, ToolArgEncoding, ToolForm,
+    TriggerSpec, VocabLookup,
+};
 pub use schema::{SchemaValidationError, validate_json_schema};
 pub use tekken::{MISTRAL5_TEKKEN_PATTERN, MistralTekkenCodec};
 pub use template::{ChatTemplateRenderer, TokenizerConfig, normalize_mistral_reasoning_effort};
@@ -34,10 +41,9 @@ pub use vision::{
     ChatContentPart, ImageAttachment, MAX_IMAGE_PAYLOAD_BYTES, MAX_IMAGE_PIXELS,
     MistralVisionTokenSpec, PendingImageEntry, blake3_hex_prefix, decode_base64,
     decode_image_base64, expand_mistral_image_block_tokens, format_image_placeholder,
-    format_mistral_image_block_str, has_pending_token_images, normalize_image_media_type,
-    parse_data_uri_image, plan_mistral_image_cells, probe_image_dimensions, probe_image_info,
-    promote_staged_images_for_tokens, stage_rendered_images, summarize_data_uri_image,
-    take_pending_images_for_tokens, validate_image_bytes,
+    format_mistral_image_block_str, normalize_image_media_type, parse_data_uri_image,
+    plan_mistral_image_cells, probe_image_dimensions, probe_image_info, summarize_data_uri_image,
+    validate_image_bytes,
 };
 
 use llguidance::toktrie::TokEnv;
@@ -348,11 +354,17 @@ pub trait ChatCodec: Send + Sync {
     fn decode(&self, tokens: &[u32]) -> Result<String, CodecError>;
     fn decode_raw(&self, tokens: &[u32]) -> Result<String, CodecError>;
     fn render_chat(&self, request: &ChatRenderRequest) -> Result<String, CodecError>;
+    fn render_chat_with_images(
+        &self,
+        request: &ChatRenderRequest,
+    ) -> Result<(String, Vec<PendingImageEntry>), CodecError> {
+        let rendered = self.render_chat(request)?;
+        Ok((rendered, Vec::new()))
+    }
     fn tok_env(&self) -> Result<TokEnv, CodecError>;
     fn encode_chat(&self, request: &ChatRenderRequest) -> Result<EncodedChat, CodecError> {
-        let rendered = self.render_chat(request)?;
+        let (rendered, images) = self.render_chat_with_images(request)?;
         let tokens = self.encode(&rendered)?;
-        let images = crate::vision::take_pending_images_for_tokens(&tokens).unwrap_or_default();
         Ok(EncodedChat {
             rendered,
             tokens,
@@ -1822,7 +1834,9 @@ mod tests {
         assert_eq!(encoded.images[0].rows, 2);
         assert!(encoded.rendered.contains("<|vision_start|>"));
         assert!(!encoded.tokens.is_empty());
-        assert!(take_pending_images_for_tokens(&encoded.tokens).is_none());
+        let (rendered2, imgs2) = qwen_codec.render_chat_with_images(&req).unwrap();
+        assert_eq!(rendered2, encoded.rendered);
+        assert_eq!(imgs2, encoded.images);
     }
 
     #[test]
@@ -2357,7 +2371,7 @@ mod tests {
         {
             let eng_clone = engine.clone();
             let handle = std::thread::spawn(move || {
-                let before = crate::grammar::current_thread_affinity_bits().unwrap();
+                let before = caldera_hal::allowed_cpu_set();
                 {
                     let mut ctrl = eng_clone
                         .create_lazy_controller(LazyGrammarConfig::immediate_json_schema(
@@ -2367,11 +2381,157 @@ mod tests {
                         .unwrap();
                     let _ = ctrl.compute_mask().unwrap();
                 }
-                let after = crate::grammar::current_thread_affinity_bits().unwrap();
+                let after = caldera_hal::allowed_cpu_set();
                 assert_eq!(before, after);
             });
             handle.join().unwrap();
         }
+    }
+
+    #[test]
+    fn basalt_tok_bundle_loads_synthetic_tekken_and_glimmer_codecs() {
+        use caldera_formats::{
+            BASALT_FILE_HEADER_BYTES, BASALT_HEADER_BYTES, BASALT_MAGIC,
+            BASALT_SECTION_ENTRY_BYTES, sha256,
+        };
+        let build_basalt = |sections: &[(&str, &[u8])]| -> Vec<u8> {
+            let mut cursor = BASALT_HEADER_BYTES as u64;
+            let mut placed: Vec<(&str, u64, &[u8])> = Vec::with_capacity(sections.len());
+            for &(name, data) in sections {
+                placed.push((name, cursor, data));
+                cursor += (data.len() as u64).div_ceil(4096).max(1) * 4096;
+            }
+            let mut buf = vec![0u8; cursor as usize];
+            buf[0..8].copy_from_slice(&BASALT_MAGIC);
+            buf[8..12].copy_from_slice(&2u32.to_le_bytes());
+            buf[12..16].copy_from_slice(&(placed.len() as u32).to_le_bytes());
+            buf[16..24].copy_from_slice(&cursor.to_le_bytes());
+            for (i, &(name, off, data)) in placed.iter().enumerate() {
+                let e = BASALT_FILE_HEADER_BYTES + i * BASALT_SECTION_ENTRY_BYTES;
+                let nb = name.as_bytes();
+                buf[e..e + nb.len()].copy_from_slice(nb);
+                buf[e + 64..e + 72].copy_from_slice(&off.to_le_bytes());
+                buf[e + 72..e + 80].copy_from_slice(&(data.len() as u64).to_le_bytes());
+                buf[e + 80..e + 112].copy_from_slice(&sha256(data));
+                buf[e + 112] = 0;
+                buf[off as usize..off as usize + data.len()].copy_from_slice(data);
+            }
+            buf
+        };
+
+        let dir =
+            std::env::temp_dir().join(format!("caldera_codec_basalt_tok_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut vocab_map = serde_json::Map::new();
+        let mut ttypes = Vec::new();
+        let mut id = 0u32;
+        for ch in ['a', 'b', 'c', 'h', 'i', ' ', '!', '\n'] {
+            let sym = match ch {
+                ' ' => "\u{0120}".to_string(),
+                '\n' => "\u{010a}".to_string(),
+                c => c.to_string(),
+            };
+            vocab_map.insert(sym, json!(id));
+            ttypes.push(1u32);
+            id += 1;
+        }
+        for sp in [
+            "<s>",
+            "</s>",
+            "[INST]",
+            "[/INST]",
+            "<|begin_of_text|>",
+            "<|end_of_text|>",
+            "<|start|>",
+            "<|message|>",
+            "<|eom|>",
+            "<|eot|>",
+        ] {
+            vocab_map.insert(sp.to_string(), json!(id));
+            ttypes.push(3u32);
+            id += 1;
+        }
+        let vocab_bytes = serde_json::to_vec(&vocab_map).unwrap();
+        let merges_bytes = b"#version: 0.2\n".to_vec();
+        let ttypes_bytes = serde_json::to_vec(&ttypes).unwrap();
+
+        let m5_meta = serde_json::to_vec(&json!({
+            "format": "basalt",
+            "version": 2,
+            "arch": "mistral5",
+            "gguf_kv": {
+                "general.architecture": "mistral5",
+                "tokenizer.ggml.bos_token_id": 8,
+                "tokenizer.ggml.eos_token_id": 9
+            },
+            "tensors": {}
+        }))
+        .unwrap();
+        let m5_path = dir.join("m5.basalt");
+        std::fs::write(
+            &m5_path,
+            build_basalt(&[
+                ("meta", &m5_meta),
+                ("tokenizer/vocab.json", &vocab_bytes),
+                ("tokenizer/merges.txt", &merges_bytes),
+                ("tokenizer/token_type.json", &ttypes_bytes),
+            ]),
+        )
+        .unwrap();
+        let m5_codec = MistralTekkenCodec::from_basalt_file(&m5_path).unwrap();
+        assert_eq!(m5_codec.dialect(), ChatDialect::MistralTekken);
+        let m5_enc = m5_codec
+            .encode_chat(&ChatRenderRequest {
+                messages: vec![ChatMessage::user("hi")],
+                add_generation_prompt: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(m5_enc.rendered.contains("[INST]hi[/INST]"));
+        assert!(!m5_enc.tokens.is_empty());
+
+        let gl_meta = serde_json::to_vec(&json!({
+            "format": "basalt",
+            "version": 2,
+            "arch": "museglimmer",
+            "gguf_kv": {
+                "general.architecture": "museglimmer",
+                "tokenizer.ggml.bos_token_id": 12,
+                "tokenizer.ggml.eos_token_id": 17
+            },
+            "tensors": {}
+        }))
+        .unwrap();
+        let gl_path = dir.join("gl.basalt");
+        std::fs::write(
+            &gl_path,
+            build_basalt(&[
+                ("meta", &gl_meta),
+                ("tokenizer/vocab.json", &vocab_bytes),
+                ("tokenizer/merges.txt", &merges_bytes),
+                ("tokenizer/token_type.json", &ttypes_bytes),
+            ]),
+        )
+        .unwrap();
+        let gl_codec = MuseGlimmerCodec::from_basalt_file(&gl_path).unwrap();
+        assert_eq!(gl_codec.dialect(), ChatDialect::MuseGlimmer);
+        let gl_enc = gl_codec
+            .encode_chat(&ChatRenderRequest {
+                messages: vec![ChatMessage::user("hi")],
+                add_generation_prompt: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            gl_enc
+                .rendered
+                .contains("<|start|>user<|message|>hi<|eot|>")
+        );
+        assert!(!gl_enc.tokens.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     mod prop_tests {

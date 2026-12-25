@@ -3,7 +3,7 @@ use super::{
     Mistral5Model, MoeWeightPtrs,
 };
 use crate::common::adapters::lora_slot_index;
-use crate::common::{MatrixWeightPtr, align_up, check_cu};
+use crate::common::{MatrixWeightPtr, align_up};
 use crate::{Mistral5BlockSpec, ModelError};
 use caldera_cpu::mxfp4_sparse_down_fits;
 use caldera_cuda::{
@@ -24,7 +24,7 @@ use caldera_hal::DType;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-impl<'a> Mistral5Model<'a> {
+impl Mistral5Model {
     pub(super) fn linear_mxfp8(
         &self,
         stream: CuStream,
@@ -415,14 +415,12 @@ impl<'a> Mistral5Model<'a> {
                     enable_pdl,
                 },
             )?;
-            unsafe {
-                check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                    dst_conv_layer,
-                    src_conv_layer,
-                    self.conv_state_layer_bytes,
-                    stream,
-                ))?;
-            }
+            self.rt.copy_dtod_async(
+                dst_conv_layer,
+                src_conv_layer,
+                self.conv_state_layer_bytes,
+                stream,
+            )?;
             self.kernels.gdp_conv_prep(
                 stream,
                 GdpConvPrepParams {
@@ -569,14 +567,8 @@ impl<'a> Mistral5Model<'a> {
             let src_s_layer = seq_s_base + (gdp_idx * layer_stride) as u64;
             let dst_s_layer = ckpt_dst_dev + (gdp_idx * layer_stride) as u64;
             run_scan_range(0, split_t, 1)?;
-            unsafe {
-                check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                    dst_s_layer,
-                    src_s_layer,
-                    self.s_state_layer_bytes,
-                    stream,
-                ))?;
-            }
+            self.rt
+                .copy_dtod_async(dst_s_layer, src_s_layer, self.s_state_layer_bytes, stream)?;
             run_scan_range(split_t, tail_t, 1)?;
         } else {
             run_scan_range(0, tokens_per_seq, batch)?;

@@ -152,7 +152,14 @@
 
     if (Array.isArray(data.models)) renderModels(data.models);
     if (Array.isArray(data.slots)) renderSlots(data.slots);
-    if (data.hardware) renderHardware(data.hardware);
+    if (data.hardware || data.vram_broker || data.host_memory_broker || data.gpu_scheduler) {
+      renderHardware(
+        data.hardware || {},
+        data.vram_broker || null,
+        data.host_memory_broker || null,
+        data.gpu_scheduler || null
+      );
+    }
     if (data.stats) renderStats(data.stats);
   }
 
@@ -168,10 +175,20 @@
     bar.innerHTML = models
       .map((m) => {
         const res = m.residency || "Cold";
-        const activeCls = m.active ? " is-active" : "";
+        const hostRam = m.host_ram_mib != null ? m.host_ram_mib : m.ram_mib || 0;
+        const transitioning = res === "Loading" || res === "Demoting" || res === "Promoting";
+        const cardCls =
+          res === "CoResidentVram" || m.active
+            ? " is-active"
+            : res === "WarmRam"
+              ? " is-warm"
+              : "";
+        const loadDisabled = transitioning || res === "CoResidentVram" ? " disabled" : "";
+        const demoteDisabled = transitioning || res !== "CoResidentVram" ? " disabled" : "";
+        const unloadDisabled = transitioning || res === "Cold" ? " disabled" : "";
         return (
           '<div class="model-card' +
-          activeCls +
+          cardCls +
           '">' +
           '<div class="model-top">' +
           '<span class="model-id" title="' +
@@ -189,8 +206,8 @@
           "<span>VRAM " +
           (m.vram_mib || 0) +
           " MiB</span>" +
-          "<span>RAM " +
-          (m.ram_mib || 0) +
+          "<span>Host RAM " +
+          hostRam +
           " MiB</span>" +
           (m.ctx_size ? "<span>ctx " + m.ctx_size + "</span>" : "") +
           (m.kv_dtype ? "<span>kv " + esc(m.kv_dtype) + "</span>" : "") +
@@ -201,10 +218,19 @@
           '<div class="model-actions">' +
           '<button class="btn btn-sm" data-model-load="' +
           esc(m.id) +
-          '">Load</button>' +
+          '"' +
+          loadDisabled +
+          ">Load</button>" +
+          '<button class="btn btn-sm btn-warn-ghost" data-model-demote="' +
+          esc(m.id) +
+          '"' +
+          demoteDisabled +
+          ">Demote</button>" +
           '<button class="btn btn-sm btn-danger-ghost" data-model-unload="' +
           esc(m.id) +
-          '">Unload</button>' +
+          '"' +
+          unloadDisabled +
+          ">Unload</button>" +
           "</div>" +
           "</div>"
         );
@@ -217,6 +243,19 @@
         btn.disabled = true;
         try {
           await fetch("/api/ui/models/" + encodeURIComponent(id) + "/load", { method: "POST" });
+        } finally {
+          btn.disabled = false;
+          fetchState();
+        }
+      });
+    });
+
+    bar.querySelectorAll("[data-model-demote]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.getAttribute("data-model-demote");
+        btn.disabled = true;
+        try {
+          await fetch("/api/ui/models/" + encodeURIComponent(id) + "/demote", { method: "POST" });
         } finally {
           btn.disabled = false;
           fetchState();
@@ -400,7 +439,22 @@
       .join("");
   }
 
-  function renderHardware(hw) {
+  function renderKvGrid(id, rows) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.innerHTML = rows
+      .map(
+        (r) =>
+          '<div class="hw-kv"><span class="hw-kv-label">' +
+          esc(r[0]) +
+          '</span><span class="hw-kv-val">' +
+          esc(r[1]) +
+          "</span></div>"
+      )
+      .join("");
+  }
+
+  function renderHardware(hw, vramBroker, hostBroker, gpuSched) {
     const vTotal = Math.max(hw.vram_total_mib || 0, (hw.vram_used_mib || 0) + (hw.vram_free_mib || 0));
     const weights = hw.vram_weights_mib || 0;
     const experts = hw.vram_experts_mib || 0;
@@ -435,6 +489,106 @@
       { label: "System", val: rOther, color: "#fbbf24" },
       { label: "Available", val: rAvail, color: "#1f293d" },
     ]);
+
+    const vbSum = document.getElementById("hw-vram-broker-summary");
+    if (vramBroker) {
+      const totalSlabs = Number(vramBroker.total_physical_slabs || 0);
+      const freeSlabs = Number(vramBroker.free_physical_slabs || 0);
+      const transientSlabs = Number(vramBroker.transient_slabs || 0);
+      const leasedSlabs = Math.max(0, totalSlabs - freeSlabs - transientSlabs);
+      if (vbSum) {
+        vbSum.textContent =
+          "free " +
+          freeSlabs +
+          " / total " +
+          totalSlabs +
+          " slabs | budget " +
+          (vramBroker.budget_mib || 0) +
+          " MiB";
+      }
+      renderStacked("hw-vram-broker-bar", "hw-vram-broker-legend", Math.max(1, totalSlabs), [
+        { label: "Leased", val: leasedSlabs, color: "#38bdf8" },
+        { label: "Transient", val: transientSlabs, color: "#fbbf24" },
+        { label: "Free", val: freeSlabs, color: "#1f293d" },
+      ]);
+      renderKvGrid("hw-vram-broker-stats", [
+        ["Budget", (vramBroker.budget_mib || 0) + " MiB"],
+        ["Headroom", (vramBroker.headroom_mib || 0) + " MiB"],
+        ["Free / Total", freeSlabs + " / " + totalSlabs],
+        ["Transient", String(transientSlabs)],
+        ["Swaps", String(vramBroker.swap_count || 0)],
+        ["Reclaims", String(vramBroker.reclaim_count || 0)],
+      ]);
+    } else if (vbSum) {
+      vbSum.textContent = "unavailable";
+      renderKvGrid("hw-vram-broker-stats", []);
+    }
+
+    const hbSum = document.getElementById("hw-host-broker-summary");
+    if (hostBroker) {
+      const tiers = Array.isArray(hostBroker.tier_mib) ? hostBroker.tier_mib : [0, 0, 0, 0];
+      const evicts = Array.isArray(hostBroker.evictions_by_tier)
+        ? hostBroker.evictions_by_tier
+        : [0, 0, 0, 0];
+      const t0 = Number(tiers[0] || 0);
+      const t1 = Number(tiers[1] || 0);
+      const t2 = Number(tiers[2] || 0);
+      const t3 = Number(tiers[3] || 0);
+      const tracked = t0 + t1 + t2 + t3;
+      const psiLabel =
+        hostBroker.psi_some_avg10 != null ? fmt(hostBroker.psi_some_avg10, 2) + "%" : "--";
+      const cgMax =
+        hostBroker.cgroup_max_mib != null ? hostBroker.cgroup_max_mib + " MiB" : "unbounded";
+      const cgCur =
+        hostBroker.cgroup_current_mib != null ? hostBroker.cgroup_current_mib + " MiB" : "--";
+      if (hbSum) {
+        hbSum.textContent =
+          "PSI some_avg10 " + psiLabel + " | MemoryMax " + cgMax;
+      }
+      renderStacked("hw-host-broker-bar", "hw-host-broker-legend", Math.max(1, tracked), [
+        { label: "PrefixRam", val: t0, color: "#34d399" },
+        { label: "WarmRamStandby", val: t1, color: "#fbbf24" },
+        { label: "HostExpertVmm", val: t2, color: "#38bdf8" },
+        { label: "AccountedPinned", val: t3, color: "#a78bfa" },
+      ]);
+      renderKvGrid("hw-host-broker-stats", [
+        ["PrefixRam", t0 + " MiB (ev " + (evicts[0] || 0) + ")"],
+        ["WarmRamStandby", t1 + " MiB (ev " + (evicts[1] || 0) + ")"],
+        ["HostExpertVmm", t2 + " MiB (ev " + (evicts[2] || 0) + ")"],
+        ["AccountedPinned", t3 + " MiB (ev " + (evicts[3] || 0) + ")"],
+        ["MemAvailable", (hostBroker.mem_available_mib || 0) + " MiB"],
+        ["Cgroup Current", cgCur],
+        ["Cgroup Max", cgMax],
+        ["PSI some_avg10", psiLabel],
+      ]);
+    } else if (hbSum) {
+      hbSum.textContent = "unavailable";
+      renderKvGrid("hw-host-broker-stats", []);
+    }
+
+    const gsSum = document.getElementById("hw-sched-summary");
+    if (gpuSched) {
+      if (gsSum) {
+        gsSum.textContent =
+          "quanta " +
+          (gpuSched.total_quanta || 0) +
+          " | switches " +
+          (gpuSched.round_robin_switches || 0) +
+          " | aux promo " +
+          (gpuSched.aux_promotions || 0);
+      }
+      renderKvGrid("hw-sched-stats", [
+        ["Queued Interactive", String(gpuSched.queued_interactive || 0)],
+        ["Queued Aux", String(gpuSched.queued_aux || 0)],
+        ["Queued Background", String(gpuSched.queued_background || 0)],
+        ["Total Quanta", String(gpuSched.total_quanta || 0)],
+        ["RR Switches", String(gpuSched.round_robin_switches || 0)],
+        ["Aux Promotions", String(gpuSched.aux_promotions || 0)],
+      ]);
+    } else if (gsSum) {
+      gsSum.textContent = "unavailable";
+      renderKvGrid("hw-sched-stats", []);
+    }
   }
 
   function renderLogs() {

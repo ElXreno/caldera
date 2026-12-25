@@ -1,10 +1,11 @@
 use crate::{
-    CuDevicePtr, CuFunction, CuModule, CuStream, CudaError, CudaRuntime, GemmBackend, GemmExOp,
-    GemmOp, NvrtcApi, cu_ok,
+    CuDevicePtr, CuFunction, CuModule, CuStream, CudaError, CudaRuntime, CudaRuntimeRef,
+    GemmBackend, GemmExOp, GemmOp, NvrtcApi, cu_ok,
 };
 use caldera_hal::DType;
 use std::ffi::{CString, c_void};
 use std::path::Path;
+use std::sync::Arc;
 
 const NVRTC_GEMM_SRC: &str = r#"
 typedef unsigned char u8;
@@ -981,8 +982,8 @@ fn load_fn(rt: &CudaRuntime, module: CuModule, name: &str) -> Result<CuFunction,
     Ok(f)
 }
 
-pub struct NvrtcGemmBackend<'a> {
-    rt: &'a CudaRuntime,
+pub struct NvrtcGemmBackend {
+    rt: Arc<CudaRuntime>,
     module: CuModule,
     bf16_nt: CuFunction,
     bf16_nt_64: CuFunction,
@@ -996,11 +997,12 @@ pub struct NvrtcGemmBackend<'a> {
     pub cache_hit: bool,
 }
 
-unsafe impl Send for NvrtcGemmBackend<'_> {}
-unsafe impl Sync for NvrtcGemmBackend<'_> {}
+unsafe impl Send for NvrtcGemmBackend {}
+unsafe impl Sync for NvrtcGemmBackend {}
 
-impl<'a> NvrtcGemmBackend<'a> {
-    pub fn new(rt: &'a CudaRuntime, cache_dir: Option<&Path>) -> Result<Self, CudaError> {
+impl NvrtcGemmBackend {
+    pub fn new(rt: impl CudaRuntimeRef, cache_dir: Option<&Path>) -> Result<Self, CudaError> {
+        let rt = rt.into_runtime_arc();
         rt.bind_current_thread()?;
         let nvrtc = NvrtcApi::load()?;
         let default_cache = if cache_dir.is_none() {
@@ -1017,24 +1019,24 @@ impl<'a> NvrtcGemmBackend<'a> {
             eff_cache,
         )?;
         let (module, prog) =
-            nvrtc.load_module_with_cache_fallback(rt, prog, NVRTC_GEMM_SRC, &arch, eff_cache)?;
+            nvrtc.load_module_with_cache_fallback(&rt, prog, NVRTC_GEMM_SRC, &arch, eff_cache)?;
         let res = (|| -> Result<Self, CudaError> {
-            let bf16_nt = load_fn(rt, module, "nvrtc_gemm_bf16_nt")?;
-            let bf16_nt_64 = load_fn(rt, module, "nvrtc_gemm_bf16_nt_64")?;
-            let bf16_gen = load_fn(rt, module, "nvrtc_gemm_bf16_gen")?;
-            let f16_nt = load_fn(rt, module, "nvrtc_gemm_f16_nt")?;
-            let f16_nt_64 = load_fn(rt, module, "nvrtc_gemm_f16_nt_64")?;
-            let f16_gen = load_fn(rt, module, "nvrtc_gemm_f16_gen")?;
-            let fp8_nt = load_fn(rt, module, "nvrtc_gemm_fp8_nt")?;
-            let fp8_gen = load_fn(rt, module, "nvrtc_gemm_fp8_gen")?;
-            let f32_fn = load_fn(rt, module, "nvrtc_gemm_f32")?;
+            let bf16_nt = load_fn(&rt, module, "nvrtc_gemm_bf16_nt")?;
+            let bf16_nt_64 = load_fn(&rt, module, "nvrtc_gemm_bf16_nt_64")?;
+            let bf16_gen = load_fn(&rt, module, "nvrtc_gemm_bf16_gen")?;
+            let f16_nt = load_fn(&rt, module, "nvrtc_gemm_f16_nt")?;
+            let f16_nt_64 = load_fn(&rt, module, "nvrtc_gemm_f16_nt_64")?;
+            let f16_gen = load_fn(&rt, module, "nvrtc_gemm_f16_gen")?;
+            let fp8_nt = load_fn(&rt, module, "nvrtc_gemm_fp8_nt")?;
+            let fp8_gen = load_fn(&rt, module, "nvrtc_gemm_fp8_gen")?;
+            let f32_fn = load_fn(&rt, module, "nvrtc_gemm_f32")?;
             for f in [bf16_nt_64, f16_nt_64] {
                 unsafe {
                     let _ = (rt.api.cu_func_set_attribute)(f, 9, 100);
                 }
             }
             Ok(Self {
-                rt,
+                rt: Arc::clone(&rt),
                 module,
                 bf16_nt,
                 bf16_nt_64,
@@ -1054,6 +1056,10 @@ impl<'a> NvrtcGemmBackend<'a> {
             }
         }
         res
+    }
+
+    pub fn runtime(&self) -> &Arc<CudaRuntime> {
+        &self.rt
     }
 
     pub fn kernel_resource_stats(&self) -> Vec<(&'static str, i32, i32, i32)> {
@@ -1346,7 +1352,7 @@ impl<'a> NvrtcGemmBackend<'a> {
     }
 }
 
-impl GemmBackend for NvrtcGemmBackend<'_> {
+impl GemmBackend for NvrtcGemmBackend {
     fn name(&self) -> &'static str {
         "nvrtc-sm120"
     }
@@ -1378,7 +1384,7 @@ impl GemmBackend for NvrtcGemmBackend<'_> {
     }
 }
 
-impl Drop for NvrtcGemmBackend<'_> {
+impl Drop for NvrtcGemmBackend {
     fn drop(&mut self) {
         if !self.module.is_null() {
             let _ = self.rt.bind_current_thread();

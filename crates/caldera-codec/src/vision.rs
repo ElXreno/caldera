@@ -2,11 +2,7 @@ use crate::CodecError;
 use crate::dialect::ChatDialect;
 use image::{ImageFormat, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::io::Cursor;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
 
 pub const MAX_IMAGE_PIXELS: u64 = 64 << 20;
 pub const MAX_IMAGE_PAYLOAD_BYTES: usize = 32 << 20;
@@ -398,109 +394,4 @@ pub fn expand_mistral_image_block_tokens(
         }
     }
     out
-}
-
-fn hash_bytes_64(data: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in data {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
-fn hash_tokens_64(tokens: &[u32]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &t in tokens {
-        for b in t.to_le_bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    h
-}
-
-thread_local! {
-    static TL_RENDERED_IMAGES: RefCell<Option<(u64, Vec<PendingImageEntry>)>> = const { RefCell::new(None) };
-}
-
-static PENDING_TOKEN_IMAGE_COUNT: AtomicUsize = AtomicUsize::new(0);
-static PENDING_TOKEN_IMAGES: OnceLock<Mutex<PendingTokenImageStore>> = OnceLock::new();
-
-#[derive(Default)]
-struct PendingTokenImageStore {
-    queue: VecDeque<(u64, Vec<PendingImageEntry>)>,
-    total_bytes: usize,
-}
-
-impl PendingTokenImageStore {
-    fn entry_bytes(entries: &[PendingImageEntry]) -> usize {
-        entries.iter().map(|e| e.image.bytes.len()).sum()
-    }
-
-    fn trim_budget(&mut self) {
-        while self.queue.len() > 16 || self.total_bytes > (64 << 20) {
-            if let Some((_, old)) = self.queue.pop_front() {
-                self.total_bytes = self.total_bytes.saturating_sub(Self::entry_bytes(&old));
-            } else {
-                break;
-            }
-        }
-        PENDING_TOKEN_IMAGE_COUNT.store(self.queue.len(), Ordering::Release);
-    }
-}
-
-pub fn stage_rendered_images(rendered_prompt: &str, entries: Vec<PendingImageEntry>) {
-    if entries.is_empty() {
-        return;
-    }
-    let key = hash_bytes_64(rendered_prompt.as_bytes());
-    TL_RENDERED_IMAGES.with(|cell| {
-        *cell.borrow_mut() = Some((key, entries));
-    });
-}
-
-pub fn promote_staged_images_for_tokens(rendered_prompt: &str, tokens: &[u32]) {
-    let key = hash_bytes_64(rendered_prompt.as_bytes());
-    let entries = TL_RENDERED_IMAGES.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.as_ref().is_some_and(|(k, _)| *k == key) {
-            slot.take().map(|(_, v)| v)
-        } else {
-            None
-        }
-    });
-    let Some(entries) = entries else {
-        return;
-    };
-    let tok_key = hash_tokens_64(tokens);
-    let store = PENDING_TOKEN_IMAGES.get_or_init(|| Mutex::new(PendingTokenImageStore::default()));
-    let mut guard = store.lock().unwrap();
-    guard.total_bytes = guard
-        .total_bytes
-        .saturating_add(PendingTokenImageStore::entry_bytes(&entries));
-    guard.queue.push_back((tok_key, entries));
-    guard.trim_budget();
-}
-
-pub fn has_pending_token_images() -> bool {
-    PENDING_TOKEN_IMAGE_COUNT.load(Ordering::Acquire) > 0
-}
-
-pub fn take_pending_images_for_tokens(tokens: &[u32]) -> Option<Vec<PendingImageEntry>> {
-    if !has_pending_token_images() {
-        return None;
-    }
-    let tok_key = hash_tokens_64(tokens);
-    let store = PENDING_TOKEN_IMAGES.get_or_init(|| Mutex::new(PendingTokenImageStore::default()));
-    let mut guard = store.lock().unwrap();
-    if let Some(pos) = guard.queue.iter().position(|(k, _)| *k == tok_key) {
-        let (_, entries) = guard.queue.remove(pos).unwrap();
-        guard.total_bytes = guard
-            .total_bytes
-            .saturating_sub(PendingTokenImageStore::entry_bytes(&entries));
-        guard.trim_budget();
-        return Some(entries);
-    }
-    None
 }

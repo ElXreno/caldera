@@ -1,5 +1,5 @@
-use crate::common::vision::CachedVisionEmbedding;
-use crate::muse_glimmer::loader::{GlimmerHostIoPage, MuseGlimmerModel};
+use crate::backend::EncodedMediaSpan;
+use crate::muse_glimmer::loader::MuseGlimmerModel;
 use crate::muse_glimmer::{GLIMMER_MAX_BATCH, GLIMMER_PREFILL_CHUNK};
 use crate::{CapturedLayerOutput, CapturedTrace, ModelError};
 use caldera_cuda::{
@@ -8,7 +8,6 @@ use caldera_cuda::{
     NvFp4DecodeGemvParams, NvFp4Epilogue, NvFp4PrefillGemmParams,
 };
 use caldera_hal::DType;
-use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -36,7 +35,17 @@ pub fn find_glimmer_patch_runs(tokens: &[u32], patch_token_id: u32) -> Vec<(usiz
     runs
 }
 
-impl<'a> MuseGlimmerModel<'a> {
+impl MuseGlimmerModel {
+    pub fn forward_prefill(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        want_logits: bool,
+    ) -> Result<PrefillOutput, ModelError> {
+        let tap = EagerDebugTap::disabled();
+        self.prefill_tokens(slot, tokens, &[], &[], want_logits, &tap)
+    }
+
     pub fn prefill_tokens(
         &mut self,
         slot: usize,
@@ -46,23 +55,7 @@ impl<'a> MuseGlimmerModel<'a> {
         want_logits: bool,
         tap: &EagerDebugTap,
     ) -> Result<PrefillOutput, ModelError> {
-        if slot >= GLIMMER_MAX_BATCH {
-            return Err(ModelError::InvalidConfig(format!("invalid slot {slot}")));
-        }
-        if tokens.is_empty() {
-            return Err(ModelError::InvalidConfig(
-                "prefill_tokens requires non-empty token slice".to_string(),
-            ));
-        }
-        let t0 = Instant::now();
-        self.rt.bind_current_thread()?;
-        self.clear_spec_state(slot);
-        let start_seq_len = self.seqs[slot].seq_len;
-        if self.seqs[slot].token_history.len() != start_seq_len {
-            self.seqs[slot].token_history.clear();
-        }
-
-        let mut vision_spans: Vec<(usize, usize, Arc<CachedVisionEmbedding>)> = Vec::new();
+        let mut media_spans: Vec<EncodedMediaSpan> = Vec::new();
         if !image_bytes.is_empty() {
             let runs = find_glimmer_patch_runs(tokens, self.cfg.patch_token_id);
             if runs.len() != image_bytes.len() {
@@ -82,11 +75,71 @@ impl<'a> MuseGlimmerModel<'a> {
                         emb.rows_f32.len() / e
                     )));
                 }
-                vision_spans.push((start, end, emb));
+                media_spans.push(EncodedMediaSpan {
+                    token_start: start,
+                    token_end: end,
+                    media: Arc::new(emb.to_encoded_media()),
+                });
+            }
+        }
+        self.prefill_tokens_with_media_spans(
+            slot,
+            tokens,
+            &media_spans,
+            banned_tokens,
+            want_logits,
+            tap,
+        )
+    }
+
+    pub(crate) fn prefill_tokens_with_media_spans(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        media: &[EncodedMediaSpan],
+        banned_tokens: &[u32],
+        want_logits: bool,
+        tap: &EagerDebugTap,
+    ) -> Result<PrefillOutput, ModelError> {
+        self.ensure_not_demoted()?;
+        if slot >= GLIMMER_MAX_BATCH {
+            return Err(ModelError::InvalidConfig(format!("invalid slot {slot}")));
+        }
+        if tokens.is_empty() {
+            return Err(ModelError::InvalidConfig(
+                "prefill_tokens requires non-empty token slice".to_string(),
+            ));
+        }
+        let e = self.cfg.hidden_size;
+        for span in media {
+            if span.token_start > span.token_end || span.token_end > tokens.len() {
+                return Err(ModelError::InvalidConfig(format!(
+                    "media span {}..{} out of bounds for {} tokens",
+                    span.token_start,
+                    span.token_end,
+                    tokens.len()
+                )));
+            }
+            let count = span.token_end - span.token_start;
+            if span.media.embeddings_f32.len() != count * e {
+                return Err(ModelError::ShapeMismatch(format!(
+                    "media span {}..{} expected {} floats, got {}",
+                    span.token_start,
+                    span.token_end,
+                    count * e,
+                    span.media.embeddings_f32.len()
+                )));
             }
         }
 
-        let e = self.cfg.hidden_size;
+        let t0 = Instant::now();
+        self.rt.bind_current_thread()?;
+        self.clear_spec_state(slot);
+        let start_seq_len = self.seqs[slot].seq_len;
+        if self.seqs[slot].token_history.len() != start_seq_len {
+            self.seqs[slot].token_history.clear();
+        }
+
         let f = self.cfg.feed_forward_length;
         let qd = self.cfg.q_dim();
         let kd = self.cfg.kv_dim();
@@ -95,6 +148,7 @@ impl<'a> MuseGlimmerModel<'a> {
         let post_eps = self.cfg.post_rms_eps as f32;
         let attn_scale = self.cfg.attn_scale();
         let st = self.rt.compute_stream;
+        let abl4_ptr = self.abl4_buf.dev_ptr();
 
         let mut captured_layers: Vec<Vec<f32>> = if tap.is_enabled() {
             vec![Vec::new(); self.cfg.block_count]
@@ -114,72 +168,53 @@ impl<'a> MuseGlimmerModel<'a> {
             let c1 = c0 + rows;
             let mut any_vision = false;
             {
-                let io = self.scratch.io_page_mut();
-                for i in 0..rows {
-                    let g_idx = c0 + i;
-                    io.tokens[i] = tokens[g_idx];
-                    io.positions[i] = (pos0 + i) as u32;
-                    io.skip_mask[i] = 0;
+                let toks_mut = self.scratch.tokens_mut();
+                toks_mut[..rows].copy_from_slice(&tokens[c0..(c0 + rows)]);
+                let pos_mut = self.scratch.positions_mut();
+                for (i, p) in pos_mut.iter_mut().enumerate().take(rows) {
+                    *p = (pos0 + i) as u32;
                 }
-                for &(s_start, s_end, _) in &vision_spans {
-                    let ov0 = s_start.max(c0);
-                    let ov1 = s_end.min(c1);
+                let skip_mut = self.scratch.skip_mask_mut();
+                skip_mut[..rows].fill(0);
+                for span in media {
+                    let ov0 = span.token_start.max(c0);
+                    let ov1 = span.token_end.min(c1);
                     if ov0 < ov1 {
-                        io.skip_mask[(ov0 - c0)..(ov1 - c0)].fill(1);
+                        skip_mut[(ov0 - c0)..(ov1 - c0)].fill(1);
                         any_vision = true;
                     }
                 }
             }
 
-            unsafe {
-                let io_ptr: *const GlimmerHostIoPage = self.scratch.io_page();
-                self.rt.copy_htod_async_raw(
-                    self.scratch.d_tokens,
-                    (&(*io_ptr).tokens[0]) as *const u32 as *const c_void,
-                    rows * 4,
-                    st,
-                )?;
-                self.rt.copy_htod_async_raw(
-                    self.scratch.d_positions,
-                    (&(*io_ptr).positions[0]) as *const u32 as *const c_void,
-                    rows * 4,
-                    st,
-                )?;
-                if any_vision {
-                    self.rt.copy_htod_async_raw(
-                        self.scratch.d_skip_mask,
-                        (&(*io_ptr).skip_mask[0]) as *const u8 as *const c_void,
-                        rows,
-                        st,
-                    )?;
-                }
+            self.scratch.copy_tokens_htod(&self.rt, 0, rows, st)?;
+            self.scratch.copy_positions_htod(&self.rt, 0, rows, st)?;
+            if any_vision {
+                self.scratch.copy_skip_mask_htod(&self.rt, rows, st)?;
             }
 
             if any_vision {
-                let mut stage_byte_off = 0usize;
-                for &(s_start, s_end, ref emb) in &vision_spans {
-                    let ov0 = s_start.max(c0);
-                    let ov1 = s_end.min(c1);
+                let mut stage_elem_off = 0usize;
+                for span in media {
+                    let ov0 = span.token_start.max(c0);
+                    let ov1 = span.token_end.min(c1);
                     if ov0 < ov1 {
                         let span_rows = ov1 - ov0;
-                        let src_row0 = ov0 - s_start;
-                        let span_bytes = span_rows * e * 4;
-                        let src_f32 = &emb.rows_f32[src_row0 * e..(src_row0 + span_rows) * e];
-                        unsafe {
-                            let dst_ptr = self.scratch.host_logits.as_mut_ptr().add(stage_byte_off);
-                            std::ptr::copy_nonoverlapping(
-                                src_f32.as_ptr() as *const u8,
-                                dst_ptr,
-                                span_bytes,
-                            );
-                            self.rt.copy_htod_raw_async(
-                                self.scratch.d_x + ((ov0 - c0) * e * 4) as u64,
-                                dst_ptr as *const u8,
-                                span_bytes,
-                                st,
-                            )?;
-                        }
-                        stage_byte_off += span_bytes;
+                        let src_row0 = ov0 - span.token_start;
+                        let span_elems = span_rows * e;
+                        let span_bytes = span_elems * 4;
+                        let src_f32 =
+                            &span.media.embeddings_f32[src_row0 * e..(src_row0 + span_rows) * e];
+                        self.scratch.host_logits.as_f32_mut()
+                            [stage_elem_off..stage_elem_off + span_elems]
+                            .copy_from_slice(src_f32);
+                        self.rt.copy_htod_pinned_async(
+                            self.scratch.d_x + ((ov0 - c0) * e * 4) as u64,
+                            &self.scratch.host_logits,
+                            stage_elem_off * 4,
+                            span_bytes,
+                            st,
+                        )?;
+                        stage_elem_off += span_elems;
                     }
                 }
             }
@@ -397,18 +432,22 @@ impl<'a> MuseGlimmerModel<'a> {
                     } else {
                         let n_far = self.seqs[slot].far_chunks.len();
                         for ci in 0..n_far {
-                            let span = self.seqs[slot].far_chunks[ci]
-                                .layer_span(gidx, self.global_cell_bytes);
-                            let nbytes = (span.num_cells as usize) * span.cell_bytes;
-                            self.rt.copy_htod_async_raw(
+                            let chunk = &self.seqs[slot].far_chunks[ci];
+                            let (k_off, v_off) = chunk.layer_offsets(gidx);
+                            let nbytes = (chunk.num_cells as usize) * self.global_cell_bytes;
+                            let chunk_base = chunk.kv_base_pos;
+                            let chunk_cells = chunk.num_cells;
+                            self.rt.copy_htod_pinned_async(
                                 self.scratch.stage_k[0],
-                                span.k_host as *const c_void,
+                                &chunk.buf,
+                                k_off,
                                 nbytes,
                                 st,
                             )?;
-                            self.rt.copy_htod_async_raw(
+                            self.rt.copy_htod_pinned_async(
                                 self.scratch.stage_v[0],
-                                span.v_host as *const c_void,
+                                &chunk.buf,
+                                v_off,
                                 nbytes,
                                 st,
                             )?;
@@ -436,11 +475,11 @@ impl<'a> MuseGlimmerModel<'a> {
                                     k_cell_stride: self.global_cell_bytes as u64,
                                     v_cell_stride: self.global_cell_bytes as u64,
                                     pos0: pos0 as u32,
-                                    kv_base_pos: span.kv_base_pos,
+                                    kv_base_pos: chunk_base,
                                     ring_cells: 0,
                                     window: 0,
-                                    key_lo: span.kv_base_pos,
-                                    key_hi: span.kv_base_pos + span.num_cells,
+                                    key_lo: chunk_base,
+                                    key_hi: chunk_base + chunk_cells,
                                     scale: attn_scale,
                                     kv_format: self.global_kv_format,
                                     pass_flags: flags,
@@ -516,7 +555,7 @@ impl<'a> MuseGlimmerModel<'a> {
                         st,
                         Abl4FullRxrRowsParams {
                             y: self.scratch.d_tmp,
-                            abl_slot: self.abl4_slot,
+                            abl_slot: abl4_ptr,
                             layer_index: l as u32,
                             site: 0,
                             rows: rows as u32,
@@ -625,7 +664,7 @@ impl<'a> MuseGlimmerModel<'a> {
                         st,
                         Abl4FullRxrRowsParams {
                             y: self.scratch.d_mlp,
-                            abl_slot: self.abl4_slot,
+                            abl_slot: abl4_ptr,
                             layer_index: l as u32,
                             site: 1,
                             rows: rows as u32,
@@ -701,12 +740,8 @@ impl<'a> MuseGlimmerModel<'a> {
 
                 if tap.is_enabled() {
                     let mut h_buf = vec![0.0f32; rows * e];
-                    self.rt.copy_dtoh_async_raw(
-                        h_buf.as_mut_ptr() as *mut c_void,
-                        self.scratch.d_x,
-                        h_buf.len() * 4,
-                        st,
-                    )?;
+                    self.rt
+                        .copy_dtoh_slice_async(&mut h_buf, self.scratch.d_x, st)?;
                     self.rt.blocking_sync_compute()?;
                     captured_layers[l].extend_from_slice(&h_buf);
                 }
@@ -742,7 +777,7 @@ impl<'a> MuseGlimmerModel<'a> {
             true,
         )?;
         self.gl_kernels.nvfp4_decode_gemv(
-            self.kernels,
+            &self.kernels,
             st,
             NvFp4DecodeGemvParams {
                 x: self.scratch.d_act,
@@ -765,20 +800,12 @@ impl<'a> MuseGlimmerModel<'a> {
         let num_banned = banned_tokens.len().min(16);
         if num_banned > 0 {
             {
-                let io = self.scratch.io_page_mut();
+                let ban_mut = self.scratch.banned_mut();
                 for (bi, &bt) in banned_tokens.iter().take(num_banned).enumerate() {
-                    io.banned[bi] = bt;
+                    ban_mut[bi] = bt;
                 }
             }
-            unsafe {
-                let io_ptr: *const GlimmerHostIoPage = self.scratch.io_page();
-                self.rt.copy_htod_async_raw(
-                    self.scratch.d_banned,
-                    (&(*io_ptr).banned[0]) as *const u32 as *const c_void,
-                    num_banned * 4,
-                    st,
-                )?;
-            }
+            self.scratch.copy_banned_htod(&self.rt, num_banned, st)?;
         }
 
         self.gl_kernels.launch_greedy_rows(
@@ -797,21 +824,7 @@ impl<'a> MuseGlimmerModel<'a> {
             self.cfg.logit_multiplier,
             self.cfg.final_logit_softcapping,
         )?;
-        unsafe {
-            let io_mut: *mut GlimmerHostIoPage = self.scratch.io_page_mut();
-            self.rt.copy_dtoh_async_raw(
-                (&mut (*io_mut).greedy_ids[0]) as *mut u32 as *mut c_void,
-                self.scratch.d_greedy_ids,
-                4,
-                st,
-            )?;
-            self.rt.copy_dtoh_async_raw(
-                (&mut (*io_mut).greedy_pmax[0]) as *mut f32 as *mut c_void,
-                self.scratch.d_greedy_pmax,
-                4,
-                st,
-            )?;
-        }
+        self.scratch.copy_greedy_dtoh(&self.rt, 1, st)?;
 
         let need_logits = want_logits || tap.is_enabled();
         let vs = self.cfg.vocab_size;
@@ -826,8 +839,9 @@ impl<'a> MuseGlimmerModel<'a> {
                 self.cfg.logit_multiplier,
                 self.cfg.final_logit_softcapping,
             )?;
-            self.rt.copy_dtoh_async_raw(
-                self.scratch.host_logits.as_mut_ptr() as *mut c_void,
+            self.rt.copy_dtoh_pinned_async(
+                &mut self.scratch.host_logits,
+                0,
                 self.scratch.d_logits,
                 vs * 4,
                 st,
@@ -836,17 +850,12 @@ impl<'a> MuseGlimmerModel<'a> {
 
         self.rt.blocking_sync_compute()?;
         let host_logits = if need_logits {
-            let slice = unsafe {
-                std::slice::from_raw_parts(self.scratch.host_logits.as_ptr() as *const f32, vs)
-            };
-            Some(slice.to_vec())
+            Some(self.scratch.host_logits.as_f32_slice()[..vs].to_vec())
         } else {
             None
         };
-        let (greedy_token, greedy_pmax) = {
-            let io = self.scratch.io_page();
-            (io.greedy_ids[0], io.greedy_pmax[0])
-        };
+        let greedy_token = self.scratch.greedy_ids_slice()[0];
+        let greedy_pmax = self.scratch.greedy_pmax_slice()[0];
 
         let trace = if tap.is_enabled() {
             let layers_out = captured_layers

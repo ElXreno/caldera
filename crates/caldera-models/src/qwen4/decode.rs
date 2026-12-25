@@ -1,4 +1,6 @@
 use crate::ModelError;
+use crate::backend::VerifyOutcome;
+use crate::common::dflash2::greedy_accept_chain;
 use crate::common::{TENSOR_ALIGN, align_up};
 use crate::qwen4::cpu_ref::Qwen4Config;
 use crate::qwen4::dflash2::Qwen4DFlash2Engine;
@@ -9,14 +11,154 @@ use crate::qwen4::prefill::{
 };
 use caldera_cuda::{
     CU_STREAM_CAPTURE_MODE_THREAD_LOCAL, CapturedGraph, CuDevicePtr, CuStream,
-    DFlash2WindowGatherParams, KernelLibrary, Qwen4EmbedQ80Params, Qwen4GdnAlphaBetaParams,
-    Qwen4GdnConvPrepParams, Qwen4GdnScanParams, Qwen4HcReadParams, Qwen4HcWriteAblParams,
-    Qwen4I8DecodeGemvParams, Qwen4LogprobTopkParams, Qwen4MoeCombineAblParams,
-    Qwen4MoeRouterTop8Params, Qwen4PleGateConvParams, Qwen4PleNgramGatherParams,
-    Qwen4QsaIndexedAttnParams, Qwen4QsaIndexerPrepParams, Qwen4QsaIndexerSelectParams,
-    Qwen4QsaPrepKvAppendParams, Qwen4StqMoeDecodeParams,
+    DFlash2WindowGatherParams, KernelLibrary, OwnedCuStream, Qwen4EmbedQ80Params,
+    Qwen4GdnAlphaBetaParams, Qwen4GdnConvPrepParams, Qwen4GdnScanParams, Qwen4HcReadParams,
+    Qwen4HcWriteAblParams, Qwen4I8DecodeGemvParams, Qwen4LogprobTopkParams,
+    Qwen4MoeCombineAblParams, Qwen4MoeRouterTop8Params, Qwen4PleGateConvParams,
+    Qwen4PleNgramGatherParams, Qwen4QsaIndexedAttnParams, Qwen4QsaIndexerPrepParams,
+    Qwen4QsaIndexerSelectParams, Qwen4QsaPrepKvAppendParams, Qwen4StqMoeDecodeParams,
 };
 use caldera_hal::DType;
+use std::sync::Arc;
+
+fn next_unit_f32(state: &mut u64) -> f32 {
+    let mut x = if *state == 0 {
+        0x9e37_79b9_7f4a_7c15
+    } else {
+        *state
+    };
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    let v = x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 40;
+    ((v as f32) + 0.5) / 16_777_216.0
+}
+
+fn sample_logits_row(
+    row: &mut [f32],
+    temperature: f32,
+    top_p: f32,
+    banned_tokens: &[u32],
+    rng_state: &mut u64,
+) -> (u32, f32) {
+    if row.is_empty() {
+        return (0, 0.0);
+    }
+    for &b in banned_tokens {
+        if let Some(slot) = row.get_mut(b as usize) {
+            *slot = f32::NEG_INFINITY;
+        }
+    }
+    let mut max_val = f32::NEG_INFINITY;
+    let (chunks, rem) = row.as_chunks::<8>();
+    for c in chunks {
+        let m0 = if c[0] > c[1] { c[0] } else { c[1] };
+        let m1 = if c[2] > c[3] { c[2] } else { c[3] };
+        let m2 = if c[4] > c[5] { c[4] } else { c[5] };
+        let m3 = if c[6] > c[7] { c[6] } else { c[7] };
+        let m01 = if m0 > m1 { m0 } else { m1 };
+        let m23 = if m2 > m3 { m2 } else { m3 };
+        let mc = if m01 > m23 { m01 } else { m23 };
+        if mc > max_val && mc.is_finite() {
+            max_val = mc;
+        }
+    }
+    for &v in rem {
+        if v > max_val && v.is_finite() {
+            max_val = v;
+        }
+    }
+    if !max_val.is_finite() {
+        max_val = f32::NEG_INFINITY;
+        for &v in row.iter() {
+            if v.is_finite() && v > max_val {
+                max_val = v;
+            }
+        }
+    }
+    if !max_val.is_finite() {
+        return (0, 0.0);
+    }
+    let argmax = row.iter().position(|&v| v == max_val).unwrap_or(0) as u32;
+    let raw_cutoff = max_val - 20.0;
+    if temperature <= 0.0 || !temperature.is_finite() {
+        let mut raw_sum = 0.0f64;
+        for &v in row.iter() {
+            if v >= raw_cutoff && v.is_finite() {
+                raw_sum += ((v - max_val) as f64).exp();
+            }
+        }
+        let raw_pmax = if raw_sum > 0.0 {
+            (1.0 / raw_sum) as f32
+        } else {
+            1.0
+        };
+        return (argmax, raw_pmax);
+    }
+    let inv_t = 1.0f32 / temperature;
+    let t_cutoff = max_val - 20.0 * temperature;
+    let scan_cutoff = t_cutoff.min(raw_cutoff);
+    let mut probs: Vec<(u32, f32)> = Vec::with_capacity(128);
+    let mut sum_p = 0.0f64;
+    let mut raw_sum = 0.0f64;
+    for (idx, &v) in row.iter().enumerate() {
+        if v < scan_cutoff || !v.is_finite() {
+            continue;
+        }
+        if v >= raw_cutoff {
+            raw_sum += ((v - max_val) as f64).exp();
+        }
+        if v >= t_cutoff {
+            let w = ((v - max_val) * inv_t).exp();
+            if w > 0.0 && w.is_finite() {
+                probs.push((idx as u32, w));
+                sum_p += w as f64;
+            }
+        }
+    }
+    let raw_pmax = if raw_sum > 0.0 && raw_sum.is_finite() {
+        (1.0 / raw_sum) as f32
+    } else {
+        1.0
+    };
+    if probs.is_empty() || sum_p <= 0.0 || !sum_p.is_finite() {
+        return (argmax, raw_pmax);
+    }
+    let inv_sum = (1.0 / sum_p) as f32;
+    for (_, w) in &mut probs {
+        *w *= inv_sum;
+    }
+    if top_p > 0.0 && top_p < 1.0 && probs.len() > 1 {
+        probs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        let mut cum = 0.0f64;
+        let mut keep = 0usize;
+        for &(_, w) in &probs {
+            cum += w as f64;
+            keep += 1;
+            if cum >= top_p as f64 {
+                break;
+            }
+        }
+        probs.truncate(keep.max(1));
+        let norm: f64 = probs.iter().map(|&(_, w)| w as f64).sum();
+        if norm > 0.0 {
+            let inv_n = (1.0 / norm) as f32;
+            for (_, w) in &mut probs {
+                *w *= inv_n;
+            }
+        }
+    }
+    let u = next_unit_f32(rng_state);
+    let mut acc = 0.0f32;
+    for &(tok, w) in &probs {
+        acc += w;
+        if u <= acc {
+            return (tok, raw_pmax);
+        }
+    }
+    (probs.last().map_or(argmax, |&(t, _)| t), raw_pmax)
+}
 
 fn parse_lp_greedy_row(row_bytes: &[u8]) -> (u32, f32) {
     let mut ib = [0u8; 4];
@@ -42,23 +184,20 @@ pub struct Qwen4SpecStepResult {
     pub next_anchor: u32,
 }
 
-pub struct Qwen4DecodeEngine<'a> {
-    t1_graphs: [Option<(u64, CapturedGraph<'a>)>; QWEN4_MAX_SLOTS],
-    verify_graphs: [Option<(u64, usize, CapturedGraph<'a>)>; QWEN4_MAX_SLOTS],
-    b2_graph: Option<(u64, u64, CapturedGraph<'a>)>,
-    b2_verify_graph: Option<(u64, u64, usize, usize, CapturedGraph<'a>)>,
+pub struct Qwen4DecodeEngine {
+    t1_graphs: [Option<(u64, CapturedGraph)>; QWEN4_MAX_SLOTS],
+    verify_graphs: [Option<(u64, usize, CapturedGraph)>; QWEN4_MAX_SLOTS],
+    b2_graph: Option<(u64, u64, CapturedGraph)>,
+    b2_verify_graph: Option<(u64, u64, usize, usize, CapturedGraph)>,
 }
 
-unsafe impl Send for Qwen4DecodeEngine<'_> {}
-unsafe impl Sync for Qwen4DecodeEngine<'_> {}
-
-impl<'a> Default for Qwen4DecodeEngine<'a> {
+impl Default for Qwen4DecodeEngine {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<'a> Qwen4DecodeEngine<'a> {
+impl Qwen4DecodeEngine {
     pub fn new() -> Self {
         Self {
             t1_graphs: [None, None],
@@ -77,8 +216,8 @@ impl<'a> Qwen4DecodeEngine<'a> {
 
     #[allow(clippy::too_many_arguments)]
     fn emit_single_slot_step(
-        kl: &KernelLibrary<'a>,
-        st: &Qwen4LoadedStorage<'a>,
+        kl: &KernelLibrary,
+        st: &Qwen4LoadedStorage,
         cfg: &Qwen4Config,
         slot_idx: usize,
         m: usize,
@@ -171,11 +310,12 @@ impl<'a> Qwen4DecodeEngine<'a> {
     }
 
     fn stage_slot_inputs(
-        st: &mut Qwen4LoadedStorage<'a>,
+        st: &mut Qwen4LoadedStorage,
         cfg: &Qwen4Config,
         slot_idx: usize,
         tokens: &[u32],
     ) -> Result<(usize, CuDevicePtr), ModelError> {
+        st.ensure_not_demoted()?;
         let m = tokens.len();
         if m == 0 || m > QWEN4_MAX_DECODE_TOKENS {
             return Err(ModelError::InvalidConfig(format!(
@@ -205,8 +345,8 @@ impl<'a> Qwen4DecodeEngine<'a> {
     #[allow(clippy::too_many_arguments)]
     fn launch_t1_or_verify_graph(
         &mut self,
-        kl: &KernelLibrary<'a>,
-        st: &Qwen4LoadedStorage<'a>,
+        kl: &KernelLibrary,
+        st: &Qwen4LoadedStorage,
         cfg: &Qwen4Config,
         slot_idx: usize,
         m: usize,
@@ -220,10 +360,10 @@ impl<'a> Qwen4DecodeEngine<'a> {
                 None => true,
             };
             if needs_cap {
-                let cap_stream = st.rt.create_stream()?;
+                let cap_stream = OwnedCuStream::new_non_blocking(&st.rt)?;
                 let res = CapturedGraph::capture(
-                    st.rt,
-                    cap_stream,
+                    &st.rt,
+                    cap_stream.raw(),
                     CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
                     |s| {
                         Self::emit_single_slot_step(kl, st, cfg, slot_idx, 1, mrope_ptr, false, s)
@@ -232,9 +372,8 @@ impl<'a> Qwen4DecodeEngine<'a> {
                                 other => caldera_cuda::CudaError::InvalidArg(other.to_string()),
                             })
                     },
-                );
-                let _ = st.rt.destroy_stream(cap_stream);
-                self.t1_graphs[slot_idx] = Some((generation, res?));
+                )?;
+                self.t1_graphs[slot_idx] = Some((generation, res));
             }
             self.t1_graphs[slot_idx]
                 .as_ref()
@@ -250,10 +389,10 @@ impl<'a> Qwen4DecodeEngine<'a> {
                 None => true,
             };
             if needs_cap {
-                let cap_stream = st.rt.create_stream()?;
+                let cap_stream = OwnedCuStream::new_non_blocking(&st.rt)?;
                 let res = CapturedGraph::capture(
-                    st.rt,
-                    cap_stream,
+                    &st.rt,
+                    cap_stream.raw(),
                     CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
                     |s| {
                         Self::emit_single_slot_step(kl, st, cfg, slot_idx, m, mrope_ptr, true, s)
@@ -262,9 +401,8 @@ impl<'a> Qwen4DecodeEngine<'a> {
                                 other => caldera_cuda::CudaError::InvalidArg(other.to_string()),
                             })
                     },
-                );
-                let _ = st.rt.destroy_stream(cap_stream);
-                self.verify_graphs[slot_idx] = Some((generation, m, res?));
+                )?;
+                self.verify_graphs[slot_idx] = Some((generation, m, res));
             }
             self.verify_graphs[slot_idx]
                 .as_ref()
@@ -288,13 +426,14 @@ impl<'a> Qwen4DecodeEngine<'a> {
 
     pub fn decode_one_greedy_with_pmax(
         &mut self,
-        kl: &KernelLibrary<'a>,
-        df: &Qwen4DFlash2Engine<'a>,
-        st: &mut Qwen4LoadedStorage<'a>,
+        kl: &KernelLibrary,
+        df: &Qwen4DFlash2Engine,
+        st: &mut Qwen4LoadedStorage,
         cfg: &Qwen4Config,
         slot_idx: usize,
         token: u32,
     ) -> Result<(u32, f32), ModelError> {
+        st.ensure_not_demoted()?;
         st.rt.bind_current_thread()?;
         let (pos0, mrope_ptr) = Self::stage_slot_inputs(st, cfg, slot_idx, &[token])?;
         self.launch_t1_or_verify_graph(kl, st, cfg, slot_idx, 1, mrope_ptr, false)?;
@@ -315,24 +454,25 @@ impl<'a> Qwen4DecodeEngine<'a> {
         st.advance_slot_prev_tokens(slot_idx, &[token]);
         st.slots[slot_idx].seq_len = pos0 + 1;
 
-        let out_ptr = st.scratch.pinned_host_ptr;
-        unsafe {
-            st.rt
-                .copy_dtoh_raw_async(out_ptr, st.scratch.lp_greedy_dev, 16, stream)?;
-        }
-        st.rt.blocking_sync_compute()?;
-        let mut row = [0u8; 16];
-        unsafe {
-            std::ptr::copy_nonoverlapping(out_ptr, row.as_mut_ptr(), 16);
-        }
-        Ok(parse_lp_greedy_row(&row))
+        let rt = Arc::clone(&st.rt);
+        rt.copy_dtoh_pinned_async(
+            &mut st.scratch.pinned_host_buf,
+            0,
+            st.scratch.lp_greedy_dev,
+            16,
+            stream,
+        )?;
+        rt.blocking_sync_compute()?;
+        Ok(parse_lp_greedy_row(
+            &st.scratch.pinned_host_buf.as_bytes()[..16],
+        ))
     }
 
     pub fn decode_one_greedy(
         &mut self,
-        kl: &KernelLibrary<'a>,
-        df: &Qwen4DFlash2Engine<'a>,
-        st: &mut Qwen4LoadedStorage<'a>,
+        kl: &KernelLibrary,
+        df: &Qwen4DFlash2Engine,
+        st: &mut Qwen4LoadedStorage,
         cfg: &Qwen4Config,
         slot_idx: usize,
         token: u32,
@@ -345,9 +485,9 @@ impl<'a> Qwen4DecodeEngine<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn decode_one_logits_into(
         &mut self,
-        kl: &KernelLibrary<'a>,
-        df: &Qwen4DFlash2Engine<'a>,
-        st: &mut Qwen4LoadedStorage<'a>,
+        kl: &KernelLibrary,
+        df: &Qwen4DFlash2Engine,
+        st: &mut Qwen4LoadedStorage,
         cfg: &Qwen4Config,
         slot_idx: usize,
         token: u32,
@@ -360,6 +500,7 @@ impl<'a> Qwen4DecodeEngine<'a> {
                 cfg.vocab_size
             )));
         }
+        st.ensure_not_demoted()?;
         st.rt.bind_current_thread()?;
         let (pos0, mrope_ptr) = Self::stage_slot_inputs(st, cfg, slot_idx, &[token])?;
         self.launch_t1_or_verify_graph(kl, st, cfg, slot_idx, 1, mrope_ptr, false)?;
@@ -380,30 +521,24 @@ impl<'a> Qwen4DecodeEngine<'a> {
         st.advance_slot_prev_tokens(slot_idx, &[token]);
         st.slots[slot_idx].seq_len = pos0 + 1;
 
-        unsafe {
-            st.rt.copy_dtoh_raw_async(
-                st.scratch.pinned_logits_buf.as_mut_ptr(),
-                st.scratch.logits_dev,
-                cfg.vocab_size * 4,
-                stream,
-            )?;
-        }
-        st.rt.blocking_sync_compute()?;
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                st.scratch.pinned_logits_buf.as_ptr() as *const f32,
-                out.as_mut_ptr(),
-                cfg.vocab_size,
-            );
-        }
+        let rt = Arc::clone(&st.rt);
+        rt.copy_dtoh_pinned_async(
+            &mut st.scratch.pinned_logits_buf,
+            0,
+            st.scratch.logits_dev,
+            cfg.vocab_size * 4,
+            stream,
+        )?;
+        rt.blocking_sync_compute()?;
+        out.copy_from_slice(&st.scratch.pinned_logits_buf.as_f32_slice()[..cfg.vocab_size]);
         Ok(())
     }
 
     pub fn decode_one_logits(
         &mut self,
-        kl: &KernelLibrary<'a>,
-        df: &Qwen4DFlash2Engine<'a>,
-        st: &mut Qwen4LoadedStorage<'a>,
+        kl: &KernelLibrary,
+        df: &Qwen4DFlash2Engine,
+        st: &mut Qwen4LoadedStorage,
         cfg: &Qwen4Config,
         slot_idx: usize,
         token: u32,
@@ -415,8 +550,8 @@ impl<'a> Qwen4DecodeEngine<'a> {
 
     #[allow(clippy::too_many_arguments)]
     fn commit_partial_verify(
-        kl: &KernelLibrary<'a>,
-        st: &mut Qwen4LoadedStorage<'a>,
+        kl: &KernelLibrary,
+        st: &mut Qwen4LoadedStorage,
         cfg: &Qwen4Config,
         slot_idx: usize,
         pos0: usize,
@@ -553,17 +688,178 @@ impl<'a> Qwen4DecodeEngine<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn verify_chain(
+        &mut self,
+        kl: &KernelLibrary,
+        df: &Qwen4DFlash2Engine,
+        st: &mut Qwen4LoadedStorage,
+        cfg: &Qwen4Config,
+        slot_idx: usize,
+        anchor: u32,
+        draft_ids: &[u32],
+        temperature: f32,
+        top_p: f32,
+        banned_tokens: &[u32],
+        rng_state: &mut u64,
+    ) -> Result<VerifyOutcome, ModelError> {
+        st.ensure_not_demoted()?;
+        st.rt.bind_current_thread()?;
+        let max_draft = QWEN4_MAX_DECODE_TOKENS - 1;
+        let drafts = if draft_ids.len() > max_draft {
+            &draft_ids[..max_draft]
+        } else {
+            draft_ids
+        };
+        let d_len = drafts.len();
+        if d_len == 0 {
+            if temperature <= 0.0 && banned_tokens.is_empty() {
+                let (bonus, pmax) =
+                    self.decode_one_greedy_with_pmax(kl, df, st, cfg, slot_idx, anchor)?;
+                return Ok(VerifyOutcome {
+                    accepted_tokens: Vec::new(),
+                    bonus_token: bonus,
+                    p_max_values: vec![pmax],
+                    expert_hits: 0,
+                    expert_misses: 0,
+                });
+            }
+            let mut logits = self.decode_one_logits(kl, df, st, cfg, slot_idx, anchor)?;
+            let (bonus, pmax) =
+                sample_logits_row(&mut logits, temperature, top_p, banned_tokens, rng_state);
+            return Ok(VerifyOutcome {
+                accepted_tokens: Vec::new(),
+                bonus_token: bonus,
+                p_max_values: vec![pmax],
+                expert_hits: 0,
+                expert_misses: 0,
+            });
+        }
+
+        let m = 1 + d_len;
+        let mut verify_in = Vec::with_capacity(m);
+        verify_in.push(anchor);
+        verify_in.extend_from_slice(drafts);
+
+        let pos0 = st.slots[slot_idx].seq_len;
+        let stream = st.rt.compute_stream;
+        st.rt.copy_dtod_async(
+            st.slots[slot_idx].recurrent_snap_blob,
+            st.slots[slot_idx].recurrent_blob,
+            st.slots[slot_idx].recurrent_bytes,
+            stream,
+        )?;
+        let (_, mrope_ptr) = Self::stage_slot_inputs(st, cfg, slot_idx, &verify_in)?;
+        self.launch_t1_or_verify_graph(kl, st, cfg, slot_idx, m, mrope_ptr, true)?;
+
+        let (accepted_tokens, bonus_token, p_max_values) =
+            if temperature <= 0.0 && banned_tokens.is_empty() {
+                let rt = Arc::clone(&st.rt);
+                rt.copy_dtoh_pinned_async(
+                    &mut st.scratch.pinned_host_buf,
+                    0,
+                    st.scratch.lp_greedy_dev,
+                    m * 16,
+                    stream,
+                )?;
+                rt.blocking_sync_compute()?;
+                let raw = st.scratch.pinned_host_buf.as_bytes();
+                let mut target_picks = vec![0u32; m];
+                let mut target_pmax = vec![0.0f32; m];
+                for i in 0..m {
+                    let (id, pm) = parse_lp_greedy_row(&raw[i * 16..(i + 1) * 16]);
+                    target_picks[i] = id;
+                    target_pmax[i] = pm;
+                }
+                let acc = greedy_accept_chain(drafts, &target_picks, &target_pmax)?;
+                (acc.accepted_tokens, acc.bonus_token, acc.p_max_values)
+            } else {
+                let v = cfg.vocab_size;
+                let rt = Arc::clone(&st.rt);
+                rt.copy_dtoh_pinned_async(
+                    &mut st.scratch.pinned_logits_buf,
+                    0,
+                    st.scratch.logits_dev,
+                    m * v * 4,
+                    stream,
+                )?;
+                rt.blocking_sync_compute()?;
+                let all_logits = &mut st.scratch.pinned_logits_buf.as_f32_mut()[..m * v];
+                let mut accepted = Vec::with_capacity(d_len);
+                let mut p_maxs = Vec::with_capacity(m);
+                let mut bonus = 0u32;
+                let mut diverged = false;
+                for (k, &draft_tok) in drafts.iter().enumerate() {
+                    let row = &mut all_logits[k * v..(k + 1) * v];
+                    let (pick, pm) =
+                        sample_logits_row(row, temperature, top_p, banned_tokens, rng_state);
+                    p_maxs.push(pm);
+                    if pick == draft_tok {
+                        accepted.push(draft_tok);
+                    } else {
+                        bonus = pick;
+                        diverged = true;
+                        break;
+                    }
+                }
+                if !diverged {
+                    let row = &mut all_logits[d_len * v..(d_len + 1) * v];
+                    let (pick, pm) =
+                        sample_logits_row(row, temperature, top_p, banned_tokens, rng_state);
+                    bonus = pick;
+                    p_maxs.push(pm);
+                }
+                (accepted, bonus, p_maxs)
+            };
+
+        let n_keep = 1 + accepted_tokens.len();
+        if n_keep == m {
+            st.advance_slot_prev_tokens(slot_idx, &verify_in);
+        } else {
+            Self::commit_partial_verify(
+                kl,
+                st,
+                cfg,
+                slot_idx,
+                pos0,
+                mrope_ptr,
+                0,
+                &verify_in[..n_keep],
+            )?;
+        }
+        df.commit_taps(
+            kl,
+            st,
+            cfg,
+            slot_idx,
+            st.scratch.dflash2_taps_dev,
+            n_keep,
+            pos0,
+            stream,
+        )?;
+        st.slots[slot_idx].seq_len = pos0 + n_keep;
+
+        Ok(VerifyOutcome {
+            accepted_tokens,
+            bonus_token,
+            p_max_values,
+            expert_hits: 0,
+            expert_misses: 0,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn speculative_step_greedy(
         &mut self,
-        kl: &KernelLibrary<'a>,
-        df: &mut Qwen4DFlash2Engine<'a>,
-        st: &mut Qwen4LoadedStorage<'a>,
+        kl: &KernelLibrary,
+        df: &mut Qwen4DFlash2Engine,
+        st: &mut Qwen4LoadedStorage,
         cfg: &Qwen4Config,
         slot_idx: usize,
         anchor: u32,
         max_new_tokens: usize,
         stop_tokens: &[u32],
     ) -> Result<Qwen4SpecStepResult, ModelError> {
+        st.ensure_not_demoted()?;
         if max_new_tokens <= 1 || cfg.dflash2.is_none() || st.dflash2.is_none() {
             let (next, pmax) =
                 self.decode_one_greedy_with_pmax(kl, df, st, cfg, slot_idx, anchor)?;
@@ -611,23 +907,23 @@ impl<'a> Qwen4DecodeEngine<'a> {
         let (_, mrope_ptr) = Self::stage_slot_inputs(st, cfg, slot_idx, &verify_in)?;
         self.launch_t1_or_verify_graph(kl, st, cfg, slot_idx, m, mrope_ptr, true)?;
 
-        let out_ptr = st.scratch.pinned_host_ptr;
-        unsafe {
-            st.rt
-                .copy_dtoh_raw_async(out_ptr, st.scratch.lp_greedy_dev, m * 16, stream)?;
-        }
-        st.rt.blocking_sync_compute()?;
+        let rt = Arc::clone(&st.rt);
+        rt.copy_dtoh_pinned_async(
+            &mut st.scratch.pinned_host_buf,
+            0,
+            st.scratch.lp_greedy_dev,
+            m * 16,
+            stream,
+        )?;
+        rt.blocking_sync_compute()?;
 
+        let raw = st.scratch.pinned_host_buf.as_bytes();
         let mut target_picks = vec![0u32; m];
         let mut target_pmax = vec![0.0f32; m];
-        unsafe {
-            for i in 0..m {
-                let mut row = [0u8; 16];
-                std::ptr::copy_nonoverlapping(out_ptr.add(i * 16), row.as_mut_ptr(), 16);
-                let (id, pm) = parse_lp_greedy_row(&row);
-                target_picks[i] = id;
-                target_pmax[i] = pm;
-            }
+        for i in 0..m {
+            let (id, pm) = parse_lp_greedy_row(&raw[i * 16..(i + 1) * 16]);
+            target_picks[i] = id;
+            target_pmax[i] = pm;
         }
 
         let mut accepted = 0usize;
@@ -699,9 +995,9 @@ impl<'a> Qwen4DecodeEngine<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn speculative_step_with_sampler<F>(
         &mut self,
-        kl: &KernelLibrary<'a>,
-        df: &mut Qwen4DFlash2Engine<'a>,
-        st: &mut Qwen4LoadedStorage<'a>,
+        kl: &KernelLibrary,
+        df: &mut Qwen4DFlash2Engine,
+        st: &mut Qwen4LoadedStorage,
         cfg: &Qwen4Config,
         slot_idx: usize,
         anchor: u32,
@@ -712,6 +1008,7 @@ impl<'a> Qwen4DecodeEngine<'a> {
     where
         F: FnMut(usize, &mut [f32], Option<u32>) -> (u32, f32, bool),
     {
+        st.ensure_not_demoted()?;
         if max_new_tokens <= 1 || cfg.dflash2.is_none() || st.dflash2.is_none() {
             let mut logits = self.decode_one_logits(kl, df, st, cfg, slot_idx, anchor)?;
             let (next, pmax, _) = sample_row(0, &mut logits, None);
@@ -760,22 +1057,17 @@ impl<'a> Qwen4DecodeEngine<'a> {
         self.launch_t1_or_verify_graph(kl, st, cfg, slot_idx, m, mrope_ptr, true)?;
 
         let v = cfg.vocab_size;
-        unsafe {
-            st.rt.copy_dtoh_raw_async(
-                st.scratch.pinned_logits_buf.as_mut_ptr(),
-                st.scratch.logits_dev,
-                m * v * 4,
-                stream,
-            )?;
-        }
-        st.rt.blocking_sync_compute()?;
+        let rt = Arc::clone(&st.rt);
+        rt.copy_dtoh_pinned_async(
+            &mut st.scratch.pinned_logits_buf,
+            0,
+            st.scratch.logits_dev,
+            m * v * 4,
+            stream,
+        )?;
+        rt.blocking_sync_compute()?;
 
-        let all_logits = unsafe {
-            std::slice::from_raw_parts_mut(
-                st.scratch.pinned_logits_buf.as_mut_ptr() as *mut f32,
-                m * v,
-            )
-        };
+        let all_logits = &mut st.scratch.pinned_logits_buf.as_f32_mut()[..m * v];
 
         let mut accepted = 0usize;
         let mut emitted = Vec::with_capacity(m);
@@ -841,8 +1133,8 @@ impl<'a> Qwen4DecodeEngine<'a> {
     }
 
     fn emit_b2_step(
-        kl: &KernelLibrary<'a>,
-        st: &Qwen4LoadedStorage<'a>,
+        kl: &KernelLibrary,
+        st: &Qwen4LoadedStorage,
         cfg: &Qwen4Config,
         m0: usize,
         m1: usize,
@@ -1486,8 +1778,8 @@ impl<'a> Qwen4DecodeEngine<'a> {
     }
 
     fn emit_b2_t1_step(
-        kl: &KernelLibrary<'a>,
-        st: &Qwen4LoadedStorage<'a>,
+        kl: &KernelLibrary,
+        st: &Qwen4LoadedStorage,
         cfg: &Qwen4Config,
         stream: CuStream,
     ) -> Result<(), ModelError> {
@@ -1497,9 +1789,9 @@ impl<'a> Qwen4DecodeEngine<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn speculative_pair_b2_greedy(
         &mut self,
-        kl: &KernelLibrary<'a>,
-        df: &mut Qwen4DFlash2Engine<'a>,
-        st: &mut Qwen4LoadedStorage<'a>,
+        kl: &KernelLibrary,
+        df: &mut Qwen4DFlash2Engine,
+        st: &mut Qwen4LoadedStorage,
         cfg: &Qwen4Config,
         tok0: u32,
         tok1: u32,
@@ -1523,9 +1815,9 @@ impl<'a> Qwen4DecodeEngine<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn speculative_pair_b2_greedy_with_stops(
         &mut self,
-        kl: &KernelLibrary<'a>,
-        df: &mut Qwen4DFlash2Engine<'a>,
-        st: &mut Qwen4LoadedStorage<'a>,
+        kl: &KernelLibrary,
+        df: &mut Qwen4DFlash2Engine,
+        st: &mut Qwen4LoadedStorage,
         cfg: &Qwen4Config,
         tok0: u32,
         tok1: u32,
@@ -1534,6 +1826,7 @@ impl<'a> Qwen4DecodeEngine<'a> {
         stop_tokens0: &[u32],
         stop_tokens1: &[u32],
     ) -> Result<(Qwen4SpecStepResult, Qwen4SpecStepResult), ModelError> {
+        st.ensure_not_demoted()?;
         if max_new0 <= 1 || max_new1 <= 1 || cfg.dflash2.is_none() || st.dflash2.is_none() {
             let r0 =
                 self.speculative_step_greedy(kl, df, st, cfg, 0, tok0, max_new0, stop_tokens0)?;
@@ -1611,10 +1904,10 @@ impl<'a> Qwen4DecodeEngine<'a> {
             None => true,
         };
         if needs_cap {
-            let cap_stream = st.rt.create_stream()?;
+            let cap_stream = OwnedCuStream::new_non_blocking(&st.rt)?;
             let res = CapturedGraph::capture(
-                st.rt,
-                cap_stream,
+                &st.rt,
+                cap_stream.raw(),
                 CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
                 |s| {
                     Self::emit_b2_step(kl, st, cfg, m0, m1, true, s).map_err(|e| match e {
@@ -1622,29 +1915,28 @@ impl<'a> Qwen4DecodeEngine<'a> {
                         other => caldera_cuda::CudaError::InvalidArg(other.to_string()),
                     })
                 },
-            );
-            let _ = st.rt.destroy_stream(cap_stream);
-            self.b2_verify_graph = Some((g0, g1, m0, m1, res?));
+            )?;
+            self.b2_verify_graph = Some((g0, g1, m0, m1, res));
         }
         self.b2_verify_graph.as_ref().unwrap().4.launch(stream)?;
 
-        let out_ptr = st.scratch.pinned_host_ptr;
-        unsafe {
-            st.rt
-                .copy_dtoh_raw_async(out_ptr, st.scratch.lp_greedy_dev, m_tot * 16, stream)?;
-        }
-        st.rt.blocking_sync_compute()?;
+        let rt = Arc::clone(&st.rt);
+        rt.copy_dtoh_pinned_async(
+            &mut st.scratch.pinned_host_buf,
+            0,
+            st.scratch.lp_greedy_dev,
+            m_tot * 16,
+            stream,
+        )?;
+        rt.blocking_sync_compute()?;
 
+        let raw = st.scratch.pinned_host_buf.as_bytes();
         let mut target_picks = vec![0u32; m_tot];
         let mut target_pmax = vec![0.0f32; m_tot];
-        unsafe {
-            for i in 0..m_tot {
-                let mut row = [0u8; 16];
-                std::ptr::copy_nonoverlapping(out_ptr.add(i * 16), row.as_mut_ptr(), 16);
-                let (id, pm) = parse_lp_greedy_row(&row);
-                target_picks[i] = id;
-                target_pmax[i] = pm;
-            }
+        for i in 0..m_tot {
+            let (id, pm) = parse_lp_greedy_row(&raw[i * 16..(i + 1) * 16]);
+            target_picks[i] = id;
+            target_pmax[i] = pm;
         }
 
         let accept_slot = |picks: &[u32],
@@ -1765,13 +2057,14 @@ impl<'a> Qwen4DecodeEngine<'a> {
 
     fn launch_b2_t1_step(
         &mut self,
-        kl: &KernelLibrary<'a>,
-        df: &Qwen4DFlash2Engine<'a>,
-        st: &mut Qwen4LoadedStorage<'a>,
+        kl: &KernelLibrary,
+        df: &Qwen4DFlash2Engine,
+        st: &mut Qwen4LoadedStorage,
         cfg: &Qwen4Config,
         tok0: u32,
         tok1: u32,
     ) -> Result<(), ModelError> {
+        st.ensure_not_demoted()?;
         st.rt.bind_current_thread()?;
         let pos0 = st.slots[0].seq_len;
         let pos1 = st.slots[1].seq_len;
@@ -1799,10 +2092,10 @@ impl<'a> Qwen4DecodeEngine<'a> {
             None => true,
         };
         if needs_cap {
-            let cap_stream = st.rt.create_stream()?;
+            let cap_stream = OwnedCuStream::new_non_blocking(&st.rt)?;
             let res = CapturedGraph::capture(
-                st.rt,
-                cap_stream,
+                &st.rt,
+                cap_stream.raw(),
                 CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
                 |s| {
                     Self::emit_b2_t1_step(kl, st, cfg, s).map_err(|e| match e {
@@ -1810,9 +2103,8 @@ impl<'a> Qwen4DecodeEngine<'a> {
                         other => caldera_cuda::CudaError::InvalidArg(other.to_string()),
                     })
                 },
-            );
-            let _ = st.rt.destroy_stream(cap_stream);
-            self.b2_graph = Some((g0, g1, res?));
+            )?;
+            self.b2_graph = Some((g0, g1, res));
         }
         self.b2_graph.as_ref().unwrap().2.launch(stream)?;
 
@@ -1842,38 +2134,35 @@ impl<'a> Qwen4DecodeEngine<'a> {
     #[allow(clippy::type_complexity)]
     pub fn decode_pair_b2_greedy_with_pmax(
         &mut self,
-        kl: &KernelLibrary<'a>,
-        df: &Qwen4DFlash2Engine<'a>,
-        st: &mut Qwen4LoadedStorage<'a>,
+        kl: &KernelLibrary,
+        df: &Qwen4DFlash2Engine,
+        st: &mut Qwen4LoadedStorage,
         cfg: &Qwen4Config,
         tok0: u32,
         tok1: u32,
     ) -> Result<((u32, f32), (u32, f32)), ModelError> {
         self.launch_b2_t1_step(kl, df, st, cfg, tok0, tok1)?;
-        let out_ptr = st.scratch.pinned_host_ptr;
-        unsafe {
-            st.rt.copy_dtoh_raw_async(
-                out_ptr,
-                st.scratch.lp_greedy_dev,
-                32,
-                st.rt.compute_stream,
-            )?;
-        }
-        st.rt.blocking_sync_compute()?;
-        let mut r0 = [0u8; 16];
-        let mut r1 = [0u8; 16];
-        unsafe {
-            std::ptr::copy_nonoverlapping(out_ptr, r0.as_mut_ptr(), 16);
-            std::ptr::copy_nonoverlapping(out_ptr.add(16), r1.as_mut_ptr(), 16);
-        }
-        Ok((parse_lp_greedy_row(&r0), parse_lp_greedy_row(&r1)))
+        let rt = Arc::clone(&st.rt);
+        rt.copy_dtoh_pinned_async(
+            &mut st.scratch.pinned_host_buf,
+            0,
+            st.scratch.lp_greedy_dev,
+            32,
+            rt.compute_stream,
+        )?;
+        rt.blocking_sync_compute()?;
+        let raw = st.scratch.pinned_host_buf.as_bytes();
+        Ok((
+            parse_lp_greedy_row(&raw[0..16]),
+            parse_lp_greedy_row(&raw[16..32]),
+        ))
     }
 
     pub fn decode_pair_b2_greedy(
         &mut self,
-        kl: &KernelLibrary<'a>,
-        df: &Qwen4DFlash2Engine<'a>,
-        st: &mut Qwen4LoadedStorage<'a>,
+        kl: &KernelLibrary,
+        df: &Qwen4DFlash2Engine,
+        st: &mut Qwen4LoadedStorage,
         cfg: &Qwen4Config,
         tok0: u32,
         tok1: u32,
@@ -1885,31 +2174,25 @@ impl<'a> Qwen4DecodeEngine<'a> {
 
     pub fn decode_pair_b2_logits(
         &mut self,
-        kl: &KernelLibrary<'a>,
-        df: &Qwen4DFlash2Engine<'a>,
-        st: &mut Qwen4LoadedStorage<'a>,
+        kl: &KernelLibrary,
+        df: &Qwen4DFlash2Engine,
+        st: &mut Qwen4LoadedStorage,
         cfg: &Qwen4Config,
         tok0: u32,
         tok1: u32,
     ) -> Result<(Vec<f32>, Vec<f32>), ModelError> {
         self.launch_b2_t1_step(kl, df, st, cfg, tok0, tok1)?;
         let v = cfg.vocab_size;
-        unsafe {
-            st.rt.copy_dtoh_raw_async(
-                st.scratch.pinned_logits_buf.as_mut_ptr(),
-                st.scratch.logits_dev,
-                2 * v * 4,
-                st.rt.compute_stream,
-            )?;
-        }
-        st.rt.blocking_sync_compute()?;
-        let mut l0 = vec![0.0f32; v];
-        let mut l1 = vec![0.0f32; v];
-        unsafe {
-            let src = st.scratch.pinned_logits_buf.as_ptr() as *const f32;
-            std::ptr::copy_nonoverlapping(src, l0.as_mut_ptr(), v);
-            std::ptr::copy_nonoverlapping(src.add(v), l1.as_mut_ptr(), v);
-        }
-        Ok((l0, l1))
+        let rt = Arc::clone(&st.rt);
+        rt.copy_dtoh_pinned_async(
+            &mut st.scratch.pinned_logits_buf,
+            0,
+            st.scratch.logits_dev,
+            2 * v * 4,
+            rt.compute_stream,
+        )?;
+        rt.blocking_sync_compute()?;
+        let src = st.scratch.pinned_logits_buf.as_f32_slice();
+        Ok((src[..v].to_vec(), src[v..2 * v].to_vec()))
     }
 }

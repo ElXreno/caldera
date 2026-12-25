@@ -14,32 +14,47 @@ pub use crate::common::vision::{
 pub use mtp::MtpDrafter;
 pub use prefill::find_mistral_image_blocks;
 
-use crate::common::MatrixWeightPtr;
+use crate::backend::{
+    DraftProposal, EncodedMedia, EncodedMediaSpan, ForwardStepOutput, MediaInput, ModelBackend,
+    ModelTopology, ParkedRunningStateBlob, PlannedMedia, PrefixParkable, SpeculativeBackend,
+    StepBatchItem, VerifyOutcome, VisionBackend, VramShrinkable, WarmRamStandby,
+    compute_argmax_and_pmax,
+};
 use crate::common::adapters::{AdapterIdentityHash, RuntimeAdapterSlots};
 use crate::common::arena_host::{BasaltUringDiskFallback, HostTokenEmbd, VramQuotaReclaimable};
-use crate::common::moe::InFlightPromotionBatch;
+use crate::common::moe::{
+    DownColmajorGeom, InFlightPromotionBatch, SharedBellRegistration,
+    permute_expert_blob_down_colmajor, permute_expert_chunk_down_colmajor,
+};
 use crate::common::spec::{DraftVocabState, PendingVerifyRouting};
+use crate::common::{MatrixWeightPtr, SUPERBLOCK_BYTES, TENSOR_ALIGN, align_up};
 use crate::{
     Mistral5BlockSpec, Mistral5Config, Mistral5ForwardOutput, Model, ModelConfig, ModelError,
 };
 use aux_kernels::AuxKernelLib;
-use caldera_cpu::{BellStats, BellTimingStats, MoeBell};
-use caldera_cuda::{
-    CoarseVmmPool, CuDevicePtr, CuEvent, CuStream, CudaRuntime, HostVmmExpertStore, KernelLibrary,
-    MappedBellBuffer, NvrtcGemmBackend, SegmentedCudaGraph, SideStreamForkJoin,
-    TwoSidedSuperblockArena,
+use caldera_cpu::{
+    ActiveWindowGuard, BellExpertTask, BellStats, BellTimingStats, CpuError, MoeBell,
+    SharedBellActiveWindowGuard, SharedMoeBell,
 };
-use caldera_formats::{Abl4File, DenseLoraFile};
-use caldera_hal::DType;
+use caldera_cuda::{
+    ArenaOwnerId, BrokeredVmmArena, ChunkPinLease, CuDevicePtr, CudaError, CudaRuntime,
+    EagerDebugTap, GpuBuffer, HostExpertDiskFallback, HostVmmExpertStore, KernelLibrary,
+    LoraSlotDesc, MappedBellBuffer, NvrtcGemmBackend, OwnedCuEvent, OwnedCuStream, PinnedHostMmap,
+    SegmentedCudaGraph, SideStreamForkJoin, TwoSidedSuperblockArena, VramBroker, WarmRamBundle,
+};
+use caldera_formats::{Abl4File, DenseLoraFile, ExpertsLayout};
+use caldera_hal::{BrokerClientId, DType, EvictionTier, HostEvictionCallback, HostMemoryBroker};
+use caldera_io::SharedUringDiskFallback;
 use caldera_kv::{
     ExpertCacheBank, ExpertCacheTelemetry, GdpCheckpointPool, KvPageHandle, KvPageLayout,
-    PagedKvAllocator, PrefixDag,
+    MISTRAL5_SDSA_TOKENS_PER_PAGE, PagedKvAllocator, PrefixDag,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub(super) const BASE_SCRATCH_CHUNK: usize = 512;
 pub(super) const MAX_PROMPT_CHUNK: usize = 8192;
@@ -54,6 +69,273 @@ pub(super) const MISTRAL5_CUSTOM_SLOT_WEIGHTS: [u32; 29] = [
     141, 141, 141, 127, 135, 129, 100, 97, 109, 82, 88, 82, 91, 85, 100, 74, 97, 79, 106, 100, 94,
     74, 79, 79, 82, 82, 97, 106, 90,
 ];
+
+#[allow(dead_code)]
+pub(super) enum BellActiveGuard {
+    Private(ActiveWindowGuard),
+    Shared(SharedBellActiveWindowGuard),
+}
+
+pub(super) enum Mistral5Bell {
+    Private(Box<MoeBell>),
+    Shared(SharedBellRegistration),
+}
+
+impl Mistral5Bell {
+    pub(super) fn enter_active_window(&self) -> BellActiveGuard {
+        match self {
+            Self::Private(b) => BellActiveGuard::Private(b.enter_active_window()),
+            Self::Shared(s) => BellActiveGuard::Shared(s.enter_active_window()),
+        }
+    }
+
+    pub(super) fn doorbell_seq(&self) -> u32 {
+        match self {
+            Self::Private(b) => b.doorbell_seq(),
+            Self::Shared(s) => s.doorbell_seq(),
+        }
+    }
+
+    pub(super) fn done_seq(&self) -> u32 {
+        match self {
+            Self::Private(b) => b.done_seq(),
+            Self::Shared(s) => s.done_seq(),
+        }
+    }
+
+    pub(super) fn wake_if_sleeping(&self) {
+        match self {
+            Self::Private(b) => b.wake_if_sleeping(),
+            Self::Shared(s) => s.wake_if_sleeping(),
+        }
+    }
+
+    pub(super) fn wait_done(&self, expected_seq: u32) {
+        match self {
+            Self::Private(b) => {
+                let _ = b.wait_done(expected_seq);
+            }
+            Self::Shared(s) => {
+                let _ = s.wait_done(expected_seq);
+            }
+        }
+    }
+
+    pub(super) fn dispatch_host_async(
+        &self,
+        layer: u32,
+        latent_dim: u32,
+        hidden_dim: u32,
+        clamp: f32,
+        tasks: Vec<BellExpertTask>,
+        seq: u32,
+    ) -> Result<(), CpuError> {
+        match self {
+            Self::Private(b) => {
+                b.dispatch_host_async(layer, latent_dim, hidden_dim, clamp, tasks, seq)
+            }
+            Self::Shared(s) => {
+                s.dispatch_host_async(layer, latent_dim, hidden_dim, clamp, tasks, seq)
+            }
+        }
+    }
+
+    pub(super) fn dispatch_async(
+        &self,
+        layer: u32,
+        latent_dim: u32,
+        hidden_dim: u32,
+        clamp: f32,
+        tasks: &[BellExpertTask],
+        seq: u32,
+    ) -> Result<(), CpuError> {
+        match self {
+            Self::Private(b) => b.dispatch_async(layer, latent_dim, hidden_dim, clamp, tasks, seq),
+            Self::Shared(s) => s.dispatch_async(layer, latent_dim, hidden_dim, clamp, tasks, seq),
+        }
+    }
+
+    pub(super) fn stats(&self) -> BellStats {
+        match self {
+            Self::Private(b) => b.stats(),
+            Self::Shared(s) => s.stats(),
+        }
+    }
+
+    pub(super) fn timing_stats(&self) -> BellTimingStats {
+        match self {
+            Self::Private(b) => b.timing_stats(),
+            Self::Shared(s) => s.timing_stats(),
+        }
+    }
+
+    pub(super) fn reset_timing_stats(&self) {
+        match self {
+            Self::Private(b) => b.reset_timing_stats(),
+            Self::Shared(s) => s.shared_bell().reset_timing_stats(),
+        }
+    }
+}
+
+pub(super) struct SharedBasaltDiskFallback {
+    pub(super) shared: Arc<SharedUringDiskFallback>,
+    pub(super) exp_part_path: PathBuf,
+    pub(super) exp_sec_offset: u64,
+    pub(super) layout: ExpertsLayout,
+    pub(super) experts_per_chunk: usize,
+    pub(super) chunks_per_layer: usize,
+    pub(super) down_colmajor_geom: Option<DownColmajorGeom>,
+}
+
+impl SharedBasaltDiskFallback {
+    pub(super) fn read_chunk(&self, chunk_idx: usize, dst: &mut [u8]) -> Result<usize, CudaError> {
+        let layer = chunk_idx / self.chunks_per_layer;
+        let chunk_in_layer = chunk_idx % self.chunks_per_layer;
+        let entry = self
+            .layout
+            .entry(layer)
+            .ok_or_else(|| CudaError::InvalidArg(format!("invalid chunk layer {layer}")))?;
+        let e_start = chunk_in_layer * self.experts_per_chunk;
+        let e_end = (e_start + self.experts_per_chunk).min(self.layout.n_expert);
+        let count = e_end.saturating_sub(e_start);
+        let blob_bytes = entry.blob_bytes as usize;
+        let total_bytes = count * blob_bytes;
+        if dst.len() < total_bytes {
+            return Err(CudaError::InvalidArg(
+                "chunk dst buffer smaller than chunk payload".into(),
+            ));
+        }
+        if total_bytes == 0 {
+            return Ok(0);
+        }
+        let off = self.exp_sec_offset + entry.offset + (e_start as u64) * entry.blob_bytes;
+        let got = self
+            .shared
+            .read_exact_into(&self.exp_part_path, off, &mut dst[..total_bytes])?;
+        if got < total_bytes {
+            return Err(CudaError::InvalidArg(format!(
+                "short shared chunk read: got {got} < {total_bytes}"
+            )));
+        }
+        if let Some(geom) = self.down_colmajor_geom {
+            permute_expert_chunk_down_colmajor(&mut dst[..total_bytes], blob_bytes, count, geom);
+        }
+        Ok(total_bytes)
+    }
+}
+
+impl HostExpertDiskFallback for SharedBasaltDiskFallback {
+    fn read_expert(
+        &self,
+        layer: usize,
+        expert_id: usize,
+        dst: &mut [u8],
+    ) -> Result<usize, CudaError> {
+        let entry = self
+            .layout
+            .entry(layer)
+            .ok_or_else(|| CudaError::InvalidArg(format!("invalid expert layer {layer}")))?;
+        if expert_id >= self.layout.n_expert {
+            return Err(CudaError::InvalidArg(format!(
+                "invalid expert_id {expert_id}"
+            )));
+        }
+        let blob_bytes = entry.blob_bytes as usize;
+        if dst.len() < blob_bytes {
+            return Err(CudaError::InvalidArg(
+                "dst buffer smaller than expert blob".into(),
+            ));
+        }
+        let off = self.exp_sec_offset + entry.offset + (expert_id as u64) * entry.blob_bytes;
+        let got = self
+            .shared
+            .read_exact_into(&self.exp_part_path, off, &mut dst[..blob_bytes])?;
+        if got < blob_bytes {
+            return Err(CudaError::InvalidArg(format!(
+                "short shared expert read: got {got} < {blob_bytes}"
+            )));
+        }
+        if let Some(geom) = self.down_colmajor_geom {
+            permute_expert_blob_down_colmajor(&mut dst[..blob_bytes], geom);
+        }
+        Ok(blob_bytes)
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum Mistral5DiskFallback {
+    Private(Arc<BasaltUringDiskFallback>),
+    Shared(Arc<SharedBasaltDiskFallback>),
+}
+
+impl Mistral5DiskFallback {
+    pub(super) fn read_chunk(&self, chunk_idx: usize, dst: &mut [u8]) -> Result<usize, CudaError> {
+        match self {
+            Self::Private(p) => p.read_chunk(chunk_idx, dst),
+            Self::Shared(s) => s.read_chunk(chunk_idx, dst),
+        }
+    }
+
+    pub(super) fn as_dyn(&self) -> Arc<dyn HostExpertDiskFallback> {
+        match self {
+            Self::Private(p) => Arc::clone(p) as Arc<dyn HostExpertDiskFallback>,
+            Self::Shared(s) => Arc::clone(s) as Arc<dyn HostExpertDiskFallback>,
+        }
+    }
+}
+
+impl HostExpertDiskFallback for Mistral5DiskFallback {
+    fn read_expert(
+        &self,
+        layer: usize,
+        expert_id: usize,
+        dst: &mut [u8],
+    ) -> Result<usize, CudaError> {
+        match self {
+            Self::Private(p) => p.read_expert(layer, expert_id, dst),
+            Self::Shared(s) => s.read_expert(layer, expert_id, dst),
+        }
+    }
+}
+
+pub(super) struct StandbyShadowEvictor {
+    pub(super) bundle: Arc<WarmRamBundle>,
+    pub(super) is_demoted: Arc<AtomicBool>,
+}
+
+impl HostEvictionCallback for StandbyShadowEvictor {
+    fn current_bytes(&self) -> usize {
+        self.bundle.shadow_bytes()
+    }
+
+    fn evict_bytes(&self, target_bytes: usize) -> usize {
+        if target_bytes == 0 {
+            return 0;
+        }
+        let _ = self.is_demoted.load(Ordering::Acquire);
+        self.bundle.clear_shadow()
+    }
+}
+
+pub(super) struct HostBrokerRegistration {
+    pub(super) broker: Arc<HostMemoryBroker>,
+    pub(super) client_ids: Vec<BrokerClientId>,
+    pub(super) accounted_pinned: usize,
+}
+
+impl Drop for HostBrokerRegistration {
+    fn drop(&mut self) {
+        for id in self.client_ids.drain(..) {
+            self.broker.unregister_client(id);
+        }
+        if self.accounted_pinned > 0
+            && let Ok(pos) = isize::try_from(self.accounted_pinned)
+        {
+            self.broker
+                .record_accounted_bytes(EvictionTier::AccountedPinned, -pos);
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct MoeWeightPtrs {
@@ -258,8 +540,8 @@ pub(super) enum SegmentKind {
     MoEHybridOverlapEnd,
 }
 
-pub(super) struct CapturedMistral5Graph<'a> {
-    pub(super) graph: SegmentedCudaGraph<'a>,
+pub(super) struct CapturedMistral5Graph {
+    pub(super) graph: SegmentedCudaGraph,
     pub(super) seg_kinds: Vec<SegmentKind>,
 }
 
@@ -387,7 +669,7 @@ impl Mistral5PhaseProfile {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Mistral5LoadOptions {
     pub max_ram_bytes: Option<u64>,
     pub max_vram_arena_bytes: Option<usize>,
@@ -399,6 +681,31 @@ pub struct Mistral5LoadOptions {
     pub moe_worker_cores: Option<Vec<usize>>,
     pub io_core: Option<usize>,
     pub kv_dtype: DType,
+    pub vram_broker: Option<Arc<VramBroker>>,
+    pub shared_bell: Option<Arc<SharedMoeBell>>,
+    pub shared_uring: Option<Arc<SharedUringDiskFallback>>,
+    pub host_memory_broker: Option<Arc<HostMemoryBroker>>,
+}
+
+impl fmt::Debug for Mistral5LoadOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Mistral5LoadOptions")
+            .field("max_ram_bytes", &self.max_ram_bytes)
+            .field("max_vram_arena_bytes", &self.max_vram_arena_bytes)
+            .field("expert_cache_slots", &self.expert_cache_slots)
+            .field("nvrtc_cache_dir", &self.nvrtc_cache_dir)
+            .field("verify_section_checksums", &self.verify_section_checksums)
+            .field("has_abl4", &self.abl4.is_some())
+            .field("has_lora", &self.lora.is_some())
+            .field("moe_worker_cores", &self.moe_worker_cores)
+            .field("io_core", &self.io_core)
+            .field("kv_dtype", &self.kv_dtype)
+            .field("has_vram_broker", &self.vram_broker.is_some())
+            .field("has_shared_bell", &self.shared_bell.is_some())
+            .field("has_shared_uring", &self.shared_uring.is_some())
+            .field("has_host_memory_broker", &self.host_memory_broker.is_some())
+            .finish()
+    }
 }
 
 impl Default for Mistral5LoadOptions {
@@ -414,6 +721,10 @@ impl Default for Mistral5LoadOptions {
             moe_worker_cores: None,
             io_core: None,
             kv_dtype: DType::Fp8E4m3,
+            vram_broker: None,
+            shared_bell: None,
+            shared_uring: None,
+            host_memory_broker: None,
         }
     }
 }
@@ -496,6 +807,7 @@ pub(super) struct ActivationScratch {
     pub(super) head_proxy_scratch_bytes: usize,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct StepParamBuffers {
     pub(super) slab_ptr: CuDevicePtr,
     pub(super) pos: CuDevicePtr,
@@ -566,110 +878,129 @@ pub struct VisionEncodeStats {
     pub vram_delta_bytes: i64,
 }
 
-pub(super) struct Mistral5VisionState<'a> {
-    pub(super) encoder: VisionEncoder<'a>,
+pub(super) struct Mistral5VisionState {
+    pub(super) encoder: VisionEncoder,
     pub(super) cache: VisionMediaCache,
-    pub(super) splice_src_host: MappedBellBuffer<'a>,
-    pub(super) splice_dst_host: MappedBellBuffer<'a>,
-    pub(super) splice_ev: CuEvent,
+    pub(super) splice_src_host: MappedBellBuffer,
+    pub(super) splice_dst_host: MappedBellBuffer,
+    pub(super) splice_ev: OwnedCuEvent,
     pub(super) splice_in_use: bool,
 }
 
-pub struct Mistral5Model<'a> {
-    pub(super) bell: Option<Box<MoeBell>>,
-    pub(super) bell_ctrl: MappedBellBuffer<'a>,
-    pub(super) bell_payload: MappedBellBuffer<'a>,
+pub struct Mistral5Model {
+    pub(super) bell: Option<Mistral5Bell>,
+    pub(super) bell_ctrl: MappedBellBuffer,
+    pub(super) bell_payload: MappedBellBuffer,
     pub(super) bell_bank_tasks: usize,
     pub(super) in_flight_promotions: Vec<InFlightPromotionBatch>,
-    pub(super) expert_store: Box<HostVmmExpertStore<'a>>,
-    pub(super) disk_fallback: Arc<BasaltUringDiskFallback>,
-    pub(super) host_embd: HostTokenEmbd<'a>,
-    pub(super) embd_gather_host: MappedBellBuffer<'a>,
-    pub(super) prefill_eids_host: MappedBellBuffer<'a>,
-    pub(super) prefill_tail_eids_host: MappedBellBuffer<'a>,
-    pub(super) prefill_lat_host: MappedBellBuffer<'a>,
-    pub(super) cpu_lat_tids_host: MappedBellBuffer<'a>,
-    pub(super) prefill_scatter_tids_host: [MappedBellBuffer<'a>; 2],
-    pub(super) prefill_meta_host: [MappedBellBuffer<'a>; 3],
-    pub(super) prefill_tab_host: [MappedBellBuffer<'a>; 2],
-    pub(super) vram_table_host: [MappedBellBuffer<'a>; 2],
-    pub(super) mtp_tab_host: MappedBellBuffer<'a>,
-    pub(super) step_scalars_host: MappedBellBuffer<'a>,
-    pub(super) s_ptrs_host: MappedBellBuffer<'a>,
-    pub(super) mtp_bt_host: MappedBellBuffer<'a>,
-    pub(super) mtp_draft_embd_host: MappedBellBuffer<'a>,
-    pub(super) mtp_draft_scalars_host: MappedBellBuffer<'a>,
-    pub(super) draft_vocab_dyn_host: MappedBellBuffer<'a>,
-    pub(super) decode_readback_host: MappedBellBuffer<'a>,
-    pub(super) logits_readback_host: MappedBellBuffer<'a>,
-    pub(super) h_finals_readback_host: MappedBellBuffer<'a>,
-    pub(super) rt: &'a CudaRuntime,
-    pub(super) kernels: &'a KernelLibrary<'a>,
-    pub(super) gemm: &'a NvrtcGemmBackend<'a>,
-    pub(super) aux: AuxKernelLib<'a>,
-    pub(super) _basalt_path: PathBuf,
+    pub(super) _host_broker_reg: Option<HostBrokerRegistration>,
+    pub(super) expert_store: Arc<HostVmmExpertStore>,
+    pub(super) disk_fallback: Mistral5DiskFallback,
+    pub(super) host_embd: HostTokenEmbd,
+    pub(super) embd_gather_host: PinnedHostMmap,
+    pub(super) prefill_eids_host: PinnedHostMmap,
+    pub(super) prefill_tail_eids_host: PinnedHostMmap,
+    pub(super) prefill_lat_host: MappedBellBuffer,
+    pub(super) cpu_lat_tids_host: MappedBellBuffer,
+    pub(super) prefill_scatter_tids_host: [PinnedHostMmap; 2],
+    pub(super) prefill_meta_host: [PinnedHostMmap; 3],
+    pub(super) prefill_tab_host: [PinnedHostMmap; 2],
+    pub(super) vram_table_host: [PinnedHostMmap; 2],
+    pub(super) mtp_tab_host: PinnedHostMmap,
+    pub(super) step_scalars_host: PinnedHostMmap,
+    pub(super) s_ptrs_host: PinnedHostMmap,
+    pub(super) mtp_bt_host: PinnedHostMmap,
+    pub(super) mtp_draft_embd_host: PinnedHostMmap,
+    pub(super) mtp_draft_scalars_host: PinnedHostMmap,
+    pub(super) draft_vocab_dyn_host: PinnedHostMmap,
+    pub(super) decode_readback_host: PinnedHostMmap,
+    pub(super) logits_readback_host: PinnedHostMmap,
+    pub(super) h_finals_readback_host: PinnedHostMmap,
+    pub(super) rt: Arc<CudaRuntime>,
+    pub(super) kernels: Arc<KernelLibrary>,
+    pub(super) gemm: Arc<NvrtcGemmBackend>,
+    pub(super) aux: AuxKernelLib,
+    pub(super) basalt_path: PathBuf,
     pub(super) m5_config: Mistral5Config,
     pub(super) model_config: ModelConfig,
+    pub(super) topology: ModelTopology,
+    pub(super) dense_buf: GpuBuffer,
     pub(super) dense_slab: CuDevicePtr,
     pub(super) dense_bytes: usize,
     pub(super) output_weight: MatrixWeightPtr,
+    pub(super) head_proxy_buf: GpuBuffer,
     pub(super) head_proxy: CuDevicePtr,
+    pub(super) head_proxy_bytes: usize,
     pub(super) output_norm: CuDevicePtr,
     pub(super) readout_weights: CuDevicePtr,
     pub(super) blocks: Vec<BlockWeightPtrs>,
     pub(super) mtp_weights: Option<MtpWeightPtrs>,
     pub(super) adapters: RuntimeAdapterSlots,
-    pub(super) vision: Option<Mistral5VisionState<'a>>,
-    pub(super) vram_vmm: CoarseVmmPool<'a>,
+    pub(super) active_abl4: Option<(Abl4File, f32)>,
+    pub(super) active_lora: Option<(DenseLoraFile, f32)>,
+    pub(super) vision: Option<Mistral5VisionState>,
+    pub(super) vram_broker: Arc<VramBroker>,
+    pub(super) vram_owner_id: ArenaOwnerId,
+    pub(super) is_shared_vram_broker: bool,
+    pub(super) vram_vmm: BrokeredVmmArena,
     pub(super) arena: TwoSidedSuperblockArena,
     pub(super) expert_cache: ExpertCacheBank,
     pub(super) expert_slot_weights: Vec<u32>,
+    pub(super) initial_expert_cache_slots: Option<usize>,
     pub(super) kv_headroom_sbs: usize,
     pub(super) allow_dynamic_lending: bool,
     pub(super) kv_allocator: PagedKvAllocator,
     pub(super) gdp_pool: GdpCheckpointPool,
     pub(super) prefix_dag: PrefixDag,
     pub(super) kv_layout: KvPageLayout,
+    pub(super) scratch_buf: GpuBuffer,
+    pub(super) scratch_bytes_cap: usize,
     pub(super) scratch: ActivationScratch,
+    pub(super) step_params_buf: GpuBuffer,
+    pub(super) step_params_bytes: usize,
     pub(super) step_params: StepParamBuffers,
-    pub(super) staging_slab: CuDevicePtr,
+    pub(super) staging_buf: GpuBuffer,
+    pub(super) staging_bytes: usize,
     pub(super) staging_slots: Vec<CuDevicePtr>,
-    pub(super) seq_states_slab: CuDevicePtr,
+    pub(super) seq_states_buf: GpuBuffer,
+    pub(super) seq_state_stride: usize,
     pub(super) seq_states: [SeqRuntimeState; MAX_BATCH],
     pub(super) verify_backup_s_state: [CuDevicePtr; MAX_BATCH],
-    pub(super) graphs: HashMap<GraphKey, CapturedMistral5Graph<'a>>,
-    pub(super) draft_chain_graphs: HashMap<(usize, usize, usize, bool), SegmentedCudaGraph<'a>>,
-    pub(super) replay_graphs: HashMap<(usize, usize, usize, usize), SegmentedCudaGraph<'a>>,
+    pub(super) graphs: HashMap<GraphKey, CapturedMistral5Graph>,
+    pub(super) draft_chain_graphs: HashMap<(usize, usize, usize, bool), SegmentedCudaGraph>,
+    pub(super) replay_graphs: HashMap<(usize, usize, usize, usize), SegmentedCudaGraph>,
     pub(super) graph_capture_count: u64,
-    pub(super) ring_ev: CuEvent,
-    pub(super) ring_evs: Vec<CuEvent>,
-    pub(super) decode_done_ev: CuEvent,
-    pub(super) meta_ev: CuEvent,
-    pub(super) cpu_lat_ev: CuEvent,
-    pub(super) promo_comp_ev: CuEvent,
-    pub(super) promo_stream: CuStream,
-    pub(super) side_fj: SideStreamForkJoin<'a>,
+    pub(super) ring_ev: OwnedCuEvent,
+    pub(super) ring_evs: Vec<OwnedCuEvent>,
+    pub(super) decode_done_ev: OwnedCuEvent,
+    pub(super) meta_ev: OwnedCuEvent,
+    pub(super) cpu_lat_ev: OwnedCuEvent,
+    pub(super) promo_comp_ev: OwnedCuEvent,
+    pub(super) promo_stream: OwnedCuStream,
+    pub(super) side_fj: SideStreamForkJoin,
     pub(super) draft_vocab: DraftVocabState,
     pub(super) pending_verify_routing: Option<PendingVerifyRouting<MAX_BATCH>>,
-    pub(super) prefill_bank_copy_ev: [CuEvent; 2],
-    pub(super) prefill_bank_comp_ev: [CuEvent; 2],
-    pub(super) prefill_bank_pins: [Vec<usize>; 2],
+    pub(super) spec_pending: [Option<(u32, usize)>; MAX_BATCH],
+    pub(super) spec_rng_state: u64,
+    pub(super) prefill_bank_copy_ev: [OwnedCuEvent; 2],
+    pub(super) prefill_bank_comp_ev: [OwnedCuEvent; 2],
+    pub(super) prefill_bank_leases: [Vec<ChunkPinLease>; 2],
     pub(super) prefill_bank_in_use: [bool; 2],
     pub(super) prefill_bank_comp_in_use: [bool; 2],
     pub(super) prefill_next_bank: usize,
-    pub(super) prefill_hot_meta_ev: CuEvent,
+    pub(super) prefill_hot_meta_ev: OwnedCuEvent,
     pub(super) prefill_hot_meta_in_use: bool,
-    pub(super) bell_scatter_ev: [CuEvent; 2],
+    pub(super) bell_scatter_ev: [OwnedCuEvent; 2],
     pub(super) bell_scatter_in_use: [bool; 2],
     pub(super) bell_next_bank: usize,
-    pub(super) vram_table_ev: [CuEvent; 2],
+    pub(super) vram_table_ev: [OwnedCuEvent; 2],
     pub(super) vram_table_in_use: [bool; 2],
     pub(super) vram_table_idx: usize,
-    pub(super) mtp_promo_ev: CuEvent,
-    pub(super) mtp_promo_pins: Vec<usize>,
+    pub(super) mtp_promo_ev: OwnedCuEvent,
+    pub(super) mtp_promo_leases: Vec<ChunkPinLease>,
     pub(super) mtp_promo_in_use: bool,
     pub(super) mtp_tab_dirty: bool,
-    pub(super) host_pinned_ev: CuEvent,
+    pub(super) host_pinned_ev: OwnedCuEvent,
     pub(super) host_pinned_in_use: bool,
     pub(super) mtp_k0_pinned_in_use: bool,
     pub(super) last_s_ptrs_state: Option<(usize, [usize; MAX_BATCH])>,
@@ -696,15 +1027,26 @@ pub struct Mistral5Model<'a> {
     pub(super) ckpt_bytes: usize,
     pub(super) all_on_card: bool,
     pub(super) cold_weights_bytes: u64,
+    pub(super) warm_dense_bundle: Arc<WarmRamBundle>,
+    pub(super) is_demoted: Arc<AtomicBool>,
     pub(super) profile_gpu_phases: bool,
     pub(super) phase_profile: Mistral5PhaseProfile,
     pub(super) sub_timers: SubPhaseTimers,
 }
 
-unsafe impl Send for Mistral5Model<'_> {}
-unsafe impl Sync for Mistral5Model<'_> {}
+impl Mistral5Model {
+    pub fn runtime(&self) -> &Arc<CudaRuntime> {
+        &self.rt
+    }
 
-impl<'a> Mistral5Model<'a> {
+    pub fn kernels(&self) -> &Arc<KernelLibrary> {
+        &self.kernels
+    }
+
+    pub fn gemm(&self) -> &Arc<NvrtcGemmBackend> {
+        &self.gemm
+    }
+
     pub fn mistral5_config(&self) -> &Mistral5Config {
         &self.m5_config
     }
@@ -798,6 +1140,10 @@ impl<'a> Mistral5Model<'a> {
         self.adapters.identity_hash
     }
 
+    pub fn warm_ram_bundle(&self) -> &Arc<WarmRamBundle> {
+        &self.warm_dense_bundle
+    }
+
     pub fn expert_cache_telemetry(&self) -> ExpertCacheTelemetry {
         let dec = self.expert_cache.decode_telemetry();
         if dec.total_lookups > 0 {
@@ -824,11 +1170,11 @@ impl<'a> Mistral5Model<'a> {
     }
 
     pub fn bell_stats(&self) -> Option<BellStats> {
-        self.bell.as_ref().map(|b| b.stats())
+        self.bell.as_ref().map(Mistral5Bell::stats)
     }
 
     pub fn bell_timing_stats(&self) -> Option<BellTimingStats> {
-        self.bell.as_ref().map(|b| b.timing_stats())
+        self.bell.as_ref().map(Mistral5Bell::timing_stats)
     }
 
     pub fn set_profile_gpu_phases(&mut self, enabled: bool) {
@@ -857,9 +1203,203 @@ impl<'a> Mistral5Model<'a> {
             bell.reset_timing_stats();
         }
     }
+
+    pub(super) fn ensure_not_demoted(&self) -> Result<(), ModelError> {
+        if self.is_demoted.load(Ordering::Acquire) {
+            return Err(ModelError::InvalidConfig(
+                "Mistral5Model is demoted to warm RAM; call promote_from_warm_ram first".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn adapters_vram_bytes(&self) -> usize {
+        let abl = if self.adapters.abl4_slot != 0 {
+            self.adapters.abl4_slot_bytes
+        } else {
+            0
+        };
+        let lw = if self.adapters.lora_weights_slot != 0 {
+            self.adapters.lora_weights_bytes
+        } else {
+            0
+        };
+        let ld = if self.adapters.lora_descs_slot != 0 {
+            self.adapters.lora_desc_count * std::mem::size_of::<LoraSlotDesc>()
+        } else {
+            0
+        };
+        abl + lw + ld
+    }
+
+    pub(super) fn static_vram_bytes(&self) -> usize {
+        self.dense_buf.len()
+            + self.head_proxy_buf.len()
+            + self.scratch_buf.len()
+            + self.step_params_buf.len()
+            + self.staging_buf.len()
+            + self.seq_states_buf.len()
+            + self.adapters_vram_bytes()
+    }
+
+    pub(super) fn pinned_staging_host_bytes(&self) -> usize {
+        self.bell_ctrl.bytes()
+            + self.bell_payload.bytes()
+            + self.embd_gather_host.len()
+            + self.prefill_eids_host.len()
+            + self.prefill_tail_eids_host.len()
+            + self.prefill_lat_host.bytes()
+            + self.cpu_lat_tids_host.bytes()
+            + self.prefill_scatter_tids_host[0].len()
+            + self.prefill_scatter_tids_host[1].len()
+            + self.prefill_meta_host[0].len()
+            + self.prefill_meta_host[1].len()
+            + self.prefill_meta_host[2].len()
+            + self.prefill_tab_host[0].len()
+            + self.prefill_tab_host[1].len()
+            + self.vram_table_host[0].len()
+            + self.vram_table_host[1].len()
+            + self.mtp_tab_host.len()
+            + self.step_scalars_host.len()
+            + self.s_ptrs_host.len()
+            + self.mtp_bt_host.len()
+            + self.mtp_draft_embd_host.len()
+            + self.mtp_draft_scalars_host.len()
+            + self.draft_vocab_dyn_host.len()
+            + self.decode_readback_host.len()
+            + self.logits_readback_host.len()
+            + self.h_finals_readback_host.len()
+            + self
+                .vision
+                .as_ref()
+                .map(|v| v.splice_src_host.bytes() + v.splice_dst_host.bytes())
+                .unwrap_or(0)
+    }
+
+    fn next_spec_rand_f32(&mut self) -> f32 {
+        let mut x = self.spec_rng_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        self.spec_rng_state = x;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 31;
+        ((x >> 40) as f32) / ((1u32 << 24) as f32)
+    }
 }
 
-impl Model for Mistral5Model<'_> {
+fn build_target_probs(
+    logits: &[f32],
+    temperature: f32,
+    top_p: f32,
+    banned_tokens: &[u32],
+) -> (Vec<f32>, f32) {
+    let n = logits.len();
+    if n == 0 {
+        return (Vec::new(), 0.0);
+    }
+    let inv_temp = (1.0f32 / temperature.max(1e-5)).min(1e5);
+    let mut probs = vec![0.0f32; n];
+    let mut max_v = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if v.is_finite() {
+            probs[i] = v * inv_temp;
+            if probs[i] > max_v {
+                max_v = probs[i];
+            }
+        } else {
+            probs[i] = f32::NEG_INFINITY;
+        }
+    }
+    for &b in banned_tokens {
+        if let Some(slot) = probs.get_mut(b as usize) {
+            *slot = f32::NEG_INFINITY;
+        }
+    }
+    if !max_v.is_finite() {
+        probs[0] = 1.0;
+        return (probs, 1.0);
+    }
+    if !banned_tokens.is_empty() {
+        max_v = probs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        if !max_v.is_finite() {
+            probs.fill(0.0);
+            probs[0] = 1.0;
+            return (probs, 1.0);
+        }
+    }
+    let mut sum = 0.0f64;
+    for p in &mut probs {
+        if p.is_finite() {
+            let e = ((*p - max_v) as f64).exp();
+            *p = e as f32;
+            sum += e;
+        } else {
+            *p = 0.0;
+        }
+    }
+    if sum <= 0.0 {
+        probs.fill(0.0);
+        probs[0] = 1.0;
+        return (probs, 1.0);
+    }
+    let inv_sum = (1.0 / sum) as f32;
+    let mut p_max = 0.0f32;
+    for p in &mut probs {
+        *p *= inv_sum;
+        if *p > p_max {
+            p_max = *p;
+        }
+    }
+    if top_p > 0.0 && top_p < 1.0 {
+        let mut order: Vec<usize> = (0..n).filter(|&i| probs[i] > 0.0).collect();
+        order.sort_unstable_by(|&a, &b| {
+            probs[b]
+                .partial_cmp(&probs[a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut cum = 0.0f32;
+        let mut keep_count = 0usize;
+        for &idx in &order {
+            cum += probs[idx];
+            keep_count += 1;
+            if cum >= top_p {
+                break;
+            }
+        }
+        if keep_count < order.len() {
+            for &idx in &order[keep_count..] {
+                probs[idx] = 0.0;
+            }
+            if cum > 0.0 {
+                let renorm = 1.0 / cum;
+                p_max = 0.0;
+                for &idx in &order[..keep_count] {
+                    probs[idx] *= renorm;
+                    if probs[idx] > p_max {
+                        p_max = probs[idx];
+                    }
+                }
+            }
+        }
+    }
+    (probs, p_max)
+}
+
+fn sample_categorical(probs: &[f32], u: f32) -> u32 {
+    let mut acc = 0.0f32;
+    let mut last_nonzero = 0usize;
+    for (i, &p) in probs.iter().enumerate() {
+        if p > 0.0 {
+            last_nonzero = i;
+            acc += p;
+            if u < acc {
+                return i as u32;
+            }
+        }
+    }
+    last_nonzero as u32
+}
+
+impl Model for Mistral5Model {
     fn config(&self) -> &ModelConfig {
         &self.model_config
     }
@@ -874,27 +1414,785 @@ impl Model for Mistral5Model<'_> {
     }
 }
 
-impl VramQuotaReclaimable for Mistral5Model<'_> {
+impl VramQuotaReclaimable for Mistral5Model {
     fn enforce_vram_quota(&mut self, target_free_bytes: usize) -> Result<usize, ModelError> {
-        let need_sbs = target_free_bytes.div_ceil(crate::common::SUPERBLOCK_BYTES);
+        let need_sbs = target_free_bytes.div_ceil(SUPERBLOCK_BYTES);
         let freed_sbs = self.reclaim_expert_sbs_for_kv(need_sbs)?;
-        Ok(freed_sbs * crate::common::SUPERBLOCK_BYTES)
+        Ok(freed_sbs * SUPERBLOCK_BYTES)
     }
 }
 
-impl Drop for Mistral5Model<'_> {
+impl ModelBackend for Mistral5Model {
+    fn topology(&self) -> &ModelTopology {
+        &self.topology
+    }
+
+    fn seq_len(&self, seq_slot: usize) -> usize {
+        Mistral5Model::seq_len(self, seq_slot)
+    }
+
+    fn reset_seq(&mut self, seq_slot: usize) -> Result<(), ModelError> {
+        if self.is_demoted.load(Ordering::Acquire) {
+            if seq_slot >= MAX_BATCH {
+                return Err(ModelError::InvalidConfig(format!(
+                    "seq_slot {seq_slot} >= {MAX_BATCH}"
+                )));
+            }
+            self.spec_pending[seq_slot] = None;
+            return Ok(());
+        }
+        Mistral5Model::reset_seq(self, seq_slot)
+    }
+
+    fn rewind_seq(&mut self, seq_slot: usize, target_len: usize) -> Result<bool, ModelError> {
+        self.ensure_not_demoted()?;
+        if seq_slot >= MAX_BATCH {
+            return Err(ModelError::InvalidConfig(format!(
+                "seq_slot {seq_slot} >= {MAX_BATCH}"
+            )));
+        }
+        self.spec_pending[seq_slot] = None;
+        if target_len == 0 {
+            Mistral5Model::reset_seq(self, seq_slot)?;
+            return Ok(true);
+        }
+        if target_len == self.seq_states[seq_slot].pos {
+            return Ok(true);
+        }
+        self.rewind_seq_to_ckpt(seq_slot, target_len)
+    }
+
+    fn clone_seq_prefix(
+        &mut self,
+        src_slot: usize,
+        dst_slot: usize,
+        prefix_len: usize,
+    ) -> Result<bool, ModelError> {
+        self.ensure_not_demoted()?;
+        if src_slot >= MAX_BATCH || dst_slot >= MAX_BATCH {
+            return Err(ModelError::InvalidConfig("invalid seq_slot".into()));
+        }
+        if src_slot == dst_slot {
+            return ModelBackend::rewind_seq(self, src_slot, prefix_len);
+        }
+        self.spec_pending[dst_slot] = None;
+        if prefix_len == 0 {
+            Mistral5Model::reset_seq(self, dst_slot)?;
+            return Ok(true);
+        }
+        self.clone_seq_prefix_from_slot(dst_slot, src_slot, prefix_len)
+    }
+
+    fn prefill_chunk(
+        &mut self,
+        seq_slot: usize,
+        tokens: &[u32],
+        media: &[EncodedMediaSpan],
+    ) -> Result<ForwardStepOutput, ModelError> {
+        self.ensure_not_demoted()?;
+        if seq_slot >= MAX_BATCH {
+            return Err(ModelError::InvalidConfig(format!(
+                "seq_slot {seq_slot} >= {MAX_BATCH}"
+            )));
+        }
+        self.spec_pending[seq_slot] = None;
+        let (h0, m0) = self.expert_cache_stats();
+        let out = self.prefill_chunk_with_media_spans(seq_slot, tokens, media)?;
+        let (argmax_token, p_max) = compute_argmax_and_pmax(&out.logits, &[]);
+        let (h1, m1) = self.expert_cache_stats();
+        Ok(ForwardStepOutput {
+            logits_f32: Some(out.logits),
+            argmax_token,
+            p_max,
+            expert_hits: h1.saturating_sub(h0),
+            expert_misses: m1.saturating_sub(m0),
+        })
+    }
+
+    fn decode_one(
+        &mut self,
+        seq_slot: usize,
+        token: u32,
+        want_logits: bool,
+    ) -> Result<ForwardStepOutput, ModelError> {
+        let item = StepBatchItem {
+            seq_slot,
+            token,
+            banned_tokens: &[],
+        };
+        let mut outs = ModelBackend::decode_batch(self, std::slice::from_ref(&item), want_logits)?;
+        Ok(outs.remove(0))
+    }
+
+    fn decode_batch(
+        &mut self,
+        items: &[StepBatchItem<'_>],
+        want_logits: bool,
+    ) -> Result<Vec<ForwardStepOutput>, ModelError> {
+        self.ensure_not_demoted()?;
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if items.len() > MAX_BATCH || (items.len() == 2 && items[0].seq_slot == items[1].seq_slot) {
+            let mut outs = Vec::with_capacity(items.len());
+            for it in items {
+                let single = StepBatchItem {
+                    seq_slot: it.seq_slot,
+                    token: it.token,
+                    banned_tokens: it.banned_tokens,
+                };
+                let mut v =
+                    ModelBackend::decode_batch(self, std::slice::from_ref(&single), want_logits)?;
+                outs.push(v.remove(0));
+            }
+            return Ok(outs);
+        }
+
+        let mut mtp_sync_slots: Vec<(usize, usize, u32)> = Vec::new();
+        for it in items {
+            if it.seq_slot >= MAX_BATCH {
+                return Err(ModelError::InvalidConfig(format!(
+                    "seq_slot {} >= {MAX_BATCH}",
+                    it.seq_slot
+                )));
+            }
+            self.spec_pending[it.seq_slot] = None;
+            let pos_before = self.seq_states[it.seq_slot].pos;
+            if self.mtp_weights.is_some()
+                && pos_before > 0
+                && self.seq_states[it.seq_slot].has_last_h
+                && self.seq_states[it.seq_slot].mtp_pos + 1 == pos_before
+                && self.save_seq_last_h_for_k0(it.seq_slot)?
+            {
+                mtp_sync_slots.push((it.seq_slot, pos_before, it.token));
+            }
+        }
+
+        let any_banned = items.iter().any(|it| !it.banned_tokens.is_empty());
+        let need_logits = want_logits || any_banned;
+        let tok_arrs: Vec<[u32; 1]> = items.iter().map(|it| [it.token]).collect();
+        let refs: Vec<(usize, &[u32])> = items
+            .iter()
+            .zip(tok_arrs.iter())
+            .map(|(it, arr)| (it.seq_slot, arr.as_slice()))
+            .collect();
+
+        let (h0, m0) = self.expert_cache_stats();
+        let mut no_tap = EagerDebugTap::disabled();
+        let mode = if need_logits {
+            decode::FullLogitsMode::Owned
+        } else {
+            decode::FullLogitsMode::None
+        };
+        let (full_outs, greedy) =
+            self.decode_verify_batch_inner(&refs, &mut no_tap, mode, false)?;
+        for (slot, target_mtp_len, tok) in mtp_sync_slots {
+            self.commit_mtp_k0_gpu(slot, target_mtp_len, tok)?;
+        }
+        let (h1, m1) = self.expert_cache_stats();
+        let dh = h1.saturating_sub(h0);
+        let dm = m1.saturating_sub(m0);
+
+        let mut results = Vec::with_capacity(items.len());
+        let mut full_iter = full_outs.into_iter();
+        for (idx, it) in items.iter().enumerate() {
+            let (mut argmax_token, mut p_max) = greedy[idx];
+            let mut logits_opt = if need_logits {
+                full_iter.next().map(|o| o.logits)
+            } else {
+                None
+            };
+            if !it.banned_tokens.is_empty()
+                && let Some(ref mut logits) = logits_opt
+            {
+                for &b in it.banned_tokens {
+                    if let Some(slot) = logits.get_mut(b as usize) {
+                        *slot = f32::NEG_INFINITY;
+                    }
+                }
+                let (am, pm) = compute_argmax_and_pmax(logits, &[]);
+                argmax_token = am;
+                p_max = pm;
+                if !want_logits {
+                    logits_opt = None;
+                }
+            }
+            results.push(ForwardStepOutput {
+                logits_f32: logits_opt,
+                argmax_token,
+                p_max,
+                expert_hits: if idx == 0 { dh } else { 0 },
+                expert_misses: if idx == 0 { dm } else { 0 },
+            });
+        }
+        Ok(results)
+    }
+
+    fn bind_current_thread(&self) -> Result<(), ModelError> {
+        self.rt.bind_current_thread()?;
+        Ok(())
+    }
+
+    fn sync_streams(&self) -> Result<(), ModelError> {
+        self.rt.blocking_sync_compute()?;
+        self.rt.blocking_sync_copy()?;
+        self.rt.blocking_sync_side()?;
+        self.promo_stream.synchronize()?;
+        Ok(())
+    }
+
+    fn expert_cache_stats(&self) -> (u64, u64) {
+        let t = self.expert_cache.telemetry();
+        (t.total_vram_hits, t.total_cpu_misses)
+    }
+
+    fn vram_used_bytes(&self) -> usize {
+        self.static_vram_bytes() + self.vram_vmm.mapped_bytes()
+    }
+
+    fn host_ram_used_bytes(&self) -> usize {
+        self.host_embd.host_bytes()
+            + self.expert_store.mapped_bytes()
+            + self.vision_host_weights_bytes()
+            + self.warm_dense_bundle.shadow_bytes()
+            + self.pinned_staging_host_bytes()
+    }
+
+    fn as_speculative(&mut self) -> Option<&mut dyn SpeculativeBackend> {
+        Some(self)
+    }
+
+    fn as_vision(&mut self) -> Option<&mut dyn VisionBackend> {
+        if self.vision.is_some() {
+            Some(self)
+        } else {
+            None
+        }
+    }
+
+    fn as_prefix_parkable(&mut self) -> Option<&mut dyn PrefixParkable> {
+        Some(self)
+    }
+
+    fn as_vram_shrinkable(&mut self) -> Option<&mut dyn VramShrinkable> {
+        Some(self)
+    }
+
+    fn as_warm_ram_standby(&mut self) -> Option<&mut dyn WarmRamStandby> {
+        Some(self)
+    }
+}
+
+impl SpeculativeBackend for Mistral5Model {
+    fn max_draft_depth(&self) -> usize {
+        3
+    }
+
+    fn owns_kv_cache(&self) -> bool {
+        false
+    }
+
+    fn draft_proposal(
+        &mut self,
+        seq_slot: usize,
+        last_token: u32,
+        depth: usize,
+    ) -> Result<DraftProposal, ModelError> {
+        self.ensure_not_demoted()?;
+        if seq_slot >= MAX_BATCH {
+            return Err(ModelError::InvalidConfig(format!(
+                "seq_slot {seq_slot} >= {MAX_BATCH}"
+            )));
+        }
+        let eff_depth = depth.min(self.max_draft_depth());
+        let mtp_before = self.seq_states[seq_slot].mtp_pos;
+        let pairs = if eff_depth == 0 || self.mtp_weights.is_none() {
+            Vec::new()
+        } else {
+            self.draft_mtp_greedy_with_conf(seq_slot, last_token, eff_depth)?
+        };
+        self.spec_pending[seq_slot] = Some((last_token, mtp_before));
+        let mut tokens = Vec::with_capacity(pairs.len());
+        let mut probs = Vec::with_capacity(pairs.len());
+        for (t, p) in pairs {
+            tokens.push(t);
+            probs.push(p);
+        }
+        Ok(DraftProposal::Chain {
+            tokens,
+            proposal_probs: Some(probs),
+        })
+    }
+
+    fn verify_proposal(
+        &mut self,
+        seq_slot: usize,
+        proposal: &DraftProposal,
+        temperature: f32,
+        top_p: f32,
+        banned_tokens: &[u32],
+    ) -> Result<VerifyOutcome, ModelError> {
+        self.ensure_not_demoted()?;
+        if seq_slot >= MAX_BATCH {
+            return Err(ModelError::InvalidConfig(format!(
+                "seq_slot {seq_slot} >= {MAX_BATCH}"
+            )));
+        }
+        let (drafts, prop_probs) = match proposal {
+            DraftProposal::Chain {
+                tokens,
+                proposal_probs,
+            } => (tokens.as_slice(), proposal_probs.as_deref()),
+            DraftProposal::Tree { .. } => {
+                return Err(ModelError::InvalidConfig(
+                    "Mistral5 MTP SpeculativeBackend requires DraftProposal::Chain".into(),
+                ));
+            }
+        };
+        if drafts.len() > self.max_draft_depth() {
+            return Err(ModelError::InvalidConfig(format!(
+                "draft length {} exceeds max_draft_depth {}",
+                drafts.len(),
+                self.max_draft_depth()
+            )));
+        }
+        let (last_token, mtp_before) = self.spec_pending[seq_slot].take().ok_or_else(|| {
+            ModelError::InvalidConfig(
+                "verify_proposal called without matching draft_proposal on seq_slot".into(),
+            )
+        })?;
+
+        if drafts.is_empty() {
+            let step = ModelBackend::decode_one(
+                self,
+                seq_slot,
+                last_token,
+                temperature > 0.0 || !banned_tokens.is_empty(),
+            )?;
+            let (bonus_token, p_max) = if temperature > 0.0
+                && let Some(ref logits) = step.logits_f32
+            {
+                let (probs, pm) = build_target_probs(logits, temperature, top_p, banned_tokens);
+                let u = self.next_spec_rand_f32();
+                (sample_categorical(&probs, u), pm)
+            } else if !banned_tokens.is_empty()
+                && let Some(ref logits) = step.logits_f32
+            {
+                compute_argmax_and_pmax(logits, banned_tokens)
+            } else {
+                (step.argmax_token, step.p_max)
+            };
+            return Ok(VerifyOutcome {
+                accepted_tokens: Vec::new(),
+                bonus_token,
+                p_max_values: vec![p_max],
+                expert_hits: step.expert_hits,
+                expert_misses: step.expert_misses,
+            });
+        }
+
+        let mut verify_tokens = Vec::with_capacity(1 + drafts.len());
+        verify_tokens.push(last_token);
+        verify_tokens.extend_from_slice(drafts);
+
+        let (h0, m0) = self.expert_cache_stats();
+        let backup = self.verify_backup_ptr_for(seq_slot);
+        let snap_pos = self.snapshot_seq_state(seq_slot, backup)?;
+
+        let mut accepted_tokens = Vec::with_capacity(drafts.len());
+        let mut p_max_values = Vec::with_capacity(drafts.len() + 1);
+        let bonus_token: u32;
+
+        if temperature <= 0.0 && banned_tokens.is_empty() {
+            let greedy = self.verify_seq_tokens_greedy(seq_slot, &verify_tokens)?;
+            let mut b_tok = greedy[drafts.len()].0;
+            let mut all_accepted = true;
+            for (i, &d_tok) in drafts.iter().enumerate() {
+                let (pred, pm) = greedy[i];
+                p_max_values.push(pm);
+                if pred == d_tok {
+                    accepted_tokens.push(d_tok);
+                } else {
+                    b_tok = pred;
+                    all_accepted = false;
+                    break;
+                }
+            }
+            if all_accepted {
+                p_max_values.push(greedy[drafts.len()].1);
+            }
+            bonus_token = b_tok;
+        } else {
+            let mut no_tap = EagerDebugTap::disabled();
+            let outs = self.verify_seq_tokens(seq_slot, &verify_tokens, &mut no_tap)?;
+            if temperature <= 0.0 {
+                let mut b_tok = 0u32;
+                let mut all_accepted = true;
+                for (i, &d_tok) in drafts.iter().enumerate() {
+                    let (pred, pm) = compute_argmax_and_pmax(&outs[i].logits, banned_tokens);
+                    p_max_values.push(pm);
+                    if pred == d_tok {
+                        accepted_tokens.push(d_tok);
+                    } else {
+                        b_tok = pred;
+                        all_accepted = false;
+                        break;
+                    }
+                }
+                if all_accepted {
+                    let (pred, pm) =
+                        compute_argmax_and_pmax(&outs[drafts.len()].logits, banned_tokens);
+                    b_tok = pred;
+                    p_max_values.push(pm);
+                }
+                bonus_token = b_tok;
+            } else {
+                let mut b_tok = 0u32;
+                let mut all_accepted = true;
+                for (i, &d_tok) in drafts.iter().enumerate() {
+                    let (p_dist, pm) =
+                        build_target_probs(&outs[i].logits, temperature, top_p, banned_tokens);
+                    p_max_values.push(pm);
+                    let p_d = p_dist.get(d_tok as usize).copied().unwrap_or(0.0);
+                    let q_d = prop_probs
+                        .and_then(|ps| ps.get(i))
+                        .copied()
+                        .unwrap_or(1.0)
+                        .max(1e-6);
+                    let accept_prob = (p_d / q_d).min(1.0);
+                    let r = self.next_spec_rand_f32();
+                    if r < accept_prob && p_d > 0.0 {
+                        accepted_tokens.push(d_tok);
+                    } else {
+                        let mut resid = p_dist;
+                        if let Some(slot) = resid.get_mut(d_tok as usize) {
+                            *slot = (*slot - q_d).max(0.0);
+                        }
+                        let r_sum: f32 = resid.iter().sum();
+                        let u = self.next_spec_rand_f32();
+                        if r_sum > 1e-8 {
+                            let inv = 1.0 / r_sum;
+                            for v in &mut resid {
+                                *v *= inv;
+                            }
+                            b_tok = sample_categorical(&resid, u);
+                        } else {
+                            let (fallback_dist, _) = build_target_probs(
+                                &outs[i].logits,
+                                temperature,
+                                top_p,
+                                banned_tokens,
+                            );
+                            b_tok = sample_categorical(&fallback_dist, u);
+                        }
+                        all_accepted = false;
+                        break;
+                    }
+                }
+                if all_accepted {
+                    let (p_dist, pm) = build_target_probs(
+                        &outs[drafts.len()].logits,
+                        temperature,
+                        top_p,
+                        banned_tokens,
+                    );
+                    p_max_values.push(pm);
+                    let u = self.next_spec_rand_f32();
+                    b_tok = sample_categorical(&p_dist, u);
+                }
+                bonus_token = b_tok;
+            }
+        }
+
+        let accepted_chain_len = 1 + accepted_tokens.len();
+        let mut used_fallback_prefill = false;
+        if accepted_chain_len < verify_tokens.len()
+            && !self.replay_gdp_only(seq_slot, backup, snap_pos, accepted_chain_len)?
+        {
+            self.restore_seq_state(seq_slot, backup, snap_pos)?;
+            self.commit_mtp(seq_slot, mtp_before);
+            let mut no_tap = EagerDebugTap::disabled();
+            let _ = self.prefill_seq_with_mtp(
+                seq_slot,
+                &verify_tokens[..accepted_chain_len],
+                &mut no_tap,
+            )?;
+            used_fallback_prefill = true;
+        }
+        if !used_fallback_prefill && self.mtp_weights.is_some() {
+            let _ = self.commit_mtp_from_verify_gpu(
+                seq_slot,
+                mtp_before + accepted_chain_len,
+                mtp_before,
+                &verify_tokens,
+            )?;
+        }
+        self.flush_pending_verify_routing()?;
+        let (h1, m1) = self.expert_cache_stats();
+
+        Ok(VerifyOutcome {
+            accepted_tokens,
+            bonus_token,
+            p_max_values,
+            expert_hits: h1.saturating_sub(h0),
+            expert_misses: m1.saturating_sub(m0),
+        })
+    }
+}
+
+impl VisionBackend for Mistral5Model {
+    fn plan_media(&self, input: &MediaInput) -> Result<PlannedMedia, ModelError> {
+        let vst = self
+            .vision
+            .as_ref()
+            .ok_or_else(|| ModelError::InvalidConfig("model has no vision encoder".into()))?;
+        match input {
+            MediaInput::Image { bytes, .. } => {
+                let v_cfg = *vst.encoder.config();
+                let content_hash = VisionMediaCache::hash_bytes(bytes);
+                let decoded = decode_image_bytes(bytes)?;
+                let plan = plan_image(
+                    decoded.width,
+                    decoded.height,
+                    v_cfg.image_size,
+                    v_cfg.patch_size,
+                    v_cfg.merge_size,
+                )?;
+                let mut expanded = Vec::with_capacity(plan.block_rows());
+                for r in 0..plan.rows {
+                    for _ in 0..plan.cols {
+                        expanded.push(v_cfg.image_token_id);
+                    }
+                    if r + 1 < plan.rows {
+                        expanded.push(v_cfg.image_break_token_id);
+                    } else {
+                        expanded.push(v_cfg.image_end_token_id);
+                    }
+                }
+                Ok(PlannedMedia {
+                    token_count: plan.merged_count(),
+                    grid_thw: [1, plan.rows, plan.cols],
+                    content_hash,
+                    expanded_placeholder_tokens: expanded,
+                })
+            }
+            MediaInput::VideoFrames { .. } => Err(ModelError::UnsupportedArch(
+                "Mistral5 Pixtral vision encoder does not support VideoFrames".into(),
+            )),
+        }
+    }
+
+    fn encode_media(&mut self, input: &MediaInput) -> Result<Arc<EncodedMedia>, ModelError> {
+        self.ensure_not_demoted()?;
+        if self.vision.is_none() {
+            return Err(ModelError::InvalidConfig(
+                "model has no vision encoder".into(),
+            ));
+        }
+        match input {
+            MediaInput::Image { bytes, .. } => {
+                let content_hash = VisionMediaCache::hash_bytes(bytes);
+                let (plan, rows_f32, _) = self.encode_image_borrowed_f32(bytes)?;
+                Ok(Arc::new(EncodedMedia {
+                    embeddings_f32: rows_f32,
+                    token_count: plan.merged_count(),
+                    hidden_size: self.m5_config.hidden_size,
+                    mrope_positions: None,
+                    content_hash,
+                }))
+            }
+            MediaInput::VideoFrames { .. } => Err(ModelError::UnsupportedArch(
+                "Mistral5 Pixtral vision encoder does not support VideoFrames".into(),
+            )),
+        }
+    }
+
+    fn placeholder_token_id(&self) -> u32 {
+        self.vision
+            .as_ref()
+            .map(|v| v.encoder.config().image_token_id)
+            .unwrap_or(10)
+    }
+}
+
+impl PrefixParkable for Mistral5Model {
+    fn park_schema_hash(&self) -> [u8; 32] {
+        self.topology.v3_schema_hash()
+    }
+
+    fn park_page_tokens(&self) -> usize {
+        MISTRAL5_SDSA_TOKENS_PER_PAGE
+    }
+
+    fn export_kv_page(&mut self, seq_slot: usize, page_idx: usize) -> Result<Vec<u8>, ModelError> {
+        self.ensure_not_demoted()?;
+        let mut pages = self.capture_seq_pages(seq_slot, &[page_idx])?;
+        Ok(pages.pop().expect("requested single page").1)
+    }
+
+    fn export_running_state(
+        &mut self,
+        seq_slot: usize,
+    ) -> Result<ParkedRunningStateBlob, ModelError> {
+        self.ensure_not_demoted()?;
+        if seq_slot >= MAX_BATCH {
+            return Err(ModelError::InvalidConfig("invalid seq_slot".into()));
+        }
+        let pos = self.seq_states[seq_slot].pos;
+        let page_toks = self.kv_layout.tokens_per_page;
+        if pos == 0 {
+            return Ok(ParkedRunningStateBlob {
+                token_count: 0,
+                running_state_bytes: vec![0u8; self.ckpt_bytes],
+            });
+        }
+        if pos.is_multiple_of(page_toks) {
+            let arc = self.capture_seq_gdp_ckpt(seq_slot, pos)?;
+            return Ok(ParkedRunningStateBlob {
+                token_count: pos,
+                running_state_bytes: (*arc).clone(),
+            });
+        }
+        if let Some(ckpt_pos) = self.best_rewind_ckpt_pos(seq_slot, pos) {
+            let arc = self.capture_seq_gdp_ckpt(seq_slot, ckpt_pos)?;
+            return Ok(ParkedRunningStateBlob {
+                token_count: ckpt_pos,
+                running_state_bytes: (*arc).clone(),
+            });
+        }
+        let arc = self.capture_seq_gdp_ckpt(seq_slot, pos)?;
+        Ok(ParkedRunningStateBlob {
+            token_count: pos,
+            running_state_bytes: (*arc).clone(),
+        })
+    }
+
+    fn restore_kv_pages_and_state(
+        &mut self,
+        seq_slot: usize,
+        keep_pages: usize,
+        pages: &[&[u8]],
+        state: &ParkedRunningStateBlob,
+    ) -> Result<usize, ModelError> {
+        self.ensure_not_demoted()?;
+        if seq_slot >= MAX_BATCH {
+            return Err(ModelError::InvalidConfig("invalid seq_slot".into()));
+        }
+        self.spec_pending[seq_slot] = None;
+        let page_toks = self.kv_layout.tokens_per_page;
+        let total_pages = keep_pages + pages.len();
+        let expected_pages = state.token_count.div_ceil(page_toks);
+        if total_pages != expected_pages {
+            return Err(ModelError::ShapeMismatch(format!(
+                "restore_kv_pages_and_state page count {total_pages} != expected {expected_pages} for {} tokens",
+                state.token_count
+            )));
+        }
+        let _ = self.restore_seq_paged_from_slices(
+            seq_slot,
+            keep_pages,
+            pages,
+            &state.running_state_bytes,
+        )?;
+        self.seq_states[seq_slot].pos = state.token_count;
+        if !state.token_count.is_multiple_of(page_toks) {
+            self.seq_states[seq_slot].reset_ckpts(None);
+        }
+        Ok(state.token_count)
+    }
+}
+
+impl VramShrinkable for Mistral5Model {
+    fn shrink_vram_bytes(&mut self, target_bytes: usize) -> Result<usize, ModelError> {
+        if self.is_demoted.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        self.shrink_vram_vmm(target_bytes)
+    }
+
+    fn regrow_vram_bytes(&mut self, target_bytes: usize) -> Result<usize, ModelError> {
+        if self.is_demoted.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        self.regrow_vram_vmm(target_bytes)
+    }
+
+    fn vram_min_resident_bytes(&self) -> usize {
+        if self.is_demoted.load(Ordering::Acquire) {
+            return 0;
+        }
+        let slab_bytes = self.vram_vmm.slab_bytes();
+        let sbs_per_slab = (slab_bytes / self.arena.superblock_bytes.max(1)).max(1);
+        let min_expert_sbs = (4 * sbs_per_slab).min(self.arena.total_blocks / 4);
+        let mut pinned_slabs = 0usize;
+        for s in 0..self.vram_vmm.slab_count() {
+            if !self.vram_vmm.is_slab_mapped(s) {
+                continue;
+            }
+            let sb_lo = s * sbs_per_slab;
+            let sb_hi = sb_lo + sbs_per_slab;
+            if sb_lo < min_expert_sbs || sb_hi > self.arena.kv_lo {
+                pinned_slabs += 1;
+            }
+        }
+        self.static_vram_bytes()
+            + pinned_slabs.max(1).min(self.vram_vmm.mapped_slabs()) * slab_bytes
+    }
+
+    fn vram_elastic_bytes(&self) -> usize {
+        if self.is_demoted.load(Ordering::Acquire) {
+            return 0;
+        }
+        let slab_bytes = self.vram_vmm.slab_bytes();
+        let sbs_per_slab = (slab_bytes / self.arena.superblock_bytes.max(1)).max(1);
+        let min_expert_sbs = (4 * sbs_per_slab).min(self.arena.total_blocks / 4);
+        let mut elastic_slabs = 0usize;
+        for s in 0..self.vram_vmm.slab_count() {
+            if !self.vram_vmm.is_slab_mapped(s) {
+                continue;
+            }
+            let sb_lo = s * sbs_per_slab;
+            let sb_hi = sb_lo + sbs_per_slab;
+            if sb_lo >= min_expert_sbs && sb_hi <= self.arena.kv_lo {
+                elastic_slabs += 1;
+            }
+        }
+        elastic_slabs * slab_bytes
+    }
+}
+
+impl WarmRamStandby for Mistral5Model {
+    fn demote_to_warm_ram(&mut self) -> Result<usize, ModelError> {
+        self.demote_to_warm_ram_inner()
+    }
+
+    fn promote_from_warm_ram(&mut self) -> Result<usize, ModelError> {
+        self.promote_from_warm_ram_inner()
+    }
+
+    fn is_demoted(&self) -> bool {
+        self.is_demoted.load(Ordering::Acquire)
+    }
+
+    fn warm_ram_demote_extra_bytes(&self) -> usize {
+        if self.is_demoted.load(Ordering::Acquire) {
+            return 0;
+        }
+        let needed = self.dense_bytes.saturating_add(self.head_proxy_bytes);
+        needed.saturating_sub(self.warm_dense_bundle.shadow_bytes())
+    }
+}
+
+impl Drop for Mistral5Model {
     fn drop(&mut self) {
         let _ = self.wait_host_pinned_idle();
         let _ = self.drain_prefill_banks();
         let _ = self.drain_mtp_promos(true);
-        for batch in self.in_flight_promotions.drain(..) {
-            let _ = self.rt.synchronize_event(batch.event);
-            let _ = self.rt.destroy_event(batch.event);
-            for cidx in batch.pinned_chunks {
-                self.expert_store.unpin_chunk(cidx);
-            }
+        for mut batch in self.in_flight_promotions.drain(..) {
+            let _ = batch.event.synchronize();
+            batch.leases.clear();
         }
-        let _ = self.rt.blocking_sync_stream(self.promo_stream);
+        let _ = self.promo_stream.synchronize();
         let _ = self.rt.blocking_sync_side();
         let _ = self.rt.blocking_sync_copy();
         let _ = self.rt.blocking_sync_compute();
@@ -902,48 +2200,22 @@ impl Drop for Mistral5Model<'_> {
         self.draft_chain_graphs.clear();
         self.replay_graphs.clear();
         let _ = self.bell.take();
-        unsafe {
-            let _ = (self.rt.api.cu_stream_destroy)(self.promo_stream);
-        }
-        let _ = self.rt.destroy_event(self.ring_ev);
-        for ev in self.ring_evs.drain(..) {
-            let _ = self.rt.destroy_event(ev);
-        }
-        let _ = self.rt.destroy_event(self.decode_done_ev);
-        let _ = self.rt.destroy_event(self.meta_ev);
-        let _ = self.rt.destroy_event(self.cpu_lat_ev);
-        let _ = self.rt.destroy_event(self.promo_comp_ev);
-        for ev in self.prefill_bank_copy_ev {
-            let _ = self.rt.destroy_event(ev);
-        }
-        for ev in self.prefill_bank_comp_ev {
-            let _ = self.rt.destroy_event(ev);
-        }
-        let _ = self.rt.destroy_event(self.prefill_hot_meta_ev);
-        for ev in self.bell_scatter_ev {
-            let _ = self.rt.destroy_event(ev);
-        }
-        for ev in self.vram_table_ev {
-            let _ = self.rt.destroy_event(ev);
-        }
-        let _ = self.rt.destroy_event(self.mtp_promo_ev);
-        let _ = self.rt.destroy_event(self.host_pinned_ev);
-        if let Some(ref mut v) = self.vision {
-            if v.splice_in_use {
-                let _ = self.rt.synchronize_event(v.splice_ev);
-                v.splice_in_use = false;
-            }
-            let _ = self.rt.destroy_event(v.splice_ev);
+        if let Some(ref mut v) = self.vision
+            && v.splice_in_use
+        {
+            let _ = v.splice_ev.synchronize();
+            v.splice_in_use = false;
         }
         self.vision = None;
-        let _ = self.rt.free_bytes(self.seq_states_slab);
-        let _ = self.rt.free_bytes(self.staging_slab);
-        let _ = self.rt.free_bytes(self.step_params.slab_ptr);
-        let _ = self.rt.free_bytes(self.scratch.slab_ptr);
-        self.adapters.free(self.rt);
-        if self.head_proxy != 0 {
-            let _ = self.rt.free_bytes(self.head_proxy);
+        let _ = self.vram_vmm.unmap_all();
+        if !self.is_shared_vram_broker {
+            let _ = self.vram_broker.release_all_free_slabs();
         }
-        let _ = self.rt.free_bytes(self.dense_slab);
+        self.vram_broker.unregister_owner(self.vram_owner_id);
     }
+}
+
+#[allow(dead_code)]
+fn _align_helper(v: usize) -> usize {
+    align_up(v, TENSOR_ALIGN)
 }

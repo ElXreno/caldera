@@ -2,7 +2,6 @@ use super::{
     BlockWeightPtrs, CapturedMistral5Graph, GraphKey, MAX_BATCH, MAX_GRAPH_TOKENS,
     MAX_LOGITS_BATCH, MAX_VERIFY_REPLAY, Mistral5Model, MoeWeightPtrs, SegmentKind,
 };
-use crate::common::check_cu;
 use crate::{Mistral5BlockSpec, ModelError};
 use caldera_cuda::{
     CuDevicePtr, CudaError, EmbedGatherDevParams, KernelLibrary, LatentCombineParams,
@@ -12,7 +11,7 @@ use caldera_cuda::{
 use caldera_formats::DenseLoraTarget;
 use caldera_hal::DType;
 
-impl<'a> Mistral5Model<'a> {
+impl Mistral5Model {
     pub(super) fn capture_decode_graph(&mut self, key: GraphKey) -> Result<(), ModelError> {
         self.rt.blocking_sync_compute()?;
         self.rt.blocking_sync_side()?;
@@ -65,7 +64,7 @@ impl<'a> Mistral5Model<'a> {
 
         let use_single_bell = !all_on_card && single_graph_bell;
         if all_on_card || single_graph_bell {
-            seg_graph.capture_segment(self.rt, self.rt.compute_stream, |stream| {
+            seg_graph.capture_segment(&self.rt, self.rt.compute_stream, |stream| {
                 self.aux
                     .replicate_embd_to_streams(
                         stream,
@@ -135,14 +134,12 @@ impl<'a> Mistral5Model<'a> {
                                 }
                                 let dst_tk = self.step_params.step_topk_ids
                                     + (m.moe_idx * MAX_GRAPH_TOKENS * top_k * 4) as u64;
-                                unsafe {
-                                    check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                                        dst_tk,
-                                        self.scratch.moe_expert_ids,
-                                        total_t * top_k * 4,
-                                        stream,
-                                    ))?;
-                                }
+                                self.rt.copy_dtod_async(
+                                    dst_tk,
+                                    self.scratch.moe_expert_ids,
+                                    total_t * top_k * 4,
+                                    stream,
+                                )?;
                                 let fuse_lat_norm = exp_lat <= 1024;
                                 let merge_norm_w = if fuse_lat_norm { m.moe_lat_norm } else { 0 };
                                 let merge_out = if fuse_lat_norm {
@@ -297,14 +294,8 @@ impl<'a> Mistral5Model<'a> {
                         let dst_h =
                             self.scratch.verify_h_finals + (bi * MAX_VERIFY_REPLAY * h * 4) as u64;
                         let src_h = self.scratch.x_attn + (bi * tokens_per_seq * h * 4) as u64;
-                        unsafe {
-                            check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                                dst_h,
-                                src_h,
-                                tokens_per_seq * h * 4,
-                                stream,
-                            ))?;
-                        }
+                        self.rt
+                            .copy_dtod_async(dst_h, src_h, tokens_per_seq * h * 4, stream)?;
                     }
                 }
                 Ok(())
@@ -333,7 +324,7 @@ impl<'a> Mistral5Model<'a> {
 
                 if let Some((moe_b_idx, spec, m)) = found_moe {
                     let start_idx = next_block_idx;
-                    seg_graph.capture_segment(self.rt, self.rt.compute_stream, |stream| {
+                    seg_graph.capture_segment(&self.rt, self.rt.compute_stream, |stream| {
                         if start_idx == 0 {
                             self.aux
                                 .replicate_embd_to_streams(
@@ -383,14 +374,12 @@ impl<'a> Mistral5Model<'a> {
                         .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
                         let dst_tk = self.step_params.step_topk_ids
                             + (m.moe_idx * MAX_GRAPH_TOKENS * top_k * 4) as u64;
-                        unsafe {
-                            check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                                dst_tk,
-                                self.scratch.moe_expert_ids,
-                                total_t * top_k * 4,
-                                stream,
-                            ))?;
-                        }
+                        self.rt.copy_dtod_async(
+                            dst_tk,
+                            self.scratch.moe_expert_ids,
+                            total_t * top_k * 4,
+                            stream,
+                        )?;
                         if key.hybrid_cold_split {
                             Ok(())
                         } else {
@@ -427,7 +416,7 @@ impl<'a> Mistral5Model<'a> {
                         SegmentKind::MoERingEnd
                     });
 
-                    seg_graph.capture_segment(self.rt, self.rt.compute_stream, |stream| {
+                    seg_graph.capture_segment(&self.rt, self.rt.compute_stream, |stream| {
                         let side = self.side_fj.fork(stream)?;
                         self.emit_moe_vram_grouped_gemv(side, m.moe_idx, total_t, enable_pdl)
                             .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
@@ -450,7 +439,7 @@ impl<'a> Mistral5Model<'a> {
                         SegmentKind::MoEOverlapEnd
                     });
 
-                    seg_graph.capture_segment(self.rt, self.rt.compute_stream, |stream| {
+                    seg_graph.capture_segment(&self.rt, self.rt.compute_stream, |stream| {
                         self.emit_moe_finish_lat_and_write(
                             stream,
                             spec,
@@ -469,7 +458,7 @@ impl<'a> Mistral5Model<'a> {
                     next_block_idx = moe_b_idx + 1;
                 } else {
                     let start_idx = next_block_idx;
-                    seg_graph.capture_segment(self.rt, self.rt.compute_stream, |stream| {
+                    seg_graph.capture_segment(&self.rt, self.rt.compute_stream, |stream| {
                         if start_idx == 0 {
                             self.aux
                                 .replicate_embd_to_streams(
@@ -517,14 +506,12 @@ impl<'a> Mistral5Model<'a> {
                                     + (bi * MAX_VERIFY_REPLAY * h * 4) as u64;
                                 let src_h =
                                     self.scratch.x_attn + (bi * tokens_per_seq * h * 4) as u64;
-                                unsafe {
-                                    check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                                        dst_h,
-                                        src_h,
-                                        tokens_per_seq * h * 4,
-                                        stream,
-                                    ))?;
-                                }
+                                self.rt.copy_dtod_async(
+                                    dst_h,
+                                    src_h,
+                                    tokens_per_seq * h * 4,
+                                    stream,
+                                )?;
                             }
                         }
                         Ok(())
@@ -612,7 +599,7 @@ impl<'a> Mistral5Model<'a> {
                 >= KernelLibrary::mxfp8_subset_lm_head_argmax_scratch_bytes(batch as u32, e as u32);
 
         let mut seg_graph = SegmentedCudaGraph::new();
-        seg_graph.capture_segment(self.rt, self.rt.compute_stream, |stream| {
+        seg_graph.capture_segment(&self.rt, self.rt.compute_stream, |stream| {
             for step in 0..depth {
                 let step_pos = self.step_params.draft_chain_pos + (step * MAX_BATCH * 4) as u64;
                 let step_kv_len =
@@ -900,14 +887,12 @@ impl<'a> Mistral5Model<'a> {
                 if record_eids {
                     let dst_eids =
                         self.step_params.draft_chain_eids + (step * batch * top_k * 4) as u64;
-                    unsafe {
-                        check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                            dst_eids,
-                            self.scratch.moe_expert_ids,
-                            batch * top_k * 4,
-                            stream,
-                        ))?;
-                    }
+                    self.rt.copy_dtod_async(
+                        dst_eids,
+                        self.scratch.moe_expert_ids,
+                        batch * top_k * 4,
+                        stream,
+                    )?;
                 }
                 if !use_mtp_bell {
                     self.kernels.moe_merge(

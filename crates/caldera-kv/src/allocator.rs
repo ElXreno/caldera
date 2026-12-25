@@ -2,6 +2,19 @@ use crate::{BlockHash, GdpCheckpointHandle, KvError, KvPageHandle, PrefixDag, Pr
 use caldera_cuda::{CuDevicePtr, CudaError, TwoSidedSuperblockArena};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+
+#[inline]
+pub fn assert_arena_invariants(arena: &TwoSidedSuperblockArena) -> Result<(), KvError> {
+    if arena.expert_hi > arena.kv_lo || arena.kv_lo > arena.total_blocks {
+        return Err(KvError::ArenaInvariantViolation {
+            expert_hi: arena.expert_hi,
+            kv_lo: arena.kv_lo,
+            total_blocks: arena.total_blocks,
+        });
+    }
+    Ok(())
+}
 
 pub const MIN_KV_PAGE_BYTES: usize = 64 * 1024;
 pub const MAX_KV_PAGE_BYTES: usize = 256 * 1024;
@@ -231,7 +244,9 @@ impl PagedKvAllocator {
         if sub >= self.pages_per_superblock || state.refcounts[sub] == 0 {
             return Err(KvError::InvalidPageHandle(handle.0));
         }
-        state.refcounts[sub] = state.refcounts[sub].saturating_add(1);
+        state.refcounts[sub] = state.refcounts[sub]
+            .checked_add(1)
+            .ok_or(KvError::RefcountOverflow(handle.0))?;
         Ok(())
     }
 
@@ -278,6 +293,10 @@ impl PagedKvAllocator {
         }
         state.refcounts[sub] -= 1;
         if state.refcounts[sub] == 0 {
+            assert!(
+                state.allocated_count > 0 && self.allocated_pages > 0,
+                "paged kv allocator accounting underflow"
+            );
             state.allocated_count -= 1;
             state.free_subpages.push(sub as u32);
             self.allocated_pages -= 1;
@@ -399,6 +418,10 @@ impl PagedKvAllocator {
         if arena.base_ptr != self.base_ptr || arena.superblock_bytes != self.superblock_bytes {
             return 0;
         }
+        assert!(
+            arena.expert_hi <= arena.kv_lo && arena.kv_lo <= arena.total_blocks,
+            "arena invariant violated during kv reclaim"
+        );
         let mut reclaimed = 0usize;
         while arena.kv_lo < arena.total_blocks {
             let frontier = arena.kv_lo;
@@ -413,6 +436,10 @@ impl PagedKvAllocator {
             arena.kv_lo += 1;
             reclaimed += 1;
         }
+        assert!(
+            arena.expert_hi <= arena.kv_lo && arena.kv_lo <= arena.total_blocks,
+            "arena invariant violated after kv reclaim"
+        );
         reclaimed
     }
 
@@ -511,7 +538,7 @@ impl PagedKvAllocator {
         if arena.base_ptr != self.base_ptr || arena.superblock_bytes != self.superblock_bytes {
             return Err(KvError::ArenaMismatch);
         }
-        Ok(())
+        assert_arena_invariants(arena)
     }
 
     fn encode_page_id(&self, sb_idx: usize, sub: u32) -> Result<u32, KvError> {
@@ -528,6 +555,126 @@ impl PagedKvAllocator {
             id / self.pages_per_superblock,
             id % self.pages_per_superblock,
         )
+    }
+}
+
+pub struct KvPageLease {
+    handle: KvPageHandle,
+    allocator: Arc<Mutex<PagedKvAllocator>>,
+    released: bool,
+}
+
+impl KvPageLease {
+    pub fn alloc(
+        allocator: &Arc<Mutex<PagedKvAllocator>>,
+        arena: &mut TwoSidedSuperblockArena,
+    ) -> Result<Self, KvError> {
+        assert_arena_invariants(arena)?;
+        let handle = {
+            let mut guard = allocator.lock().expect("paged kv allocator mutex poisoned");
+            guard.alloc_page(arena)?
+        };
+        assert_arena_invariants(arena)?;
+        Ok(Self {
+            handle,
+            allocator: Arc::clone(allocator),
+            released: false,
+        })
+    }
+
+    pub fn alloc_batch(
+        allocator: &Arc<Mutex<PagedKvAllocator>>,
+        arena: &mut TwoSidedSuperblockArena,
+        count: usize,
+    ) -> Result<Vec<Self>, KvError> {
+        assert_arena_invariants(arena)?;
+        let mut leases = Vec::with_capacity(count);
+        for _ in 0..count {
+            match Self::alloc(allocator, arena) {
+                Ok(lease) => leases.push(lease),
+                Err(e) => {
+                    drop(leases);
+                    let mut guard = allocator.lock().expect("paged kv allocator mutex poisoned");
+                    let _ = guard.reclaim_empty_superblocks(arena);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(leases)
+    }
+
+    pub fn acquire(
+        allocator: &Arc<Mutex<PagedKvAllocator>>,
+        handle: KvPageHandle,
+    ) -> Result<Self, KvError> {
+        {
+            let mut guard = allocator.lock().expect("paged kv allocator mutex poisoned");
+            guard.retain_page(handle)?;
+        }
+        Ok(Self {
+            handle,
+            allocator: Arc::clone(allocator),
+            released: false,
+        })
+    }
+
+    pub fn try_clone(&self) -> Result<Self, KvError> {
+        if self.released {
+            return Err(KvError::DoubleFreePage(self.handle.0));
+        }
+        Self::acquire(&self.allocator, self.handle)
+    }
+
+    pub fn handle(&self) -> KvPageHandle {
+        self.handle
+    }
+
+    pub fn device_ptr(&self) -> Result<CuDevicePtr, KvError> {
+        let guard = self
+            .allocator
+            .lock()
+            .expect("paged kv allocator mutex poisoned");
+        guard.page_ptr(self.handle)
+    }
+
+    pub fn refcount(&self) -> u32 {
+        let guard = self
+            .allocator
+            .lock()
+            .expect("paged kv allocator mutex poisoned");
+        guard.page_refcount(self.handle)
+    }
+
+    pub fn release(mut self) -> Result<(), KvError> {
+        if self.released {
+            return Err(KvError::DoubleFreePage(self.handle.0));
+        }
+        self.released = true;
+        let mut guard = self
+            .allocator
+            .lock()
+            .expect("paged kv allocator mutex poisoned");
+        guard.free_page(self.handle)
+    }
+}
+
+impl Drop for KvPageLease {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        if let Ok(mut guard) = self.allocator.lock() {
+            let res = guard.free_page(self.handle);
+            if !std::thread::panicking() {
+                assert!(
+                    res.is_ok(),
+                    "kv page lease drop failed for handle {}: {:?}",
+                    self.handle.0,
+                    res.err()
+                );
+            }
+        }
     }
 }
 
@@ -610,6 +757,7 @@ impl GdpCheckpointPool {
         &mut self,
         arena: &mut TwoSidedSuperblockArena,
     ) -> Result<usize, KvError> {
+        assert_arena_invariants(arena)?;
         if self.slot_bytes == 0 || arena.superblock_bytes == 0 {
             return Err(KvError::InvalidSlotSize(self.slot_bytes));
         }
@@ -703,6 +851,10 @@ impl GdpCheckpointPool {
     }
 
     pub fn reclaim_empty_superblocks(&mut self, arena: &mut TwoSidedSuperblockArena) -> usize {
+        assert!(
+            arena.expert_hi <= arena.kv_lo && arena.kv_lo <= arena.total_blocks,
+            "arena invariant violated during gdp checkpoint reclaim"
+        );
         let mut reclaimed = 0usize;
         while arena.kv_lo < arena.total_blocks {
             let frontier = arena.kv_lo;

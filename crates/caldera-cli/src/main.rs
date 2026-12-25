@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use caldera_cli::{
     cmd_bench, cmd_inspect_args, cmd_oracle, cmd_serve, help_text_for, top_level_help,
     version_string,

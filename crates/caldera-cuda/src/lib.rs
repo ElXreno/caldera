@@ -9,8 +9,13 @@ mod mistral5_src;
 mod nvfp4_src;
 pub mod nvrtc_gemm;
 mod qwen4_stq_src;
+pub mod raii;
+pub mod shared_runtime;
 mod sm120_prefill_src;
+pub mod virtual_headers;
+pub mod vram_broker;
 
+pub use caldera_io::{HOST_MMAP_ALIGN_BYTES, HostMmapBuffer};
 pub use graph::{
     CU_LAUNCH_ATTRIBUTE_IGNORE, CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
     CU_STREAM_CAPTURE_MODE_GLOBAL, CU_STREAM_CAPTURE_MODE_RELAXED,
@@ -55,13 +60,28 @@ pub use kernels::{
     qwen4_stq_moe_decode_scratch_bytes, qwen4_stq_moe_prefill_scratch_bytes,
 };
 pub use nvrtc_gemm::NvrtcGemmBackend;
+pub use raii::{
+    AsyncStagingBuf, GpuBuffer, KernelArg, OwnedCuModule, OwnedCuStream, OwnedKernelFn,
+};
+pub use shared_runtime::{
+    DeviceRuntimeLease, KernelPack, KernelPackId, KernelPackRegistry, SharedDeviceRuntime,
+};
+pub use virtual_headers::{
+    FP_CVT_CUH, PDL_CUH, PTX_COMMON_CUH, REDUCE_CUH, ROPE_MATH_CUH, TMA_MBAR_CUH, VIRTUAL_HEADERS,
+    VirtualHeader, virtual_headers_digest,
+};
+pub use vram_broker::{
+    ArenaOwnerId, AsWarmGpuSlice, BrokeredVmmArena, TransientVramLease, VRAM_BROKER_SLAB_BYTES,
+    VramBroker, VramBrokerConfig, VramBrokerSnapshot, WarmDemoteOutcome, WarmGpuSlice,
+    WarmRamBundle,
+};
 
 use caldera_hal::DType;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 pub type CuResult = c_int;
@@ -73,6 +93,11 @@ pub type CuModule = *mut c_void;
 pub type CuFunction = *mut c_void;
 pub type CuDevicePtr = u64;
 pub type CuMemHandle = u64;
+pub type CUstream = CuStream;
+pub type CUevent = CuEvent;
+pub type CUmodule = CuModule;
+pub type CUfunction = CuFunction;
+pub type CUdeviceptr = CuDevicePtr;
 pub type NvrtcProgram = *mut c_void;
 pub type NvrtcResult = c_int;
 
@@ -100,7 +125,6 @@ pub const CU_STREAM_WRITE_VALUE_DEFAULT: c_uint = 0x0;
 pub const CU_STREAM_WRITE_VALUE_NO_MEMORY_BARRIER: c_uint = 0x1;
 
 pub const MISTRAL5_HOST_CHUNK_BYTES: usize = 128 << 20;
-pub const HOST_MMAP_ALIGN_BYTES: usize = 2 << 20;
 pub const MISTRAL5_EXPERT_BLOB_BYTES: usize = 3_342_336;
 pub const MISTRAL5_EXPERTS_PER_CHUNK: usize = 40;
 pub const MISTRAL5_CHUNKS_PER_LAYER: usize = 13;
@@ -250,6 +274,30 @@ pub enum CudaError {
     OutOfArena,
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("direct io error: {0}")]
+    DirectIo(#[from] caldera_io::IoError),
+}
+
+pub trait CudaRuntimeRef {
+    fn into_runtime_arc(self) -> Arc<CudaRuntime>;
+}
+
+impl CudaRuntimeRef for Arc<CudaRuntime> {
+    fn into_runtime_arc(self) -> Arc<CudaRuntime> {
+        self
+    }
+}
+
+impl CudaRuntimeRef for &Arc<CudaRuntime> {
+    fn into_runtime_arc(self) -> Arc<CudaRuntime> {
+        Arc::clone(self)
+    }
+}
+
+impl CudaRuntimeRef for &&Arc<CudaRuntime> {
+    fn into_runtime_arc(self) -> Arc<CudaRuntime> {
+        Arc::clone(self)
+    }
 }
 
 pub(crate) fn cu_ok(r: CuResult) -> Result<(), CudaError> {
@@ -568,7 +616,15 @@ impl NvrtcApi {
         driver_version: i32,
         cache_dir: Option<&Path>,
     ) -> Result<CompiledProgram, CudaError> {
-        self.compile_with_driver_inner(src, arch, driver_version, cache_dir, true)
+        self.compile_with_driver_inner(
+            "caldera_jit",
+            src,
+            arch,
+            &[],
+            driver_version,
+            cache_dir,
+            true,
+        )
     }
 
     pub fn compile_uncached_with_driver(
@@ -578,7 +634,27 @@ impl NvrtcApi {
         driver_version: i32,
         cache_dir: Option<&Path>,
     ) -> Result<CompiledProgram, CudaError> {
-        self.compile_with_driver_inner(src, arch, driver_version, cache_dir, false)
+        self.compile_with_driver_inner(
+            "caldera_jit",
+            src,
+            arch,
+            &[],
+            driver_version,
+            cache_dir,
+            false,
+        )
+    }
+
+    pub fn compile_to_cubin_cached(
+        &self,
+        name: &str,
+        src: &str,
+        arch: &str,
+        extra_opts: &[&str],
+        driver_version: i32,
+        cache_dir: Option<&Path>,
+    ) -> Result<CompiledProgram, CudaError> {
+        self.compile_with_driver_inner(name, src, arch, extra_opts, driver_version, cache_dir, true)
     }
 
     pub fn invalidate_cache_entry(cache_dir: &Path, cache_key: &str) {
@@ -592,6 +668,20 @@ impl NvrtcApi {
         prog: CompiledProgram,
         src: &str,
         arch: &str,
+        cache_dir: Option<&Path>,
+    ) -> Result<(CuModule, CompiledProgram), CudaError> {
+        self.load_module_with_options_fallback(rt, prog, "caldera_jit", src, arch, &[], cache_dir)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_module_with_options_fallback(
+        &self,
+        rt: &CudaRuntime,
+        prog: CompiledProgram,
+        name: &str,
+        src: &str,
+        arch: &str,
+        extra_opts: &[&str],
         cache_dir: Option<&Path>,
     ) -> Result<(CuModule, CompiledProgram), CudaError> {
         rt.bind_current_thread()?;
@@ -615,8 +705,15 @@ impl NvrtcApi {
                 prog.cache_key
             ),
         );
-        let fresh =
-            self.compile_uncached_with_driver(src, arch, rt.info.driver_version, cache_dir)?;
+        let fresh = self.compile_with_driver_inner(
+            name,
+            src,
+            arch,
+            extra_opts,
+            rt.info.driver_version,
+            cache_dir,
+            false,
+        )?;
         let mut fresh_module: CuModule = std::ptr::null_mut();
         unsafe {
             cu_ok((rt.api.cu_module_load_data)(
@@ -627,10 +724,13 @@ impl NvrtcApi {
         Ok((fresh_module, fresh))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compile_with_driver_inner(
         &self,
+        prog_name: &str,
         src: &str,
         arch: &str,
+        extra_opts: &[&str],
         driver_version: i32,
         cache_dir: Option<&Path>,
         allow_cache_read: bool,
@@ -639,12 +739,17 @@ impl NvrtcApi {
         let want_cubin = arch.starts_with("sm_");
 
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"caldera_nvrtc_v2\0");
+        hasher.update(b"caldera_nvrtc_v3\0");
+        hasher.update(&virtual_headers::virtual_headers_digest());
         hasher.update(arch.as_bytes());
         hasher.update(b"\0");
         hasher.update(&driver_version.to_le_bytes());
         hasher.update(&nvrtc_major.to_le_bytes());
         hasher.update(&nvrtc_minor.to_le_bytes());
+        for &opt in extra_opts {
+            hasher.update(opt.as_bytes());
+            hasher.update(b"\0");
+        }
         hasher.update(src.as_bytes());
         let hash_hex = hasher.finalize().to_hex().to_string();
         let cache_key =
@@ -679,24 +784,42 @@ impl NvrtcApi {
 
         let c_src = CString::new(src)
             .map_err(|_| CudaError::InvalidArg("NVRTC source contains interior NUL".to_string()))?;
-        let c_name = CString::new("caldera_jit.cu").unwrap();
-        let c_arch = CString::new(format!("--gpu-architecture={arch}"))
-            .map_err(|_| CudaError::InvalidArg("NVRTC arch contains interior NUL".to_string()))?;
+        let clean_name = if prog_name.is_empty() {
+            "caldera_jit.cu".to_string()
+        } else if prog_name.ends_with(".cu") {
+            prog_name.to_string()
+        } else {
+            format!("{prog_name}.cu")
+        };
+        let c_name = CString::new(clean_name)
+            .map_err(|_| CudaError::InvalidArg("NVRTC name contains interior NUL".to_string()))?;
+        let mut c_opts = Vec::with_capacity(1 + extra_opts.len());
+        c_opts.push(
+            CString::new(format!("--gpu-architecture={arch}")).map_err(|_| {
+                CudaError::InvalidArg("NVRTC arch contains interior NUL".to_string())
+            })?,
+        );
+        for &opt in extra_opts {
+            c_opts.push(CString::new(opt).map_err(|_| {
+                CudaError::InvalidArg("NVRTC option contains interior NUL".to_string())
+            })?);
+        }
+        let opt_ptrs: Vec<*const c_char> = c_opts.iter().map(|s| s.as_ptr()).collect();
+        let vhdrs = virtual_headers::PreparedVirtualHeaders::global();
         let mut prog: NvrtcProgram = std::ptr::null_mut();
         unsafe {
             let r = (self.create_program)(
                 &mut prog,
                 c_src.as_ptr(),
                 c_name.as_ptr(),
-                0,
-                std::ptr::null(),
-                std::ptr::null(),
+                vhdrs.count(),
+                vhdrs.header_ptrs(),
+                vhdrs.include_name_ptrs(),
             );
             if r != NVRTC_SUCCESS {
                 return Err(CudaError::Nvrtc(r, String::new()));
             }
-            let opt_ptr = c_arch.as_ptr();
-            let cr = (self.compile_program)(prog, 1, &opt_ptr);
+            let cr = (self.compile_program)(prog, opt_ptrs.len() as c_int, opt_ptrs.as_ptr());
             if cr != NVRTC_SUCCESS {
                 let mut lsz = 0usize;
                 (self.get_log_size)(prog, &mut lsz);
@@ -834,7 +957,8 @@ unsafe impl Send for CudaRuntime {}
 unsafe impl Sync for CudaRuntime {}
 
 impl CudaRuntime {
-    pub fn new(ordinal: i32) -> Result<Self, CudaError> {
+    pub fn new(device_id: i32) -> Result<Arc<Self>, CudaError> {
+        let ordinal = device_id;
         let api = CudaApi::load()?;
         unsafe {
             cu_ok((api.cu_init)(0))?;
@@ -913,7 +1037,7 @@ impl CudaRuntime {
             }
             ctx_guard.active = false;
 
-            Ok(Self {
+            Ok(Arc::new(Self {
                 api,
                 device,
                 ctx,
@@ -933,7 +1057,7 @@ impl CudaRuntime {
                     vram_total,
                     can_stream_mem_ops,
                 },
-            })
+            }))
         }
     }
 
@@ -1068,6 +1192,78 @@ impl CudaRuntime {
             return Ok(());
         }
         unsafe { cu_ok((self.api.cu_memcpy_dtod_async)(dst, src, bytes, stream)) }
+    }
+
+    pub fn copy_htod_pinned_async(
+        &self,
+        dst: u64,
+        src: &PinnedHostMmap,
+        byte_off: usize,
+        len: usize,
+        stream: CuStream,
+    ) -> Result<(), CudaError> {
+        let end = byte_off.checked_add(len).ok_or_else(|| {
+            CudaError::InvalidArg("copy_htod_pinned_async offset overflow".into())
+        })?;
+        if end > src.len() {
+            return Err(CudaError::OutOfArena);
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        unsafe {
+            cu_ok((self.api.cu_memcpy_htod_async)(
+                dst,
+                src.as_ptr().add(byte_off) as *const c_void,
+                len,
+                stream,
+            ))
+        }
+    }
+
+    pub fn copy_dtoh_pinned_async(
+        &self,
+        dst: &mut PinnedHostMmap,
+        byte_off: usize,
+        src: u64,
+        len: usize,
+        stream: CuStream,
+    ) -> Result<(), CudaError> {
+        let end = byte_off.checked_add(len).ok_or_else(|| {
+            CudaError::InvalidArg("copy_dtoh_pinned_async offset overflow".into())
+        })?;
+        if end > dst.len() {
+            return Err(CudaError::OutOfArena);
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        unsafe {
+            cu_ok((self.api.cu_memcpy_dtoh_async)(
+                dst.as_mut_ptr().add(byte_off) as *mut c_void,
+                src,
+                len,
+                stream,
+            ))
+        }
+    }
+
+    pub fn copy_htod_slice_async<T: Copy>(
+        &self,
+        dst: u64,
+        src: &[T],
+        stream: CuStream,
+    ) -> Result<(), CudaError> {
+        self.copy_htod_async(dst, src, stream)
+    }
+
+    pub fn copy_dtoh_slice_async<T: Copy>(
+        &self,
+        dst: &mut [T],
+        src: u64,
+        stream: CuStream,
+    ) -> Result<(), CudaError> {
+        self.copy_dtoh_async(dst, src, stream)
     }
 
     pub fn copy_htod_sync<T>(&self, dst: CuDevicePtr, src: &[T]) -> Result<(), CudaError> {
@@ -1243,9 +1439,22 @@ impl CudaRuntime {
     }
 
     pub fn blocking_sync_stream(&self, stream: CuStream) -> Result<(), CudaError> {
-        let ev = OwnedCuEvent::new_blocking(self)?;
-        ev.record(stream)?;
-        ev.synchronize()
+        struct RawBlockingEvent<'a> {
+            rt: &'a CudaRuntime,
+            ev: CuEvent,
+        }
+        impl Drop for RawBlockingEvent<'_> {
+            fn drop(&mut self) {
+                if !self.ev.is_null() {
+                    let _ = self.rt.destroy_event(self.ev);
+                }
+            }
+        }
+        self.bind_current_thread()?;
+        let ev = self.create_blocking_event()?;
+        let guard = RawBlockingEvent { rt: self, ev };
+        self.record_event(guard.ev, stream)?;
+        self.synchronize_event(guard.ev)
     }
 
     pub fn create_blocking_event(&self) -> Result<CuEvent, CudaError> {
@@ -1466,37 +1675,44 @@ impl Drop for CudaRuntime {
     }
 }
 
-pub struct OwnedCuEvent<'a> {
-    rt: &'a CudaRuntime,
+pub struct OwnedCuEvent {
+    rt: Arc<CudaRuntime>,
     event: CuEvent,
 }
 
-pub type CuEventGuard<'a> = OwnedCuEvent<'a>;
+pub type CuEventGuard = OwnedCuEvent;
 
-unsafe impl Send for OwnedCuEvent<'_> {}
-unsafe impl Sync for OwnedCuEvent<'_> {}
+unsafe impl Send for OwnedCuEvent {}
+unsafe impl Sync for OwnedCuEvent {}
 
-impl<'a> OwnedCuEvent<'a> {
-    pub fn new_blocking(rt: &'a CudaRuntime) -> Result<Self, CudaError> {
+impl OwnedCuEvent {
+    pub fn new(rt: impl CudaRuntimeRef, flags: u32) -> Result<Self, CudaError> {
+        let rt = rt.into_runtime_arc();
         rt.bind_current_thread()?;
-        let event = rt.create_blocking_event()?;
+        let mut event: CuEvent = std::ptr::null_mut();
+        unsafe {
+            cu_ok((rt.api.cu_event_create)(&mut event, flags as c_uint))?;
+        }
         Ok(Self { rt, event })
     }
 
-    pub fn new_disable_timing(rt: &'a CudaRuntime) -> Result<Self, CudaError> {
-        rt.bind_current_thread()?;
-        let event = rt.create_event_disable_timing()?;
-        Ok(Self { rt, event })
+    pub fn new_blocking(rt: impl CudaRuntimeRef) -> Result<Self, CudaError> {
+        Self::new(rt, CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING)
     }
 
-    pub fn new_timing(rt: &'a CudaRuntime) -> Result<Self, CudaError> {
-        rt.bind_current_thread()?;
-        let event = rt.create_timing_event()?;
-        Ok(Self { rt, event })
+    pub fn new_disable_timing(rt: impl CudaRuntimeRef) -> Result<Self, CudaError> {
+        Self::new(rt, CU_EVENT_DISABLE_TIMING)
     }
 
-    pub fn from_raw(rt: &'a CudaRuntime, event: CuEvent) -> Self {
-        Self { rt, event }
+    pub fn new_timing(rt: impl CudaRuntimeRef) -> Result<Self, CudaError> {
+        Self::new(rt, CU_EVENT_BLOCKING_SYNC)
+    }
+
+    pub fn from_raw(rt: impl CudaRuntimeRef, event: CuEvent) -> Self {
+        Self {
+            rt: rt.into_runtime_arc(),
+            event,
+        }
     }
 
     pub fn raw(&self) -> CuEvent {
@@ -1517,12 +1733,28 @@ impl<'a> OwnedCuEvent<'a> {
         self.rt.synchronize_event(self.event)
     }
 
-    pub fn is_ready(&self) -> Result<bool, CudaError> {
+    pub fn query_ready(&self) -> Result<bool, CudaError> {
         self.rt.event_is_ready(self.event)
+    }
+
+    pub fn is_ready(&self) -> Result<bool, CudaError> {
+        self.query_ready()
+    }
+
+    pub fn stream_wait(&self, stream: CuStream) -> Result<(), CudaError> {
+        self.rt.stream_wait_event(stream, self.event)
+    }
+
+    pub fn elapsed_ms_since(&self, start: &OwnedCuEvent) -> Result<f32, CudaError> {
+        self.rt.event_elapsed_ms(start.event, self.event)
+    }
+
+    pub fn runtime(&self) -> &Arc<CudaRuntime> {
+        &self.rt
     }
 }
 
-impl Drop for OwnedCuEvent<'_> {
+impl Drop for OwnedCuEvent {
     fn drop(&mut self) {
         if !self.event.is_null() {
             let _ = self.rt.bind_current_thread();
@@ -1532,8 +1764,8 @@ impl Drop for OwnedCuEvent<'_> {
     }
 }
 
-pub struct CoarseVmmPool<'a> {
-    rt: &'a CudaRuntime,
+pub struct CoarseVmmPool {
+    rt: Arc<CudaRuntime>,
     location_type: c_int,
     va_base: CuDevicePtr,
     reserved_bytes: usize,
@@ -1541,21 +1773,34 @@ pub struct CoarseVmmPool<'a> {
     handles: Vec<Option<CuMemHandle>>,
 }
 
-impl<'a> CoarseVmmPool<'a> {
+unsafe impl Send for CoarseVmmPool {}
+unsafe impl Sync for CoarseVmmPool {}
+
+impl CoarseVmmPool {
     pub fn new_vram(
-        rt: &'a CudaRuntime,
+        rt: impl CudaRuntimeRef,
         max_bytes: usize,
         slab_bytes: usize,
     ) -> Result<Self, CudaError> {
-        Self::new_inner(rt, CU_MEM_LOCATION_TYPE_DEVICE, max_bytes, slab_bytes)
+        Self::new_inner(
+            rt.into_runtime_arc(),
+            CU_MEM_LOCATION_TYPE_DEVICE,
+            max_bytes,
+            slab_bytes,
+        )
     }
 
     pub fn new_host(
-        rt: &'a CudaRuntime,
+        rt: impl CudaRuntimeRef,
         max_bytes: usize,
         slab_bytes: usize,
     ) -> Result<Self, CudaError> {
-        Self::new_inner(rt, CU_MEM_LOCATION_TYPE_HOST, max_bytes, slab_bytes)
+        Self::new_inner(
+            rt.into_runtime_arc(),
+            CU_MEM_LOCATION_TYPE_HOST,
+            max_bytes,
+            slab_bytes,
+        )
     }
 
     fn alloc_prop(rt: &CudaRuntime, location_type: c_int) -> CuMemAllocationProp {
@@ -1574,7 +1819,7 @@ impl<'a> CoarseVmmPool<'a> {
     }
 
     fn new_inner(
-        rt: &'a CudaRuntime,
+        rt: Arc<CudaRuntime>,
         location_type: c_int,
         max_bytes: usize,
         slab_bytes: usize,
@@ -1585,7 +1830,7 @@ impl<'a> CoarseVmmPool<'a> {
             ));
         }
         rt.bind_current_thread()?;
-        let prop = Self::alloc_prop(rt, location_type);
+        let prop = Self::alloc_prop(&rt, location_type);
         let mut min_gran: usize = 0;
         unsafe {
             cu_ok((rt.api.cu_mem_get_allocation_granularity)(
@@ -1630,6 +1875,10 @@ impl<'a> CoarseVmmPool<'a> {
         })
     }
 
+    pub fn runtime(&self) -> &Arc<CudaRuntime> {
+        &self.rt
+    }
+
     pub fn map_slab(&mut self, idx: usize) -> Result<CuDevicePtr, CudaError> {
         if idx >= self.handles.len() {
             return Err(CudaError::OutOfArena);
@@ -1639,7 +1888,7 @@ impl<'a> CoarseVmmPool<'a> {
         if self.handles[idx].is_some() {
             return Ok(addr);
         }
-        let prop = Self::alloc_prop(self.rt, self.location_type);
+        let prop = Self::alloc_prop(&self.rt, self.location_type);
         let mut h: CuMemHandle = 0;
         unsafe {
             cu_ok((self.rt.api.cu_mem_create)(
@@ -1727,7 +1976,7 @@ impl<'a> CoarseVmmPool<'a> {
     }
 
     pub fn is_slab_mapped(&self, idx: usize) -> bool {
-        self.handles.get(idx).and_then(|h| *h).is_some()
+        idx < self.handles.len() && self.handles[idx].is_some()
     }
 
     pub fn slab_ptr(&self, idx: usize) -> Option<CuDevicePtr> {
@@ -1736,6 +1985,13 @@ impl<'a> CoarseVmmPool<'a> {
         } else {
             None
         }
+    }
+
+    pub fn checked_slab_ptr(&self, idx: usize) -> Result<CuDevicePtr, CudaError> {
+        if idx >= self.handles.len() || self.handles[idx].is_none() {
+            return Err(CudaError::OutOfArena);
+        }
+        Ok(self.va_base + (idx * self.slab_bytes) as u64)
     }
 
     pub fn regrow_slabs(&mut self, target_add_bytes: usize) -> Result<usize, CudaError> {
@@ -1795,176 +2051,18 @@ pub trait HostExpertDiskFallback: Send + Sync {
     ) -> Result<usize, CudaError>;
 }
 
-pub struct HostMmapBuffer {
-    ptr: *mut u8,
-    len: usize,
-    hugepage_advised: bool,
-}
-
-unsafe impl Send for HostMmapBuffer {}
-unsafe impl Sync for HostMmapBuffer {}
-
-impl HostMmapBuffer {
-    pub fn alloc(len: usize, remaining_needed_bytes: usize) -> Result<Self, CudaError> {
-        if len == 0 {
-            return Err(CudaError::InvalidArg(
-                "HostMmapBuffer len must be non-zero".to_string(),
-            ));
-        }
-        let page = caldera_hal::system_page_size().max(4096) as usize;
-        let map_len = len
-            .div_ceil(page)
-            .checked_mul(page)
-            .ok_or_else(|| CudaError::InvalidArg("HostMmapBuffer len overflow".to_string()))?;
-        let align = HOST_MMAP_ALIGN_BYTES.max(page);
-        let reserve_len = map_len.checked_add(align).ok_or_else(|| {
-            CudaError::InvalidArg("HostMmapBuffer reserve_len overflow".to_string())
-        })?;
-        let raw_ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                reserve_len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if raw_ptr == libc::MAP_FAILED {
-            return Err(CudaError::Io(std::io::Error::last_os_error()));
-        }
-        let raw = raw_ptr as usize;
-        let aligned = (raw + align - 1) & !(align - 1);
-        let prefix = aligned - raw;
-        let suffix = (raw + reserve_len) - (aligned + map_len);
-        unsafe {
-            if prefix > 0 {
-                libc::munmap(raw_ptr, prefix);
-            }
-            if suffix > 0 {
-                libc::munmap((aligned + map_len) as *mut c_void, suffix);
-            }
-        }
-        let ptr = aligned as *mut u8;
-        let hugepage_advised = caldera_hal::should_enable_thp_now(remaining_needed_bytes);
-        unsafe {
-            libc::madvise(ptr as *mut c_void, map_len, libc::MADV_DONTDUMP);
-            libc::madvise(ptr as *mut c_void, map_len, libc::MADV_DONTFORK);
-            if hugepage_advised {
-                libc::madvise(ptr as *mut c_void, map_len, libc::MADV_HUGEPAGE);
-            } else {
-                libc::madvise(ptr as *mut c_void, map_len, libc::MADV_NOHUGEPAGE);
-            }
-        }
-        Ok(Self {
-            ptr,
-            len: map_len,
-            hugepage_advised,
-        })
-    }
-
-    pub fn as_ptr(&self) -> *const u8 {
-        self.ptr
-    }
-
-    pub fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.ptr
-    }
-
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    pub fn hugepage_advised(&self) -> bool {
-        self.hugepage_advised
-    }
-
-    pub fn as_slice(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
-    }
-
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
-    }
-
-    pub fn prefault_write(&mut self) {
-        let page = caldera_hal::system_page_size().max(4096) as usize;
-        let mut off = 0usize;
-        while off < self.len {
-            unsafe {
-                std::ptr::write_volatile(self.ptr.add(off), 0);
-            }
-            off += page;
-        }
-    }
-
-    pub fn prefault_write_parallel(&mut self, max_threads: usize) {
-        let page = caldera_hal::system_page_size().max(4096) as usize;
-        let n_threads = max_threads.clamp(1, 8);
-        if n_threads <= 1 || self.len < (4 << 20) {
-            self.prefault_write();
-            return;
-        }
-        let pages_total = self.len / page;
-        let pages_per_worker = pages_total.div_ceil(n_threads);
-        let base_addr = self.ptr as usize;
-        let total_len = self.len;
-        std::thread::scope(|scope| {
-            for t in 0..n_threads {
-                let start = t * pages_per_worker * page;
-                if start >= total_len {
-                    break;
-                }
-                let end = ((t + 1) * pages_per_worker * page).min(total_len);
-                scope.spawn(move || {
-                    let mut off = start;
-                    while off < end {
-                        unsafe {
-                            std::ptr::write_volatile((base_addr + off) as *mut u8, 0);
-                        }
-                        off += page;
-                    }
-                });
-            }
-        });
-    }
-
-    pub fn into_raw(mut self) -> (*mut u8, usize, bool) {
-        let ptr = self.ptr;
-        let len = self.len;
-        let thp = self.hugepage_advised;
-        self.ptr = std::ptr::null_mut();
-        self.len = 0;
-        (ptr, len, thp)
-    }
-}
-
-impl Drop for HostMmapBuffer {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() && self.len > 0 {
-            unsafe {
-                libc::munmap(self.ptr as *mut c_void, self.len);
-            }
-        }
-    }
-}
-
-pub struct PinnedHostMmap<'a> {
-    rt: &'a CudaRuntime,
+pub struct PinnedHostMmap {
+    rt: Arc<CudaRuntime>,
     buf: HostMmapBuffer,
     dev_ptr: Option<CuDevicePtr>,
 }
 
-unsafe impl Send for PinnedHostMmap<'_> {}
-unsafe impl Sync for PinnedHostMmap<'_> {}
+unsafe impl Send for PinnedHostMmap {}
+unsafe impl Sync for PinnedHostMmap {}
 
-impl<'a> PinnedHostMmap<'a> {
+impl PinnedHostMmap {
     pub fn alloc_and_register(
-        rt: &'a CudaRuntime,
+        rt: impl CudaRuntimeRef,
         len: usize,
         remaining_needed_bytes: usize,
     ) -> Result<Self, CudaError> {
@@ -1972,7 +2070,11 @@ impl<'a> PinnedHostMmap<'a> {
         Self::register_existing(rt, buf)
     }
 
-    pub fn register_existing(rt: &'a CudaRuntime, buf: HostMmapBuffer) -> Result<Self, CudaError> {
+    pub fn register_existing(
+        rt: impl CudaRuntimeRef,
+        buf: HostMmapBuffer,
+    ) -> Result<Self, CudaError> {
+        let rt = rt.into_runtime_arc();
         rt.bind_current_thread()?;
         unsafe {
             cu_ok((rt.api.cu_mem_host_register)(
@@ -1989,9 +2091,10 @@ impl<'a> PinnedHostMmap<'a> {
     }
 
     pub fn register_existing_mapped(
-        rt: &'a CudaRuntime,
+        rt: impl CudaRuntimeRef,
         buf: HostMmapBuffer,
     ) -> Result<Self, CudaError> {
+        let rt = rt.into_runtime_arc();
         rt.bind_current_thread()?;
         let mut dev_ptr: CuDevicePtr = 0;
         unsafe {
@@ -2016,6 +2119,10 @@ impl<'a> PinnedHostMmap<'a> {
         })
     }
 
+    pub fn runtime(&self) -> &Arc<CudaRuntime> {
+        &self.rt
+    }
+
     pub fn dev_ptr(&self) -> Option<CuDevicePtr> {
         self.dev_ptr
     }
@@ -2036,16 +2143,114 @@ impl<'a> PinnedHostMmap<'a> {
         self.buf.is_empty()
     }
 
-    pub fn as_slice(&self) -> &[u8] {
+    pub fn as_bytes(&self) -> &[u8] {
         self.buf.as_slice()
     }
 
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+    pub fn as_bytes_mut(&mut self) -> &mut [u8] {
         self.buf.as_mut_slice()
+    }
+
+    pub fn as_slice<T: Copy>(&self) -> &[T] {
+        let elem_size = std::mem::size_of::<T>();
+        let elem_align = std::mem::align_of::<T>();
+        assert!(
+            elem_size > 0,
+            "PinnedHostMmap::as_slice does not support zero-sized types"
+        );
+        assert!(
+            (self.as_ptr() as usize).is_multiple_of(elem_align),
+            "PinnedHostMmap pointer {:p} misaligned for align {}",
+            self.as_ptr(),
+            elem_align
+        );
+        assert!(
+            self.len().is_multiple_of(elem_size),
+            "PinnedHostMmap byte len {} is not a multiple of element size {}",
+            self.len(),
+            elem_size
+        );
+        let count = self.len() / elem_size;
+        if count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.as_ptr() as *const T, count) }
+        }
+    }
+
+    pub fn as_mut_slice<T: Copy>(&mut self) -> &mut [T] {
+        let elem_size = std::mem::size_of::<T>();
+        let elem_align = std::mem::align_of::<T>();
+        assert!(
+            elem_size > 0,
+            "PinnedHostMmap::as_mut_slice does not support zero-sized types"
+        );
+        assert!(
+            (self.as_ptr() as usize).is_multiple_of(elem_align),
+            "PinnedHostMmap pointer {:p} misaligned for align {}",
+            self.as_ptr(),
+            elem_align
+        );
+        assert!(
+            self.len().is_multiple_of(elem_size),
+            "PinnedHostMmap byte len {} is not a multiple of element size {}",
+            self.len(),
+            elem_size
+        );
+        let count = self.len() / elem_size;
+        if count == 0 {
+            &mut []
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(self.as_mut_ptr() as *mut T, count) }
+        }
+    }
+
+    pub fn as_u32_slice(&self) -> &[u32] {
+        self.as_slice::<u32>()
+    }
+
+    pub fn as_u32_mut(&mut self) -> &mut [u32] {
+        self.as_mut_slice::<u32>()
+    }
+
+    pub fn as_f32_slice(&self) -> &[f32] {
+        self.as_slice::<f32>()
+    }
+
+    pub fn as_f32_mut(&mut self) -> &mut [f32] {
+        self.as_mut_slice::<f32>()
+    }
+
+    pub fn copy_from_slice_at(&mut self, byte_off: usize, src: &[u8]) -> Result<(), CudaError> {
+        self.buf.copy_from_slice_at(byte_off, src)?;
+        Ok(())
+    }
+
+    pub fn read_from_direct_file(
+        &mut self,
+        df: &caldera_io::DirectFile,
+        file_offset: u64,
+        dst_byte_off: usize,
+        len: usize,
+    ) -> Result<(), CudaError> {
+        df.read_exact_into_mmap(file_offset, &mut self.buf, dst_byte_off, len)?;
+        Ok(())
+    }
+
+    pub fn read_from_uring(
+        &mut self,
+        ring: &mut caldera_io::DirectUringReader,
+        df: &caldera_io::DirectFile,
+        file_offset: u64,
+        dst_byte_off: usize,
+        len: usize,
+    ) -> Result<usize, CudaError> {
+        let got = ring.read_into_mmap(df, file_offset, &mut self.buf, dst_byte_off, len)?;
+        Ok(got)
     }
 }
 
-impl Drop for PinnedHostMmap<'_> {
+impl Drop for PinnedHostMmap {
     fn drop(&mut self) {
         if !self.buf.is_empty() {
             let _ = self.rt.bind_current_thread();
@@ -2058,8 +2263,7 @@ impl Drop for PinnedHostMmap<'_> {
                         "cuMemHostUnregister failed ({rc}) in PinnedHostMmap::drop; skipping munmap of pinned pages"
                     ),
                 );
-                self.buf.ptr = std::ptr::null_mut();
-                self.buf.len = 0;
+                self.buf.leak_mapping();
             }
         }
     }
@@ -2077,93 +2281,8 @@ struct HostExpertChunk {
     mapping: Mutex<Option<MappedHostChunk>>,
 }
 
-pub struct PinnedExpertSlice<'a> {
-    store: &'a HostVmmExpertStore<'a>,
-    chunk_idx: usize,
-    ptr: *const u8,
-    len: usize,
-}
-
-unsafe impl Send for PinnedExpertSlice<'_> {}
-unsafe impl Sync for PinnedExpertSlice<'_> {}
-
-impl<'a> PinnedExpertSlice<'a> {
-    pub fn chunk_idx(&self) -> usize {
-        self.chunk_idx
-    }
-
-    pub fn as_ptr(&self) -> *const u8 {
-        self.ptr
-    }
-
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    pub fn as_slice(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
-    }
-}
-
-impl Drop for PinnedExpertSlice<'_> {
-    fn drop(&mut self) {
-        self.store.unpin_chunk(self.chunk_idx);
-    }
-}
-
-pub struct PendingExpertCopy<'a> {
-    rt: &'a CudaRuntime,
-    store: &'a HostVmmExpertStore<'a>,
-    event: CuEvent,
-    pinned_chunk: Option<usize>,
-    used_disk_fallback: bool,
-}
-
-unsafe impl Send for PendingExpertCopy<'_> {}
-unsafe impl Sync for PendingExpertCopy<'_> {}
-
-impl<'a> PendingExpertCopy<'a> {
-    pub fn used_disk_fallback(&self) -> bool {
-        self.used_disk_fallback
-    }
-
-    pub fn is_ready(&self) -> Result<bool, CudaError> {
-        if self.event.is_null() {
-            return Ok(true);
-        }
-        self.rt.event_is_ready(self.event)
-    }
-
-    pub fn sync(mut self) -> Result<(), CudaError> {
-        self.finish()
-    }
-
-    fn finish(&mut self) -> Result<(), CudaError> {
-        let mut res = Ok(());
-        if !self.event.is_null() {
-            res = self.rt.synchronize_event(self.event);
-            let _ = self.rt.destroy_event(self.event);
-            self.event = std::ptr::null_mut();
-        }
-        if let Some(chunk_idx) = self.pinned_chunk.take() {
-            self.store.unpin_chunk(chunk_idx);
-        }
-        res
-    }
-}
-
-impl Drop for PendingExpertCopy<'_> {
-    fn drop(&mut self) {
-        let _ = self.finish();
-    }
-}
-
-pub struct HostVmmExpertStore<'a> {
-    rt: &'a CudaRuntime,
+struct HostVmmExpertStoreInner {
+    rt: Arc<CudaRuntime>,
     reserved_bytes: usize,
     num_layers: usize,
     experts_per_layer: usize,
@@ -2174,342 +2293,33 @@ pub struct HostVmmExpertStore<'a> {
     chunks: Vec<HostExpertChunk>,
 }
 
-unsafe impl Send for HostVmmExpertStore<'_> {}
-unsafe impl Sync for HostVmmExpertStore<'_> {}
+unsafe impl Send for HostVmmExpertStoreInner {}
+unsafe impl Sync for HostVmmExpertStoreInner {}
 
-impl<'a> HostVmmExpertStore<'a> {
-    pub fn mistral5(rt: &'a CudaRuntime) -> Result<Self, CudaError> {
-        Self::new(
-            rt,
-            MISTRAL5_EXPERT_LAYERS,
-            MISTRAL5_EXPERTS_PER_LAYER,
-            MISTRAL5_EXPERT_BLOB_BYTES,
-            MISTRAL5_HOST_CHUNK_BYTES,
-        )
-    }
-
-    pub fn new(
-        rt: &'a CudaRuntime,
-        num_layers: usize,
-        experts_per_layer: usize,
-        expert_blob_bytes: usize,
-        chunk_bytes: usize,
-    ) -> Result<Self, CudaError> {
-        if num_layers == 0 || experts_per_layer == 0 || expert_blob_bytes == 0 || chunk_bytes == 0 {
-            return Err(CudaError::InvalidArg(
-                "HostVmmExpertStore dimensions must be non-zero".to_string(),
-            ));
-        }
-        let page = caldera_hal::system_page_size().max(4096) as usize;
-        if !chunk_bytes.is_multiple_of(page) {
-            return Err(CudaError::InvalidArg(format!(
-                "chunk_bytes {} must be multiple of page size {}",
-                chunk_bytes, page
-            )));
-        }
-        let experts_per_chunk = chunk_bytes / expert_blob_bytes;
-        if experts_per_chunk == 0 {
-            return Err(CudaError::InvalidArg(format!(
-                "expert_blob_bytes {} exceeds chunk_bytes {}",
-                expert_blob_bytes, chunk_bytes
-            )));
-        }
-        let chunks_per_layer = experts_per_layer.div_ceil(experts_per_chunk);
-        let total_chunks = num_layers.checked_mul(chunks_per_layer).ok_or_else(|| {
-            CudaError::InvalidArg("HostVmmExpertStore chunk count overflow".to_string())
-        })?;
-        let reserved_bytes = total_chunks.checked_mul(chunk_bytes).ok_or_else(|| {
-            CudaError::InvalidArg("HostVmmExpertStore byte reservation overflow".to_string())
-        })?;
-
-        let mut chunks = Vec::with_capacity(total_chunks);
-        for _ in 0..total_chunks {
-            chunks.push(HostExpertChunk {
-                pin_count: AtomicU32::new(0),
-                state: AtomicU8::new(ChunkState::Unmapped as u8),
-                mapping: Mutex::new(None),
-            });
-        }
-
-        Ok(Self {
-            rt,
-            reserved_bytes,
-            num_layers,
-            experts_per_layer,
-            expert_blob_bytes,
-            chunk_bytes,
-            experts_per_chunk,
-            chunks_per_layer,
-            chunks,
-        })
-    }
-
-    pub fn num_layers(&self) -> usize {
-        self.num_layers
-    }
-
-    pub fn experts_per_layer(&self) -> usize {
-        self.experts_per_layer
-    }
-
-    pub fn expert_blob_bytes(&self) -> usize {
-        self.expert_blob_bytes
-    }
-
-    pub fn chunk_bytes(&self) -> usize {
-        self.chunk_bytes
-    }
-
-    pub fn experts_per_chunk(&self) -> usize {
-        self.experts_per_chunk
-    }
-
-    pub fn chunks_per_layer(&self) -> usize {
-        self.chunks_per_layer
-    }
-
-    pub fn total_chunks(&self) -> usize {
-        self.chunks.len()
-    }
-
-    pub fn reserved_bytes(&self) -> usize {
-        self.reserved_bytes
-    }
-
-    pub fn hugepage_advised_chunks(&self) -> usize {
-        self.chunks
-            .iter()
-            .filter(|c| {
-                c.mapping
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .is_some_and(|m| m.hugepage_advised)
-            })
-            .count()
-    }
-
-    pub fn locate(&self, layer: usize, expert_id: usize) -> Result<ExpertChunkCoord, CudaError> {
-        if layer >= self.num_layers || expert_id >= self.experts_per_layer {
-            return Err(CudaError::InvalidArg(format!(
-                "expert ({layer}, {expert_id}) out of range ({}, {})",
-                self.num_layers, self.experts_per_layer
-            )));
-        }
-        let chunk_idx = layer * self.chunks_per_layer + (expert_id / self.experts_per_chunk);
-        let offset_in_chunk = (expert_id % self.experts_per_chunk) * self.expert_blob_bytes;
-        Ok(ExpertChunkCoord {
-            chunk_idx,
-            offset_in_chunk,
-        })
-    }
-
-    pub fn chunk_state(&self, chunk_idx: usize) -> ChunkState {
-        match self
-            .chunks
-            .get(chunk_idx)
-            .map(|c| c.state.load(Ordering::Acquire))
-        {
-            Some(1) => ChunkState::Mapped,
-            _ => ChunkState::Unmapped,
-        }
-    }
-
-    pub fn pin_count(&self, chunk_idx: usize) -> u32 {
-        self.chunks
-            .get(chunk_idx)
-            .map(|c| c.pin_count.load(Ordering::Acquire))
-            .unwrap_or(0)
-    }
-
-    pub fn mapped_chunks(&self) -> usize {
-        self.chunks
-            .iter()
-            .filter(|c| c.state.load(Ordering::Acquire) == ChunkState::Mapped as u8)
-            .count()
-    }
-
-    pub fn mapped_bytes(&self) -> usize {
-        self.mapped_chunks() * self.chunk_bytes
-    }
-
-    pub fn ensure_chunk_mapped(&self, chunk_idx: usize) -> Result<CuDevicePtr, CudaError> {
-        self.ensure_chunk_mapped_for_remaining(chunk_idx, self.chunk_bytes)
-    }
-
-    pub fn ensure_chunk_mapped_for_remaining(
-        &self,
-        chunk_idx: usize,
-        remaining_needed_bytes: usize,
-    ) -> Result<CuDevicePtr, CudaError> {
-        let chunk = self.chunks.get(chunk_idx).ok_or(CudaError::OutOfArena)?;
-        {
-            let guard = chunk.mapping.lock().unwrap();
-            if let Some(ref m) = *guard {
-                chunk
-                    .state
-                    .store(ChunkState::Mapped as u8, Ordering::Release);
-                return Ok(m.ptr as CuDevicePtr);
-            }
-        }
-        let buf = HostMmapBuffer::alloc(self.chunk_bytes, remaining_needed_bytes)?;
-        self.register_and_install_chunk(chunk_idx, buf)
-    }
-
-    pub fn register_and_install_chunk(
-        &self,
-        chunk_idx: usize,
-        buf: HostMmapBuffer,
-    ) -> Result<CuDevicePtr, CudaError> {
-        let chunk = self.chunks.get(chunk_idx).ok_or(CudaError::OutOfArena)?;
-        if buf.len() != self.chunk_bytes {
-            return Err(CudaError::InvalidArg(format!(
-                "chunk buffer len {} != expected {}",
-                buf.len(),
-                self.chunk_bytes
-            )));
-        }
-        self.rt.bind_current_thread()?;
-        unsafe {
-            cu_ok((self.rt.api.cu_mem_host_register)(
-                buf.as_ptr() as *mut c_void,
-                buf.len(),
-                CU_MEMHOSTREGISTER_PORTABLE,
-            ))?;
-        }
-        let mut guard = chunk.mapping.lock().unwrap();
-        if let Some(ref existing) = *guard {
-            unsafe {
-                let _ = (self.rt.api.cu_mem_host_unregister)(buf.as_ptr() as *mut c_void);
-            }
-            drop(buf);
-            chunk
-                .state
-                .store(ChunkState::Mapped as u8, Ordering::Release);
-            return Ok(existing.ptr as CuDevicePtr);
-        }
-        let (ptr, len, hugepage_advised) = buf.into_raw();
-        *guard = Some(MappedHostChunk {
-            ptr,
-            len,
-            hugepage_advised,
-        });
-        chunk
-            .state
-            .store(ChunkState::Mapped as u8, Ordering::Release);
-        Ok(ptr as CuDevicePtr)
-    }
-
-    pub fn regrow_chunk(&self, chunk_idx: usize) -> Result<CuDevicePtr, CudaError> {
-        self.ensure_chunk_mapped(chunk_idx)
-    }
-
-    pub fn regrow_chunks(
-        &self,
-        target_add_bytes: usize,
-        mut fill: impl FnMut(usize, &mut [u8]) -> Result<(), CudaError>,
-    ) -> Result<usize, CudaError> {
-        let mut added = 0usize;
-        for chunk_idx in 0..self.chunks.len() {
-            if added >= target_add_bytes {
-                break;
-            }
-            if self.chunk_state(chunk_idx) == ChunkState::Unmapped {
-                let remaining = target_add_bytes.saturating_sub(added);
-                let mut buf = HostMmapBuffer::alloc(self.chunk_bytes, remaining)?;
-                if self.chunk_bytes >= (8 << 20) {
-                    buf.prefault_write_parallel(4);
-                }
-                fill(chunk_idx, buf.as_mut_slice())?;
-                self.register_and_install_chunk(chunk_idx, buf)?;
-                added += self.chunk_bytes;
-            }
-        }
-        Ok(added)
-    }
-
-    pub fn shrink_unpinned(&self, target_release_bytes: usize) -> Result<usize, CudaError> {
-        if target_release_bytes == 0 {
-            return Ok(0);
-        }
-        let mut taken: Vec<(usize, MappedHostChunk)> = Vec::new();
-        let mut planned_bytes = 0usize;
-        for chunk_idx in (0..self.chunks.len()).rev() {
-            if planned_bytes >= target_release_bytes {
-                break;
-            }
-            let chunk = &self.chunks[chunk_idx];
-            let mut guard = chunk.mapping.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.is_none() || chunk.pin_count.load(Ordering::Acquire) > 0 {
-                continue;
-            }
-            let m = guard.take().unwrap();
-            chunk
-                .state
-                .store(ChunkState::Unmapped as u8, Ordering::Release);
-            planned_bytes += self.chunk_bytes;
-            taken.push((chunk_idx, m));
-        }
-
-        if taken.is_empty() {
-            return Ok(0);
-        }
-
-        let restore_chunk = |idx: usize, m: MappedHostChunk| {
-            let c = &self.chunks[idx];
-            let mut g = c.mapping.lock().unwrap_or_else(|e| e.into_inner());
-            *g = Some(m);
-            c.state.store(ChunkState::Mapped as u8, Ordering::Release);
-        };
-
-        let sync_res = self
-            .rt
-            .bind_current_thread()
-            .and_then(|()| unsafe { cu_ok((self.rt.api.cu_ctx_synchronize)()) });
-        if let Err(err) = sync_res {
-            for (idx, m) in taken {
-                restore_chunk(idx, m);
-            }
-            return Err(err);
-        }
-
-        let mut released = 0usize;
-        let mut iter = taken.into_iter();
-        while let Some((chunk_idx, m)) = iter.next() {
-            let rc = unsafe { (self.rt.api.cu_mem_host_unregister)(m.ptr as *mut c_void) };
-            if rc != CUDA_SUCCESS {
-                caldera_hal::log_warn(
-                    "cuda",
-                    &format!(
-                        "cuMemHostUnregister failed ({rc}) on chunk {chunk_idx}; keeping driver-pinned mapping instead of munmap"
-                    ),
-                );
-                restore_chunk(chunk_idx, m);
-                for (rem_idx, rem_m) in iter {
-                    restore_chunk(rem_idx, rem_m);
-                }
-                return Err(CudaError::Driver(rc));
-            }
-            unsafe {
-                libc::munmap(m.ptr as *mut c_void, m.len);
-            }
-            released += self.chunk_bytes;
-        }
-        Ok(released)
-    }
-
-    pub fn pin_chunk(&self, chunk_idx: usize) -> Option<(CuDevicePtr, usize)> {
+impl HostVmmExpertStoreInner {
+    fn pin_chunk(&self, chunk_idx: usize) -> Option<(CuDevicePtr, usize)> {
         let chunk = self.chunks.get(chunk_idx)?;
         let guard = chunk.mapping.lock().unwrap_or_else(|e| e.into_inner());
         let m = guard.as_ref()?;
         if chunk.state.load(Ordering::Acquire) != ChunkState::Mapped as u8 {
             return None;
         }
-        chunk.pin_count.fetch_add(1, Ordering::AcqRel);
-        Some((m.ptr as CuDevicePtr, m.len))
+        let mut cur = chunk.pin_count.load(Ordering::Acquire);
+        loop {
+            let next = cur.checked_add(1)?;
+            match chunk.pin_count.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some((m.ptr as CuDevicePtr, m.len)),
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
-    pub fn unpin_chunk(&self, chunk_idx: usize) -> bool {
+    fn unpin_chunk(&self, chunk_idx: usize) -> bool {
         let Some(chunk) = self.chunks.get(chunk_idx) else {
             caldera_hal::log_warn(
                 "cuda",
@@ -2537,160 +2347,9 @@ impl<'a> HostVmmExpertStore<'a> {
             }
         }
     }
-
-    pub fn try_pin_expert(
-        &self,
-        layer: usize,
-        expert_id: usize,
-    ) -> Result<Option<PinnedExpertSlice<'_>>, CudaError> {
-        let coord = self.locate(layer, expert_id)?;
-        let Some((chunk_addr, chunk_len)) = self.pin_chunk(coord.chunk_idx) else {
-            return Ok(None);
-        };
-        debug_assert!(coord.offset_in_chunk + self.expert_blob_bytes <= chunk_len);
-        let ptr = (chunk_addr + coord.offset_in_chunk as u64) as *const u8;
-        Ok(Some(PinnedExpertSlice {
-            store: self,
-            chunk_idx: coord.chunk_idx,
-            ptr,
-            len: self.expert_blob_bytes,
-        }))
-    }
-
-    pub fn write_expert_bytes(
-        &self,
-        layer: usize,
-        expert_id: usize,
-        src: &[u8],
-    ) -> Result<(), CudaError> {
-        if src.len() != self.expert_blob_bytes {
-            return Err(CudaError::InvalidArg(format!(
-                "write_expert_bytes len {} != expected {}",
-                src.len(),
-                self.expert_blob_bytes
-            )));
-        }
-        let coord = self.locate(layer, expert_id)?;
-        self.ensure_chunk_mapped(coord.chunk_idx)?;
-        let (addr, _) = self
-            .pin_chunk(coord.chunk_idx)
-            .ok_or(CudaError::OutOfArena)?;
-        unsafe {
-            let dst_ptr = (addr + coord.offset_in_chunk as u64) as *mut u8;
-            std::ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, self.expert_blob_bytes);
-        }
-        self.unpin_chunk(coord.chunk_idx);
-        Ok(())
-    }
-
-    pub fn read_expert_with_fallback(
-        &self,
-        layer: usize,
-        expert_id: usize,
-        dst: &mut [u8],
-        fallback: Option<&dyn HostExpertDiskFallback>,
-    ) -> Result<bool, CudaError> {
-        if dst.len() < self.expert_blob_bytes {
-            return Err(CudaError::InvalidArg(format!(
-                "dst len {} < expert_blob_bytes {}",
-                dst.len(),
-                self.expert_blob_bytes
-            )));
-        }
-        if let Some(pinned) = self.try_pin_expert(layer, expert_id)? {
-            dst[..self.expert_blob_bytes].copy_from_slice(pinned.as_slice());
-            return Ok(true);
-        }
-        let fb = fallback.ok_or_else(|| {
-            CudaError::Unsupported(format!(
-                "expert ({layer}, {expert_id}) chunk unmapped and no disk fallback provided"
-            ))
-        })?;
-        let n = fb.read_expert(layer, expert_id, &mut dst[..self.expert_blob_bytes])?;
-        if n < self.expert_blob_bytes {
-            return Err(CudaError::InvalidArg(format!(
-                "disk fallback short read {} < {}",
-                n, self.expert_blob_bytes
-            )));
-        }
-        Ok(false)
-    }
-
-    pub fn promote_expert_async(
-        &self,
-        dst_vram: CuDevicePtr,
-        layer: usize,
-        expert_id: usize,
-        fallback: Option<&dyn HostExpertDiskFallback>,
-    ) -> Result<PendingExpertCopy<'_>, CudaError> {
-        if let Some(pinned) = self.try_pin_expert(layer, expert_id)? {
-            let ev = self.rt.create_blocking_event()?;
-            let copy_res = self.rt.copy_htod_async_raw(
-                dst_vram,
-                pinned.as_ptr() as *const c_void,
-                pinned.len(),
-                self.rt.copy_stream,
-            );
-            if let Err(e) = copy_res {
-                let _ = self.rt.destroy_event(ev);
-                return Err(e);
-            }
-            if let Err(e) = self.rt.record_event(ev, self.rt.copy_stream) {
-                let _ = self.rt.destroy_event(ev);
-                return Err(e);
-            }
-            let chunk_idx = pinned.chunk_idx();
-            std::mem::forget(pinned);
-            return Ok(PendingExpertCopy {
-                rt: self.rt,
-                store: self,
-                event: ev,
-                pinned_chunk: Some(chunk_idx),
-                used_disk_fallback: false,
-            });
-        }
-
-        let fb = fallback.ok_or_else(|| {
-            CudaError::Unsupported(format!(
-                "expert ({layer}, {expert_id}) chunk unmapped and no disk fallback provided"
-            ))
-        })?;
-        let mut tmp = vec![0u8; self.expert_blob_bytes];
-        let n = fb.read_expert(layer, expert_id, &mut tmp)?;
-        if n < self.expert_blob_bytes {
-            return Err(CudaError::InvalidArg(format!(
-                "disk fallback short read {} < {}",
-                n, self.expert_blob_bytes
-            )));
-        }
-        let ev = self.rt.create_blocking_event()?;
-        if let Err(e) = self.rt.copy_htod_async_raw(
-            dst_vram,
-            tmp.as_ptr() as *const c_void,
-            self.expert_blob_bytes,
-            self.rt.copy_stream,
-        ) {
-            let _ = self.rt.destroy_event(ev);
-            return Err(e);
-        }
-        if let Err(e) = self.rt.record_event(ev, self.rt.copy_stream) {
-            let _ = self.rt.destroy_event(ev);
-            return Err(e);
-        }
-        let sync_res = self.rt.synchronize_event(ev);
-        let _ = self.rt.destroy_event(ev);
-        sync_res?;
-        Ok(PendingExpertCopy {
-            rt: self.rt,
-            store: self,
-            event: std::ptr::null_mut(),
-            pinned_chunk: None,
-            used_disk_fallback: true,
-        })
-    }
 }
 
-impl Drop for HostVmmExpertStore<'_> {
+impl Drop for HostVmmExpertStoreInner {
     fn drop(&mut self) {
         let mut taken: Vec<MappedHostChunk> = Vec::new();
         for chunk in &self.chunks {
@@ -2742,18 +2401,722 @@ impl Drop for HostVmmExpertStore<'_> {
     }
 }
 
-pub struct MappedBellBuffer<'a> {
+pub struct ChunkPinLease {
+    inner: Arc<HostVmmExpertStoreInner>,
+    chunk_idx: usize,
+    ptr: *const u8,
+    len: usize,
+}
+
+unsafe impl Send for ChunkPinLease {}
+unsafe impl Sync for ChunkPinLease {}
+
+impl ChunkPinLease {
+    pub fn chunk_idx(&self) -> usize {
+        self.chunk_idx
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        if self.ptr.is_null() || self.len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+
+    pub fn dev_visible_ptr(&self) -> *const u8 {
+        self.ptr
+    }
+
+    pub fn dev_ptr(&self) -> CuDevicePtr {
+        self.ptr as CuDevicePtr
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl AsRef<[u8]> for ChunkPinLease {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl Drop for ChunkPinLease {
+    fn drop(&mut self) {
+        self.inner.unpin_chunk(self.chunk_idx);
+    }
+}
+
+pub struct PinnedExpertSlice<'a> {
+    store: &'a HostVmmExpertStore,
+    chunk_idx: usize,
+    ptr: *const u8,
+    len: usize,
+}
+
+unsafe impl Send for PinnedExpertSlice<'_> {}
+unsafe impl Sync for PinnedExpertSlice<'_> {}
+
+impl<'a> PinnedExpertSlice<'a> {
+    pub fn chunk_idx(&self) -> usize {
+        self.chunk_idx
+    }
+
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl Drop for PinnedExpertSlice<'_> {
+    fn drop(&mut self) {
+        self.store.unpin_chunk(self.chunk_idx);
+    }
+}
+
+pub struct PendingExpertCopy<'a> {
     rt: &'a CudaRuntime,
+    store: &'a HostVmmExpertStore,
+    event: CuEvent,
+    pinned_chunk: Option<usize>,
+    used_disk_fallback: bool,
+}
+
+unsafe impl Send for PendingExpertCopy<'_> {}
+unsafe impl Sync for PendingExpertCopy<'_> {}
+
+impl<'a> PendingExpertCopy<'a> {
+    pub fn used_disk_fallback(&self) -> bool {
+        self.used_disk_fallback
+    }
+
+    pub fn is_ready(&self) -> Result<bool, CudaError> {
+        if self.event.is_null() {
+            return Ok(true);
+        }
+        self.rt.event_is_ready(self.event)
+    }
+
+    pub fn sync(mut self) -> Result<(), CudaError> {
+        self.finish()
+    }
+
+    fn finish(&mut self) -> Result<(), CudaError> {
+        let mut res = Ok(());
+        if !self.event.is_null() {
+            res = self.rt.synchronize_event(self.event);
+            let _ = self.rt.destroy_event(self.event);
+            self.event = std::ptr::null_mut();
+        }
+        if let Some(chunk_idx) = self.pinned_chunk.take() {
+            self.store.unpin_chunk(chunk_idx);
+        }
+        res
+    }
+}
+
+impl Drop for PendingExpertCopy<'_> {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
+pub struct HostVmmExpertStore {
+    inner: Arc<HostVmmExpertStoreInner>,
+}
+
+impl HostVmmExpertStore {
+    pub fn mistral5(rt: impl CudaRuntimeRef) -> Result<Self, CudaError> {
+        Self::new(
+            rt,
+            MISTRAL5_EXPERT_LAYERS,
+            MISTRAL5_EXPERTS_PER_LAYER,
+            MISTRAL5_EXPERT_BLOB_BYTES,
+            MISTRAL5_HOST_CHUNK_BYTES,
+        )
+    }
+
+    pub fn new(
+        rt: impl CudaRuntimeRef,
+        num_layers: usize,
+        experts_per_layer: usize,
+        expert_blob_bytes: usize,
+        chunk_bytes: usize,
+    ) -> Result<Self, CudaError> {
+        let rt = rt.into_runtime_arc();
+        if num_layers == 0 || experts_per_layer == 0 || expert_blob_bytes == 0 || chunk_bytes == 0 {
+            return Err(CudaError::InvalidArg(
+                "HostVmmExpertStore dimensions must be non-zero".to_string(),
+            ));
+        }
+        let page = caldera_hal::system_page_size().max(4096) as usize;
+        if !chunk_bytes.is_multiple_of(page) {
+            return Err(CudaError::InvalidArg(format!(
+                "chunk_bytes {} must be multiple of page size {}",
+                chunk_bytes, page
+            )));
+        }
+        let experts_per_chunk = chunk_bytes / expert_blob_bytes;
+        if experts_per_chunk == 0 {
+            return Err(CudaError::InvalidArg(format!(
+                "expert_blob_bytes {} exceeds chunk_bytes {}",
+                expert_blob_bytes, chunk_bytes
+            )));
+        }
+        let chunks_per_layer = experts_per_layer.div_ceil(experts_per_chunk);
+        let total_chunks = num_layers.checked_mul(chunks_per_layer).ok_or_else(|| {
+            CudaError::InvalidArg("HostVmmExpertStore chunk count overflow".to_string())
+        })?;
+        let reserved_bytes = total_chunks.checked_mul(chunk_bytes).ok_or_else(|| {
+            CudaError::InvalidArg("HostVmmExpertStore byte reservation overflow".to_string())
+        })?;
+
+        let mut chunks = Vec::with_capacity(total_chunks);
+        for _ in 0..total_chunks {
+            chunks.push(HostExpertChunk {
+                pin_count: AtomicU32::new(0),
+                state: AtomicU8::new(ChunkState::Unmapped as u8),
+                mapping: Mutex::new(None),
+            });
+        }
+
+        Ok(Self {
+            inner: Arc::new(HostVmmExpertStoreInner {
+                rt,
+                reserved_bytes,
+                num_layers,
+                experts_per_layer,
+                expert_blob_bytes,
+                chunk_bytes,
+                experts_per_chunk,
+                chunks_per_layer,
+                chunks,
+            }),
+        })
+    }
+
+    pub fn runtime(&self) -> &Arc<CudaRuntime> {
+        &self.inner.rt
+    }
+
+    pub fn num_layers(&self) -> usize {
+        self.inner.num_layers
+    }
+
+    pub fn experts_per_layer(&self) -> usize {
+        self.inner.experts_per_layer
+    }
+
+    pub fn expert_blob_bytes(&self) -> usize {
+        self.inner.expert_blob_bytes
+    }
+
+    pub fn chunk_bytes(&self) -> usize {
+        self.inner.chunk_bytes
+    }
+
+    pub fn experts_per_chunk(&self) -> usize {
+        self.inner.experts_per_chunk
+    }
+
+    pub fn chunks_per_layer(&self) -> usize {
+        self.inner.chunks_per_layer
+    }
+
+    pub fn total_chunks(&self) -> usize {
+        self.inner.chunks.len()
+    }
+
+    pub fn reserved_bytes(&self) -> usize {
+        self.inner.reserved_bytes
+    }
+
+    pub fn hugepage_advised_chunks(&self) -> usize {
+        self.inner
+            .chunks
+            .iter()
+            .filter(|c| {
+                c.mapping
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|m| m.hugepage_advised)
+            })
+            .count()
+    }
+
+    pub fn locate(&self, layer: usize, expert_id: usize) -> Result<ExpertChunkCoord, CudaError> {
+        if layer >= self.inner.num_layers || expert_id >= self.inner.experts_per_layer {
+            return Err(CudaError::InvalidArg(format!(
+                "expert ({layer}, {expert_id}) out of range ({}, {})",
+                self.inner.num_layers, self.inner.experts_per_layer
+            )));
+        }
+        let chunk_idx =
+            layer * self.inner.chunks_per_layer + (expert_id / self.inner.experts_per_chunk);
+        let offset_in_chunk =
+            (expert_id % self.inner.experts_per_chunk) * self.inner.expert_blob_bytes;
+        Ok(ExpertChunkCoord {
+            chunk_idx,
+            offset_in_chunk,
+        })
+    }
+
+    pub fn chunk_state(&self, chunk_idx: usize) -> ChunkState {
+        match self
+            .inner
+            .chunks
+            .get(chunk_idx)
+            .map(|c| c.state.load(Ordering::Acquire))
+        {
+            Some(1) => ChunkState::Mapped,
+            _ => ChunkState::Unmapped,
+        }
+    }
+
+    pub fn pin_count(&self, chunk_idx: usize) -> u32 {
+        self.inner
+            .chunks
+            .get(chunk_idx)
+            .map(|c| c.pin_count.load(Ordering::Acquire))
+            .unwrap_or(0)
+    }
+
+    pub fn mapped_chunks(&self) -> usize {
+        self.inner
+            .chunks
+            .iter()
+            .filter(|c| c.state.load(Ordering::Acquire) == ChunkState::Mapped as u8)
+            .count()
+    }
+
+    pub fn mapped_bytes(&self) -> usize {
+        self.mapped_chunks() * self.inner.chunk_bytes
+    }
+
+    pub fn ensure_chunk_mapped(&self, chunk_idx: usize) -> Result<CuDevicePtr, CudaError> {
+        self.ensure_chunk_mapped_for_remaining(chunk_idx, self.inner.chunk_bytes)
+    }
+
+    pub fn ensure_chunk_mapped_for_remaining(
+        &self,
+        chunk_idx: usize,
+        remaining_needed_bytes: usize,
+    ) -> Result<CuDevicePtr, CudaError> {
+        let chunk = self
+            .inner
+            .chunks
+            .get(chunk_idx)
+            .ok_or(CudaError::OutOfArena)?;
+        {
+            let guard = chunk.mapping.lock().unwrap();
+            if let Some(ref m) = *guard {
+                chunk
+                    .state
+                    .store(ChunkState::Mapped as u8, Ordering::Release);
+                return Ok(m.ptr as CuDevicePtr);
+            }
+        }
+        let buf = HostMmapBuffer::alloc(self.inner.chunk_bytes, remaining_needed_bytes)?;
+        self.register_and_install_chunk(chunk_idx, buf)
+    }
+
+    pub fn register_and_install_chunk(
+        &self,
+        chunk_idx: usize,
+        buf: HostMmapBuffer,
+    ) -> Result<CuDevicePtr, CudaError> {
+        let chunk = self
+            .inner
+            .chunks
+            .get(chunk_idx)
+            .ok_or(CudaError::OutOfArena)?;
+        if buf.len() != self.inner.chunk_bytes {
+            return Err(CudaError::InvalidArg(format!(
+                "chunk buffer len {} != expected {}",
+                buf.len(),
+                self.inner.chunk_bytes
+            )));
+        }
+        self.inner.rt.bind_current_thread()?;
+        unsafe {
+            cu_ok((self.inner.rt.api.cu_mem_host_register)(
+                buf.as_ptr() as *mut c_void,
+                buf.len(),
+                CU_MEMHOSTREGISTER_PORTABLE,
+            ))?;
+        }
+        let mut guard = chunk.mapping.lock().unwrap();
+        if let Some(ref existing) = *guard {
+            unsafe {
+                let _ = (self.inner.rt.api.cu_mem_host_unregister)(buf.as_ptr() as *mut c_void);
+            }
+            drop(buf);
+            chunk
+                .state
+                .store(ChunkState::Mapped as u8, Ordering::Release);
+            return Ok(existing.ptr as CuDevicePtr);
+        }
+        let (ptr, len, hugepage_advised) = buf.into_raw();
+        *guard = Some(MappedHostChunk {
+            ptr,
+            len,
+            hugepage_advised,
+        });
+        chunk
+            .state
+            .store(ChunkState::Mapped as u8, Ordering::Release);
+        Ok(ptr as CuDevicePtr)
+    }
+
+    pub fn regrow_chunk(&self, chunk_idx: usize) -> Result<CuDevicePtr, CudaError> {
+        self.ensure_chunk_mapped(chunk_idx)
+    }
+
+    pub fn regrow_chunks(
+        &self,
+        target_add_bytes: usize,
+        mut fill: impl FnMut(usize, &mut [u8]) -> Result<(), CudaError>,
+    ) -> Result<usize, CudaError> {
+        let mut added = 0usize;
+        for chunk_idx in 0..self.inner.chunks.len() {
+            if added >= target_add_bytes {
+                break;
+            }
+            if self.chunk_state(chunk_idx) == ChunkState::Unmapped {
+                let remaining = target_add_bytes.saturating_sub(added);
+                let mut buf = HostMmapBuffer::alloc(self.inner.chunk_bytes, remaining)?;
+                if self.inner.chunk_bytes >= (8 << 20) {
+                    buf.prefault_write_parallel(4);
+                }
+                fill(chunk_idx, buf.as_mut_slice())?;
+                self.register_and_install_chunk(chunk_idx, buf)?;
+                added += self.inner.chunk_bytes;
+            }
+        }
+        Ok(added)
+    }
+
+    pub fn shrink_unpinned(&self, target_release_bytes: usize) -> Result<usize, CudaError> {
+        if target_release_bytes == 0 {
+            return Ok(0);
+        }
+        let mut taken: Vec<(usize, MappedHostChunk)> = Vec::new();
+        let mut planned_bytes = 0usize;
+        for chunk_idx in (0..self.inner.chunks.len()).rev() {
+            if planned_bytes >= target_release_bytes {
+                break;
+            }
+            let chunk = &self.inner.chunks[chunk_idx];
+            let mut guard = chunk.mapping.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() || chunk.pin_count.load(Ordering::Acquire) > 0 {
+                continue;
+            }
+            let m = guard.take().unwrap();
+            chunk
+                .state
+                .store(ChunkState::Unmapped as u8, Ordering::Release);
+            planned_bytes += self.inner.chunk_bytes;
+            taken.push((chunk_idx, m));
+        }
+
+        if taken.is_empty() {
+            return Ok(0);
+        }
+
+        let restore_chunk = |idx: usize, m: MappedHostChunk| {
+            let c = &self.inner.chunks[idx];
+            let mut g = c.mapping.lock().unwrap_or_else(|e| e.into_inner());
+            *g = Some(m);
+            c.state.store(ChunkState::Mapped as u8, Ordering::Release);
+        };
+
+        let sync_res = self
+            .inner
+            .rt
+            .bind_current_thread()
+            .and_then(|()| unsafe { cu_ok((self.inner.rt.api.cu_ctx_synchronize)()) });
+        if let Err(err) = sync_res {
+            for (idx, m) in taken {
+                restore_chunk(idx, m);
+            }
+            return Err(err);
+        }
+
+        let mut released = 0usize;
+        let mut iter = taken.into_iter();
+        while let Some((chunk_idx, m)) = iter.next() {
+            let rc = unsafe { (self.inner.rt.api.cu_mem_host_unregister)(m.ptr as *mut c_void) };
+            if rc != CUDA_SUCCESS {
+                caldera_hal::log_warn(
+                    "cuda",
+                    &format!(
+                        "cuMemHostUnregister failed ({rc}) on chunk {chunk_idx}; keeping driver-pinned mapping instead of munmap"
+                    ),
+                );
+                restore_chunk(chunk_idx, m);
+                for (rem_idx, rem_m) in iter {
+                    restore_chunk(rem_idx, rem_m);
+                }
+                return Err(CudaError::Driver(rc));
+            }
+            unsafe {
+                libc::munmap(m.ptr as *mut c_void, m.len);
+            }
+            released += self.inner.chunk_bytes;
+        }
+        Ok(released)
+    }
+
+    pub fn pin_chunk(&self, chunk_idx: usize) -> Option<(CuDevicePtr, usize)> {
+        self.inner.pin_chunk(chunk_idx)
+    }
+
+    pub fn unpin_chunk(&self, chunk_idx: usize) -> bool {
+        self.inner.unpin_chunk(chunk_idx)
+    }
+
+    pub fn pin_chunk_lease(&self, chunk_idx: usize) -> Result<ChunkPinLease, CudaError> {
+        if chunk_idx >= self.inner.chunks.len() {
+            return Err(CudaError::OutOfArena);
+        }
+        let (addr, len) = self
+            .inner
+            .pin_chunk(chunk_idx)
+            .ok_or(CudaError::OutOfArena)?;
+        Ok(ChunkPinLease {
+            inner: Arc::clone(&self.inner),
+            chunk_idx,
+            ptr: addr as *const u8,
+            len,
+        })
+    }
+
+    pub fn try_pin_expert(
+        &self,
+        layer: usize,
+        expert_id: usize,
+    ) -> Result<Option<PinnedExpertSlice<'_>>, CudaError> {
+        let coord = self.locate(layer, expert_id)?;
+        let Some((chunk_addr, chunk_len)) = self.pin_chunk(coord.chunk_idx) else {
+            return Ok(None);
+        };
+        let end = coord
+            .offset_in_chunk
+            .checked_add(self.inner.expert_blob_bytes)
+            .ok_or_else(|| {
+                self.unpin_chunk(coord.chunk_idx);
+                CudaError::InvalidArg("expert offset_in_chunk overflow".into())
+            })?;
+        if end > chunk_len {
+            self.unpin_chunk(coord.chunk_idx);
+            return Err(CudaError::OutOfArena);
+        }
+        let ptr = (chunk_addr + coord.offset_in_chunk as u64) as *const u8;
+        Ok(Some(PinnedExpertSlice {
+            store: self,
+            chunk_idx: coord.chunk_idx,
+            ptr,
+            len: self.inner.expert_blob_bytes,
+        }))
+    }
+
+    pub fn write_expert_bytes(
+        &self,
+        layer: usize,
+        expert_id: usize,
+        src: &[u8],
+    ) -> Result<(), CudaError> {
+        if src.len() != self.inner.expert_blob_bytes {
+            return Err(CudaError::InvalidArg(format!(
+                "write_expert_bytes len {} != expected {}",
+                src.len(),
+                self.inner.expert_blob_bytes
+            )));
+        }
+        let coord = self.locate(layer, expert_id)?;
+        self.ensure_chunk_mapped(coord.chunk_idx)?;
+        let lease = self.pin_chunk_lease(coord.chunk_idx)?;
+        let end = coord
+            .offset_in_chunk
+            .checked_add(self.inner.expert_blob_bytes)
+            .ok_or_else(|| CudaError::InvalidArg("write_expert_bytes offset overflow".into()))?;
+        if end > lease.len() {
+            return Err(CudaError::OutOfArena);
+        }
+        unsafe {
+            let dst_ptr = (lease.dev_ptr() + coord.offset_in_chunk as u64) as *mut u8;
+            std::ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, self.inner.expert_blob_bytes);
+        }
+        Ok(())
+    }
+
+    pub fn read_expert_with_fallback(
+        &self,
+        layer: usize,
+        expert_id: usize,
+        dst: &mut [u8],
+        fallback: Option<&dyn HostExpertDiskFallback>,
+    ) -> Result<bool, CudaError> {
+        let blob_bytes = self.inner.expert_blob_bytes;
+        if dst.len() < blob_bytes {
+            return Err(CudaError::InvalidArg(format!(
+                "dst len {} < expert_blob_bytes {}",
+                dst.len(),
+                blob_bytes
+            )));
+        }
+        if let Some(pinned) = self.try_pin_expert(layer, expert_id)? {
+            dst[..blob_bytes].copy_from_slice(pinned.as_slice());
+            return Ok(true);
+        }
+        let fb = fallback.ok_or_else(|| {
+            CudaError::Unsupported(format!(
+                "expert ({layer}, {expert_id}) chunk unmapped and no disk fallback provided"
+            ))
+        })?;
+        let n = fb.read_expert(layer, expert_id, &mut dst[..blob_bytes])?;
+        if n < blob_bytes {
+            return Err(CudaError::InvalidArg(format!(
+                "disk fallback short read {} < {}",
+                n, blob_bytes
+            )));
+        }
+        Ok(false)
+    }
+
+    pub fn promote_expert_async(
+        &self,
+        dst_vram: CuDevicePtr,
+        layer: usize,
+        expert_id: usize,
+        fallback: Option<&dyn HostExpertDiskFallback>,
+    ) -> Result<PendingExpertCopy<'_>, CudaError> {
+        let rt: &CudaRuntime = &self.inner.rt;
+        if let Some(pinned) = self.try_pin_expert(layer, expert_id)? {
+            let ev = rt.create_blocking_event()?;
+            let copy_res = rt.copy_htod_async_raw(
+                dst_vram,
+                pinned.as_ptr() as *const c_void,
+                pinned.len(),
+                rt.copy_stream,
+            );
+            if let Err(e) = copy_res {
+                let _ = rt.destroy_event(ev);
+                return Err(e);
+            }
+            if let Err(e) = rt.record_event(ev, rt.copy_stream) {
+                let _ = rt.destroy_event(ev);
+                return Err(e);
+            }
+            let chunk_idx = pinned.chunk_idx();
+            std::mem::forget(pinned);
+            return Ok(PendingExpertCopy {
+                rt,
+                store: self,
+                event: ev,
+                pinned_chunk: Some(chunk_idx),
+                used_disk_fallback: false,
+            });
+        }
+
+        let blob_bytes = self.inner.expert_blob_bytes;
+        let fb = fallback.ok_or_else(|| {
+            CudaError::Unsupported(format!(
+                "expert ({layer}, {expert_id}) chunk unmapped and no disk fallback provided"
+            ))
+        })?;
+        let mut tmp = vec![0u8; blob_bytes];
+        let n = fb.read_expert(layer, expert_id, &mut tmp)?;
+        if n < blob_bytes {
+            return Err(CudaError::InvalidArg(format!(
+                "disk fallback short read {} < {}",
+                n, blob_bytes
+            )));
+        }
+        let ev = rt.create_blocking_event()?;
+        if let Err(e) = rt.copy_htod_async_raw(
+            dst_vram,
+            tmp.as_ptr() as *const c_void,
+            blob_bytes,
+            rt.copy_stream,
+        ) {
+            let _ = rt.destroy_event(ev);
+            return Err(e);
+        }
+        if let Err(e) = rt.record_event(ev, rt.copy_stream) {
+            let _ = rt.destroy_event(ev);
+            return Err(e);
+        }
+        let sync_res = rt.synchronize_event(ev);
+        let _ = rt.destroy_event(ev);
+        sync_res?;
+        Ok(PendingExpertCopy {
+            rt,
+            store: self,
+            event: std::ptr::null_mut(),
+            pinned_chunk: None,
+            used_disk_fallback: true,
+        })
+    }
+}
+
+impl caldera_cpu::ExpertHostSource for HostVmmExpertStore {
+    fn with_chunk_bytes(&self, chunk_idx: usize, f: &mut dyn FnMut(&[u8])) -> bool {
+        let Ok(lease) = self.pin_chunk_lease(chunk_idx) else {
+            return false;
+        };
+        f(lease.as_slice());
+        true
+    }
+
+    fn pin_chunk_bytes(&self, chunk_idx: usize) -> Option<Box<dyn AsRef<[u8]> + Send + Sync>> {
+        self.pin_chunk_lease(chunk_idx)
+            .ok()
+            .map(|lease| Box::new(lease) as Box<dyn AsRef<[u8]> + Send + Sync>)
+    }
+}
+
+impl caldera_hal::HostEvictionCallback for HostVmmExpertStore {
+    fn current_bytes(&self) -> usize {
+        self.mapped_bytes()
+    }
+
+    fn evict_bytes(&self, target_bytes: usize) -> usize {
+        self.shrink_unpinned(target_bytes).unwrap_or(0)
+    }
+}
+
+pub struct MappedBellBuffer {
+    rt: Arc<CudaRuntime>,
     host_ptr: *mut u8,
     dev_ptr: CuDevicePtr,
     bytes: usize,
 }
 
-unsafe impl Send for MappedBellBuffer<'_> {}
-unsafe impl Sync for MappedBellBuffer<'_> {}
+unsafe impl Send for MappedBellBuffer {}
+unsafe impl Sync for MappedBellBuffer {}
 
-impl<'a> MappedBellBuffer<'a> {
-    pub fn allocate(rt: &'a CudaRuntime, bytes: usize) -> Result<Self, CudaError> {
+impl MappedBellBuffer {
+    pub fn allocate(rt: impl CudaRuntimeRef, bytes: usize) -> Result<Self, CudaError> {
+        let rt = rt.into_runtime_arc();
         rt.bind_current_thread()?;
         let alloc_bytes = bytes.max(64);
         let mut host_raw: *mut c_void = std::ptr::null_mut();
@@ -2782,6 +3145,10 @@ impl<'a> MappedBellBuffer<'a> {
         }
     }
 
+    pub fn runtime(&self) -> &Arc<CudaRuntime> {
+        &self.rt
+    }
+
     pub fn host_ptr(&self) -> *mut u8 {
         self.host_ptr
     }
@@ -2790,8 +3157,16 @@ impl<'a> MappedBellBuffer<'a> {
         self.dev_ptr
     }
 
+    pub fn control_block_addr(&self) -> u64 {
+        self.dev_ptr
+    }
+
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    pub fn zero_all(&mut self) {
+        self.as_bytes_mut().fill(0);
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -2801,9 +3176,109 @@ impl<'a> MappedBellBuffer<'a> {
     pub fn as_bytes_mut(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.host_ptr, self.bytes) }
     }
+
+    pub fn as_u32_slice(&self) -> &[u32] {
+        assert!(
+            (self.host_ptr as usize).is_multiple_of(std::mem::align_of::<u32>()),
+            "MappedBellBuffer pointer misaligned for u32"
+        );
+        unsafe { std::slice::from_raw_parts(self.host_ptr as *const u32, self.bytes / 4) }
+    }
+
+    pub fn as_u32_mut(&mut self) -> &mut [u32] {
+        assert!(
+            (self.host_ptr as usize).is_multiple_of(std::mem::align_of::<u32>()),
+            "MappedBellBuffer pointer misaligned for u32"
+        );
+        unsafe { std::slice::from_raw_parts_mut(self.host_ptr as *mut u32, self.bytes / 4) }
+    }
+
+    pub fn as_f32_slice(&self) -> &[f32] {
+        assert!(
+            (self.host_ptr as usize).is_multiple_of(std::mem::align_of::<f32>()),
+            "MappedBellBuffer pointer misaligned for f32"
+        );
+        unsafe { std::slice::from_raw_parts(self.host_ptr as *const f32, self.bytes / 4) }
+    }
+
+    pub fn as_f32_mut(&mut self) -> &mut [f32] {
+        assert!(
+            (self.host_ptr as usize).is_multiple_of(std::mem::align_of::<f32>()),
+            "MappedBellBuffer pointer misaligned for f32"
+        );
+        unsafe { std::slice::from_raw_parts_mut(self.host_ptr as *mut f32, self.bytes / 4) }
+    }
+
+    pub fn read_u32_volatile(&self, idx: usize) -> u32 {
+        let len = self.bytes / 4;
+        assert!(
+            idx < len,
+            "MappedBellBuffer::read_u32_volatile index {idx} out of bounds {len}"
+        );
+        assert!(
+            (self.host_ptr as usize).is_multiple_of(std::mem::align_of::<u32>()),
+            "MappedBellBuffer pointer misaligned for u32"
+        );
+        unsafe { std::ptr::read_volatile((self.host_ptr as *const u32).add(idx)) }
+    }
+
+    pub fn write_u32_volatile(&self, idx: usize, val: u32) {
+        let len = self.bytes / 4;
+        assert!(
+            idx < len,
+            "MappedBellBuffer::write_u32_volatile index {idx} out of bounds {len}"
+        );
+        assert!(
+            (self.host_ptr as usize).is_multiple_of(std::mem::align_of::<u32>()),
+            "MappedBellBuffer pointer misaligned for u32"
+        );
+        unsafe {
+            std::ptr::write_volatile((self.host_ptr as *mut u32).add(idx), val);
+        }
+    }
+
+    pub fn control_block(&self) -> Result<&caldera_cpu::BellControlBlock, CudaError> {
+        let align = std::mem::align_of::<caldera_cpu::BellControlBlock>();
+        let min_sz = std::mem::size_of::<caldera_cpu::BellControlBlock>();
+        if !(self.host_ptr as usize).is_multiple_of(align) || self.bytes < min_sz {
+            return Err(CudaError::InvalidArg(format!(
+                "MappedBellBuffer unsuitable for BellControlBlock (align={align} min_sz={min_sz} bytes={})",
+                self.bytes
+            )));
+        }
+        Ok(unsafe { &*(self.host_ptr as *const caldera_cpu::BellControlBlock) })
+    }
+
+    pub fn control_block_mut(&mut self) -> Result<&mut caldera_cpu::BellControlBlock, CudaError> {
+        let align = std::mem::align_of::<caldera_cpu::BellControlBlock>();
+        let min_sz = std::mem::size_of::<caldera_cpu::BellControlBlock>();
+        if !(self.host_ptr as usize).is_multiple_of(align) || self.bytes < min_sz {
+            return Err(CudaError::InvalidArg(format!(
+                "MappedBellBuffer unsuitable for BellControlBlock (align={align} min_sz={min_sz} bytes={})",
+                self.bytes
+            )));
+        }
+        Ok(unsafe { &mut *(self.host_ptr as *mut caldera_cpu::BellControlBlock) })
+    }
+
+    pub fn as_bell_region(
+        &self,
+        payload: &MappedBellBuffer,
+    ) -> Result<caldera_cpu::MappedBellRegion, CudaError> {
+        let region = caldera_cpu::MappedBellRegion {
+            ctrl_ptr: self.host_ptr,
+            ctrl_bytes: self.bytes,
+            payload_ptr: payload.host_ptr,
+            payload_bytes: payload.bytes,
+        };
+        region
+            .validate()
+            .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
+        Ok(region)
+    }
 }
 
-impl Drop for MappedBellBuffer<'_> {
+impl Drop for MappedBellBuffer {
     fn drop(&mut self) {
         if !self.host_ptr.is_null() {
             let _ = self.rt.bind_current_thread();
@@ -2814,7 +3289,7 @@ impl Drop for MappedBellBuffer<'_> {
     }
 }
 
-impl Drop for CoarseVmmPool<'_> {
+impl Drop for CoarseVmmPool {
     fn drop(&mut self) {
         let _ = self.rt.bind_current_thread();
         for idx in 0..self.handles.len() {

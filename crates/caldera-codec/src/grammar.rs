@@ -6,7 +6,7 @@ use crate::glimmer::{
 use crate::hf::HfChatCodec;
 use crate::schema::resolve_json_pointer;
 use crate::{ChatCodec, CodecError};
-use caldera_hal::{HardwareCaps, pin_current_thread};
+use caldera_hal::{HardwareCaps, ThreadAffinityGuard, pin_current_thread};
 use llguidance::api::TopLevelGrammar;
 use llguidance::toktrie::{SimpleVob, TokEnv, TokenId};
 use llguidance::{Matcher, ParserFactory};
@@ -19,107 +19,6 @@ use std::time::Instant;
 const MAX_SCHEMA_DEPTH: usize = 16;
 const MAX_BITMASK_REQUIRED: usize = 4;
 const GRAMMAR_CACHE_CAPACITY: usize = 64;
-
-#[cfg(target_os = "linux")]
-mod affinity_guard {
-    use std::thread::ThreadId;
-
-    const CPU_SET_WORDS: usize = 16;
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct RawCpuSet {
-        bits: [usize; CPU_SET_WORDS],
-    }
-
-    unsafe extern "C" {
-        fn sched_getaffinity(pid: i32, cpusetsize: usize, mask: *mut RawCpuSet) -> i32;
-        fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const RawCpuSet) -> i32;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn current_thread_affinity_bits() -> Option<[usize; CPU_SET_WORDS]> {
-        let mut orig = RawCpuSet {
-            bits: [0; CPU_SET_WORDS],
-        };
-        let got = unsafe { sched_getaffinity(0, std::mem::size_of::<RawCpuSet>(), &mut orig) };
-        if got == 0 { Some(orig.bits) } else { None }
-    }
-
-    pub(crate) struct ThreadAffinityGuard {
-        saved: Option<RawCpuSet>,
-        owner_thread: ThreadId,
-    }
-
-    impl ThreadAffinityGuard {
-        pub(crate) fn pin(cpus: &[usize]) -> Self {
-            let owner_thread = std::thread::current().id();
-            if cpus.is_empty() {
-                return Self {
-                    saved: None,
-                    owner_thread,
-                };
-            }
-            let mut orig = RawCpuSet {
-                bits: [0; CPU_SET_WORDS],
-            };
-            let got = unsafe { sched_getaffinity(0, std::mem::size_of::<RawCpuSet>(), &mut orig) };
-            if got != 0 {
-                return Self {
-                    saved: None,
-                    owner_thread,
-                };
-            }
-            if caldera_hal::pin_current_thread(cpus).is_ok() {
-                Self {
-                    saved: Some(orig),
-                    owner_thread,
-                }
-            } else {
-                Self {
-                    saved: None,
-                    owner_thread,
-                }
-            }
-        }
-    }
-
-    impl Drop for ThreadAffinityGuard {
-        fn drop(&mut self) {
-            if std::thread::current().id() != self.owner_thread {
-                return;
-            }
-            if let Some(ref orig) = self.saved {
-                unsafe {
-                    let _ = sched_setaffinity(
-                        0,
-                        std::mem::size_of::<RawCpuSet>(),
-                        orig as *const RawCpuSet,
-                    );
-                }
-            }
-        }
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-mod affinity_guard {
-    pub(crate) struct ThreadAffinityGuard;
-
-    impl ThreadAffinityGuard {
-        pub(crate) fn pin(cpus: &[usize]) -> Self {
-            let _ = caldera_hal::pin_current_thread(cpus);
-            Self
-        }
-    }
-}
-
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) fn current_thread_affinity_bits() -> Option<[usize; 16]> {
-    affinity_guard::current_thread_affinity_bits()
-}
-
-use affinity_guard::ThreadAffinityGuard;
 
 #[derive(Debug, Clone)]
 pub enum GrammarSpec {

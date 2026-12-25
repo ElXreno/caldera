@@ -1,8 +1,13 @@
+use crate::backend::{ModelTopology, PosEncodingKind};
 use crate::common::adapters::{AdapterIdentityHash, compute_adapter_identity_hash};
 use crate::common::arena_host::{DensePlanner, upload_dense_slab_from_basalt};
-use crate::common::vision::VisionMediaCache;
-use crate::common::{TENSOR_ALIGN, align_up, check_cu};
-use crate::muse_glimmer::tree_kernels::GlDraftTreeOutHost;
+use crate::common::io::DirectWeightReader;
+use crate::common::vision::{VisionEmbeddingCache, VisionMediaCache};
+use crate::common::{TENSOR_ALIGN, align_up};
+use crate::embedder::NvrtcGemmRef;
+use crate::muse_glimmer::tree_kernels::{
+    GL_DRAFT_TREE_OUT_BYTES, GL_DRAFT_TREE_OUT_WORDS, GlDraftTreeOutHost,
+};
 use crate::muse_glimmer::{
     GLIMMER_ABL4_SLOT_BYTES, GLIMMER_DEFAULT_FARKV_CHUNK_CELLS, GLIMMER_DEFAULT_NEAR_KV_CELLS,
     GLIMMER_LOGPROB_CHUNK, GLIMMER_MAX_BATCH, GLIMMER_MAX_LOGPROB_CHUNKS, GLIMMER_MAX_VERIFY_ROWS,
@@ -10,23 +15,48 @@ use crate::muse_glimmer::{
     nvfp4_dequant_row_f32,
 };
 use crate::{ModelConfig, ModelError};
-use caldera_cpu::bf16_to_f32;
 use caldera_cuda::{
-    Abl4VramHeader, CapturedGraph, CuDevicePtr, CudaRuntime, FarKvHostSpan, HostMmapBuffer,
-    HybridKvFormat, KernelLibrary, NvrtcGemmBackend, PinnedHostMmap, hybrid_attn_accum_bytes,
-    hybrid_decode_attn_scratch_bytes, hybrid_kv_cell_bytes, hybrid_swa_ring_cells,
-    nvfp4_decode_scratch_bytes, nvfp4_planes_bytes, nvfp4_prefill_scratch_bytes,
+    Abl4VramHeader, ArenaOwnerId, BrokeredVmmArena, CapturedGraph, CuDevicePtr, CuStream,
+    CudaError, CudaRuntime, CudaRuntimeRef, FarKvHostSpan, GpuBuffer, HybridKvFormat,
+    KernelLibrary, NvrtcGemmBackend, PinnedHostMmap, VRAM_BROKER_SLAB_BYTES, VramBroker,
+    WarmRamBundle, hybrid_attn_accum_bytes, hybrid_decode_attn_scratch_bytes, hybrid_kv_cell_bytes,
+    hybrid_swa_ring_cells, nvfp4_decode_scratch_bytes, nvfp4_planes_bytes,
+    nvfp4_prefill_scratch_bytes,
 };
 use caldera_formats::{Abl4File, BasaltFile};
-use caldera_hal::DType;
-use caldera_io::{DIRECT_IO_ALIGN, DirectFile, DirectUringReader};
+use caldera_hal::{BrokerClientId, DType, EvictionTier, HostMemoryBroker};
+use caldera_io::{DIRECT_IO_ALIGN, SharedUringDiskFallback};
+use caldera_kv::{KvSlotKind, KvSlotSchema, RunningStateRegion, RunningStateSchema};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::ffi::c_void;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
-#[derive(Debug, Clone)]
+pub trait KernelLibraryRef {
+    fn into_kernels_arc(self) -> Arc<KernelLibrary>;
+}
+
+impl KernelLibraryRef for Arc<KernelLibrary> {
+    fn into_kernels_arc(self) -> Arc<KernelLibrary> {
+        self
+    }
+}
+
+impl KernelLibraryRef for &Arc<KernelLibrary> {
+    fn into_kernels_arc(self) -> Arc<KernelLibrary> {
+        Arc::clone(self)
+    }
+}
+
+impl KernelLibraryRef for &&Arc<KernelLibrary> {
+    fn into_kernels_arc(self) -> Arc<KernelLibrary> {
+        Arc::clone(self)
+    }
+}
+
+#[derive(Clone)]
 pub struct MuseGlimmerLoadOptions {
     pub ctx_size: usize,
     pub near_kv_cells: Option<usize>,
@@ -34,6 +64,27 @@ pub struct MuseGlimmerLoadOptions {
     pub nvrtc_cache_dir: Option<PathBuf>,
     pub abl4: Option<(Abl4File, f32)>,
     pub kv_dtype: DType,
+    pub vram_broker: Option<Arc<VramBroker>>,
+    pub shared_uring: Option<Arc<SharedUringDiskFallback>>,
+    pub host_memory_broker: Option<Arc<HostMemoryBroker>>,
+    pub elastic_kv_initial_slabs: Option<usize>,
+}
+
+impl fmt::Debug for MuseGlimmerLoadOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MuseGlimmerLoadOptions")
+            .field("ctx_size", &self.ctx_size)
+            .field("near_kv_cells", &self.near_kv_cells)
+            .field("farkv_chunk_cells", &self.farkv_chunk_cells)
+            .field("nvrtc_cache_dir", &self.nvrtc_cache_dir)
+            .field("has_abl4", &self.abl4.is_some())
+            .field("kv_dtype", &self.kv_dtype)
+            .field("has_vram_broker", &self.vram_broker.is_some())
+            .field("has_shared_uring", &self.shared_uring.is_some())
+            .field("has_host_memory_broker", &self.host_memory_broker.is_some())
+            .field("elastic_kv_initial_slabs", &self.elastic_kv_initial_slabs)
+            .finish()
+    }
 }
 
 impl Default for MuseGlimmerLoadOptions {
@@ -45,6 +96,10 @@ impl Default for MuseGlimmerLoadOptions {
             nvrtc_cache_dir: None,
             abl4: None,
             kv_dtype: DType::NvFp4,
+            vram_broker: None,
+            shared_uring: None,
+            host_memory_broker: None,
+            elastic_kv_initial_slabs: None,
         }
     }
 }
@@ -120,26 +175,29 @@ pub struct GlimmerDFlashWeights {
     pub layers: Vec<GlimmerDFlashLayerWeights>,
 }
 
-pub struct FarKvPinnedChunk<'a> {
+pub struct FarKvPinnedChunk {
     pub kv_base_pos: u32,
     pub num_cells: u32,
     pub layer_plane_bytes: usize,
-    pub buf: PinnedHostMmap<'a>,
+    pub buf: PinnedHostMmap,
 }
 
-impl<'a> FarKvPinnedChunk<'a> {
-    pub fn layer_span(&self, global_layer_idx: usize, cell_bytes: usize) -> FarKvHostSpan {
-        let base = self.buf.as_ptr();
+impl FarKvPinnedChunk {
+    pub fn layer_offsets(&self, global_layer_idx: usize) -> (usize, usize) {
         let k_off = (global_layer_idx * 2) * self.layer_plane_bytes;
         let v_off = k_off + self.layer_plane_bytes;
-        unsafe {
-            FarKvHostSpan {
-                k_host: base.add(k_off),
-                v_host: base.add(v_off),
-                kv_base_pos: self.kv_base_pos,
-                num_cells: self.num_cells,
-                cell_bytes,
-            }
+        (k_off, v_off)
+    }
+
+    pub fn layer_span(&self, global_layer_idx: usize, cell_bytes: usize) -> FarKvHostSpan {
+        let (k_off, v_off) = self.layer_offsets(global_layer_idx);
+        let bytes = self.buf.as_bytes();
+        FarKvHostSpan {
+            k_host: bytes[k_off..].as_ptr(),
+            v_host: bytes[v_off..].as_ptr(),
+            kv_base_pos: self.kv_base_pos,
+            num_cells: self.num_cells,
+            cell_bytes,
         }
     }
 }
@@ -178,14 +236,14 @@ pub(crate) struct VerifiedLookahead {
     pub banned_snapshot: Vec<u32>,
 }
 
-pub struct GlimmerSeqState<'a> {
+pub struct GlimmerSeqState {
     pub seq_len: usize,
     pub swa_k: Vec<CuDevicePtr>,
     pub swa_v: Vec<CuDevicePtr>,
     pub global_near_k: Vec<CuDevicePtr>,
     pub global_near_v: Vec<CuDevicePtr>,
     pub global_near_base_pos: usize,
-    pub far_chunks: Vec<FarKvPinnedChunk<'a>>,
+    pub far_chunks: Vec<FarKvPinnedChunk>,
     pub df_k: Vec<CuDevicePtr>,
     pub df_v: Vec<CuDevicePtr>,
     pub df_min_pos: usize,
@@ -198,6 +256,9 @@ pub struct GlimmerSeqState<'a> {
     pub(crate) last_linear_tokens: Vec<u32>,
     pub(crate) swa_max_written: usize,
     pub(crate) df_max_written: usize,
+    pub(crate) last_draft_anchor: Option<u32>,
+    pub(crate) last_draft_chain: Vec<u32>,
+    pub(crate) spec_rng_state: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -221,27 +282,28 @@ pub(crate) struct DFlashDraftGraphKey {
     pub depth: u8,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct GlimmerHostIoPage {
-    pub tokens: [u32; GLIMMER_PREFILL_CHUNK],
-    pub positions: [u32; GLIMMER_PREFILL_CHUNK],
-    pub skip_mask: [u8; GLIMMER_PREFILL_CHUNK],
-    pub banned: [u32; GLIMMER_MAX_BATCH * 16],
-    pub greedy_ids: [u32; GLIMMER_MAX_VERIFY_ROWS],
-    pub greedy_pmax: [f32; GLIMMER_MAX_VERIFY_ROWS],
-    pub df_anchors: [u32; GLIMMER_MAX_BATCH],
-    pub df_pos0: [u32; GLIMMER_MAX_BATCH],
-    pub df_min_pos: [u32; GLIMMER_MAX_BATCH],
-    pub df_draft_ids: [u32; GLIMMER_MAX_BATCH * GLIMMER_MAX_VERIFY_ROWS],
-    pub df_draft_confs: [f32; GLIMMER_MAX_BATCH * GLIMMER_MAX_VERIFY_ROWS],
-    pub tree_anc: [u8; GLIMMER_MAX_BATCH * GLIMMER_MAX_VERIFY_ROWS * 16],
-    pub tree_w0: [u32; GLIMMER_MAX_BATCH],
-    pub df_tree_out: GlDraftTreeOutHost,
-}
+pub(crate) const IO_OFF_TOKENS: usize = 0;
+pub(crate) const IO_OFF_POSITIONS: usize = IO_OFF_TOKENS + GLIMMER_PREFILL_CHUNK * 4;
+pub(crate) const IO_OFF_SKIP_MASK: usize = IO_OFF_POSITIONS + GLIMMER_PREFILL_CHUNK * 4;
+pub(crate) const IO_OFF_BANNED: usize = IO_OFF_SKIP_MASK + GLIMMER_PREFILL_CHUNK;
+pub(crate) const IO_OFF_GREEDY_IDS: usize = IO_OFF_BANNED + GLIMMER_MAX_BATCH * 16 * 4;
+pub(crate) const IO_OFF_GREEDY_PMAX: usize = IO_OFF_GREEDY_IDS + GLIMMER_MAX_VERIFY_ROWS * 4;
+pub(crate) const IO_OFF_DF_ANCHORS: usize = IO_OFF_GREEDY_PMAX + GLIMMER_MAX_VERIFY_ROWS * 4;
+pub(crate) const IO_OFF_DF_POS0: usize = IO_OFF_DF_ANCHORS + 64;
+pub(crate) const IO_OFF_DF_MIN_POS: usize = IO_OFF_DF_POS0 + 64;
+pub(crate) const IO_OFF_DF_DRAFT_IDS: usize = IO_OFF_DF_MIN_POS + 64;
+pub(crate) const IO_OFF_DF_DRAFT_CONFS: usize =
+    IO_OFF_DF_DRAFT_IDS + GLIMMER_MAX_BATCH * GLIMMER_MAX_VERIFY_ROWS * 4;
+pub(crate) const IO_OFF_TREE_ANC: usize =
+    IO_OFF_DF_DRAFT_CONFS + GLIMMER_MAX_BATCH * GLIMMER_MAX_VERIFY_ROWS * 4;
+pub(crate) const IO_OFF_TREE_W0: usize =
+    IO_OFF_TREE_ANC + GLIMMER_MAX_BATCH * GLIMMER_MAX_VERIFY_ROWS * 16;
+pub(crate) const IO_OFF_DF_TREE_OUT: usize = IO_OFF_TREE_W0 + 64;
+pub(crate) const IO_PAGE_TOTAL_BYTES: usize = IO_OFF_DF_TREE_OUT + GL_DRAFT_TREE_OUT_BYTES + 64;
 
-pub(crate) struct GlimmerScratch<'a> {
-    pub slab: CuDevicePtr,
+pub(crate) struct GlimmerScratch {
+    pub slab_buf: GpuBuffer,
+    pub slab_base: CuDevicePtr,
     pub slab_bytes: usize,
     pub d_tokens: CuDevicePtr,
     pub d_positions: CuDevicePtr,
@@ -309,46 +371,543 @@ pub(crate) struct GlimmerScratch<'a> {
     pub d_df_tree_out: CuDevicePtr,
     pub d_kv_ptrs: CuDevicePtr,
     pub d_layer_is_swa: CuDevicePtr,
-    pub host_io: PinnedHostMmap<'a>,
-    pub host_logits: PinnedHostMmap<'a>,
+    pub host_io: PinnedHostMmap,
+    pub host_logits: PinnedHostMmap,
 }
 
-impl GlimmerScratch<'_> {
-    pub(crate) fn io_page(&self) -> &GlimmerHostIoPage {
-        unsafe { &*(self.host_io.as_ptr() as *const GlimmerHostIoPage) }
+impl GlimmerScratch {
+    pub(crate) fn tokens_slice(&self) -> &[u32] {
+        let base = IO_OFF_TOKENS / 4;
+        &self.host_io.as_u32_slice()[base..base + GLIMMER_PREFILL_CHUNK]
     }
 
-    pub(crate) fn io_page_mut(&mut self) -> &mut GlimmerHostIoPage {
-        unsafe { &mut *(self.host_io.as_mut_ptr() as *mut GlimmerHostIoPage) }
+    pub(crate) fn tokens_mut(&mut self) -> &mut [u32] {
+        let base = IO_OFF_TOKENS / 4;
+        &mut self.host_io.as_u32_mut()[base..base + GLIMMER_PREFILL_CHUNK]
+    }
+
+    pub(crate) fn positions_mut(&mut self) -> &mut [u32] {
+        let base = IO_OFF_POSITIONS / 4;
+        &mut self.host_io.as_u32_mut()[base..base + GLIMMER_PREFILL_CHUNK]
+    }
+
+    pub(crate) fn skip_mask_mut(&mut self) -> &mut [u8] {
+        &mut self.host_io.as_bytes_mut()[IO_OFF_SKIP_MASK..IO_OFF_SKIP_MASK + GLIMMER_PREFILL_CHUNK]
+    }
+
+    pub(crate) fn banned_mut(&mut self) -> &mut [u32] {
+        let base = IO_OFF_BANNED / 4;
+        &mut self.host_io.as_u32_mut()[base..base + GLIMMER_MAX_BATCH * 16]
+    }
+
+    pub(crate) fn greedy_ids_slice(&self) -> &[u32] {
+        let base = IO_OFF_GREEDY_IDS / 4;
+        &self.host_io.as_u32_slice()[base..base + GLIMMER_MAX_VERIFY_ROWS]
+    }
+
+    pub(crate) fn greedy_pmax_slice(&self) -> &[f32] {
+        let base = IO_OFF_GREEDY_PMAX / 4;
+        &self.host_io.as_f32_slice()[base..base + GLIMMER_MAX_VERIFY_ROWS]
+    }
+
+    pub(crate) fn df_anchors_mut(&mut self) -> &mut [u32] {
+        let base = IO_OFF_DF_ANCHORS / 4;
+        &mut self.host_io.as_u32_mut()[base..base + GLIMMER_MAX_BATCH]
+    }
+
+    pub(crate) fn df_pos0_mut(&mut self) -> &mut [u32] {
+        let base = IO_OFF_DF_POS0 / 4;
+        &mut self.host_io.as_u32_mut()[base..base + GLIMMER_MAX_BATCH]
+    }
+
+    pub(crate) fn df_min_pos_mut(&mut self) -> &mut [u32] {
+        let base = IO_OFF_DF_MIN_POS / 4;
+        &mut self.host_io.as_u32_mut()[base..base + GLIMMER_MAX_BATCH]
+    }
+
+    pub(crate) fn df_draft_ids_slice(&self) -> &[u32] {
+        let base = IO_OFF_DF_DRAFT_IDS / 4;
+        &self.host_io.as_u32_slice()[base..base + GLIMMER_MAX_BATCH * GLIMMER_MAX_VERIFY_ROWS]
+    }
+
+    pub(crate) fn df_draft_confs_slice(&self) -> &[f32] {
+        let base = IO_OFF_DF_DRAFT_CONFS / 4;
+        &self.host_io.as_f32_slice()[base..base + GLIMMER_MAX_BATCH * GLIMMER_MAX_VERIFY_ROWS]
+    }
+
+    pub(crate) fn tree_anc_mut(&mut self) -> &mut [u8] {
+        let len = GLIMMER_MAX_BATCH * GLIMMER_MAX_VERIFY_ROWS * 16;
+        &mut self.host_io.as_bytes_mut()[IO_OFF_TREE_ANC..IO_OFF_TREE_ANC + len]
+    }
+
+    pub(crate) fn tree_w0_mut(&mut self) -> &mut [u32] {
+        let base = IO_OFF_TREE_W0 / 4;
+        &mut self.host_io.as_u32_mut()[base..base + GLIMMER_MAX_BATCH]
+    }
+
+    pub(crate) fn read_df_tree_out(&self) -> GlDraftTreeOutHost {
+        let base = IO_OFF_DF_TREE_OUT / 4;
+        GlDraftTreeOutHost::from_u32_words(
+            &self.host_io.as_u32_slice()[base..base + GL_DRAFT_TREE_OUT_WORDS],
+        )
+    }
+
+    pub(crate) fn copy_tokens_htod(
+        &self,
+        rt: &CudaRuntime,
+        elem_off: usize,
+        count: usize,
+        stream: CuStream,
+    ) -> Result<(), CudaError> {
+        rt.copy_htod_pinned_async(
+            self.d_tokens,
+            &self.host_io,
+            IO_OFF_TOKENS + elem_off * 4,
+            count * 4,
+            stream,
+        )
+    }
+
+    pub(crate) fn copy_positions_htod(
+        &self,
+        rt: &CudaRuntime,
+        elem_off: usize,
+        count: usize,
+        stream: CuStream,
+    ) -> Result<(), CudaError> {
+        rt.copy_htod_pinned_async(
+            self.d_positions,
+            &self.host_io,
+            IO_OFF_POSITIONS + elem_off * 4,
+            count * 4,
+            stream,
+        )
+    }
+
+    pub(crate) fn copy_skip_mask_htod(
+        &self,
+        rt: &CudaRuntime,
+        count: usize,
+        stream: CuStream,
+    ) -> Result<(), CudaError> {
+        rt.copy_htod_pinned_async(
+            self.d_skip_mask,
+            &self.host_io,
+            IO_OFF_SKIP_MASK,
+            count,
+            stream,
+        )
+    }
+
+    pub(crate) fn copy_banned_htod(
+        &self,
+        rt: &CudaRuntime,
+        words: usize,
+        stream: CuStream,
+    ) -> Result<(), CudaError> {
+        rt.copy_htod_pinned_async(
+            self.d_banned,
+            &self.host_io,
+            IO_OFF_BANNED,
+            words * 4,
+            stream,
+        )
+    }
+
+    pub(crate) fn copy_tree_meta_htod(
+        &self,
+        rt: &CudaRuntime,
+        stream: CuStream,
+    ) -> Result<(), CudaError> {
+        rt.copy_htod_pinned_async(
+            self.d_tree_anc,
+            &self.host_io,
+            IO_OFF_TREE_ANC,
+            GLIMMER_MAX_BATCH * GLIMMER_MAX_VERIFY_ROWS * 16,
+            stream,
+        )?;
+        rt.copy_htod_pinned_async(
+            self.d_tree_w0,
+            &self.host_io,
+            IO_OFF_TREE_W0,
+            GLIMMER_MAX_BATCH * 4,
+            stream,
+        )
+    }
+
+    pub(crate) fn copy_greedy_dtoh(
+        &mut self,
+        rt: &CudaRuntime,
+        rows: usize,
+        stream: CuStream,
+    ) -> Result<(), CudaError> {
+        rt.copy_dtoh_pinned_async(
+            &mut self.host_io,
+            IO_OFF_GREEDY_IDS,
+            self.d_greedy_ids,
+            rows * 4,
+            stream,
+        )?;
+        rt.copy_dtoh_pinned_async(
+            &mut self.host_io,
+            IO_OFF_GREEDY_PMAX,
+            self.d_greedy_pmax,
+            rows * 4,
+            stream,
+        )
+    }
+
+    pub(crate) fn copy_df_inputs_htod(
+        &self,
+        rt: &CudaRuntime,
+        stream: CuStream,
+    ) -> Result<(), CudaError> {
+        rt.copy_htod_pinned_async(
+            self.df_anchors_dev,
+            &self.host_io,
+            IO_OFF_DF_ANCHORS,
+            4,
+            stream,
+        )?;
+        rt.copy_htod_pinned_async(self.df_pos0_dev, &self.host_io, IO_OFF_DF_POS0, 4, stream)?;
+        rt.copy_htod_pinned_async(
+            self.df_min_pos_dev,
+            &self.host_io,
+            IO_OFF_DF_MIN_POS,
+            4,
+            stream,
+        )
+    }
+
+    pub(crate) fn copy_df_outputs_dtoh(
+        &mut self,
+        rt: &CudaRuntime,
+        eff_depth: usize,
+        stream: CuStream,
+    ) -> Result<(), CudaError> {
+        rt.copy_dtoh_pinned_async(
+            &mut self.host_io,
+            IO_OFF_DF_DRAFT_IDS,
+            self.df_out_ids,
+            eff_depth * 4,
+            stream,
+        )?;
+        rt.copy_dtoh_pinned_async(
+            &mut self.host_io,
+            IO_OFF_DF_DRAFT_CONFS,
+            self.df_out_confs,
+            eff_depth * 4,
+            stream,
+        )?;
+        rt.copy_dtoh_pinned_async(
+            &mut self.host_io,
+            IO_OFF_DF_TREE_OUT,
+            self.d_df_tree_out,
+            GL_DRAFT_TREE_OUT_BYTES,
+            stream,
+        )
+    }
+
+    fn rebase_device_ptrs(&mut self, new_base: CuDevicePtr) {
+        let old = self.slab_base;
+        if old == new_base {
+            return;
+        }
+        let reb = |p: &mut CuDevicePtr| {
+            *p = (*p - old) + new_base;
+        };
+        reb(&mut self.d_tokens);
+        reb(&mut self.d_positions);
+        reb(&mut self.d_skip_mask);
+        reb(&mut self.d_banned);
+        reb(&mut self.d_x);
+        reb(&mut self.d_act);
+        reb(&mut self.d_qgkv);
+        reb(&mut self.d_q);
+        reb(&mut self.d_k);
+        reb(&mut self.d_v);
+        reb(&mut self.d_attn_out);
+        reb(&mut self.d_tmp);
+        reb(&mut self.d_ffn_gate);
+        reb(&mut self.d_ffn_up);
+        reb(&mut self.d_ffn_act);
+        reb(&mut self.d_mlp);
+        reb(&mut self.d_dacc);
+        reb(&mut self.d_dtmp);
+        reb(&mut self.d_hraw);
+        reb(&mut self.d_logits);
+        reb(&mut self.d_gemm_scratch);
+        reb(&mut self.d_attn_scratch);
+        reb(&mut self.d_acc_o);
+        reb(&mut self.d_acc_ml);
+        reb(&mut self.d_greedy_part_max);
+        reb(&mut self.d_greedy_part_sum);
+        reb(&mut self.d_greedy_part_id);
+        reb(&mut self.d_greedy_ids);
+        reb(&mut self.d_greedy_pmax);
+        reb(&mut self.stage_k[0]);
+        reb(&mut self.stage_k[1]);
+        reb(&mut self.stage_v[0]);
+        reb(&mut self.stage_v[1]);
+        reb(&mut self.df_anchors_dev);
+        reb(&mut self.df_pos0_dev);
+        reb(&mut self.df_min_pos_dev);
+        reb(&mut self.df_positions_dev);
+        reb(&mut self.df_x);
+        reb(&mut self.df_xn);
+        reb(&mut self.df_xn_bf16);
+        reb(&mut self.df_dyn);
+        reb(&mut self.df_bh);
+        reb(&mut self.df_bq);
+        reb(&mut self.df_bk);
+        reb(&mut self.df_bv);
+        reb(&mut self.df_bq_prep);
+        reb(&mut self.df_battn);
+        reb(&mut self.df_tmp);
+        reb(&mut self.df_ffn_act);
+        reb(&mut self.df_draft_norm_bf16);
+        reb(&mut self.df_sel_h);
+        reb(&mut self.df_top_part_max);
+        reb(&mut self.df_top_part_sum);
+        reb(&mut self.df_top_part_ids);
+        reb(&mut self.df_top_part_vals);
+        reb(&mut self.df_top_ids);
+        reb(&mut self.df_top_lps);
+        reb(&mut self.df_out_ids);
+        reb(&mut self.df_out_confs);
+        reb(&mut self.d_tree_anc);
+        reb(&mut self.d_tree_w0);
+        reb(&mut self.d_df_tree_pairs);
+        reb(&mut self.d_df_tree_out);
+        reb(&mut self.d_kv_ptrs);
+        reb(&mut self.d_layer_is_swa);
+        self.slab_base = new_base;
+    }
+
+    pub(crate) fn release_device(&mut self, rt: &Arc<CudaRuntime>) {
+        self.slab_buf = GpuBuffer::empty(rt);
+    }
+
+    pub(crate) fn realloc_device(&mut self, rt: &Arc<CudaRuntime>) -> Result<(), ModelError> {
+        if !self.slab_buf.is_empty() {
+            return Ok(());
+        }
+        let fresh = GpuBuffer::alloc(rt, self.slab_bytes)?;
+        let new_base = fresh.dev_ptr();
+        self.slab_buf = fresh;
+        self.rebase_device_ptrs(new_base);
+        Ok(())
     }
 }
 
-pub struct MuseGlimmerModel<'a> {
-    pub(crate) rt: &'a CudaRuntime,
-    pub(crate) kernels: &'a KernelLibrary<'a>,
-    pub(crate) gemm: &'a NvrtcGemmBackend<'a>,
-    pub(crate) gl_kernels: GlimmerKernels<'a>,
+#[derive(Clone)]
+pub(crate) struct KvRingLayout {
+    pub rings_end_off: usize,
+    pub swa_k_offs: [Vec<usize>; GLIMMER_MAX_BATCH],
+    pub swa_v_offs: [Vec<usize>; GLIMMER_MAX_BATCH],
+    pub df_k_offs: [Vec<usize>; GLIMMER_MAX_BATCH],
+    pub df_v_offs: [Vec<usize>; GLIMMER_MAX_BATCH],
+    pub global_count: usize,
+}
+
+pub(crate) fn near_cells_for_mapped_bytes(
+    mapped_bytes: usize,
+    rings_end_off: usize,
+    num_global_planes: usize,
+    global_cell_bytes: usize,
+    configured_max_cells: usize,
+) -> usize {
+    if num_global_planes == 0 || global_cell_bytes == 0 {
+        return configured_max_cells;
+    }
+    let avail = mapped_bytes.saturating_sub(rings_end_off);
+    let per_plane = avail / num_global_planes;
+    let usable = per_plane.saturating_sub(TENSOR_ALIGN);
+    let raw_cells = usable / global_cell_bytes;
+    if raw_cells >= configured_max_cells {
+        configured_max_cells
+    } else {
+        (raw_cells & !15).max(raw_cells.min(16))
+    }
+}
+
+pub(crate) fn kv_bytes_for_near_cells(
+    rings_end_off: usize,
+    num_global_planes: usize,
+    global_cell_bytes: usize,
+    cells_per_plane: usize,
+) -> usize {
+    let plane_stride = align_up(
+        (cells_per_plane * global_cell_bytes).max(TENSOR_ALIGN),
+        TENSOR_ALIGN,
+    );
+    align_up(
+        (rings_end_off + num_global_planes * plane_stride).max(TENSOR_ALIGN),
+        TENSOR_ALIGN,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_glimmer_topology(
+    cfg: &MuseGlimmerConfig,
+    global_kv_format: HybridKvFormat,
+    max_ctx_cells: usize,
+    park_page_tokens: usize,
+    swa_ring_cells: u32,
+    swa_cell_bytes: usize,
+    df_ring_cap: u32,
+    df_cell_bytes: usize,
+) -> ModelTopology {
+    let mut global_layers = Vec::new();
+    let mut swa_layers = Vec::new();
+    for l in 0..cfg.block_count {
+        if cfg.is_swa_layer(l) {
+            swa_layers.push(l);
+        } else {
+            global_layers.push(l);
+        }
+    }
+    let mut kv_slots = Vec::new();
+    if !global_layers.is_empty() {
+        let (k_dt, bits) = match global_kv_format {
+            HybridKvFormat::Fp16 => (DType::F16, 16u8),
+            HybridKvFormat::NvFp4 | HybridKvFormat::Int8 => (DType::NvFp4, 4u8),
+        };
+        kv_slots.push(KvSlotSchema {
+            name: "glimmer_global_kv".to_string(),
+            layer_indices: global_layers,
+            kind: KvSlotKind::SeparateKv {
+                k_dtype: k_dt,
+                v_dtype: k_dt,
+                kv_heads: cfg.num_kv_heads.max(1),
+                head_dim: cfg.head_dim.max(1),
+                k_bits: bits,
+                v_bits: bits,
+            },
+            page_tokens: park_page_tokens.max(1),
+            sliding_window: None,
+        });
+    }
+    if !swa_layers.is_empty() {
+        kv_slots.push(KvSlotSchema {
+            name: "glimmer_swa_kv".to_string(),
+            layer_indices: swa_layers.clone(),
+            kind: KvSlotKind::SeparateKv {
+                k_dtype: DType::F16,
+                v_dtype: DType::F16,
+                kv_heads: cfg.num_kv_heads.max(1),
+                head_dim: cfg.head_dim.max(1),
+                k_bits: 16,
+                v_bits: 16,
+            },
+            page_tokens: park_page_tokens.max(1),
+            sliding_window: Some(cfg.sliding_window),
+        });
+    }
+    if let Some(ref dfc) = cfg.dflash
+        && dfc.block_count > 0
+    {
+        kv_slots.push(KvSlotSchema {
+            name: "glimmer_dflash2_kv".to_string(),
+            layer_indices: (0..dfc.block_count).collect(),
+            kind: KvSlotKind::DrafterKv {
+                depth: dfc.block_count.max(1),
+                kv_heads: dfc.head_count_kv.max(1),
+                head_dim: dfc.head_dim.max(1),
+                dtype: DType::F16,
+            },
+            page_tokens: park_page_tokens.max(1),
+            sliding_window: Some(dfc.sliding_window),
+        });
+    }
+
+    let swa_region_bytes = swa_layers.len() * 2 * (swa_ring_cells as usize) * swa_cell_bytes;
+    let df_region_bytes = cfg
+        .dflash
+        .as_ref()
+        .map(|d| d.block_count * 2 * (df_ring_cap as usize) * df_cell_bytes)
+        .unwrap_or(0);
+    let running_state = RunningStateSchema {
+        regions: vec![
+            RunningStateRegion {
+                name: "swa_ring".to_string(),
+                byte_len: swa_region_bytes,
+                align: 256,
+            },
+            RunningStateRegion {
+                name: "dflash_ring".to_string(),
+                byte_len: df_region_bytes,
+                align: 256,
+            },
+        ],
+    };
+
+    ModelTopology {
+        model_id: cfg.model_id.clone(),
+        num_weight_layers: cfg.block_count,
+        num_exec_slots: cfg.block_count,
+        residual_streams: 1,
+        max_batch_slots: GLIMMER_MAX_BATCH,
+        max_context_len: max_ctx_cells,
+        vocab_size: cfg.vocab_size,
+        pos_encoding: PosEncodingKind::Linear1D,
+        kv_slots,
+        running_state,
+        side_tables: Vec::new(),
+        expert_layout: None,
+    }
+}
+
+fn encode_abl4_header_bytes(hdr: Abl4VramHeader) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&hdr.hidden_size.to_le_bytes());
+    out[4..8].copy_from_slice(&hdr.num_layers.to_le_bytes());
+    out[8..12].copy_from_slice(&hdr.max_rank.to_le_bytes());
+    out[12..16].copy_from_slice(&hdr.scale.to_le_bytes());
+    out
+}
+
+pub struct MuseGlimmerModel {
+    pub(crate) rt: Arc<CudaRuntime>,
+    pub(crate) kernels: Arc<KernelLibrary>,
+    pub(crate) gemm: Arc<NvrtcGemmBackend>,
+    pub(crate) gl_kernels: GlimmerKernels,
     pub(crate) basalt: BasaltFile,
     pub(crate) model_path: PathBuf,
     pub(crate) cfg: MuseGlimmerConfig,
     pub(crate) model_cfg: ModelConfig,
+    pub(crate) topology: ModelTopology,
+    pub(crate) park_page_tokens: usize,
     pub(crate) nvrtc_cache_dir: Option<PathBuf>,
-    pub(crate) embed_pinned: PinnedHostMmap<'a>,
+    pub(crate) shared_uring: Option<Arc<SharedUringDiskFallback>>,
+    pub(crate) embed_pinned: PinnedHostMmap,
     pub(crate) embed_dev_ptr: CuDevicePtr,
     pub(crate) embed_scale: f32,
-    pub(crate) dense_slab: CuDevicePtr,
+    pub(crate) dense_planner: DensePlanner,
+    pub(crate) dense_buf: GpuBuffer,
+    pub(crate) dense_base_ptr: CuDevicePtr,
     pub(crate) dense_slab_bytes: usize,
-    pub(crate) norms_slab: CuDevicePtr,
+    pub(crate) norms_host_shadow: Vec<u8>,
+    pub(crate) norms_buf: GpuBuffer,
+    pub(crate) norms_base_ptr: CuDevicePtr,
+    pub(crate) norms_slab_bytes: usize,
     pub(crate) output_norm: CuDevicePtr,
     pub(crate) output: NvFp4WeightGpu,
     pub(crate) layers: Vec<GlimmerLayerWeights>,
     pub(crate) dflash: Option<GlimmerDFlashWeights>,
-    pub(crate) abl4_slot: CuDevicePtr,
+    pub(crate) abl4_buf: GpuBuffer,
+    pub(crate) abl4_host_shadow: Vec<u8>,
     pub(crate) abl4_active: bool,
     pub(crate) abl4_scale: f32,
     pub(crate) adapter_identity: AdapterIdentityHash,
-    pub(crate) kv_slab: CuDevicePtr,
-    pub(crate) kv_slab_bytes: usize,
+    pub(crate) vram_broker: Arc<VramBroker>,
+    pub(crate) owns_private_vram_broker: bool,
+    pub(crate) kv_owner_id: ArenaOwnerId,
+    pub(crate) kv_arena: BrokeredVmmArena,
+    pub(crate) kv_ring_layout: KvRingLayout,
+    pub(crate) min_kv_slabs: usize,
+    pub(crate) initial_kv_slabs: usize,
+    pub(crate) configured_near_kv_cells: usize,
     pub(crate) swa_ring_cells: u32,
     pub(crate) swa_cell_bytes: usize,
     pub(crate) global_kv_format: HybridKvFormat,
@@ -358,160 +917,45 @@ pub struct MuseGlimmerModel<'a> {
     pub(crate) max_ctx_cells: usize,
     pub(crate) df_ring_cap: u32,
     pub(crate) df_cell_bytes: usize,
-    pub(crate) seqs: [GlimmerSeqState<'a>; GLIMMER_MAX_BATCH],
-    pub(crate) scratch: GlimmerScratch<'a>,
-    pub(crate) decode_graphs: HashMap<TargetDecodeGraphKey, CapturedGraph<'a>>,
-    pub(crate) seen_decode_keys: std::collections::HashSet<TargetDecodeGraphKey>,
-    pub(crate) dflash_graphs: HashMap<DFlashDraftGraphKey, CapturedGraph<'a>>,
+    pub(crate) seqs: [GlimmerSeqState; GLIMMER_MAX_BATCH],
+    pub(crate) scratch: GlimmerScratch,
+    pub(crate) decode_graphs: HashMap<TargetDecodeGraphKey, CapturedGraph>,
+    pub(crate) seen_decode_keys: HashSet<TargetDecodeGraphKey>,
+    pub(crate) dflash_graphs: HashMap<DFlashDraftGraphKey, CapturedGraph>,
     pub(crate) vision_cache: VisionMediaCache,
-    pub(crate) vision_state: Option<crate::muse_glimmer::vision::MuseGlimmerVisionState<'a>>,
+    pub(crate) vision_embed_cache: VisionEmbeddingCache,
+    pub(crate) vision_state: Option<crate::muse_glimmer::vision::MuseGlimmerVisionState>,
+    pub(crate) dense_warm_bundle: Arc<WarmRamBundle>,
+    pub(crate) adapter_warm_bundle: Arc<WarmRamBundle>,
+    pub(crate) demoted: bool,
+    pub(crate) host_memory_broker: Option<Arc<HostMemoryBroker>>,
+    pub(crate) host_warm_client_ids: Vec<BrokerClientId>,
+    pub(crate) accounted_pinned_bytes: usize,
     pub(crate) profile: MuseGlimmerPhaseProfile,
 }
 
-struct VramAllocGuard<'a>(&'a CudaRuntime, CuDevicePtr);
-
-impl<'a> VramAllocGuard<'a> {
-    fn new(rt: &'a CudaRuntime, bytes: usize) -> Result<Self, ModelError> {
-        Ok(Self(rt, rt.alloc_bytes(bytes)?))
-    }
-
-    fn ptr(&self) -> CuDevicePtr {
-        self.1
-    }
-
-    fn disarm(mut self) -> CuDevicePtr {
-        let p = self.1;
-        self.1 = 0;
-        p
-    }
-}
-
-impl Drop for VramAllocGuard<'_> {
-    fn drop(&mut self) {
-        if self.1 != 0 {
-            let _ = self.0.blocking_sync_compute();
-            let _ = self.0.blocking_sync_copy();
-            let _ = self.0.free_bytes(self.1);
-        }
-    }
-}
-
-unsafe impl Send for MuseGlimmerModel<'_> {}
-unsafe impl Sync for MuseGlimmerModel<'_> {}
-
-fn read_direct_into_slice(
-    ring: &mut DirectUringReader,
-    df: &DirectFile,
-    file_offset: u64,
-    dst: &mut [u8],
-) -> Result<(), ModelError> {
-    if dst.is_empty() {
-        return Ok(());
-    }
-    let a = DIRECT_IO_ALIGN;
-    let chunk_cap = 32 << 20;
-    let mut stage = HostMmapBuffer::alloc(chunk_cap + 2 * a, 0)?;
-    let flen = df
-        .file_len()
-        .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
-    let mut done = 0usize;
-    while done < dst.len() {
-        let cur_off = file_offset + done as u64;
-        let aligned_off = (cur_off / (a as u64)) * (a as u64);
-        let head_pad = (cur_off - aligned_off) as usize;
-        let rem = dst.len() - done;
-        let take = rem.min(chunk_cap);
-        let raw_need = ((cur_off + take as u64).min(flen) - aligned_off) as usize;
-        let got = unsafe {
-            ring.read_fd_direct_into_raw(df, aligned_off, stage.as_mut_ptr(), stage.len(), raw_need)
-        }
-        .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
-        if head_pad + take > got {
-            return Err(ModelError::InvalidConfig(
-                "short direct read loading tensor".to_string(),
-            ));
-        }
-        dst[done..done + take].copy_from_slice(&stage.as_slice()[head_pad..head_pad + take]);
-        done += take;
-    }
-    Ok(())
-}
-
-fn read_small_tensor_direct(
-    ring: &mut DirectUringReader,
-    basalt: &BasaltFile,
-    part_files: &mut HashMap<u8, DirectFile>,
-    name: &str,
-) -> Result<Vec<u8>, ModelError> {
-    let loc = basalt.tensor_disk_location(name)?;
-    if let std::collections::hash_map::Entry::Vacant(e) = part_files.entry(loc.part) {
-        let df = DirectFile::open_readonly(&loc.part_path)
-            .map_err(|err| ModelError::InvalidConfig(err.to_string()))?;
-        e.insert(df);
-    }
-    let df = part_files.get(&loc.part).unwrap();
-    let mut out = vec![0u8; loc.byte_len as usize];
-    read_direct_into_slice(ring, df, loc.file_offset, &mut out)?;
-    Ok(out)
-}
-
-fn read_f32_scalar_direct(
-    ring: &mut DirectUringReader,
-    basalt: &BasaltFile,
-    part_files: &mut HashMap<u8, DirectFile>,
-    name: &str,
-) -> Result<f32, ModelError> {
-    let raw = read_small_tensor_direct(ring, basalt, part_files, name)?;
-    if raw.len() != 4 {
-        return Err(ModelError::ShapeMismatch(format!(
-            "{name} expected 4B F32 scalar, got {}",
-            raw.len()
-        )));
-    }
-    let v = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-    if !v.is_finite() {
-        return Err(ModelError::InvalidConfig(format!(
-            "{name} scalar is non-finite"
-        )));
-    }
-    Ok(v)
-}
-
-fn read_bf16_vec_as_f32_direct(
-    ring: &mut DirectUringReader,
-    basalt: &BasaltFile,
-    part_files: &mut HashMap<u8, DirectFile>,
-    name: &str,
-    expected_elems: usize,
-    centered: bool,
-) -> Result<Vec<f32>, ModelError> {
-    let raw = read_small_tensor_direct(ring, basalt, part_files, name)?;
-    if raw.len() != expected_elems * 2 {
-        return Err(ModelError::ShapeMismatch(format!(
-            "{name} expected {}B BF16, got {}B",
-            expected_elems * 2,
-            raw.len()
-        )));
-    }
-    Ok(raw
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| {
-            let v = bf16_to_f32(u16::from_le_bytes(c));
-            if centered { 1.0 + v } else { v }
-        })
-        .collect())
-}
-
-impl<'a> MuseGlimmerModel<'a> {
-    pub fn open(
-        rt: &'a CudaRuntime,
-        kernels: &'a KernelLibrary<'a>,
-        gemm: &'a NvrtcGemmBackend<'a>,
-        path: &Path,
+impl MuseGlimmerModel {
+    pub fn load_basalt(
+        rt: impl CudaRuntimeRef,
+        kernels: impl KernelLibraryRef,
+        gemm: impl NvrtcGemmRef,
+        path: impl AsRef<Path>,
         opts: MuseGlimmerLoadOptions,
     ) -> Result<Self, ModelError> {
+        Self::open(rt, kernels, gemm, path.as_ref(), opts)
+    }
+
+    pub fn open(
+        rt: impl CudaRuntimeRef,
+        kernels: impl KernelLibraryRef,
+        gemm: impl NvrtcGemmRef,
+        path: impl AsRef<Path>,
+        opts: MuseGlimmerLoadOptions,
+    ) -> Result<Self, ModelError> {
+        let rt = rt.into_runtime_arc();
+        let kernels = kernels.into_kernels_arc();
+        let gemm = gemm.into_gemm_arc();
+        let path = path.as_ref();
         let t0 = Instant::now();
         rt.bind_current_thread()?;
         let basalt = BasaltFile::open(path)?;
@@ -532,11 +976,13 @@ impl<'a> MuseGlimmerModel<'a> {
             HybridKvFormat::NvFp4 | HybridKvFormat::Int8 => DType::NvFp4,
         };
         let model_cfg = ModelConfig::from_muse_glimmer(cfg.model_id.clone(), &cfg, eff_kv_dtype);
-        let gl_kernels = GlimmerKernels::load(rt, opts.nvrtc_cache_dir.as_deref())?;
+        let gl_kernels = GlimmerKernels::load(&rt, opts.nvrtc_cache_dir.as_deref())?;
 
-        let mut ring = DirectUringReader::new(16, 64 << 10)
-            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
-        let mut part_files: HashMap<u8, DirectFile> = HashMap::new();
+        let mut reader = match opts.shared_uring {
+            Some(ref shared) => DirectWeightReader::from_shared_fallback(Arc::clone(shared)),
+            None => DirectWeightReader::default_ring()?,
+        };
+
         let emb_loc = basalt.tensor_disk_location("token_embd.weight")?;
         let emb_expected = nvfp4_planes_bytes(cfg.vocab_rows as u32, cfg.hidden_size as u32);
         if (emb_loc.byte_len as usize) != emb_expected {
@@ -545,29 +991,22 @@ impl<'a> MuseGlimmerModel<'a> {
                 emb_loc.byte_len
             )));
         }
-        if let std::collections::hash_map::Entry::Vacant(e) = part_files.entry(emb_loc.part) {
-            let df = DirectFile::open_readonly(&emb_loc.part_path)
-                .map_err(|err| ModelError::InvalidConfig(err.to_string()))?;
-            e.insert(df);
-        }
-        let mut emb_host = HostMmapBuffer::alloc(align_up(emb_expected, DIRECT_IO_ALIGN), 0)?;
-        read_direct_into_slice(
-            &mut ring,
-            part_files.get(&emb_loc.part).unwrap(),
+        let embed_pinned = reader.alloc_and_read_pinned_mmap(
+            &rt,
+            &emb_loc.part_path,
             emb_loc.file_offset,
-            &mut emb_host.as_mut_slice()[..emb_expected],
+            emb_expected,
+            0,
+            true,
         )?;
-        let embed_scale =
-            read_f32_scalar_direct(&mut ring, &basalt, &mut part_files, "token_embd.scale")?;
-        let embed_pinned = PinnedHostMmap::register_existing_mapped(rt, emb_host)?;
+        let embed_scale = reader.read_basalt_f32_scalar(&basalt, "token_embd.scale")?;
         let embed_dev_ptr = embed_pinned.dev_ptr().ok_or_else(|| {
             ModelError::InvalidConfig("token_embd mapped device pointer missing".to_string())
         })?;
 
         let mut planner = DensePlanner::new();
         let (out_off, out_meta) = planner.plan_matrix(&basalt, "output.weight")?;
-        let out_scale =
-            read_f32_scalar_direct(&mut ring, &basalt, &mut part_files, "output.scale")?;
+        let out_scale = reader.read_basalt_f32_scalar(&basalt, "output.scale")?;
 
         struct PlannedLayer {
             qgkv_off: usize,
@@ -585,40 +1024,20 @@ impl<'a> MuseGlimmerModel<'a> {
         for l in 0..cfg.block_count {
             let pfx = format!("blk.{l}");
             let (qgkv_off, _) = planner.plan_matrix(&basalt, &format!("{pfx}.attn_qgkv.weight"))?;
-            let qgkv_scale = read_f32_scalar_direct(
-                &mut ring,
-                &basalt,
-                &mut part_files,
-                &format!("{pfx}.attn_qgkv.scale"),
-            )?;
+            let qgkv_scale =
+                reader.read_basalt_f32_scalar(&basalt, &format!("{pfx}.attn_qgkv.scale"))?;
             let (o_off, _) = planner.plan_matrix(&basalt, &format!("{pfx}.attn_output.weight"))?;
-            let o_scale = read_f32_scalar_direct(
-                &mut ring,
-                &basalt,
-                &mut part_files,
-                &format!("{pfx}.attn_output.scale"),
-            )?;
+            let o_scale =
+                reader.read_basalt_f32_scalar(&basalt, &format!("{pfx}.attn_output.scale"))?;
             let (gate_off, _) = planner.plan_matrix(&basalt, &format!("{pfx}.ffn_gate.weight"))?;
-            let gate_scale = read_f32_scalar_direct(
-                &mut ring,
-                &basalt,
-                &mut part_files,
-                &format!("{pfx}.ffn_gate.scale"),
-            )?;
+            let gate_scale =
+                reader.read_basalt_f32_scalar(&basalt, &format!("{pfx}.ffn_gate.scale"))?;
             let (up_off, _) = planner.plan_matrix(&basalt, &format!("{pfx}.ffn_up.weight"))?;
-            let up_scale = read_f32_scalar_direct(
-                &mut ring,
-                &basalt,
-                &mut part_files,
-                &format!("{pfx}.ffn_up.scale"),
-            )?;
+            let up_scale =
+                reader.read_basalt_f32_scalar(&basalt, &format!("{pfx}.ffn_up.scale"))?;
             let (down_off, _) = planner.plan_matrix(&basalt, &format!("{pfx}.ffn_down.weight"))?;
-            let down_scale = read_f32_scalar_direct(
-                &mut ring,
-                &basalt,
-                &mut part_files,
-                &format!("{pfx}.ffn_down.scale"),
-            )?;
+            let down_scale =
+                reader.read_basalt_f32_scalar(&basalt, &format!("{pfx}.ffn_down.scale"))?;
             planned_layers.push(PlannedLayer {
                 qgkv_off,
                 qgkv_scale,
@@ -663,12 +1082,7 @@ impl<'a> MuseGlimmerModel<'a> {
             let mut fc = Vec::with_capacity(dfc.target_layer_ids.len());
             for j in 0..dfc.target_layer_ids.len() {
                 let (off, _) = planner.plan_matrix(&basalt, &format!("dflash.fc.{j}.weight"))?;
-                let sc = read_f32_scalar_direct(
-                    &mut ring,
-                    &basalt,
-                    &mut part_files,
-                    &format!("dflash.fc.{j}.scale"),
-                )?;
+                let sc = reader.read_basalt_f32_scalar(&basalt, &format!("dflash.fc.{j}.scale"))?;
                 fc.push((off, sc));
             }
             let (sel_h_off, _) = planner.plan_matrix(&basalt, "dflash.selector.hidden.weight")?;
@@ -678,57 +1092,29 @@ impl<'a> MuseGlimmerModel<'a> {
             for dl in 0..dfc.block_count {
                 let pfx = format!("dflash.blk.{dl}");
                 let (q_off, _) = planner.plan_matrix(&basalt, &format!("{pfx}.attn_q.weight"))?;
-                let q_scale = read_f32_scalar_direct(
-                    &mut ring,
-                    &basalt,
-                    &mut part_files,
-                    &format!("{pfx}.attn_q.scale"),
-                )?;
+                let q_scale =
+                    reader.read_basalt_f32_scalar(&basalt, &format!("{pfx}.attn_q.scale"))?;
                 let (k_off, _) = planner.plan_matrix(&basalt, &format!("{pfx}.attn_k.weight"))?;
-                let k_scale = read_f32_scalar_direct(
-                    &mut ring,
-                    &basalt,
-                    &mut part_files,
-                    &format!("{pfx}.attn_k.scale"),
-                )?;
+                let k_scale =
+                    reader.read_basalt_f32_scalar(&basalt, &format!("{pfx}.attn_k.scale"))?;
                 let (v_off, _) = planner.plan_matrix(&basalt, &format!("{pfx}.attn_v.weight"))?;
-                let v_scale = read_f32_scalar_direct(
-                    &mut ring,
-                    &basalt,
-                    &mut part_files,
-                    &format!("{pfx}.attn_v.scale"),
-                )?;
+                let v_scale =
+                    reader.read_basalt_f32_scalar(&basalt, &format!("{pfx}.attn_v.scale"))?;
                 let (o_off, _) =
                     planner.plan_matrix(&basalt, &format!("{pfx}.attn_output.weight"))?;
-                let o_scale = read_f32_scalar_direct(
-                    &mut ring,
-                    &basalt,
-                    &mut part_files,
-                    &format!("{pfx}.attn_output.scale"),
-                )?;
+                let o_scale =
+                    reader.read_basalt_f32_scalar(&basalt, &format!("{pfx}.attn_output.scale"))?;
                 let (gate_off, _) =
                     planner.plan_matrix(&basalt, &format!("{pfx}.ffn_gate.weight"))?;
-                let gate_scale = read_f32_scalar_direct(
-                    &mut ring,
-                    &basalt,
-                    &mut part_files,
-                    &format!("{pfx}.ffn_gate.scale"),
-                )?;
+                let gate_scale =
+                    reader.read_basalt_f32_scalar(&basalt, &format!("{pfx}.ffn_gate.scale"))?;
                 let (up_off, _) = planner.plan_matrix(&basalt, &format!("{pfx}.ffn_up.weight"))?;
-                let up_scale = read_f32_scalar_direct(
-                    &mut ring,
-                    &basalt,
-                    &mut part_files,
-                    &format!("{pfx}.ffn_up.scale"),
-                )?;
+                let up_scale =
+                    reader.read_basalt_f32_scalar(&basalt, &format!("{pfx}.ffn_up.scale"))?;
                 let (down_off, _) =
                     planner.plan_matrix(&basalt, &format!("{pfx}.ffn_down.weight"))?;
-                let down_scale = read_f32_scalar_direct(
-                    &mut ring,
-                    &basalt,
-                    &mut part_files,
-                    &format!("{pfx}.ffn_down.scale"),
-                )?;
+                let down_scale =
+                    reader.read_basalt_f32_scalar(&basalt, &format!("{pfx}.ffn_down.scale"))?;
                 let (conv_a_off, _) =
                     planner.plan_matrix(&basalt, &format!("{pfx}.attn_conv.weight"))?;
                 let (conv_f_off, _) =
@@ -764,10 +1150,10 @@ impl<'a> MuseGlimmerModel<'a> {
         };
 
         let dense_slab_bytes = align_up(planner.cursor.max(TENSOR_ALIGN), TENSOR_ALIGN);
-        let dense_slab_guard = VramAllocGuard::new(rt, dense_slab_bytes)?;
-        let dense_slab = dense_slab_guard.ptr();
+        let dense_buf = GpuBuffer::alloc_zeroed(&rt, dense_slab_bytes, rt.copy_stream)?;
+        let dense_base_ptr = dense_buf.dev_ptr();
         let uploaded_dense_bytes =
-            upload_dense_slab_from_basalt(rt, &basalt, &planner, dense_slab)?;
+            upload_dense_slab_from_basalt(&rt, &basalt, &planner, dense_base_ptr)?;
 
         let mut norms_host: Vec<u8> = Vec::new();
         let mut push_f32_vec = |vals: &[f32]| -> usize {
@@ -780,47 +1166,24 @@ impl<'a> MuseGlimmerModel<'a> {
         };
 
         let e = cfg.hidden_size;
-        let out_norm_vec = read_bf16_vec_as_f32_direct(
-            &mut ring,
-            &basalt,
-            &mut part_files,
-            "output_norm.weight",
-            e,
-            false,
-        )?;
+        let out_norm_vec = reader.read_basalt_vec_f32(&basalt, "output_norm.weight", e, false)?;
         let out_norm_off = push_f32_vec(&out_norm_vec);
 
         let mut layer_norm_offs = Vec::with_capacity(cfg.block_count);
         for l in 0..cfg.block_count {
             let pfx = format!("blk.{l}");
-            let an = read_bf16_vec_as_f32_direct(
-                &mut ring,
+            let an =
+                reader.read_basalt_vec_f32(&basalt, &format!("{pfx}.attn_norm.weight"), e, true)?;
+            let pan = reader.read_basalt_vec_f32(
                 &basalt,
-                &mut part_files,
-                &format!("{pfx}.attn_norm.weight"),
-                e,
-                true,
-            )?;
-            let pan = read_bf16_vec_as_f32_direct(
-                &mut ring,
-                &basalt,
-                &mut part_files,
                 &format!("{pfx}.post_attention_norm.weight"),
                 e,
                 true,
             )?;
-            let fnw = read_bf16_vec_as_f32_direct(
-                &mut ring,
+            let fnw =
+                reader.read_basalt_vec_f32(&basalt, &format!("{pfx}.ffn_norm.weight"), e, true)?;
+            let pfw = reader.read_basalt_vec_f32(
                 &basalt,
-                &mut part_files,
-                &format!("{pfx}.ffn_norm.weight"),
-                e,
-                true,
-            )?;
-            let pfw = read_bf16_vec_as_f32_direct(
-                &mut ring,
-                &basalt,
-                &mut part_files,
                 &format!("{pfx}.post_ffw_norm.weight"),
                 e,
                 true,
@@ -834,25 +1197,11 @@ impl<'a> MuseGlimmerModel<'a> {
         }
 
         let df_norm_offs = if let Some(ref dfc) = cfg.dflash {
-            let hn = read_bf16_vec_as_f32_direct(
-                &mut ring,
-                &basalt,
-                &mut part_files,
-                "dflash.hidden_norm.weight",
-                e,
-                false,
-            )?;
-            let dn = read_bf16_vec_as_f32_direct(
-                &mut ring,
-                &basalt,
-                &mut part_files,
-                "dflash.norm.weight",
-                e,
-                false,
-            )?;
+            let hn = reader.read_basalt_vec_f32(&basalt, "dflash.hidden_norm.weight", e, false)?;
+            let dn = reader.read_basalt_vec_f32(&basalt, "dflash.norm.weight", e, false)?;
             let mut mask_vec = vec![0.0f32; e];
             nvfp4_dequant_row_f32(
-                &embed_pinned.as_slice()[..emb_expected],
+                &embed_pinned.as_bytes()[..emb_expected],
                 cfg.vocab_rows,
                 e,
                 (dfc.mask_token_id as usize).min(cfg.vocab_rows.saturating_sub(1)),
@@ -865,50 +1214,38 @@ impl<'a> MuseGlimmerModel<'a> {
             let mut dl_offs = Vec::with_capacity(dfc.block_count);
             for dl in 0..dfc.block_count {
                 let pfx = format!("dflash.blk.{dl}");
-                let an = read_bf16_vec_as_f32_direct(
-                    &mut ring,
+                let an = reader.read_basalt_vec_f32(
                     &basalt,
-                    &mut part_files,
                     &format!("{pfx}.attn_norm.weight"),
                     e,
                     false,
                 )?;
-                let ffn = read_bf16_vec_as_f32_direct(
-                    &mut ring,
+                let ffn = reader.read_basalt_vec_f32(
                     &basalt,
-                    &mut part_files,
                     &format!("{pfx}.post_attention_norm.weight"),
                     e,
                     false,
                 )?;
-                let qn = read_bf16_vec_as_f32_direct(
-                    &mut ring,
+                let qn = reader.read_basalt_vec_f32(
                     &basalt,
-                    &mut part_files,
                     &format!("{pfx}.attn_q_norm.weight"),
                     dfc.head_dim,
                     false,
                 )?;
-                let kn = read_bf16_vec_as_f32_direct(
-                    &mut ring,
+                let kn = reader.read_basalt_vec_f32(
                     &basalt,
-                    &mut part_files,
                     &format!("{pfx}.attn_k_norm.weight"),
                     dfc.head_dim,
                     false,
                 )?;
-                let ba = read_bf16_vec_as_f32_direct(
-                    &mut ring,
+                let ba = reader.read_basalt_vec_f32(
                     &basalt,
-                    &mut part_files,
                     &format!("{pfx}.attn_conv.base"),
                     4 * e,
                     false,
                 )?;
-                let bf = read_bf16_vec_as_f32_direct(
-                    &mut ring,
+                let bf = reader.read_basalt_vec_f32(
                     &basalt,
-                    &mut part_files,
                     &format!("{pfx}.ffn_conv.base"),
                     4 * e,
                     false,
@@ -926,22 +1263,22 @@ impl<'a> MuseGlimmerModel<'a> {
         } else {
             None
         };
+        drop(reader);
 
-        drop(part_files);
-
-        let norms_bytes = align_up(norms_host.len().max(TENSOR_ALIGN), TENSOR_ALIGN);
-        norms_host.resize(norms_bytes, 0);
-        let norms_slab_guard = VramAllocGuard::new(rt, norms_bytes)?;
-        let norms_slab = norms_slab_guard.ptr();
-        rt.copy_htod_async(norms_slab, &norms_host, rt.compute_stream)?;
+        let norms_slab_bytes = align_up(norms_host.len().max(TENSOR_ALIGN), TENSOR_ALIGN);
+        norms_host.resize(norms_slab_bytes, 0);
+        let norms_buf = GpuBuffer::alloc_zeroed(&rt, norms_slab_bytes, rt.copy_stream)?;
+        rt.blocking_sync_copy()?;
+        let norms_base_ptr = norms_buf.dev_ptr();
+        norms_buf.copy_from_slice_async(0, &norms_host, rt.compute_stream)?;
 
         let output = NvFp4WeightGpu {
-            w_ptr: dense_slab + out_off as u64,
+            w_ptr: dense_base_ptr + out_off as u64,
             scale: out_scale,
             rows: out_meta.rows,
             cols: out_meta.cols,
         };
-        let output_norm = norms_slab + out_norm_off as u64;
+        let output_norm = norms_base_ptr + out_norm_off as u64;
 
         let qd = cfg.q_dim();
         let qg = cfg.qgkv_rows();
@@ -962,36 +1299,36 @@ impl<'a> MuseGlimmerModel<'a> {
                 (None, Some(idx))
             };
             layers.push(GlimmerLayerWeights {
-                attn_norm: norms_slab + an_off as u64,
-                post_attn_norm: norms_slab + pan_off as u64,
-                ffn_norm: norms_slab + fn_off as u64,
-                post_ffw_norm: norms_slab + pfw_off as u64,
+                attn_norm: norms_base_ptr + an_off as u64,
+                post_attn_norm: norms_base_ptr + pan_off as u64,
+                ffn_norm: norms_base_ptr + fn_off as u64,
+                post_ffw_norm: norms_base_ptr + pfw_off as u64,
                 qgkv: NvFp4WeightGpu {
-                    w_ptr: dense_slab + pl.qgkv_off as u64,
+                    w_ptr: dense_base_ptr + pl.qgkv_off as u64,
                     scale: pl.qgkv_scale,
                     rows: qg,
                     cols: e,
                 },
                 attn_output: NvFp4WeightGpu {
-                    w_ptr: dense_slab + pl.o_off as u64,
+                    w_ptr: dense_base_ptr + pl.o_off as u64,
                     scale: pl.o_scale,
                     rows: e,
                     cols: qd,
                 },
                 ffn_gate: NvFp4WeightGpu {
-                    w_ptr: dense_slab + pl.gate_off as u64,
+                    w_ptr: dense_base_ptr + pl.gate_off as u64,
                     scale: pl.gate_scale,
                     rows: f_dim,
                     cols: e,
                 },
                 ffn_up: NvFp4WeightGpu {
-                    w_ptr: dense_slab + pl.up_off as u64,
+                    w_ptr: dense_base_ptr + pl.up_off as u64,
                     scale: pl.up_scale,
                     rows: f_dim,
                     cols: e,
                 },
                 ffn_down: NvFp4WeightGpu {
-                    w_ptr: dense_slab + pl.down_off as u64,
+                    w_ptr: dense_base_ptr + pl.down_off as u64,
                     scale: pl.down_scale,
                     rows: e,
                     cols: f_dim,
@@ -1008,7 +1345,7 @@ impl<'a> MuseGlimmerModel<'a> {
                     .fc
                     .iter()
                     .map(|&(off, scale)| NvFp4WeightGpu {
-                        w_ptr: dense_slab + off as u64,
+                        w_ptr: dense_base_ptr + off as u64,
                         scale,
                         rows: e,
                         cols: e,
@@ -1021,52 +1358,52 @@ impl<'a> MuseGlimmerModel<'a> {
                 for (dl, pdl) in pdf.layers.iter().enumerate() {
                     let (an_o, fn_o, qn_o, kn_o, ba_o, bf_o) = dl_offs[dl];
                     df_layers.push(GlimmerDFlashLayerWeights {
-                        attn_norm: norms_slab + an_o as u64,
-                        ffn_norm: norms_slab + fn_o as u64,
-                        q_norm: norms_slab + qn_o as u64,
-                        k_norm: norms_slab + kn_o as u64,
-                        base_a: norms_slab + ba_o as u64,
-                        base_f: norms_slab + bf_o as u64,
-                        conv_a: dense_slab + pdl.conv_a_off as u64,
-                        conv_f: dense_slab + pdl.conv_f_off as u64,
+                        attn_norm: norms_base_ptr + an_o as u64,
+                        ffn_norm: norms_base_ptr + fn_o as u64,
+                        q_norm: norms_base_ptr + qn_o as u64,
+                        k_norm: norms_base_ptr + kn_o as u64,
+                        base_a: norms_base_ptr + ba_o as u64,
+                        base_f: norms_base_ptr + bf_o as u64,
+                        conv_a: dense_base_ptr + pdl.conv_a_off as u64,
+                        conv_f: dense_base_ptr + pdl.conv_f_off as u64,
                         attn_q: NvFp4WeightGpu {
-                            w_ptr: dense_slab + pdl.q_off as u64,
+                            w_ptr: dense_base_ptr + pdl.q_off as u64,
                             scale: pdl.q_scale,
                             rows: df_qd,
                             cols: e,
                         },
                         attn_k: NvFp4WeightGpu {
-                            w_ptr: dense_slab + pdl.k_off as u64,
+                            w_ptr: dense_base_ptr + pdl.k_off as u64,
                             scale: pdl.k_scale,
                             rows: df_kd,
                             cols: e,
                         },
                         attn_v: NvFp4WeightGpu {
-                            w_ptr: dense_slab + pdl.v_off as u64,
+                            w_ptr: dense_base_ptr + pdl.v_off as u64,
                             scale: pdl.v_scale,
                             rows: df_kd,
                             cols: e,
                         },
                         attn_output: NvFp4WeightGpu {
-                            w_ptr: dense_slab + pdl.o_off as u64,
+                            w_ptr: dense_base_ptr + pdl.o_off as u64,
                             scale: pdl.o_scale,
                             rows: e,
                             cols: df_qd,
                         },
                         ffn_gate: NvFp4WeightGpu {
-                            w_ptr: dense_slab + pdl.gate_off as u64,
+                            w_ptr: dense_base_ptr + pdl.gate_off as u64,
                             scale: pdl.gate_scale,
                             rows: df_f,
                             cols: e,
                         },
                         ffn_up: NvFp4WeightGpu {
-                            w_ptr: dense_slab + pdl.up_off as u64,
+                            w_ptr: dense_base_ptr + pdl.up_off as u64,
                             scale: pdl.up_scale,
                             rows: df_f,
                             cols: e,
                         },
                         ffn_down: NvFp4WeightGpu {
-                            w_ptr: dense_slab + pdl.down_off as u64,
+                            w_ptr: dense_base_ptr + pdl.down_off as u64,
                             scale: pdl.down_scale,
                             rows: e,
                             cols: df_f,
@@ -1076,19 +1413,20 @@ impl<'a> MuseGlimmerModel<'a> {
                 Some(GlimmerDFlashWeights {
                     cfg: dfc.clone(),
                     fc,
-                    hidden_norm: norms_slab + hn_off as u64,
-                    norm: norms_slab + dn_off as u64,
-                    mask_embed: norms_slab + mask_off as u64,
-                    sel_h: dense_slab + pdf.sel_h_off as u64,
-                    pred: dense_slab + pdf.pred_off as u64,
-                    succ: dense_slab + pdf.succ_off as u64,
+                    hidden_norm: norms_base_ptr + hn_off as u64,
+                    norm: norms_base_ptr + dn_off as u64,
+                    mask_embed: norms_base_ptr + mask_off as u64,
+                    sel_h: dense_base_ptr + pdf.sel_h_off as u64,
+                    pred: dense_base_ptr + pdf.pred_off as u64,
+                    succ: dense_base_ptr + pdf.succ_off as u64,
                     layers: df_layers,
                 })
             }
             _ => None,
         };
 
-        let abl4_slot_guard = VramAllocGuard::new(rt, GLIMMER_ABL4_SLOT_BYTES)?;
+        let abl4_buf = GpuBuffer::alloc_zeroed(&rt, GLIMMER_ABL4_SLOT_BYTES, rt.copy_stream)?;
+        rt.blocking_sync_copy()?;
 
         let max_ctx_cells = opts.ctx_size.clamp(64, cfg.context_length.max(64));
         let farkv_chunk_cells = opts
@@ -1096,7 +1434,7 @@ impl<'a> MuseGlimmerModel<'a> {
             .unwrap_or(GLIMMER_DEFAULT_FARKV_CHUNK_CELLS)
             .clamp(16, max_ctx_cells);
         let default_near = max_ctx_cells.min(GLIMMER_DEFAULT_NEAR_KV_CELLS);
-        let near_kv_cells = match opts.near_kv_cells {
+        let configured_near_kv_cells = match opts.near_kv_cells {
             Some(n) => n.max(farkv_chunk_cells + 16).min(max_ctx_cells),
             None => default_near
                 .max(farkv_chunk_cells + GLIMMER_PREFILL_CHUNK.min(max_ctx_cells / 2).max(16))
@@ -1125,55 +1463,153 @@ impl<'a> MuseGlimmerModel<'a> {
             (0u32, 0usize, 0usize)
         };
 
+        let scratch = alloc_glimmer_scratch(&rt, &cfg, farkv_chunk_cells * global_cell_bytes)?;
+
         let mut kv_cursor = 0usize;
-        let mut plan_kv = |bytes: usize| -> usize {
+        let mut plan_ring = |bytes: usize| -> usize {
             let off = align_up(kv_cursor, TENSOR_ALIGN);
             kv_cursor = off + bytes.max(TENSOR_ALIGN);
             off
         };
         let swa_plane_bytes = (swa_ring_cells as usize) * swa_cell_bytes;
-        let global_near_plane_bytes = near_kv_cells * global_cell_bytes;
         let df_plane_bytes = (df_ring_cap as usize) * df_cell_bytes;
 
-        let mut seq_offs = Vec::with_capacity(GLIMMER_MAX_BATCH);
-        for _ in 0..GLIMMER_MAX_BATCH {
-            let mut swa_k_offs = Vec::with_capacity(swa_count);
-            let mut swa_v_offs = Vec::with_capacity(swa_count);
+        let mut swa_k_offs: [Vec<usize>; GLIMMER_MAX_BATCH] = [Vec::new(), Vec::new()];
+        let mut swa_v_offs: [Vec<usize>; GLIMMER_MAX_BATCH] = [Vec::new(), Vec::new()];
+        let mut df_k_offs: [Vec<usize>; GLIMMER_MAX_BATCH] = [Vec::new(), Vec::new()];
+        let mut df_v_offs: [Vec<usize>; GLIMMER_MAX_BATCH] = [Vec::new(), Vec::new()];
+        for slot in 0..GLIMMER_MAX_BATCH {
+            swa_k_offs[slot].reserve(swa_count);
+            swa_v_offs[slot].reserve(swa_count);
             for _ in 0..swa_count {
-                swa_k_offs.push(plan_kv(swa_plane_bytes));
-                swa_v_offs.push(plan_kv(swa_plane_bytes));
+                swa_k_offs[slot].push(plan_ring(swa_plane_bytes));
+                swa_v_offs[slot].push(plan_ring(swa_plane_bytes));
             }
-            let mut gk_offs = Vec::with_capacity(global_count);
-            let mut gv_offs = Vec::with_capacity(global_count);
-            for _ in 0..global_count {
-                gk_offs.push(plan_kv(global_near_plane_bytes));
-                gv_offs.push(plan_kv(global_near_plane_bytes));
-            }
-            let mut dk_offs = Vec::with_capacity(df_layer_cnt);
-            let mut dv_offs = Vec::with_capacity(df_layer_cnt);
+            df_k_offs[slot].reserve(df_layer_cnt);
+            df_v_offs[slot].reserve(df_layer_cnt);
             for _ in 0..df_layer_cnt {
-                dk_offs.push(plan_kv(df_plane_bytes));
-                dv_offs.push(plan_kv(df_plane_bytes));
+                df_k_offs[slot].push(plan_ring(df_plane_bytes));
+                df_v_offs[slot].push(plan_ring(df_plane_bytes));
             }
-            seq_offs.push((swa_k_offs, swa_v_offs, gk_offs, gv_offs, dk_offs, dv_offs));
         }
-        let kv_slab_bytes = align_up(kv_cursor.max(TENSOR_ALIGN), TENSOR_ALIGN);
-        let kv_slab_guard = VramAllocGuard::new(rt, kv_slab_bytes)?;
-        let kv_slab = kv_slab_guard.ptr();
-        rt.memset_async(kv_slab, 0, kv_slab_bytes, rt.compute_stream)?;
+        let rings_end_off = align_up(kv_cursor.max(TENSOR_ALIGN), TENSOR_ALIGN);
+        let num_global_planes = GLIMMER_MAX_BATCH * global_count * 2;
+        let min_near_cells = configured_near_kv_cells.min(GLIMMER_PREFILL_CHUNK.max(64));
 
-        let build_seq = |idx: usize| -> GlimmerSeqState<'a> {
-            let (ref sk, ref sv, ref gk, ref gv, ref dk, ref dv) = seq_offs[idx];
+        let (vram_broker, owns_private_vram_broker) = match opts.vram_broker {
+            Some(ref b) => (Arc::clone(b), false),
+            None => {
+                let (free_now, _) = rt.free_vram()?;
+                let budget = free_now
+                    .saturating_sub(128 << 20)
+                    .max(2 * VRAM_BROKER_SLAB_BYTES);
+                (VramBroker::with_budget(&rt, budget, 128 << 20)?, true)
+            }
+        };
+        let slab_bytes = vram_broker.slab_bytes();
+        let min_kv_bytes = kv_bytes_for_near_cells(
+            rings_end_off,
+            num_global_planes,
+            global_cell_bytes,
+            min_near_cells,
+        );
+        let full_kv_bytes = kv_bytes_for_near_cells(
+            rings_end_off,
+            num_global_planes,
+            global_cell_bytes,
+            configured_near_kv_cells,
+        );
+        let min_kv_slabs = min_kv_bytes.div_ceil(slab_bytes).max(1);
+        let full_kv_slabs = full_kv_bytes.div_ceil(slab_bytes).max(min_kv_slabs);
+        let reserved_kv_slabs = full_kv_slabs
+            .max(opts.elastic_kv_initial_slabs.unwrap_or(0))
+            .max(min_kv_slabs + 1);
+        let initial_kv_slabs = opts
+            .elastic_kv_initial_slabs
+            .unwrap_or(min_kv_slabs)
+            .clamp(min_kv_slabs, reserved_kv_slabs);
+
+        let kv_owner_id = vram_broker.register_owner(&cfg.model_id);
+        let mut kv_arena =
+            match vram_broker.create_arena(kv_owner_id, reserved_kv_slabs * slab_bytes) {
+                Ok(a) => a,
+                Err(e) => {
+                    vram_broker.unregister_owner(kv_owner_id);
+                    return Err(ModelError::Cuda(e));
+                }
+            };
+        let mut mapped_slabs = 0usize;
+        for sidx in 0..initial_kv_slabs {
+            match kv_arena.map_slab(sidx) {
+                Ok(_) => mapped_slabs += 1,
+                Err(CudaError::OutOfArena) if mapped_slabs >= min_kv_slabs => break,
+                Err(e) => {
+                    drop(kv_arena);
+                    vram_broker.unregister_owner(kv_owner_id);
+                    return Err(ModelError::Cuda(e));
+                }
+            }
+        }
+        let initial_mapped_bytes = kv_arena.mapped_bytes();
+        rt.memset_async(
+            kv_arena.base_ptr(),
+            0,
+            initial_mapped_bytes,
+            rt.compute_stream,
+        )?;
+
+        let active_near_kv_cells = near_cells_for_mapped_bytes(
+            initial_mapped_bytes,
+            rings_end_off,
+            num_global_planes,
+            global_cell_bytes,
+            configured_near_kv_cells,
+        );
+        let kv_ring_layout = KvRingLayout {
+            rings_end_off,
+            swa_k_offs,
+            swa_v_offs,
+            df_k_offs,
+            df_v_offs,
+            global_count,
+        };
+
+        let va_base = kv_arena.base_ptr();
+        let near_plane_stride = align_up(
+            (active_near_kv_cells * global_cell_bytes).max(TENSOR_ALIGN),
+            TENSOR_ALIGN,
+        );
+        let build_seq = |slot: usize| -> GlimmerSeqState {
+            let mut gk = Vec::with_capacity(global_count);
+            let mut gv = Vec::with_capacity(global_count);
+            for g in 0..global_count {
+                let p_k = slot * (global_count * 2) + g * 2;
+                let p_v = p_k + 1;
+                gk.push(va_base + (rings_end_off + p_k * near_plane_stride) as u64);
+                gv.push(va_base + (rings_end_off + p_v * near_plane_stride) as u64);
+            }
             GlimmerSeqState {
                 seq_len: 0,
-                swa_k: sk.iter().map(|&o| kv_slab + o as u64).collect(),
-                swa_v: sv.iter().map(|&o| kv_slab + o as u64).collect(),
-                global_near_k: gk.iter().map(|&o| kv_slab + o as u64).collect(),
-                global_near_v: gv.iter().map(|&o| kv_slab + o as u64).collect(),
+                swa_k: kv_ring_layout.swa_k_offs[slot]
+                    .iter()
+                    .map(|&o| va_base + o as u64)
+                    .collect(),
+                swa_v: kv_ring_layout.swa_v_offs[slot]
+                    .iter()
+                    .map(|&o| va_base + o as u64)
+                    .collect(),
+                global_near_k: gk,
+                global_near_v: gv,
                 global_near_base_pos: 0,
                 far_chunks: Vec::new(),
-                df_k: dk.iter().map(|&o| kv_slab + o as u64).collect(),
-                df_v: dv.iter().map(|&o| kv_slab + o as u64).collect(),
+                df_k: kv_ring_layout.df_k_offs[slot]
+                    .iter()
+                    .map(|&o| va_base + o as u64)
+                    .collect(),
+                df_v: kv_ring_layout.df_v_offs[slot]
+                    .iter()
+                    .map(|&o| va_base + o as u64)
+                    .collect(),
                 df_min_pos: 0,
                 df_end_pos: 0,
                 pending_tree: None,
@@ -1184,18 +1620,49 @@ impl<'a> MuseGlimmerModel<'a> {
                 last_linear_tokens: Vec::new(),
                 swa_max_written: 0,
                 df_max_written: 0,
+                last_draft_anchor: None,
+                last_draft_chain: Vec::new(),
+                spec_rng_state: 0x9e37_79b9_7f4a_7c15u64 ^ ((slot as u64) << 32),
             }
         };
         let seqs = [build_seq(0), build_seq(1)];
 
-        let scratch = alloc_glimmer_scratch(rt, &cfg, farkv_chunk_cells * global_cell_bytes)?;
-        let dense_slab = dense_slab_guard.disarm();
-        let norms_slab = norms_slab_guard.disarm();
-        let abl4_slot = abl4_slot_guard.disarm();
-        let kv_slab = kv_slab_guard.disarm();
+        let park_page_tokens = 64usize.min(farkv_chunk_cells).max(16);
+        let topology = build_glimmer_topology(
+            &cfg,
+            global_kv_format,
+            max_ctx_cells,
+            park_page_tokens,
+            swa_ring_cells,
+            swa_cell_bytes,
+            df_ring_cap,
+            df_cell_bytes,
+        );
+
+        let dense_warm_bundle = WarmRamBundle::new_immutable(&rt);
+        let adapter_warm_bundle = WarmRamBundle::new_immutable(&rt);
+        let accounted_pinned_bytes =
+            embed_pinned.len() + scratch.host_io.len() + scratch.host_logits.len();
+        let mut host_warm_client_ids = Vec::new();
+        if let Some(ref hb) = opts.host_memory_broker {
+            hb.record_accounted_bytes(
+                EvictionTier::AccountedPinned,
+                accounted_pinned_bytes as isize,
+            );
+            host_warm_client_ids.push(hb.register_client(
+                EvictionTier::WarmRamStandby,
+                &format!("{}.dense", cfg.model_id),
+                dense_warm_bundle.clone(),
+            ));
+            host_warm_client_ids.push(hb.register_client(
+                EvictionTier::WarmRamStandby,
+                &format!("{}.adapter", cfg.model_id),
+                adapter_warm_bundle.clone(),
+            ));
+        }
 
         let mut model = Self {
-            rt,
+            rt: Arc::clone(&rt),
             kernels,
             gemm,
             gl_kernels,
@@ -1203,28 +1670,43 @@ impl<'a> MuseGlimmerModel<'a> {
             model_path: path.to_path_buf(),
             cfg,
             model_cfg,
+            topology,
+            park_page_tokens,
             nvrtc_cache_dir: opts.nvrtc_cache_dir,
+            shared_uring: opts.shared_uring,
             embed_pinned,
             embed_dev_ptr,
             embed_scale,
-            dense_slab,
+            dense_planner: planner,
+            dense_buf,
+            dense_base_ptr,
             dense_slab_bytes,
-            norms_slab,
+            norms_host_shadow: norms_host,
+            norms_buf,
+            norms_base_ptr,
+            norms_slab_bytes,
             output_norm,
             output,
             layers,
             dflash,
-            abl4_slot,
+            abl4_buf,
+            abl4_host_shadow: Vec::new(),
             abl4_active: false,
             abl4_scale: 1.0,
             adapter_identity: compute_adapter_identity_hash(None, 0.0, None, 0.0),
-            kv_slab,
-            kv_slab_bytes,
+            vram_broker,
+            owns_private_vram_broker,
+            kv_owner_id,
+            kv_arena,
+            kv_ring_layout,
+            min_kv_slabs,
+            initial_kv_slabs: mapped_slabs,
+            configured_near_kv_cells,
             swa_ring_cells,
             swa_cell_bytes,
             global_kv_format,
             global_cell_bytes,
-            near_kv_cells,
+            near_kv_cells: active_near_kv_cells,
             farkv_chunk_cells,
             max_ctx_cells,
             df_ring_cap,
@@ -1232,10 +1714,17 @@ impl<'a> MuseGlimmerModel<'a> {
             seqs,
             scratch,
             decode_graphs: HashMap::new(),
-            seen_decode_keys: std::collections::HashSet::new(),
+            seen_decode_keys: HashSet::new(),
             dflash_graphs: HashMap::new(),
             vision_cache: VisionMediaCache::default(),
+            vision_embed_cache: VisionEmbeddingCache::default(),
             vision_state: None,
+            dense_warm_bundle,
+            adapter_warm_bundle,
+            demoted: false,
+            host_memory_broker: opts.host_memory_broker,
+            host_warm_client_ids,
+            accounted_pinned_bytes,
             profile: MuseGlimmerPhaseProfile::default(),
         };
 
@@ -1244,41 +1733,12 @@ impl<'a> MuseGlimmerModel<'a> {
         } else {
             model.swap_abl4(None, 0.0)?;
         }
-        {
-            let mut kv_ptrs_host =
-                Vec::with_capacity(GLIMMER_MAX_BATCH * model.layers.len() * 2 * 8);
-            for slot in 0..GLIMMER_MAX_BATCH {
-                for lw in &model.layers {
-                    let (kp, vp) = if lw.is_swa {
-                        let idx = lw.swa_kv_idx.unwrap();
-                        (model.seqs[slot].swa_k[idx], model.seqs[slot].swa_v[idx])
-                    } else {
-                        let idx = lw.global_kv_idx.unwrap();
-                        (
-                            model.seqs[slot].global_near_k[idx],
-                            model.seqs[slot].global_near_v[idx],
-                        )
-                    };
-                    kv_ptrs_host.extend_from_slice(&kp.to_le_bytes());
-                    kv_ptrs_host.extend_from_slice(&vp.to_le_bytes());
-                }
-            }
-            let is_swa_host: Vec<u8> = model.layers.iter().map(|lw| u8::from(lw.is_swa)).collect();
-            if !kv_ptrs_host.is_empty() {
-                rt.copy_htod_async(model.scratch.d_kv_ptrs, &kv_ptrs_host, rt.compute_stream)?;
-            }
-            if !is_swa_host.is_empty() {
-                rt.copy_htod_async(
-                    model.scratch.d_layer_is_swa,
-                    &is_swa_host,
-                    rt.compute_stream,
-                )?;
-            }
-        }
+        model.sync_device_kv_ptrs()?;
+        model.prewarm_tma_descriptors()?;
         rt.blocking_sync_compute()?;
 
         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let load_bytes = uploaded_dense_bytes + (emb_expected as u64) + (norms_bytes as u64);
+        let load_bytes = uploaded_dense_bytes + (emb_expected as u64) + (norms_slab_bytes as u64);
         let load_gb_s = if load_ms > 0.0 {
             (load_bytes as f64) / (load_ms * 1e6)
         } else {
@@ -1287,12 +1747,364 @@ impl<'a> MuseGlimmerModel<'a> {
         model.profile.load_ms = load_ms;
         model.profile.load_gb_s = load_gb_s;
         model.profile.load_bytes = load_bytes;
-        model.profile.dense_vram_bytes = dense_slab_bytes + norms_bytes + GLIMMER_ABL4_SLOT_BYTES;
+        model.profile.dense_vram_bytes =
+            dense_slab_bytes + norms_slab_bytes + GLIMMER_ABL4_SLOT_BYTES;
         model.profile.pinned_embed_bytes = emb_expected;
-        model.profile.kv_vram_bytes = kv_slab_bytes;
+        model.profile.kv_vram_bytes = model.kv_arena.mapped_bytes();
         model.profile.scratch_vram_bytes = model.scratch.slab_bytes;
 
         Ok(model)
+    }
+
+    pub(crate) fn ensure_not_demoted(&self) -> Result<(), ModelError> {
+        if self.demoted {
+            return Err(ModelError::InvalidConfig(
+                "model is demoted to warm RAM standby; call promote_from_warm_ram first"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prewarm_tma_descriptors(&self) -> Result<(), ModelError> {
+        if self.rt.api.cu_tensor_map_encode_tiled.is_none() {
+            return Ok(());
+        }
+        let try_enc = |w: NvFp4WeightGpu| -> Result<(), ModelError> {
+            if w.rows.is_multiple_of(128) && w.cols.is_multiple_of(256) && (w.w_ptr & 15) == 0 {
+                self.gl_kernels.tree.get_or_encode_wmap_ptr(
+                    &self.rt,
+                    w.w_ptr,
+                    w.rows as u32,
+                    w.cols as u32,
+                )?;
+            }
+            Ok(())
+        };
+        try_enc(self.output)?;
+        for lw in &self.layers {
+            try_enc(lw.qgkv)?;
+            try_enc(lw.attn_output)?;
+            try_enc(lw.ffn_gate)?;
+            try_enc(lw.ffn_up)?;
+            try_enc(lw.ffn_down)?;
+        }
+        if let Some(ref df) = self.dflash {
+            for &fc in &df.fc {
+                try_enc(fc)?;
+            }
+            for dl in &df.layers {
+                try_enc(dl.attn_q)?;
+                try_enc(dl.attn_k)?;
+                try_enc(dl.attn_v)?;
+                try_enc(dl.attn_output)?;
+                try_enc(dl.ffn_gate)?;
+                try_enc(dl.ffn_up)?;
+                try_enc(dl.ffn_down)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rebase_dense_ptrs(&mut self, new_base: CuDevicePtr) {
+        let old = self.dense_base_ptr;
+        if old == new_base {
+            return;
+        }
+        let reb = |p: &mut CuDevicePtr| {
+            *p = (*p - old) + new_base;
+        };
+        reb(&mut self.output.w_ptr);
+        for lw in &mut self.layers {
+            reb(&mut lw.qgkv.w_ptr);
+            reb(&mut lw.attn_output.w_ptr);
+            reb(&mut lw.ffn_gate.w_ptr);
+            reb(&mut lw.ffn_up.w_ptr);
+            reb(&mut lw.ffn_down.w_ptr);
+        }
+        if let Some(ref mut df) = self.dflash {
+            for fc in &mut df.fc {
+                reb(&mut fc.w_ptr);
+            }
+            reb(&mut df.sel_h);
+            reb(&mut df.pred);
+            reb(&mut df.succ);
+            for dl in &mut df.layers {
+                reb(&mut dl.conv_a);
+                reb(&mut dl.conv_f);
+                reb(&mut dl.attn_q.w_ptr);
+                reb(&mut dl.attn_k.w_ptr);
+                reb(&mut dl.attn_v.w_ptr);
+                reb(&mut dl.attn_output.w_ptr);
+                reb(&mut dl.ffn_gate.w_ptr);
+                reb(&mut dl.ffn_up.w_ptr);
+                reb(&mut dl.ffn_down.w_ptr);
+            }
+        }
+        self.dense_base_ptr = new_base;
+    }
+
+    pub(crate) fn rebase_norms_ptrs(&mut self, new_base: CuDevicePtr) {
+        let old = self.norms_base_ptr;
+        if old == new_base {
+            return;
+        }
+        let reb = |p: &mut CuDevicePtr| {
+            *p = (*p - old) + new_base;
+        };
+        reb(&mut self.output_norm);
+        for lw in &mut self.layers {
+            reb(&mut lw.attn_norm);
+            reb(&mut lw.post_attn_norm);
+            reb(&mut lw.ffn_norm);
+            reb(&mut lw.post_ffw_norm);
+        }
+        if let Some(ref mut df) = self.dflash {
+            reb(&mut df.hidden_norm);
+            reb(&mut df.norm);
+            reb(&mut df.mask_embed);
+            for dl in &mut df.layers {
+                reb(&mut dl.attn_norm);
+                reb(&mut dl.ffn_norm);
+                reb(&mut dl.q_norm);
+                reb(&mut dl.k_norm);
+                reb(&mut dl.base_a);
+                reb(&mut dl.base_f);
+            }
+        }
+        self.norms_base_ptr = new_base;
+    }
+
+    pub(crate) fn sync_device_kv_ptrs(&mut self) -> Result<(), ModelError> {
+        let mut kv_ptrs_host = Vec::with_capacity(GLIMMER_MAX_BATCH * self.layers.len() * 2 * 8);
+        for slot in 0..GLIMMER_MAX_BATCH {
+            for lw in &self.layers {
+                let (kp, vp) = if lw.is_swa {
+                    let idx = lw.swa_kv_idx.unwrap();
+                    (self.seqs[slot].swa_k[idx], self.seqs[slot].swa_v[idx])
+                } else {
+                    let idx = lw.global_kv_idx.unwrap();
+                    (
+                        self.seqs[slot].global_near_k[idx],
+                        self.seqs[slot].global_near_v[idx],
+                    )
+                };
+                kv_ptrs_host.extend_from_slice(&kp.to_le_bytes());
+                kv_ptrs_host.extend_from_slice(&vp.to_le_bytes());
+            }
+        }
+        let is_swa_host: Vec<u8> = self.layers.iter().map(|lw| u8::from(lw.is_swa)).collect();
+        if !kv_ptrs_host.is_empty() {
+            self.rt.copy_htod_slice_async(
+                self.scratch.d_kv_ptrs,
+                &kv_ptrs_host,
+                self.rt.compute_stream,
+            )?;
+        }
+        if !is_swa_host.is_empty() {
+            self.rt.copy_htod_slice_async(
+                self.scratch.d_layer_is_swa,
+                &is_swa_host,
+                self.rt.compute_stream,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn repack_global_near_planes(
+        &mut self,
+        new_near_cells: usize,
+    ) -> Result<(), ModelError> {
+        let global_count = self.kv_ring_layout.global_count;
+        if global_count == 0 || new_near_cells == self.near_kv_cells {
+            self.near_kv_cells = new_near_cells;
+            return Ok(());
+        }
+        let rings_end = self.kv_ring_layout.rings_end_off;
+        let va_base = self.kv_arena.base_ptr();
+        let old_stride = align_up(
+            (self.near_kv_cells * self.global_cell_bytes).max(TENSOR_ALIGN),
+            TENSOR_ALIGN,
+        );
+        let new_stride = align_up(
+            (new_near_cells * self.global_cell_bytes).max(TENSOR_ALIGN),
+            TENSOR_ALIGN,
+        );
+        let num_planes = GLIMMER_MAX_BATCH * global_count * 2;
+        let st = self.rt.compute_stream;
+        let tmp_stage = self.scratch.d_gemm_scratch;
+        let tmp_cap = self.scratch.gemm_scratch_bytes;
+
+        let move_plane = |p_idx: usize, live_cells: usize| -> Result<(), ModelError> {
+            let live_bytes = live_cells * self.global_cell_bytes;
+            let src_base = va_base + (rings_end + p_idx * old_stride) as u64;
+            let dst_base = va_base + (rings_end + p_idx * new_stride) as u64;
+            if live_bytes == 0 || src_base == dst_base {
+                return Ok(());
+            }
+            if dst_base > src_base {
+                let mut remaining = live_bytes;
+                while remaining > 0 {
+                    let step = remaining.min(tmp_cap);
+                    let off = remaining - step;
+                    self.rt
+                        .copy_dtod_async(tmp_stage, src_base + off as u64, step, st)?;
+                    self.rt
+                        .copy_dtod_async(dst_base + off as u64, tmp_stage, step, st)?;
+                    remaining = off;
+                }
+            } else {
+                let mut moved = 0usize;
+                while moved < live_bytes {
+                    let step = (live_bytes - moved).min(tmp_cap);
+                    self.rt
+                        .copy_dtod_async(tmp_stage, src_base + moved as u64, step, st)?;
+                    self.rt
+                        .copy_dtod_async(dst_base + moved as u64, tmp_stage, step, st)?;
+                    moved += step;
+                }
+            }
+            Ok(())
+        };
+
+        let slot_live_cells = [
+            self.seqs[0]
+                .lookahead
+                .as_ref()
+                .map(|la| la.kv_end_pos.max(self.seqs[0].seq_len))
+                .unwrap_or(self.seqs[0].seq_len)
+                .saturating_sub(self.seqs[0].global_near_base_pos)
+                .min(self.near_kv_cells)
+                .min(new_near_cells),
+            self.seqs[1]
+                .lookahead
+                .as_ref()
+                .map(|la| la.kv_end_pos.max(self.seqs[1].seq_len))
+                .unwrap_or(self.seqs[1].seq_len)
+                .saturating_sub(self.seqs[1].global_near_base_pos)
+                .min(self.near_kv_cells)
+                .min(new_near_cells),
+        ];
+
+        if new_stride > old_stride {
+            for p_idx in (1..num_planes).rev() {
+                let slot = p_idx / (global_count * 2);
+                move_plane(p_idx, slot_live_cells[slot])?;
+            }
+        } else {
+            for p_idx in 1..num_planes {
+                let slot = p_idx / (global_count * 2);
+                move_plane(p_idx, slot_live_cells[slot])?;
+            }
+        }
+
+        for slot in 0..GLIMMER_MAX_BATCH {
+            for g in 0..global_count {
+                let p_k = slot * (global_count * 2) + g * 2;
+                let p_v = p_k + 1;
+                self.seqs[slot].global_near_k[g] = va_base + (rings_end + p_k * new_stride) as u64;
+                self.seqs[slot].global_near_v[g] = va_base + (rings_end + p_v * new_stride) as u64;
+            }
+        }
+        self.near_kv_cells = new_near_cells;
+        self.sync_device_kv_ptrs()?;
+        self.rt.blocking_sync_compute()?;
+        self.decode_graphs.clear();
+        self.seen_decode_keys.clear();
+        Ok(())
+    }
+
+    pub(crate) fn spill_near_kv_cells(
+        &mut self,
+        slot: usize,
+        spill_cells: usize,
+        cur_live_near: usize,
+    ) -> Result<(), ModelError> {
+        if spill_cells == 0 {
+            return Ok(());
+        }
+        let num_global = self.seqs[slot].global_near_k.len();
+        if num_global == 0 {
+            return Ok(());
+        }
+        let layer_plane_bytes = align_up(spill_cells * self.global_cell_bytes, TENSOR_ALIGN);
+        let total_chunk_bytes = align_up(num_global * 2 * layer_plane_bytes, DIRECT_IO_ALIGN);
+        let mut pinned = PinnedHostMmap::alloc_and_register(&self.rt, total_chunk_bytes, 0)?;
+        let copy_bytes = spill_cells * self.global_cell_bytes;
+        let st = self.rt.compute_stream;
+        let copy_res = (|| -> Result<(), ModelError> {
+            for gl in 0..num_global {
+                let k_off = (gl * 2) * layer_plane_bytes;
+                let v_off = k_off + layer_plane_bytes;
+                let k_dev = self.seqs[slot].global_near_k[gl];
+                let v_dev = self.seqs[slot].global_near_v[gl];
+                self.rt
+                    .copy_dtoh_pinned_async(&mut pinned, k_off, k_dev, copy_bytes, st)?;
+                self.rt
+                    .copy_dtoh_pinned_async(&mut pinned, v_off, v_dev, copy_bytes, st)?;
+            }
+            self.rt.blocking_sync_compute()?;
+            Ok(())
+        })();
+        if let Err(err) = copy_res {
+            let _ = self.rt.blocking_sync_compute();
+            return Err(err);
+        }
+
+        let remain_cells = cur_live_near.saturating_sub(spill_cells);
+        if remain_cells > 0 {
+            let rem_bytes = remain_cells * self.global_cell_bytes;
+            let src_byte_off = (spill_cells * self.global_cell_bytes) as u64;
+            let tmp_stage = self.scratch.d_gemm_scratch;
+            for gl in 0..num_global {
+                let k_dev = self.seqs[slot].global_near_k[gl];
+                let v_dev = self.seqs[slot].global_near_v[gl];
+                let mut moved = 0usize;
+                while moved < rem_bytes {
+                    let step = (rem_bytes - moved).min(self.scratch.gemm_scratch_bytes);
+                    self.rt.copy_dtod_async(
+                        tmp_stage,
+                        k_dev + src_byte_off + moved as u64,
+                        step,
+                        st,
+                    )?;
+                    self.rt
+                        .copy_dtod_async(k_dev + moved as u64, tmp_stage, step, st)?;
+                    self.rt.copy_dtod_async(
+                        tmp_stage,
+                        v_dev + src_byte_off + moved as u64,
+                        step,
+                        st,
+                    )?;
+                    self.rt
+                        .copy_dtod_async(v_dev + moved as u64, tmp_stage, step, st)?;
+                    moved += step;
+                }
+            }
+            self.rt.blocking_sync_compute()?;
+        }
+
+        let base_pos = self.seqs[slot].global_near_base_pos as u32;
+        self.seqs[slot].far_chunks.push(FarKvPinnedChunk {
+            kv_base_pos: base_pos,
+            num_cells: spill_cells as u32,
+            layer_plane_bytes,
+            buf: pinned,
+        });
+        self.seqs[slot].global_near_base_pos += spill_cells;
+        Ok(())
+    }
+
+    pub fn runtime(&self) -> &Arc<CudaRuntime> {
+        &self.rt
+    }
+
+    pub fn vram_broker(&self) -> &Arc<VramBroker> {
+        &self.vram_broker
+    }
+
+    pub fn shared_uring(&self) -> Option<&Arc<SharedUringDiskFallback>> {
+        self.shared_uring.as_ref()
     }
 
     pub fn config(&self) -> &ModelConfig {
@@ -1312,11 +2124,15 @@ impl<'a> MuseGlimmerModel<'a> {
     }
 
     pub fn dense_vram_bytes(&self) -> usize {
-        self.dense_slab_bytes
+        if self.demoted {
+            0
+        } else {
+            self.dense_buf.len()
+        }
     }
 
     pub fn kv_vram_bytes(&self) -> usize {
-        self.kv_slab_bytes
+        self.kv_arena.mapped_bytes()
     }
 
     pub fn glimmer_config(&self) -> &MuseGlimmerConfig {
@@ -1324,7 +2140,9 @@ impl<'a> MuseGlimmerModel<'a> {
     }
 
     pub fn phase_profile(&self) -> MuseGlimmerPhaseProfile {
-        self.profile.clone()
+        let mut p = self.profile.clone();
+        p.kv_vram_bytes = self.kv_arena.mapped_bytes();
+        p
     }
 
     pub fn reset_phase_profile(&mut self) {
@@ -1353,7 +2171,7 @@ impl<'a> MuseGlimmerModel<'a> {
         self.cfg.patch_token_id
     }
 
-    pub fn glimmer_kernels(&self) -> &GlimmerKernels<'a> {
+    pub fn glimmer_kernels(&self) -> &GlimmerKernels {
         &self.gl_kernels
     }
 
@@ -1423,6 +2241,8 @@ impl<'a> MuseGlimmerModel<'a> {
         s.last_linear_tokens.clear();
         s.swa_max_written = 0;
         s.df_max_written = 0;
+        s.last_draft_anchor = None;
+        s.last_draft_chain.clear();
         Ok(())
     }
 
@@ -1483,6 +2303,7 @@ impl<'a> MuseGlimmerModel<'a> {
         dst_slot: usize,
         prefix_len: usize,
     ) -> Result<(), ModelError> {
+        self.ensure_not_demoted()?;
         if src_slot >= GLIMMER_MAX_BATCH || dst_slot >= GLIMMER_MAX_BATCH {
             return Err(ModelError::InvalidConfig(
                 "invalid slot in copy_seq_prefix".to_string(),
@@ -1519,10 +2340,8 @@ impl<'a> MuseGlimmerModel<'a> {
                 let dk = self.seqs[dst_slot].swa_k[idx];
                 let sv = self.seqs[src_slot].swa_v[idx];
                 let dv = self.seqs[dst_slot].swa_v[idx];
-                unsafe {
-                    check_cu((self.rt.api.cu_memcpy_dtod_async)(dk, sk, swa_bytes, st))?;
-                    check_cu((self.rt.api.cu_memcpy_dtod_async)(dv, sv, swa_bytes, st))?;
-                }
+                self.rt.copy_dtod_async(dk, sk, swa_bytes, st)?;
+                self.rt.copy_dtod_async(dv, sv, swa_bytes, st)?;
             }
         }
 
@@ -1535,10 +2354,8 @@ impl<'a> MuseGlimmerModel<'a> {
                 let dk = self.seqs[dst_slot].global_near_k[idx];
                 let sv = self.seqs[src_slot].global_near_v[idx];
                 let dv = self.seqs[dst_slot].global_near_v[idx];
-                unsafe {
-                    check_cu((self.rt.api.cu_memcpy_dtod_async)(dk, sk, nbytes, st))?;
-                    check_cu((self.rt.api.cu_memcpy_dtod_async)(dv, sv, nbytes, st))?;
-                }
+                self.rt.copy_dtod_async(dk, sk, nbytes, st)?;
+                self.rt.copy_dtod_async(dv, sv, nbytes, st)?;
             }
         }
 
@@ -1549,8 +2366,8 @@ impl<'a> MuseGlimmerModel<'a> {
             }
             let keep_cells =
                 (fc.num_cells as usize).min(prefix_len - (fc.kv_base_pos as usize)) as u32;
-            let mut dup = PinnedHostMmap::alloc_and_register(self.rt, fc.buf.len(), 0)?;
-            dup.as_mut_slice().copy_from_slice(fc.buf.as_slice());
+            let mut dup = PinnedHostMmap::alloc_and_register(&self.rt, fc.buf.len(), 0)?;
+            dup.as_bytes_mut().copy_from_slice(fc.buf.as_bytes());
             cloned_far.push(FarKvPinnedChunk {
                 kv_base_pos: fc.kv_base_pos,
                 num_cells: keep_cells,
@@ -1566,10 +2383,8 @@ impl<'a> MuseGlimmerModel<'a> {
                 let dk = self.seqs[dst_slot].df_k[idx];
                 let sv = self.seqs[src_slot].df_v[idx];
                 let dv = self.seqs[dst_slot].df_v[idx];
-                unsafe {
-                    check_cu((self.rt.api.cu_memcpy_dtod_async)(dk, sk, df_bytes, st))?;
-                    check_cu((self.rt.api.cu_memcpy_dtod_async)(dv, sv, df_bytes, st))?;
-                }
+                self.rt.copy_dtod_async(dk, sk, df_bytes, st)?;
+                self.rt.copy_dtod_async(dv, sv, df_bytes, st)?;
             }
         }
         self.rt.blocking_sync_compute()?;
@@ -1577,9 +2392,6 @@ impl<'a> MuseGlimmerModel<'a> {
         let src_df_min = self.seqs[src_slot].df_min_pos;
         let src_df_end = self.seqs[src_slot].df_end_pos;
         let src_df_written = self.seqs[src_slot].df_max_written.max(src_df_end);
-        let src_swa_written = self.seqs[src_slot]
-            .swa_max_written
-            .max(self.seqs[src_slot].seq_len);
         let df_cap = self.df_ring_cap as usize;
         let surviving_df_min = src_df_min.max(src_df_written.saturating_sub(df_cap));
         let clamped_df_end = src_df_end.min(prefix_len);
@@ -1608,7 +2420,57 @@ impl<'a> MuseGlimmerModel<'a> {
         dst.last_linear_row_off = 0;
         dst.last_linear_tokens.clear();
         dst.token_history = prefix_hist;
+        dst.last_draft_anchor = None;
+        dst.last_draft_chain.clear();
         Ok(())
+    }
+
+    fn try_grow_kv_slabs_for_demand(
+        &mut self,
+        needed_near_cells: usize,
+    ) -> Result<bool, ModelError> {
+        if self.near_kv_cells >= self.configured_near_kv_cells {
+            return Ok(false);
+        }
+        let target_cells = needed_near_cells.min(self.configured_near_kv_cells);
+        if target_cells <= self.near_kv_cells {
+            return Ok(false);
+        }
+        let num_global_planes = GLIMMER_MAX_BATCH * self.kv_ring_layout.global_count * 2;
+        let slab_bytes = self.kv_arena.slab_bytes();
+        let mut grew_any = false;
+        while self.near_kv_cells < target_cells {
+            let next_idx =
+                (0..self.kv_arena.slab_count()).find(|&idx| !self.kv_arena.is_slab_mapped(idx));
+            let Some(sidx) = next_idx else {
+                break;
+            };
+            match self.kv_arena.map_slab(sidx) {
+                Ok(addr) => {
+                    self.rt
+                        .memset_async(addr, 0, slab_bytes, self.rt.compute_stream)?;
+                    grew_any = true;
+                    let new_cap = near_cells_for_mapped_bytes(
+                        self.kv_arena.mapped_bytes(),
+                        self.kv_ring_layout.rings_end_off,
+                        num_global_planes,
+                        self.global_cell_bytes,
+                        self.configured_near_kv_cells,
+                    );
+                    if new_cap > self.near_kv_cells {
+                        self.repack_global_near_planes(new_cap)?;
+                    } else {
+                        break;
+                    }
+                }
+                Err(CudaError::OutOfArena) => break,
+                Err(e) => return Err(ModelError::Cuda(e)),
+            }
+        }
+        if grew_any {
+            self.profile.kv_vram_bytes = self.kv_arena.mapped_bytes();
+        }
+        Ok(grew_any)
     }
 
     pub(crate) fn ensure_near_kv_room(
@@ -1635,6 +2497,11 @@ impl<'a> MuseGlimmerModel<'a> {
         if num_global == 0 {
             return Ok(());
         }
+        if live_end + incoming_tokens > self.seqs[slot].global_near_base_pos + self.near_kv_cells {
+            let want_near =
+                (live_end + incoming_tokens).saturating_sub(self.seqs[slot].global_near_base_pos);
+            let _ = self.try_grow_kv_slabs_for_demand(want_near)?;
+        }
         while live_end + incoming_tokens > self.seqs[slot].global_near_base_pos + self.near_kv_cells
         {
             let cur_committed_near = self.seqs[slot]
@@ -1653,91 +2520,7 @@ impl<'a> MuseGlimmerModel<'a> {
                 )));
             }
             let cur_live_near = live_end.saturating_sub(self.seqs[slot].global_near_base_pos);
-            let layer_plane_bytes = align_up(spill_cells * self.global_cell_bytes, TENSOR_ALIGN);
-            let total_chunk_bytes = align_up(num_global * 2 * layer_plane_bytes, DIRECT_IO_ALIGN);
-            let mut pinned = PinnedHostMmap::alloc_and_register(self.rt, total_chunk_bytes, 0)?;
-            let copy_bytes = spill_cells * self.global_cell_bytes;
-            let st = self.rt.compute_stream;
-            let copy_res = (|| -> Result<(), ModelError> {
-                for gl in 0..num_global {
-                    let k_off = (gl * 2) * layer_plane_bytes;
-                    let v_off = k_off + layer_plane_bytes;
-                    let k_dev = self.seqs[slot].global_near_k[gl];
-                    let v_dev = self.seqs[slot].global_near_v[gl];
-                    unsafe {
-                        self.rt.copy_dtoh_async_raw(
-                            pinned.as_mut_ptr().add(k_off) as *mut c_void,
-                            k_dev,
-                            copy_bytes,
-                            st,
-                        )?;
-                        self.rt.copy_dtoh_async_raw(
-                            pinned.as_mut_ptr().add(v_off) as *mut c_void,
-                            v_dev,
-                            copy_bytes,
-                            st,
-                        )?;
-                    }
-                }
-                self.rt.blocking_sync_compute()?;
-                Ok(())
-            })();
-            if let Err(err) = copy_res {
-                let _ = self.rt.blocking_sync_compute();
-                return Err(err);
-            }
-
-            let remain_cells = cur_live_near - spill_cells;
-            if remain_cells > 0 {
-                let rem_bytes = remain_cells * self.global_cell_bytes;
-                let src_byte_off = (spill_cells * self.global_cell_bytes) as u64;
-                let tmp_stage = self.scratch.d_gemm_scratch;
-                for gl in 0..num_global {
-                    let k_dev = self.seqs[slot].global_near_k[gl];
-                    let v_dev = self.seqs[slot].global_near_v[gl];
-                    let mut moved = 0usize;
-                    while moved < rem_bytes {
-                        let step = (rem_bytes - moved).min(self.scratch.gemm_scratch_bytes);
-                        unsafe {
-                            check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                                tmp_stage,
-                                k_dev + src_byte_off + moved as u64,
-                                step,
-                                st,
-                            ))?;
-                            check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                                k_dev + moved as u64,
-                                tmp_stage,
-                                step,
-                                st,
-                            ))?;
-                            check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                                tmp_stage,
-                                v_dev + src_byte_off + moved as u64,
-                                step,
-                                st,
-                            ))?;
-                            check_cu((self.rt.api.cu_memcpy_dtod_async)(
-                                v_dev + moved as u64,
-                                tmp_stage,
-                                step,
-                                st,
-                            ))?;
-                        }
-                        moved += step;
-                    }
-                }
-                self.rt.blocking_sync_compute()?;
-            }
-
-            let base_pos = self.seqs[slot].global_near_base_pos as u32;
-            self.seqs[slot].far_chunks.push(FarKvPinnedChunk {
-                kv_base_pos: base_pos,
-                num_cells: spill_cells as u32,
-                layer_plane_bytes,
-                buf: pinned,
-            });
-            self.seqs[slot].global_near_base_pos += spill_cells;
+            self.spill_near_kv_cells(slot, spill_cells, cur_live_near)?;
         }
         Ok(())
     }
@@ -1749,20 +2532,20 @@ impl<'a> MuseGlimmerModel<'a> {
             None => {
                 self.abl4_active = false;
                 self.abl4_scale = 0.0;
-                let hdr = Abl4VramHeader {
+                let hdr_bytes = encode_abl4_header_bytes(Abl4VramHeader {
                     hidden_size: self.cfg.hidden_size as u32,
                     num_layers: 0,
                     max_rank: 0,
                     scale: 0.0,
-                };
-                let raw = unsafe {
-                    std::slice::from_raw_parts(
-                        &hdr as *const Abl4VramHeader as *const u8,
-                        std::mem::size_of::<Abl4VramHeader>(),
-                    )
-                };
-                self.rt
-                    .copy_htod_async(self.abl4_slot, raw, self.rt.compute_stream)?;
+                });
+                self.abl4_host_shadow = hdr_bytes.to_vec();
+                if !self.demoted {
+                    self.abl4_buf.copy_from_slice_async(
+                        0,
+                        &self.abl4_host_shadow,
+                        self.rt.compute_stream,
+                    )?;
+                }
                 self.adapter_identity = compute_adapter_identity_hash(None, 0.0, None, 0.0);
             }
             Some(af) => {
@@ -1784,19 +2567,13 @@ impl<'a> MuseGlimmerModel<'a> {
                     )));
                 }
                 let mut buf = vec![0u8; total];
-                let hdr = Abl4VramHeader {
+                let hdr_bytes = encode_abl4_header_bytes(Abl4VramHeader {
                     hidden_size: h as u32,
                     num_layers: nl as u32,
                     max_rank: kmax as u32,
                     scale,
-                };
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        &hdr as *const Abl4VramHeader as *const u8,
-                        buf.as_mut_ptr(),
-                        16,
-                    );
-                }
+                });
+                buf[0..16].copy_from_slice(&hdr_bytes);
                 for (idx, layer) in af.layers.iter().enumerate() {
                     let base = 16 + idx * layer_stride;
                     buf[base..base + 4].copy_from_slice(&(layer.rank as u32).to_le_bytes());
@@ -1814,13 +2591,20 @@ impl<'a> MuseGlimmerModel<'a> {
                         off += 4;
                     }
                 }
-                self.rt
-                    .copy_htod_async(self.abl4_slot, &buf, self.rt.compute_stream)?;
+                self.abl4_host_shadow = buf;
+                if !self.demoted {
+                    self.abl4_buf.copy_from_slice_async(
+                        0,
+                        &self.abl4_host_shadow,
+                        self.rt.compute_stream,
+                    )?;
+                }
                 self.abl4_active = true;
                 self.abl4_scale = scale;
                 self.adapter_identity = compute_adapter_identity_hash(Some(af), scale, None, 0.0);
             }
         }
+        self.adapter_warm_bundle.clear_shadow();
         for slot in 0..GLIMMER_MAX_BATCH {
             self.clear_spec_state(slot);
         }
@@ -1836,11 +2620,11 @@ impl<'a> MuseGlimmerModel<'a> {
     }
 }
 
-fn alloc_glimmer_scratch<'a>(
-    rt: &'a CudaRuntime,
+fn alloc_glimmer_scratch(
+    rt: &Arc<CudaRuntime>,
     cfg: &MuseGlimmerConfig,
     stage_cap_bytes: usize,
-) -> Result<GlimmerScratch<'a>, ModelError> {
+) -> Result<GlimmerScratch, ModelError> {
     let e = cfg.hidden_size;
     let f = cfg.feed_forward_length;
     let qd = cfg.q_dim();
@@ -1957,32 +2741,21 @@ fn alloc_glimmer_scratch<'a>(
     let o_tree_anc = take(GLIMMER_MAX_BATCH * GLIMMER_MAX_VERIFY_ROWS * 16);
     let o_tree_w0 = take(64);
     let o_df_tree_pairs = take(32 * 16 * 16 * 4);
-    let o_df_tree_out = take(std::mem::size_of::<GlDraftTreeOutHost>());
+    let o_df_tree_out = take(GL_DRAFT_TREE_OUT_BYTES);
     let o_kv_ptrs = take(GLIMMER_MAX_BATCH * cfg.block_count.max(1) * 2 * 8);
     let o_layer_is_swa = take(cfg.block_count.max(1));
 
     let slab_bytes = align_up(cur, TENSOR_ALIGN);
-    let slab = rt.alloc_bytes(slab_bytes)?;
-    let io_bytes = align_up(std::mem::size_of::<GlimmerHostIoPage>(), DIRECT_IO_ALIGN);
-    let host_io = match PinnedHostMmap::alloc_and_register(rt, io_bytes, 0) {
-        Ok(h) => h,
-        Err(err) => {
-            let _ = rt.free_bytes(slab);
-            return Err(ModelError::Cuda(err));
-        }
-    };
+    let slab_buf = GpuBuffer::alloc(rt, slab_bytes)?;
+    let slab = slab_buf.dev_ptr();
+    let io_bytes = align_up(IO_PAGE_TOTAL_BYTES, DIRECT_IO_ALIGN);
+    let host_io = PinnedHostMmap::alloc_and_register(rt, io_bytes, 0)?;
     let logits_host_bytes = align_up((max_dec * vs * 4).max(max_m * e * 4), DIRECT_IO_ALIGN);
-    let host_logits = match PinnedHostMmap::alloc_and_register(rt, logits_host_bytes, 0) {
-        Ok(h) => h,
-        Err(err) => {
-            drop(host_io);
-            let _ = rt.free_bytes(slab);
-            return Err(ModelError::Cuda(err));
-        }
-    };
+    let host_logits = PinnedHostMmap::alloc_and_register(rt, logits_host_bytes, 0)?;
 
     Ok(GlimmerScratch {
-        slab,
+        slab_buf,
+        slab_base: slab,
         slab_bytes,
         d_tokens: slab + o_tokens as u64,
         d_positions: slab + o_positions as u64,
@@ -2055,18 +2828,27 @@ fn alloc_glimmer_scratch<'a>(
     })
 }
 
-impl Drop for MuseGlimmerModel<'_> {
+impl Drop for MuseGlimmerModel {
     fn drop(&mut self) {
         let _ = self.rt.bind_current_thread();
         let _ = self.rt.blocking_sync_compute();
         let _ = self.rt.blocking_sync_copy();
+        if let Some(ref hb) = self.host_memory_broker {
+            for &cid in &self.host_warm_client_ids {
+                hb.unregister_client(cid);
+            }
+            hb.record_accounted_bytes(
+                EvictionTier::AccountedPinned,
+                -(self.accounted_pinned_bytes as isize),
+            );
+        }
         self.vision_state = None;
         self.decode_graphs.clear();
         self.dflash_graphs.clear();
-        let _ = self.rt.free_bytes(self.scratch.slab);
-        let _ = self.rt.free_bytes(self.kv_slab);
-        let _ = self.rt.free_bytes(self.abl4_slot);
-        let _ = self.rt.free_bytes(self.norms_slab);
-        let _ = self.rt.free_bytes(self.dense_slab);
+        let _ = self.kv_arena.unmap_all();
+        self.vram_broker.unregister_owner(self.kv_owner_id);
+        if self.owns_private_vram_broker {
+            let _ = self.vram_broker.release_all_free_slabs();
+        }
     }
 }

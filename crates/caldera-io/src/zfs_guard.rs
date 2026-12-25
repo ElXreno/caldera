@@ -1,4 +1,4 @@
-use crate::IoError;
+use crate::{DIRECT_IO_ALIGN, HostMmapBuffer, IoError};
 use caldera_hal::{FsKind, detect_fs_kind};
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -290,6 +290,142 @@ impl DirectFile {
             return Ok(false);
         }
         Err(IoError::Os(err))
+    }
+
+    fn pread_raw_once(
+        &self,
+        dst_ptr: *mut u8,
+        read_len: usize,
+        file_offset: u64,
+    ) -> Result<usize, IoError> {
+        let off = i64::try_from(file_offset)
+            .map_err(|_| IoError::InvalidArg("file_offset overflows off_t".into()))?;
+        loop {
+            let rc = unsafe {
+                libc::pread(
+                    self.fd,
+                    dst_ptr as *mut libc::c_void,
+                    read_len,
+                    off as libc::off_t,
+                )
+            };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(IoError::Os(err));
+            }
+            return Ok(rc as usize);
+        }
+    }
+
+    pub fn read_exact_into_mmap(
+        &self,
+        file_offset: u64,
+        dst: &mut HostMmapBuffer,
+        dst_offset: usize,
+        len: usize,
+    ) -> Result<(), IoError> {
+        let dst_end = dst_offset
+            .checked_add(len)
+            .ok_or_else(|| IoError::InvalidArg("dst_offset + len overflow".into()))?;
+        if dst_end > dst.len() {
+            return Err(IoError::BufferTooSmall {
+                required: dst_end,
+                available: dst.len(),
+            });
+        }
+        if len == 0 {
+            return Ok(());
+        }
+
+        let max_direct_chunk: usize = 64 << 20;
+        let dst_addr = (dst.as_ptr() as usize).saturating_add(dst_offset);
+        let aligned_start = file_offset.is_multiple_of(DIRECT_IO_ALIGN as u64)
+            && dst_addr.is_multiple_of(DIRECT_IO_ALIGN);
+
+        if !self.direct_io {
+            let mut done = 0usize;
+            while done < len {
+                let take = (len - done).min(max_direct_chunk);
+                let ptr = unsafe { dst.as_mut_ptr().add(dst_offset + done) };
+                let got = self.pread_raw_once(ptr, take, file_offset + done as u64)?;
+                if got == 0 {
+                    return Err(IoError::UnexpectedEof);
+                }
+                done += got;
+            }
+            return Ok(());
+        }
+
+        let mut cur_file = file_offset;
+        let mut cur_dst = dst_offset;
+        let mut rem = len;
+
+        if aligned_start {
+            let aligned_body = (rem / DIRECT_IO_ALIGN) * DIRECT_IO_ALIGN;
+            let mut body_done = 0usize;
+            while body_done < aligned_body {
+                let take = (aligned_body - body_done).min(max_direct_chunk);
+                let ptr = unsafe { dst.as_mut_ptr().add(cur_dst + body_done) };
+                let got = self.pread_raw_once(ptr, take, cur_file + body_done as u64)?;
+                if got == 0 {
+                    return Err(IoError::UnexpectedEof);
+                }
+                if !got.is_multiple_of(DIRECT_IO_ALIGN) && body_done + got < aligned_body {
+                    return Err(IoError::UnexpectedEof);
+                }
+                body_done += got;
+            }
+            cur_file += aligned_body as u64;
+            cur_dst += aligned_body;
+            rem -= aligned_body;
+        }
+
+        if rem == 0 {
+            return Ok(());
+        }
+
+        let stage_cap = ((rem + DIRECT_IO_ALIGN * 2).div_ceil(DIRECT_IO_ALIGN) * DIRECT_IO_ALIGN)
+            .clamp(DIRECT_IO_ALIGN * 2, 4 << 20);
+        let mut stage = HostMmapBuffer::alloc(stage_cap, 0)?;
+
+        while rem > 0 {
+            let aligned_off = cur_file & !(DIRECT_IO_ALIGN as u64 - 1);
+            let lead = (cur_file - aligned_off) as usize;
+            let max_payload = stage.len() - lead;
+            let copy_len = rem.min(max_payload);
+            let aligned_len = (lead + copy_len).div_ceil(DIRECT_IO_ALIGN) * DIRECT_IO_ALIGN;
+
+            let mut win_got = 0usize;
+            while win_got < lead + copy_len {
+                let got = self.pread_raw_once(
+                    unsafe { stage.as_mut_ptr().add(win_got) },
+                    aligned_len - win_got,
+                    aligned_off + win_got as u64,
+                )?;
+                if got == 0 {
+                    break;
+                }
+                win_got += got;
+                if !got.is_multiple_of(DIRECT_IO_ALIGN) {
+                    break;
+                }
+            }
+            if win_got < lead + copy_len {
+                return Err(IoError::UnexpectedEof);
+            }
+            let src_slice = stage
+                .as_slice_range(lead, copy_len)
+                .ok_or_else(|| IoError::InvalidArg("stage slice out of bounds".into()))?;
+            dst.copy_from_slice_at(cur_dst, src_slice)?;
+            cur_file += copy_len as u64;
+            cur_dst += copy_len;
+            rem -= copy_len;
+        }
+
+        Ok(())
     }
 }
 

@@ -788,8 +788,16 @@ async fn live_tcp_openai_and_anthropic_sse_backed_by_real_gpu_engine() {
             "expert_hit_pct",
             "active_requests",
             "loop_breaker_events",
+            "models",
+            "vram_broker",
+            "host_memory_broker",
+            "gpu_scheduler",
         ],
     );
+    assert!(tval["models"].is_array());
+    assert!(tval["vram_broker"].is_object());
+    assert!(tval["host_memory_broker"].is_object());
+    assert!(tval["gpu_scheduler"].is_object());
 
     let (st_tap, body_tap) = http_req(
         addr,

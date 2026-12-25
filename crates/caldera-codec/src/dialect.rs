@@ -111,6 +111,13 @@ impl ChatDialect {
             ChatDialect::MuseGlimmer => MUSE_GLIMMER_DEFAULT_TEMPLATE,
         }
     }
+
+    pub fn profile(
+        self,
+        vocab: &impl crate::profile::VocabLookup,
+    ) -> crate::profile::DialectProfile {
+        crate::profile::DialectProfile::for_dialect(self, vocab)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -10,11 +10,12 @@ use crate::{
     CU_TENSOR_MAP_DATA_TYPE_UINT16, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
     CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_SWIZZLE_128B,
     CU_TENSOR_MAP_SWIZZLE_NONE, CuDevicePtr, CuFunction, CuModule, CuStream, CuTensorMap,
-    CudaError, CudaRuntime, NvrtcApi, PdlLaunchConfig, cu_ok,
+    CudaError, CudaRuntime, CudaRuntimeRef, NvrtcApi, PdlLaunchConfig, cu_ok,
 };
 use caldera_hal::DType;
 use std::ffi::{CString, c_void};
 use std::path::Path;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy)]
 pub struct RmsNormParams {
@@ -2004,8 +2005,8 @@ pub struct Qwen4DFlash2CandidatePathParams {
     pub enable_pdl: bool,
 }
 
-pub struct KernelLibrary<'a> {
-    rt: &'a CudaRuntime,
+pub struct KernelLibrary {
+    rt: Arc<CudaRuntime>,
     general_module: CuModule,
     mma_module: Option<CuModule>,
     mistral5_general_module: CuModule,
@@ -2233,8 +2234,8 @@ pub struct KernelLibrary<'a> {
     qwen4_dflash2_candidate_path_fn: Option<CuFunction>,
 }
 
-unsafe impl Send for KernelLibrary<'_> {}
-unsafe impl Sync for KernelLibrary<'_> {}
+unsafe impl Send for KernelLibrary {}
+unsafe impl Sync for KernelLibrary {}
 
 fn load_module_fn(rt: &CudaRuntime, module: CuModule, name: &str) -> Result<CuFunction, CudaError> {
     let cname = CString::new(name).unwrap();
@@ -2249,8 +2250,14 @@ fn load_module_fn(rt: &CudaRuntime, module: CuModule, name: &str) -> Result<CuFu
     Ok(func)
 }
 
-impl<'a> KernelLibrary<'a> {
-    pub fn load(rt: &'a CudaRuntime, cache_dir: Option<&Path>) -> Result<Self, CudaError> {
+impl KernelLibrary {
+    pub fn runtime(&self) -> &Arc<CudaRuntime> {
+        &self.rt
+    }
+
+    pub fn load(rt: impl CudaRuntimeRef, cache_dir: Option<&Path>) -> Result<Self, CudaError> {
+        let rt_arc = rt.into_runtime_arc();
+        let rt: &CudaRuntime = &rt_arc;
         rt.bind_current_thread()?;
         let nvrtc = NvrtcApi::load()?;
         let default_cache = if cache_dir.is_none() {
@@ -3096,7 +3103,7 @@ impl<'a> KernelLibrary<'a> {
             };
 
             Ok(Self {
-                rt,
+                rt: Arc::clone(&rt_arc),
                 general_module,
                 mma_module,
                 mistral5_general_module,
@@ -3652,7 +3659,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([p.rows, 1, 1], [256, 1, 1], smem, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn rope_inplace(&self, stream: CuStream, mut p: RopeParams) -> Result<(), CudaError> {
@@ -3704,7 +3711,7 @@ impl<'a> KernelLibrary<'a> {
             0,
             p.enable_pdl,
         );
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn swiglu(&self, stream: CuStream, mut p: SwigluParams) -> Result<(), CudaError> {
@@ -3730,7 +3737,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([grid_x, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn decode_gemv(&self, stream: CuStream, mut p: DecodeGemvParams) -> Result<(), CudaError> {
@@ -3757,12 +3764,12 @@ impl<'a> KernelLibrary<'a> {
             (DType::Bf16, DType::F32) => {
                 let grid_x = p.n.div_ceil(4);
                 let cfg = PdlLaunchConfig::new([grid_x, 1, 1], [128, 1, 1], 0, p.enable_pdl);
-                unsafe { cfg.launch(self.rt, self.decode_gemv_bf16_f32, stream, &mut args) }
+                unsafe { cfg.launch(&self.rt, self.decode_gemv_bf16_f32, stream, &mut args) }
             }
             (DType::Bf16, DType::Bf16) => {
                 let grid_x = p.n.div_ceil(4);
                 let cfg = PdlLaunchConfig::new([grid_x, 1, 1], [128, 1, 1], 0, p.enable_pdl);
-                unsafe { cfg.launch(self.rt, self.decode_gemv_bf16_bf16, stream, &mut args) }
+                unsafe { cfg.launch(&self.rt, self.decode_gemv_bf16_bf16, stream, &mut args) }
             }
             (DType::Q8_0, DType::F32) => {
                 if !p.k.is_multiple_of(32) {
@@ -3773,7 +3780,7 @@ impl<'a> KernelLibrary<'a> {
                 }
                 let grid_x = p.n.div_ceil(4);
                 let cfg = PdlLaunchConfig::new([grid_x, 1, 1], [128, 1, 1], 0, p.enable_pdl);
-                unsafe { cfg.launch(self.rt, self.decode_gemv_q8_0_f32, stream, &mut args) }
+                unsafe { cfg.launch(&self.rt, self.decode_gemv_q8_0_f32, stream, &mut args) }
             }
             (DType::MxFp4, DType::F32) => {
                 if !p.k.is_multiple_of(32) {
@@ -3787,7 +3794,7 @@ impl<'a> KernelLibrary<'a> {
                 })?;
                 let grid_x = p.n.div_ceil(16);
                 let cfg = PdlLaunchConfig::new([grid_x, 1, 1], [128, 1, 1], 0, p.enable_pdl);
-                unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+                unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
             }
             (wd, od) => Err(CudaError::Unsupported(format!(
                 "decode_gemv unsupported weight={wd:?} out={od:?}"
@@ -3825,7 +3832,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([grid_x, 1, 1], [128, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn decode_gemv_mxfp4_quantized(
@@ -3857,7 +3864,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([grid_x, 1, 1], [128, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn kv_cache_append(
@@ -3885,7 +3892,14 @@ impl<'a> KernelLibrary<'a> {
                     &mut p.start_pos as *mut u32 as *mut c_void,
                 ];
                 let cfg = PdlLaunchConfig::new(grid, [block_x, 1, 1], 0, false);
-                unsafe { cfg.launch(self.rt, self.kv_cache_append_f32_to_bf16, stream, &mut args) }
+                unsafe {
+                    cfg.launch(
+                        &self.rt,
+                        self.kv_cache_append_f32_to_bf16,
+                        stream,
+                        &mut args,
+                    )
+                }
             }
             (DType::Bf16, DType::Bf16) => {
                 let mut args: [*mut c_void; 10] = [
@@ -3903,7 +3917,7 @@ impl<'a> KernelLibrary<'a> {
                 let cfg = PdlLaunchConfig::new(grid, [block_x, 1, 1], 0, false);
                 unsafe {
                     cfg.launch(
-                        self.rt,
+                        &self.rt,
                         self.kv_cache_append_bf16_to_bf16,
                         stream,
                         &mut args,
@@ -3928,7 +3942,7 @@ impl<'a> KernelLibrary<'a> {
                     &mut inv_v as *mut f32 as *mut c_void,
                 ];
                 let cfg = PdlLaunchConfig::new(grid, [block_x, 1, 1], 0, false);
-                unsafe { cfg.launch(self.rt, self.kv_cache_append_f32_to_fp8, stream, &mut args) }
+                unsafe { cfg.launch(&self.rt, self.kv_cache_append_f32_to_fp8, stream, &mut args) }
             }
             (DType::Bf16, DType::Fp8E4m3) => {
                 let mut inv_k = 1.0f32 / p.k_scale;
@@ -3948,7 +3962,14 @@ impl<'a> KernelLibrary<'a> {
                     &mut inv_v as *mut f32 as *mut c_void,
                 ];
                 let cfg = PdlLaunchConfig::new(grid, [block_x, 1, 1], 0, false);
-                unsafe { cfg.launch(self.rt, self.kv_cache_append_bf16_to_fp8, stream, &mut args) }
+                unsafe {
+                    cfg.launch(
+                        &self.rt,
+                        self.kv_cache_append_bf16_to_fp8,
+                        stream,
+                        &mut args,
+                    )
+                }
             }
             (id, cd) => Err(CudaError::Unsupported(format!(
                 "kv_cache_append unsupported in={id:?} cache={cd:?}"
@@ -4000,7 +4021,7 @@ impl<'a> KernelLibrary<'a> {
                 ];
                 unsafe {
                     cfg.launch(
-                        self.rt,
+                        &self.rt,
                         self.paged_gqa_attention_f32_bf16,
                         stream,
                         &mut args,
@@ -4027,7 +4048,7 @@ impl<'a> KernelLibrary<'a> {
                 ];
                 unsafe {
                     cfg.launch(
-                        self.rt,
+                        &self.rt,
                         self.paged_gqa_attention_bf16_bf16,
                         stream,
                         &mut args,
@@ -4054,7 +4075,14 @@ impl<'a> KernelLibrary<'a> {
                     &mut causal as *mut u32 as *mut c_void,
                     &mut pdl as *mut u32 as *mut c_void,
                 ];
-                unsafe { cfg.launch(self.rt, self.paged_gqa_attention_f32_fp8, stream, &mut args) }
+                unsafe {
+                    cfg.launch(
+                        &self.rt,
+                        self.paged_gqa_attention_f32_fp8,
+                        stream,
+                        &mut args,
+                    )
+                }
             }
             (DType::Bf16, DType::Fp8E4m3) => {
                 let mut args: [*mut c_void; 17] = [
@@ -4078,7 +4106,7 @@ impl<'a> KernelLibrary<'a> {
                 ];
                 unsafe {
                     cfg.launch(
-                        self.rt,
+                        &self.rt,
                         self.paged_gqa_attention_bf16_fp8,
                         stream,
                         &mut args,
@@ -4119,7 +4147,7 @@ impl<'a> KernelLibrary<'a> {
             &mut p.vocab_size as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([p.num_tokens, grid_y, 1], [256, 1, 1], 0, false);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn softmax(&self, stream: CuStream, mut p: SoftmaxParams) -> Result<(), CudaError> {
@@ -4144,7 +4172,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([p.rows, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn argmax(&self, stream: CuStream, mut p: ArgmaxParams) -> Result<(), CudaError> {
@@ -4168,7 +4196,7 @@ impl<'a> KernelLibrary<'a> {
             &mut p.cols as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([p.rows, 1, 1], [256, 1, 1], 0, false);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn add_bias(&self, stream: CuStream, mut p: AddBiasParams) -> Result<(), CudaError> {
@@ -4195,7 +4223,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([grid_x, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn wide_residual_step(
@@ -4226,7 +4254,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([p.rows, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, self.wide_residual_step_fn, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, self.wide_residual_step_fn, stream, &mut args) }
     }
 
     pub fn wide_residual_step_abl4(
@@ -4261,7 +4289,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([p.rows, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, self.wide_residual_step_abl4_fn, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, self.wide_residual_step_abl4_fn, stream, &mut args) }
     }
 
     pub fn mxfp8_quantize_x_2term(
@@ -4302,7 +4330,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([grid_x, p.rows, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4342,7 +4370,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([grid_x, rows, 1], [256, 1, 1], 0, enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn gdp_gate_norm_q2term(
@@ -4378,7 +4406,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([p.num_tokens, p.n_heads, 1], [32, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn wide_residual_step_abl4_q2term(
@@ -4418,7 +4446,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([p.rows, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn mxfp8_decode_gemv(
@@ -4452,7 +4480,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([grid_x, 1, 1], [block_x, 1, 1], smem_bytes, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn mxfp8_decode_gemv_prequant(
@@ -4510,7 +4538,7 @@ impl<'a> KernelLibrary<'a> {
             smem_bytes,
             p.enable_pdl,
         );
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn mxfp8_prefill_gemm_prequant(
@@ -4559,7 +4587,7 @@ impl<'a> KernelLibrary<'a> {
                 39_936,
                 p.enable_pdl,
             );
-            unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+            unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
         } else if p.m > 32 && p.n >= 128 && ctas_128x64 >= 48 {
             let func = self.mxfp8_prefill_gemm_qmma_128x64_fn.ok_or_else(|| {
                 CudaError::Unsupported("MXFP8 QMMA.SF.16832.F32 requires SM120".to_string())
@@ -4570,7 +4598,7 @@ impl<'a> KernelLibrary<'a> {
                 26_880,
                 p.enable_pdl,
             );
-            unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+            unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
         } else {
             let func = self.mxfp8_prefill_gemm_qmma_64x32_fn.ok_or_else(|| {
                 CudaError::Unsupported("MXFP8 QMMA.SF.16832.F32 requires SM120".to_string())
@@ -4581,7 +4609,7 @@ impl<'a> KernelLibrary<'a> {
                 0,
                 p.enable_pdl,
             );
-            unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+            unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
         }
     }
 
@@ -4619,7 +4647,7 @@ impl<'a> KernelLibrary<'a> {
             PdlLaunchConfig::new([n_chunks.div_ceil(4), cur_n, 1], [128, 1, 1], 0, enable_pdl);
         unsafe {
             cfg.launch(
-                self.rt,
+                &self.rt,
                 self.dequant_mxfp8_tile_to_bf16_fn,
                 stream,
                 &mut args,
@@ -4676,7 +4704,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([blocks_x, p.rows, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn gdp_gate_norm_planes(
@@ -4716,7 +4744,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([blocks_x, p.num_tokens, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn mxfp8_dense_planes(
@@ -4816,7 +4844,7 @@ impl<'a> KernelLibrary<'a> {
                 MX8_TMA_SMEM_BYTES,
                 p.enable_pdl,
             );
-            return unsafe { cfg.launch(self.rt, tma_fn, stream, &mut args) };
+            return unsafe { cfg.launch(&self.rt, tma_fn, stream, &mut args) };
         }
 
         let func = self.mx8_dense_cpasync_fn.ok_or_else(|| {
@@ -4850,7 +4878,7 @@ impl<'a> KernelLibrary<'a> {
             MX8_CPASYNC_SMEM_BYTES,
             p.enable_pdl,
         );
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn mxfp8_dense_planes_relu2(
@@ -4933,7 +4961,7 @@ impl<'a> KernelLibrary<'a> {
                 MX8_TMA_SMEM_BYTES,
                 p.enable_pdl,
             );
-            return unsafe { cfg.launch(self.rt, tma_fn, stream, &mut args) };
+            return unsafe { cfg.launch(&self.rt, tma_fn, stream, &mut args) };
         }
 
         let func = self.mx8_dense_cpasync_relu2_fn.ok_or_else(|| {
@@ -4965,7 +4993,7 @@ impl<'a> KernelLibrary<'a> {
             MX8_CPASYNC_SMEM_BYTES,
             p.enable_pdl,
         );
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn mxfp8_prefill_gemm_native(
@@ -5096,7 +5124,7 @@ impl<'a> KernelLibrary<'a> {
         ];
         let threads = p.num_groups.next_power_of_two().clamp(32, 1024);
         let cfg = PdlLaunchConfig::new([1, 1, 1], [threads, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn mxfp4_moe_w4a8_gemm(
@@ -5193,7 +5221,7 @@ impl<'a> KernelLibrary<'a> {
         };
         let mut args: [*mut c_void; 1] = [&mut kern_args as *mut W4A8MoeArgs as *mut c_void];
         let cfg = PdlLaunchConfig::new([grid_x, 1, 1], [256, 1, 1], smem_bytes, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn mx_head_proxy_pack(
@@ -5228,7 +5256,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([n_chunks, n_tiles, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn mx_screen_top1_scratch_bytes(m: u32, k: u32) -> usize {
@@ -5339,7 +5367,7 @@ impl<'a> KernelLibrary<'a> {
         ];
         let q_cfg =
             PdlLaunchConfig::new([n_blks.div_ceil(8), p.m, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { q_cfg.launch(self.rt, q_fn, stream, &mut q_args)? };
+        unsafe { q_cfg.launch(&self.rt, q_fn, stream, &mut q_args)? };
 
         let (wq_off, sc_off, _, _) = mx_head_proxy_offsets(p.vocab, p.k);
         let mut wq_ptr = p.proxy_buf + wq_off as u64;
@@ -5363,7 +5391,7 @@ impl<'a> KernelLibrary<'a> {
                 score_smem,
                 p.enable_pdl,
             );
-            unsafe { s_cfg.launch(self.rt, score_fn, stream, &mut s_args)? };
+            unsafe { s_cfg.launch(&self.rt, score_fn, stream, &mut s_args)? };
         } else {
             let score_smem = (n_blks * 16 + warps * 144 + 128) * 4;
             let mut s_args: [*mut c_void; 10] = [
@@ -5384,7 +5412,7 @@ impl<'a> KernelLibrary<'a> {
                 score_smem,
                 p.enable_pdl,
             );
-            unsafe { s_cfg.launch(self.rt, score_fn, stream, &mut s_args)? };
+            unsafe { s_cfg.launch(&self.rt, score_fn, stream, &mut s_args)? };
         }
 
         let mut e_args: [*mut c_void; 13] = [
@@ -5403,7 +5431,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let e_cfg = PdlLaunchConfig::new([exact_grid, p.m, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { e_cfg.launch(self.rt, exact_fn, stream, &mut e_args)? };
+        unsafe { e_cfg.launch(&self.rt, exact_fn, stream, &mut e_args)? };
 
         let mut n_blocks = exact_grid;
         let mut n_p0_blocks = score_grid;
@@ -5421,7 +5449,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let r_cfg = PdlLaunchConfig::new([p.m, 1, 1], [128, 1, 1], 0, p.enable_pdl);
-        unsafe { r_cfg.launch(self.rt, red_fn, stream, &mut r_args) }
+        unsafe { r_cfg.launch(&self.rt, red_fn, stream, &mut r_args) }
     }
 
     pub fn mx_vhead_scratch_bytes(m: u32, k: u32) -> usize {
@@ -5482,7 +5510,7 @@ impl<'a> KernelLibrary<'a> {
             0,
             p.enable_pdl,
         );
-        unsafe { q_cfg.launch(self.rt, q_fn, stream, &mut q_args)? };
+        unsafe { q_cfg.launch(&self.rt, q_fn, stream, &mut q_args)? };
 
         let (wq_off, sc_off, _, _) = mx_head_proxy_offsets(p.vocab, p.k);
         let mut wq_ptr = p.proxy_buf + wq_off as u64;
@@ -5514,7 +5542,7 @@ impl<'a> KernelLibrary<'a> {
             score_smem,
             p.enable_pdl,
         );
-        unsafe { s_cfg.launch(self.rt, score_fn, stream, &mut s_args)? };
+        unsafe { s_cfg.launch(&self.rt, score_fn, stream, &mut s_args)? };
 
         let rescore_grid = (sm_count * 2).min(p.vocab.div_ceil(2048).max(1)).max(1);
         let mut rs_args: [*mut c_void; 11] = [
@@ -5531,7 +5559,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let rs_cfg = PdlLaunchConfig::new([rescore_grid, 1, 1], [512, 1, 1], 0, p.enable_pdl);
-        unsafe { rs_cfg.launch(self.rt, rescore_fn, stream, &mut rs_args)? };
+        unsafe { rs_cfg.launch(&self.rt, rescore_fn, stream, &mut rs_args)? };
 
         let fb_grid = (sm_count * 2).min(p.vocab.div_ceil(8).max(1)).max(1);
         let mut fb_args: [*mut c_void; 10] = [
@@ -5547,7 +5575,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let fb_cfg = PdlLaunchConfig::new([fb_grid, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { fb_cfg.launch(self.rt, fallback_fn, stream, &mut fb_args)? };
+        unsafe { fb_cfg.launch(&self.rt, fallback_fn, stream, &mut fb_args)? };
 
         if p.out_token_ids != 0 {
             let mut am_args: [*mut c_void; 7] = [
@@ -5560,7 +5588,7 @@ impl<'a> KernelLibrary<'a> {
                 &mut pdl as *mut u32 as *mut c_void,
             ];
             let am_cfg = PdlLaunchConfig::new([p.m, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-            unsafe { am_cfg.launch(self.rt, argmax_fn, stream, &mut am_args)? };
+            unsafe { am_cfg.launch(&self.rt, argmax_fn, stream, &mut am_args)? };
         }
         Ok(())
     }
@@ -5593,7 +5621,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([grid_x, p.rows, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn mxfp4_moe_grouped_gemv(
@@ -5638,7 +5666,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([grid_x, p.num_tasks, 1], [block_x, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn mxfp4_moe_grouped_gemv_prequant(
@@ -5694,7 +5722,7 @@ impl<'a> KernelLibrary<'a> {
                 smem_bytes,
                 p.enable_pdl,
             );
-            return unsafe { cfg.launch(self.rt, warp_fn, stream, &mut args) };
+            return unsafe { cfg.launch(&self.rt, warp_fn, stream, &mut args) };
         }
         let grid_x = p.n.div_ceil(16);
         let block_x = if p.k >= 2048 && grid_x * p.num_tasks < 800 {
@@ -5719,7 +5747,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([grid_x, p.num_tasks, 1], [block_x, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn mxfp4_moe_prefill_grouped_gemm(
@@ -5771,7 +5799,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([grid_x, grid_y, grid_z], [128, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn mxfp4_moe_prefill_grouped_gemm_prequant(
@@ -5839,7 +5867,7 @@ impl<'a> KernelLibrary<'a> {
                     smem_bytes,
                     p.enable_pdl,
                 );
-                return unsafe { cfg.launch(self.rt, warp_fn, stream, &mut args) };
+                return unsafe { cfg.launch(&self.rt, warp_fn, stream, &mut args) };
             }
             let grid_x = p.n.div_ceil(16);
             let block_x = if p.k >= 2048 && grid_x * p.num_groups < 800 {
@@ -5849,7 +5877,7 @@ impl<'a> KernelLibrary<'a> {
             };
             let cfg =
                 PdlLaunchConfig::new([grid_x, p.num_groups, 1], [block_x, 1, 1], 0, p.enable_pdl);
-            return unsafe { cfg.launch(self.rt, small_fn, stream, &mut args) };
+            return unsafe { cfg.launch(&self.rt, small_fn, stream, &mut args) };
         }
         let mut args: [*mut c_void; 18] = [
             &mut p.qx as *mut CuDevicePtr as *mut c_void,
@@ -5888,7 +5916,7 @@ impl<'a> KernelLibrary<'a> {
                     0,
                     p.enable_pdl,
                 );
-                return unsafe { cfg.launch(self.rt, f_64x32, stream, &mut args) };
+                return unsafe { cfg.launch(&self.rt, f_64x32, stream, &mut args) };
             }
             if p.n <= 1024
                 && p.num_groups <= 32
@@ -5904,7 +5932,7 @@ impl<'a> KernelLibrary<'a> {
                     0,
                     p.enable_pdl,
                 );
-                return unsafe { cfg.launch(self.rt, f_64x64, stream, &mut args) };
+                return unsafe { cfg.launch(&self.rt, f_64x64, stream, &mut args) };
             }
             if let Some(f_128x64) = self.mxfp4_moe_prefill_gemm_pq_128x64_fn {
                 let cfg = PdlLaunchConfig::new(
@@ -5917,7 +5945,7 @@ impl<'a> KernelLibrary<'a> {
                     0,
                     p.enable_pdl,
                 );
-                return unsafe { cfg.launch(self.rt, f_128x64, stream, &mut args) };
+                return unsafe { cfg.launch(&self.rt, f_128x64, stream, &mut args) };
             }
         }
         let grid_x = p.n.div_ceil(128);
@@ -5930,7 +5958,7 @@ impl<'a> KernelLibrary<'a> {
             (p.num_tasks, 1)
         };
         let cfg = PdlLaunchConfig::new([grid_x, grid_y, grid_z], [128, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn gdp_conv_prep(
@@ -5958,7 +5986,7 @@ impl<'a> KernelLibrary<'a> {
                 &mut pdl as *mut u32 as *mut c_void,
             ];
             let cfg = PdlLaunchConfig::new([grid_x, grid_y, p.batch], [256, 1, 1], 0, p.enable_pdl);
-            unsafe { cfg.launch(self.rt, self.gdp_conv_prep_prompt_fn, stream, &mut args) }?;
+            unsafe { cfg.launch(&self.rt, self.gdp_conv_prep_prompt_fn, stream, &mut args) }?;
             let mut st_args: [*mut c_void; 8] = [
                 &mut p.proj as *mut CuDevicePtr as *mut c_void,
                 &mut p.conv_state as *mut CuDevicePtr as *mut c_void,
@@ -5971,7 +5999,12 @@ impl<'a> KernelLibrary<'a> {
             ];
             let st_cfg = PdlLaunchConfig::new([grid_x, p.batch, 1], [256, 1, 1], 0, p.enable_pdl);
             return unsafe {
-                st_cfg.launch(self.rt, self.gdp_conv_state_update_fn, stream, &mut st_args)
+                st_cfg.launch(
+                    &self.rt,
+                    self.gdp_conv_state_update_fn,
+                    stream,
+                    &mut st_args,
+                )
             };
         }
         let mut args: [*mut c_void; 10] = [
@@ -5987,7 +6020,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([grid_x, p.batch, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, self.gdp_conv_prep_fn, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, self.gdp_conv_prep_fn, stream, &mut args) }
     }
 
     pub fn gdp_scan(&self, stream: CuStream, mut p: GdpScanParams) -> Result<(), CudaError> {
@@ -6020,7 +6053,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([p.n_heads, p.batch, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, self.gdp_scan_fn, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, self.gdp_scan_fn, stream, &mut args) }
     }
 
     pub fn gdp_gram(&self, stream: CuStream, mut p: GdpGramParams) -> Result<(), CudaError> {
@@ -6058,7 +6091,7 @@ impl<'a> KernelLibrary<'a> {
         ];
         let cfg =
             PdlLaunchConfig::new([n_chunks, p.n_heads, p.batch], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, self.gdp_gram_fn, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, self.gdp_gram_fn, stream, &mut args) }
     }
 
     pub fn gdp_scan_prompt(
@@ -6096,7 +6129,7 @@ impl<'a> KernelLibrary<'a> {
         ];
         let v_splits = p.v_dim.div_ceil(16);
         let cfg = PdlLaunchConfig::new([p.n_heads, v_splits, p.batch], [64, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, self.gdp_scan_prompt_fn, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, self.gdp_scan_prompt_fn, stream, &mut args) }
     }
 
     pub fn gdp_gram_tf32(&self, stream: CuStream, mut p: GdpGramParams) -> Result<(), CudaError> {
@@ -6137,7 +6170,7 @@ impl<'a> KernelLibrary<'a> {
         ];
         let cfg =
             PdlLaunchConfig::new([n_chunks, p.n_heads, p.batch], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn gdp_scan_prompt_tf32(
@@ -6177,7 +6210,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([p.n_heads, 4, p.batch], [64, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn gdp_gate_norm(
@@ -6208,7 +6241,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([p.num_tokens, p.n_heads, 1], [32, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, self.gdp_gate_norm_fn, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, self.gdp_gate_norm_fn, stream, &mut args) }
     }
 
     pub fn layernorm_f32(&self, stream: CuStream, mut p: LayerNormParams) -> Result<(), CudaError> {
@@ -6227,7 +6260,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([p.rows, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, self.layernorm_f32_fn, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, self.layernorm_f32_fn, stream, &mut args) }
     }
 
     pub fn sdsa_kv_store(
@@ -6265,7 +6298,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([p.num_tokens, 1, 1], [64, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, self.sdsa_kv_store_fn, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, self.sdsa_kv_store_fn, stream, &mut args) }
     }
 
     pub fn sdsa_idx_prepare(
@@ -6309,7 +6342,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([p.num_tokens, 1, 1], [block_x, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, self.sdsa_idx_prepare_fn, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, self.sdsa_idx_prepare_fn, stream, &mut args) }
     }
 
     pub fn sdsa_idx_scores(
@@ -6360,7 +6393,7 @@ impl<'a> KernelLibrary<'a> {
                 0,
                 p.enable_pdl,
             );
-            return unsafe { cfg.launch(self.rt, qmma_fn, stream, &mut args) };
+            return unsafe { cfg.launch(&self.rt, qmma_fn, stream, &mut args) };
         }
         if p.num_queries < 16
             && p.idx_heads == 4
@@ -6373,11 +6406,11 @@ impl<'a> KernelLibrary<'a> {
                 0,
                 p.enable_pdl,
             );
-            return unsafe { cfg.launch(self.rt, dec_fn, stream, &mut args) };
+            return unsafe { cfg.launch(&self.rt, dec_fn, stream, &mut args) };
         }
         let grid_x = p.max_kv_len.div_ceil(8);
         let cfg = PdlLaunchConfig::new([grid_x, p.num_queries, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, self.sdsa_idx_scores_fn, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, self.sdsa_idx_scores_fn, stream, &mut args) }
     }
 
     pub fn sdsa_idx_topk_scratch_bytes(top_k: u32) -> usize {
@@ -6456,7 +6489,7 @@ impl<'a> KernelLibrary<'a> {
                             0,
                             p.enable_pdl,
                         );
-                        unsafe { c_cfg.launch(self.rt, chunk_fn, stream, &mut c_args)? };
+                        unsafe { c_cfg.launch(&self.rt, chunk_fn, stream, &mut c_args)? };
 
                         if need_group {
                             let mut gcand_ptr = cnt_ptr + cnt_bytes as u64;
@@ -6486,7 +6519,7 @@ impl<'a> KernelLibrary<'a> {
                             );
                             unsafe {
                                 g_cfg.launch(
-                                    self.rt,
+                                    &self.rt,
                                     self.sdsa_idx_topk_group_fn,
                                     stream,
                                     &mut g_args,
@@ -6518,7 +6551,7 @@ impl<'a> KernelLibrary<'a> {
                             );
                             return unsafe {
                                 m_cfg.launch(
-                                    self.rt,
+                                    &self.rt,
                                     self.sdsa_idx_topk_merge_fn,
                                     stream,
                                     &mut m_args,
@@ -6549,7 +6582,7 @@ impl<'a> KernelLibrary<'a> {
                             p.enable_pdl,
                         );
                         return unsafe {
-                            m_cfg.launch(self.rt, self.sdsa_idx_topk_merge_fn, stream, &mut m_args)
+                            m_cfg.launch(&self.rt, self.sdsa_idx_topk_merge_fn, stream, &mut m_args)
                         };
                     }
                 }
@@ -6569,7 +6602,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([p.num_queries, 1, 1], [512, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, self.sdsa_idx_topk_fn, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, self.sdsa_idx_topk_fn, stream, &mut args) }
     }
 
     pub fn sdsa_attend(&self, stream: CuStream, mut p: SdsaAttendParams) -> Result<(), CudaError> {
@@ -6612,7 +6645,7 @@ impl<'a> KernelLibrary<'a> {
             && let Some(flash16_fn) = self.sdsa_attend_flash16_fn
         {
             let cfg = PdlLaunchConfig::new([p.num_queries, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-            return unsafe { cfg.launch(self.rt, flash16_fn, stream, &mut args) };
+            return unsafe { cfg.launch(&self.rt, flash16_fn, stream, &mut args) };
         }
         let use_grouped4 = p.num_queries >= 8
             && p.num_q_heads.is_multiple_of(4)
@@ -6646,7 +6679,7 @@ impl<'a> KernelLibrary<'a> {
             smem_bytes,
             p.enable_pdl,
         );
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn moe_router_sigmoid_top10(
@@ -6684,7 +6717,7 @@ impl<'a> KernelLibrary<'a> {
             );
             return unsafe {
                 cfg.launch(
-                    self.rt,
+                    &self.rt,
                     self.moe_router_sigmoid_top10_w32_fn,
                     stream,
                     &mut args,
@@ -6692,7 +6725,14 @@ impl<'a> KernelLibrary<'a> {
             };
         }
         let cfg = PdlLaunchConfig::new([p.num_tokens, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, self.moe_router_sigmoid_top10_fn, stream, &mut args) }
+        unsafe {
+            cfg.launch(
+                &self.rt,
+                self.moe_router_sigmoid_top10_fn,
+                stream,
+                &mut args,
+            )
+        }
     }
 
     pub fn moe_ring(&self, stream: CuStream, mut p: MoeRingParams) -> Result<(), CudaError> {
@@ -6722,7 +6762,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([1, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, self.moe_ring_fn, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, self.moe_ring_fn, stream, &mut args) }
     }
 
     pub fn moe_merge(&self, stream: CuStream, mut p: MoeMergeParams) -> Result<(), CudaError> {
@@ -6744,7 +6784,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([grid_x, p.batch, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, self.moe_merge_fn, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, self.moe_merge_fn, stream, &mut args) }
     }
 
     pub fn moe_group_hot_small(
@@ -6774,7 +6814,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([1, 1, 1], [32, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, self.moe_group_hot_small_fn, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, self.moe_group_hot_small_fn, stream, &mut args) }
     }
 
     pub fn relu2_q8_1(&self, stream: CuStream, mut p: Relu2Q81Params) -> Result<(), CudaError> {
@@ -6800,7 +6840,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([grid_x, p.rows, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, self.relu2_q8_1_fn, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, self.relu2_q8_1_fn, stream, &mut args) }
     }
 
     pub fn latent_combine(
@@ -6825,7 +6865,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([p.rows, 1, 1], [256, 1, 1], smem, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, self.latent_combine_fn, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, self.latent_combine_fn, stream, &mut args) }
     }
 
     pub fn abl4_full_rxr_rows(
@@ -6848,7 +6888,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([p.rows, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, self.abl4_full_rxr_rows_fn, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, self.abl4_full_rxr_rows_fn, stream, &mut args) }
     }
 
     pub fn lora_apply_gemv(
@@ -6873,7 +6913,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([grid_x, p.rows, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, self.lora_apply_gemv_fn, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, self.lora_apply_gemv_fn, stream, &mut args) }
     }
 
     pub fn embed_gather_dev(
@@ -6906,7 +6946,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([p.num_tokens, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn mxfp8_subset_lm_head_argmax_scratch_bytes(m: u32, k: u32) -> usize {
@@ -6982,7 +7022,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let block_cfg = PdlLaunchConfig::new([grid_x, 1, 1], [128, 1, 1], smem_bytes, p.enable_pdl);
-        unsafe { block_cfg.launch(self.rt, block_fn, stream, &mut block_args)? };
+        unsafe { block_cfg.launch(&self.rt, block_fn, stream, &mut block_args)? };
 
         let mut red_args: [*mut c_void; 5] = [
             &mut partials_ptr as *mut CuDevicePtr as *mut c_void,
@@ -6992,7 +7032,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let red_cfg = PdlLaunchConfig::new([p.m, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { red_cfg.launch(self.rt, reduce_fn, stream, &mut red_args) }
+        unsafe { red_cfg.launch(&self.rt, reduce_fn, stream, &mut red_args) }
     }
 
     pub fn nvfp4_blocks_to_planes(
@@ -7025,7 +7065,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([grid_x, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn nvfp4_decode_gemv(
@@ -7203,7 +7243,7 @@ impl<'a> KernelLibrary<'a> {
                 &mut pdl as *mut u32 as *mut c_void,
             ];
             let q_cfg = PdlLaunchConfig::new([1, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-            unsafe { q_cfg.launch(self.rt, quant_fn, stream, &mut q_args)? };
+            unsafe { q_cfg.launch(&self.rt, quant_fn, stream, &mut q_args)? };
 
             let mut gemv_epi = if epi_mode == 2 { 0u32 } else { epi_mode };
             let mut sk_args: [*mut c_void; 20] = [
@@ -7230,7 +7270,7 @@ impl<'a> KernelLibrary<'a> {
             ];
             let sk_cfg =
                 PdlLaunchConfig::new([n_tiles, split_k, grid_y], [256, 1, 1], 0, p.enable_pdl);
-            unsafe { sk_cfg.launch(self.rt, sk_fn, stream, &mut sk_args)? };
+            unsafe { sk_cfg.launch(&self.rt, sk_fn, stream, &mut sk_args)? };
 
             if split_k > 1 {
                 let red_fn = self.nvfp4_decode_m1_splitk_reduce_fn.ok_or_else(|| {
@@ -7257,7 +7297,7 @@ impl<'a> KernelLibrary<'a> {
                 ];
                 let r_cfg =
                     PdlLaunchConfig::new([p.n.div_ceil(256), 1, 1], [256, 1, 1], 0, p.enable_pdl);
-                unsafe { r_cfg.launch(self.rt, red_fn, stream, &mut r_args)? };
+                unsafe { r_cfg.launch(&self.rt, red_fn, stream, &mut r_args)? };
                 if epi_mode == 3 {
                     swiglu_done_in_reduce = true;
                 }
@@ -7291,7 +7331,7 @@ impl<'a> KernelLibrary<'a> {
             ];
             let cfg =
                 PdlLaunchConfig::new([grid_x, grid_y, 1], [256, 1, 1], smem_bytes, p.enable_pdl);
-            unsafe { cfg.launch(self.rt, m1_fn, stream, &mut args)? };
+            unsafe { cfg.launch(&self.rt, m1_fn, stream, &mut args)? };
         } else {
             let quant_fn = self.nvfp4_quantize_act_decode_fn.ok_or_else(|| {
                 CudaError::Unsupported("nvfp4_quantize_act_decode requires SM120".to_string())
@@ -7315,7 +7355,7 @@ impl<'a> KernelLibrary<'a> {
                 &mut pdl as *mut u32 as *mut c_void,
             ];
             let q_cfg = PdlLaunchConfig::new([p.m, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-            unsafe { q_cfg.launch(self.rt, quant_fn, stream, &mut q_args)? };
+            unsafe { q_cfg.launch(&self.rt, quant_fn, stream, &mut q_args)? };
 
             let grid_x = p.n.div_ceil(16);
             let grid_y = if epi_mode == 3 { 2 } else { 1 };
@@ -7342,7 +7382,7 @@ impl<'a> KernelLibrary<'a> {
                 &mut pdl as *mut u32 as *mut c_void,
             ];
             let g_cfg = PdlLaunchConfig::new([grid_x, grid_y, 1], [256, 1, 1], 0, p.enable_pdl);
-            unsafe { g_cfg.launch(self.rt, gemv_fn, stream, &mut g_args)? };
+            unsafe { g_cfg.launch(&self.rt, gemv_fn, stream, &mut g_args)? };
         }
 
         match p.epilogue {
@@ -7364,7 +7404,7 @@ impl<'a> KernelLibrary<'a> {
                     &mut pdl as *mut u32 as *mut c_void,
                 ];
                 let s_cfg = PdlLaunchConfig::new([grid_x, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-                unsafe { s_cfg.launch(self.rt, swiglu_fn, stream, &mut s_args) }
+                unsafe { s_cfg.launch(&self.rt, swiglu_fn, stream, &mut s_args) }
             }
             NvFp4Epilogue::Abl4 {
                 mut abl_slot,
@@ -7394,7 +7434,7 @@ impl<'a> KernelLibrary<'a> {
                     &mut pdl as *mut u32 as *mut c_void,
                 ];
                 let a_cfg = PdlLaunchConfig::new([p.m, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-                unsafe { a_cfg.launch(self.rt, abl_fn, stream, &mut a_args) }
+                unsafe { a_cfg.launch(&self.rt, abl_fn, stream, &mut a_args) }
             }
             NvFp4Epilogue::Plain | NvFp4Epilogue::ResidualAdd { .. } => Ok(()),
         }
@@ -7520,7 +7560,7 @@ impl<'a> KernelLibrary<'a> {
             ];
             let q_cfg =
                 PdlLaunchConfig::new([padded_m.div_ceil(4), 1, 1], [128, 1, 1], 0, p.enable_pdl);
-            unsafe { q_cfg.launch(self.rt, q_fn, stream, &mut q_args)? };
+            unsafe { q_cfg.launch(&self.rt, q_fn, stream, &mut q_args)? };
 
             let code_w = (p.k / 2) as u64;
             let tm_a0 = self.rt.encode_tensor_map_2d(
@@ -7644,7 +7684,7 @@ impl<'a> KernelLibrary<'a> {
                 NVFP4_TMA_SMEM_BYTES,
                 p.enable_pdl,
             );
-            return unsafe { cfg.launch(self.rt, tma_fn, stream, &mut k_args) };
+            return unsafe { cfg.launch(&self.rt, tma_fn, stream, &mut k_args) };
         }
 
         if ld_x != p.k {
@@ -7687,7 +7727,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let q_cfg = PdlLaunchConfig::new([p.m, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { q_cfg.launch(self.rt, q_fn, stream, &mut q_args)? };
+        unsafe { q_cfg.launch(&self.rt, q_fn, stream, &mut q_args)? };
 
         let mut add_res = u32::from(p.add_residual && p.residual != 0);
         let mut fb_args: [*mut c_void; 17] = [
@@ -7715,7 +7755,7 @@ impl<'a> KernelLibrary<'a> {
             0,
             p.enable_pdl,
         );
-        unsafe { fb_cfg.launch(self.rt, fb_fn, stream, &mut fb_args) }
+        unsafe { fb_cfg.launch(&self.rt, fb_fn, stream, &mut fb_args) }
     }
 
     pub fn hybrid_kv_append(
@@ -7769,7 +7809,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([grid_x, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn hybrid_decode_attn(
@@ -7912,7 +7952,7 @@ impl<'a> KernelLibrary<'a> {
                 NVFP4_DECODE_ATTN_SMEM_BYTES,
                 p.enable_pdl,
             );
-            unsafe { cfg.launch(self.rt, fast_fn, stream, &mut args)? };
+            unsafe { cfg.launch(&self.rt, fast_fn, stream, &mut args)? };
         } else {
             let (gen_fn, threads) = if p.head_dim == 128 {
                 (self.hybrid_decode_general_chunks_128_fn, 32u32)
@@ -7956,7 +7996,7 @@ impl<'a> KernelLibrary<'a> {
                 0,
                 p.enable_pdl,
             );
-            unsafe { cfg.launch(self.rt, gen_fn, stream, &mut args)? };
+            unsafe { cfg.launch(&self.rt, gen_fn, stream, &mut args)? };
         }
 
         let merge_fn = self.hybrid_decode_attn_merge_fn.ok_or_else(|| {
@@ -7990,7 +8030,7 @@ impl<'a> KernelLibrary<'a> {
             0,
             p.enable_pdl,
         );
-        unsafe { m_cfg.launch(self.rt, merge_fn, stream, &mut m_args) }
+        unsafe { m_cfg.launch(&self.rt, merge_fn, stream, &mut m_args) }
     }
 
     pub fn hybrid_prompt_attn(
@@ -8085,7 +8125,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([grid_x, p.num_kv_heads, 1], [128, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn hybrid_farkv_staged_decode_attn(
@@ -8304,7 +8344,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([grid_x, p.total_rows, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn dflash2_dyn_conv2_add_bf16(
@@ -8369,7 +8409,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([p.num_rows, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn dflash2_prepare_block_inputs(
@@ -8427,7 +8467,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([total_rows, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn dflash2_gather_draft_rows(
@@ -8475,7 +8515,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([out_rows, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn dflash2_qk_prep(
@@ -8583,7 +8623,7 @@ impl<'a> KernelLibrary<'a> {
             0,
             p.enable_pdl,
         );
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn dflash2_block_attn(
@@ -8685,7 +8725,7 @@ impl<'a> KernelLibrary<'a> {
             0,
             p.enable_pdl,
         );
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn qwen4_kernel_resource_stats(&self) -> Vec<(&'static str, i32, i32, i32)> {
@@ -8951,7 +8991,7 @@ impl<'a> KernelLibrary<'a> {
                 &mut pdl as *mut u32 as *mut c_void,
             ];
             let cfg = PdlLaunchConfig::new([p.num_tokens, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-            return unsafe { cfg.launch(self.rt, sm_fn, stream, &mut args) };
+            return unsafe { cfg.launch(&self.rt, sm_fn, stream, &mut args) };
         }
         let func = self.qwen4_moe_router_top8_fn.ok_or_else(|| {
             CudaError::Unsupported("qwen4_moe_router_top8 requires SM120".to_string())
@@ -8972,7 +9012,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([p.num_tokens, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn qwen4_stq_moe_decode(
@@ -9070,7 +9110,7 @@ impl<'a> KernelLibrary<'a> {
         ];
         unsafe {
             PdlLaunchConfig::new([1, 1, 1], [256, 1, 1], 0, p.enable_pdl).launch(
-                self.rt,
+                &self.rt,
                 grp_fn,
                 stream,
                 &mut g_args,
@@ -9101,7 +9141,7 @@ impl<'a> KernelLibrary<'a> {
                 0,
                 p.enable_pdl,
             )
-            .launch(self.rt, prep_gu_fn, stream, &mut pgu_args)?;
+            .launch(&self.rt, prep_gu_fn, stream, &mut pgu_args)?;
         }
 
         let mut gu_args: [*mut c_void; 12] = [
@@ -9125,7 +9165,7 @@ impl<'a> KernelLibrary<'a> {
                 0,
                 p.enable_pdl,
             )
-            .launch(self.rt, gu_fn, stream, &mut gu_args)?;
+            .launch(&self.rt, gu_fn, stream, &mut gu_args)?;
         }
 
         let mut sw_args: [*mut c_void; 12] = [
@@ -9149,7 +9189,7 @@ impl<'a> KernelLibrary<'a> {
                 0,
                 p.enable_pdl,
             )
-            .launch(self.rt, swiglu_fn, stream, &mut sw_args)?;
+            .launch(&self.rt, swiglu_fn, stream, &mut sw_args)?;
         }
 
         let mut dn_args: [*mut c_void; 12] = [
@@ -9173,7 +9213,7 @@ impl<'a> KernelLibrary<'a> {
                 0,
                 p.enable_pdl,
             )
-            .launch(self.rt, dn_fn, stream, &mut dn_args)?;
+            .launch(&self.rt, dn_fn, stream, &mut dn_args)?;
         }
 
         let mut out_args: [*mut c_void; 12] = [
@@ -9197,7 +9237,7 @@ impl<'a> KernelLibrary<'a> {
                 0,
                 p.enable_pdl,
             )
-            .launch(self.rt, out_fn, stream, &mut out_args)
+            .launch(&self.rt, out_fn, stream, &mut out_args)
         }
     }
 
@@ -9322,7 +9362,7 @@ impl<'a> KernelLibrary<'a> {
         ];
         unsafe {
             PdlLaunchConfig::new([1, 1, 1], [256, 1, 1], 0, p.enable_pdl).launch(
-                self.rt,
+                &self.rt,
                 plan_fn,
                 stream,
                 &mut pl_args,
@@ -9351,7 +9391,7 @@ impl<'a> KernelLibrary<'a> {
                 0,
                 p.enable_pdl,
             )
-            .launch(self.rt, prep_gu_fn, stream, &mut pgu_args)?;
+            .launch(&self.rt, prep_gu_fn, stream, &mut pgu_args)?;
         }
 
         let gu_mat_bytes = ((p.ff_size as u64) >> 4) * ((p.hidden_size as u64) >> 4) * 128;
@@ -9390,7 +9430,7 @@ impl<'a> KernelLibrary<'a> {
                 gemm_smem,
                 p.enable_pdl,
             )
-            .launch(self.rt, gemm_fn, stream, &mut gu_args)?;
+            .launch(&self.rt, gemm_fn, stream, &mut gu_args)?;
         }
 
         let mut sw_args: [*mut c_void; 11] = [
@@ -9413,7 +9453,7 @@ impl<'a> KernelLibrary<'a> {
                 0,
                 p.enable_pdl,
             )
-            .launch(self.rt, swiglu_fn, stream, &mut sw_args)?;
+            .launch(&self.rt, swiglu_fn, stream, &mut sw_args)?;
         }
 
         let mut mat0_dn = 2 * gu_mat_bytes;
@@ -9449,7 +9489,7 @@ impl<'a> KernelLibrary<'a> {
                 gemm_smem,
                 p.enable_pdl,
             )
-            .launch(self.rt, gemm_fn, stream, &mut dn_args)
+            .launch(&self.rt, gemm_fn, stream, &mut dn_args)
         }
     }
 
@@ -9529,7 +9569,7 @@ impl<'a> KernelLibrary<'a> {
                 QWEN4_STQ_PF_SMEM_BYTES,
                 p.enable_pdl,
             )
-            .launch(self.rt, gemm_fn, stream, &mut gu_args)
+            .launch(&self.rt, gemm_fn, stream, &mut gu_args)
         }
     }
 
@@ -9564,7 +9604,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([p.num_tokens, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn qwen4_quantize_act_i8(
@@ -9610,7 +9650,7 @@ impl<'a> KernelLibrary<'a> {
             0,
             p.enable_pdl,
         );
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn qwen4_swiglu_quantize_i8(
@@ -9658,7 +9698,7 @@ impl<'a> KernelLibrary<'a> {
             0,
             p.enable_pdl,
         );
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn qwen4_i8_decode_gemv(
@@ -9858,7 +9898,7 @@ impl<'a> KernelLibrary<'a> {
                 &mut pdl as *mut u32 as *mut c_void,
             ];
             let cfg = PdlLaunchConfig::new([p.n.div_ceil(32), 1, 1], [128, 1, 1], 0, p.enable_pdl);
-            return unsafe { cfg.launch(self.rt, func, stream, &mut args) };
+            return unsafe { cfg.launch(&self.rt, func, stream, &mut args) };
         }
         if p.m == 1 {
             let (func, rows_per_cta) = if p.n <= 6144 {
@@ -9901,7 +9941,7 @@ impl<'a> KernelLibrary<'a> {
                 0,
                 p.enable_pdl,
             );
-            unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+            unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
         } else if p.m <= 8 {
             let func = self.qwen4_i8_decode_gemv_m8_r4_fn.ok_or_else(|| {
                 CudaError::Unsupported("qwen4_i8_decode_gemv_m8_r4 requires SM120".to_string())
@@ -9923,7 +9963,7 @@ impl<'a> KernelLibrary<'a> {
                 &mut pdl as *mut u32 as *mut c_void,
             ];
             let cfg = PdlLaunchConfig::new([p.n.div_ceil(32), 1, 1], [256, 1, 1], 0, p.enable_pdl);
-            unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+            unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
         } else {
             let func = self.qwen4_i8_decode_gemv_multi_fn.ok_or_else(|| {
                 CudaError::Unsupported("qwen4_i8_decode_gemv_multi requires SM120".to_string())
@@ -9945,7 +9985,7 @@ impl<'a> KernelLibrary<'a> {
                 &mut pdl as *mut u32 as *mut c_void,
             ];
             let cfg = PdlLaunchConfig::new([p.n.div_ceil(16), 1, 1], [256, 1, 1], 0, p.enable_pdl);
-            unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+            unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
         }
     }
 
@@ -10063,7 +10103,7 @@ impl<'a> KernelLibrary<'a> {
                 QWEN4_I8_TMA_SMEM_BYTES,
                 p.enable_pdl,
             );
-            unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+            unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
         } else {
             let func = self.qwen4_i8_fallback_gemm_fn.ok_or_else(|| {
                 CudaError::Unsupported("qwen4_i8_fallback_gemm requires SM120".to_string())
@@ -10087,7 +10127,7 @@ impl<'a> KernelLibrary<'a> {
                 0,
                 p.enable_pdl,
             );
-            unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+            unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
         }
     }
 
@@ -10116,7 +10156,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([p.num_tokens, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn qwen4_q8_0_gemv(
@@ -10166,7 +10206,7 @@ impl<'a> KernelLibrary<'a> {
             0,
             p.enable_pdl,
         );
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn qwen4_bf16_gemv(
@@ -10217,7 +10257,7 @@ impl<'a> KernelLibrary<'a> {
                 0,
                 p.enable_pdl,
             );
-            return unsafe { cfg.launch(self.rt, func, stream, &mut args) };
+            return unsafe { cfg.launch(&self.rt, func, stream, &mut args) };
         }
         let func = self
             .qwen4_bf16_gemv_fn
@@ -10228,7 +10268,7 @@ impl<'a> KernelLibrary<'a> {
             0,
             p.enable_pdl,
         );
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn qwen4_hc_read(
@@ -10278,7 +10318,7 @@ impl<'a> KernelLibrary<'a> {
             ];
             unsafe {
                 PdlLaunchConfig::new([p.hc_count, p.num_tokens, 1], [256, 1, 1], 0, p.enable_pdl)
-                    .launch(self.rt, norm_fn, stream, &mut n_args)?;
+                    .launch(&self.rt, norm_fn, stream, &mut n_args)?;
             }
 
             let up_fn = self.qwen4_hc_up_mix_decode_fn.ok_or_else(|| {
@@ -10303,7 +10343,7 @@ impl<'a> KernelLibrary<'a> {
                 ];
                 unsafe {
                     PdlLaunchConfig::new([total_rows, 4, 1], [128, 1, 1], 0, p.enable_pdl).launch(
-                        self.rt,
+                        &self.rt,
                         part_fn,
                         stream,
                         &mut p_args,
@@ -10327,7 +10367,7 @@ impl<'a> KernelLibrary<'a> {
                         0,
                         p.enable_pdl,
                     )
-                    .launch(self.rt, red_fn, stream, &mut r_args)?;
+                    .launch(&self.rt, red_fn, stream, &mut r_args)?;
                 }
             } else {
                 let dn_fn = self.qwen4_hc_down_inject_decode_fn.ok_or_else(|| {
@@ -10353,7 +10393,7 @@ impl<'a> KernelLibrary<'a> {
                         0,
                         p.enable_pdl,
                     )
-                    .launch(self.rt, dn_fn, stream, &mut d_args)?;
+                    .launch(&self.rt, dn_fn, stream, &mut d_args)?;
                 }
             }
 
@@ -10376,7 +10416,7 @@ impl<'a> KernelLibrary<'a> {
                     0,
                     p.enable_pdl,
                 )
-                .launch(self.rt, up_fn, stream, &mut u_args)
+                .launch(&self.rt, up_fn, stream, &mut u_args)
             }
         } else {
             let mut cur = p.scratch;
@@ -10412,7 +10452,7 @@ impl<'a> KernelLibrary<'a> {
                     0,
                     p.enable_pdl,
                 )
-                .launch(self.rt, norm_fn, stream, &mut n_args)?;
+                .launch(&self.rt, norm_fn, stream, &mut n_args)?;
             }
 
             let up_fused_fn = self.qwen4_hc_fp8_up_fused_prefill_fn.ok_or_else(|| {
@@ -10441,7 +10481,7 @@ impl<'a> KernelLibrary<'a> {
                         0,
                         p.enable_pdl,
                     )
-                    .launch(self.rt, part_fn, stream, &mut p_args)?;
+                    .launch(&self.rt, part_fn, stream, &mut p_args)?;
                 }
                 let mut r_args: [*mut c_void; 8] = [
                     &mut split_part as *mut CuDevicePtr as *mut c_void,
@@ -10460,7 +10500,7 @@ impl<'a> KernelLibrary<'a> {
                         0,
                         p.enable_pdl,
                     )
-                    .launch(self.rt, red_fn, stream, &mut r_args)?;
+                    .launch(&self.rt, red_fn, stream, &mut r_args)?;
                 }
             } else {
                 let (down_fn, down_tile_n, down_tile_m, down_block_x) = if p.hc_lr <= 64 {
@@ -10511,7 +10551,7 @@ impl<'a> KernelLibrary<'a> {
                         0,
                         p.enable_pdl,
                     )
-                    .launch(self.rt, down_fn, stream, &mut d_args)?;
+                    .launch(&self.rt, down_fn, stream, &mut d_args)?;
                 }
             }
 
@@ -10535,7 +10575,7 @@ impl<'a> KernelLibrary<'a> {
                     0,
                     p.enable_pdl,
                 )
-                .launch(self.rt, up_fused_fn, stream, &mut u_args)?;
+                .launch(&self.rt, up_fused_fn, stream, &mut u_args)?;
             }
 
             if want_inj {
@@ -10560,7 +10600,7 @@ impl<'a> KernelLibrary<'a> {
                         0,
                         p.enable_pdl,
                     )
-                    .launch(self.rt, isc_fn, stream, &mut i_args)?;
+                    .launch(&self.rt, isc_fn, stream, &mut i_args)?;
                 }
             }
             Ok(())
@@ -10603,7 +10643,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([p.num_tokens, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn qwen4_ple_ngram_gather(
@@ -10641,7 +10681,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([p.num_tokens, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args)? };
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args)? };
         if split_advance {
             let mut adv2 = 2u32;
             let mut args2: [*mut c_void; 14] = [
@@ -10661,7 +10701,7 @@ impl<'a> KernelLibrary<'a> {
                 &mut pdl as *mut u32 as *mut c_void,
             ];
             let cfg2 = PdlLaunchConfig::new([1, 1, 1], [32, 1, 1], 0, p.enable_pdl);
-            unsafe { cfg2.launch(self.rt, func, stream, &mut args2)? };
+            unsafe { cfg2.launch(&self.rt, func, stream, &mut args2)? };
         }
         Ok(())
     }
@@ -10695,7 +10735,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([p.hc_count, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn qwen4_gdn_conv_prep(
@@ -10729,7 +10769,7 @@ impl<'a> KernelLibrary<'a> {
                 0,
                 p.enable_pdl,
             );
-            unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+            unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
         } else {
             let par_fn = self.qwen4_gdn_conv_l2_parallel_fn.ok_or_else(|| {
                 CudaError::Unsupported("qwen4_gdn_conv_l2_parallel requires SM120".to_string())
@@ -10756,7 +10796,7 @@ impl<'a> KernelLibrary<'a> {
                     0,
                     p.enable_pdl,
                 )
-                .launch(self.rt, par_fn, stream, &mut args)?;
+                .launch(&self.rt, par_fn, stream, &mut args)?;
             }
             let mut s_args: [*mut c_void; 6] = [
                 &mut p.qkv_in as *mut CuDevicePtr as *mut c_void,
@@ -10773,7 +10813,7 @@ impl<'a> KernelLibrary<'a> {
                     0,
                     p.enable_pdl,
                 )
-                .launch(self.rt, save_fn, stream, &mut s_args)
+                .launch(&self.rt, save_fn, stream, &mut s_args)
             }
         }
     }
@@ -10829,7 +10869,7 @@ impl<'a> KernelLibrary<'a> {
                 0,
                 p.enable_pdl,
             );
-            return unsafe { cfg.launch(self.rt, func, stream, &mut args) };
+            return unsafe { cfg.launch(&self.rt, func, stream, &mut args) };
         }
         let func = self.qwen4_gdn_alpha_beta_fn.ok_or_else(|| {
             CudaError::Unsupported("qwen4_gdn_alpha_beta requires SM120".to_string())
@@ -10844,7 +10884,7 @@ impl<'a> KernelLibrary<'a> {
             0,
             p.enable_pdl,
         );
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn qwen4_gdn_scan(
@@ -10884,7 +10924,7 @@ impl<'a> KernelLibrary<'a> {
         ];
         unsafe {
             PdlLaunchConfig::new([p.num_v_heads, scan_grid_y, 1], [64, 1, 1], 0, p.enable_pdl)
-                .launch(self.rt, scan_fn, stream, &mut args)?;
+                .launch(&self.rt, scan_fn, stream, &mut args)?;
         }
         if p.y_out != 0 && p.z_in != 0 {
             let gate_fn = self.qwen4_gdn_rms_gate_fn.ok_or_else(|| {
@@ -10908,7 +10948,7 @@ impl<'a> KernelLibrary<'a> {
                     0,
                     p.enable_pdl,
                 )
-                .launch(self.rt, gate_fn, stream, &mut g_args)?;
+                .launch(&self.rt, gate_fn, stream, &mut g_args)?;
             }
         }
         Ok(())
@@ -10955,7 +10995,7 @@ impl<'a> KernelLibrary<'a> {
             0,
             p.enable_pdl,
         );
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn qwen4_qsa_indexer_prep(
@@ -10995,7 +11035,7 @@ impl<'a> KernelLibrary<'a> {
             0,
             p.enable_pdl,
         );
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn qwen4_qsa_indexer_select(
@@ -11029,7 +11069,7 @@ impl<'a> KernelLibrary<'a> {
             })?;
             unsafe {
                 PdlLaunchConfig::new([grid_x_q2, p.num_queries, 1], [256, 1, 1], 0, p.enable_pdl)
-                    .launch(self.rt, sc_fn, stream, &mut sc_args)?;
+                    .launch(&self.rt, sc_fn, stream, &mut sc_args)?;
             }
         } else {
             let sc_fn = self.qwen4_qsa_indexer_block_scores_q16_fn.ok_or_else(|| {
@@ -11044,7 +11084,7 @@ impl<'a> KernelLibrary<'a> {
                     0,
                     p.enable_pdl,
                 )
-                .launch(self.rt, sc_fn, stream, &mut sc_args)?;
+                .launch(&self.rt, sc_fn, stream, &mut sc_args)?;
             }
         }
 
@@ -11062,7 +11102,7 @@ impl<'a> KernelLibrary<'a> {
         ];
         unsafe {
             PdlLaunchConfig::new([p.num_queries, 1, 1], [256, 1, 1], 0, p.enable_pdl).launch(
-                self.rt,
+                &self.rt,
                 sel_fn,
                 stream,
                 &mut sel_args,
@@ -11114,7 +11154,7 @@ impl<'a> KernelLibrary<'a> {
             0,
             p.enable_pdl,
         );
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn qwen4_logprob_topk16(
@@ -11148,7 +11188,7 @@ impl<'a> KernelLibrary<'a> {
             ];
             unsafe {
                 PdlLaunchConfig::new([64, p.num_rows, 1], [256, 1, 1], 0, p.enable_pdl).launch(
-                    self.rt,
+                    &self.rt,
                     part_fn,
                     stream,
                     &mut p_args,
@@ -11164,7 +11204,7 @@ impl<'a> KernelLibrary<'a> {
             ];
             return unsafe {
                 PdlLaunchConfig::new([p.num_rows, 1, 1], [64, 1, 1], 0, p.enable_pdl).launch(
-                    self.rt,
+                    &self.rt,
                     red_fn,
                     stream,
                     &mut r_args,
@@ -11184,7 +11224,7 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([p.num_rows, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn qwen4_dflash2_candidate_path(
@@ -11215,11 +11255,11 @@ impl<'a> KernelLibrary<'a> {
             &mut pdl as *mut u32 as *mut c_void,
         ];
         let cfg = PdlLaunchConfig::new([1, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-        unsafe { cfg.launch(self.rt, func, stream, &mut args) }
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 }
 
-impl Drop for KernelLibrary<'_> {
+impl Drop for KernelLibrary {
     fn drop(&mut self) {
         let _ = self.rt.bind_current_thread();
         unsafe {

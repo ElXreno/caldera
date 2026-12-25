@@ -16,6 +16,7 @@ use caldera_cuda::{
     Qwen4StqMoePrefillParams, Qwen4SwigluQuantizeI8Params,
 };
 use caldera_hal::DType;
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct Qwen4ImageEmbedSpan {
@@ -26,9 +27,9 @@ pub struct Qwen4ImageEmbedSpan {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_qwen4_i8_linear<'a>(
-    kl: &KernelLibrary<'a>,
-    st: &Qwen4LoadedStorage<'a>,
+pub(crate) fn run_qwen4_i8_linear(
+    kl: &KernelLibrary,
+    st: &Qwen4LoadedStorage,
     mat: Qwen4I8MatPtr,
     x: CuDevicePtr,
     x_dtype: DType,
@@ -85,9 +86,9 @@ pub(crate) fn run_qwen4_i8_linear<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_qwen4_bf16_linear<'a>(
-    kl: &KernelLibrary<'a>,
-    _gemm: Option<&NvrtcGemmBackend<'a>>,
+pub(crate) fn run_qwen4_bf16_linear(
+    kl: &KernelLibrary,
+    _gemm: Option<&NvrtcGemmBackend>,
     x_f32: CuDevicePtr,
     _x_bf16_scratch: CuDevicePtr,
     w_bf16: CuDevicePtr,
@@ -126,10 +127,10 @@ pub(crate) struct Qwen4ForwardPassArgs {
     pub record_verify_stash: bool,
 }
 
-pub(crate) fn emit_qwen4_layers<'a>(
-    kl: &KernelLibrary<'a>,
-    gemm: Option<&NvrtcGemmBackend<'a>>,
-    st: &Qwen4LoadedStorage<'a>,
+pub(crate) fn emit_qwen4_layers(
+    kl: &KernelLibrary,
+    gemm: Option<&NvrtcGemmBackend>,
+    st: &Qwen4LoadedStorage,
     cfg: &Qwen4Config,
     args: &Qwen4ForwardPassArgs,
     stream: CuStream,
@@ -137,10 +138,10 @@ pub(crate) fn emit_qwen4_layers<'a>(
     emit_qwen4_layers_traced(kl, gemm, st, cfg, args, stream, None)
 }
 
-pub(crate) fn emit_qwen4_layers_traced<'a>(
-    kl: &KernelLibrary<'a>,
-    gemm: Option<&NvrtcGemmBackend<'a>>,
-    st: &Qwen4LoadedStorage<'a>,
+pub(crate) fn emit_qwen4_layers_traced(
+    kl: &KernelLibrary,
+    gemm: Option<&NvrtcGemmBackend>,
+    st: &Qwen4LoadedStorage,
     cfg: &Qwen4Config,
     args: &Qwen4ForwardPassArgs,
     stream: CuStream,
@@ -864,9 +865,9 @@ pub(crate) fn emit_qwen4_layers_traced<'a>(
     Ok(())
 }
 
-pub(crate) fn emit_qwen4_head_logits<'a>(
-    kl: &KernelLibrary<'a>,
-    st: &Qwen4LoadedStorage<'a>,
+pub(crate) fn emit_qwen4_head_logits(
+    kl: &KernelLibrary,
+    st: &Qwen4LoadedStorage,
     cfg: &Qwen4Config,
     r_streams_row0: CuDevicePtr,
     num_rows: usize,
@@ -942,11 +943,11 @@ pub(crate) fn emit_qwen4_head_logits<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn prefill_qwen4<'a>(
-    kl: &KernelLibrary<'a>,
-    gemm: Option<&NvrtcGemmBackend<'a>>,
-    df: &Qwen4DFlash2Engine<'a>,
-    st: &mut Qwen4LoadedStorage<'a>,
+pub fn prefill_qwen4(
+    kl: &KernelLibrary,
+    gemm: Option<&NvrtcGemmBackend>,
+    df: &Qwen4DFlash2Engine,
+    st: &mut Qwen4LoadedStorage,
     cfg: &Qwen4Config,
     slot_idx: usize,
     prompt_tokens: &[u32],
@@ -956,11 +957,11 @@ pub fn prefill_qwen4<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn prefill_qwen4_traced<'a>(
-    kl: &KernelLibrary<'a>,
-    gemm: Option<&NvrtcGemmBackend<'a>>,
-    df: &Qwen4DFlash2Engine<'a>,
-    st: &mut Qwen4LoadedStorage<'a>,
+pub fn prefill_qwen4_traced(
+    kl: &KernelLibrary,
+    gemm: Option<&NvrtcGemmBackend>,
+    df: &Qwen4DFlash2Engine,
+    st: &mut Qwen4LoadedStorage,
     cfg: &Qwen4Config,
     slot_idx: usize,
     prompt_tokens: &[u32],
@@ -972,6 +973,7 @@ pub fn prefill_qwen4_traced<'a>(
             "prefill_qwen4 requires at least 1 token".into(),
         ));
     }
+    st.ensure_not_demoted()?;
     st.rt.bind_current_thread()?;
     let pos_base = st.slots[slot_idx].seq_len;
     let total_end = pos_base + prompt_tokens.len();
@@ -1276,23 +1278,15 @@ pub fn prefill_qwen4_traced<'a>(
         c0 = c1;
     }
 
-    let mut logits = vec![0.0f32; cfg.vocab_size];
     let byte_len = cfg.vocab_size * 4;
-    unsafe {
-        st.rt.copy_dtoh_raw_async(
-            st.scratch.pinned_logits_buf.as_mut_ptr(),
-            st.scratch.logits_dev,
-            byte_len,
-            stream,
-        )?;
-    }
-    st.rt.blocking_sync_compute()?;
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            st.scratch.pinned_logits_buf.as_ptr() as *const f32,
-            logits.as_mut_ptr(),
-            cfg.vocab_size,
-        );
-    }
-    Ok(logits)
+    let rt = Arc::clone(&st.rt);
+    rt.copy_dtoh_pinned_async(
+        &mut st.scratch.pinned_logits_buf,
+        0,
+        st.scratch.logits_dev,
+        byte_len,
+        stream,
+    )?;
+    rt.blocking_sync_compute()?;
+    Ok(st.scratch.pinned_logits_buf.as_f32_slice()[..cfg.vocab_size].to_vec())
 }

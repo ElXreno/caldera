@@ -1,0 +1,3242 @@
+pub mod driver;
+pub mod prefix_store;
+pub mod slots;
+pub mod vram_pressure;
+
+pub use crate::daemon::SleepGate;
+pub use driver::{BackendRuntimeView, BackendSlotHost, run_generation_generic};
+pub use prefix_store::{
+    ParkedLegacyEntry, ParkedV3Hit, V3_CKPT_MAGIC, V3_PAGE_MAGIC, V3CheckpointHeader, V3DiskCkpt,
+    V3PagedPrefixStore, V3ParkWriteOp, V3ParkWriter, decode_v3_ckpt_bytes, decode_v3_page_bytes,
+    encode_v3_ckpt_bytes, encode_v3_page_bytes, find_best_parked_v3, park_prefix_v3,
+    restore_prefix_v3, sanitize_model_id, v3_ckpt_path, v3_model_root, v3_page_path,
+};
+pub use slots::{
+    BatchCoordinator, DecodeStepOut, DraftChanceCalib, PriorityGate, PriorityLease, SeqSlotLease,
+    SeqSlotTracker, VerifySessionGuard,
+};
+pub use vram_pressure::{VramPressureState, poll_vram_pressure_for_model, vram_exceeds_quota};
+
+use crate::daemon::{DaemonEngineHook, DaemonRuntime, SchedulerClass};
+use crate::engine::driver::{DenseGqaHost, MuseGlimmerHost, Qwen4Host, park_mistral5_slot_v3};
+use crate::engine::prefix_store::scan_park_dir;
+use crate::engine::slots::{ActiveRequestGuard, is_cancelled};
+use crate::sampler::SamplingParams;
+use crate::{CascadeUtilityGate, EngineError, PolicyConfig, RequestPriority, is_basalt_path};
+use caldera_codec::{ImageAttachment, LoopAction, Ngram4Index};
+use caldera_cuda::{
+    CudaRuntime, DeviceRuntimeLease, EagerDebugTap, KernelLibrary, NvrtcGemmBackend,
+    TwoSidedSuperblockArena, VramBroker,
+};
+use caldera_formats::{Abl4File, BasaltFile, DenseLoraFile, SafetensorsModel};
+use caldera_hal::{
+    DType, HardwareCaps, RamAction, RamBudgetController, VramAction, VramSnapshot, log_info,
+    log_warn, read_mem_snapshot,
+};
+use caldera_io::{DirectUringReader, MISTRAL5_GDP_CHECKPOINT_BYTES, PrefixParkReader};
+use caldera_kv::{BlockHash, ExpertCacheBank, MISTRAL5_SDSA_TOKENS_PER_PAGE};
+use caldera_models::common::adapters::load_abliteration_adapter;
+use caldera_models::{
+    CapturedTrace, CpuDenseGqaRef, CpuMistral5Ref, CpuMuseGlimmerRef, CpuQwen4Ref, DenseGqaModel,
+    MemAuditSnapshot, Mistral5LoadOptions, Mistral5Model, Mistral5PhaseProfile, Model, ModelArch,
+    ModelBackend, ModelConfig, ModelError, ModelTopology, MuseGlimmerLoadOptions, MuseGlimmerModel,
+    PrefixParkable, Qwen4LoadOptions, Qwen4Model, WarmRamStandby, capture_mem_audit,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DebugTapSettings {
+    pub enabled: bool,
+    pub layers: Vec<usize>,
+    pub capture_hidden: bool,
+    pub capture_router_logits: bool,
+    pub capture_final_logits: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Abl4State {
+    pub path: Option<String>,
+    pub scale: f32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LoraState {
+    pub path: Option<String>,
+    pub scale: f32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MtpBenchStats {
+    pub spec_steps: u64,
+    pub k0_steps: u64,
+    pub total_drafts: u64,
+    pub total_accepted: u64,
+    pub full_accepts: u64,
+    pub partial_replays: u64,
+    pub draft_ns: u64,
+    pub verify_ns: u64,
+    pub replay_ns: u64,
+    pub commit_ns: u64,
+    pub single_decode_ns: u64,
+    pub sample_ns: u64,
+    pub utility_ema_accepted: f64,
+    pub utility_ema_cost_ratio: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Mistral5EngineProfile {
+    pub phase: Mistral5PhaseProfile,
+    pub mtp: MtpBenchStats,
+    pub bell_dispatches: u64,
+    pub bell_tasks: u64,
+    pub bell_bytes: u64,
+    pub bell_busy_ns: u64,
+    pub bell_acquire_ns: u64,
+    pub bell_phase1_ns: u64,
+    pub bell_pack_ns: u64,
+    pub bell_phase2_ns: u64,
+    pub expert_cache: caldera_kv::ExpertCacheTelemetry,
+    pub end_mem: MemAuditSnapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EngineTelemetry {
+    pub active_model: String,
+    pub device: String,
+    pub cc: String,
+    pub vram_used_mib: u64,
+    pub vram_free_mib: u64,
+    pub vram_peak_mib: u64,
+    pub ram_pool_mib: u64,
+    pub expert_hit_pct: f32,
+    pub active_requests: usize,
+    pub loop_breaker_events: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenStepDecision {
+    Continue,
+    Stop,
+    RollbackAndInject {
+        rollback_tokens: usize,
+        inject_tokens: Vec<u32>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct EngineSlotSnapshot {
+    pub id: usize,
+    pub busy: bool,
+    pub in_decode: bool,
+    pub tokens: usize,
+    pub ctx_size: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct EngineUiSnapshot {
+    pub telemetry: EngineTelemetry,
+    pub vram_total_mib: u64,
+    pub vram_weights_mib: u64,
+    pub vram_experts_mib: u64,
+    pub vram_kv_mib: u64,
+    pub ram_total_mib: u64,
+    pub ram_available_mib: u64,
+    pub cgroup_limit_mib: Option<u64>,
+    pub zfs_arc_mib: Option<u64>,
+    pub ctx_size: usize,
+    pub kv_dtype: DType,
+    pub slots: Vec<EngineSlotSnapshot>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StepTokenInfo {
+    pub step: usize,
+    pub token_id: u32,
+    pub p_max: f32,
+    pub loop_action: LoopAction,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineStartupInfo {
+    pub device_name: String,
+    pub device_cc: String,
+    pub vram_total_mib: u64,
+    pub vram_weights_mib: u64,
+    pub vram_experts_mib: u64,
+    pub vram_kv_mib: u64,
+    pub vram_free_mib: u64,
+    pub load_ms: f64,
+    pub load_gb_s: f64,
+    pub load_bytes: u64,
+    pub model_id: String,
+    pub model_path: PathBuf,
+    pub abl4: Option<String>,
+    pub lora: Option<String>,
+    pub ctx_size: usize,
+    pub kv_dtype: DType,
+    pub allow_bg_batch_2: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdleReleaseResult {
+    pub released: bool,
+    pub already_released: bool,
+    pub active_requests: usize,
+    pub vram_used_mib: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunResult {
+    pub prompt_tokens: usize,
+    pub cached_tokens: usize,
+    pub generated_tokens: Vec<u32>,
+    pub trace: Option<CapturedTrace>,
+    pub ttft_ns: u64,
+    pub decode_ns: u64,
+    pub hit_max_tokens: bool,
+    pub expert_hit_pct: f32,
+    pub mtp_accepted: u64,
+    pub mtp_drafts: u64,
+    pub batch_size: usize,
+}
+
+pub(crate) struct DenseGqaRuntime {
+    pub(crate) model: DenseGqaModel,
+    pub(crate) seq_trackers: [SeqSlotTracker; 2],
+    pub(crate) ema_decode1_ms: f64,
+    pub(crate) b2_batches_executed: u64,
+    pub(crate) mtp_stats: MtpBenchStats,
+}
+
+pub(crate) struct Mistral5Runtime {
+    pub(crate) model: Mistral5Model,
+    pub(crate) desired_host_bytes: u64,
+    pub(crate) seq_trackers: [SeqSlotTracker; 2],
+    pub(crate) legacy_fc_states: HashMap<BlockHash, ParkedLegacyEntry>,
+    pub(crate) v3_store: V3PagedPrefixStore,
+    pub(crate) ema_decode1_ms: f64,
+    pub(crate) paired_ema_p: f64,
+    pub(crate) chance_calib: DraftChanceCalib,
+    pub(crate) b2_batches_executed: u64,
+    pub(crate) mtp_stats: MtpBenchStats,
+}
+
+pub(crate) struct MuseGlimmerRuntime {
+    pub(crate) model: MuseGlimmerModel,
+    pub(crate) seq_trackers: [SeqSlotTracker; 2],
+    pub(crate) v3_store: V3PagedPrefixStore,
+    pub(crate) ema_decode1_ms: f64,
+    pub(crate) b2_batches_executed: u64,
+    pub(crate) mtp_stats: MtpBenchStats,
+}
+
+pub(crate) struct Qwen4Runtime {
+    pub(crate) model: Qwen4Model,
+    pub(crate) seq_trackers: [SeqSlotTracker; 2],
+    pub(crate) v3_store: V3PagedPrefixStore,
+    pub(crate) ema_decode1_ms: f64,
+    pub(crate) b2_batches_executed: u64,
+    pub(crate) mtp_stats: MtpBenchStats,
+}
+
+pub(crate) enum LoadedModel {
+    DenseGqa(Box<DenseGqaRuntime>),
+    Mistral5(Box<Mistral5Runtime>),
+    MuseGlimmer(Box<MuseGlimmerRuntime>),
+    Qwen4(Box<Qwen4Runtime>),
+}
+
+impl LoadedModel {
+    fn as_backend(&self) -> &dyn ModelBackend {
+        match self {
+            Self::DenseGqa(dg) => &dg.model,
+            Self::Mistral5(m5) => &m5.model,
+            Self::MuseGlimmer(mg) => &mg.model,
+            Self::Qwen4(q4) => &q4.model,
+        }
+    }
+
+    fn as_backend_mut(&mut self) -> &mut dyn ModelBackend {
+        match self {
+            Self::DenseGqa(dg) => &mut dg.model,
+            Self::Mistral5(m5) => &mut m5.model,
+            Self::MuseGlimmer(mg) => &mut mg.model,
+            Self::Qwen4(q4) => &mut q4.model,
+        }
+    }
+
+    fn v3_store(&self) -> Option<&V3PagedPrefixStore> {
+        match self {
+            Self::DenseGqa(_) => None,
+            Self::Mistral5(m5) => Some(&m5.v3_store),
+            Self::MuseGlimmer(mg) => Some(&mg.v3_store),
+            Self::Qwen4(q4) => Some(&q4.v3_store),
+        }
+    }
+
+    fn park_slot_to_v3(&mut self, slot: usize, force_disk: bool) {
+        match self {
+            Self::DenseGqa(_) => {}
+            Self::Mistral5(m5) => {
+                if m5.model.seq_len(slot) > 0 {
+                    let _ = park_mistral5_slot_v3(m5, slot, force_disk);
+                }
+            }
+            Self::MuseGlimmer(mg) => {
+                let cur = mg.model.seq_len(slot);
+                if cur > 0 {
+                    let pt = mg.v3_store.page_tokens();
+                    if cur >= pt
+                        && !cur.is_multiple_of(pt)
+                        && mg.model.rewind_seq(slot, (cur / pt) * pt).unwrap_or(false)
+                    {
+                        mg.seq_trackers[slot].truncate((cur / pt) * pt);
+                    }
+                    let _ = park_prefix_v3(
+                        &mut mg.model,
+                        &mg.v3_store,
+                        slot,
+                        &mg.seq_trackers[slot],
+                        force_disk,
+                    );
+                }
+            }
+            Self::Qwen4(q4) => {
+                let cur = q4.model.slot_seq_len(slot);
+                if cur > 0 {
+                    let pt = q4.v3_store.page_tokens();
+                    if cur >= pt
+                        && !cur.is_multiple_of(pt)
+                        && q4.model.rewind_seq(slot, (cur / pt) * pt).unwrap_or(false)
+                    {
+                        q4.seq_trackers[slot].truncate((cur / pt) * pt);
+                    }
+                    let _ = park_prefix_v3(
+                        &mut q4.model,
+                        &q4.v3_store,
+                        slot,
+                        &q4.seq_trackers[slot],
+                        force_disk,
+                    );
+                }
+            }
+        }
+    }
+
+    fn park_and_reset_unprotected_slots(
+        &mut self,
+        protected: [bool; 2],
+    ) -> Result<(), EngineError> {
+        for (slot, &is_protected) in protected.iter().enumerate() {
+            if is_protected {
+                continue;
+            }
+            self.park_slot_to_v3(slot, true);
+            match self {
+                Self::DenseGqa(dg) => {
+                    if dg.model.seq_len(slot) > 0 {
+                        dg.model.reset_seq(slot)?;
+                    }
+                    dg.seq_trackers[slot] = SeqSlotTracker::default();
+                }
+                Self::Mistral5(m5) => {
+                    if m5.model.seq_len(slot) > 0 {
+                        m5.model.reset_seq(slot)?;
+                        m5.seq_trackers[slot] = SeqSlotTracker::default();
+                    } else if m5.model.mtp_pos(slot) > 0 {
+                        m5.model.commit_mtp(slot, 0);
+                    }
+                }
+                Self::MuseGlimmer(mg) => {
+                    if mg.model.seq_len(slot) > 0 {
+                        mg.model.reset_seq(slot)?;
+                        mg.seq_trackers[slot] = SeqSlotTracker::default();
+                    }
+                }
+                Self::Qwen4(q4) => {
+                    if q4.model.slot_seq_len(slot) > 0 {
+                        q4.model.reset_slot(slot)?;
+                        q4.seq_trackers[slot] = SeqSlotTracker::default();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct GpuContext {
+    pub(crate) loaded: LoadedModel,
+    #[allow(dead_code)]
+    pub(crate) gemm: Arc<NvrtcGemmBackend>,
+    #[allow(dead_code)]
+    pub(crate) kernels: Arc<KernelLibrary>,
+    pub(crate) rt: Arc<CudaRuntime>,
+    pub(crate) _device_lease: DeviceRuntimeLease,
+}
+
+impl GpuContext {
+    pub(crate) fn rt(&self) -> &CudaRuntime {
+        &self.rt
+    }
+
+    pub(crate) fn bind_ctx(&self) -> Result<(), EngineError> {
+        self.rt.bind_current_thread()?;
+        Ok(())
+    }
+
+    pub(crate) fn sync_all_streams(&self) {
+        let _ = self.bind_ctx();
+        let _ = self.rt.blocking_sync_compute();
+        let _ = self.rt.blocking_sync_copy();
+        let _ = self.rt.blocking_sync_side();
+    }
+}
+
+impl Drop for GpuContext {
+    fn drop(&mut self) {
+        self.sync_all_streams();
+        for slot in 0..2 {
+            self.loaded.park_slot_to_v3(slot, true);
+        }
+        if let Some(store) = self.loaded.v3_store() {
+            store.flush();
+        }
+    }
+}
+
+pub(crate) struct EngineInner {
+    pub(crate) daemon: Arc<DaemonRuntime>,
+    pub(crate) policy: PolicyConfig,
+    pub(crate) caps: HardwareCaps,
+    pub(crate) gpu: Option<GpuContext>,
+    pub(crate) startup_info: EngineStartupInfo,
+    pub(crate) cached_topology: Option<ModelTopology>,
+    pub(crate) ram_budget: RamBudgetController,
+    pub(crate) ram_watch_errors: AtomicU64,
+    pub(crate) ngram_index: Ngram4Index,
+    pub(crate) utility_gate: CascadeUtilityGate,
+    pub(crate) abl4_state: Abl4State,
+    pub(crate) lora_state: LoraState,
+    pub(crate) abl4_hash: [u8; 32],
+    pub(crate) adapter_hash: [u8; 32],
+    pub(crate) debug_taps: DebugTapSettings,
+    pub(crate) vram_pressure: VramPressureState,
+    pub(crate) loop_breaker_events: u64,
+    pub(crate) paired_burst_stop_tokens: Vec<u32>,
+}
+
+impl EngineInner {
+    pub(crate) fn rt(&self) -> Result<&CudaRuntime, EngineError> {
+        self.gpu
+            .as_ref()
+            .map(GpuContext::rt)
+            .ok_or_else(|| EngineError::Invalid("gpu context is released".to_string()))
+    }
+
+    pub(crate) fn bind_ctx(&self) -> Result<(), EngineError> {
+        self.gpu
+            .as_ref()
+            .ok_or_else(|| EngineError::Invalid("gpu context is released".to_string()))?
+            .bind_ctx()
+    }
+
+    pub(crate) fn loaded_ref(&self) -> Option<&LoadedModel> {
+        self.gpu.as_ref().map(|g| &g.loaded)
+    }
+
+    pub(crate) fn loaded_mut(&mut self) -> Option<&mut LoadedModel> {
+        self.gpu.as_mut().map(|g| &mut g.loaded)
+    }
+
+    pub(crate) fn ensure_gpu_loaded(&mut self) -> Result<(), EngineError> {
+        if let Some(ref mut gpu) = self.gpu {
+            if let Some(standby) = gpu.loaded.as_backend_mut().as_warm_ram_standby()
+                && standby.is_demoted()
+            {
+                let _ = standby.promote_from_warm_ram()?;
+                self.update_vram_peak();
+            }
+            return Ok(());
+        }
+        let (gpu, _cfg, info, topo) = load_gpu_context(
+            &self.daemon,
+            &self.policy,
+            &self.caps,
+            &self.ram_budget,
+            &self.abl4_state,
+            &self.lora_state,
+        )?;
+        self.startup_info = info;
+        self.cached_topology = Some(topo);
+        self.gpu = Some(gpu);
+        self.vram_pressure.reset_backoff();
+        self.update_vram_peak();
+        log_info(
+            "elastic",
+            &format!(
+                "gpu context reloaded model={} load_s={:.2} vram_free_mib={}",
+                self.startup_info.model_id,
+                self.startup_info.load_ms / 1000.0,
+                self.startup_info.vram_free_mib
+            ),
+        );
+        Ok(())
+    }
+
+    pub(crate) fn update_vram_peak(&mut self) {
+        if let Some(ref gpu) = self.gpu {
+            self.vram_pressure.update_peak(gpu.rt());
+        }
+    }
+
+    pub(crate) fn build_tap(&self, force_all_layers: bool) -> EagerDebugTap {
+        if force_all_layers {
+            EagerDebugTap::enabled(None)
+        } else if self.debug_taps.enabled {
+            let filter = if self.debug_taps.layers.is_empty() {
+                None
+            } else {
+                Some(self.debug_taps.layers.clone())
+            };
+            EagerDebugTap::enabled(filter)
+        } else {
+            EagerDebugTap::disabled()
+        }
+    }
+
+    pub(crate) fn poll_ram_budget(&mut self) -> Result<RamAction, EngineError> {
+        let broker_freed = self.daemon.host_memory_broker.poll_once();
+        if broker_freed > 0 {
+            return Ok(RamAction::Shrink {
+                target_release_bytes: broker_freed as u64,
+            });
+        }
+        if self.gpu.is_none() {
+            return Ok(RamAction::Hold);
+        }
+        self.bind_ctx()?;
+        let Some(ref mut gpu) = self.gpu else {
+            return Ok(RamAction::Hold);
+        };
+        let LoadedModel::Mistral5(ref mut m5) = gpu.loaded else {
+            return Ok(RamAction::Hold);
+        };
+        let snap = read_mem_snapshot();
+        let current_bytes =
+            (m5.model.host_vmm_mapped_bytes() + m5.v3_store.current_ram_bytes()) as u64;
+        let action =
+            self.ram_budget
+                .evaluate(&snap, current_bytes, m5.desired_host_bytes, Instant::now());
+        match action {
+            RamAction::Hold => {}
+            RamAction::Shrink {
+                target_release_bytes,
+            } => {
+                let target = target_release_bytes as usize;
+                let tier1 = m5.v3_store.evict_ram_bytes(target);
+                let rem = target.saturating_sub(tier1);
+                if rem > 0 {
+                    let _ = m5.model.shrink_host_vmm(rem)?;
+                }
+            }
+            RamAction::Regrow { target_add_bytes } => {
+                let _ = m5.model.regrow_host_vmm(target_add_bytes as usize)?;
+            }
+        }
+        Ok(action)
+    }
+
+    pub(crate) fn enforce_vram_quota(
+        &mut self,
+        protected_slots: [bool; 2],
+    ) -> Result<(), EngineError> {
+        let exceeds = self
+            .gpu
+            .as_ref()
+            .is_some_and(|g| vram_exceeds_quota(g.rt()));
+        if !exceeds {
+            return Ok(());
+        }
+        if let Some(ref mut gpu) = self.gpu {
+            let _ = gpu.bind_ctx();
+            gpu.loaded
+                .park_and_reset_unprotected_slots(protected_slots)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply_pending_vram_pressure(
+        &mut self,
+        protected_slots: [bool; 2],
+        pending_vram: &Mutex<Option<(VramAction, VramSnapshot)>>,
+        daemon: &DaemonRuntime,
+    ) {
+        let mut action_opt = pending_vram
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if action_opt.is_none() {
+            let daemon_need = daemon.nvml_pending_shrink_bytes.load(Ordering::Acquire);
+            if daemon_need > 0 {
+                let snap = daemon.latest_vram_snapshot().unwrap_or_default();
+                action_opt = Some((
+                    VramAction::Shrink {
+                        target_release_bytes: daemon_need as u64,
+                    },
+                    snap,
+                ));
+            }
+        }
+        let Some((action, snap)) = action_opt else {
+            return;
+        };
+        let Some(ref mut gpu) = self.gpu else {
+            return;
+        };
+        let _ = gpu.bind_ctx();
+        if matches!(action, VramAction::Shrink { .. }) {
+            let _ = gpu.loaded.park_and_reset_unprotected_slots(protected_slots);
+        }
+        let headroom_mib = self.policy.vram_headroom_mib;
+        if let Some(shrinkable) = gpu.loaded.as_backend_mut().as_vram_shrinkable() {
+            let broker_opt = daemon.vram_broker().ok();
+            let _ = poll_vram_pressure_for_model(
+                shrinkable,
+                broker_opt.as_deref(),
+                &mut self.vram_pressure,
+                action,
+                snap,
+                headroom_mib,
+                daemon.nvml_shrunk_bytes(),
+                &daemon.nvml_pending_shrink_bytes,
+            );
+        }
+    }
+
+    pub(crate) fn release_gpu_context(&mut self) -> bool {
+        if self.gpu.is_none() {
+            return false;
+        }
+        let _ = self.gpu.take();
+        if let Ok(broker) = self.daemon.vram_broker() {
+            let _ = broker.release_all_free_slabs();
+        }
+        true
+    }
+}
+
+fn is_qwen4_basalt(path: &Path) -> bool {
+    is_basalt_path(path)
+        && BasaltFile::open(path)
+            .ok()
+            .and_then(|b| b.meta.as_ref().map(|m| m.architecture() == "qwen4exp"))
+            .unwrap_or(false)
+}
+
+fn open_abl_adapter(path: &Path) -> Result<Abl4File, EngineError> {
+    Ok(load_abliteration_adapter(path, None)?.abl4)
+}
+
+fn hash_adapter_key(path: &Path, scale: f32) -> [u8; 32] {
+    BlockHash::compute(
+        BlockHash::ROOT,
+        &[scale.to_bits()],
+        &path.to_string_lossy(),
+        &[0; 32],
+        &[0; 32],
+    )
+    .0
+}
+
+pub fn capture_cpu_golden_trace(
+    model_path: &Path,
+    tokens: &[u32],
+    abl_proj: Option<&Path>,
+    lora: Option<&Path>,
+) -> Result<CapturedTrace, EngineError> {
+    if is_qwen4_basalt(model_path) {
+        let mut cpu = CpuQwen4Ref::open(model_path)?;
+        if let Some(ap) = abl_proj {
+            cpu.set_abl4(Some(open_abl_adapter(ap)?), 1.0);
+        }
+        return Ok(cpu.capture_trace(tokens)?);
+    }
+    if is_basalt_path(model_path) {
+        let is_glimmer = BasaltFile::open(model_path)
+            .ok()
+            .and_then(|b| b.meta)
+            .is_some_and(|m| m.arch == "museglimmer");
+        if is_glimmer {
+            let mut cpu = CpuMuseGlimmerRef::open(model_path)?;
+            if let Some(ap) = abl_proj {
+                let loaded = load_abliteration_adapter(ap, Some(cpu.config().hidden_size))?;
+                cpu.set_abl4(Some(loaded.abl4), 1.0);
+            }
+            return Ok(cpu.capture_trace(tokens)?);
+        }
+        let mut cpu = CpuMistral5Ref::open(model_path)?;
+        if let Some(ap) = abl_proj {
+            let loaded = load_abliteration_adapter(ap, Some(cpu.config().hidden_size))?;
+            cpu.set_abl4(Some(loaded.abl4), 1.0);
+        }
+        if let Some(lp) = lora {
+            cpu.set_lora(Some(DenseLoraFile::open(lp)?), 1.0);
+        }
+        return Ok(cpu.capture_trace(tokens)?);
+    }
+
+    let st = SafetensorsModel::open(model_path)?;
+    let cfg = ModelConfig::load_for_path(model_path, &st, DType::Bf16)?;
+    let mut cpu = CpuDenseGqaRef::load(&st, cfg.clone(), None)?;
+    if let Some(ap) = abl_proj {
+        let loaded = load_abliteration_adapter(ap, Some(cfg.hidden_size))?;
+        cpu.set_abl4(&loaded.abl4, 1.0);
+    }
+    let out = cpu.forward_tokens(tokens);
+    Ok(CapturedTrace {
+        model_id: cfg.model_id,
+        prompt_tokens: tokens.to_vec(),
+        hidden_size: cfg.hidden_size as u32,
+        vocab_size: cfg.vocab_size as u32,
+        layers: out.layers,
+        final_logits: out.logits,
+    })
+}
+
+fn load_gpu_context(
+    daemon: &Arc<DaemonRuntime>,
+    policy: &PolicyConfig,
+    caps: &HardwareCaps,
+    ram_budget: &RamBudgetController,
+    abl4_state: &Abl4State,
+    lora_state: &LoraState,
+) -> Result<(GpuContext, ModelConfig, EngineStartupInfo, ModelTopology), EngineError> {
+    let t_load = Instant::now();
+    let is_qwen4 = is_qwen4_basalt(&policy.model_path);
+    let kv_dtype = match policy.kv_dtype {
+        _ if is_qwen4 => DType::Q8_0,
+        DType::Fp8E4m3 => DType::Fp8E4m3,
+        _ => DType::Bf16,
+    };
+    let is_basalt = is_basalt_path(&policy.model_path);
+
+    let device_lease = daemon.device.acquire_client_lease()?;
+    let rt = daemon.device.runtime()?;
+    rt.bind_current_thread()?;
+    let device_name = rt.info.name.clone();
+    let device_cc = format!("{}.{}", rt.info.cc_major, rt.info.cc_minor);
+    let kernels = daemon.device.kernel_library()?;
+    let gemm = daemon.device.gemm_backend()?;
+    let cache_dir = daemon.nvrtc_cache_dir().map(Path::to_path_buf);
+
+    let abl_file: Option<(Abl4File, f32)> = if let Some(ref abl_path) = abl4_state.path {
+        let loaded = load_abliteration_adapter(Path::new(abl_path), None)?;
+        Some((loaded.abl4, abl4_state.scale))
+    } else {
+        None
+    };
+    let lora_file = if let Some(ref lora_path) = lora_state.path {
+        Some((DenseLoraFile::open(Path::new(lora_path))?, lora_state.scale))
+    } else {
+        None
+    };
+
+    let (
+        loaded,
+        config,
+        topology,
+        weights_mib,
+        experts_mib,
+        kv_mib,
+        load_bytes,
+        load_ms,
+        load_gb_s,
+    ) = if is_qwen4 {
+        if lora_file.is_some() {
+            return Err(EngineError::Invalid(
+                "dense LoRA is not supported for Qwen4 packs".to_string(),
+            ));
+        }
+        let opts = Qwen4LoadOptions {
+            max_ram_bytes: policy.max_ram_gib.map(|g| g << 30),
+            nvrtc_cache_dir: cache_dir,
+            verify_section_checksums: false,
+            abl4: abl_file,
+            kv_dtype: DType::Q8_0,
+            max_context_len: policy.ctx_size,
+            vram_broker: Some(daemon.vram_broker()?),
+            shared_uring: Some(Arc::clone(&daemon.shared_uring)),
+            host_memory_broker: Some(Arc::clone(&daemon.host_memory_broker)),
+        };
+        let model = Qwen4Model::open_with_shared(
+            &rt,
+            Arc::clone(&kernels),
+            Arc::clone(&gemm),
+            &policy.model_path,
+            opts,
+        )?;
+        let config = model.config().clone();
+        let topology = model.topology().clone();
+        let v3_store = V3PagedPrefixStore::new(
+            &config.model_id,
+            model.park_schema_hash(),
+            model.park_page_tokens(),
+            policy.park_dir.clone(),
+            Some(Arc::clone(&daemon.host_memory_broker)),
+        );
+        let prof = model.phase_profile().clone();
+        let mib = 1u64 << 20;
+        let q4_rt = Qwen4Runtime {
+            model,
+            seq_trackers: [SeqSlotTracker::default(), SeqSlotTracker::default()],
+            v3_store,
+            ema_decode1_ms: 0.0,
+            b2_batches_executed: 0,
+            mtp_stats: MtpBenchStats::default(),
+        };
+        (
+            LoadedModel::Qwen4(Box::new(q4_rt)),
+            config,
+            topology,
+            (prof.dense_bytes as u64) / mib,
+            (prof.experts_bytes as u64) / mib,
+            ((prof.seq_states_bytes + prof.scratch_bytes) as u64) / mib,
+            prof.load_bytes,
+            prof.load_ms,
+            prof.load_gb_s,
+        )
+    } else if is_basalt {
+        let is_glimmer = BasaltFile::open(&policy.model_path)
+            .ok()
+            .and_then(|b| b.meta)
+            .is_some_and(|m| m.arch == "museglimmer");
+
+        if is_glimmer {
+            if lora_file.is_some() {
+                return Err(EngineError::Invalid(
+                    "dense LoRA is not supported for MuseGlimmer packs".to_string(),
+                ));
+            }
+            let mg_kv_dtype = match policy.kv_dtype {
+                DType::F16 | DType::Bf16 => policy.kv_dtype,
+                _ => DType::NvFp4,
+            };
+            let opts = MuseGlimmerLoadOptions {
+                ctx_size: policy.ctx_size,
+                near_kv_cells: None,
+                farkv_chunk_cells: None,
+                nvrtc_cache_dir: cache_dir,
+                abl4: abl_file,
+                kv_dtype: mg_kv_dtype,
+                vram_broker: Some(daemon.vram_broker()?),
+                shared_uring: Some(Arc::clone(&daemon.shared_uring)),
+                host_memory_broker: Some(Arc::clone(&daemon.host_memory_broker)),
+                elastic_kv_initial_slabs: None,
+            };
+            let model = MuseGlimmerModel::open(
+                &rt,
+                Arc::clone(&kernels),
+                Arc::clone(&gemm),
+                &policy.model_path,
+                opts,
+            )?;
+            let config = model.config().clone();
+            let topology = model.topology().clone();
+            let v3_store = V3PagedPrefixStore::new(
+                &config.model_id,
+                model.park_schema_hash(),
+                model.park_page_tokens(),
+                policy.park_dir.clone(),
+                Some(Arc::clone(&daemon.host_memory_broker)),
+            );
+            let prof = model.phase_profile();
+            let l_ms = if prof.load_ms > 0.0 {
+                prof.load_ms
+            } else {
+                t_load.elapsed().as_secs_f64() * 1000.0
+            };
+            let l_bytes = prof.load_bytes;
+            let l_gbs = if prof.load_gb_s > 0.0 {
+                prof.load_gb_s
+            } else if l_ms > 0.0 {
+                (l_bytes as f64) / (l_ms * 1e6)
+            } else {
+                0.0
+            };
+            let weights_mib = (prof.dense_vram_bytes as u64) / (1 << 20);
+            let kv_mib = ((prof.kv_vram_bytes + prof.scratch_vram_bytes) as u64) / (1 << 20);
+            let mg_rt = MuseGlimmerRuntime {
+                model,
+                seq_trackers: [SeqSlotTracker::default(), SeqSlotTracker::default()],
+                v3_store,
+                ema_decode1_ms: 0.0,
+                b2_batches_executed: 0,
+                mtp_stats: MtpBenchStats::default(),
+            };
+            (
+                LoadedModel::MuseGlimmer(Box::new(mg_rt)),
+                config,
+                topology,
+                weights_mib,
+                0u64,
+                kv_mib,
+                l_bytes,
+                l_ms,
+                l_gbs,
+            )
+        } else {
+            let opts = Mistral5LoadOptions {
+                max_ram_bytes: policy.max_ram_gib.map(|g| g << 30),
+                max_vram_arena_bytes: None,
+                expert_cache_slots: None,
+                nvrtc_cache_dir: cache_dir,
+                verify_section_checksums: false,
+                abl4: abl_file,
+                lora: lora_file,
+                moe_worker_cores: None,
+                io_core: Some(caps.cpu.host_core()),
+                kv_dtype,
+                vram_broker: Some(daemon.vram_broker()?),
+                shared_bell: Some(Arc::clone(&daemon.shared_bell)),
+                shared_uring: Some(Arc::clone(&daemon.shared_uring)),
+                host_memory_broker: Some(Arc::clone(&daemon.host_memory_broker)),
+            };
+            let model = Mistral5Model::open(
+                &rt,
+                Arc::clone(&kernels),
+                Arc::clone(&gemm),
+                &policy.model_path,
+                opts,
+            )?;
+            let config = model.config().clone();
+            let topology = model.topology().clone();
+            let prof = model.phase_profile();
+            let mem = read_mem_snapshot();
+            let desired_host_bytes =
+                ram_budget.initial_budget_bytes(&mem, model.estimated_cold_weights_bytes());
+            let elapsed_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+            let l_ms = if prof.load_ms > 0.0 {
+                prof.load_ms
+            } else {
+                elapsed_ms
+            };
+            let l_bytes = prof.load_bytes;
+            let l_gbs = if prof.load_gb_s > 0.0 {
+                prof.load_gb_s
+            } else if l_ms > 0.0 {
+                (l_bytes as f64) / (l_ms * 1e6)
+            } else {
+                0.0
+            };
+            let weights_mib = (prof.dense_bytes as u64) / (1 << 20);
+            let experts_mib = (prof.arena_bytes as u64) / (1 << 20);
+            let kv_mib = ((prof.seq_states_bytes + prof.scratch_bytes + prof.staging_bytes) as u64)
+                / (1 << 20);
+            let (legacy_fc_states, _) = policy
+                .park_dir
+                .as_ref()
+                .map(|dir| scan_park_dir(dir))
+                .unwrap_or_else(|| (HashMap::new(), 0));
+            let v3_store = V3PagedPrefixStore::new(
+                &config.model_id,
+                model.park_schema_hash(),
+                model.park_page_tokens(),
+                policy.park_dir.clone(),
+                Some(Arc::clone(&daemon.host_memory_broker)),
+            );
+            if (v3_store.disk_ckpt_count() > 0 || !legacy_fc_states.is_empty())
+                && let Some(ref dir) = policy.park_dir
+            {
+                log_info(
+                    "park",
+                    &format!(
+                        "indexed {} v3 paged checkpoints + {} legacy bundles from {}",
+                        v3_store.disk_ckpt_count(),
+                        legacy_fc_states.len(),
+                        dir.display()
+                    ),
+                );
+            }
+            let m5_rt = Mistral5Runtime {
+                model,
+                desired_host_bytes,
+                seq_trackers: [SeqSlotTracker::default(), SeqSlotTracker::default()],
+                legacy_fc_states,
+                v3_store,
+                ema_decode1_ms: 0.0,
+                paired_ema_p: 0.60,
+                chance_calib: DraftChanceCalib::default(),
+                b2_batches_executed: 0,
+                mtp_stats: MtpBenchStats::default(),
+            };
+            (
+                LoadedModel::Mistral5(Box::new(m5_rt)),
+                config,
+                topology,
+                weights_mib,
+                experts_mib,
+                kv_mib,
+                l_bytes,
+                l_ms,
+                l_gbs,
+            )
+        }
+    } else {
+        let st = SafetensorsModel::open(&policy.model_path)?;
+        let mut config = ModelConfig::load_for_path(&policy.model_path, &st, kv_dtype)?;
+        config.max_context_len = policy.ctx_size.max(64);
+        let broker = daemon.vram_broker()?;
+        let mut model = DenseGqaModel::open_backend(
+            &rt,
+            Arc::clone(&kernels),
+            Arc::clone(&gemm),
+            Some(&broker),
+            &st,
+            config.clone(),
+            2,
+            None,
+        )?;
+        if let Some((ref abl, scale)) = abl_file {
+            model.load_abl4(&rt, abl, scale)?;
+        }
+        let topology = model.topology().clone();
+        let weights_mib = model.weights_bytes() / (1 << 20);
+        let kv_mib = (model.vram_used_bytes() as u64 / (1 << 20)).saturating_sub(weights_mib);
+        let l_bytes = model.weights_bytes();
+        let l_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+        let l_gbs = if l_ms > 0.0 {
+            (l_bytes as f64) / (l_ms * 1e6)
+        } else {
+            0.0
+        };
+        let dg_rt = DenseGqaRuntime {
+            model,
+            seq_trackers: [SeqSlotTracker::default(), SeqSlotTracker::default()],
+            ema_decode1_ms: 0.0,
+            b2_batches_executed: 0,
+            mtp_stats: MtpBenchStats::default(),
+        };
+        (
+            LoadedModel::DenseGqa(Box::new(dg_rt)),
+            config,
+            topology,
+            weights_mib,
+            0u64,
+            kv_mib,
+            l_bytes,
+            l_ms,
+            l_gbs,
+        )
+    };
+
+    let (post_free, total_vram) = rt.free_vram()?;
+    let info = EngineStartupInfo {
+        device_name,
+        device_cc,
+        vram_total_mib: (total_vram as u64) / (1 << 20),
+        vram_weights_mib: weights_mib,
+        vram_experts_mib: experts_mib,
+        vram_kv_mib: kv_mib,
+        vram_free_mib: (post_free as u64) / (1 << 20),
+        load_ms,
+        load_gb_s,
+        load_bytes,
+        model_id: config.model_id.clone(),
+        model_path: policy.model_path.clone(),
+        abl4: abl4_state.path.clone(),
+        lora: lora_state.path.clone(),
+        ctx_size: policy.ctx_size,
+        kv_dtype: config.kv_dtype,
+        allow_bg_batch_2: policy.allow_bg_batch_2,
+    };
+    let gpu = GpuContext {
+        loaded,
+        gemm,
+        kernels,
+        rt,
+        _device_lease: device_lease,
+    };
+    Ok((gpu, config, info, topology))
+}
+
+struct IdleMonitorStop {
+    stop: Mutex<bool>,
+    cv: Condvar,
+}
+
+struct IdleMonitorGuard {
+    signal: Arc<IdleMonitorStop>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for IdleMonitorGuard {
+    fn drop(&mut self) {
+        {
+            let mut stop = self.signal.stop.lock().unwrap_or_else(|e| e.into_inner());
+            *stop = true;
+            self.signal.cv.notify_all();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+struct EngineDaemonHookImpl {
+    daemon: Arc<DaemonRuntime>,
+    gate: Arc<PriorityGate>,
+    inner: Arc<Mutex<EngineInner>>,
+    pending_vram: Arc<Mutex<Option<(VramAction, VramSnapshot)>>>,
+}
+
+impl DaemonEngineHook for EngineDaemonHookImpl {
+    fn on_prepare_for_sleep(&self, going_to_sleep: bool) {
+        if going_to_sleep {
+            let _lease = self.gate.acquire(RequestPriority::Interactive);
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut gpu) = guard.gpu {
+                gpu.sync_all_streams();
+                for slot in 0..2 {
+                    gpu.loaded.park_slot_to_v3(slot, true);
+                }
+                if let Some(store) = gpu.loaded.v3_store() {
+                    store.flush();
+                }
+            }
+        } else {
+            let _lease = self.gate.acquire(RequestPriority::Interactive);
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref gpu) = guard.gpu {
+                let healthy = gpu.bind_ctx().is_ok()
+                    && gpu.rt().blocking_sync_compute().is_ok()
+                    && gpu.rt().free_vram().is_ok();
+                if !healthy {
+                    log_warn(
+                        "sleep",
+                        "PrepareForSleep(false): CUDA context unhealthy after wake, reloading",
+                    );
+                    let _ = guard.gpu.take();
+                    if let Err(e) = guard.ensure_gpu_loaded() {
+                        log_warn("sleep", &format!("CUDA reload after wake failed: {e}"));
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_nvml_vram_action(&self, action: VramAction, snap: VramSnapshot) {
+        *self.pending_vram.lock().unwrap_or_else(|e| e.into_inner()) = Some((action, snap));
+        if self.gate.active_requests.load(Ordering::Acquire) == 0
+            && let Ok(mut guard) = self.inner.try_lock()
+        {
+            guard.apply_pending_vram_pressure([false, false], &self.pending_vram, &self.daemon);
+        }
+    }
+
+    fn try_shrink_for_peer(&self, target_bytes: usize) -> usize {
+        if self.gate.active_requests.load(Ordering::Acquire) > 0 {
+            return 0;
+        }
+        let Ok(mut guard) = self.inner.try_lock() else {
+            return 0;
+        };
+        let Some(ref mut gpu) = guard.gpu else {
+            return 0;
+        };
+        let _ = gpu.bind_ctx();
+        let before = gpu.loaded.as_backend().vram_used_bytes();
+        let _ = gpu.loaded.park_and_reset_unprotected_slots([false, false]);
+        let shrunk = gpu
+            .loaded
+            .as_backend_mut()
+            .as_vram_shrinkable()
+            .and_then(|s| s.shrink_vram_bytes(target_bytes).ok())
+            .unwrap_or(0);
+        let after = gpu.loaded.as_backend().vram_used_bytes();
+        shrunk.max(before.saturating_sub(after))
+    }
+}
+
+pub struct CalderaEngine {
+    pub(crate) daemon: Arc<DaemonRuntime>,
+    daemon_hook_id: u64,
+    _daemon_hook: Arc<EngineDaemonHookImpl>,
+    _idle_monitor: Option<IdleMonitorGuard>,
+    pub(crate) gate: Arc<PriorityGate>,
+    pub(crate) batch_coord: BatchCoordinator,
+    pub(crate) inner: Arc<Mutex<EngineInner>>,
+    pub(crate) pending_vram: Arc<Mutex<Option<(VramAction, VramSnapshot)>>>,
+    epoch: Instant,
+    last_activity_ms: Arc<AtomicU64>,
+    pub(crate) model_config: ModelConfig,
+    caps: HardwareCaps,
+    device_name: String,
+    device_cc: String,
+    is_mistral5: bool,
+    is_muse_glimmer: bool,
+    is_qwen4: bool,
+}
+
+impl Drop for CalderaEngine {
+    fn drop(&mut self) {
+        self.daemon.unregister_engine_hook(self.daemon_hook_id);
+    }
+}
+
+impl CalderaEngine {
+    pub fn load(policy: PolicyConfig) -> Result<Self, EngineError> {
+        let daemon = DaemonRuntime::shared_for_policy(&policy)?;
+        Self::load_with_daemon(policy, daemon)
+    }
+
+    pub fn load_with_daemon(
+        policy: PolicyConfig,
+        daemon: Arc<DaemonRuntime>,
+    ) -> Result<Self, EngineError> {
+        let caps = daemon.caps.clone();
+        let ram_budget = RamBudgetController::new(policy.max_ram_gib.map(|g| g << 30));
+        let is_basalt = is_basalt_path(&policy.model_path);
+        let is_qwen4 = is_qwen4_basalt(&policy.model_path);
+
+        let mut abl4_state = Abl4State::default();
+        let mut abl4_hash = [0u8; 32];
+        if let Some(ref abl_path) = policy.abl_proj {
+            abl4_state = Abl4State {
+                path: Some(abl_path.display().to_string()),
+                scale: 1.0,
+            };
+            abl4_hash = hash_adapter_key(abl_path, 1.0);
+        }
+
+        let mut lora_state = LoraState::default();
+        let mut adapter_hash = [0u8; 32];
+        if let Some(ref lora_path) = policy.lora {
+            lora_state = LoraState {
+                path: Some(lora_path.display().to_string()),
+                scale: 1.0,
+            };
+            adapter_hash = hash_adapter_key(lora_path, 1.0);
+        }
+
+        let (gpu, config, startup_info, topology) = load_gpu_context(
+            &daemon,
+            &policy,
+            &caps,
+            &ram_budget,
+            &abl4_state,
+            &lora_state,
+        )?;
+        let device_name = startup_info.device_name.clone();
+        let device_cc = startup_info.device_cc.clone();
+        let vram_peak_mib = startup_info
+            .vram_total_mib
+            .saturating_sub(startup_info.vram_free_mib);
+        let idle_unload_secs = policy.idle_unload_secs;
+
+        let inner = EngineInner {
+            daemon: Arc::clone(&daemon),
+            policy,
+            caps: caps.clone(),
+            gpu: Some(gpu),
+            startup_info,
+            cached_topology: Some(topology),
+            ram_budget,
+            ram_watch_errors: AtomicU64::new(0),
+            ngram_index: Ngram4Index::new(22, 1 << 20),
+            utility_gate: CascadeUtilityGate::default(),
+            abl4_state,
+            lora_state,
+            abl4_hash,
+            adapter_hash,
+            debug_taps: DebugTapSettings::default(),
+            vram_pressure: VramPressureState {
+                vram_peak_mib,
+                ..VramPressureState::default()
+            },
+            loop_breaker_events: 0,
+            paired_burst_stop_tokens: Vec::new(),
+        };
+
+        let inner_arc = Arc::new(Mutex::new(inner));
+        let gate = Arc::new(PriorityGate::new());
+        let pending_vram: Arc<Mutex<Option<(VramAction, VramSnapshot)>>> =
+            Arc::new(Mutex::new(None));
+        let epoch = Instant::now();
+        let last_activity_ms = Arc::new(AtomicU64::new(0));
+
+        let hook_impl = Arc::new(EngineDaemonHookImpl {
+            daemon: Arc::clone(&daemon),
+            gate: Arc::clone(&gate),
+            inner: Arc::clone(&inner_arc),
+            pending_vram: Arc::clone(&pending_vram),
+        });
+        let daemon_hook_id = daemon.register_engine_hook(
+            Arc::downgrade(&hook_impl) as std::sync::Weak<dyn DaemonEngineHook>
+        );
+
+        let idle_monitor = if idle_unload_secs > 0 {
+            let signal = Arc::new(IdleMonitorStop {
+                stop: Mutex::new(false),
+                cv: Condvar::new(),
+            });
+            let sig_clone = Arc::clone(&signal);
+            let inner_clone = Arc::clone(&inner_arc);
+            let gate_clone = Arc::clone(&gate);
+            let pending_clone = Arc::clone(&pending_vram);
+            let daemon_clone = Arc::clone(&daemon);
+            let last_act_clone = Arc::clone(&last_activity_ms);
+            let handle = thread::Builder::new()
+                .name("caldera-idle-watch".to_string())
+                .spawn(move || {
+                    loop {
+                        let guard = sig_clone.stop.lock().unwrap_or_else(|e| e.into_inner());
+                        if *guard {
+                            break;
+                        }
+                        let (guard, _) = sig_clone
+                            .cv
+                            .wait_timeout(guard, IDLE_POLL_INTERVAL)
+                            .unwrap_or_else(|e| e.into_inner());
+                        if *guard {
+                            break;
+                        }
+                        drop(guard);
+
+                        if gate_clone.active_requests.load(Ordering::Acquire) == 0
+                            && let Ok(mut inner_guard) = inner_clone.try_lock()
+                        {
+                            inner_guard.apply_pending_vram_pressure(
+                                [false, false],
+                                &pending_clone,
+                                &daemon_clone,
+                            );
+                            if inner_guard.gpu.is_some() {
+                                let now_ms = epoch.elapsed().as_millis() as u64;
+                                let last_ms = last_act_clone.load(Ordering::Acquire);
+                                let idle_ms = now_ms.saturating_sub(last_ms);
+                                if idle_ms >= idle_unload_secs.saturating_mul(1000)
+                                    && inner_guard.release_gpu_context()
+                                {
+                                    log_info(
+                                        "elastic",
+                                        &format!(
+                                            "idle unload after {idle_unload_secs}s: released gpu context and host weight mappings"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                })
+                .ok();
+            Some(IdleMonitorGuard { signal, handle })
+        } else {
+            None
+        };
+
+        let is_muse_glimmer = config.arch == ModelArch::MuseGlimmerHybrid;
+        let is_m5_only = is_basalt && !is_muse_glimmer && !is_qwen4;
+        Ok(Self {
+            daemon,
+            daemon_hook_id,
+            _daemon_hook: hook_impl,
+            _idle_monitor: idle_monitor,
+            gate,
+            batch_coord: BatchCoordinator::new(),
+            inner: inner_arc,
+            pending_vram,
+            epoch,
+            last_activity_ms,
+            model_config: config,
+            caps,
+            device_name,
+            device_cc,
+            is_mistral5: is_m5_only,
+            is_muse_glimmer,
+            is_qwen4,
+        })
+    }
+
+    pub fn daemon(&self) -> &Arc<DaemonRuntime> {
+        &self.daemon
+    }
+
+    pub fn demote_to_warm_ram(&self) -> Result<usize, EngineError> {
+        self.daemon.sleep_gate.wait_while_sleeping();
+        let _quantum = self.daemon.gpu_scheduler.acquire_quantum(
+            SchedulerClass::Interactive {
+                model_id: self.model_config.model_id.clone(),
+            },
+            None,
+        )?;
+        let _lease = self.gate.acquire(RequestPriority::Interactive);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref mut gpu) = guard.gpu else {
+            return Ok(0);
+        };
+        gpu.bind_ctx()?;
+        gpu.sync_all_streams();
+        gpu.loaded
+            .park_and_reset_unprotected_slots([false, false])?;
+        if let Some(store) = gpu.loaded.v3_store() {
+            store.flush();
+        }
+        let Some(standby) = gpu.loaded.as_backend_mut().as_warm_ram_standby() else {
+            return Err(EngineError::Invalid(format!(
+                "model {} does not support warm RAM standby",
+                self.model_config.model_id
+            )));
+        };
+        if standby.is_demoted() {
+            return Ok(0);
+        }
+        Ok(standby.demote_to_warm_ram()?)
+    }
+
+    pub fn promote_from_warm_ram(&self) -> Result<usize, EngineError> {
+        self.daemon.sleep_gate.wait_while_sleeping();
+        let _quantum = self.daemon.gpu_scheduler.acquire_quantum(
+            SchedulerClass::Interactive {
+                model_id: self.model_config.model_id.clone(),
+            },
+            None,
+        )?;
+        let _lease = self.gate.acquire(RequestPriority::Interactive);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = &mut *guard;
+        if inner.gpu.is_none() {
+            inner.ensure_gpu_loaded()?;
+            let used = inner
+                .loaded_ref()
+                .map_or(0, |m| m.as_backend().vram_used_bytes());
+            return Ok(used);
+        }
+        inner.bind_ctx()?;
+        let restored = {
+            let gpu = inner.gpu.as_mut().unwrap();
+            let Some(standby) = gpu.loaded.as_backend_mut().as_warm_ram_standby() else {
+                return Err(EngineError::Invalid(format!(
+                    "model {} does not support warm RAM standby",
+                    self.model_config.model_id
+                )));
+            };
+            if !standby.is_demoted() {
+                return Ok(0);
+            }
+            standby.promote_from_warm_ram()?
+        };
+        inner.update_vram_peak();
+        Ok(restored)
+    }
+
+    pub fn is_demoted(&self) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .loaded_mut()
+            .and_then(|m| m.as_backend_mut().as_warm_ram_standby())
+            .is_some_and(|s| s.is_demoted())
+    }
+
+    pub fn warm_ram_demote_extra_bytes(&self) -> usize {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(loaded) = guard.loaded_mut() else {
+            return 0;
+        };
+        if let Some(standby) = loaded.as_backend_mut().as_warm_ram_standby() {
+            standby.warm_ram_demote_extra_bytes()
+        } else {
+            loaded.as_backend().vram_used_bytes()
+        }
+    }
+
+    pub fn shrink_vram_for_peer(&self, target_bytes: usize) -> Result<usize, EngineError> {
+        if target_bytes == 0 {
+            return Ok(0);
+        }
+        self.daemon.sleep_gate.wait_while_sleeping();
+        let _quantum = self.daemon.gpu_scheduler.acquire_quantum(
+            SchedulerClass::Interactive {
+                model_id: self.model_config.model_id.clone(),
+            },
+            None,
+        )?;
+        let _lease = self.gate.acquire(RequestPriority::Interactive);
+        let protected = self.batch_coord.slot_busy_flags();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref mut gpu) = guard.gpu else {
+            return Ok(0);
+        };
+        gpu.bind_ctx()?;
+        let before = gpu.loaded.as_backend().vram_used_bytes();
+        gpu.loaded.park_and_reset_unprotected_slots(protected)?;
+        let shrunk = if let Some(shrinkable) = gpu.loaded.as_backend_mut().as_vram_shrinkable() {
+            shrinkable.shrink_vram_bytes(target_bytes)?
+        } else {
+            0
+        };
+        let after = gpu.loaded.as_backend().vram_used_bytes();
+        Ok(shrunk.max(before.saturating_sub(after)))
+    }
+
+    pub fn vram_used_bytes(&self) -> usize {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref gpu) = guard.gpu else {
+            return 0;
+        };
+        gpu.loaded.as_backend().vram_used_bytes()
+    }
+
+    pub fn host_ram_used_bytes(&self) -> usize {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref gpu) = guard.gpu else {
+            return 0;
+        };
+        let model_ram = gpu.loaded.as_backend().host_ram_used_bytes();
+        let prefix_ram = gpu
+            .loaded
+            .v3_store()
+            .map_or(0, V3PagedPrefixStore::current_ram_bytes);
+        model_ram.saturating_add(prefix_ram)
+    }
+
+    pub fn model_topology(&self) -> Option<ModelTopology> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref gpu) = guard.gpu {
+            return Some(gpu.loaded.as_backend().topology().clone());
+        }
+        guard.cached_topology.clone()
+    }
+
+    pub(crate) fn poll_pending_vram_if_needed(
+        &self,
+        protected_slots: [bool; 2],
+        priority: RequestPriority,
+    ) {
+        let has_local = self
+            .pending_vram
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        let has_daemon = self
+            .daemon
+            .nvml_pending_shrink_bytes
+            .load(Ordering::Acquire)
+            > 0;
+        if !has_local && !has_daemon {
+            return;
+        }
+        let _lease = self.gate.acquire(priority);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.apply_pending_vram_pressure(protected_slots, &self.pending_vram, &self.daemon);
+    }
+
+    pub fn startup_info(&self) -> EngineStartupInfo {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .startup_info
+            .clone()
+    }
+
+    pub fn is_gpu_resident(&self) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref mut gpu) = guard.gpu else {
+            return false;
+        };
+        !gpu.loaded
+            .as_backend_mut()
+            .as_warm_ram_standby()
+            .is_some_and(|s| s.is_demoted())
+    }
+
+    pub fn handle_prepare_for_sleep(&self, going_to_sleep: bool) {
+        if going_to_sleep {
+            self.daemon.sleep_gate.set_sleeping(true);
+            self._daemon_hook.on_prepare_for_sleep(true);
+        } else {
+            self._daemon_hook.on_prepare_for_sleep(false);
+            self.daemon.sleep_gate.set_sleeping(false);
+        }
+    }
+
+    pub fn idle_release(&self) -> IdleReleaseResult {
+        let active = self.gate.active_requests.load(Ordering::Acquire);
+        if active > 0 {
+            let used_mib = self.telemetry().vram_used_mib;
+            return IdleReleaseResult {
+                released: false,
+                already_released: false,
+                active_requests: active,
+                vram_used_mib: used_mib,
+            };
+        }
+        let _lease = self.gate.acquire(RequestPriority::Interactive);
+        let active_now = self.gate.active_requests.load(Ordering::Acquire);
+        if active_now > 0 {
+            let used_mib = self.telemetry().vram_used_mib;
+            return IdleReleaseResult {
+                released: false,
+                already_released: false,
+                active_requests: active_now,
+                vram_used_mib: used_mib,
+            };
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.gpu.is_none() {
+            return IdleReleaseResult {
+                released: false,
+                already_released: true,
+                active_requests: 0,
+                vram_used_mib: 0,
+            };
+        }
+        let released = guard.release_gpu_context();
+        if released {
+            log_info(
+                "elastic",
+                "idle-release completed: gpu context and host weight mappings released",
+            );
+        }
+        IdleReleaseResult {
+            released,
+            already_released: !released,
+            active_requests: 0,
+            vram_used_mib: 0,
+        }
+    }
+
+    fn touch_activity(&self) {
+        let now_ms = self.epoch.elapsed().as_millis() as u64;
+        self.last_activity_ms.store(now_ms, Ordering::Release);
+    }
+
+    pub fn config(&self) -> &ModelConfig {
+        &self.model_config
+    }
+
+    pub fn caps(&self) -> &HardwareCaps {
+        &self.caps
+    }
+
+    pub fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
+    pub fn device_cc(&self) -> &str {
+        &self.device_cc
+    }
+
+    pub fn is_mistral5(&self) -> bool {
+        self.is_mistral5
+    }
+
+    pub fn is_muse_glimmer(&self) -> bool {
+        self.is_muse_glimmer
+    }
+
+    pub fn is_qwen4(&self) -> bool {
+        self.is_qwen4
+    }
+
+    pub fn kv_allocated_pages(&self) -> usize {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.loaded_ref() {
+            Some(LoadedModel::DenseGqa(dg)) => {
+                let page_tokens = dg
+                    .model
+                    .topology()
+                    .kv_slots
+                    .first()
+                    .map_or(1, |s| s.page_tokens.max(1));
+                let nl = dg.model.config().num_layers;
+                (0..2)
+                    .map(|s| dg.model.seq_len(s).div_ceil(page_tokens) * nl)
+                    .sum()
+            }
+            _ => 0,
+        }
+    }
+
+    pub fn prefix_cache_len(&self) -> usize {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.loaded_ref() {
+            Some(LoadedModel::DenseGqa(dg)) => {
+                let page_tokens = dg
+                    .model
+                    .topology()
+                    .kv_slots
+                    .first()
+                    .map_or(1, |s| s.page_tokens.max(1));
+                dg.seq_trackers
+                    .iter()
+                    .map(|t| t.tokens.len() / page_tokens)
+                    .sum()
+            }
+            Some(LoadedModel::Mistral5(m5)) => {
+                m5.v3_store.unique_ckpt_count() + m5.legacy_fc_states.len()
+            }
+            Some(LoadedModel::MuseGlimmer(mg)) => {
+                let live = mg
+                    .seq_trackers
+                    .iter()
+                    .filter(|t| !t.tokens.is_empty())
+                    .count();
+                mg.v3_store.unique_ckpt_count().max(live)
+            }
+            Some(LoadedModel::Qwen4(q4)) => {
+                let live = q4
+                    .seq_trackers
+                    .iter()
+                    .filter(|t| !t.tokens.is_empty())
+                    .count();
+                q4.v3_store.unique_ckpt_count().max(live)
+            }
+            None => 0,
+        }
+    }
+
+    pub fn host_vmm_mapped_bytes(&self) -> usize {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.loaded_ref() {
+            Some(LoadedModel::Mistral5(m5)) => m5.model.host_vmm_mapped_bytes(),
+            Some(LoadedModel::MuseGlimmer(mg)) => mg.model.pinned_embed_bytes(),
+            Some(LoadedModel::Qwen4(q4)) => q4.model.host_pinned_bytes(),
+            _ => 0,
+        }
+    }
+
+    pub fn b2_batch_count(&self) -> u64 {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.loaded_ref() {
+            Some(LoadedModel::DenseGqa(dg)) => dg.b2_batches_executed,
+            Some(LoadedModel::Mistral5(m5)) => m5.b2_batches_executed,
+            Some(LoadedModel::MuseGlimmer(mg)) => mg.b2_batches_executed,
+            Some(LoadedModel::Qwen4(q4)) => q4.b2_batches_executed,
+            None => 0,
+        }
+    }
+
+    pub fn set_profile_gpu_phases(&self, enabled: bool) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(LoadedModel::Mistral5(m5)) = guard.loaded_mut() {
+            m5.model.set_profile_gpu_phases(enabled);
+        }
+    }
+
+    pub fn reset_profile(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.loaded_mut() {
+            Some(LoadedModel::DenseGqa(dg)) => {
+                dg.mtp_stats = MtpBenchStats::default();
+            }
+            Some(LoadedModel::Mistral5(m5)) => {
+                m5.model.reset_phase_profile();
+                m5.mtp_stats = MtpBenchStats::default();
+            }
+            Some(LoadedModel::MuseGlimmer(mg)) => {
+                mg.model.reset_phase_profile();
+                mg.mtp_stats = MtpBenchStats::default();
+            }
+            Some(LoadedModel::Qwen4(q4)) => {
+                q4.mtp_stats = MtpBenchStats::default();
+            }
+            None => {}
+        }
+    }
+
+    pub fn mistral5_profile(&self) -> Option<Mistral5EngineProfile> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = &mut *guard;
+        let _ = inner.bind_ctx();
+        let utility_acc = inner.utility_gate.ema_accepted;
+        let utility_ratio = inner.utility_gate.ema_verify_cost_ratio;
+        let gpu = inner.gpu.as_ref()?;
+        let rt = gpu.rt();
+        let LoadedModel::Mistral5(ref m5) = gpu.loaded else {
+            return None;
+        };
+        let mut mtp = m5.mtp_stats.clone();
+        mtp.utility_ema_accepted = utility_acc;
+        mtp.utility_ema_cost_ratio = utility_ratio;
+        let bt = m5.model.bell_timing_stats().unwrap_or_default();
+        Some(Mistral5EngineProfile {
+            phase: m5.model.phase_profile(),
+            mtp,
+            bell_dispatches: bt.dispatches,
+            bell_tasks: bt.executed_cpu_tasks,
+            bell_bytes: bt.total_bytes_processed,
+            bell_busy_ns: bt.total_busy_ns,
+            bell_acquire_ns: bt.acquire_ns,
+            bell_phase1_ns: bt.phase1_ns,
+            bell_pack_ns: bt.pack_ns,
+            bell_phase2_ns: bt.phase2_ns,
+            expert_cache: m5.model.expert_cache_telemetry(),
+            end_mem: capture_mem_audit("end_bench", Some(rt)),
+        })
+    }
+
+    pub fn poll_ram_budget(&self) -> Result<RamAction, EngineError> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.poll_ram_budget()
+    }
+
+    pub fn ram_watch_error_count(&self) -> u64 {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.ram_watch_errors.load(Ordering::Acquire)
+    }
+
+    pub fn set_paired_burst_stop_tokens(&self, tokens: Vec<u32>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.paired_burst_stop_tokens = tokens;
+    }
+
+    pub fn park_s_state_now(&self, seq_slot: usize) -> Result<usize, EngineError> {
+        self.daemon.sleep_gate.wait_while_sleeping();
+        let _quantum = self.daemon.gpu_scheduler.acquire_quantum(
+            SchedulerClass::Interactive {
+                model_id: self.model_config.model_id.clone(),
+            },
+            None,
+        )?;
+        let _lease = self.gate.acquire(RequestPriority::Interactive);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref mut gpu) = guard.gpu else {
+            return Ok(0);
+        };
+        gpu.bind_ctx()?;
+        match gpu.loaded {
+            LoadedModel::Mistral5(ref mut m5) => {
+                park_mistral5_slot_v3(m5, seq_slot, true)?;
+                m5.v3_store.flush();
+                Ok(m5.v3_store.disk_ckpt_count() + m5.legacy_fc_states.len())
+            }
+            LoadedModel::MuseGlimmer(ref mut mg) => {
+                let _ = park_prefix_v3(
+                    &mut mg.model,
+                    &mg.v3_store,
+                    seq_slot,
+                    &mg.seq_trackers[seq_slot],
+                    true,
+                )?;
+                mg.v3_store.flush();
+                Ok(mg.v3_store.disk_ckpt_count())
+            }
+            LoadedModel::Qwen4(ref mut q4) => {
+                let _ = park_prefix_v3(
+                    &mut q4.model,
+                    &q4.v3_store,
+                    seq_slot,
+                    &q4.seq_trackers[seq_slot],
+                    true,
+                )?;
+                q4.v3_store.flush();
+                Ok(q4.v3_store.disk_ckpt_count())
+            }
+            LoadedModel::DenseGqa(_) => Ok(0),
+        }
+    }
+
+    pub fn restore_parked_prefix_bundle(
+        &self,
+        bundle_path: &Path,
+        hash: BlockHash,
+        token_count: usize,
+    ) -> Result<(usize, usize), EngineError> {
+        self.daemon.sleep_gate.wait_while_sleeping();
+        let _quantum = self.daemon.gpu_scheduler.acquire_quantum(
+            SchedulerClass::Interactive {
+                model_id: self.model_config.model_id.clone(),
+            },
+            None,
+        )?;
+        let _lease = self.gate.acquire(RequestPriority::Interactive);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = &mut *guard;
+        inner.ensure_gpu_loaded()?;
+        inner.bind_ctx()?;
+        let is_ckpt_file = bundle_path.extension().and_then(|e| e.to_str()) == Some("ckpt");
+
+        match inner.loaded_mut() {
+            Some(LoadedModel::Mistral5(m5)) => {
+                if is_ckpt_file || m5.v3_store.has_ckpt_available(&hash) {
+                    m5.v3_store.flush();
+                    let hit = self.resolve_v3_hit_from_store_or_path(
+                        &m5.v3_store,
+                        bundle_path,
+                        hash,
+                        token_count,
+                    )?;
+                    if restore_prefix_v3(
+                        &mut m5.model,
+                        &m5.v3_store,
+                        0,
+                        &SeqSlotTracker::default(),
+                        &hit,
+                    )
+                    .is_none()
+                    {
+                        return Err(EngineError::Kv(caldera_kv::KvError::MissingPrefixNode));
+                    }
+                    m5.seq_trackers[0] = SeqSlotTracker::default();
+                    let kv_bytes = hit.page_hashes.len() * m5.model.sdsa_page_bundle_bytes();
+                    return Ok((kv_bytes, MISTRAL5_GDP_CHECKPOINT_BYTES));
+                }
+                let (kv_bytes, gdp_bytes) =
+                    m5.model
+                        .restore_seq_prefix_bundle(0, bundle_path, hash, token_count)?;
+                m5.seq_trackers[0] = SeqSlotTracker::default();
+                Ok((kv_bytes, gdp_bytes))
+            }
+            Some(LoadedModel::MuseGlimmer(mg)) => {
+                mg.v3_store.flush();
+                let hit = self.resolve_v3_hit_from_store_or_path(
+                    &mg.v3_store,
+                    bundle_path,
+                    hash,
+                    token_count,
+                )?;
+                let restored = restore_prefix_v3(
+                    &mut mg.model,
+                    &mg.v3_store,
+                    0,
+                    &SeqSlotTracker::default(),
+                    &hit,
+                )
+                .ok_or(EngineError::Kv(caldera_kv::KvError::MissingPrefixNode))?;
+                mg.seq_trackers[0] = SeqSlotTracker::default();
+                Ok((restored * mg.model.estimated_kv_bytes_per_token(), 1))
+            }
+            Some(LoadedModel::Qwen4(q4)) => {
+                q4.v3_store.flush();
+                let hit = self.resolve_v3_hit_from_store_or_path(
+                    &q4.v3_store,
+                    bundle_path,
+                    hash,
+                    token_count,
+                )?;
+                let restored = restore_prefix_v3(
+                    &mut q4.model,
+                    &q4.v3_store,
+                    0,
+                    &SeqSlotTracker::default(),
+                    &hit,
+                )
+                .ok_or(EngineError::Kv(caldera_kv::KvError::MissingPrefixNode))?;
+                q4.seq_trackers[0] = SeqSlotTracker::default();
+                Ok((restored * q4.model.estimated_kv_bytes_per_token(), 1))
+            }
+            _ => Ok((0, 0)),
+        }
+    }
+
+    fn resolve_v3_hit_from_store_or_path(
+        &self,
+        store: &V3PagedPrefixStore,
+        bundle_path: &Path,
+        hash: BlockHash,
+        _fallback_token_count: usize,
+    ) -> Result<ParkedV3Hit, EngineError> {
+        if let Some(hit) = store.lookup_hit_by_tip(&hash) {
+            return Ok(hit);
+        }
+        if let Ok(raw) = std::fs::read(bundle_path)
+            && let Some((hdr, _)) = decode_v3_ckpt_bytes(
+                &raw,
+                Some(store.schema_hash()),
+                None,
+                Some(store.page_tokens()),
+            )
+        {
+            return Ok(ParkedV3Hit {
+                tip_hash: hash,
+                token_count: hdr.token_count,
+                page_hashes: hdr.page_hashes,
+            });
+        }
+        Err(EngineError::Kv(caldera_kv::KvError::MissingPrefixNode))
+    }
+
+    pub fn restore_parked_s_state(
+        &self,
+        bundle_path: &Path,
+        hash: BlockHash,
+    ) -> Result<usize, EngineError> {
+        let is_ckpt = bundle_path.extension().and_then(|e| e.to_str()) == Some("ckpt");
+        if is_ckpt {
+            let (_, rs_bytes) = self.restore_parked_prefix_bundle(bundle_path, hash, 0)?;
+            return Ok(rs_bytes);
+        }
+        {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(LoadedModel::Mistral5(m5)) = guard.loaded_ref()
+                && m5.v3_store.has_ckpt_available(&hash)
+            {
+                drop(guard);
+                let (_, rs_bytes) = self.restore_parked_prefix_bundle(bundle_path, hash, 0)?;
+                return Ok(rs_bytes);
+            }
+        }
+
+        self.daemon.sleep_gate.wait_while_sleeping();
+        let _quantum = self.daemon.gpu_scheduler.acquire_quantum(
+            SchedulerClass::Interactive {
+                model_id: self.model_config.model_id.clone(),
+            },
+            None,
+        )?;
+        let _lease = self.gate.acquire(RequestPriority::Interactive);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = &mut *guard;
+        inner.ensure_gpu_loaded()?;
+        inner.bind_ctx()?;
+        let mut ring = DirectUringReader::new(32, 8 << 20)?;
+        let reader = PrefixParkReader::open(bundle_path, &mut ring)?;
+        let rec = reader
+            .find_record(&hash.0)
+            .copied()
+            .ok_or(EngineError::Kv(caldera_kv::KvError::MissingPrefixNode))?;
+        let token_count = rec.token_count as usize;
+        drop(reader);
+        drop(ring);
+        if let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut() {
+            let (_kv_bytes, gdp_bytes) =
+                m5.model
+                    .restore_seq_prefix_bundle(0, bundle_path, hash, token_count)?;
+            m5.seq_trackers[0] = SeqSlotTracker::default();
+            return Ok(gdp_bytes);
+        }
+        Ok(0)
+    }
+
+    pub fn lookup_parked_s_state(
+        &self,
+        prefix_tokens: &[u32],
+    ) -> Option<(PathBuf, BlockHash, usize)> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let loaded = guard.loaded_ref()?;
+        if let Some(store) = loaded.v3_store() {
+            let pt = store.page_tokens();
+            if prefix_tokens.len() >= pt {
+                let aligned_len = (prefix_tokens.len() / pt) * pt;
+                let page_hashes = BlockHash::compute_page_chain(
+                    &prefix_tokens[..aligned_len],
+                    pt,
+                    &[],
+                    store.model_id(),
+                    &guard.adapter_hash,
+                    &guard.abl4_hash,
+                );
+                for p in (1..=page_hashes.len()).rev() {
+                    let tip = page_hashes[p - 1];
+                    if store.has_ckpt_available(&tip) {
+                        let path = store.ckpt_path_for_tip(&tip).unwrap_or_default();
+                        return Some((path, tip, p * pt));
+                    }
+                }
+            }
+        }
+        if let LoadedModel::Mistral5(m5) = loaded
+            && prefix_tokens.len() >= MISTRAL5_SDSA_TOKENS_PER_PAGE
+        {
+            let aligned_len = (prefix_tokens.len() / MISTRAL5_SDSA_TOKENS_PER_PAGE)
+                * MISTRAL5_SDSA_TOKENS_PER_PAGE;
+            let hash = BlockHash::compute(
+                BlockHash::ROOT,
+                &prefix_tokens[..aligned_len],
+                m5.model.config().model_id.as_str(),
+                &guard.adapter_hash,
+                &guard.abl4_hash,
+            );
+            return m5.legacy_fc_states.get(&hash).and_then(|e| {
+                e.bundle_path
+                    .exists()
+                    .then(|| (e.bundle_path.clone(), e.hash, e.token_count))
+            });
+        }
+        None
+    }
+
+    pub fn swap_abl4(&self, path: Option<&Path>, scale: f32) -> Result<Abl4State, EngineError> {
+        self.touch_activity();
+        self.daemon.sleep_gate.wait_while_sleeping();
+        let _lease = self.gate.acquire(RequestPriority::Interactive);
+        let busy_slots = self.batch_coord.slot_busy_flags();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = &mut *guard;
+        inner.ensure_gpu_loaded()?;
+        inner.bind_ctx()?;
+        let gpu = inner.gpu.as_mut().unwrap();
+        let rt = Arc::clone(&gpu.rt);
+
+        match path {
+            Some(p) => {
+                let abl = load_abliteration_adapter(p, None)?.abl4;
+                match gpu.loaded {
+                    LoadedModel::DenseGqa(ref mut dg) => dg.model.load_abl4(&rt, &abl, scale)?,
+                    LoadedModel::Mistral5(ref mut m5) => m5.model.swap_abl4(Some(&abl), scale)?,
+                    LoadedModel::MuseGlimmer(ref mut mg) => {
+                        mg.model.swap_abl4(Some(&abl), scale)?
+                    }
+                    LoadedModel::Qwen4(ref mut q4) => {
+                        let _ = q4.model.swap_abl4(Some(&abl), scale)?;
+                    }
+                }
+                inner.abl4_state = Abl4State {
+                    path: Some(p.display().to_string()),
+                    scale,
+                };
+                inner.abl4_hash = hash_adapter_key(p, scale);
+            }
+            None => {
+                match gpu.loaded {
+                    LoadedModel::DenseGqa(ref mut dg) => dg.model.clear_abl4(&rt),
+                    LoadedModel::Mistral5(ref mut m5) => m5.model.swap_abl4(None, scale)?,
+                    LoadedModel::MuseGlimmer(ref mut mg) => mg.model.swap_abl4(None, scale)?,
+                    LoadedModel::Qwen4(ref mut q4) => {
+                        let _ = q4.model.swap_abl4(None, scale)?;
+                    }
+                }
+                inner.abl4_state = Abl4State { path: None, scale };
+                inner.abl4_hash = [0u8; 32];
+            }
+        }
+        if let Some(LoadedModel::DenseGqa(dg)) = inner.loaded_mut() {
+            for (s, &busy) in busy_slots.iter().enumerate() {
+                if !busy {
+                    let _ = dg.model.reset_seq(s);
+                    dg.seq_trackers[s] = SeqSlotTracker::default();
+                }
+            }
+        }
+        inner.startup_info.abl4 = inner.abl4_state.path.clone();
+        log_info(
+            "adapter",
+            &format!(
+                "abl4 swap path={} scale={:.3}",
+                inner.abl4_state.path.as_deref().unwrap_or("none"),
+                scale
+            ),
+        );
+        Ok(inner.abl4_state.clone())
+    }
+
+    pub fn swap_lora(&self, path: Option<&Path>, scale: f32) -> Result<LoraState, EngineError> {
+        self.touch_activity();
+        self.daemon.sleep_gate.wait_while_sleeping();
+        let _lease = self.gate.acquire(RequestPriority::Interactive);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = &mut *guard;
+        inner.ensure_gpu_loaded()?;
+        inner.bind_ctx()?;
+
+        match path {
+            Some(p) => {
+                let lora = DenseLoraFile::open(p)?;
+                match inner.loaded_mut() {
+                    Some(LoadedModel::Mistral5(m5)) => m5.model.swap_lora(Some(&lora), scale)?,
+                    Some(_) => {
+                        return Err(EngineError::Invalid(
+                            "dense LoRA hot-swap requires Mistral5 model".to_string(),
+                        ));
+                    }
+                    None => {
+                        return Err(EngineError::Invalid("gpu context is released".to_string()));
+                    }
+                }
+                inner.lora_state = LoraState {
+                    path: Some(p.display().to_string()),
+                    scale,
+                };
+                inner.adapter_hash = hash_adapter_key(p, scale);
+            }
+            None => {
+                if let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut() {
+                    m5.model.swap_lora(None, scale)?;
+                }
+                inner.lora_state = LoraState { path: None, scale };
+                inner.adapter_hash = [0u8; 32];
+            }
+        }
+        inner.startup_info.lora = inner.lora_state.path.clone();
+        log_info(
+            "adapter",
+            &format!(
+                "lora swap path={} scale={:.3}",
+                inner.lora_state.path.as_deref().unwrap_or("none"),
+                scale
+            ),
+        );
+        Ok(inner.lora_state.clone())
+    }
+
+    pub fn set_debug_taps(&self, settings: DebugTapSettings) -> DebugTapSettings {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.debug_taps = settings.clone();
+        settings
+    }
+
+    pub fn get_debug_taps(&self) -> DebugTapSettings {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .debug_taps
+            .clone()
+    }
+
+    pub fn telemetry(&self) -> EngineTelemetry {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = &mut *guard;
+        let is_demoted = inner
+            .loaded_mut()
+            .and_then(|m| m.as_backend_mut().as_warm_ram_standby())
+            .is_some_and(|s| s.is_demoted());
+        if inner.gpu.is_none() || is_demoted {
+            let free_mib = self
+                .daemon
+                .latest_vram_snapshot()
+                .map(|s| s.free_bytes / (1 << 20))
+                .unwrap_or(0);
+            return EngineTelemetry {
+                active_model: self.model_config.model_id.clone(),
+                device: self.device_name.clone(),
+                cc: self.device_cc.clone(),
+                vram_used_mib: 0,
+                vram_free_mib: free_mib,
+                vram_peak_mib: inner.vram_pressure.vram_peak_mib,
+                ram_pool_mib: 0,
+                expert_hit_pct: 100.0,
+                active_requests: self.gate.active_requests.load(Ordering::Acquire),
+                loop_breaker_events: inner.loop_breaker_events,
+            };
+        }
+        let _ = inner.bind_ctx();
+        inner.update_vram_peak();
+        let (free, total) = inner
+            .rt()
+            .ok()
+            .and_then(|rt| rt.free_vram().ok())
+            .unwrap_or((0, 0));
+        let used_mib = total.saturating_sub(free) as u64 / (1 << 20);
+        let free_mib = free as u64 / (1 << 20);
+        let mem = read_mem_snapshot();
+        let (active_model, ram_pool_mib, expert_hit_pct) = match inner.loaded_ref() {
+            Some(LoadedModel::DenseGqa(dg)) => (
+                dg.model.config().model_id.clone(),
+                inner
+                    .ram_budget
+                    .initial_budget_bytes(&mem, dg.model.estimated_cold_weights_bytes())
+                    / (1 << 20),
+                100.0f32,
+            ),
+            Some(LoadedModel::Mistral5(m5)) => {
+                let stats = m5.model.expert_cache_telemetry();
+                let hit_pct = if stats.total_lookups > 0 {
+                    stats.hit_rate_pct as f32
+                } else {
+                    100.0
+                };
+                (
+                    m5.model.config().model_id.clone(),
+                    (m5.model.host_vmm_mapped_bytes() as u64) / (1 << 20),
+                    hit_pct,
+                )
+            }
+            Some(LoadedModel::MuseGlimmer(mg)) => (
+                mg.model.config().model_id.clone(),
+                (mg.model.pinned_embed_bytes() as u64) / (1 << 20),
+                100.0f32,
+            ),
+            Some(LoadedModel::Qwen4(q4)) => (
+                q4.model.config().model_id.clone(),
+                (q4.model.host_pinned_bytes() as u64) / (1 << 20),
+                100.0f32,
+            ),
+            None => (self.model_config.model_id.clone(), 0, 100.0),
+        };
+        EngineTelemetry {
+            active_model,
+            device: self.device_name.clone(),
+            cc: self.device_cc.clone(),
+            vram_used_mib: used_mib,
+            vram_free_mib: free_mib,
+            vram_peak_mib: inner.vram_pressure.vram_peak_mib,
+            ram_pool_mib,
+            expert_hit_pct,
+            active_requests: self.gate.active_requests.load(Ordering::Acquire),
+            loop_breaker_events: inner.loop_breaker_events,
+        }
+    }
+
+    pub fn ui_snapshot(&self) -> EngineUiSnapshot {
+        let telemetry = self.telemetry();
+        let mem = read_mem_snapshot();
+        let (slot_owners, in_decode) = self.batch_coord.snapshot_flags();
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let info = &guard.startup_info;
+        let ctx_size = guard.policy.ctx_size;
+        let kv_dtype = info.kv_dtype;
+        let slots = match guard.loaded_ref() {
+            Some(LoadedModel::Mistral5(m5)) => (0..2)
+                .map(|id| EngineSlotSnapshot {
+                    id,
+                    busy: slot_owners[id].is_some(),
+                    in_decode: in_decode[id],
+                    tokens: m5.seq_trackers[id].tokens.len(),
+                    ctx_size,
+                })
+                .collect(),
+            Some(LoadedModel::MuseGlimmer(mg)) => (0..2)
+                .map(|id| EngineSlotSnapshot {
+                    id,
+                    busy: slot_owners[id].is_some(),
+                    in_decode: in_decode[id],
+                    tokens: mg.seq_trackers[id].tokens.len(),
+                    ctx_size,
+                })
+                .collect(),
+            Some(LoadedModel::Qwen4(q4)) => (0..2)
+                .map(|id| EngineSlotSnapshot {
+                    id,
+                    busy: slot_owners[id].is_some(),
+                    in_decode: in_decode[id],
+                    tokens: q4.seq_trackers[id].tokens.len(),
+                    ctx_size,
+                })
+                .collect(),
+            Some(LoadedModel::DenseGqa(dg)) => (0..2)
+                .map(|id| EngineSlotSnapshot {
+                    id,
+                    busy: slot_owners[id].is_some(),
+                    in_decode: in_decode[id],
+                    tokens: dg.seq_trackers[id].tokens.len(),
+                    ctx_size,
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        EngineUiSnapshot {
+            telemetry,
+            vram_total_mib: info.vram_total_mib,
+            vram_weights_mib: info.vram_weights_mib,
+            vram_experts_mib: info.vram_experts_mib,
+            vram_kv_mib: info.vram_kv_mib,
+            ram_total_mib: mem.mem_total_bytes / (1 << 20),
+            ram_available_mib: mem.effective_available_bytes() / (1 << 20),
+            cgroup_limit_mib: mem.cgroup_memory_max.map(|v| v / (1 << 20)),
+            zfs_arc_mib: mem.zfs_arc_size_bytes.map(|v| v / (1 << 20)),
+            ctx_size,
+            kv_dtype,
+            slots,
+        }
+    }
+
+    pub fn run_aux_coordinated<T, F>(&self, f: F) -> Result<T, EngineError>
+    where
+        F: FnOnce(
+            Option<(
+                &mut TwoSidedSuperblockArena,
+                &mut ExpertCacheBank,
+                usize,
+                &[u32],
+            )>,
+        ) -> Result<T, ModelError>,
+    {
+        self.daemon.sleep_gate.wait_while_sleeping();
+        let _quantum = self
+            .daemon
+            .gpu_scheduler
+            .acquire_quantum(SchedulerClass::Aux, None)?;
+        let _lease = self.gate.acquire(RequestPriority::Interactive);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = &mut *guard;
+        if let Some(ref mut gpu) = inner.gpu {
+            let _ = gpu.bind_ctx();
+            gpu.sync_all_streams();
+            if let LoadedModel::Mistral5(ref mut m5) = gpu.loaded
+                && !m5.model.is_demoted()
+            {
+                let res =
+                    m5.model
+                        .run_with_borrowed_arena(|arena, cache, max_shrink, weights| {
+                            f(Some((arena, cache, max_shrink, weights)))
+                        })?;
+                return Ok(res);
+            }
+        }
+        Ok(f(None)?)
+    }
+
+    pub fn run_aux_with_broker<T, F>(
+        &self,
+        cancel: Option<&AtomicBool>,
+        f: F,
+    ) -> Result<T, EngineError>
+    where
+        F: FnOnce(&VramBroker) -> Result<T, ModelError>,
+    {
+        self.daemon.run_aux_with_broker(cancel, f)
+    }
+
+    pub fn capture_prefill_trace(
+        &self,
+        prompt_tokens: &[u32],
+    ) -> Result<CapturedTrace, EngineError> {
+        let res = self.run_generation(
+            prompt_tokens,
+            0,
+            SamplingParams::greedy(),
+            RequestPriority::Interactive,
+            true,
+            |_| Ok(()),
+            |_| Ok(false),
+        )?;
+        res.trace
+            .ok_or_else(|| EngineError::Invalid("failed to capture prefill trace".to_string()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_generation_unmasked<F>(
+        &self,
+        prompt_tokens: &[u32],
+        max_new_tokens: usize,
+        sampling: SamplingParams,
+        priority: RequestPriority,
+        capture_trace: bool,
+        on_token: F,
+    ) -> Result<RunResult, EngineError>
+    where
+        F: FnMut(StepTokenInfo) -> Result<bool, EngineError>,
+    {
+        self.run_generation_lazy_mask(
+            prompt_tokens,
+            max_new_tokens,
+            sampling,
+            priority,
+            capture_trace,
+            &[],
+            true,
+            || false,
+            |_| Ok(()),
+            on_token,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_generation<M, F>(
+        &self,
+        prompt_tokens: &[u32],
+        max_new_tokens: usize,
+        sampling: SamplingParams,
+        priority: RequestPriority,
+        capture_trace: bool,
+        mask_logits: M,
+        on_token: F,
+    ) -> Result<RunResult, EngineError>
+    where
+        M: FnMut(&mut [f32]) -> Result<(), EngineError>,
+        F: FnMut(StepTokenInfo) -> Result<bool, EngineError>,
+    {
+        self.run_generation_lazy_mask(
+            prompt_tokens,
+            max_new_tokens,
+            sampling,
+            priority,
+            capture_trace,
+            &[],
+            false,
+            || true,
+            mask_logits,
+            on_token,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_generation_lazy_mask<A, M, F>(
+        &self,
+        prompt_tokens: &[u32],
+        max_new_tokens: usize,
+        sampling: SamplingParams,
+        priority: RequestPriority,
+        capture_trace: bool,
+        persistent_banned_tokens: &[u32],
+        allow_paired_spec: bool,
+        is_mask_active: A,
+        mask_logits: M,
+        on_token: F,
+    ) -> Result<RunResult, EngineError>
+    where
+        A: FnMut() -> bool,
+        M: FnMut(&mut [f32]) -> Result<(), EngineError>,
+        F: FnMut(StepTokenInfo) -> Result<bool, EngineError>,
+    {
+        self.run_generation_lazy_mask_with_images(
+            prompt_tokens,
+            &[],
+            max_new_tokens,
+            sampling,
+            priority,
+            capture_trace,
+            persistent_banned_tokens,
+            allow_paired_spec,
+            is_mask_active,
+            mask_logits,
+            on_token,
+        )
+    }
+
+    pub fn has_vision(&self) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.loaded_ref() {
+            Some(LoadedModel::Mistral5(m5)) => m5.model.has_vision(),
+            Some(LoadedModel::MuseGlimmer(mg)) => mg.model.has_vision(),
+            Some(LoadedModel::Qwen4(q4)) => q4.model.has_vision(),
+            _ => false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_generation_lazy_mask_with_images<A, M, F>(
+        &self,
+        prompt_tokens: &[u32],
+        images: &[ImageAttachment],
+        max_new_tokens: usize,
+        sampling: SamplingParams,
+        priority: RequestPriority,
+        capture_trace: bool,
+        persistent_banned_tokens: &[u32],
+        allow_paired_spec: bool,
+        is_mask_active: A,
+        mask_logits: M,
+        mut on_token: F,
+    ) -> Result<RunResult, EngineError>
+    where
+        A: FnMut() -> bool,
+        M: FnMut(&mut [f32]) -> Result<(), EngineError>,
+        F: FnMut(StepTokenInfo) -> Result<bool, EngineError>,
+    {
+        self.run_generation_controlled(
+            prompt_tokens,
+            images,
+            max_new_tokens,
+            sampling,
+            priority,
+            capture_trace,
+            persistent_banned_tokens,
+            allow_paired_spec,
+            None,
+            None,
+            is_mask_active,
+            mask_logits,
+            |info| {
+                if on_token(info)? {
+                    Ok(TokenStepDecision::Continue)
+                } else {
+                    Ok(TokenStepDecision::Stop)
+                }
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_generation_controlled<A, M, F>(
+        &self,
+        prompt_tokens: &[u32],
+        images: &[ImageAttachment],
+        max_new_tokens: usize,
+        sampling: SamplingParams,
+        priority: RequestPriority,
+        capture_trace: bool,
+        persistent_banned_tokens: &[u32],
+        allow_paired_spec: bool,
+        cancel: Option<Arc<AtomicBool>>,
+        on_prefill_progress: Option<&mut dyn FnMut(u32, u32, f64)>,
+        is_mask_active: A,
+        mask_logits: M,
+        on_token: F,
+    ) -> Result<RunResult, EngineError>
+    where
+        A: FnMut() -> bool,
+        M: FnMut(&mut [f32]) -> Result<(), EngineError>,
+        F: FnMut(StepTokenInfo) -> Result<TokenStepDecision, EngineError>,
+    {
+        if prompt_tokens.is_empty() {
+            return Err(EngineError::Invalid(
+                "prompt_tokens must not be empty".to_string(),
+            ));
+        }
+        if is_cancelled(cancel.as_ref()) {
+            return Ok(RunResult {
+                prompt_tokens: prompt_tokens.len(),
+                cached_tokens: 0,
+                generated_tokens: Vec::new(),
+                trace: None,
+                ttft_ns: 0,
+                decode_ns: 0,
+                hit_max_tokens: false,
+                expert_hit_pct: 100.0,
+                mtp_accepted: 0,
+                mtp_drafts: 0,
+                batch_size: 1,
+            });
+        }
+        self.daemon.sleep_gate.wait_while_sleeping();
+        self.touch_activity();
+        self.gate.active_requests.fetch_add(1, Ordering::AcqRel);
+        let _active_guard = ActiveRequestGuard(&self.gate.active_requests);
+        {
+            let _lease = self.gate.acquire(priority);
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.ensure_gpu_loaded()?;
+        }
+
+        let res = if self.is_qwen4 {
+            let host = Qwen4Host(self);
+            run_generation_generic(
+                &host,
+                prompt_tokens,
+                images,
+                max_new_tokens,
+                sampling,
+                priority,
+                capture_trace,
+                persistent_banned_tokens,
+                allow_paired_spec,
+                cancel.as_ref(),
+                on_prefill_progress,
+                is_mask_active,
+                mask_logits,
+                on_token,
+            )
+        } else if self.is_muse_glimmer {
+            let host = MuseGlimmerHost(self);
+            run_generation_generic(
+                &host,
+                prompt_tokens,
+                images,
+                max_new_tokens,
+                sampling,
+                priority,
+                capture_trace,
+                persistent_banned_tokens,
+                allow_paired_spec,
+                cancel.as_ref(),
+                on_prefill_progress,
+                is_mask_active,
+                mask_logits,
+                on_token,
+            )
+        } else if self.is_mistral5 {
+            self.run_generation_mistral5(
+                prompt_tokens,
+                images,
+                max_new_tokens,
+                sampling,
+                priority,
+                capture_trace,
+                persistent_banned_tokens,
+                allow_paired_spec,
+                cancel.as_ref(),
+                on_prefill_progress,
+                is_mask_active,
+                mask_logits,
+                on_token,
+            )
+        } else {
+            let host = DenseGqaHost(self);
+            run_generation_generic(
+                &host,
+                prompt_tokens,
+                images,
+                max_new_tokens,
+                sampling,
+                priority,
+                capture_trace,
+                persistent_banned_tokens,
+                allow_paired_spec,
+                cancel.as_ref(),
+                on_prefill_progress,
+                is_mask_active,
+                mask_logits,
+                on_token,
+            )
+        };
+        self.touch_activity();
+        res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::DaemonRuntimeConfig;
+    use crate::engine::slots::{mix_image_hashes_into_adapter, mtp_k0_sync_target};
+    use caldera_cuda::{VRAM_BROKER_SLAB_BYTES, VramBrokerConfig};
+    use caldera_hal::HostMemoryBrokerConfig;
+    use caldera_models::muse_glimmer::{
+        make_synthetic_muse_glimmer, write_synthetic_muse_glimmer_basalt,
+    };
+    use caldera_models::{Qwen4Config, write_synthetic_qwen4_basalt};
+    use std::sync::atomic::AtomicUsize;
+    use std::time::SystemTime;
+
+    fn compute_tracker_block_hash(
+        model_id: &str,
+        tracker: &SeqSlotTracker,
+        aligned_len: usize,
+    ) -> BlockHash {
+        let eff_adapter = mix_image_hashes_into_adapter(
+            &tracker.adapter_hash,
+            &tracker.image_hashes,
+            aligned_len,
+        );
+        BlockHash::compute(
+            BlockHash::ROOT,
+            &tracker.tokens[..aligned_len],
+            model_id,
+            &eff_adapter,
+            &tracker.abl4_hash,
+        )
+    }
+
+    #[test]
+    fn cascade_utility_gate_auto_drops_to_k0_and_ngram4_20mib() {
+        let mut gate = CascadeUtilityGate::default();
+        assert!(gate.should_draft());
+        for _ in 0..32 {
+            gate.record(1.0, 2.5, 1.0);
+        }
+        assert!(!gate.should_draft());
+        let interval = gate.probe_interval();
+        assert_eq!(interval, 16);
+        for _ in 0..(interval - 1) {
+            gate.record_k0_step();
+            assert!(!gate.should_draft());
+        }
+        gate.record_k0_step();
+        assert!(gate.should_draft());
+
+        gate.record(1.0, 2.5, 1.0);
+        assert!(!gate.should_draft());
+        for _ in 0..(interval - 1) {
+            gate.record_k0_step();
+            assert!(!gate.should_draft());
+        }
+        gate.record_k0_step();
+        assert!(gate.should_draft());
+        gate.record(2.5, 2.0, 1.0);
+        assert!(gate.should_draft());
+
+        let mut idx = Ngram4Index::new(22, 1 << 20);
+        for tok in [10u32, 20, 30, 40, 50, 60] {
+            idx.push(tok);
+        }
+        let mut out = Vec::new();
+        idx.draft(&[10, 20, 30, 40], 3, &mut out);
+        assert_eq!(out, vec![50, 60]);
+    }
+
+    #[test]
+    fn cascade_utility_gate_reset_and_no_false_shutoff_when_mtp_wins() {
+        let mut gate = CascadeUtilityGate::default();
+        for _ in 0..64 {
+            gate.record(2.3, 26.0, 0.0);
+            assert!(gate.should_draft());
+        }
+        assert!(!gate.has_real_decode1_baseline());
+
+        for step in 0..64 {
+            let acc = if step % 7 == 0 { 1.0 } else { 2.4 };
+            gate.record(acc, 26.2, 13.5);
+            assert!(
+                gate.should_draft(),
+                "false MTP shutoff at step {step}: ema_acc={} ema_ratio={}",
+                gate.ema_accepted,
+                gate.ema_verify_cost_ratio
+            );
+        }
+        assert!(gate.has_real_decode1_baseline());
+
+        let mut poisoned = CascadeUtilityGate::default();
+        for _ in 0..20 {
+            poisoned.record(1.0, 28.0, 13.0);
+        }
+        assert!(!poisoned.should_draft());
+        poisoned.reset();
+        assert!(poisoned.should_draft());
+    }
+
+    #[test]
+    fn policy_defaults_and_batch_coordinator_slots() {
+        let basalt_pol = PolicyConfig::default_for(PathBuf::from("synthetic/test.basalt"));
+        assert_eq!(basalt_pol.kv_dtype, DType::Fp8E4m3);
+        assert_eq!(
+            basalt_pol.loop_breaker,
+            caldera_codec::LoopBreakerMode::Nudge
+        );
+        assert_eq!(basalt_pol.spec_depth, 3);
+        assert!(basalt_pol.use_mtp);
+        assert!(basalt_pol.allow_bg_batch_2);
+
+        let st_pol = PolicyConfig::default_for(PathBuf::from("synthetic/qwen.safetensors"));
+        assert_eq!(st_pol.loop_breaker, caldera_codec::LoopBreakerMode::Observe);
+        assert_eq!(st_pol.spec_depth, 0);
+        assert!(!st_pol.use_mtp);
+
+        let coord = BatchCoordinator::new();
+        let s_int = coord.acquire_slot(RequestPriority::Interactive, true);
+        assert_eq!(s_int.slot, 0);
+        assert!(!coord.other_slot_busy(0));
+        let s_bg = coord.acquire_slot(RequestPriority::Background, true);
+        assert_eq!(s_bg.slot, 1);
+        assert!(coord.other_slot_busy(0));
+        assert!(coord.other_slot_busy(1));
+        drop(s_bg);
+        drop(s_int);
+    }
+
+    #[test]
+    fn batch_coordinator_preempts_two_bg_slots_for_interactive() {
+        let coord = Arc::new(BatchCoordinator::new());
+        let bg1_ready = Arc::new(AtomicBool::new(false));
+        let bg2_ready = Arc::new(AtomicBool::new(false));
+        let int_acquired = Arc::new(AtomicBool::new(false));
+        let bg1_yielded = Arc::new(AtomicBool::new(false));
+
+        let c1 = Arc::clone(&coord);
+        let r1 = Arc::clone(&bg1_ready);
+        let y1 = Arc::clone(&bg1_yielded);
+        let t1 = thread::spawn(move || {
+            let lease = c1.acquire_slot(RequestPriority::Background, true);
+            r1.store(true, Ordering::Release);
+            while !c1.interactive_waiting() {
+                thread::yield_now();
+            }
+            y1.store(true, Ordering::Release);
+            drop(lease);
+            c1.wait_while_interactive();
+            let resumed = c1.acquire_slot(RequestPriority::Background, true);
+            assert!(resumed.slot <= 1);
+            drop(resumed);
+        });
+
+        let c2 = Arc::clone(&coord);
+        let r2 = Arc::clone(&bg2_ready);
+        let ia2 = Arc::clone(&int_acquired);
+        let t2 = thread::spawn(move || {
+            let lease = c2.acquire_slot(RequestPriority::Background, true);
+            r2.store(true, Ordering::Release);
+            while !ia2.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            drop(lease);
+        });
+
+        while !bg1_ready.load(Ordering::Acquire) || !bg2_ready.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        let s_int = coord.acquire_slot(RequestPriority::Interactive, true);
+        assert!(bg1_yielded.load(Ordering::Acquire));
+        int_acquired.store(true, Ordering::Release);
+        drop(s_int);
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert!(!coord.interactive_waiting());
+    }
+
+    #[test]
+    fn ram_watch_context_bind_and_drop_order_safe() {
+        let Ok(rt) = CudaRuntime::new(0) else {
+            return;
+        };
+        let err_count = Arc::new(AtomicU64::new(0));
+        let ec = Arc::clone(&err_count);
+        let rt_t = Arc::clone(&rt);
+        let handle = thread::spawn(move || {
+            if rt_t.bind_current_thread().is_err() {
+                ec.fetch_add(1, Ordering::AcqRel);
+            }
+        });
+        handle.join().unwrap();
+        assert_eq!(err_count.load(Ordering::Acquire), 0);
+        drop(rt);
+    }
+
+    #[test]
+    fn tracker_block_hash_uses_tracker_adapters_and_mtp_k0_sync_target() {
+        let tokens: Vec<u32> = (0..384).collect();
+        let old_abl4 = [0x11u8; 32];
+        let old_lora = [0x22u8; 32];
+        let new_abl4 = [0x33u8; 32];
+        let new_lora = [0x44u8; 32];
+        let tracker = SeqSlotTracker {
+            tokens: tokens.clone(),
+            abl4_hash: old_abl4,
+            adapter_hash: old_lora,
+            image_hashes: Vec::new(),
+            ckpt_positions: Vec::new(),
+        };
+        let parked_hash = compute_tracker_block_hash("m5", &tracker, 384);
+        let expected_old = BlockHash::compute(BlockHash::ROOT, &tokens, "m5", &old_lora, &old_abl4);
+        let wrong_new = BlockHash::compute(BlockHash::ROOT, &tokens, "m5", &new_lora, &new_abl4);
+        assert_eq!(parked_hash, expected_old);
+        assert_ne!(parked_hash, wrong_new);
+
+        assert_eq!(mtp_k0_sync_target(false, 5), None);
+        assert_eq!(mtp_k0_sync_target(true, 0), None);
+        assert_eq!(mtp_k0_sync_target(true, 12), Some(13));
+    }
+
+    #[test]
+    fn sleep_gate_pauses_and_resumes_cleanly_on_prepare_for_sleep() {
+        let sleep_gate = Arc::new(SleepGate::new());
+        let gate = Arc::new(PriorityGate::new());
+        let entered_step2 = Arc::new(AtomicBool::new(false));
+        let finished_step1 = Arc::new(AtomicBool::new(false));
+
+        let sg_w = Arc::clone(&sleep_gate);
+        let g_w = Arc::clone(&gate);
+        let e2 = Arc::clone(&entered_step2);
+        let f1 = Arc::clone(&finished_step1);
+
+        let worker = thread::spawn(move || {
+            {
+                let _lease = g_w.acquire(RequestPriority::Interactive);
+                thread::sleep(Duration::from_millis(30));
+                f1.store(true, Ordering::Release);
+            }
+            sg_w.wait_while_sleeping();
+            let _lease = g_w.acquire(RequestPriority::Interactive);
+            e2.store(true, Ordering::Release);
+        });
+
+        thread::sleep(Duration::from_millis(5));
+        sleep_gate.set_sleeping(true);
+        {
+            let _drain = gate.acquire(RequestPriority::Interactive);
+            assert!(finished_step1.load(Ordering::Acquire));
+        }
+        thread::sleep(Duration::from_millis(30));
+        assert!(!entered_step2.load(Ordering::Acquire));
+        assert!(sleep_gate.is_sleeping());
+
+        sleep_gate.set_sleeping(false);
+        worker.join().unwrap();
+        assert!(entered_step2.load(Ordering::Acquire));
+        assert!(!sleep_gate.is_sleeping());
+    }
+
+    #[test]
+    fn batch_coordinator_verify_session_and_sleep_gate_concurrency_stress() {
+        let coord = Arc::new(BatchCoordinator::new());
+        let sleep_gate = Arc::new(SleepGate::new());
+        let gate = Arc::new(PriorityGate::new());
+        let active_verifiers = Arc::new(AtomicUsize::new(0));
+        let max_verifiers = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut handles = Vec::new();
+        for tid in 0..4usize {
+            let c = Arc::clone(&coord);
+            let sg = Arc::clone(&sleep_gate);
+            let gt = Arc::clone(&gate);
+            let av = Arc::clone(&active_verifiers);
+            let mv = Arc::clone(&max_verifiers);
+            handles.push(thread::spawn(move || {
+                let prio = if tid % 2 == 0 {
+                    RequestPriority::Interactive
+                } else {
+                    RequestPriority::Background
+                };
+                for _ in 0..40 {
+                    sg.wait_while_sleeping();
+                    let lease = c.acquire_slot(prio, true);
+                    let _vg = c.acquire_verify(lease.slot);
+                    let cur = av.fetch_add(1, Ordering::AcqRel) + 1;
+                    mv.fetch_max(cur, Ordering::AcqRel);
+                    let _pl = gt.acquire(prio);
+                    thread::yield_now();
+                    av.fetch_sub(1, Ordering::AcqRel);
+                }
+            }));
+        }
+
+        let sg_t = Arc::clone(&sleep_gate);
+        let st_t = Arc::clone(&stop);
+        let sleeper = thread::spawn(move || {
+            while !st_t.load(Ordering::Acquire) {
+                sg_t.set_sleeping(true);
+                thread::sleep(Duration::from_millis(2));
+                sg_t.set_sleeping(false);
+                thread::sleep(Duration::from_millis(3));
+            }
+        });
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        stop.store(true, Ordering::Release);
+        sleeper.join().unwrap();
+        assert_eq!(max_verifiers.load(Ordering::Acquire), 1);
+        assert_eq!(active_verifiers.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn daemon_runtime_co_resident_two_synthetic_models() {
+        let Ok(probe_rt) = CudaRuntime::new(0) else {
+            eprintln!("skipping co-resident synthetic daemon test: no CUDA runtime");
+            return;
+        };
+        if probe_rt.info.cc_major != 12 {
+            eprintln!(
+                "skipping co-resident synthetic daemon test: requires SM120, found {}.{}",
+                probe_rt.info.cc_major, probe_rt.info.cc_minor
+            );
+            return;
+        }
+        drop(probe_rt);
+
+        let dir = std::env::temp_dir().join(format!(
+            "caldera-coresident-daemon-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let park_dir = dir.join("park");
+        std::fs::create_dir_all(&park_dir).unwrap();
+
+        let q4_path = dir.join("qwen4_synth.basalt");
+        let q4_cfg = Qwen4Config::synthetic_tiny();
+        write_synthetic_qwen4_basalt(&q4_path, &q4_cfg, 0x5177_656e_3400_0042).unwrap();
+
+        let mg_dir = dir.join("glimmer_synth");
+        let (mg_cfg, mg_synth) = make_synthetic_muse_glimmer(8, true);
+        let mg_path = write_synthetic_muse_glimmer_basalt(&mg_dir, &mg_cfg, &mg_synth).unwrap();
+
+        let daemon_cfg = DaemonRuntimeConfig {
+            vram_broker: VramBrokerConfig {
+                budget_bytes: Some(8 * VRAM_BROKER_SLAB_BYTES),
+                headroom_bytes: 256 << 20,
+                slab_bytes: VRAM_BROKER_SLAB_BYTES,
+                enforce_live_headroom: false,
+            },
+            host_memory_broker: HostMemoryBrokerConfig::manual(),
+            spawn_nvml_watcher: false,
+            spawn_sleep_monitor: false,
+            ..DaemonRuntimeConfig::default()
+        };
+        let daemon = DaemonRuntime::new(daemon_cfg).unwrap();
+        assert_eq!(daemon.snapshot().vram_broker.total_leased_slabs(), 0);
+        assert!(daemon.snapshot().cuda_context_retained);
+
+        {
+            let mut pol_q4 = PolicyConfig::default_for(q4_path);
+            pol_q4.ctx_size = 512;
+            pol_q4.park_dir = Some(park_dir.clone());
+
+            let mut pol_mg = PolicyConfig::default_for(mg_path);
+            pol_mg.ctx_size = 512;
+            pol_mg.park_dir = Some(park_dir.clone());
+
+            let eng_q4 =
+                Arc::new(CalderaEngine::load_with_daemon(pol_q4, Arc::clone(&daemon)).unwrap());
+            let eng_mg =
+                Arc::new(CalderaEngine::load_with_daemon(pol_mg, Arc::clone(&daemon)).unwrap());
+
+            assert!(Arc::ptr_eq(eng_q4.daemon(), &daemon));
+            assert!(Arc::ptr_eq(eng_mg.daemon(), &daemon));
+            assert!(eng_q4.vram_used_bytes() > 0);
+            assert!(eng_mg.vram_used_bytes() > 0);
+            assert!(eng_q4.host_ram_used_bytes() > 0);
+            assert!(eng_mg.host_ram_used_bytes() > 0);
+            assert!(eng_q4.model_topology().is_some());
+            assert!(eng_mg.model_topology().is_some());
+            assert_eq!(daemon.active_engine_count(), 2);
+
+            let snap_loaded = daemon.vram_broker().unwrap().snapshot();
+            assert!(
+                snap_loaded.leased_by_owner.len() >= 2,
+                "both co-resident models must lease slabs from the shared VramBroker: {snap_loaded:?}"
+            );
+
+            let q4_c = Arc::clone(&eng_q4);
+            let t_q4 = thread::spawn(move || {
+                let mut outs = Vec::new();
+                for r in 0..3u32 {
+                    let prompt: Vec<u32> =
+                        (0..72u32).map(|i| ((i * 5 + r + 3) % 120) + 1).collect();
+                    let res = q4_c
+                        .run_generation_unmasked(
+                            &prompt,
+                            8,
+                            SamplingParams::greedy(),
+                            RequestPriority::Interactive,
+                            false,
+                            |_| Ok(true),
+                        )
+                        .unwrap();
+                    assert_eq!(res.generated_tokens.len(), 8);
+                    outs.push(res.generated_tokens);
+                }
+                outs
+            });
+
+            let mg_c = Arc::clone(&eng_mg);
+            let t_mg = thread::spawn(move || {
+                let mut outs = Vec::new();
+                for r in 0..3u32 {
+                    let prompt: Vec<u32> =
+                        (0..72u32).map(|i| ((i * 7 + r + 9) % 120) + 1).collect();
+                    let res = mg_c
+                        .run_generation_unmasked(
+                            &prompt,
+                            8,
+                            SamplingParams::greedy(),
+                            RequestPriority::Interactive,
+                            false,
+                            |_| Ok(true),
+                        )
+                        .unwrap();
+                    assert_eq!(res.generated_tokens.len(), 8);
+                    outs.push(res.generated_tokens);
+                }
+                outs
+            });
+
+            let q4_outs = t_q4.join().unwrap();
+            let mg_outs = t_mg.join().unwrap();
+            assert_eq!(q4_outs.len(), 3);
+            assert_eq!(mg_outs.len(), 3);
+
+            let sched_snap = daemon.gpu_scheduler().snapshot();
+            assert!(sched_snap.total_quanta >= 12);
+            assert!(
+                sched_snap.round_robin_switches >= 1,
+                "expected cross-model round-robin switches > 0: {sched_snap:?}"
+            );
+
+            let t1_prompt: Vec<u32> = (0..80u32).map(|i| ((i * 3 + 11) % 120) + 1).collect();
+            let t1_res = eng_q4
+                .run_generation_unmasked(
+                    &t1_prompt,
+                    6,
+                    SamplingParams::greedy(),
+                    RequestPriority::Interactive,
+                    false,
+                    |_| Ok(true),
+                )
+                .unwrap();
+            let mut t2_prompt = t1_prompt.clone();
+            t2_prompt.extend_from_slice(&t1_res.generated_tokens);
+            t2_prompt.extend_from_slice(&[17, 23, 31, 43, 59]);
+            let t2_res = eng_q4
+                .run_generation_unmasked(
+                    &t2_prompt,
+                    6,
+                    SamplingParams::greedy(),
+                    RequestPriority::Interactive,
+                    false,
+                    |_| Ok(true),
+                )
+                .unwrap();
+            assert!(t2_res.cached_tokens >= t1_prompt.len());
+
+            let mut t3_branch = t1_prompt.clone();
+            t3_branch.extend_from_slice(&[91, 97, 101, 103, 107]);
+            let t3_res = eng_q4
+                .run_generation_unmasked(
+                    &t3_branch,
+                    6,
+                    SamplingParams::greedy(),
+                    RequestPriority::Interactive,
+                    false,
+                    |_| Ok(true),
+                )
+                .unwrap();
+            assert!(
+                t3_res.cached_tokens > 0,
+                "Qwen4 turn-3 branch rewind must hit cached prefix, got 0"
+            );
+
+            let mg_ref_prompt: Vec<u32> = (0..80u32).map(|i| ((i * 11 + 5) % 120) + 1).collect();
+            let mg_before = eng_mg
+                .run_generation_unmasked(
+                    &mg_ref_prompt,
+                    6,
+                    SamplingParams::greedy(),
+                    RequestPriority::Interactive,
+                    false,
+                    |_| Ok(true),
+                )
+                .unwrap();
+
+            let freed_mg = eng_mg.demote_to_warm_ram().unwrap();
+            assert!(freed_mg > 0);
+            assert!(eng_mg.is_demoted());
+            assert_eq!(eng_mg.vram_used_bytes(), 0);
+            assert!(daemon.vram_broker().unwrap().snapshot().free_physical_slabs >= 1);
+
+            let q4_while_mg_demoted = eng_q4
+                .run_generation_unmasked(
+                    &t1_prompt,
+                    4,
+                    SamplingParams::greedy(),
+                    RequestPriority::Interactive,
+                    false,
+                    |_| Ok(true),
+                )
+                .unwrap();
+            assert_eq!(q4_while_mg_demoted.generated_tokens.len(), 4);
+
+            let restored_mg = eng_mg.promote_from_warm_ram().unwrap();
+            assert!(restored_mg > 0);
+            assert!(!eng_mg.is_demoted());
+            assert!(eng_mg.vram_used_bytes() > 0);
+
+            let mg_after = eng_mg
+                .run_generation_unmasked(
+                    &mg_ref_prompt,
+                    6,
+                    SamplingParams::greedy(),
+                    RequestPriority::Interactive,
+                    false,
+                    |_| Ok(true),
+                )
+                .unwrap();
+            assert_eq!(mg_before.generated_tokens, mg_after.generated_tokens);
+            assert!(
+                mg_after.cached_tokens >= 64,
+                "MuseGlimmer should restore V3 parked prefix after WarmRam promote, got {}",
+                mg_after.cached_tokens
+            );
+        }
+
+        assert_eq!(daemon.active_engine_count(), 0);
+        {
+            let broker = daemon.vram_broker().unwrap();
+            assert!(broker.is_idle());
+            let after_drop = broker.snapshot();
+            assert_eq!(after_drop.total_leased_slabs(), 0);
+            assert_eq!(after_drop.transient_slabs, 0);
+            broker.release_all_free_slabs().unwrap();
+            assert_eq!(broker.snapshot().total_physical_slabs, 0);
+        }
+        assert!(daemon.release_device_if_idle().unwrap());
+        assert!(!daemon.snapshot().cuda_context_retained);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

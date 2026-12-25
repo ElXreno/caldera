@@ -1,19 +1,17 @@
 use crate::ModelError;
-use crate::common::{TENSOR_ALIGN, align_up, check_cu};
+use crate::backend::{EncodedMedia, MediaInput};
+use crate::common::{TENSOR_ALIGN, align_up};
 use caldera_cpu::bf16_to_f32;
 use caldera_cuda::{
-    CuDevicePtr, CuEvent, CuFunction, CuModule, CuStream, CudaError, CudaRuntime, GemmExOp,
-    HostMmapBuffer, NvrtcApi, NvrtcGemmBackend, PinnedHostMmap,
+    CuDevicePtr, CuEvent, CuStream, CudaError, CudaRuntime, CudaRuntimeRef, GemmExOp,
+    HostMmapBuffer, KernelArg, NvrtcGemmBackend, OwnedCuEvent, OwnedCuModule, OwnedKernelFn,
+    PinnedHostMmap, TransientVramLease, VramBroker,
 };
 use caldera_formats::{BasaltFile, Mistral5VisionPackMeta};
 use caldera_hal::DType;
-use caldera_io::{
-    DIRECT_IO_ALIGN, DIRECT_STREAM_SQE_BYTES, DirectChunkRead, DirectFile, DirectUringReader,
-    IoError,
-};
+use caldera_io::{DIRECT_IO_ALIGN, DirectFile, DirectUringReader};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use std::collections::VecDeque;
-use std::ffi::{CString, c_void};
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -1076,41 +1074,38 @@ impl VisionPinGate {
     }
 
     pub fn allow(&self) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.0 = true;
         self.cv.notify_all();
     }
 
     pub fn cancel(&self) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.1 = true;
         self.cv.notify_all();
     }
 
     fn wait(&self) -> bool {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while !s.0 && !s.1 {
-            s = self.cv.wait(s).unwrap();
+            s = self.cv.wait(s).unwrap_or_else(|e| e.into_inner());
         }
         s.0 && !s.1
     }
 }
 
-pub struct PinnedVisionWeights<'a> {
+pub struct PinnedVisionWeights {
     cfg: VisionEncoderConfig,
     globals: GlobalSlices,
     layer_slices: LayerSlices,
-    globals_buf: PinnedHostMmap<'a>,
-    layer_bufs: Vec<PinnedHostMmap<'a>>,
+    globals_buf: PinnedHostMmap,
+    layer_bufs: Vec<PinnedHostMmap>,
     disk_bytes: u64,
 }
 
-unsafe impl Send for PinnedVisionWeights<'_> {}
-unsafe impl Sync for PinnedVisionWeights<'_> {}
-
-impl<'a> PinnedVisionWeights<'a> {
+impl PinnedVisionWeights {
     pub fn load_from_basalt(
-        rt: &'a CudaRuntime,
+        rt: impl CudaRuntimeRef,
         basalt: &BasaltFile,
         cfg: VisionEncoderConfig,
     ) -> Result<Self, ModelError> {
@@ -1118,11 +1113,12 @@ impl<'a> PinnedVisionWeights<'a> {
     }
 
     pub fn load_from_basalt_gated(
-        rt: &'a CudaRuntime,
+        rt: impl CudaRuntimeRef,
         basalt: &BasaltFile,
         cfg: VisionEncoderConfig,
         pin_gate: Option<&VisionPinGate>,
     ) -> Result<Self, ModelError> {
+        let rt = rt.into_runtime_arc();
         let globals = GlobalSlices::for_cfg(&cfg);
         let layer_slices = LayerSlices::for_cfg(&cfg);
         let w = cfg.width;
@@ -1148,20 +1144,18 @@ impl<'a> PinnedVisionWeights<'a> {
 
         let total_host_est = globals.total_bytes + cfg.layers * layer_slices.total_bytes;
         let mut globals_host =
-            HostMmapBuffer::alloc(globals.total_bytes.max(DIRECT_IO_ALIGN), total_host_est)?;
+            HostMmapBuffer::alloc(globals.total_bytes.max(DIRECT_IO_ALIGN), total_host_est)
+                .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
         let mut disk_bytes = 0u64;
 
         {
             let patch_bf16 = read_exact_tensor("v.patch_embd", DType::Bf16, w * pp * 2)?;
             disk_bytes += patch_bf16.len() as u64;
-            let dst_f32 = unsafe {
-                std::slice::from_raw_parts_mut(
-                    globals_host.as_mut_ptr().add(globals.patch_embd_f32) as *mut f32,
-                    w * pp,
-                )
-            };
-            for (d, &c) in dst_f32.iter_mut().zip(patch_bf16.as_chunks::<2>().0.iter()) {
-                *d = bf16_to_f32(u16::from_le_bytes(c));
+            let g_slice = globals_host.as_mut_slice();
+            for (i, &c) in patch_bf16.as_chunks::<2>().0.iter().enumerate() {
+                let val = bf16_to_f32(u16::from_le_bytes(c));
+                let off = globals.patch_embd_f32 + i * 4;
+                g_slice[off..off + 4].copy_from_slice(&val.to_le_bytes());
             }
 
             let global_copies: [(&str, DType, usize, usize); 5] = [
@@ -1171,7 +1165,6 @@ impl<'a> PinnedVisionWeights<'a> {
                 ("v.adapter_in", DType::Bf16, e * w * 2, globals.adapter_in),
                 ("v.adapter_out", DType::Bf16, e * e * 2, globals.adapter_out),
             ];
-            let g_slice = globals_host.as_mut_slice();
             for (name, dt, len, off) in global_copies {
                 let raw = read_exact_tensor(name, dt, len)?;
                 disk_bytes += raw.len() as u64;
@@ -1244,8 +1237,8 @@ impl<'a> PinnedVisionWeights<'a> {
             }
         }
 
-        let globals_buf: PinnedHostMmap<'a>;
-        let mut layer_bufs: Vec<PinnedHostMmap<'a>> = Vec::with_capacity(cfg.layers);
+        let globals_buf: PinnedHostMmap;
+        let mut layer_bufs: Vec<PinnedHostMmap> = Vec::with_capacity(cfg.layers);
         if all_contiguous_aligned && let Some(part) = shared_part {
             let part_path = basalt
                 .part_path(part)
@@ -1275,9 +1268,9 @@ impl<'a> PinnedVisionWeights<'a> {
                 prep_rxs.push(rx);
             }
 
-            let mut pinned_slots: Vec<Option<PinnedHostMmap<'a>>> =
+            let mut pinned_slots: Vec<Option<PinnedHostMmap>> =
                 (0..n_layers).map(|_| None).collect();
-            let mut pinned_globals: Option<PinnedHostMmap<'a>> = None;
+            let mut pinned_globals: Option<PinnedHostMmap> = None;
             thread::scope(|scope| {
                 let mut prep_handles = Vec::with_capacity(n_prep);
                 for (w_idx, tx) in prep_txs.into_iter().enumerate() {
@@ -1300,83 +1293,61 @@ impl<'a> PinnedVisionWeights<'a> {
                     }));
                 }
 
-                type PinnedRegResult<'b> = Result<
-                    Option<(PinnedHostMmap<'b>, Vec<(usize, PinnedHostMmap<'b>)>)>,
-                    CudaError,
-                >;
-                let reg_handle = scope.spawn(move || -> PinnedRegResult<'a> {
+                type PinnedRegResult =
+                    Result<Option<(PinnedHostMmap, Vec<(usize, PinnedHostMmap)>)>, CudaError>;
+                let rt_reg = Arc::clone(&rt);
+                let reg_handle = scope.spawn(move || -> PinnedRegResult {
                     if let Some(g) = pin_gate
                         && !g.wait()
                     {
                         return Ok(None);
                     }
-                    rt.bind_current_thread()?;
-                    let gb = PinnedHostMmap::register_existing(rt, globals_host)?;
+                    rt_reg.bind_current_thread()?;
+                    let gb = PinnedHostMmap::register_existing(&rt_reg, globals_host)?;
                     let mut out = Vec::with_capacity(n_layers);
                     while let Ok((l, buf)) = reg_rx.recv() {
-                        out.push((l, PinnedHostMmap::register_existing(rt, buf)?));
+                        out.push((l, PinnedHostMmap::register_existing(&rt_reg, buf)?));
                     }
                     Ok(Some((gb, out)))
                 });
 
-                let active: std::cell::RefCell<std::collections::HashMap<usize, HostMmapBuffer>> =
-                    std::cell::RefCell::new(std::collections::HashMap::with_capacity(4));
-                let mut next_l = 0usize;
-                let io_res = unsafe {
-                    ring.stream_fd_direct_chunks(
-                        &direct_file,
-                        DIRECT_STREAM_SQE_BYTES,
-                        2,
-                        || {
-                            if next_l >= n_layers {
-                                return Ok(None);
-                            }
-                            let l = next_l;
-                            next_l += 1;
-                            let (_, file_off, len) = layer_specs[l];
-                            let (got_l, mut buf) = prep_rxs[l % n_prep]
-                                .recv()
-                                .map_err(|_| {
-                                    IoError::ExternalHook("vision prep worker exited".into())
-                                })?
-                                .map_err(IoError::ExternalHook)?;
-                            if got_l != l {
-                                return Err(IoError::ExternalHook(format!(
-                                    "vision prep out of order: got {got_l} expected {l}"
-                                )));
-                            }
-                            let dst_ptr = buf.as_mut_ptr();
-                            let dst_cap = buf.len();
-                            active.borrow_mut().insert(l, buf);
-                            Ok(Some(DirectChunkRead {
-                                file_offset: file_off,
-                                dst_ptr,
-                                dst_capacity: dst_cap,
-                                len,
-                                tag: l,
-                            }))
-                        },
-                        |l, _| {
-                            let buf = active.borrow_mut().remove(&l).ok_or_else(|| {
-                                IoError::ExternalHook(format!("missing vision buffer {l}"))
-                            })?;
-                            reg_tx.send((l, buf)).map_err(|_| {
-                                IoError::ExternalHook("vision reg worker stopped".into())
-                            })?;
-                            Ok(())
-                        },
-                    )
-                };
+                let io_res = (|| -> Result<(), ModelError> {
+                    for (l, &(_, file_off, len)) in layer_specs.iter().enumerate().take(n_layers) {
+                        let (got_l, mut buf) = prep_rxs[l % n_prep]
+                            .recv()
+                            .map_err(|_| {
+                                ModelError::InvalidConfig("vision prep worker exited".into())
+                            })?
+                            .map_err(ModelError::InvalidConfig)?;
+                        if got_l != l {
+                            return Err(ModelError::InvalidConfig(format!(
+                                "vision prep out of order: got {got_l} expected {l}"
+                            )));
+                        }
+                        let got = ring
+                            .read_into_mmap(&direct_file, file_off, &mut buf, 0, len)
+                            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+                        if got != len {
+                            return Err(ModelError::InvalidConfig(format!(
+                                "short vision layer {l} read: got {got} expected {len}"
+                            )));
+                        }
+                        reg_tx.send((l, buf)).map_err(|_| {
+                            ModelError::InvalidConfig("vision reg worker stopped".into())
+                        })?;
+                    }
+                    Ok(())
+                })();
+
                 drop(prep_rxs);
                 drop(reg_tx);
-                drop(active);
                 for h in prep_handles {
                     let _ = h.join();
                 }
                 let reg_out = reg_handle.join().map_err(|_| {
                     ModelError::InvalidConfig("vision cuda registration thread panicked".into())
                 })??;
-                io_res.map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+                io_res?;
                 let Some((gb, reg_layers)) = reg_out else {
                     return Err(ModelError::InvalidConfig("vision load cancelled".into()));
                 };
@@ -1399,7 +1370,8 @@ impl<'a> PinnedVisionWeights<'a> {
             for l in 0..cfg.layers {
                 let rem = (cfg.layers - l).saturating_mul(layer_slices.total_bytes);
                 let mut host =
-                    HostMmapBuffer::alloc(layer_slices.total_bytes.max(DIRECT_IO_ALIGN), rem)?;
+                    HostMmapBuffer::alloc(layer_slices.total_bytes.max(DIRECT_IO_ALIGN), rem)
+                        .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
                 let dst = host.as_mut_slice();
                 let pfx = format!("v.blk.{l}.");
                 let copies: [(&str, DType, usize, usize); 6] = [
@@ -1433,9 +1405,9 @@ impl<'a> PinnedVisionWeights<'a> {
                 return Err(ModelError::InvalidConfig("vision load cancelled".into()));
             }
             rt.bind_current_thread()?;
-            globals_buf = PinnedHostMmap::register_existing(rt, globals_host)?;
+            globals_buf = PinnedHostMmap::register_existing(&rt, globals_host)?;
             for host in layer_hosts {
-                layer_bufs.push(PinnedHostMmap::register_existing(rt, host)?);
+                layer_bufs.push(PinnedHostMmap::register_existing(&rt, host)?);
             }
         }
 
@@ -1467,479 +1439,344 @@ impl<'a> PinnedVisionWeights<'a> {
     }
 }
 
-pub struct VisionKernelLib<'a> {
-    rt: &'a CudaRuntime,
-    module: CuModule,
-    patches_f32: CuFunction,
-    rms_norm_f32: CuFunction,
-    rms_norm_bf16: CuFunction,
-    qkv_2d_rope_bf16: CuFunction,
-    flash_attn_bf16_hd128: CuFunction,
-    flash_attn_bf16_generic: CuFunction,
-    swiglu_bf16: CuFunction,
-    unfold2_bf16: CuFunction,
-    gelu_bf16: CuFunction,
-    splice_streams_f32: CuFunction,
+pub struct VisionKernelLib {
+    module: Arc<OwnedCuModule>,
+    patches_f32: OwnedKernelFn,
+    rms_norm_f32: OwnedKernelFn,
+    rms_norm_bf16: OwnedKernelFn,
+    qkv_2d_rope_bf16: OwnedKernelFn,
+    flash_attn_bf16_hd128: OwnedKernelFn,
+    flash_attn_bf16_generic: OwnedKernelFn,
+    swiglu_bf16: OwnedKernelFn,
+    unfold2_bf16: OwnedKernelFn,
+    gelu_bf16: OwnedKernelFn,
+    splice_streams_f32: OwnedKernelFn,
 }
 
-unsafe impl Send for VisionKernelLib<'_> {}
-unsafe impl Sync for VisionKernelLib<'_> {}
-
-fn load_vision_fn(rt: &CudaRuntime, module: CuModule, name: &str) -> Result<CuFunction, CudaError> {
-    let cname = CString::new(name).unwrap();
-    let mut f: CuFunction = std::ptr::null_mut();
-    unsafe {
-        check_cu((rt.api.cu_module_get_function)(
-            &mut f,
-            module,
-            cname.as_ptr(),
-        ))?;
-    }
-    Ok(f)
-}
-
-impl<'a> VisionKernelLib<'a> {
-    pub fn load(rt: &'a CudaRuntime, cache_dir: Option<&Path>) -> Result<Self, CudaError> {
-        let nvrtc = NvrtcApi::load()?;
-        let default_cache = if cache_dir.is_none() {
-            caldera_cuda::default_nvrtc_cache_dir()
-        } else {
-            None
-        };
-        let eff_cache = cache_dir.or(default_cache.as_deref());
-        let arch = rt.info.arch_accelerated();
-        let prog = nvrtc.compile_cached_with_driver(
+impl VisionKernelLib {
+    pub fn load(rt: impl CudaRuntimeRef, cache_dir: Option<&Path>) -> Result<Self, CudaError> {
+        let rt = rt.into_runtime_arc();
+        let arch_opt = format!("--gpu-architecture={}", rt.info.arch_accelerated());
+        let module = OwnedCuModule::compile_and_load(
+            &rt,
+            "vision_kernels",
             VISION_KERNELS_SRC,
-            &arch,
-            rt.info.driver_version,
-            eff_cache,
+            &[&arch_opt],
+            cache_dir,
         )?;
-        let mut module: CuModule = std::ptr::null_mut();
-        unsafe {
-            check_cu((rt.api.cu_module_load_data)(
-                &mut module,
-                prog.image.as_ptr() as *const c_void,
-            ))?;
-        }
-        let res = (|| -> Result<Self, CudaError> {
-            Ok(Self {
-                rt,
-                module,
-                patches_f32: load_vision_fn(rt, module, "vision_patches_f32")?,
-                rms_norm_f32: load_vision_fn(rt, module, "vision_rms_norm_f32")?,
-                rms_norm_bf16: load_vision_fn(rt, module, "vision_rms_norm_bf16")?,
-                qkv_2d_rope_bf16: load_vision_fn(rt, module, "vision_qkv_2d_rope_bf16")?,
-                flash_attn_bf16_hd128: load_vision_fn(rt, module, "vision_flash_attn_bf16_hd128")?,
-                flash_attn_bf16_generic: load_vision_fn(
-                    rt,
-                    module,
-                    "vision_flash_attn_bf16_generic",
-                )?,
-                swiglu_bf16: load_vision_fn(rt, module, "vision_swiglu_bf16")?,
-                unfold2_bf16: load_vision_fn(rt, module, "vision_unfold2_bf16")?,
-                gelu_bf16: load_vision_fn(rt, module, "vision_gelu_bf16")?,
-                splice_streams_f32: load_vision_fn(rt, module, "vision_splice_streams_f32")?,
-            })
-        })();
-        if res.is_err() {
-            unsafe {
-                let _ = (rt.api.cu_module_unload)(module);
-            }
-        }
-        res
+        Ok(Self {
+            patches_f32: module.get_function("vision_patches_f32")?,
+            rms_norm_f32: module.get_function("vision_rms_norm_f32")?,
+            rms_norm_bf16: module.get_function("vision_rms_norm_bf16")?,
+            qkv_2d_rope_bf16: module.get_function("vision_qkv_2d_rope_bf16")?,
+            flash_attn_bf16_hd128: module.get_function("vision_flash_attn_bf16_hd128")?,
+            flash_attn_bf16_generic: module.get_function("vision_flash_attn_bf16_generic")?,
+            swiglu_bf16: module.get_function("vision_swiglu_bf16")?,
+            unfold2_bf16: module.get_function("vision_unfold2_bf16")?,
+            gelu_bf16: module.get_function("vision_gelu_bf16")?,
+            splice_streams_f32: module.get_function("vision_splice_streams_f32")?,
+            module,
+        })
+    }
+
+    pub fn module(&self) -> &Arc<OwnedCuModule> {
+        &self.module
     }
 
     pub fn kernel_resource_stats(&self) -> Vec<(&'static str, i32, i32, i32)> {
-        let funcs: [(&'static str, CuFunction); 10] = [
-            ("vision_patches_f32", self.patches_f32),
-            ("vision_rms_norm_f32", self.rms_norm_f32),
-            ("vision_rms_norm_bf16", self.rms_norm_bf16),
-            ("vision_qkv_2d_rope_bf16", self.qkv_2d_rope_bf16),
-            ("vision_flash_attn_bf16_hd128", self.flash_attn_bf16_hd128),
+        let funcs: [(&'static str, &OwnedKernelFn); 10] = [
+            ("vision_patches_f32", &self.patches_f32),
+            ("vision_rms_norm_f32", &self.rms_norm_f32),
+            ("vision_rms_norm_bf16", &self.rms_norm_bf16),
+            ("vision_qkv_2d_rope_bf16", &self.qkv_2d_rope_bf16),
+            ("vision_flash_attn_bf16_hd128", &self.flash_attn_bf16_hd128),
             (
                 "vision_flash_attn_bf16_generic",
-                self.flash_attn_bf16_generic,
+                &self.flash_attn_bf16_generic,
             ),
-            ("vision_swiglu_bf16", self.swiglu_bf16),
-            ("vision_unfold2_bf16", self.unfold2_bf16),
-            ("vision_gelu_bf16", self.gelu_bf16),
-            ("vision_splice_streams_f32", self.splice_streams_f32),
+            ("vision_swiglu_bf16", &self.swiglu_bf16),
+            ("vision_unfold2_bf16", &self.unfold2_bf16),
+            ("vision_gelu_bf16", &self.gelu_bf16),
+            ("vision_splice_streams_f32", &self.splice_streams_f32),
         ];
-        let mut out = Vec::with_capacity(funcs.len());
-        for (name, f) in funcs {
-            let mut regs = 0i32;
-            let mut local = 0i32;
-            let mut smem = 0i32;
-            unsafe {
-                let _ = (self.rt.api.cu_func_get_attribute)(&mut regs, 4, f);
-                let _ = (self.rt.api.cu_func_get_attribute)(&mut local, 3, f);
-                let _ = (self.rt.api.cu_func_get_attribute)(&mut smem, 1, f);
-            }
-            out.push((name, regs, local, smem));
-        }
-        out
+        funcs
+            .into_iter()
+            .map(|(name, f)| {
+                (
+                    name,
+                    f.num_regs().unwrap_or(0),
+                    f.local_size_bytes().unwrap_or(0),
+                    f.shared_size_bytes().unwrap_or(0),
+                )
+            })
+            .collect()
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn launch_patches_f32(
+    pub fn launch_patches_f32(
         &self,
         stream: CuStream,
-        mut planar: CuDevicePtr,
-        mut out: CuDevicePtr,
-        mut gx: u32,
-        mut gy: u32,
-        mut patch: u32,
-        mut r0: u32,
-        rc: u32,
-    ) -> Result<(), CudaError> {
-        let mut args: [*mut c_void; 6] = [
-            &mut planar as *mut CuDevicePtr as *mut c_void,
-            &mut out as *mut CuDevicePtr as *mut c_void,
-            &mut gx as *mut u32 as *mut c_void,
-            &mut gy as *mut u32 as *mut c_void,
-            &mut patch as *mut u32 as *mut c_void,
-            &mut r0 as *mut u32 as *mut c_void,
-        ];
-        unsafe {
-            check_cu((self.rt.api.cu_launch_kernel)(
-                self.patches_f32,
-                rc,
-                1,
-                1,
-                256,
-                1,
-                1,
-                0,
-                stream,
-                args.as_mut_ptr(),
-                std::ptr::null_mut(),
-            ))
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn launch_rms_norm_f32(
-        &self,
-        stream: CuStream,
-        mut x: CuDevicePtr,
-        mut w: CuDevicePtr,
-        mut out: CuDevicePtr,
-        rows: u32,
-        mut n: u32,
-        mut eps: f32,
-    ) -> Result<(), CudaError> {
-        let mut args: [*mut c_void; 5] = [
-            &mut x as *mut CuDevicePtr as *mut c_void,
-            &mut w as *mut CuDevicePtr as *mut c_void,
-            &mut out as *mut CuDevicePtr as *mut c_void,
-            &mut n as *mut u32 as *mut c_void,
-            &mut eps as *mut f32 as *mut c_void,
-        ];
-        unsafe {
-            check_cu((self.rt.api.cu_launch_kernel)(
-                self.rms_norm_f32,
-                rows,
-                1,
-                1,
-                256,
-                1,
-                1,
-                0,
-                stream,
-                args.as_mut_ptr(),
-                std::ptr::null_mut(),
-            ))
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn launch_rms_norm_bf16(
-        &self,
-        stream: CuStream,
-        mut x: CuDevicePtr,
-        mut w: CuDevicePtr,
-        mut out: CuDevicePtr,
-        rows: u32,
-        mut n: u32,
-        mut eps: f32,
-    ) -> Result<(), CudaError> {
-        let mut args: [*mut c_void; 5] = [
-            &mut x as *mut CuDevicePtr as *mut c_void,
-            &mut w as *mut CuDevicePtr as *mut c_void,
-            &mut out as *mut CuDevicePtr as *mut c_void,
-            &mut n as *mut u32 as *mut c_void,
-            &mut eps as *mut f32 as *mut c_void,
-        ];
-        unsafe {
-            check_cu((self.rt.api.cu_launch_kernel)(
-                self.rms_norm_bf16,
-                rows,
-                1,
-                1,
-                256,
-                1,
-                1,
-                0,
-                stream,
-                args.as_mut_ptr(),
-                std::ptr::null_mut(),
-            ))
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn launch_qkv_2d_rope_bf16(
-        &self,
-        stream: CuStream,
-        mut qkv: CuDevicePtr,
-        mut q: CuDevicePtr,
-        mut k: CuDevicePtr,
-        mut v: CuDevicePtr,
-        mut r0: u32,
-        rc: u32,
-        mut n_total: u32,
-        mut gx: u32,
-        mut heads: u32,
-        mut hd: u32,
-        mut theta: f32,
-    ) -> Result<(), CudaError> {
-        let mut args: [*mut c_void; 10] = [
-            &mut qkv as *mut CuDevicePtr as *mut c_void,
-            &mut q as *mut CuDevicePtr as *mut c_void,
-            &mut k as *mut CuDevicePtr as *mut c_void,
-            &mut v as *mut CuDevicePtr as *mut c_void,
-            &mut r0 as *mut u32 as *mut c_void,
-            &mut n_total as *mut u32 as *mut c_void,
-            &mut gx as *mut u32 as *mut c_void,
-            &mut heads as *mut u32 as *mut c_void,
-            &mut hd as *mut u32 as *mut c_void,
-            &mut theta as *mut f32 as *mut c_void,
-        ];
-        unsafe {
-            check_cu((self.rt.api.cu_launch_kernel)(
-                self.qkv_2d_rope_bf16,
-                rc,
-                3,
-                1,
-                256,
-                1,
-                1,
-                0,
-                stream,
-                args.as_mut_ptr(),
-                std::ptr::null_mut(),
-            ))
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn launch_flash_attn_bf16(
-        &self,
-        stream: CuStream,
-        mut q: CuDevicePtr,
-        mut k: CuDevicePtr,
-        mut v: CuDevicePtr,
-        mut o: CuDevicePtr,
-        mut n: u32,
-        mut heads: u32,
-        mut hd: u32,
-    ) -> Result<(), CudaError> {
-        let mut scale = 1.0f32 / (hd as f32).sqrt();
-        if hd == 128 {
-            let mut args: [*mut c_void; 7] = [
-                &mut q as *mut CuDevicePtr as *mut c_void,
-                &mut k as *mut CuDevicePtr as *mut c_void,
-                &mut v as *mut CuDevicePtr as *mut c_void,
-                &mut o as *mut CuDevicePtr as *mut c_void,
-                &mut n as *mut u32 as *mut c_void,
-                &mut heads as *mut u32 as *mut c_void,
-                &mut scale as *mut f32 as *mut c_void,
-            ];
-            unsafe {
-                check_cu((self.rt.api.cu_launch_kernel)(
-                    self.flash_attn_bf16_hd128,
-                    n.div_ceil(64),
-                    heads,
-                    1,
-                    128,
-                    1,
-                    1,
-                    0,
-                    stream,
-                    args.as_mut_ptr(),
-                    std::ptr::null_mut(),
-                ))
-            }
-        } else {
-            let mut args: [*mut c_void; 8] = [
-                &mut q as *mut CuDevicePtr as *mut c_void,
-                &mut k as *mut CuDevicePtr as *mut c_void,
-                &mut v as *mut CuDevicePtr as *mut c_void,
-                &mut o as *mut CuDevicePtr as *mut c_void,
-                &mut n as *mut u32 as *mut c_void,
-                &mut heads as *mut u32 as *mut c_void,
-                &mut hd as *mut u32 as *mut c_void,
-                &mut scale as *mut f32 as *mut c_void,
-            ];
-            unsafe {
-                check_cu((self.rt.api.cu_launch_kernel)(
-                    self.flash_attn_bf16_generic,
-                    n,
-                    heads,
-                    1,
-                    128,
-                    1,
-                    1,
-                    0,
-                    stream,
-                    args.as_mut_ptr(),
-                    std::ptr::null_mut(),
-                ))
-            }
-        }
-    }
-
-    pub(crate) fn launch_swiglu_bf16(
-        &self,
-        stream: CuStream,
-        mut gu: CuDevicePtr,
-        mut out: CuDevicePtr,
-        rows: u32,
-        mut f: u32,
-    ) -> Result<(), CudaError> {
-        let mut args: [*mut c_void; 3] = [
-            &mut gu as *mut CuDevicePtr as *mut c_void,
-            &mut out as *mut CuDevicePtr as *mut c_void,
-            &mut f as *mut u32 as *mut c_void,
-        ];
-        unsafe {
-            check_cu((self.rt.api.cu_launch_kernel)(
-                self.swiglu_bf16,
-                rows,
-                1,
-                1,
-                256,
-                1,
-                1,
-                0,
-                stream,
-                args.as_mut_ptr(),
-                std::ptr::null_mut(),
-            ))
-        }
-    }
-
-    pub(crate) fn launch_unfold2_bf16(
-        &self,
-        stream: CuStream,
-        mut x: CuDevicePtr,
-        mut out: CuDevicePtr,
-        mut gx: u32,
+        planar: CuDevicePtr,
+        out: CuDevicePtr,
+        gx: u32,
         gy: u32,
-        mut width: u32,
+        patch: u32,
+        r0: u32,
+        rc: u32,
+    ) -> Result<(), CudaError> {
+        self.patches_f32.launch(
+            stream,
+            (rc, 1, 1),
+            (256, 1, 1),
+            0,
+            &[
+                KernelArg::Ptr(planar),
+                KernelArg::Ptr(out),
+                KernelArg::U32(gx),
+                KernelArg::U32(gy),
+                KernelArg::U32(patch),
+                KernelArg::U32(r0),
+            ],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_rms_norm_f32(
+        &self,
+        stream: CuStream,
+        x: CuDevicePtr,
+        w: CuDevicePtr,
+        out: CuDevicePtr,
+        rows: u32,
+        n: u32,
+        eps: f32,
+    ) -> Result<(), CudaError> {
+        self.rms_norm_f32.launch(
+            stream,
+            (rows, 1, 1),
+            (256, 1, 1),
+            0,
+            &[
+                KernelArg::Ptr(x),
+                KernelArg::Ptr(w),
+                KernelArg::Ptr(out),
+                KernelArg::U32(n),
+                KernelArg::F32(eps),
+            ],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_rms_norm_bf16(
+        &self,
+        stream: CuStream,
+        x: CuDevicePtr,
+        w: CuDevicePtr,
+        out: CuDevicePtr,
+        rows: u32,
+        n: u32,
+        eps: f32,
+    ) -> Result<(), CudaError> {
+        self.rms_norm_bf16.launch(
+            stream,
+            (rows, 1, 1),
+            (256, 1, 1),
+            0,
+            &[
+                KernelArg::Ptr(x),
+                KernelArg::Ptr(w),
+                KernelArg::Ptr(out),
+                KernelArg::U32(n),
+                KernelArg::F32(eps),
+            ],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_qkv_2d_rope_bf16(
+        &self,
+        stream: CuStream,
+        qkv: CuDevicePtr,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        r0: u32,
+        rc: u32,
+        n_total: u32,
+        gx: u32,
+        heads: u32,
+        hd: u32,
+        theta: f32,
+    ) -> Result<(), CudaError> {
+        self.qkv_2d_rope_bf16.launch(
+            stream,
+            (rc, 3, 1),
+            (256, 1, 1),
+            0,
+            &[
+                KernelArg::Ptr(qkv),
+                KernelArg::Ptr(q),
+                KernelArg::Ptr(k),
+                KernelArg::Ptr(v),
+                KernelArg::U32(r0),
+                KernelArg::U32(n_total),
+                KernelArg::U32(gx),
+                KernelArg::U32(heads),
+                KernelArg::U32(hd),
+                KernelArg::F32(theta),
+            ],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_flash_attn_bf16(
+        &self,
+        stream: CuStream,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        o: CuDevicePtr,
+        n: u32,
+        heads: u32,
+        hd: u32,
+    ) -> Result<(), CudaError> {
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        if hd == 128 {
+            self.flash_attn_bf16_hd128.launch(
+                stream,
+                (n.div_ceil(64), heads, 1),
+                (128, 1, 1),
+                0,
+                &[
+                    KernelArg::Ptr(q),
+                    KernelArg::Ptr(k),
+                    KernelArg::Ptr(v),
+                    KernelArg::Ptr(o),
+                    KernelArg::U32(n),
+                    KernelArg::U32(heads),
+                    KernelArg::F32(scale),
+                ],
+            )
+        } else {
+            self.flash_attn_bf16_generic.launch(
+                stream,
+                (n, heads, 1),
+                (128, 1, 1),
+                0,
+                &[
+                    KernelArg::Ptr(q),
+                    KernelArg::Ptr(k),
+                    KernelArg::Ptr(v),
+                    KernelArg::Ptr(o),
+                    KernelArg::U32(n),
+                    KernelArg::U32(heads),
+                    KernelArg::U32(hd),
+                    KernelArg::F32(scale),
+                ],
+            )
+        }
+    }
+
+    pub fn launch_swiglu_bf16(
+        &self,
+        stream: CuStream,
+        gu: CuDevicePtr,
+        out: CuDevicePtr,
+        rows: u32,
+        f: u32,
+    ) -> Result<(), CudaError> {
+        self.swiglu_bf16.launch(
+            stream,
+            (rows, 1, 1),
+            (256, 1, 1),
+            0,
+            &[KernelArg::Ptr(gu), KernelArg::Ptr(out), KernelArg::U32(f)],
+        )
+    }
+
+    pub fn launch_unfold2_bf16(
+        &self,
+        stream: CuStream,
+        x: CuDevicePtr,
+        out: CuDevicePtr,
+        gx: u32,
+        gy: u32,
+        width: u32,
     ) -> Result<(), CudaError> {
         let nm = (gx / 2) * (gy / 2);
-        let mut args: [*mut c_void; 4] = [
-            &mut x as *mut CuDevicePtr as *mut c_void,
-            &mut out as *mut CuDevicePtr as *mut c_void,
-            &mut gx as *mut u32 as *mut c_void,
-            &mut width as *mut u32 as *mut c_void,
-        ];
-        unsafe {
-            check_cu((self.rt.api.cu_launch_kernel)(
-                self.unfold2_bf16,
-                nm,
-                1,
-                1,
-                256,
-                1,
-                1,
-                0,
-                stream,
-                args.as_mut_ptr(),
-                std::ptr::null_mut(),
-            ))
-        }
+        self.unfold2_bf16.launch(
+            stream,
+            (nm, 1, 1),
+            (256, 1, 1),
+            0,
+            &[
+                KernelArg::Ptr(x),
+                KernelArg::Ptr(out),
+                KernelArg::U32(gx),
+                KernelArg::U32(width),
+            ],
+        )
     }
 
-    pub(crate) fn launch_gelu_bf16(
+    pub fn launch_gelu_bf16(
         &self,
         stream: CuStream,
-        mut x: CuDevicePtr,
-        mut out: CuDevicePtr,
-        mut count: u64,
+        x: CuDevicePtr,
+        out: CuDevicePtr,
+        count: u64,
     ) -> Result<(), CudaError> {
-        let grid = count.div_ceil(256).min(4096) as u32;
-        let mut args: [*mut c_void; 3] = [
-            &mut x as *mut CuDevicePtr as *mut c_void,
-            &mut out as *mut CuDevicePtr as *mut c_void,
-            &mut count as *mut u64 as *mut c_void,
-        ];
-        unsafe {
-            check_cu((self.rt.api.cu_launch_kernel)(
-                self.gelu_bf16,
-                grid.max(1),
-                1,
-                1,
-                256,
-                1,
-                1,
-                0,
-                stream,
-                args.as_mut_ptr(),
-                std::ptr::null_mut(),
-            ))
-        }
+        let grid = count.div_ceil(256).clamp(1, 4096) as u32;
+        self.gelu_bf16.launch(
+            stream,
+            (grid, 1, 1),
+            (256, 1, 1),
+            0,
+            &[
+                KernelArg::Ptr(x),
+                KernelArg::Ptr(out),
+                KernelArg::U64(count),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn launch_splice_streams_f32(
+    pub fn launch_splice_streams_f32(
         &self,
         stream: CuStream,
-        mut vision_rows: CuDevicePtr,
-        mut src_rows: CuDevicePtr,
-        mut dst_toks: CuDevicePtr,
-        mut streams: CuDevicePtr,
-        mut count: u32,
-        mut hidden_size: u32,
+        vision_rows: CuDevicePtr,
+        src_rows: CuDevicePtr,
+        dst_toks: CuDevicePtr,
+        streams: CuDevicePtr,
+        count: u32,
+        hidden_size: u32,
     ) -> Result<(), CudaError> {
         if count == 0 {
             return Ok(());
         }
-        let mut args: [*mut c_void; 6] = [
-            &mut vision_rows as *mut CuDevicePtr as *mut c_void,
-            &mut src_rows as *mut CuDevicePtr as *mut c_void,
-            &mut dst_toks as *mut CuDevicePtr as *mut c_void,
-            &mut streams as *mut CuDevicePtr as *mut c_void,
-            &mut count as *mut u32 as *mut c_void,
-            &mut hidden_size as *mut u32 as *mut c_void,
-        ];
-        unsafe {
-            check_cu((self.rt.api.cu_launch_kernel)(
-                self.splice_streams_f32,
-                hidden_size.div_ceil(256),
-                count,
-                1,
-                256,
-                1,
-                1,
-                0,
-                stream,
-                args.as_mut_ptr(),
-                std::ptr::null_mut(),
-            ))
-        }
+        self.splice_streams_f32.launch(
+            stream,
+            (hidden_size.div_ceil(256), count, 1),
+            (256, 1, 1),
+            0,
+            &[
+                KernelArg::Ptr(vision_rows),
+                KernelArg::Ptr(src_rows),
+                KernelArg::Ptr(dst_toks),
+                KernelArg::Ptr(streams),
+                KernelArg::U32(count),
+                KernelArg::U32(hidden_size),
+            ],
+        )
     }
 }
 
-impl Drop for VisionKernelLib<'_> {
-    fn drop(&mut self) {
-        if !self.module.is_null() {
-            unsafe {
-                let _ = (self.rt.api.cu_module_unload)(self.module);
-            }
-        }
-    }
+pub fn borrow_vision_transient_workspace(
+    broker: &VramBroker,
+    required_bytes: usize,
+) -> Result<TransientVramLease, ModelError> {
+    let slab_bytes = broker.slab_bytes().max(1);
+    let n_slabs = required_bytes.max(1).div_ceil(slab_bytes).max(1);
+    Ok(broker.borrow_transient(n_slabs)?)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1956,38 +1793,43 @@ struct VisionWorkspaceLayout {
     total_bytes: usize,
 }
 
-pub struct VisionEncoder<'a> {
-    rt: &'a CudaRuntime,
-    weights: PinnedVisionWeights<'a>,
-    kernels: VisionKernelLib<'a>,
-    ready_evs: [CuEvent; 2],
-    freed_evs: [CuEvent; 2],
-    done_ev: CuEvent,
+pub struct VisionEncoder {
+    rt: Arc<CudaRuntime>,
+    weights: PinnedVisionWeights,
+    kernels: VisionKernelLib,
+    ready_evs: [OwnedCuEvent; 2],
+    freed_evs: [OwnedCuEvent; 2],
+    done_ev: OwnedCuEvent,
 }
 
-unsafe impl Send for VisionEncoder<'_> {}
-unsafe impl Sync for VisionEncoder<'_> {}
-
-impl<'a> VisionEncoder<'a> {
+impl VisionEncoder {
     pub fn load_from_basalt(
-        rt: &'a CudaRuntime,
+        rt: impl CudaRuntimeRef,
         basalt: &BasaltFile,
         cfg: VisionEncoderConfig,
         nvrtc_cache_dir: Option<&Path>,
     ) -> Result<Self, ModelError> {
-        let weights = PinnedVisionWeights::load_from_basalt(rt, basalt, cfg)?;
+        let rt = rt.into_runtime_arc();
+        let weights = PinnedVisionWeights::load_from_basalt(&rt, basalt, cfg)?;
         Self::from_weights(rt, weights, nvrtc_cache_dir)
     }
 
     pub fn from_weights(
-        rt: &'a CudaRuntime,
-        weights: PinnedVisionWeights<'a>,
+        rt: impl CudaRuntimeRef,
+        weights: PinnedVisionWeights,
         nvrtc_cache_dir: Option<&Path>,
     ) -> Result<Self, ModelError> {
-        let kernels = VisionKernelLib::load(rt, nvrtc_cache_dir)?;
-        let ready_evs = [rt.create_blocking_event()?, rt.create_blocking_event()?];
-        let freed_evs = [rt.create_blocking_event()?, rt.create_blocking_event()?];
-        let done_ev = rt.create_blocking_event()?;
+        let rt = rt.into_runtime_arc();
+        let kernels = VisionKernelLib::load(&rt, nvrtc_cache_dir)?;
+        let ready_evs = [
+            OwnedCuEvent::new_blocking(&rt)?,
+            OwnedCuEvent::new_blocking(&rt)?,
+        ];
+        let freed_evs = [
+            OwnedCuEvent::new_blocking(&rt)?,
+            OwnedCuEvent::new_blocking(&rt)?,
+        ];
+        let done_ev = OwnedCuEvent::new_blocking(&rt)?;
         Ok(Self {
             rt,
             weights,
@@ -1998,11 +1840,15 @@ impl<'a> VisionEncoder<'a> {
         })
     }
 
+    pub fn runtime(&self) -> &Arc<CudaRuntime> {
+        &self.rt
+    }
+
     pub fn config(&self) -> &VisionEncoderConfig {
         self.weights.config()
     }
 
-    pub fn kernels(&self) -> &VisionKernelLib<'a> {
+    pub fn kernels(&self) -> &VisionKernelLib {
         &self.kernels
     }
 
@@ -2015,7 +1861,11 @@ impl<'a> VisionEncoder<'a> {
     }
 
     pub fn done_event(&self) -> CuEvent {
-        self.done_ev
+        self.done_ev.raw()
+    }
+
+    pub fn done_cu_event(&self) -> &OwnedCuEvent {
+        &self.done_ev
     }
 
     fn carve_workspace(&self, base: CuDevicePtr, n: usize) -> VisionWorkspaceLayout {
@@ -2078,10 +1928,60 @@ impl<'a> VisionEncoder<'a> {
         )
     }
 
+    pub fn encode_planar_with_broker(
+        &self,
+        broker: &VramBroker,
+        gemm: &NvrtcGemmBackend,
+        planar: &[f32],
+        plan: ImagePlan,
+    ) -> Result<Vec<f32>, ModelError> {
+        let ws_bytes = align_up(
+            self.workspace_bytes_for_patches(plan.patch_count()),
+            TENSOR_ALIGN,
+        );
+        let out_bytes = self.output_bytes_for_plan(plan);
+        let total_need = ws_bytes + out_bytes;
+        let lease = borrow_vision_transient_workspace(broker, total_need)?;
+        let work_base = lease.dev_ptr();
+        let out_dev_ptr = work_base + ws_bytes as u64;
+        self.encode_planar_into_borrowed_arena(
+            gemm,
+            work_base,
+            ws_bytes,
+            planar,
+            plan,
+            out_dev_ptr,
+        )?;
+        let elem_count = plan.merged_count() * self.weights.cfg.text_hidden_size;
+        let mut out = vec![0.0f32; elem_count];
+        self.rt.copy_dtoh_sync(&mut out, out_dev_ptr)?;
+        Ok(out)
+    }
+
+    pub fn encode_image_with_broker(
+        &self,
+        broker: &VramBroker,
+        gemm: &NvrtcGemmBackend,
+        image_bytes: &[u8],
+    ) -> Result<Arc<EncodedMedia>, ModelError> {
+        let content_hash = VisionEmbeddingCache::hash_bytes(image_bytes);
+        let decoded = decode_image_bytes(image_bytes)?;
+        let plan = self.config().plan_for(decoded.width, decoded.height)?;
+        let planar = preprocess_mistral5(&decoded, plan);
+        let embeddings_f32 = self.encode_planar_with_broker(broker, gemm, &planar, plan)?;
+        Ok(Arc::new(EncodedMedia {
+            embeddings_f32,
+            token_count: plan.merged_count(),
+            hidden_size: self.config().text_hidden_size,
+            mrope_positions: None,
+            content_hash,
+        }))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn encode_planar_into_borrowed_arena(
         &self,
-        gemm: &NvrtcGemmBackend<'_>,
+        gemm: &NvrtcGemmBackend,
         work_base: CuDevicePtr,
         work_bytes: usize,
         planar: &[f32],
@@ -2127,20 +2027,15 @@ impl<'a> VisionEncoder<'a> {
         let patch_chunk = n.min(2048);
         let pl_out_dev = patch_rows_dev + align_up(patch_chunk * pp * 4, TENSOR_ALIGN) as u64;
 
-        let mut planar_pinned = HostMmapBuffer::alloc(planar_bytes.max(DIRECT_IO_ALIGN), 0)?;
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                planar.as_ptr() as *const u8,
-                planar_pinned.as_mut_ptr(),
-                planar_bytes,
-            );
-        }
-        let planar_pinned = PinnedHostMmap::register_existing(self.rt, planar_pinned)?;
+        let mut planar_pinned =
+            PinnedHostMmap::alloc_and_register(&self.rt, planar_bytes.max(DIRECT_IO_ALIGN), 0)?;
+        planar_pinned.as_f32_mut()[..planar.len()].copy_from_slice(planar);
 
         let run_res: Result<CuEvent, ModelError> = (|| {
-            self.rt.copy_htod_async_raw(
+            self.rt.copy_htod_pinned_async(
                 ws.globals,
-                self.weights.globals_buf.as_ptr() as *const c_void,
+                &self.weights.globals_buf,
+                0,
                 gs.total_bytes,
                 s,
             )?;
@@ -2148,15 +2043,16 @@ impl<'a> VisionEncoder<'a> {
             let fetch_layer = |l: usize| -> Result<(), ModelError> {
                 let b = l & 1;
                 if l >= 2 {
-                    self.rt.stream_wait_event(cs, self.freed_evs[b])?;
+                    self.freed_evs[b].stream_wait(cs)?;
                 }
-                self.rt.copy_htod_async_raw(
+                self.rt.copy_htod_pinned_async(
                     ws.layer[b],
-                    self.weights.layer_bufs[l].as_ptr() as *const c_void,
+                    &self.weights.layer_bufs[l],
+                    0,
                     ls.total_bytes,
                     cs,
                 )?;
-                self.rt.record_event(self.ready_evs[b], cs)?;
+                self.ready_evs[b].record(cs)?;
                 Ok(())
             };
 
@@ -2167,12 +2063,8 @@ impl<'a> VisionEncoder<'a> {
                 fetch_layer(1)?;
             }
 
-            self.rt.copy_htod_async_raw(
-                planar_dev,
-                planar_pinned.as_ptr() as *const c_void,
-                planar_bytes,
-                s,
-            )?;
+            self.rt
+                .copy_htod_pinned_async(planar_dev, &planar_pinned, 0, planar_bytes, s)?;
             let mut r0 = 0usize;
             while r0 < n {
                 let rc = (n - r0).min(patch_chunk);
@@ -2226,7 +2118,7 @@ impl<'a> VisionEncoder<'a> {
 
             for l in 0..cfg.layers {
                 let b = l & 1;
-                self.rt.stream_wait_event(s, self.ready_evs[b])?;
+                self.ready_evs[b].stream_wait(s)?;
                 let l_base = ws.layer[b];
 
                 self.kernels.launch_rms_norm_bf16(
@@ -2384,7 +2276,7 @@ impl<'a> VisionEncoder<'a> {
                     fr0 += rc;
                 }
 
-                self.rt.record_event(self.freed_evs[b], s)?;
+                self.freed_evs[b].record(s)?;
                 if l + 2 < cfg.layers {
                     fetch_layer(l + 2)?;
                 }
@@ -2475,9 +2367,9 @@ impl<'a> VisionEncoder<'a> {
                 },
             )?;
 
-            self.rt.record_event(self.done_ev, s)?;
-            self.rt.synchronize_event(self.done_ev)?;
-            Ok(self.done_ev)
+            self.done_ev.record(s)?;
+            self.done_ev.synchronize()?;
+            Ok(self.done_ev.raw())
         })();
 
         if run_res.is_err() {
@@ -2486,18 +2378,6 @@ impl<'a> VisionEncoder<'a> {
         }
         drop(planar_pinned);
         run_res
-    }
-}
-
-impl Drop for VisionEncoder<'_> {
-    fn drop(&mut self) {
-        for ev in self.ready_evs {
-            let _ = self.rt.destroy_event(ev);
-        }
-        for ev in self.freed_evs {
-            let _ = self.rt.destroy_event(ev);
-        }
-        let _ = self.rt.destroy_event(self.done_ev);
     }
 }
 
@@ -2512,6 +2392,133 @@ pub struct CachedVisionEmbedding {
 impl CachedVisionEmbedding {
     pub fn byte_len(&self) -> usize {
         self.rows_f32.len() * 4
+    }
+
+    pub fn to_encoded_media(&self) -> EncodedMedia {
+        let token_count = self
+            .rows_f32
+            .len()
+            .checked_div(self.hidden_size)
+            .unwrap_or(0);
+        EncodedMedia {
+            embeddings_f32: self.rows_f32.clone(),
+            token_count,
+            hidden_size: self.hidden_size,
+            mrope_positions: None,
+            content_hash: self.hash,
+        }
+    }
+}
+
+pub struct VisionEmbeddingCache {
+    max_entries: usize,
+    max_bytes: usize,
+    cur_bytes: usize,
+    entries: VecDeque<Arc<EncodedMedia>>,
+    hits: u64,
+    misses: u64,
+}
+
+impl Default for VisionEmbeddingCache {
+    fn default() -> Self {
+        Self::new(16, 128 << 20)
+    }
+}
+
+impl VisionEmbeddingCache {
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(1 << 20),
+            cur_bytes: 0,
+            entries: VecDeque::new(),
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    pub fn hash_bytes(raw: &[u8]) -> [u8; 32] {
+        *blake3::hash(raw).as_bytes()
+    }
+
+    pub fn hash_media_input(input: &MediaInput) -> [u8; 32] {
+        match input {
+            MediaInput::Image { bytes, .. } => Self::hash_bytes(bytes),
+            MediaInput::VideoFrames { frames, fps } => {
+                let mut h = blake3::Hasher::new();
+                h.update(b"caldera.video_frames.v1");
+                h.update(&fps.to_bits().to_le_bytes());
+                h.update(&(frames.len() as u64).to_le_bytes());
+                for frame in frames {
+                    h.update(&(frame.len() as u64).to_le_bytes());
+                    h.update(frame);
+                }
+                *h.finalize().as_bytes()
+            }
+        }
+    }
+
+    pub fn get(&mut self, hash: &[u8; 32]) -> Option<Arc<EncodedMedia>> {
+        if let Some(pos) = self.entries.iter().position(|e| &e.content_hash == hash) {
+            let item = self.entries.remove(pos).expect("checked above");
+            self.entries.push_back(Arc::clone(&item));
+            self.hits += 1;
+            Some(item)
+        } else {
+            self.misses += 1;
+            None
+        }
+    }
+
+    pub fn insert(&mut self, entry: Arc<EncodedMedia>) {
+        let bytes = entry.byte_len();
+        if bytes > self.max_bytes {
+            return;
+        }
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.content_hash == entry.content_hash)
+            && let Some(old) = self.entries.remove(pos)
+        {
+            self.cur_bytes = self.cur_bytes.saturating_sub(old.byte_len());
+        }
+        while self.entries.len() >= self.max_entries
+            || self.cur_bytes.saturating_add(bytes) > self.max_bytes
+        {
+            if let Some(old) = self.entries.pop_front() {
+                self.cur_bytes = self.cur_bytes.saturating_sub(old.byte_len());
+            } else {
+                break;
+            }
+        }
+        self.cur_bytes = self.cur_bytes.saturating_add(bytes);
+        self.entries.push_back(entry);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.cur_bytes = 0;
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.cur_bytes
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    pub fn misses(&self) -> u64 {
+        self.misses
     }
 }
 
@@ -2548,7 +2555,7 @@ impl VisionMediaCache {
 
     pub fn get(&mut self, hash: &[u8; 32]) -> Option<Arc<CachedVisionEmbedding>> {
         if let Some(pos) = self.entries.iter().position(|e| &e.hash == hash) {
-            let item = self.entries.remove(pos).unwrap();
+            let item = self.entries.remove(pos).expect("checked above");
             self.entries.push_back(Arc::clone(&item));
             self.hits += 1;
             Some(item)

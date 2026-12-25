@@ -1,4 +1,4 @@
-use crate::{DirectFile, IoError};
+use crate::{DirectFile, HostMmapBuffer, IoError};
 use caldera_hal::pin_current_thread;
 use std::collections::VecDeque;
 use std::path::Path;
@@ -1022,6 +1022,92 @@ impl DirectUringReader {
             dst,
         )?;
         if got != BASALT_EXPERT_BLOB_BYTES {
+            return Err(IoError::UnexpectedEof);
+        }
+        Ok(got)
+    }
+
+    pub fn read_basalt_expert_into_buf(
+        &mut self,
+        df: &DirectFile,
+        section_off: u64,
+        layer: usize,
+        expert: usize,
+        dst: &mut [u8],
+    ) -> Result<usize, IoError> {
+        self.read_basalt_expert_extent(df, section_off, layer, expert, dst)
+    }
+
+    pub fn read_into_mmap(
+        &mut self,
+        df: &DirectFile,
+        file_offset: u64,
+        dst: &mut HostMmapBuffer,
+        dst_offset: usize,
+        len: usize,
+    ) -> Result<usize, IoError> {
+        let dst_end = dst_offset
+            .checked_add(len)
+            .ok_or_else(|| IoError::InvalidArg("dst_offset + len overflow".into()))?;
+        if dst_end > dst.len() {
+            return Err(IoError::BufferTooSmall {
+                required: dst_end,
+                available: dst.len(),
+            });
+        }
+        if len == 0 {
+            return Ok(0);
+        }
+
+        let dst_addr = (dst.as_ptr() as usize).saturating_add(dst_offset);
+        if file_offset.is_multiple_of(DIRECT_IO_ALIGN as u64)
+            && dst_addr.is_multiple_of(DIRECT_IO_ALIGN)
+        {
+            let aligned_body = (len / DIRECT_IO_ALIGN) * DIRECT_IO_ALIGN;
+            if aligned_body > 0 {
+                let ptr = unsafe { dst.as_mut_ptr().add(dst_offset) };
+                let got = unsafe {
+                    self.read_fd_direct_into_raw(df, file_offset, ptr, aligned_body, aligned_body)
+                }?;
+                if got != aligned_body {
+                    return Err(IoError::UnexpectedEof);
+                }
+            }
+            let tail = len - aligned_body;
+            if tail > 0 {
+                let tail_off = dst_offset + aligned_body;
+                let dst_slice = dst
+                    .as_mut_slice_range(tail_off, tail)
+                    .ok_or_else(|| IoError::InvalidArg("mmap tail slice out of bounds".into()))?;
+                let got_tail = self.read_fd_spans_into_buffer(
+                    df,
+                    &[ReadSpan {
+                        file_offset: file_offset + aligned_body as u64,
+                        len: tail,
+                        dst_offset: 0,
+                    }],
+                    dst_slice,
+                )?;
+                if got_tail != tail {
+                    return Err(IoError::UnexpectedEof);
+                }
+            }
+            return Ok(len);
+        }
+
+        let dst_slice = dst
+            .as_mut_slice_range(dst_offset, len)
+            .ok_or_else(|| IoError::InvalidArg("mmap slice out of bounds".into()))?;
+        let got = self.read_fd_spans_into_buffer(
+            df,
+            &[ReadSpan {
+                file_offset,
+                len,
+                dst_offset: 0,
+            }],
+            dst_slice,
+        )?;
+        if got != len {
             return Err(IoError::UnexpectedEof);
         }
         Ok(got)
