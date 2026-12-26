@@ -366,6 +366,9 @@ pub trait VramShrinkable {
     fn regrow_vram_bytes(&mut self, target_bytes: usize) -> Result<usize, ModelError>;
     fn vram_min_resident_bytes(&self) -> usize;
     fn vram_elastic_bytes(&self) -> usize;
+    fn has_unmapped_elastic_vram(&self) -> bool {
+        false
+    }
 }
 
 pub trait WarmRamStandby {

@@ -23,7 +23,7 @@ use crate::backend::{
 use crate::common::adapters::{AdapterIdentityHash, RuntimeAdapterSlots};
 use crate::common::arena_host::{BasaltUringDiskFallback, HostTokenEmbd, VramQuotaReclaimable};
 use crate::common::moe::{
-    DownColmajorGeom, InFlightPromotionBatch, SharedBellRegistration,
+    DownColmajorGeom, HostBrokerRegistration, InFlightPromotionBatch, SharedBellRegistration,
     permute_expert_blob_down_colmajor, permute_expert_chunk_down_colmajor,
 };
 use crate::common::spec::{DraftVocabState, PendingVerifyRouting};
@@ -43,7 +43,7 @@ use caldera_cuda::{
     SegmentedCudaGraph, SideStreamForkJoin, TwoSidedSuperblockArena, VramBroker, WarmRamBundle,
 };
 use caldera_formats::{Abl4File, DenseLoraFile, ExpertsLayout};
-use caldera_hal::{BrokerClientId, DType, EvictionTier, HostEvictionCallback, HostMemoryBroker};
+use caldera_hal::{DType, HostMemoryBroker};
 use caldera_io::SharedUringDiskFallback;
 use caldera_kv::{
     ExpertCacheBank, ExpertCacheTelemetry, GdpCheckpointPool, KvPageHandle, KvPageLayout,
@@ -260,6 +260,57 @@ impl HostExpertDiskFallback for SharedBasaltDiskFallback {
         }
         Ok(blob_bytes)
     }
+
+    fn read_experts_batch(
+        &self,
+        layer: usize,
+        reqs: &mut [(usize, &mut [u8])],
+    ) -> Result<usize, CudaError> {
+        if reqs.is_empty() {
+            return Ok(0);
+        }
+        let entry = self
+            .layout
+            .entry(layer)
+            .ok_or_else(|| CudaError::InvalidArg(format!("invalid expert layer {layer}")))?;
+        let blob_bytes = entry.blob_bytes as usize;
+        let expected = reqs
+            .len()
+            .checked_mul(blob_bytes)
+            .ok_or_else(|| CudaError::InvalidArg("expert batch byte count overflow".into()))?;
+        {
+            let mut spans: Vec<(u64, &mut [u8])> = Vec::with_capacity(reqs.len());
+            for (expert_id, dst) in reqs.iter_mut() {
+                if *expert_id >= self.layout.n_expert {
+                    return Err(CudaError::InvalidArg(format!(
+                        "invalid expert_id {expert_id}"
+                    )));
+                }
+                if dst.len() < blob_bytes {
+                    return Err(CudaError::InvalidArg(
+                        "dst buffer smaller than expert blob".into(),
+                    ));
+                }
+                let off =
+                    self.exp_sec_offset + entry.offset + (*expert_id as u64) * entry.blob_bytes;
+                spans.push((off, &mut dst[..blob_bytes]));
+            }
+            let got = self
+                .shared
+                .read_spans_into_slices(&self.exp_part_path, &mut spans)?;
+            if got < expected {
+                return Err(CudaError::InvalidArg(format!(
+                    "short shared expert batch read: got {got} < {expected}"
+                )));
+            }
+        }
+        if let Some(geom) = self.down_colmajor_geom {
+            for (_, dst) in reqs.iter_mut() {
+                permute_expert_blob_down_colmajor(&mut dst[..blob_bytes], geom);
+            }
+        }
+        Ok(expected)
+    }
 }
 
 #[derive(Clone)]
@@ -296,43 +347,15 @@ impl HostExpertDiskFallback for Mistral5DiskFallback {
             Self::Shared(s) => s.read_expert(layer, expert_id, dst),
         }
     }
-}
 
-pub(super) struct StandbyShadowEvictor {
-    pub(super) bundle: Arc<WarmRamBundle>,
-    pub(super) is_demoted: Arc<AtomicBool>,
-}
-
-impl HostEvictionCallback for StandbyShadowEvictor {
-    fn current_bytes(&self) -> usize {
-        self.bundle.shadow_bytes()
-    }
-
-    fn evict_bytes(&self, target_bytes: usize) -> usize {
-        if target_bytes == 0 {
-            return 0;
-        }
-        let _ = self.is_demoted.load(Ordering::Acquire);
-        self.bundle.clear_shadow()
-    }
-}
-
-pub(super) struct HostBrokerRegistration {
-    pub(super) broker: Arc<HostMemoryBroker>,
-    pub(super) client_ids: Vec<BrokerClientId>,
-    pub(super) accounted_pinned: usize,
-}
-
-impl Drop for HostBrokerRegistration {
-    fn drop(&mut self) {
-        for id in self.client_ids.drain(..) {
-            self.broker.unregister_client(id);
-        }
-        if self.accounted_pinned > 0
-            && let Ok(pos) = isize::try_from(self.accounted_pinned)
-        {
-            self.broker
-                .record_accounted_bytes(EvictionTier::AccountedPinned, -pos);
+    fn read_experts_batch(
+        &self,
+        layer: usize,
+        reqs: &mut [(usize, &mut [u8])],
+    ) -> Result<usize, CudaError> {
+        match self {
+            Self::Private(p) => p.read_experts_batch(layer, reqs),
+            Self::Shared(s) => s.read_experts_batch(layer, reqs),
         }
     }
 }
@@ -1126,6 +1149,10 @@ impl Mistral5Model {
 
     pub fn host_vmm_mapped_bytes(&self) -> usize {
         self.expert_store.mapped_bytes()
+    }
+
+    pub fn host_vmm_total_bytes(&self) -> usize {
+        self.expert_store.reserved_bytes()
     }
 
     pub fn host_vmm_mapped_chunks(&self) -> usize {
@@ -2159,6 +2186,46 @@ impl VramShrinkable for Mistral5Model {
         }
         elastic_slabs * slab_bytes
     }
+
+    fn has_unmapped_elastic_vram(&self) -> bool {
+        let snap = self.vram_broker.snapshot();
+        let broker_avail_slabs = self
+            .vram_broker
+            .max_slabs()
+            .saturating_sub(snap.total_leased_slabs() + snap.transient_slabs);
+        mistral5_has_unmapped_elastic(
+            self.is_demoted.load(Ordering::Acquire),
+            self.all_on_card,
+            self.expert_cache.total_slots(),
+            self._n_expert_layers.saturating_mul(self.expert_count),
+            self.vram_vmm.mapped_slabs(),
+            self.vram_vmm.slab_count(),
+            self.vram_vmm.mapped_bytes(),
+            self.vram_vmm.reserved_bytes(),
+            broker_avail_slabs,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mistral5_has_unmapped_elastic(
+    demoted: bool,
+    all_on_card: bool,
+    cached_expert_slots: usize,
+    total_model_experts: usize,
+    mapped_slabs: usize,
+    max_arena_slabs: usize,
+    mapped_bytes: usize,
+    reserved_arena_bytes: usize,
+    broker_avail_slabs: usize,
+) -> bool {
+    if demoted || all_on_card || cached_expert_slots >= total_model_experts {
+        return false;
+    }
+    if mapped_slabs >= max_arena_slabs || mapped_bytes >= reserved_arena_bytes {
+        return false;
+    }
+    broker_avail_slabs > 0
 }
 
 impl WarmRamStandby for Mistral5Model {
@@ -2218,4 +2285,91 @@ impl Drop for Mistral5Model {
 #[allow(dead_code)]
 fn _align_helper(v: usize) -> usize {
     align_up(v, TENSOR_ALIGN)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mistral5_has_unmapped_elastic;
+
+    #[test]
+    fn mistral5_elastic_vram_predicate_respects_demote_experts_and_arena_cap() {
+        let sb = 256usize << 20;
+        assert!(mistral5_has_unmapped_elastic(
+            false,
+            false,
+            1024,
+            14_848,
+            1,
+            2,
+            sb,
+            2 * sb,
+            1,
+        ));
+        assert!(!mistral5_has_unmapped_elastic(
+            true,
+            false,
+            1024,
+            14_848,
+            1,
+            2,
+            sb,
+            2 * sb,
+            1,
+        ));
+        assert!(!mistral5_has_unmapped_elastic(
+            false,
+            true,
+            1024,
+            14_848,
+            1,
+            2,
+            sb,
+            2 * sb,
+            1,
+        ));
+        assert!(!mistral5_has_unmapped_elastic(
+            false,
+            false,
+            14_848,
+            14_848,
+            1,
+            2,
+            sb,
+            2 * sb,
+            1,
+        ));
+        assert!(!mistral5_has_unmapped_elastic(
+            false,
+            false,
+            1024,
+            14_848,
+            2,
+            2,
+            2 * sb,
+            2 * sb,
+            1,
+        ));
+        assert!(!mistral5_has_unmapped_elastic(
+            false,
+            false,
+            1024,
+            14_848,
+            1,
+            2,
+            2 * sb,
+            2 * sb,
+            1,
+        ));
+        assert!(!mistral5_has_unmapped_elastic(
+            false,
+            false,
+            1024,
+            14_848,
+            1,
+            2,
+            sb,
+            2 * sb,
+            0,
+        ));
+    }
 }

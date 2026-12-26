@@ -5,13 +5,207 @@ use caldera_cpu::{
     SharedBellClient, SharedMoeBell, mxfp4_permute_down_colmajor, mxfp4_sparse_down_fits,
 };
 use caldera_cuda::{
-    ChunkPinLease, CuDevicePtr, CuStream, CudaError, CudaRuntime, HostExpertDiskFallback,
-    HostVmmExpertStore, MappedBellBuffer, OwnedCuEvent, PinnedHostMmap, SideStreamForkJoin,
+    ArenaOwnerId, ChunkPinLease, CuDevicePtr, CuStream, CudaError, CudaRuntime,
+    HostExpertDiskFallback, HostVmmExpertStore, MappedBellBuffer, OwnedCuEvent, PinnedHostMmap,
+    SideStreamForkJoin, VramBroker, WarmRamBundle,
 };
-use caldera_hal::HardwareCaps;
+use caldera_hal::{
+    BrokerClientId, EvictionTier, HardwareCaps, HostEvictionCallback, HostMemoryBroker,
+};
 use caldera_kv::{AsyncPromotionOp, ExpertCacheBank, SeededSlot};
 use std::ffi::c_void;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub struct HostExpertStoreEvictor {
+    store: Arc<HostVmmExpertStore>,
+    disk_fallback: Arc<dyn HostExpertDiskFallback>,
+    desired_bytes: usize,
+    is_demoted: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
+    down_colmajor_geom: Option<DownColmajorGeom>,
+}
+
+impl HostExpertStoreEvictor {
+    pub fn new(
+        store: Arc<HostVmmExpertStore>,
+        disk_fallback: Arc<dyn HostExpertDiskFallback>,
+        desired_bytes: usize,
+        is_demoted: Arc<AtomicBool>,
+        alive: Arc<AtomicBool>,
+        down_colmajor_geom: Option<DownColmajorGeom>,
+    ) -> Self {
+        Self {
+            store,
+            disk_fallback,
+            desired_bytes,
+            is_demoted,
+            alive,
+            down_colmajor_geom,
+        }
+    }
+}
+
+impl HostEvictionCallback for HostExpertStoreEvictor {
+    fn current_bytes(&self) -> usize {
+        self.store.mapped_bytes()
+    }
+
+    fn desired_bytes(&self) -> usize {
+        if !self.alive.load(Ordering::Acquire) || self.is_demoted.load(Ordering::Acquire) {
+            return self.store.mapped_bytes();
+        }
+        self.desired_bytes
+    }
+
+    fn evict_bytes(&self, target_bytes: usize) -> usize {
+        if target_bytes == 0 {
+            return 0;
+        }
+        self.store.shrink_unpinned(target_bytes).unwrap_or(0)
+    }
+
+    fn regrow_bytes(&self, target_bytes: usize) -> usize {
+        if target_bytes == 0
+            || !self.alive.load(Ordering::Acquire)
+            || self.is_demoted.load(Ordering::Acquire)
+        {
+            return 0;
+        }
+        let before = self.store.mapped_bytes();
+        let capped = target_bytes.min(self.desired_bytes.saturating_sub(before));
+        if capped == 0 {
+            return 0;
+        }
+        let experts_per_chunk = self.store.experts_per_chunk();
+        let chunks_per_layer = self.store.chunks_per_layer();
+        let experts_per_layer = self.store.experts_per_layer();
+        let blob_bytes = self.store.expert_blob_bytes();
+        let fb = &self.disk_fallback;
+        let alive = &self.alive;
+        let is_demoted = &self.is_demoted;
+        let down_colmajor_geom = self.down_colmajor_geom;
+        match self.store.regrow_chunks(capped, |chunk_idx, slice| {
+            if !alive.load(Ordering::Acquire) || is_demoted.load(Ordering::Acquire) {
+                return Err(CudaError::InvalidArg("host expert regrow cancelled".into()));
+            }
+            let layer = chunk_idx / chunks_per_layer;
+            let in_layer = chunk_idx % chunks_per_layer;
+            let e_start = in_layer * experts_per_chunk;
+            let e_end = (e_start + experts_per_chunk).min(experts_per_layer);
+            let count = e_end.saturating_sub(e_start);
+            if count == 0 {
+                return Ok(());
+            }
+            let payload_bytes = count * blob_bytes;
+            let mut reqs: Vec<(usize, &mut [u8])> = slice[..payload_bytes]
+                .chunks_exact_mut(blob_bytes)
+                .enumerate()
+                .map(|(local_i, dst)| (e_start + local_i, dst))
+                .collect();
+            let _ = fb.read_experts_batch(layer, &mut reqs)?;
+            if let Some(geom) = down_colmajor_geom {
+                permute_expert_chunk_down_colmajor(
+                    &mut slice[..payload_bytes],
+                    blob_bytes,
+                    count,
+                    geom,
+                );
+            }
+            Ok(())
+        }) {
+            Ok(added) => added,
+            Err(_) => self.store.mapped_bytes().saturating_sub(before),
+        }
+    }
+}
+
+pub struct WarmShadowEvictor {
+    bundle: Arc<WarmRamBundle>,
+}
+
+impl WarmShadowEvictor {
+    pub fn new(bundle: Arc<WarmRamBundle>) -> Self {
+        Self { bundle }
+    }
+}
+
+impl HostEvictionCallback for WarmShadowEvictor {
+    fn current_bytes(&self) -> usize {
+        self.bundle.shadow_bytes()
+    }
+
+    fn evict_bytes(&self, target_bytes: usize) -> usize {
+        if target_bytes == 0 {
+            return 0;
+        }
+        self.bundle.clear_shadow()
+    }
+}
+
+pub struct HostBrokerRegistration {
+    broker: Arc<HostMemoryBroker>,
+    client_ids: Vec<BrokerClientId>,
+    accounted_pinned: usize,
+    alive: Arc<AtomicBool>,
+}
+
+impl HostBrokerRegistration {
+    pub fn new(
+        broker: Arc<HostMemoryBroker>,
+        client_ids: Vec<BrokerClientId>,
+        accounted_pinned: usize,
+        alive: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            broker,
+            client_ids,
+            accounted_pinned,
+            alive,
+        }
+    }
+}
+
+impl Drop for HostBrokerRegistration {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        for id in self.client_ids.drain(..) {
+            self.broker.unregister_client(id);
+        }
+        if self.accounted_pinned > 0
+            && let Ok(pos) = isize::try_from(self.accounted_pinned)
+        {
+            self.broker
+                .record_accounted_bytes(EvictionTier::AccountedPinned, -pos);
+        }
+    }
+}
+
+pub struct VramOwnerGuard {
+    broker: Option<Arc<VramBroker>>,
+    owner_id: ArenaOwnerId,
+}
+
+impl VramOwnerGuard {
+    pub fn new(broker: Arc<VramBroker>, owner_id: ArenaOwnerId) -> Self {
+        Self {
+            broker: Some(broker),
+            owner_id,
+        }
+    }
+
+    pub fn disarm(&mut self) {
+        self.broker = None;
+    }
+}
+
+impl Drop for VramOwnerGuard {
+    fn drop(&mut self) {
+        if let Some(ref broker) = self.broker {
+            broker.unregister_owner(self.owner_id);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DownColmajorGeom {
@@ -216,11 +410,18 @@ pub fn register_store_on_shared_bell_with_kind(
     .with_down_colmajor(down_colmajor)
     .with_expert_kind(expert_kind);
     let primary: Arc<dyn ExpertHostSource> = expert_store;
-    let source = Arc::new(FallbackExpertHostSource::new(
+    let fb_single = Arc::clone(&disk_fallback);
+    let fb_batch = disk_fallback;
+    let source = Arc::new(FallbackExpertHostSource::with_batch(
         primary,
         move |layer, expert_id, dst| {
-            disk_fallback
+            fb_single
                 .read_expert(layer, expert_id, dst)
+                .map_err(|e| CpuError::InvalidDimensions(e.to_string()))
+        },
+        move |layer, reqs| {
+            fb_batch
+                .read_experts_batch(layer, reqs)
                 .map_err(|e| CpuError::InvalidDimensions(e.to_string()))
         },
     ));

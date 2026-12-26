@@ -5,6 +5,7 @@ pub mod graph;
 pub mod io;
 pub mod kv;
 pub mod moe;
+pub mod prefix_park;
 pub mod readback;
 pub mod spec;
 pub mod vision;

@@ -1,5 +1,7 @@
 pub mod bell;
+pub mod gemm;
 mod kernels;
+pub mod pool;
 pub mod shared_bell;
 mod wait;
 
@@ -17,6 +19,14 @@ pub use bell::{
     BellExpertKind, BellExpertTask, BellStats, BellTimingStats, CallbackExpertSource,
     ExpertWeightSource, ExpertWeights, MAX_BELL_TASKS, MappedBellRegion, MoeBell, OwnedBellRegion,
     PinnedChunkPtr,
+};
+pub use gemm::{
+    CpuGemmScratch, CpuWeightFormat, VarlenQuerySpec, cpu_add_inplace_f32,
+    cpu_add_rmsnorm_batch_f32, cpu_gemm_batch_f32, cpu_gemm_batch_f32_with_scratch,
+    cpu_gqa_attention_queries_f32, cpu_qknorm_rope_heads_f32, cpu_qknorm_rope_qkv_f32,
+    cpu_rmsnorm_batch_f32, cpu_swiglu_gate_up_f32, cpu_swiglu_separate_f32, f32_axpy_simd,
+    f32_bytes_dot, f32_bytes_dot_scalar, f32_dot_simd, iq4_nl_dot, iq4_nl_dot_scalar,
+    precompute_rope_cos_sin_f32, rmsnorm_row_f32_simd,
 };
 pub use kernels::{
     CpuExpertFormat, MISTRAL5_EXPERT_BLOB_BYTES, MISTRAL5_EXPERT_DOWN_BYTES,
@@ -38,6 +48,7 @@ pub use kernels::{
     q8_0_dot_avx512, q8_0_dot_avxvnni, q8_0_dot_scalar, relu2_clamped, silu_f32,
     swiglu_moe_expert_f32, swiglu_moe_expert_f32_scalar,
 };
+pub use pool::CpuComputePool;
 pub use shared_bell::{
     BellSourceId, BellSourceLayout, ExpertHostSource, FallbackExpertHostSource,
     SharedBellActiveWindowGuard, SharedBellClient, SharedMoeBell,

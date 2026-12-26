@@ -9,7 +9,7 @@ use caldera_core::{
 use caldera_cuda::{VRAM_BROKER_SLAB_BYTES, VramBrokerConfig};
 use caldera_formats::{BasaltFile, GgufFile};
 use caldera_hal::{
-    DType, HostMemoryBrokerConfig, HostMemoryBrokerSnapshot, log_info, log_warn, read_mem_snapshot,
+    DType, EvictionTier, HostMemoryBrokerConfig, MemSnapshot, log_info, log_warn, read_mem_snapshot,
 };
 use caldera_models::HybridMoeGgufModel;
 use caldera_server::{
@@ -30,6 +30,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const IDLE_SWEEPER_POLL: Duration = Duration::from_millis(250);
 const DEFAULT_VRAM_HEADROOM_MIB: usize = 1331;
 const MIN_HOST_FREE_FOR_WARM_RAM_BYTES: u64 = 2 << 30;
+const WARM_RAM_EVICT_HEADROOM_BYTES: u64 = 16 << 30;
+const HEAVY_MODEL_RAM_THRESHOLD_BYTES: u64 = 16 << 30;
+const HEAVY_MODEL_VRAM_THRESHOLD_BYTES: u64 = 16 << 30;
+const HEAVY_MODEL_SAFE_HEADROOM_BYTES: u64 = 32 << 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelSlotState {
@@ -115,6 +119,8 @@ pub struct RegistryModelConfig {
     #[serde(default)]
     pub allow_bg_batch_2: Option<bool>,
     #[serde(default)]
+    pub max_running: Option<usize>,
+    #[serde(default)]
     pub max_ram_gib: Option<u64>,
     #[serde(default)]
     pub vram_headroom_mib: Option<usize>,
@@ -150,6 +156,8 @@ pub struct ServeConfig {
     pub idle_demote_secs: Option<u64>,
     #[serde(default)]
     pub idle_unload_secs: Option<u64>,
+    #[serde(default)]
+    pub max_running: Option<usize>,
     #[serde(default)]
     pub ui_monitor: Option<bool>,
     #[serde(default)]
@@ -442,20 +450,105 @@ fn estimate_model_min_vram_bytes(entry: &ResolvedModelEntry) -> usize {
     256usize << 20
 }
 
-fn host_ram_is_tight_for_warm_ram(snap: &HostMemoryBrokerSnapshot, extra_bytes: usize) -> bool {
-    let extra = extra_bytes as u64;
-    if snap.mem_available_bytes > 0
-        && snap.mem_available_bytes < extra.saturating_add(MIN_HOST_FREE_FOR_WARM_RAM_BYTES)
+fn estimate_model_host_ram_bytes(entry: &ResolvedModelEntry, cpu_only: bool) -> u64 {
+    let path = &entry.policy.model_path;
+    let cap_override = |raw: u64| match entry.policy.max_ram_gib {
+        Some(g) => raw.min(g << 30),
+        None => raw,
+    };
+    if is_basalt_path(path)
+        && let Ok(bf) = BasaltFile::open(path)
     {
+        if bf.experts_layout.is_some() {
+            let mut host_bytes: u64 = 0;
+            for sec in bf.sections() {
+                let lc = sec.name.to_ascii_lowercase();
+                if lc.contains("expert")
+                    || lc.contains("embed")
+                    || lc.contains("tok")
+                    || lc.contains("vision")
+                {
+                    host_bytes = host_bytes.saturating_add(sec.bytes);
+                }
+            }
+            let overhead = if host_bytes > (4u64 << 30) {
+                2u64 << 30
+            } else {
+                256u64 << 20
+            };
+            return cap_override(host_bytes.saturating_add(overhead));
+        }
+        if cpu_only {
+            return cap_override(bf.header.file_bytes);
+        }
+        let mut host_bytes: u64 = 0;
+        for sec in bf.sections() {
+            let lc = sec.name.to_ascii_lowercase();
+            if lc.contains("embed") || lc.contains("tok") {
+                host_bytes = host_bytes.saturating_add(sec.bytes);
+            }
+        }
+        return cap_override(host_bytes);
+    }
+    if is_gguf_path(path)
+        && let Ok(gguf) = GgufFile::open(path)
+    {
+        if HybridMoeGgufModel::is_hybrid_moe_gguf(&gguf) {
+            let mut host_bytes = 0u64;
+            for (name, meta) in &gguf.tensor_meta {
+                if name.contains("_exps.") || name == "per_layer_token_embd.weight" {
+                    host_bytes = host_bytes.saturating_add(meta.byte_len);
+                }
+            }
+            return cap_override(host_bytes);
+        }
+        if cpu_only {
+            return cap_override(gguf.total_tensor_bytes());
+        }
+        return 0;
+    }
+    if cpu_only
+        && path.is_file()
+        && let Ok(meta) = std::fs::metadata(path)
+    {
+        return cap_override(meta.len());
+    }
+    0
+}
+
+fn host_ram_is_tight_for_warm_ram(mem: &MemSnapshot, extra_bytes: u64) -> bool {
+    let avail = mem.effective_available_bytes();
+    if avail > 0 && avail < extra_bytes.saturating_add(MIN_HOST_FREE_FOR_WARM_RAM_BYTES) {
         return true;
     }
-    if let (Some(max_b), Some(cur_b)) = (snap.cgroup_max_bytes, snap.cgroup_current_bytes)
+    if let (Some(max_b), Some(cur_b)) = (mem.cgroup_memory_max, mem.effective_cgroup_used_bytes())
         && max_b > 0
-        && cur_b.saturating_add(extra).saturating_mul(10) >= max_b.saturating_mul(9)
+        && cur_b.saturating_add(extra_bytes).saturating_mul(10) >= max_b.saturating_mul(9)
     {
         return true;
     }
     false
+}
+
+fn should_unload_peer_instead_of_warm_ram(
+    mem: &MemSnapshot,
+    peer_extra_bytes: u64,
+    incoming_host_ram_bytes: u64,
+) -> bool {
+    let extra_host_bytes = peer_extra_bytes.saturating_add(incoming_host_ram_bytes);
+    if host_ram_is_tight_for_warm_ram(mem, extra_host_bytes) {
+        return true;
+    }
+    let avail = mem.effective_available_bytes();
+    if avail == 0 {
+        return false;
+    }
+    let headroom = if incoming_host_ram_bytes >= HEAVY_MODEL_RAM_THRESHOLD_BYTES {
+        HEAVY_MODEL_SAFE_HEADROOM_BYTES
+    } else {
+        WARM_RAM_EVICT_HEADROOM_BYTES
+    };
+    avail < extra_host_bytes.saturating_add(headroom)
 }
 
 fn driver_free_vram_bytes(daemon: &DaemonRuntime) -> Option<usize> {
@@ -530,6 +623,14 @@ fn build_resolved_entries(cfg: &ServeConfig) -> Result<Vec<ResolvedModelEntry>, 
         }
         if let Some(bg) = m.allow_bg_batch_2 {
             policy.allow_bg_batch_2 = bg;
+        }
+        if let Some(mr) = m.max_running.or(cfg.max_running) {
+            if !(1..=8).contains(&mr) {
+                return Err(format!(
+                    "model '{id}': max_running must be in 1..=8, got {mr}"
+                ));
+            }
+            policy.max_running = mr;
         }
         policy.max_ram_gib = m.max_ram_gib;
         policy.backend = cfg.backend;
@@ -1035,17 +1136,107 @@ impl ModelRegistryService {
         best.map(|(_, slot, svc)| (slot, svc))
     }
 
-    fn evict_one_lru_idle_peer_locked(
+    fn pick_lru_idle_warm_ram_peer(
+        &self,
+        exclude_id: &str,
+    ) -> Option<(Arc<ModelSlot>, Option<Arc<EngineService>>)> {
+        let mut best: Option<(u64, Arc<ModelSlot>, Option<Arc<EngineService>>)> = None;
+        for (id, slot) in self.slots.iter() {
+            if id == exclude_id {
+                continue;
+            }
+            let inner = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.state != ModelSlotState::WarmRam {
+                continue;
+            }
+            if slot.active_count_locked(&inner) > 0 {
+                continue;
+            }
+            let ts = slot.effective_last_used_ms(&inner);
+            if best.as_ref().is_none_or(|(best_ts, _, _)| ts < *best_ts) {
+                best = Some((ts, Arc::clone(slot), inner.service.clone()));
+            }
+        }
+        best.map(|(_, slot, svc)| (slot, svc))
+    }
+
+    fn evict_peer_warm_ram_if_tight_with_avail(
         &self,
         daemon: &Arc<DaemonRuntime>,
+        target_id: &str,
+        est_host_ram_bytes: u64,
+        est_min_vram_bytes: u64,
+        initial_avail_bytes: u64,
+        recheck_live_mem: bool,
+    ) -> usize {
+        let heavy_model = est_host_ram_bytes >= HEAVY_MODEL_RAM_THRESHOLD_BYTES
+            || est_min_vram_bytes >= HEAVY_MODEL_VRAM_THRESHOLD_BYTES;
+        let needed_avail = if heavy_model {
+            est_host_ram_bytes.saturating_add(HEAVY_MODEL_SAFE_HEADROOM_BYTES)
+        } else {
+            est_host_ram_bytes.saturating_add(WARM_RAM_EVICT_HEADROOM_BYTES)
+        };
+        let mut avail = initial_avail_bytes;
+        if avail >= needed_avail {
+            return 0;
+        }
+        let mut evicted = 0usize;
+        while avail < needed_avail {
+            let Some((peer_slot, peer_svc)) = self.pick_lru_idle_warm_ram_peer(target_id) else {
+                break;
+            };
+            let peer_ram = peer_svc
+                .as_ref()
+                .map_or(0, |s| s.engine().host_ram_used_bytes() as u64);
+            let (unloaded, _) = unload_slot_inner(&peer_slot, false);
+            let now_cold = peer_slot
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .state
+                == ModelSlotState::Cold;
+            if unloaded || now_cold {
+                evicted += 1;
+                log_info(
+                    "registry",
+                    &format!(
+                        "evicted warm_ram peer model=\"{}\" to cold before loading \"{}\" peer_ram_mib={} est_ram_mib={} avail_mib={}",
+                        peer_slot.entry.id,
+                        target_id,
+                        peer_ram / (1 << 20),
+                        est_host_ram_bytes / (1 << 20),
+                        avail / (1 << 20),
+                    ),
+                );
+                if recheck_live_mem {
+                    avail = read_mem_snapshot().effective_available_bytes();
+                } else {
+                    avail = avail.saturating_add(peer_ram);
+                }
+            } else {
+                break;
+            }
+        }
+        if avail < needed_avail {
+            let deficit = usize::try_from(needed_avail - avail).unwrap_or(usize::MAX);
+            let _ = daemon
+                .host_memory_broker()
+                .evict_tier_bytes(EvictionTier::WarmRamStandby, deficit);
+        }
+        evicted
+    }
+
+    fn evict_one_lru_idle_peer_locked(
+        &self,
         exclude_id: &str,
+        incoming_host_ram_bytes: u64,
     ) -> bool {
         let Some((peer_slot, peer_svc)) = self.pick_lru_idle_peer(exclude_id) else {
             return false;
         };
-        let extra_host_bytes = peer_svc.engine().warm_ram_demote_extra_bytes();
-        let hb_snap = daemon.host_memory_broker().snapshot();
-        if host_ram_is_tight_for_warm_ram(&hb_snap, extra_host_bytes) {
+        let peer_extra_bytes = peer_svc.engine().warm_ram_demote_extra_bytes() as u64;
+        let mem = read_mem_snapshot();
+        if should_unload_peer_instead_of_warm_ram(&mem, peer_extra_bytes, incoming_host_ram_bytes) {
             let (unloaded, _) = unload_slot_inner(&peer_slot, false);
             if unloaded {
                 log_info(
@@ -1072,6 +1263,7 @@ impl ModelRegistryService {
         daemon: &Arc<DaemonRuntime>,
         target_id: &str,
         needed_bytes: usize,
+        incoming_host_ram_bytes: u64,
     ) {
         if daemon.is_cpu_only() {
             return;
@@ -1137,7 +1329,7 @@ impl ModelRegistryService {
         }
 
         while driver_short() > 0 || broker_tight(&broker.snapshot()) {
-            if !self.evict_one_lru_idle_peer_locked(daemon, target_id) {
+            if !self.evict_one_lru_idle_peer_locked(target_id, incoming_host_ram_bytes) {
                 break;
             }
             if driver_short() > 0 && broker.snapshot().free_physical_slabs > 0 {
@@ -1237,7 +1429,7 @@ impl ModelRegistryService {
         } else {
             estimate_model_min_vram_bytes(&slot.entry)
         };
-        self.ensure_vram_headroom_locked(&daemon, &slot.entry.id, needed_bytes);
+        self.ensure_vram_headroom_locked(&daemon, &slot.entry.id, needed_bytes, 0);
 
         let t0 = Instant::now();
         let mut promote_res = svc.engine().promote_from_warm_ram();
@@ -1246,7 +1438,7 @@ impl ModelRegistryService {
             && is_oom_engine_error(err)
             && oom_retries < self.slots.len()
         {
-            if !self.evict_one_lru_idle_peer_locked(&daemon, &slot.entry.id) {
+            if !self.evict_one_lru_idle_peer_locked(&slot.entry.id, 0) {
                 break;
             }
             if let Ok(broker) = daemon.vram_broker() {
@@ -1321,10 +1513,37 @@ impl ModelRegistryService {
             })?;
 
         let daemon = self.get_or_init_daemon()?;
+        let est_host_ram_bytes = estimate_model_host_ram_bytes(entry, daemon.is_cpu_only());
+        let min_vram_bytes = if daemon.is_cpu_only() {
+            0
+        } else {
+            estimate_model_min_vram_bytes(entry)
+        };
+        let live_avail = read_mem_snapshot().effective_available_bytes();
+        self.evict_peer_warm_ram_if_tight_with_avail(
+            &daemon,
+            &entry.id,
+            est_host_ram_bytes,
+            min_vram_bytes as u64,
+            live_avail,
+            true,
+        );
         if !daemon.is_cpu_only() {
-            let min_vram_bytes = estimate_model_min_vram_bytes(entry);
-            self.ensure_vram_headroom_locked(&daemon, &entry.id, min_vram_bytes);
+            self.ensure_vram_headroom_locked(
+                &daemon,
+                &entry.id,
+                min_vram_bytes,
+                est_host_ram_bytes,
+            );
         }
+        let load_burst_dur = if est_host_ram_bytes >= HEAVY_MODEL_RAM_THRESHOLD_BYTES {
+            Duration::from_secs(30)
+        } else {
+            Duration::from_secs(5)
+        };
+        daemon
+            .host_memory_broker()
+            .notify_model_load_burst(load_burst_dur);
 
         let mut engine_res =
             CalderaEngine::load_with_daemon(entry.policy.clone(), Arc::clone(&daemon));
@@ -1334,12 +1553,15 @@ impl ModelRegistryService {
             && is_oom_engine_error(err)
             && oom_retries < self.slots.len()
         {
-            if !self.evict_one_lru_idle_peer_locked(&daemon, &entry.id) {
+            if !self.evict_one_lru_idle_peer_locked(&entry.id, est_host_ram_bytes) {
                 break;
             }
             if let Ok(broker) = daemon.vram_broker() {
                 let _ = broker.release_all_free_slabs();
             }
+            daemon
+                .host_memory_broker()
+                .notify_model_load_burst(load_burst_dur);
             oom_retries += 1;
             engine_res = CalderaEngine::load_with_daemon(entry.policy.clone(), Arc::clone(&daemon));
         }
@@ -1358,6 +1580,9 @@ impl ModelRegistryService {
                 ServerError::Internal(format!("failed to load model '{}': {e}", entry.id))
             }
         })?);
+        daemon
+            .host_memory_broker()
+            .notify_model_load_burst(Duration::from_secs(5));
 
         let load_s = t0.elapsed().as_secs_f64();
         let info = engine.startup_info();
@@ -1600,6 +1825,10 @@ impl InferenceService for ModelRegistryService {
             .unwrap_or(0);
         let mut total_active_reqs = 0usize;
         let mut total_loop_events = 0u64;
+        let mut total_vmm_mapped_mib = 0u64;
+        let mut total_vmm_total_mib = 0u64;
+        let mut max_fb_reads = 0u64;
+        let mut max_fb_ms = 0.0f64;
 
         for entry in &self.entries {
             let Some(slot) = self.slots.get(&entry.id) else {
@@ -1622,6 +1851,10 @@ impl InferenceService for ModelRegistryService {
                     total_ram_mib.saturating_add((eng.host_ram_used_bytes() as u64) / (1 << 20));
                 let tel = svc.telemetry();
                 total_loop_events = total_loop_events.saturating_add(tel.loop_breaker_events);
+                total_vmm_mapped_mib = total_vmm_mapped_mib.saturating_add(tel.host_vmm_mapped_mib);
+                total_vmm_total_mib = total_vmm_total_mib.saturating_add(tel.host_vmm_total_mib);
+                max_fb_reads = max_fb_reads.max(tel.disk_fallback_reads);
+                max_fb_ms = max_fb_ms.max(tel.disk_fallback_ms);
                 if state == ModelSlotState::CoResidentVram
                     && best_model.as_ref().is_none_or(|(ts, _, _)| last_ms >= *ts)
                 {
@@ -1629,6 +1862,16 @@ impl InferenceService for ModelRegistryService {
                 }
             }
         }
+
+        let (disk_fallback_reads, disk_fallback_ms) = if let Some(d) = self.daemon() {
+            let st = d.shared_bell().stats();
+            (
+                st.disk_fallbacks.max(max_fb_reads),
+                ((st.disk_fallback_ns as f64) / 1e6).max(max_fb_ms),
+            )
+        } else {
+            (max_fb_reads, max_fb_ms)
+        };
 
         let (vram_used_mib, vram_free_mib) = self.current_vram_used_free_mib();
         let (active_model, expert_hit_pct) = best_model
@@ -1640,6 +1883,10 @@ impl InferenceService for ModelRegistryService {
             vram_used_mib,
             vram_free_mib,
             ram_pool_mib: total_ram_mib,
+            host_vmm_mapped_mib: total_vmm_mapped_mib,
+            host_vmm_total_mib: total_vmm_total_mib,
+            disk_fallback_reads,
+            disk_fallback_ms,
             expert_hit_pct,
             active_requests: total_active_reqs,
             loop_breaker_events: total_loop_events,
@@ -1661,6 +1908,10 @@ impl InferenceService for ModelRegistryService {
             vram_used_mib: base.vram_used_mib,
             vram_free_mib: base.vram_free_mib,
             ram_pool_mib: base.ram_pool_mib,
+            host_vmm_mapped_mib: base.host_vmm_mapped_mib,
+            host_vmm_total_mib: base.host_vmm_total_mib,
+            disk_fallback_reads: base.disk_fallback_reads,
+            disk_fallback_ms: base.disk_fallback_ms,
             expert_hit_pct: base.expert_hit_pct,
             active_requests: base.active_requests,
             loop_breaker_events: base.loop_breaker_events,
@@ -2402,5 +2653,152 @@ mod tests {
         drop(svc);
         drop(daemon);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn registry_evicts_peer_warm_ram_when_ram_tight_before_load() {
+        use caldera_hal::HostEvictionCallback;
+        use std::sync::atomic::AtomicUsize;
+
+        struct MockWarmStandby(AtomicUsize);
+        impl HostEvictionCallback for MockWarmStandby {
+            fn current_bytes(&self) -> usize {
+                self.0.load(Ordering::Acquire)
+            }
+            fn evict_bytes(&self, target_bytes: usize) -> usize {
+                let cur = self.0.load(Ordering::Acquire);
+                let take = cur.min(target_bytes);
+                self.0.store(cur - take, Ordering::Release);
+                take
+            }
+        }
+
+        let daemon = DaemonRuntime::new(DaemonRuntimeConfig {
+            backend: BackendMode::Cpu,
+            host_memory_broker: HostMemoryBrokerConfig::manual(),
+            spawn_nvml_watcher: false,
+            spawn_sleep_monitor: false,
+            ..DaemonRuntimeConfig::default()
+        })
+        .unwrap();
+
+        let cfg: ServeConfig = serde_json::from_value(json!({
+            "backend": "cpu",
+            "default_model": "heavy-moe",
+            "models": [
+                { "id": "heavy-moe", "model": "/nonexistent/heavy.basalt" },
+                { "id": "peer-old", "model": "/nonexistent/peer_old.basalt" },
+                { "id": "peer-new", "model": "/nonexistent/peer_new.basalt" }
+            ]
+        }))
+        .unwrap();
+        let svc =
+            ModelRegistryService::from_config_with_daemon(&cfg, Some(Arc::clone(&daemon)), None)
+                .unwrap();
+
+        {
+            let old_slot = svc.slot_for("peer-old").unwrap();
+            let mut inner = old_slot.inner.lock().unwrap();
+            inner.state = ModelSlotState::WarmRam;
+            inner.last_used_ms = 100;
+        }
+        {
+            let new_slot = svc.slot_for("peer-new").unwrap();
+            let mut inner = new_slot.inner.lock().unwrap();
+            inner.state = ModelSlotState::WarmRam;
+            inner.last_used_ms = 200;
+        }
+
+        let warm_shadow = Arc::new(MockWarmStandby(AtomicUsize::new(18 << 30)));
+        let _cid = daemon.host_memory_broker().register_client(
+            EvictionTier::WarmRamStandby,
+            "peer-old:warm_dense",
+            warm_shadow.clone(),
+        );
+
+        let kept = svc.evict_peer_warm_ram_if_tight_with_avail(
+            &daemon,
+            "heavy-moe",
+            2 << 30,
+            2 << 30,
+            64 << 30,
+            false,
+        );
+        assert_eq!(kept, 0);
+        assert_eq!(svc.slot_state("peer-old"), Some(ModelSlotState::WarmRam));
+        assert_eq!(svc.slot_state("peer-new"), Some(ModelSlotState::WarmRam));
+        assert_eq!(warm_shadow.current_bytes(), 18 << 30);
+
+        let evicted = svc.evict_peer_warm_ram_if_tight_with_avail(
+            &daemon,
+            "heavy-moe",
+            48 << 30,
+            8 << 30,
+            54 << 30,
+            false,
+        );
+        assert_eq!(evicted, 2);
+        assert_eq!(svc.slot_state("peer-old"), Some(ModelSlotState::Cold));
+        assert_eq!(svc.slot_state("peer-new"), Some(ModelSlotState::Cold));
+        assert_eq!(warm_shadow.current_bytes(), 0);
+    }
+
+    #[test]
+    fn registry_max_running_config_defaults_inherits_and_validates() {
+        let cfg: ServeConfig = serde_json::from_value(json!({
+            "max_running": 4,
+            "models": [
+                { "id": "m-inherit", "model": "/nonexistent/a.gguf" },
+                { "id": "m-override", "model": "/nonexistent/b.gguf", "max_running": 6 }
+            ]
+        }))
+        .unwrap();
+        let entries = build_resolved_entries(&cfg).unwrap();
+        assert_eq!(entries[0].policy.max_running, 4);
+        assert_eq!(entries[1].policy.max_running, 6);
+
+        let default_cfg: ServeConfig = serde_json::from_value(json!({
+            "models": [{ "id": "m-def", "model": "/nonexistent/c.gguf" }]
+        }))
+        .unwrap();
+        let def_entries = build_resolved_entries(&default_cfg).unwrap();
+        assert_eq!(def_entries[0].policy.max_running, 2);
+
+        for bad in [0usize, 9usize] {
+            let bad_cfg: ServeConfig = serde_json::from_value(json!({
+                "models": [{ "id": "m-bad", "model": "/nonexistent/d.gguf", "max_running": bad }]
+            }))
+            .unwrap();
+            assert!(build_resolved_entries(&bad_cfg).is_err());
+        }
+    }
+
+    #[test]
+    fn registry_unloads_peer_instead_of_warm_ram_for_heavy_model_switch() {
+        let mem_74g = MemSnapshot {
+            mem_total_bytes: 93 << 30,
+            mem_available_bytes: 74 << 30,
+            ..Default::default()
+        };
+        assert!(should_unload_peer_instead_of_warm_ram(
+            &mem_74g,
+            17 << 30,
+            50 << 30,
+        ));
+        assert!(!should_unload_peer_instead_of_warm_ram(
+            &mem_74g,
+            17 << 30,
+            2 << 30,
+        ));
+        let mem_30g = MemSnapshot {
+            mem_total_bytes: 93 << 30,
+            mem_available_bytes: 30 << 30,
+            ..Default::default()
+        };
+        assert!(should_unload_peer_instead_of_warm_ram(
+            &mem_30g,
+            17 << 30,
+            2 << 30,
+        ));
     }
 }

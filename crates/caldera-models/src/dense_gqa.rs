@@ -1,8 +1,13 @@
 use crate::backend::{
-    EncodedMediaSpan, ForwardStepOutput, ModelBackend, ModelTopology, PosEncodingKind,
-    VramShrinkable, compute_argmax_and_pmax,
+    EncodedMediaSpan, ForwardStepOutput, ModelBackend, ModelTopology, ParkedRunningStateBlob,
+    PosEncodingKind, PrefixParkable, VramShrinkable, WarmRamStandby, compute_argmax_and_pmax,
 };
 use crate::common::graph::ModelGraphCache;
+use crate::common::moe::VramOwnerGuard;
+use crate::common::prefix_park::{
+    PagedKvLayerSpan, decode_parked_running_state, encode_parked_running_state,
+    export_paged_kv_pages_staged, import_paged_kv_pages_staged, validate_restore_page_counts,
+};
 use crate::common::readback::PinnedReadbackBuf;
 use crate::common::{COARSE_VRAM_SLAB_BYTES, SUPERBLOCK_BYTES, TENSOR_ALIGN, align_up};
 use crate::cpu_backend::{
@@ -22,8 +27,8 @@ use caldera_cuda::{
     NvrtcGemmBackend, PagedAttentionParams, PinnedHostMmap, RmsNormParams, RopeParams,
     Sm89DequantParams, Sm89EmbedLookupParams, Sm89FlashAttnParams, Sm89GemvParams, Sm89Kernels,
     Sm89NvFp4DequantParams, Sm89NvFp4GemvParams, Sm89RmsNormParams, SwigluParams, TapRequest,
-    TwoSidedSuperblockArena, VramBroker, default_vram_headroom_mib_for_total,
-    recommended_sm89_vram_budget_bytes,
+    TwoSidedSuperblockArena, VramBroker, WarmGpuSlice, WarmRamBundle,
+    default_vram_headroom_mib_for_total, recommended_sm89_vram_budget_bytes,
 };
 use caldera_formats::{Abl4File, BASALT_TYPE_NVFP4_GGML, GgufFile, SafetensorsModel, WeightFormat};
 use caldera_hal::DType;
@@ -33,6 +38,16 @@ use caldera_kv::{
 };
 use std::path::Path;
 use std::sync::Arc;
+
+const DENSE_GQA_RUNNING_STATE_MAGIC: [u8; 4] = *b"DGRS";
+
+fn rebase_ptr(ptr: CuDevicePtr, old_base: CuDevicePtr, new_base: CuDevicePtr) -> CuDevicePtr {
+    if ptr == 0 {
+        0
+    } else {
+        new_base + (ptr - old_base)
+    }
+}
 
 fn elem_bytes(dtype: DType) -> Result<usize, ModelError> {
     match dtype {
@@ -349,6 +364,12 @@ struct DenseWeightMatrix {
     nvfp4_ggml_interleaved: bool,
 }
 
+impl DenseWeightMatrix {
+    fn rebase(&mut self, old_base: CuDevicePtr, new_base: CuDevicePtr) {
+        self.ptr = rebase_ptr(self.ptr, old_base, new_base);
+    }
+}
+
 #[derive(Clone, Copy)]
 struct DenseGqaLayerPtrs {
     input_norm: CuDevicePtr,
@@ -367,6 +388,25 @@ struct DenseGqaLayerPtrs {
     down_proj: DenseWeightMatrix,
 }
 
+impl DenseGqaLayerPtrs {
+    fn rebase(&mut self, old_base: CuDevicePtr, new_base: CuDevicePtr) {
+        self.input_norm = rebase_ptr(self.input_norm, old_base, new_base);
+        self.post_attn_norm = rebase_ptr(self.post_attn_norm, old_base, new_base);
+        self.q_proj.rebase(old_base, new_base);
+        self.k_proj.rebase(old_base, new_base);
+        self.v_proj.rebase(old_base, new_base);
+        self.o_proj.rebase(old_base, new_base);
+        self.q_bias = self.q_bias.map(|p| rebase_ptr(p, old_base, new_base));
+        self.k_bias = self.k_bias.map(|p| rebase_ptr(p, old_base, new_base));
+        self.v_bias = self.v_bias.map(|p| rebase_ptr(p, old_base, new_base));
+        self.q_norm = self.q_norm.map(|p| rebase_ptr(p, old_base, new_base));
+        self.k_norm = self.k_norm.map(|p| rebase_ptr(p, old_base, new_base));
+        self.gate_proj.rebase(old_base, new_base);
+        self.up_proj.rebase(old_base, new_base);
+        self.down_proj.rebase(old_base, new_base);
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Abl4LayerPtrs {
     attn_u: CuDevicePtr,
@@ -375,6 +415,15 @@ struct Abl4LayerPtrs {
     mlp_u: CuDevicePtr,
     mlp_scales: CuDevicePtr,
     mlp_rank: u32,
+}
+
+impl Abl4LayerPtrs {
+    fn rebase(&mut self, old_base: CuDevicePtr, new_base: CuDevicePtr) {
+        self.attn_u = rebase_ptr(self.attn_u, old_base, new_base);
+        self.attn_scales = rebase_ptr(self.attn_scales, old_base, new_base);
+        self.mlp_u = rebase_ptr(self.mlp_u, old_base, new_base);
+        self.mlp_scales = rebase_ptr(self.mlp_scales, old_base, new_base);
+    }
 }
 
 pub struct DenseGqaScratch {
@@ -560,10 +609,33 @@ impl DenseKvVmm {
         }
     }
 
+    fn slab_count(&self) -> usize {
+        match self {
+            Self::Brokered(a) => a.slab_count(),
+            Self::Coarse(p) => p.slab_count(),
+        }
+    }
+
     fn unmap_slab(&mut self, idx: usize) -> Result<(), CudaError> {
         match self {
             Self::Brokered(a) => a.unmap_slab(idx),
             Self::Coarse(p) => p.unmap_and_release_slab(idx),
+        }
+    }
+
+    fn unmap_all(&mut self) -> Result<usize, CudaError> {
+        match self {
+            Self::Brokered(a) => a.unmap_all(),
+            Self::Coarse(p) => {
+                let mut count = 0usize;
+                for idx in (0..p.slab_count()).rev() {
+                    if p.is_slab_mapped(idx) {
+                        p.unmap_and_release_slab(idx)?;
+                        count += 1;
+                    }
+                }
+                Ok(count)
+            }
         }
     }
 }
@@ -594,8 +666,12 @@ struct DenseGqaBackendState {
     decode_graphs: ModelGraphCache<(usize, DType)>,
     decode_graph_launches: u64,
     slot_bt_buf: GpuBuffer,
+    slot_bt_bytes: usize,
     step_staging: AsyncStagingBuf<u32>,
+    park_staging: Option<PinnedHostMmap>,
     vmm: DenseKvVmm,
+    vram_broker: Option<VramBroker>,
+    _vram_owner: Option<VramOwnerGuard>,
     half_slabs: usize,
     k_cache_base: CuDevicePtr,
     v_cache_base: CuDevicePtr,
@@ -663,15 +739,26 @@ impl DenseGqaBackendState {
         let half_slabs = desired_half_slabs.min(max_half_slabs).clamp(1, 8);
         let total_vmm_bytes = half_slabs * 2 * slab_bytes;
 
+        let mut vram_broker = None;
+        let mut vram_owner = None;
         let mut vmm = if let Some(b) = broker {
             let owner = b.register_owner(&config.model_id);
+            let b_cloned = b.clone();
+            vram_owner = Some(VramOwnerGuard::new(Arc::new(b_cloned.clone()), owner));
+            vram_broker = Some(b_cloned);
             DenseKvVmm::Brokered(b.create_arena(owner, total_vmm_bytes)?)
         } else {
             DenseKvVmm::Coarse(CoarseVmmPool::new_vram(rt, total_vmm_bytes, slab_bytes)?)
         };
-        for idx in 0..(half_slabs * 2) {
-            vmm.map_slab(idx)?;
+        let mut mapped_ptrs = Vec::with_capacity(vmm.slab_count());
+        for idx in 0..vmm.slab_count() {
+            mapped_ptrs.push(vmm.map_slab(idx)?);
         }
+        let vmm_slab_bytes = vmm.slab_bytes();
+        for ptr in mapped_ptrs {
+            rt.memset_async(ptr, 0, vmm_slab_bytes, rt.compute_stream)?;
+        }
+        rt.blocking_sync_compute()?;
 
         let kv_half_bytes = half_slabs * slab_bytes;
         let k_cache_base = vmm.base_ptr();
@@ -704,8 +791,12 @@ impl DenseGqaBackendState {
             decode_graphs: ModelGraphCache::with_capacity(slots_n * 2),
             decode_graph_launches: 0,
             slot_bt_buf,
+            slot_bt_bytes,
             step_staging,
+            park_staging: None,
             vmm,
+            vram_broker,
+            _vram_owner: vram_owner,
             half_slabs,
             k_cache_base,
             v_cache_base,
@@ -749,22 +840,41 @@ impl DenseGqaBackendState {
         }
     }
 
-    fn ensure_slab_pair_for_next_kv_alloc(&mut self) -> Result<(), ModelError> {
-        let sbs_per_slab = (self.vmm.slab_bytes() / SUPERBLOCK_BYTES).max(1);
+    fn ensure_slab_pair_for_next_kv_alloc(&mut self, rt: &CudaRuntime) -> Result<(), ModelError> {
+        let slab_bytes = self.vmm.slab_bytes();
+        let sbs_per_slab = (slab_bytes / SUPERBLOCK_BYTES).max(1);
         let target_sb = self.kv_arena.kv_lo.saturating_sub(1);
         let k_slab = (target_sb / sbs_per_slab).min(self.half_slabs.saturating_sub(1));
-        if !self.vmm.is_slab_mapped(k_slab) {
-            self.vmm.map_slab(k_slab)?;
-        }
         let v_slab = self.half_slabs + k_slab;
-        if !self.vmm.is_slab_mapped(v_slab) {
-            self.vmm.map_slab(v_slab)?;
+        let k_ptr = if !self.vmm.is_slab_mapped(k_slab) {
+            Some(self.vmm.map_slab(k_slab)?)
+        } else {
+            None
+        };
+        let v_ptr = if !self.vmm.is_slab_mapped(v_slab) {
+            match self.vmm.map_slab(v_slab) {
+                Ok(ptr) => Some(ptr),
+                Err(e) => {
+                    if k_ptr.is_some() {
+                        let _ = self.vmm.unmap_slab(k_slab);
+                    }
+                    return Err(ModelError::Cuda(e));
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(ptr) = k_ptr {
+            rt.memset_async(ptr, 0, slab_bytes, rt.compute_stream)?;
+        }
+        if let Some(ptr) = v_ptr {
+            rt.memset_async(ptr, 0, slab_bytes, rt.compute_stream)?;
         }
         Ok(())
     }
 
-    fn alloc_kv_page(&mut self) -> Result<KvPageHandle, ModelError> {
-        self.ensure_slab_pair_for_next_kv_alloc()?;
+    fn alloc_kv_page(&mut self, rt: &CudaRuntime) -> Result<KvPageHandle, ModelError> {
+        self.ensure_slab_pair_for_next_kv_alloc(rt)?;
         Ok(self.kv_allocator.alloc_page(&mut self.kv_arena)?)
     }
 
@@ -787,12 +897,67 @@ impl DenseGqaBackendState {
         )?;
         Ok(())
     }
+
+    fn reset_all_seq_slots(&mut self) -> Result<(), ModelError> {
+        for slot in &mut self.seq_slots {
+            for pages in &mut slot.layer_pages {
+                for h in pages.drain(..) {
+                    self.kv_allocator.free_page(h)?;
+                }
+            }
+            slot.clear_gpu_bt();
+            slot.seq_len = 0;
+        }
+        let _ = self
+            .kv_allocator
+            .reclaim_empty_superblocks(&mut self.kv_arena);
+        Ok(())
+    }
+
+    fn handles_to_spans(
+        &self,
+        handles: &[KvPageHandle],
+    ) -> Result<Vec<PagedKvLayerSpan>, ModelError> {
+        let mut spans = Vec::with_capacity(handles.len());
+        for &h in handles {
+            let k_ptr = self.kv_allocator.page_ptr(h)?;
+            let off = k_ptr - self.k_cache_base;
+            let v_ptr = self.v_cache_base + off;
+            spans.push(PagedKvLayerSpan::new(k_ptr, v_ptr, self.kv_page_bytes));
+        }
+        Ok(spans)
+    }
+
+    fn layer_page_spans(
+        &self,
+        seq_slot: usize,
+        page_idx: usize,
+    ) -> Result<Vec<PagedKvLayerSpan>, ModelError> {
+        let slot = &self.seq_slots[seq_slot];
+        let mut spans = Vec::with_capacity(slot.layer_pages.len());
+        for pages in &slot.layer_pages {
+            let h = *pages.get(page_idx).ok_or_else(|| {
+                ModelError::InvalidConfig(format!("KV page index {page_idx} out of range"))
+            })?;
+            let k_ptr = self.kv_allocator.page_ptr(h)?;
+            let off = k_ptr - self.k_cache_base;
+            let v_ptr = self.v_cache_base + off;
+            spans.push(PagedKvLayerSpan::new(k_ptr, v_ptr, self.kv_page_bytes));
+        }
+        Ok(spans)
+    }
 }
 
 pub struct DenseGqaModel {
     backend: Option<DenseGqaBackendState>,
     abl4_buf: GpuBuffer,
+    abl4_slab: CuDevicePtr,
+    abl4_bytes: usize,
     weights_buf: GpuBuffer,
+    weights_slab: CuDevicePtr,
+    warm_weights_bundle: Arc<WarmRamBundle>,
+    warm_abl4_bundle: Arc<WarmRamBundle>,
+    is_demoted: bool,
     gemm: Option<Arc<NvrtcGemmBackend>>,
     sm89_kernels: Option<Arc<Sm89Kernels>>,
     kernels: Option<Arc<KernelLibrary>>,
@@ -813,6 +978,9 @@ pub struct DenseGqaModel {
 
 impl Drop for DenseGqaModel {
     fn drop(&mut self) {
+        let _ = self.rt.bind_current_thread();
+        let _ = self.rt.blocking_sync_compute();
+        let _ = self.rt.blocking_sync_copy();
         if let Some(ref mut state) = self.backend {
             state.invalidate_all_graphs(&self.rt);
         }
@@ -990,7 +1158,8 @@ impl DenseGqaModel {
         }
 
         let total_bytes = align_up(cursor, TENSOR_ALIGN);
-        let weights_buf = GpuBuffer::alloc(&rt, total_bytes)?;
+        let weights_buf = GpuBuffer::alloc_zeroed(&rt, total_bytes, rt.copy_stream)?;
+        rt.blocking_sync_copy()?;
         let weights_slab = weights_buf.dev_ptr();
         let max_tensor_bytes = planned
             .iter()
@@ -1062,10 +1231,18 @@ impl DenseGqaModel {
         let num_layers = config.num_layers;
         let rotary_dim = config.head_dim;
         let abl4_buf = GpuBuffer::empty(&rt);
+        let warm_weights_bundle = WarmRamBundle::new_immutable(&rt);
+        let warm_abl4_bundle = WarmRamBundle::new_mutable(&rt);
         Ok(Self {
             backend: None,
             abl4_buf,
+            abl4_slab: 0,
+            abl4_bytes: 0,
             weights_buf,
+            weights_slab,
+            warm_weights_bundle,
+            warm_abl4_bundle,
+            is_demoted: false,
             gemm: None,
             sm89_kernels: None,
             kernels: None,
@@ -1333,7 +1510,8 @@ impl DenseGqaModel {
 
         let total_bytes = align_up(planner.cursor, TENSOR_ALIGN);
         let planned = planner.planned;
-        let weights_buf = GpuBuffer::alloc(&rt, total_bytes)?;
+        let weights_buf = GpuBuffer::alloc_zeroed(&rt, total_bytes, rt.copy_stream)?;
+        rt.blocking_sync_copy()?;
         let weights_slab = weights_buf.dev_ptr();
         let max_tensor_bytes = planned
             .iter()
@@ -1417,10 +1595,18 @@ impl DenseGqaModel {
         let topology = build_dense_topology(&config, 2, page_tokens);
         let num_layers = config.num_layers;
         let abl4_buf = GpuBuffer::empty(&rt);
+        let warm_weights_bundle = WarmRamBundle::new_immutable(&rt);
+        let warm_abl4_bundle = WarmRamBundle::new_mutable(&rt);
         Ok(Self {
             backend: None,
             abl4_buf,
+            abl4_slab: 0,
+            abl4_bytes: 0,
             weights_buf,
+            weights_slab,
+            warm_weights_bundle,
+            warm_abl4_bundle,
+            is_demoted: false,
             gemm: None,
             sm89_kernels: None,
             kernels: None,
@@ -1722,6 +1908,29 @@ impl DenseGqaModel {
         self.weights_bytes
     }
 
+    pub fn warm_ram_bundle(&self) -> &Arc<WarmRamBundle> {
+        &self.warm_weights_bundle
+    }
+
+    pub fn warm_abl4_bundle(&self) -> Arc<WarmRamBundle> {
+        Arc::clone(&self.warm_abl4_bundle)
+    }
+
+    fn ensure_not_demoted(&self) -> Result<(), ModelError> {
+        if self.is_demoted {
+            return Err(ModelError::InvalidConfig(
+                "DenseGqaModel is demoted to warm RAM; promote before use".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn sliding_window_u32(&self) -> u32 {
+        self.config
+            .sliding_window
+            .map_or(0, |w| u32::try_from(w).unwrap_or(u32::MAX))
+    }
+
     pub fn primary_layer_weight_format(&self) -> WeightFormat {
         self.layers
             .first()
@@ -1759,6 +1968,9 @@ impl DenseGqaModel {
             state.invalidate_all_graphs(&self.rt);
         }
         self.abl4_buf = GpuBuffer::empty(&self.rt);
+        self.abl4_slab = 0;
+        self.abl4_bytes = 0;
+        self.warm_abl4_bundle.clear_shadow();
         for l in &mut self.abl4_layers {
             *l = Abl4LayerPtrs::default();
         }
@@ -1774,6 +1986,7 @@ impl DenseGqaModel {
         abl: &Abl4File,
         scale: f32,
     ) -> Result<(), ModelError> {
+        self.ensure_not_demoted()?;
         if abl.header.hidden_size != self.config.hidden_size {
             return Err(ModelError::ShapeMismatch(format!(
                 "abl4 hidden_size {} != model hidden_size {}",
@@ -1870,7 +2083,8 @@ impl DenseGqaModel {
             return Ok(());
         }
         let total = align_up(cursor, TENSOR_ALIGN);
-        let slab_buf = GpuBuffer::alloc(&self.rt, total)?;
+        let slab_buf = GpuBuffer::alloc_zeroed(&self.rt, total, self.rt.copy_stream)?;
+        self.rt.blocking_sync_copy()?;
         let slab = slab_buf.dev_ptr();
         for e in &entries {
             slab_buf.copy_from_slice_sync(e.u_off, &e.u_cols)?;
@@ -1883,6 +2097,8 @@ impl DenseGqaModel {
         }
         self.clear_abl4_self();
         self.abl4_buf = slab_buf;
+        self.abl4_slab = slab;
+        self.abl4_bytes = total;
         for e in entries {
             let lp = &mut self.abl4_layers[e.layer];
             if let Some(off) = e.attn_s_off {
@@ -1906,6 +2122,9 @@ impl DenseGqaModel {
         self.backend = None;
         self.clear_abl4_self();
         self.weights_buf = GpuBuffer::empty(&self.rt);
+        self.weights_slab = 0;
+        self.is_demoted = false;
+        self.warm_weights_bundle.clear_shadow();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2239,6 +2458,7 @@ impl DenseGqaModel {
                         k_scale: 1.0,
                         v_scale: 1.0,
                         causal: true,
+                        sliding_window: self.sliding_window_u32(),
                         qo_dtype: self.compute_dtype,
                         kv_dtype,
                         enable_pdl,
@@ -2779,9 +2999,15 @@ impl DenseGqaModel {
             }
 
             let total_kv = (cur_past + chunk_len) as u32;
+            let sliding_window = self.sliding_window_u32();
             if chunk_len <= 8 {
+                let eff_kv = if !for_graph && sliding_window > 0 {
+                    total_kv.min(sliding_window)
+                } else {
+                    total_kv
+                };
                 let splits =
-                    choose_sm89_decode_splits(self.config.num_q_heads as u32, total_kv, for_graph);
+                    choose_sm89_decode_splits(self.config.num_q_heads as u32, eff_kv, for_graph);
                 let dec_p = Sm89FlashAttnSplitKParams {
                     q: scratch.q,
                     k_cache,
@@ -2805,12 +3031,16 @@ impl DenseGqaModel {
                     causal: true,
                 };
                 if is_fp8_kv {
-                    sm89.launch_flash_attn_decode_splitk_fp8(stream, dec_p)?;
+                    sm89.launch_flash_attn_decode_splitk_fp8_window(stream, dec_p, sliding_window)?;
                 } else {
-                    sm89.launch_flash_attn_decode_splitk_bf16(stream, dec_p)?;
+                    sm89.launch_flash_attn_decode_splitk_bf16_window(
+                        stream,
+                        dec_p,
+                        sliding_window,
+                    )?;
                 }
             } else if is_fp8_kv {
-                sm89.launch_flash_attn_prefill_fp8(
+                sm89.launch_flash_attn_prefill_fp8_window(
                     stream,
                     Sm89FlashAttnFp8PrefillParams {
                         q: scratch.q,
@@ -2830,9 +3060,10 @@ impl DenseGqaModel {
                         v_scale: 1.0,
                         causal: true,
                     },
+                    sliding_window,
                 )?;
             } else {
-                sm89.launch_flash_attn_prefill_bf16(
+                sm89.launch_flash_attn_prefill_bf16_window(
                     stream,
                     Sm89FlashAttnParams {
                         q: scratch.q,
@@ -2850,6 +3081,7 @@ impl DenseGqaModel {
                         scale: attn_scale,
                         causal: true,
                     },
+                    sliding_window,
                 )?;
             }
 
@@ -3103,6 +3335,7 @@ impl DenseGqaModel {
         kv_dtype: DType,
         tap: &mut EagerDebugTap,
     ) -> Result<ForwardOutput, ModelError> {
+        self.ensure_not_demoted()?;
         self.enqueue_forward_chunks_sm89(
             rt,
             sm89,
@@ -3157,6 +3390,7 @@ impl DenseGqaModel {
         kv_dtype: DType,
         tap: &mut EagerDebugTap,
     ) -> Result<ForwardOutput, ModelError> {
+        self.ensure_not_demoted()?;
         self.enqueue_forward_chunks(
             rt,
             kernels,
@@ -3396,6 +3630,7 @@ impl DenseGqaModel {
         tokens: &[u32],
         want_logits: bool,
     ) -> Result<ForwardStepOutput, ModelError> {
+        self.ensure_not_demoted()?;
         if tokens.is_empty() {
             return Err(ModelError::InvalidConfig(
                 "step_tokens_internal requires non-empty tokens".into(),
@@ -3438,7 +3673,7 @@ impl DenseGqaModel {
                 for l in 0..num_layers {
                     let cur_h = state.seq_slots[seq_slot].layer_pages[l][tail_page_idx];
                     if state.kv_allocator.page_refcount(cur_h) > 1 {
-                        let fresh = state.alloc_kv_page()?;
+                        let fresh = state.alloc_kv_page(&rt)?;
                         state.copy_kv_page_dtod(&rt, cur_h, fresh)?;
                         state.kv_allocator.free_page(cur_h)?;
                         state.seq_slots[seq_slot].layer_pages[l][tail_page_idx] = fresh;
@@ -3449,7 +3684,7 @@ impl DenseGqaModel {
 
             for l in 0..num_layers {
                 while state.seq_slots[seq_slot].layer_pages[l].len() < needed_pages {
-                    let h = state.alloc_kv_page()?;
+                    let h = state.alloc_kv_page(&rt)?;
                     state.seq_slots[seq_slot].layer_pages[l].push(h);
                 }
             }
@@ -3568,7 +3803,7 @@ impl Model for DenseGqaModel {
 
 impl VramShrinkable for DenseGqaModel {
     fn shrink_vram_bytes(&mut self, target_bytes: usize) -> Result<usize, ModelError> {
-        if target_bytes == 0 {
+        if self.is_demoted || target_bytes == 0 {
             return Ok(0);
         }
         let Some(ref mut state) = self.backend else {
@@ -3604,26 +3839,65 @@ impl VramShrinkable for DenseGqaModel {
     }
 
     fn regrow_vram_bytes(&mut self, target_bytes: usize) -> Result<usize, ModelError> {
-        if target_bytes == 0 {
+        if self.is_demoted || target_bytes == 0 {
             return Ok(0);
         }
         let Some(ref mut state) = self.backend else {
             return Ok(0);
         };
-        self.rt.bind_current_thread()?;
         let slab_bytes = state.vmm.slab_bytes();
+        let pair_bytes = 2 * slab_bytes;
+        if target_bytes < pair_bytes {
+            return Ok(0);
+        }
+        self.rt.bind_current_thread()?;
         let mut added = 0usize;
         for k_slab in (0..state.half_slabs).rev() {
-            if added >= target_bytes {
+            if added.saturating_add(pair_bytes) > target_bytes {
                 break;
             }
             let v_slab = state.half_slabs + k_slab;
-            if !state.vmm.is_slab_mapped(k_slab) {
-                state.vmm.map_slab(k_slab)?;
+            let k_was_mapped = state.vmm.is_slab_mapped(k_slab);
+            let v_was_mapped = state.vmm.is_slab_mapped(v_slab);
+            if k_was_mapped && v_was_mapped {
+                continue;
+            }
+            let k_ptr = if !k_was_mapped {
+                match state.vmm.map_slab(k_slab) {
+                    Ok(ptr) => Some(ptr),
+                    Err(CudaError::OutOfArena) => break,
+                    Err(e) => return Err(ModelError::Cuda(e)),
+                }
+            } else {
+                None
+            };
+            let v_ptr = if !v_was_mapped {
+                match state.vmm.map_slab(v_slab) {
+                    Ok(ptr) => Some(ptr),
+                    Err(CudaError::OutOfArena) => {
+                        if k_ptr.is_some() {
+                            let _ = state.vmm.unmap_slab(k_slab);
+                        }
+                        break;
+                    }
+                    Err(e) => {
+                        if k_ptr.is_some() {
+                            let _ = state.vmm.unmap_slab(k_slab);
+                        }
+                        return Err(ModelError::Cuda(e));
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(ptr) = k_ptr {
+                self.rt
+                    .memset_async(ptr, 0, slab_bytes, self.rt.compute_stream)?;
                 added += slab_bytes;
             }
-            if !state.vmm.is_slab_mapped(v_slab) {
-                state.vmm.map_slab(v_slab)?;
+            if let Some(ptr) = v_ptr {
+                self.rt
+                    .memset_async(ptr, 0, slab_bytes, self.rt.compute_stream)?;
                 added += slab_bytes;
             }
         }
@@ -3631,6 +3905,9 @@ impl VramShrinkable for DenseGqaModel {
     }
 
     fn vram_min_resident_bytes(&self) -> usize {
+        if self.is_demoted {
+            return 0;
+        }
         let base = self.weights_buf.len() + self.abl4_buf.len();
         if let Some(ref state) = self.backend {
             base + state.scratch.byte_len() + state.slot_bt_buf.len() + 2 * state.vmm.slab_bytes()
@@ -3640,6 +3917,9 @@ impl VramShrinkable for DenseGqaModel {
     }
 
     fn vram_elastic_bytes(&self) -> usize {
+        if self.is_demoted {
+            return 0;
+        }
         let Some(ref state) = self.backend else {
             return 0;
         };
@@ -3657,6 +3937,423 @@ impl VramShrinkable for DenseGqaModel {
             }
         }
         elastic
+    }
+
+    fn has_unmapped_elastic_vram(&self) -> bool {
+        if self.is_demoted {
+            return false;
+        }
+        let Some(ref state) = self.backend else {
+            return false;
+        };
+        let min_needed_slabs = (0..state.half_slabs)
+            .filter_map(|k_slab| {
+                let v_slab = state.half_slabs + k_slab;
+                let need = usize::from(!state.vmm.is_slab_mapped(k_slab))
+                    + usize::from(!state.vmm.is_slab_mapped(v_slab));
+                (need > 0).then_some(need)
+            })
+            .min();
+        let Some(need_slabs) = min_needed_slabs else {
+            return false;
+        };
+        if let Some(ref broker) = state.vram_broker {
+            let snap = broker.snapshot();
+            let avail = broker
+                .max_slabs()
+                .saturating_sub(snap.total_leased_slabs() + snap.transient_slabs);
+            avail >= need_slabs
+        } else {
+            true
+        }
+    }
+}
+
+impl PrefixParkable for DenseGqaModel {
+    fn park_schema_hash(&self) -> [u8; 32] {
+        self.topology.v3_schema_hash()
+    }
+
+    fn park_page_tokens(&self) -> usize {
+        self.backend.as_ref().map_or_else(
+            || self.topology.kv_slots.first().map_or(32, |s| s.page_tokens),
+            |s| s.kv_page_tokens,
+        )
+    }
+
+    fn export_kv_page(&mut self, seq_slot: usize, page_idx: usize) -> Result<Vec<u8>, ModelError> {
+        self.ensure_not_demoted()?;
+        let state = self.backend.as_mut().ok_or_else(|| {
+            ModelError::InvalidConfig(format!(
+                "export_kv_page({seq_slot}, {page_idx}) called with no active backend"
+            ))
+        })?;
+        if seq_slot >= state.seq_slots.len() {
+            return Err(ModelError::InvalidConfig(format!(
+                "seq_slot {seq_slot} out of bounds {}",
+                state.seq_slots.len()
+            )));
+        }
+        let seq_len = state.seq_slots[seq_slot].seq_len;
+        let token_start = page_idx
+            .checked_mul(state.kv_page_tokens)
+            .ok_or_else(|| ModelError::InvalidConfig("export_kv_page index overflow".into()))?;
+        if token_start >= seq_len {
+            return Err(ModelError::InvalidConfig(format!(
+                "export_kv_page page {page_idx} starts at {token_start} >= seq_len {seq_len}"
+            )));
+        }
+        let spans = state.layer_page_spans(seq_slot, page_idx)?;
+        let mut pages = export_paged_kv_pages_staged(&self.rt, &mut state.park_staging, &[&spans])?;
+        Ok(pages.pop().unwrap_or_default())
+    }
+
+    fn export_running_state(
+        &mut self,
+        seq_slot: usize,
+    ) -> Result<ParkedRunningStateBlob, ModelError> {
+        self.ensure_not_demoted()?;
+        let max_slots = self
+            .backend
+            .as_ref()
+            .map_or(self.topology.max_batch_slots, |s| s.seq_slots.len());
+        if seq_slot >= max_slots {
+            return Err(ModelError::InvalidConfig(format!(
+                "seq_slot {seq_slot} out of bounds {max_slots}"
+            )));
+        }
+        let token_count = self.seq_len(seq_slot);
+        Ok(encode_parked_running_state(
+            DENSE_GQA_RUNNING_STATE_MAGIC,
+            &self.topology,
+            token_count,
+            &[],
+        ))
+    }
+
+    fn restore_kv_pages_and_state(
+        &mut self,
+        seq_slot: usize,
+        keep_pages: usize,
+        pages: &[&[u8]],
+        state: &ParkedRunningStateBlob,
+    ) -> Result<usize, ModelError> {
+        self.ensure_not_demoted()?;
+        let sections =
+            decode_parked_running_state(state, DENSE_GQA_RUNNING_STATE_MAGIC, &self.topology)?;
+        if !sections.is_empty() {
+            return Err(ModelError::InvalidConfig(format!(
+                "DenseGqaModel expected 0 running state sections, got {}",
+                sections.len()
+            )));
+        }
+        self.ensure_backend_ready()?;
+        let rt = Arc::clone(&self.rt);
+        let num_layers = self.config.num_layers;
+        let topology = &self.topology;
+        let backend = self.backend.as_mut().expect("ensured above");
+        if seq_slot >= backend.seq_slots.len() {
+            return Err(ModelError::InvalidConfig(format!(
+                "seq_slot {seq_slot} out of bounds {}",
+                backend.seq_slots.len()
+            )));
+        }
+        let live_seq_len = backend.seq_slots[seq_slot].seq_len;
+        let kv_page_tokens = backend.kv_page_tokens;
+        validate_restore_page_counts(
+            topology,
+            keep_pages,
+            pages.len(),
+            state.token_count,
+            live_seq_len,
+            kv_page_tokens,
+        )?;
+        for l in 0..num_layers {
+            if keep_pages > backend.seq_slots[seq_slot].layer_pages[l].len() {
+                return Err(ModelError::InvalidConfig(format!(
+                    "restore keep_pages {keep_pages} exceeds allocated layer {l} pages {}",
+                    backend.seq_slots[seq_slot].layer_pages[l].len()
+                )));
+            }
+        }
+        let expected_page_bytes = num_layers
+            .checked_mul(2)
+            .and_then(|v| v.checked_mul(backend.kv_page_bytes))
+            .ok_or_else(|| ModelError::InvalidConfig("restore page size overflow".into()))?;
+        for (i, p) in pages.iter().enumerate() {
+            if p.len() != expected_page_bytes {
+                return Err(ModelError::ShapeMismatch(format!(
+                    "restore_kv_pages_and_state page[{i}] len {} != expected {expected_page_bytes}",
+                    p.len()
+                )));
+            }
+        }
+
+        backend.invalidate_slot_graphs(&rt, seq_slot);
+        for l in 0..num_layers {
+            let lp = &mut backend.seq_slots[seq_slot].layer_pages[l];
+            for h in lp.drain(keep_pages..) {
+                backend.kv_allocator.free_page(h)?;
+            }
+            backend.seq_slots[seq_slot].gpu_bt_pages[l].truncate(keep_pages);
+        }
+        backend.seq_slots[seq_slot].seq_len =
+            keep_pages.saturating_mul(kv_page_tokens).min(live_seq_len);
+        let _ = backend
+            .kv_allocator
+            .reclaim_empty_superblocks(&mut backend.kv_arena);
+
+        if pages.is_empty() {
+            backend.seq_slots[seq_slot].seq_len = state.token_count;
+            return Ok(state.token_count);
+        }
+
+        let mut allocated: Vec<Vec<KvPageHandle>> = Vec::with_capacity(pages.len());
+        let alloc_res: Result<(), ModelError> = (|| {
+            for _ in 0..pages.len() {
+                let mut layer_handles = Vec::with_capacity(num_layers);
+                for _ in 0..num_layers {
+                    layer_handles.push(backend.alloc_kv_page(&rt)?);
+                }
+                allocated.push(layer_handles);
+            }
+            Ok(())
+        })();
+        if let Err(e) = alloc_res {
+            for page_handles in allocated {
+                for h in page_handles {
+                    let _ = backend.kv_allocator.free_page(h);
+                }
+            }
+            let _ = backend
+                .kv_allocator
+                .reclaim_empty_superblocks(&mut backend.kv_arena);
+            return Err(e);
+        }
+
+        let import_res: Result<(), ModelError> = (|| {
+            let mut span_pages: Vec<Vec<PagedKvLayerSpan>> = Vec::with_capacity(allocated.len());
+            for layer_handles in &allocated {
+                span_pages.push(backend.handles_to_spans(layer_handles)?);
+            }
+            let reqs: Vec<(&[u8], &[PagedKvLayerSpan])> = pages
+                .iter()
+                .zip(span_pages.iter())
+                .map(|(&blob, spans)| (blob, spans.as_slice()))
+                .collect();
+            import_paged_kv_pages_staged(&rt, &mut backend.park_staging, &reqs)
+        })();
+        if let Err(e) = import_res {
+            for page_handles in allocated {
+                for h in page_handles {
+                    let _ = backend.kv_allocator.free_page(h);
+                }
+            }
+            let _ = backend
+                .kv_allocator
+                .reclaim_empty_superblocks(&mut backend.kv_arena);
+            return Err(e);
+        }
+
+        for page_handles in allocated {
+            for (l, h) in page_handles.into_iter().enumerate() {
+                backend.seq_slots[seq_slot].layer_pages[l].push(h);
+            }
+        }
+        backend.seq_slots[seq_slot].seq_len = state.token_count;
+        Ok(state.token_count)
+    }
+}
+
+impl WarmRamStandby for DenseGqaModel {
+    fn is_demoted(&self) -> bool {
+        self.is_demoted
+    }
+
+    fn warm_ram_demote_extra_bytes(&self) -> usize {
+        if self.is_demoted {
+            return 0;
+        }
+        self.weights_buf
+            .len()
+            .saturating_sub(self.warm_weights_bundle.shadow_bytes())
+            .saturating_add(
+                self.abl4_buf
+                    .len()
+                    .saturating_sub(self.warm_abl4_bundle.shadow_bytes()),
+            )
+    }
+
+    fn demote_to_warm_ram(&mut self) -> Result<usize, ModelError> {
+        if self.is_demoted {
+            return Ok(0);
+        }
+        self.rt.bind_current_thread()?;
+        self.rt.blocking_sync_compute()?;
+        self.rt.blocking_sync_copy()?;
+
+        if self.weights_bytes > 0 {
+            let w_slices = [WarmGpuSlice::new(
+                self.weights_buf.dev_ptr(),
+                self.weights_buf.len(),
+            )];
+            self.warm_weights_bundle
+                .demote_gpu_slices_to_warm_ram(&w_slices, self.rt.copy_stream)?;
+        }
+        if self.abl4_bytes > 0 {
+            let a_slices = [WarmGpuSlice::new(
+                self.abl4_buf.dev_ptr(),
+                self.abl4_buf.len(),
+            )];
+            self.warm_abl4_bundle
+                .demote_gpu_slices_to_warm_ram(&a_slices, self.rt.copy_stream)?;
+        }
+
+        let freed = self.vram_used_bytes();
+        if let Some(ref mut state) = self.backend {
+            state.invalidate_all_graphs(&self.rt);
+            state.reset_all_seq_slots()?;
+            state.vmm.unmap_all()?;
+            state.scratch.release();
+            state.slot_bt_buf = GpuBuffer::empty(&self.rt);
+            state.park_staging = None;
+        }
+        self.weights_buf = GpuBuffer::empty(&self.rt);
+        self.abl4_buf = GpuBuffer::empty(&self.rt);
+        self.is_demoted = true;
+        Ok(freed)
+    }
+
+    fn promote_from_warm_ram(&mut self) -> Result<usize, ModelError> {
+        if !self.is_demoted {
+            return Ok(0);
+        }
+        self.rt.bind_current_thread()?;
+
+        if self.weights_bytes > 0 && !self.warm_weights_bundle.is_populated() {
+            return Err(ModelError::InvalidConfig(
+                "DenseGqaModel warm RAM weight shadow was evicted; reload required".into(),
+            ));
+        }
+        if self.abl4_bytes > 0 && !self.warm_abl4_bundle.is_populated() {
+            return Err(ModelError::InvalidConfig(
+                "DenseGqaModel warm RAM ABL4 shadow was evicted; reload required".into(),
+            ));
+        }
+
+        let promote_res: Result<usize, ModelError> = (|| {
+            let rebuilt_backend = if let Some(ref mut state) = self.backend {
+                let slab_bytes = state.vmm.slab_bytes();
+                let mut mapped_ptrs = Vec::with_capacity(state.vmm.slab_count());
+                for idx in 0..state.vmm.slab_count() {
+                    mapped_ptrs.push(state.vmm.map_slab(idx)?);
+                }
+                for ptr in mapped_ptrs {
+                    self.rt
+                        .memset_async(ptr, 0, slab_bytes, self.rt.compute_stream)?;
+                }
+                let new_scratch = DenseGqaScratch::alloc(
+                    &self.rt,
+                    &self.config,
+                    self.compute_dtype,
+                    state.scratch.max_tokens,
+                    state.scratch.max_pages_per_layer,
+                )?;
+                let new_slot_bt_buf =
+                    GpuBuffer::alloc_zeroed(&self.rt, state.slot_bt_bytes, self.rt.compute_stream)?;
+                let kv_half_bytes = (state.v_cache_base - state.k_cache_base) as usize;
+                let new_kv_arena = TwoSidedSuperblockArena::new(
+                    state.k_cache_base,
+                    kv_half_bytes,
+                    SUPERBLOCK_BYTES,
+                );
+                let new_kv_allocator =
+                    PagedKvAllocator::for_arena(&new_kv_arena, state.kv_page_bytes)?;
+                Some((new_scratch, new_slot_bt_buf, new_kv_arena, new_kv_allocator))
+            } else {
+                None
+            };
+
+            let new_weights_buf = if self.weights_bytes > 0 {
+                let buf = GpuBuffer::alloc_zeroed(
+                    &self.rt,
+                    self.weights_bytes as usize,
+                    self.rt.copy_stream,
+                )?;
+                let w_slices = [WarmGpuSlice::new(buf.dev_ptr(), buf.len())];
+                self.warm_weights_bundle
+                    .promote_warm_ram_to_gpu(&w_slices, self.rt.copy_stream)?;
+                buf
+            } else {
+                GpuBuffer::empty(&self.rt)
+            };
+
+            let new_abl4_buf = if self.abl4_bytes > 0 {
+                let buf = GpuBuffer::alloc_zeroed(&self.rt, self.abl4_bytes, self.rt.copy_stream)?;
+                let a_slices = [WarmGpuSlice::new(buf.dev_ptr(), buf.len())];
+                self.warm_abl4_bundle
+                    .promote_warm_ram_to_gpu(&a_slices, self.rt.copy_stream)?;
+                buf
+            } else {
+                GpuBuffer::empty(&self.rt)
+            };
+
+            self.rt.blocking_sync_compute()?;
+            self.rt.blocking_sync_copy()?;
+
+            if self.weights_bytes > 0 {
+                let old_base = self.weights_slab;
+                let new_base = new_weights_buf.dev_ptr();
+                self.embed_tokens.rebase(old_base, new_base);
+                self.final_norm = rebase_ptr(self.final_norm, old_base, new_base);
+                self.lm_head.rebase(old_base, new_base);
+                for layer in &mut self.layers {
+                    layer.rebase(old_base, new_base);
+                }
+                self.weights_slab = new_base;
+            }
+            self.weights_buf = new_weights_buf;
+
+            if self.abl4_bytes > 0 {
+                let old_abl = self.abl4_slab;
+                let new_abl = new_abl4_buf.dev_ptr();
+                for layer in &mut self.abl4_layers {
+                    layer.rebase(old_abl, new_abl);
+                }
+                self.abl4_slab = new_abl;
+            }
+            self.abl4_buf = new_abl4_buf;
+
+            if let (
+                Some(state),
+                Some((new_scratch, new_slot_bt_buf, new_kv_arena, new_kv_allocator)),
+            ) = (self.backend.as_mut(), rebuilt_backend)
+            {
+                let slots_n = state.seq_slots.len();
+                state.scratch = new_scratch;
+                state.slot_bt_buf = new_slot_bt_buf;
+                state.kv_arena = new_kv_arena;
+                state.kv_allocator = new_kv_allocator;
+                state.seq_slots = (0..slots_n)
+                    .map(|_| DenseGqaSeqSlot::new(self.config.num_layers))
+                    .collect();
+                state.decode_graphs.invalidate_all();
+            }
+
+            self.is_demoted = false;
+            Ok(self.vram_used_bytes())
+        })();
+
+        if let Err(e) = promote_res {
+            let _ = self.rt.blocking_sync_compute();
+            let _ = self.rt.blocking_sync_copy();
+            if let Some(ref mut state) = self.backend {
+                let _ = state.vmm.unmap_all();
+            }
+            self.is_demoted = true;
+            return Err(e);
+        }
+        promote_res
     }
 }
 
@@ -3735,6 +4432,7 @@ impl ModelBackend for DenseGqaModel {
         dst_slot: usize,
         prefix_len: usize,
     ) -> Result<bool, ModelError> {
+        self.ensure_not_demoted()?;
         self.ensure_backend_ready()?;
         if src_slot == dst_slot {
             return self.rewind_seq(src_slot, prefix_len);
@@ -3759,11 +4457,11 @@ impl ModelBackend for DenseGqaModel {
             }
         }
         state.seq_slots[dst_slot].seq_len = 0;
+        let _ = state
+            .kv_allocator
+            .reclaim_empty_superblocks(&mut state.kv_arena);
 
         if prefix_len == 0 {
-            let _ = state
-                .kv_allocator
-                .reclaim_empty_superblocks(&mut state.kv_arena);
             return Ok(true);
         }
 
@@ -3772,17 +4470,72 @@ impl ModelBackend for DenseGqaModel {
         let has_partial = !prefix_len.is_multiple_of(page_tokens);
         let num_layers = self.config.num_layers;
 
+        let mut partial_pages = Vec::with_capacity(if has_partial { num_layers } else { 0 });
+        if has_partial {
+            let mut queued_any = false;
+            for l in 0..num_layers {
+                let src_h = state.seq_slots[src_slot].layer_pages[l][full_pages];
+                let dst_h = match state.alloc_kv_page(&rt) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        if queued_any {
+                            let _ = rt.blocking_sync_compute();
+                            let _ = rt.blocking_sync_copy();
+                        }
+                        for ph in partial_pages {
+                            let _ = state.kv_allocator.free_page(ph);
+                        }
+                        let _ = state
+                            .kv_allocator
+                            .reclaim_empty_superblocks(&mut state.kv_arena);
+                        return Err(e);
+                    }
+                };
+                if let Err(e) = state.copy_kv_page_dtod(&rt, src_h, dst_h) {
+                    let _ = rt.blocking_sync_compute();
+                    let _ = rt.blocking_sync_copy();
+                    let _ = state.kv_allocator.free_page(dst_h);
+                    for ph in partial_pages {
+                        let _ = state.kv_allocator.free_page(ph);
+                    }
+                    let _ = state
+                        .kv_allocator
+                        .reclaim_empty_superblocks(&mut state.kv_arena);
+                    return Err(e);
+                }
+                queued_any = true;
+                partial_pages.push(dst_h);
+            }
+        }
+
+        let mut retained = Vec::with_capacity(num_layers * full_pages);
         for l in 0..num_layers {
             for p_idx in 0..full_pages {
                 let h = state.seq_slots[src_slot].layer_pages[l][p_idx];
-                state.kv_allocator.retain_page(h)?;
-                state.seq_slots[dst_slot].layer_pages[l].push(h);
+                if let Err(e) = state.kv_allocator.retain_page(h) {
+                    if !partial_pages.is_empty() {
+                        let _ = rt.blocking_sync_compute();
+                        let _ = rt.blocking_sync_copy();
+                    }
+                    for rh in retained {
+                        let _ = state.kv_allocator.free_page(rh);
+                    }
+                    for ph in partial_pages {
+                        let _ = state.kv_allocator.free_page(ph);
+                    }
+                    let _ = state
+                        .kv_allocator
+                        .reclaim_empty_superblocks(&mut state.kv_arena);
+                    return Err(ModelError::Kv(e));
+                }
+                retained.push(h);
             }
+        }
+
+        for (l, dst_layer) in state.seq_slots[dst_slot].layer_pages.iter_mut().enumerate() {
+            dst_layer.extend_from_slice(&retained[l * full_pages..(l + 1) * full_pages]);
             if has_partial {
-                let src_h = state.seq_slots[src_slot].layer_pages[l][full_pages];
-                let dst_h = state.alloc_kv_page()?;
-                state.copy_kv_page_dtod(&rt, src_h, dst_h)?;
-                state.seq_slots[dst_slot].layer_pages[l].push(dst_h);
+                dst_layer.push(partial_pages[l]);
             }
         }
         state.seq_slots[dst_slot].seq_len = prefix_len;
@@ -3824,6 +4577,9 @@ impl ModelBackend for DenseGqaModel {
     }
 
     fn vram_used_bytes(&self) -> usize {
+        if self.is_demoted {
+            return 0;
+        }
         let base = self.weights_buf.len() + self.abl4_buf.len();
         if let Some(ref state) = self.backend {
             base + state.scratch.byte_len() + state.slot_bt_buf.len() + state.vmm.mapped_bytes()
@@ -3833,12 +4589,452 @@ impl ModelBackend for DenseGqaModel {
     }
 
     fn host_ram_used_bytes(&self) -> usize {
-        self.backend.as_ref().map_or(0, |state| {
-            state.readback.host_bytes() + state.step_staging.byte_len()
-        })
+        let warm = self.warm_weights_bundle.shadow_bytes() + self.warm_abl4_bundle.shadow_bytes();
+        let backend_host = self.backend.as_ref().map_or(0, |state| {
+            state.readback.host_bytes()
+                + state.step_staging.byte_len()
+                + state.park_staging.as_ref().map_or(0, PinnedHostMmap::len)
+        });
+        warm + backend_host
+    }
+
+    fn as_prefix_parkable(&mut self) -> Option<&mut dyn PrefixParkable> {
+        Some(self)
     }
 
     fn as_vram_shrinkable(&mut self) -> Option<&mut dyn VramShrinkable> {
         Some(self)
+    }
+
+    fn as_warm_ram_standby(&mut self) -> Option<&mut dyn WarmRamStandby> {
+        Some(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use caldera_cuda::VramBrokerConfig;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static UNIT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct UnitTempDir {
+        path: PathBuf,
+    }
+
+    impl UnitTempDir {
+        fn new(tag: &str) -> Self {
+            let seq = UNIT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "caldera_dense_gqa_unit_{tag}_{}_{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for UnitTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn unit_lcg(seed: &mut u64, scale: f32) -> f32 {
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let u = ((*seed >> 32) as u32 as f32) / (u32::MAX as f32);
+        (u * 2.0 - 1.0) * scale
+    }
+
+    fn write_gguf_s(out: &mut Vec<u8>, s: &str) {
+        out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    fn write_gguf_skv(out: &mut Vec<u8>, k: &str, v: &str) {
+        write_gguf_s(out, k);
+        out.extend_from_slice(&8u32.to_le_bytes());
+        write_gguf_s(out, v);
+    }
+
+    fn write_gguf_ukv(out: &mut Vec<u8>, k: &str, v: u32) {
+        write_gguf_s(out, k);
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_gguf_fkv(out: &mut Vec<u8>, k: &str, v: f32) {
+        write_gguf_s(out, k);
+        out.extend_from_slice(&6u32.to_le_bytes());
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn build_tiny_dense_gguf(path: &Path, num_layers: usize, ctx_len: usize, seed0: u64) {
+        struct TSpec {
+            name: String,
+            dims: Vec<u64>,
+            ggml_type: u32,
+            data: Vec<u8>,
+        }
+        let mut seed = seed0;
+        let mk_bf16 = |s: &mut u64, name: String, rows: usize, cols: usize, sc: f32| -> TSpec {
+            let mut data = Vec::with_capacity(rows * cols * 2);
+            for _ in 0..(rows * cols) {
+                data.extend_from_slice(&f32_to_bf16(unit_lcg(s, sc)).to_le_bytes());
+            }
+            TSpec {
+                name,
+                dims: vec![cols as u64, rows as u64],
+                ggml_type: 30,
+                data,
+            }
+        };
+        let mk_norm = |s: &mut u64, name: String, len: usize| -> TSpec {
+            let mut data = Vec::with_capacity(len * 4);
+            for _ in 0..len {
+                let v = 1.0 + unit_lcg(s, 0.1);
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+            TSpec {
+                name,
+                dims: vec![len as u64],
+                ggml_type: 0,
+                data,
+            }
+        };
+
+        let v = 64usize;
+        let h = 64usize;
+        let inter = 128usize;
+        let nq = 2usize;
+        let nkv = 1usize;
+        let hd = 32usize;
+        let qd = nq * hd;
+        let kvd = nkv * hd;
+
+        let mut tensors = vec![
+            mk_bf16(&mut seed, "token_embd.weight".into(), v, h, 0.2),
+            mk_norm(&mut seed, "output_norm.weight".into(), h),
+            mk_bf16(&mut seed, "output.weight".into(), v, h, 0.12),
+        ];
+        for l in 0..num_layers {
+            let p = format!("blk.{l}");
+            tensors.push(mk_norm(&mut seed, format!("{p}.attn_norm.weight"), h));
+            tensors.push(mk_norm(&mut seed, format!("{p}.ffn_norm.weight"), h));
+            tensors.push(mk_bf16(
+                &mut seed,
+                format!("{p}.attn_q.weight"),
+                qd,
+                h,
+                0.15,
+            ));
+            tensors.push(mk_bf16(
+                &mut seed,
+                format!("{p}.attn_k.weight"),
+                kvd,
+                h,
+                0.15,
+            ));
+            tensors.push(mk_bf16(
+                &mut seed,
+                format!("{p}.attn_v.weight"),
+                kvd,
+                h,
+                0.15,
+            ));
+            tensors.push(mk_bf16(
+                &mut seed,
+                format!("{p}.attn_output.weight"),
+                h,
+                qd,
+                0.12,
+            ));
+            tensors.push(mk_norm(&mut seed, format!("{p}.attn_q_norm.weight"), hd));
+            tensors.push(mk_norm(&mut seed, format!("{p}.attn_k_norm.weight"), hd));
+            tensors.push(mk_bf16(
+                &mut seed,
+                format!("{p}.ffn_gate.weight"),
+                inter,
+                h,
+                0.12,
+            ));
+            tensors.push(mk_bf16(
+                &mut seed,
+                format!("{p}.ffn_up.weight"),
+                inter,
+                h,
+                0.12,
+            ));
+            tensors.push(mk_bf16(
+                &mut seed,
+                format!("{p}.ffn_down.weight"),
+                h,
+                inter,
+                0.12,
+            ));
+        }
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        out.extend_from_slice(&12u64.to_le_bytes());
+        write_gguf_skv(&mut out, "general.architecture", "qwen3");
+        write_gguf_skv(&mut out, "general.name", "unit-dense-gqa");
+        write_gguf_ukv(&mut out, "qwen3.vocab_size", v as u32);
+        write_gguf_ukv(&mut out, "qwen3.embedding_length", h as u32);
+        write_gguf_ukv(&mut out, "qwen3.feed_forward_length", inter as u32);
+        write_gguf_ukv(&mut out, "qwen3.block_count", num_layers as u32);
+        write_gguf_ukv(&mut out, "qwen3.attention.head_count", nq as u32);
+        write_gguf_ukv(&mut out, "qwen3.attention.head_count_kv", nkv as u32);
+        write_gguf_ukv(&mut out, "qwen3.attention.key_length", hd as u32);
+        write_gguf_ukv(&mut out, "qwen3.context_length", ctx_len as u32);
+        write_gguf_fkv(&mut out, "qwen3.attention.layer_norm_rms_epsilon", 1e-6);
+        write_gguf_fkv(&mut out, "qwen3.rope.freq_base", 10000.0);
+
+        let mut offsets = Vec::with_capacity(tensors.len());
+        let mut rel = 0usize;
+        for t in &tensors {
+            rel = align_up(rel, 32);
+            offsets.push(rel as u64);
+            rel += t.data.len();
+        }
+        for (t, &off) in tensors.iter().zip(offsets.iter()) {
+            write_gguf_s(&mut out, &t.name);
+            out.extend_from_slice(&(t.dims.len() as u32).to_le_bytes());
+            for &d in &t.dims {
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            out.extend_from_slice(&t.ggml_type.to_le_bytes());
+            out.extend_from_slice(&off.to_le_bytes());
+        }
+        let data_base = align_up(out.len(), 32);
+        out.resize(data_base, 0);
+        for (t, &off) in tensors.iter().zip(offsets.iter()) {
+            let target = data_base + (off as usize);
+            if out.len() < target {
+                out.resize(target, 0);
+            }
+            out.extend_from_slice(&t.data);
+        }
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn dense_gqa_clone_seq_prefix_partial_oom_transactional_rollback() {
+        let Ok(rt) = CudaRuntime::new(0) else {
+            return;
+        };
+        let tmp = UnitTempDir::new("clone_oom");
+        let gguf_path = tmp.path.join("tiny4l.gguf");
+        build_tiny_dense_gguf(&gguf_path, 4, 2048, 0x4242_0001);
+        let gguf = GgufFile::open(&gguf_path).unwrap();
+
+        let mut ref_model = DenseGqaModel::open_backend_gguf_sm89_ptx(
+            &rt,
+            None,
+            &gguf,
+            2048,
+            2,
+            Some(2 * SUPERBLOCK_BYTES),
+        )
+        .unwrap();
+        let page_tokens = ref_model.park_page_tokens();
+        let src_len = page_tokens + 5;
+        let clone_len = page_tokens + 3;
+        let prompt: Vec<u32> = (0..src_len).map(|i| ((i * 7 + 3) % 64) as u32).collect();
+        let _ = ref_model.prefill_chunk(0, &prompt, &[]).unwrap();
+        let ref_dec = ref_model.decode_one(0, 19, true).unwrap();
+
+        let mut model = DenseGqaModel::open_backend_gguf_sm89_ptx(
+            &rt,
+            None,
+            &gguf,
+            2048,
+            2,
+            Some(2 * SUPERBLOCK_BYTES),
+        )
+        .unwrap();
+        let _ = model.prefill_chunk(0, &prompt, &[]).unwrap();
+        let pages_before = model
+            .backend
+            .as_ref()
+            .unwrap()
+            .kv_allocator
+            .allocated_pages();
+        assert_eq!(pages_before, 8);
+
+        let mut blockers = Vec::new();
+        {
+            let st = model.backend.as_mut().unwrap();
+            let cap = st.kv_allocator.capacity_pages();
+            assert!(cap > pages_before + 2);
+            let drain_n = cap - pages_before - 2;
+            for _ in 0..drain_n {
+                blockers.push(st.alloc_kv_page(&rt).unwrap());
+            }
+        }
+        let allocated_with_blockers = model
+            .backend
+            .as_ref()
+            .unwrap()
+            .kv_allocator
+            .allocated_pages();
+
+        let err = model.clone_seq_prefix(0, 1, clone_len);
+        assert!(err.is_err());
+        assert_eq!(model.seq_len(1), 0);
+        {
+            let st = model.backend.as_ref().unwrap();
+            for l in 0..4 {
+                assert!(st.seq_slots[1].layer_pages[l].is_empty());
+                assert_eq!(st.seq_slots[0].layer_pages[l].len(), 2);
+                for &h in &st.seq_slots[0].layer_pages[l] {
+                    assert_eq!(st.kv_allocator.page_refcount(h), 1);
+                }
+            }
+            assert_eq!(st.kv_allocator.allocated_pages(), allocated_with_blockers);
+        }
+
+        {
+            let st = model.backend.as_mut().unwrap();
+            for h in blockers {
+                st.kv_allocator.free_page(h).unwrap();
+            }
+            let _ = st.kv_allocator.reclaim_empty_superblocks(&mut st.kv_arena);
+            assert_eq!(st.kv_allocator.allocated_pages(), pages_before);
+        }
+
+        let dst_prompt: Vec<u32> = (0..(page_tokens + 4))
+            .map(|i| ((i * 11 + 9) % 64) as u32)
+            .collect();
+        let _ = model.prefill_chunk(1, &dst_prompt, &[]).unwrap();
+        assert_eq!(model.seq_len(1), dst_prompt.len());
+
+        let got_dec = model.decode_one(0, 19, true).unwrap();
+        assert_eq!(got_dec.argmax_token, ref_dec.argmax_token);
+        assert_eq!(got_dec.logits_f32, ref_dec.logits_f32);
+    }
+
+    #[test]
+    fn dense_gqa_pair_slab_regrow_cap_atomic_v_oom_owner_guard_and_warm_abl4() {
+        let Ok(rt) = CudaRuntime::new(0) else {
+            return;
+        };
+        let tmp = UnitTempDir::new("pair_regrow");
+        let gguf_path = tmp.path.join("tiny8l.gguf");
+        build_tiny_dense_gguf(&gguf_path, 8, 131_072, 0x4242_0002);
+        let gguf = GgufFile::open(&gguf_path).unwrap();
+
+        let slab = SUPERBLOCK_BYTES;
+        let tight_broker = VramBroker::new(
+            &rt,
+            VramBrokerConfig {
+                budget_bytes: Some(slab),
+                headroom_bytes: 0,
+                slab_bytes: slab,
+                enforce_live_headroom: false,
+            },
+        )
+        .unwrap();
+        let oom_open = DenseGqaModel::open_backend_gguf_sm89_ptx(
+            &rt,
+            Some(&tight_broker),
+            &gguf,
+            131_072,
+            2,
+            Some(2 * slab),
+        );
+        assert!(oom_open.is_err());
+        assert!(tight_broker.snapshot().leased_by_owner.is_empty());
+        assert!(tight_broker.is_idle());
+
+        let broker = VramBroker::new(
+            &rt,
+            VramBrokerConfig {
+                budget_bytes: Some(6 * slab),
+                headroom_bytes: 0,
+                slab_bytes: slab,
+                enforce_live_headroom: false,
+            },
+        )
+        .unwrap();
+        let mut model = DenseGqaModel::open_backend_gguf_sm89_ptx(
+            &rt,
+            Some(&broker),
+            &gguf,
+            131_072,
+            2,
+            Some(6 * slab),
+        )
+        .unwrap();
+
+        assert!(Arc::ptr_eq(
+            &model.warm_abl4_bundle(),
+            &model.warm_abl4_bundle
+        ));
+        assert_eq!(broker.snapshot().total_leased_slabs(), 6);
+        assert!(!model.has_unmapped_elastic_vram());
+
+        let shrunk = model.shrink_vram_bytes(4 * slab).unwrap();
+        assert_eq!(shrunk, 4 * slab);
+        assert_eq!(broker.snapshot().total_leased_slabs(), 2);
+        assert!(model.has_unmapped_elastic_vram());
+
+        assert_eq!(model.regrow_vram_bytes(slab).unwrap(), 0);
+        assert_eq!(broker.snapshot().total_leased_slabs(), 2);
+
+        let added_one_pair = model.regrow_vram_bytes(2 * slab).unwrap();
+        assert_eq!(added_one_pair, 2 * slab);
+        assert_eq!(broker.snapshot().total_leased_slabs(), 4);
+        assert!(model.has_unmapped_elastic_vram());
+
+        let transient = broker.borrow_transient(1).unwrap();
+        assert_eq!(broker.snapshot().transient_slabs, 1);
+        assert!(!model.has_unmapped_elastic_vram());
+        let added_under_v_oom = model.regrow_vram_bytes(2 * slab).unwrap();
+        assert_eq!(added_under_v_oom, 0);
+        {
+            let st = model.backend.as_ref().unwrap();
+            for k_slab in 0..st.half_slabs {
+                assert_eq!(
+                    st.vmm.is_slab_mapped(k_slab),
+                    st.vmm.is_slab_mapped(st.half_slabs + k_slab)
+                );
+            }
+        }
+        drop(transient);
+
+        assert!(model.has_unmapped_elastic_vram());
+        let added_last_pair = model.regrow_vram_bytes(2 * slab).unwrap();
+        assert_eq!(added_last_pair, 2 * slab);
+        assert_eq!(broker.snapshot().total_leased_slabs(), 6);
+        assert!(!model.has_unmapped_elastic_vram());
+
+        let _ = model.demote_to_warm_ram().unwrap();
+        assert!(model.is_demoted());
+        assert!(!model.has_unmapped_elastic_vram());
+        assert_eq!(broker.snapshot().total_leased_slabs(), 0);
+
+        let blocker = broker.borrow_transient(5).unwrap();
+        let prom_err = model.promote_from_warm_ram();
+        assert!(prom_err.is_err());
+        assert!(model.is_demoted());
+        assert_eq!(broker.snapshot().total_leased_slabs(), 0);
+        drop(blocker);
+
+        let promoted = model.promote_from_warm_ram().unwrap();
+        assert!(promoted > 0);
+        assert!(!model.is_demoted());
+        assert_eq!(broker.snapshot().total_leased_slabs(), 6);
+
+        drop(model);
+        assert!(broker.snapshot().leased_by_owner.is_empty());
+        assert!(broker.is_idle());
     }
 }

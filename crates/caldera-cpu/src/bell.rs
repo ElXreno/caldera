@@ -434,6 +434,7 @@ pub struct BellStats {
     pub executed_cpu_tasks: u64,
     pub bypassed_gpu_tasks: u64,
     pub disk_fallbacks: u64,
+    pub disk_fallback_ns: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -613,6 +614,7 @@ struct BellSharedState {
     executed_cpu_tasks: AtomicU64,
     bypassed_gpu_tasks: AtomicU64,
     disk_fallbacks: AtomicU64,
+    disk_fallback_ns: AtomicU64,
     timing_dispatches: AtomicU64,
     timing_tasks: AtomicU64,
     timing_bytes: AtomicU64,
@@ -1410,6 +1412,7 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
             let mut total_executed_cpu = 0u32;
             let mut bypassed_gpu = 0u32;
             let mut disk_fallbacks = 0u32;
+            let mut disk_fallback_ns = 0u64;
             let mut any_error = st.fatal_error.load(Ordering::Acquire);
             let mut acquire_ns = 0u64;
             let mut pack_ns = 0u64;
@@ -1456,6 +1459,7 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
                             any_error = true;
                             continue;
                         }
+                        let t_fb = std::time::Instant::now();
                         let acquired = st.source.acquire_expert(
                             layer,
                             task.expert_id,
@@ -1472,6 +1476,7 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
                             }
                             Ok(ExpertWeights::DiskFallback { len }) => {
                                 disk_fallbacks += 1;
+                                disk_fallback_ns += t_fb.elapsed().as_nanos() as u64;
                                 if len < need_blob_bytes
                                     || scratch.fallback_bufs[idx].len() < need_blob_bytes
                                 {
@@ -1635,6 +1640,7 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
                         continue;
                     }
 
+                    let t_fb = std::time::Instant::now();
                     let acquired = st.source.acquire_expert(
                         layer,
                         task.expert_id,
@@ -1652,6 +1658,7 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
                         }
                         Ok(ExpertWeights::DiskFallback { len }) => {
                             disk_fallbacks += 1;
+                            disk_fallback_ns += t_fb.elapsed().as_nanos() as u64;
                             if len < need_blob_bytes
                                 || scratch.fallback_bufs[idx].len() < need_blob_bytes
                             {
@@ -1775,6 +1782,8 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
                 .fetch_add(bypassed_gpu as u64, Ordering::Relaxed);
             st.disk_fallbacks
                 .fetch_add(disk_fallbacks as u64, Ordering::Relaxed);
+            st.disk_fallback_ns
+                .fetch_add(disk_fallback_ns, Ordering::Relaxed);
 
             ctrl.done_seq.store(seq, Ordering::SeqCst);
             if st.done_waiter_sleeping.0.load(Ordering::SeqCst) > 0 {
@@ -1894,6 +1903,7 @@ impl MoeBell {
             executed_cpu_tasks: AtomicU64::new(0),
             bypassed_gpu_tasks: AtomicU64::new(0),
             disk_fallbacks: AtomicU64::new(0),
+            disk_fallback_ns: AtomicU64::new(0),
             timing_dispatches: AtomicU64::new(0),
             timing_tasks: AtomicU64::new(0),
             timing_bytes: AtomicU64::new(0),
@@ -2282,6 +2292,7 @@ impl MoeBell {
             executed_cpu_tasks: self.state.executed_cpu_tasks.load(Ordering::Relaxed),
             bypassed_gpu_tasks: self.state.bypassed_gpu_tasks.load(Ordering::Relaxed),
             disk_fallbacks: self.state.disk_fallbacks.load(Ordering::Relaxed),
+            disk_fallback_ns: self.state.disk_fallback_ns.load(Ordering::Relaxed),
         }
     }
 

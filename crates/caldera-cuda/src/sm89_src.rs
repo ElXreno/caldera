@@ -2825,7 +2825,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void sm89_flash_attn_prefill_bf1
     u32 head_dim,
     u32 page_size,
     float scale,
-    u32 causal
+    u32 causal,
+    u32 sliding_window
 ) {
     u32 qh = blockIdx.x;
     u32 tq_base = blockIdx.y * 4u;
@@ -2856,13 +2857,20 @@ extern "C" __global__ __launch_bounds__(128, 4) void sm89_flash_attn_prefill_bf1
     u32 cta_kv_end = causal ? (past_len + max_tq_in_cta + 1u) : total_kv_len;
     if (cta_kv_end > total_kv_len) cta_kv_end = total_kv_len;
 
+    u32 min_q_kv_end = causal ? (past_len + tq_base + 1u) : total_kv_len;
+    if (min_q_kv_end > total_kv_len) min_q_kv_end = total_kv_len;
+    u32 cta_kv_start = (sliding_window > 0u && min_q_kv_end > sliding_window)
+        ? (min_q_kv_end - sliding_window) : 0u;
+
     u32 q_kv_end = causal ? (past_len + tq + 1u) : total_kv_len;
     if (q_kv_end > total_kv_len) q_kv_end = total_kv_len;
+    u32 q_kv_start = (sliding_window > 0u && q_kv_end > sliding_window)
+        ? (q_kv_end - sliding_window) : 0u;
 
     __shared__ u16 s_k[16][264];
     __shared__ u16 s_v[16][264];
 
-    for (u32 t0 = 0u; t0 < cta_kv_end; t0 += 16u) {
+    for (u32 t0 = cta_kv_start; t0 < cta_kv_end; t0 += 16u) {
         u32 tile_len = (cta_kv_end - t0 < 16u) ? (cta_kv_end - t0) : 16u;
         u32 total_elems = tile_len * head_dim;
         for (u32 idx = tid; idx < total_elems; idx += 128u) {
@@ -2884,7 +2892,9 @@ extern "C" __global__ __launch_bounds__(128, 4) void sm89_flash_attn_prefill_bf1
 
         if (valid_q) {
             for (u32 s = 0u; s < tile_len; ++s) {
-                if (t0 + s >= q_kv_end) break;
+                u32 kt = t0 + s;
+                if (kt < q_kv_start) continue;
+                if (kt >= q_kv_end) break;
                 float dot = 0.0f;
 #pragma unroll
                 for (u32 j = 0u; j < 8u; ++j) {
@@ -2940,7 +2950,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void sm89_flash_attn_prefill_fp8
     float scale,
     float k_scale,
     float v_scale,
-    u32 causal
+    u32 causal,
+    u32 sliding_window
 ) {
     u32 qh = blockIdx.x;
     u32 tq_base = blockIdx.y * 4u;
@@ -2972,13 +2983,20 @@ extern "C" __global__ __launch_bounds__(128, 4) void sm89_flash_attn_prefill_fp8
     u32 cta_kv_end = causal ? (past_len + max_tq_in_cta + 1u) : total_kv_len;
     if (cta_kv_end > total_kv_len) cta_kv_end = total_kv_len;
 
+    u32 min_q_kv_end = causal ? (past_len + tq_base + 1u) : total_kv_len;
+    if (min_q_kv_end > total_kv_len) min_q_kv_end = total_kv_len;
+    u32 cta_kv_start = (sliding_window > 0u && min_q_kv_end > sliding_window)
+        ? (min_q_kv_end - sliding_window) : 0u;
+
     u32 q_kv_end = causal ? (past_len + tq + 1u) : total_kv_len;
     if (q_kv_end > total_kv_len) q_kv_end = total_kv_len;
+    u32 q_kv_start = (sliding_window > 0u && q_kv_end > sliding_window)
+        ? (q_kv_end - sliding_window) : 0u;
 
     __shared__ u8 s_k[16][264];
     __shared__ u8 s_v[16][264];
 
-    for (u32 t0 = 0u; t0 < cta_kv_end; t0 += 16u) {
+    for (u32 t0 = cta_kv_start; t0 < cta_kv_end; t0 += 16u) {
         u32 tile_len = (cta_kv_end - t0 < 16u) ? (cta_kv_end - t0) : 16u;
         u32 total_elems = tile_len * head_dim;
         for (u32 idx = tid; idx < total_elems; idx += 128u) {
@@ -3000,7 +3018,9 @@ extern "C" __global__ __launch_bounds__(128, 4) void sm89_flash_attn_prefill_fp8
 
         if (valid_q) {
             for (u32 s = 0u; s < tile_len; ++s) {
-                if (t0 + s >= q_kv_end) break;
+                u32 kt = t0 + s;
+                if (kt < q_kv_start) continue;
+                if (kt >= q_kv_end) break;
                 float dot = 0.0f;
 #pragma unroll
                 for (u32 j = 0u; j < 8u; ++j) {
@@ -3060,7 +3080,8 @@ __device__ __forceinline__ void sm89_flash_attn_decode_core(
     float scale,
     float k_scale,
     float v_scale,
-    u32 causal
+    u32 causal,
+    u32 sliding_window
 ) {
     u32 qh = blockIdx.x;
     u32 tq = blockIdx.y;
@@ -3072,10 +3093,14 @@ __device__ __forceinline__ void sm89_flash_attn_decode_core(
     u32 eff_total = step_meta ? step_meta[2] : total_kv_len;
     u32 kv_end = causal ? (eff_past + tq + 1u) : eff_total;
     if (kv_end > eff_total) kv_end = eff_total;
+    u32 kv_start = (sliding_window > 0u && kv_end > sliding_window) ? (kv_end - sliding_window) : 0u;
+    u32 kv_span = kv_end - kv_start;
 
-    u32 chunk = (kv_end + num_splits - 1u) / num_splits;
-    u32 t_start = split_idx * chunk;
-    u32 t_end = (t_start + chunk < kv_end) ? (t_start + chunk) : kv_end;
+    u32 chunk = (kv_span + num_splits - 1u) / num_splits;
+    u32 t_start = kv_start + split_idx * chunk;
+    u32 t_end = (t_start < kv_end)
+        ? ((kv_end - t_start < chunk) ? kv_end : (t_start + chunk))
+        : kv_end;
 
     u32 tid = threadIdx.x;
     if (num_splits > 1u && partial_ml && partial_o && t_start >= t_end) {
@@ -3319,12 +3344,13 @@ extern "C" __global__ __launch_bounds__(128, 2) void sm89_flash_attn_decode_bf16
     u32 head_dim,
     u32 page_size,
     float scale,
-    u32 causal
+    u32 causal,
+    u32 sliding_window
 ) {
     sm89_flash_attn_decode_core<false>(
         q, k_cache, v_cache, block_table, step_meta, partial_ml, partial_o, out,
         q_len, past_len, total_kv_len, num_q_heads, num_kv_heads, head_dim,
-        page_size, scale, 1.0f, 1.0f, causal
+        page_size, scale, 1.0f, 1.0f, causal, sliding_window
     );
 }
 
@@ -3347,12 +3373,13 @@ extern "C" __global__ __launch_bounds__(128, 2) void sm89_flash_attn_decode_fp8(
     float scale,
     float k_scale,
     float v_scale,
-    u32 causal
+    u32 causal,
+    u32 sliding_window
 ) {
     sm89_flash_attn_decode_core<true>(
         q, k_cache, v_cache, block_table, step_meta, partial_ml, partial_o, out,
         q_len, past_len, total_kv_len, num_q_heads, num_kv_heads, head_dim,
-        page_size, scale, k_scale, v_scale, causal
+        page_size, scale, k_scale, v_scale, causal, sliding_window
     );
 }
 

@@ -7,7 +7,7 @@ use caldera_hal::DType;
 use std::path::Path;
 use std::sync::Arc;
 
-pub const SM89_MOE_KERNEL_COUNT: usize = 29;
+pub const SM89_MOE_KERNEL_COUNT: usize = 30;
 
 pub fn compile_sm89_moe_ptx_and_cubin(nvrtc: &NvrtcApi) -> Result<(Vec<u8>, Vec<u8>), CudaError> {
     let cache_dir = crate::default_nvrtc_cache_dir();
@@ -422,6 +422,47 @@ pub struct Sm89QsaIndexedAttnParams {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub struct Sm89QsaFullAttnParams {
+    pub q: CuDevicePtr,
+    pub gate: Option<CuDevicePtr>,
+    pub k_cache: CuDevicePtr,
+    pub v_cache: CuDevicePtr,
+    pub block_table: Option<CuDevicePtr>,
+    pub positions: Option<CuDevicePtr>,
+    pub out: CuDevicePtr,
+    pub num_queries: u32,
+    pub num_q_heads: u32,
+    pub num_kv_heads: u32,
+    pub head_dim: u32,
+    pub page_size: u32,
+    pub start_pos: u32,
+    pub total_kv_len: u32,
+    pub q_dtype: DType,
+    pub gate_dtype: DType,
+    pub out_dtype: DType,
+    pub kv_format: Sm89QsaKvFormat,
+    pub causal: bool,
+    pub scale: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Sm89NextnEhConcatParams {
+    pub e_in: CuDevicePtr,
+    pub enorm_w: CuDevicePtr,
+    pub h_in: CuDevicePtr,
+    pub hnorm_w: CuDevicePtr,
+    pub eh_out: CuDevicePtr,
+    pub num_tokens: u32,
+    pub hidden_size: u32,
+    pub hc_count: u32,
+    pub e_dtype: DType,
+    pub enorm_w_dtype: DType,
+    pub hnorm_w_dtype: DType,
+    pub out_dtype: DType,
+    pub eps: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct Sm89PleNgramGatherParams {
     pub ple_table: CuDevicePtr,
     pub token_ids: CuDevicePtr,
@@ -491,6 +532,7 @@ pub struct Sm89MoeKernels {
     qsa_indexed_attn_f32: OwnedKernelFn,
     ple_ngram_gather_f32: OwnedKernelFn,
     ple_gate_conv_f32: OwnedKernelFn,
+    nextn_eh_concat_f32: OwnedKernelFn,
 }
 
 impl Sm89MoeKernels {
@@ -556,6 +598,7 @@ impl Sm89MoeKernels {
         let qsa_indexed_attn_f32 = module.get_function("sm89_qsa_indexed_attn_f32")?;
         let ple_ngram_gather_f32 = module.get_function("sm89_ple_ngram_gather_f32")?;
         let ple_gate_conv_f32 = module.get_function("sm89_ple_gate_conv_f32")?;
+        let nextn_eh_concat_f32 = module.get_function("sm89_nextn_eh_concat_f32")?;
 
         Ok(Arc::new(Self {
             module,
@@ -588,6 +631,7 @@ impl Sm89MoeKernels {
             qsa_indexed_attn_f32,
             ple_ngram_gather_f32,
             ple_gate_conv_f32,
+            nextn_eh_concat_f32,
         }))
     }
 
@@ -634,6 +678,7 @@ impl Sm89MoeKernels {
             &self.qsa_indexed_attn_f32,
             &self.ple_ngram_gather_f32,
             &self.ple_gate_conv_f32,
+            &self.nextn_eh_concat_f32,
         ]
     }
 
@@ -673,6 +718,15 @@ impl Sm89MoeKernels {
         stream: CuStream,
         p: Sm89MoeRouterTopkParams,
     ) -> Result<(), CudaError> {
+        self.launch_moe_router_topk_scaled_f32(stream, p, 1.0)
+    }
+
+    pub fn launch_moe_router_topk_scaled_f32(
+        &self,
+        stream: CuStream,
+        p: Sm89MoeRouterTopkParams,
+        weights_scale: f32,
+    ) -> Result<(), CudaError> {
         if p.num_tokens == 0 || p.top_k == 0 || p.num_experts == 0 {
             return Ok(());
         }
@@ -696,6 +750,7 @@ impl Sm89MoeKernels {
                 KernelArg::U32(p.top_k),
                 KernelArg::U32(u32::from(p.use_sigmoid)),
                 KernelArg::U32(u32::from(p.norm_weights)),
+                KernelArg::F32(weights_scale),
             ],
         )
     }
@@ -1430,6 +1485,77 @@ impl Sm89MoeKernels {
                 KernelArg::U32(u32::from(p.kv_format.is_q8_0())),
                 KernelArg::U32(u32::from(p.causal)),
                 KernelArg::F32(p.scale),
+            ],
+        )
+    }
+
+    pub fn launch_qsa_full_attn_f32(
+        &self,
+        stream: CuStream,
+        p: Sm89QsaFullAttnParams,
+    ) -> Result<(), CudaError> {
+        self.launch_qsa_indexed_attn_f32(
+            stream,
+            Sm89QsaIndexedAttnParams {
+                q: p.q,
+                gate: p.gate,
+                k_cache: p.k_cache,
+                v_cache: p.v_cache,
+                block_table: p.block_table,
+                selected_blocks: 0,
+                selected_counts: 0,
+                positions: p.positions,
+                out: p.out,
+                num_queries: p.num_queries,
+                num_q_heads: p.num_q_heads,
+                num_kv_heads: p.num_kv_heads,
+                head_dim: p.head_dim,
+                page_size: p.page_size,
+                sel_block_size: 1,
+                max_sel: 0,
+                start_pos: p.start_pos,
+                total_kv_len: p.total_kv_len,
+                q_dtype: p.q_dtype,
+                gate_dtype: p.gate_dtype,
+                out_dtype: p.out_dtype,
+                kv_format: p.kv_format,
+                causal: p.causal,
+                scale: p.scale,
+            },
+        )
+    }
+
+    pub fn launch_nextn_eh_concat_f32(
+        &self,
+        stream: CuStream,
+        p: Sm89NextnEhConcatParams,
+    ) -> Result<(), CudaError> {
+        if p.num_tokens == 0 || p.hidden_size == 0 || p.hc_count == 0 {
+            return Ok(());
+        }
+        let e_dt = sm89_moe_dtype_code(p.e_dtype)?;
+        let ew_dt = sm89_moe_dtype_code(p.enorm_w_dtype)?;
+        let hw_dt = sm89_moe_dtype_code(p.hnorm_w_dtype)?;
+        let out_dt = sm89_moe_dtype_code(p.out_dtype)?;
+        self.nextn_eh_concat_f32.launch(
+            stream,
+            (p.num_tokens, 1, 1),
+            (256, 1, 1),
+            0,
+            &[
+                KernelArg::Ptr(p.e_in),
+                KernelArg::Ptr(p.enorm_w),
+                KernelArg::Ptr(p.h_in),
+                KernelArg::Ptr(p.hnorm_w),
+                KernelArg::Ptr(p.eh_out),
+                KernelArg::U32(p.num_tokens),
+                KernelArg::U32(p.hidden_size),
+                KernelArg::U32(p.hc_count),
+                KernelArg::U32(e_dt),
+                KernelArg::U32(ew_dt),
+                KernelArg::U32(hw_dt),
+                KernelArg::U32(out_dt),
+                KernelArg::F32(p.eps),
             ],
         )
     }

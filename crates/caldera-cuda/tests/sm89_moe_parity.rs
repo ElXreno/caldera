@@ -6,6 +6,7 @@ use caldera_cpu::{
     bf16_to_f32, e8m0_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, mxfp4_dot, q4_k_dot, q5_k_dot,
     q6_k_dot, q8_0_dot,
 };
+use caldera_cuda::sm89_moe::{Sm89NextnEhConcatParams, Sm89QsaFullAttnParams};
 use caldera_cuda::{
     CudaRuntime, GpuBuffer, HostMmapBuffer, KernelPackId, NvrtcApi, OwnedCuStream, PinnedHostMmap,
     SM89_MOE_KERNEL_COUNT, SharedDeviceRuntime, Sm89GdnAlphaBetaParams, Sm89GdnConv1dSiluParams,
@@ -2180,5 +2181,396 @@ fn sm89_moe_hc_gdn_qsa_ple_parity() {
         );
         assert!(c_pr >= 0.999999 && e_pr < 1e-4);
         assert!(c_ph >= 0.999999 && e_ph < 1e-4);
+    }
+}
+
+#[test]
+fn sm89_moe_qsa_full_attn_nextn_eh_concat_and_scaled_router_parity() {
+    let Ok(rt) = CudaRuntime::new(0) else {
+        return;
+    };
+    let stream = OwnedCuStream::new_non_blocking(&rt).unwrap();
+    let kernels = Sm89MoeKernels::load_ptx_compute89(&rt, None).unwrap();
+    kernels.verify_zero_local_memory().unwrap();
+
+    let mut rng = 0x2026_1226_8901u64;
+
+    {
+        let m = 7usize;
+        let n_exp = 32usize;
+        let top_k = 4usize;
+        let w_scale = 2.5f32;
+        let logits: Vec<f32> = (0..m * n_exp).map(|_| lcg_f32(&mut rng) * 2.0).collect();
+        let d_logits = GpuBuffer::alloc(&rt, logits.len() * 4).unwrap();
+        let d_ids = GpuBuffer::alloc_zeroed(&rt, m * top_k * 4, stream.raw()).unwrap();
+        let d_w = GpuBuffer::alloc_zeroed(&rt, m * top_k * 4, stream.raw()).unwrap();
+        d_logits
+            .copy_from_slice_async(0, &logits, stream.raw())
+            .unwrap();
+        kernels
+            .launch_moe_router_topk_scaled_f32(
+                stream.raw(),
+                Sm89MoeRouterTopkParams {
+                    logits: d_logits.dev_ptr(),
+                    top_ids: d_ids.dev_ptr(),
+                    top_weights: d_w.dev_ptr(),
+                    num_tokens: m as u32,
+                    num_experts: n_exp as u32,
+                    top_k: top_k as u32,
+                    use_sigmoid: true,
+                    norm_weights: true,
+                },
+                w_scale,
+            )
+            .unwrap();
+        let mut got_ids = vec![0u32; m * top_k];
+        let mut got_w = vec![0.0f32; m * top_k];
+        d_ids
+            .copy_to_slice_async(0, &mut got_ids, stream.raw())
+            .unwrap();
+        d_w.copy_to_slice_async(0, &mut got_w, stream.raw())
+            .unwrap();
+        stream.synchronize().unwrap();
+
+        let mut exp_ids = Vec::with_capacity(m * top_k);
+        let mut exp_w = Vec::with_capacity(m * top_k);
+        for t in 0..m {
+            let row = &logits[t * n_exp..(t + 1) * n_exp];
+            let mut ranked: Vec<(usize, f32)> = row
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (i, sigmoid_f32(v)))
+                .collect();
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            ranked.truncate(top_k);
+            let sum_w: f32 = ranked.iter().map(|&(_, w)| w).sum();
+            for (eid, w) in ranked {
+                exp_ids.push(eid as u32);
+                exp_w.push((w / sum_w) * w_scale);
+            }
+        }
+        assert_eq!(got_ids, exp_ids);
+        let (c_rw, e_rw) = cos_sim_and_max_abs(&exp_w, &got_w);
+        eprintln!("sm89_moe_router_topk_scaled_f32: cos={c_rw:.7} max_abs={e_rw:.3e}");
+        assert!(c_rw >= 0.999999 && e_rw < 1e-5);
+    }
+
+    {
+        let m = 5usize;
+        let h = 256usize;
+        let hc = 4usize;
+        let hc_dim = hc * h;
+        let eps = 1e-6f32;
+        let e_bf16: Vec<u16> = (0..m * h)
+            .map(|_| f32_to_bf16(lcg_f32(&mut rng) * 1.2))
+            .collect();
+        let enorm_w: Vec<f32> = (0..h)
+            .map(|_| 0.8 + 0.4 * lcg_f32(&mut rng).abs())
+            .collect();
+        let h_in: Vec<f32> = (0..m * hc_dim).map(|_| lcg_f32(&mut rng) * 1.5).collect();
+        let hnorm_w: Vec<f32> = (0..hc_dim)
+            .map(|_| 0.7 + 0.5 * lcg_f32(&mut rng).abs())
+            .collect();
+
+        let d_e = GpuBuffer::alloc(&rt, e_bf16.len() * 2).unwrap();
+        let d_ew = GpuBuffer::alloc(&rt, enorm_w.len() * 4).unwrap();
+        let d_h = GpuBuffer::alloc(&rt, h_in.len() * 4).unwrap();
+        let d_hw = GpuBuffer::alloc(&rt, hnorm_w.len() * 4).unwrap();
+        let d_out = GpuBuffer::alloc_zeroed(&rt, m * hc * 2 * h * 4, stream.raw()).unwrap();
+
+        d_e.copy_from_slice_async(0, &e_bf16, stream.raw()).unwrap();
+        d_ew.copy_from_slice_async(0, &enorm_w, stream.raw())
+            .unwrap();
+        d_h.copy_from_slice_async(0, &h_in, stream.raw()).unwrap();
+        d_hw.copy_from_slice_async(0, &hnorm_w, stream.raw())
+            .unwrap();
+
+        kernels
+            .launch_nextn_eh_concat_f32(
+                stream.raw(),
+                Sm89NextnEhConcatParams {
+                    e_in: d_e.dev_ptr(),
+                    enorm_w: d_ew.dev_ptr(),
+                    h_in: d_h.dev_ptr(),
+                    hnorm_w: d_hw.dev_ptr(),
+                    eh_out: d_out.dev_ptr(),
+                    num_tokens: m as u32,
+                    hidden_size: h as u32,
+                    hc_count: hc as u32,
+                    e_dtype: DType::Bf16,
+                    enorm_w_dtype: DType::F32,
+                    hnorm_w_dtype: DType::F32,
+                    out_dtype: DType::F32,
+                    eps,
+                },
+            )
+            .unwrap();
+
+        let mut got_eh = vec![0.0f32; m * hc * 2 * h];
+        d_out
+            .copy_to_slice_async(0, &mut got_eh, stream.raw())
+            .unwrap();
+        stream.synchronize().unwrap();
+
+        let mut exp_eh = vec![0.0f32; m * hc * 2 * h];
+        for t in 0..m {
+            let e_f32: Vec<f32> = e_bf16[t * h..(t + 1) * h]
+                .iter()
+                .map(|&b| bf16_to_f32(b))
+                .collect();
+            let en = rms_norm_cpu(&e_f32, &enorm_w, eps);
+            let hn = rms_norm_cpu(&h_in[t * hc_dim..(t + 1) * hc_dim], &hnorm_w, eps);
+            for s in 0..hc {
+                let dst = (t * hc + s) * 2 * h;
+                exp_eh[dst..dst + h].copy_from_slice(&en);
+                exp_eh[dst + h..dst + 2 * h].copy_from_slice(&hn[s * h..(s + 1) * h]);
+            }
+        }
+        let (c_eh, e_eh) = cos_sim_and_max_abs(&exp_eh, &got_eh);
+        eprintln!("sm89_nextn_eh_concat_f32: cos={c_eh:.7} max_abs={e_eh:.3e}");
+        assert!(c_eh >= 0.999999 && e_eh < 1e-5);
+    }
+
+    for kv_fmt in [Sm89QsaKvFormat::Bf16, Sm89QsaKvFormat::Q8_0] {
+        let total_m = 21usize;
+        let nq = 6usize;
+        let nkv = 2usize;
+        let hd = 128usize;
+        let rot = 64usize;
+        let page_size = 8usize;
+        let num_pages = 4usize;
+        let block_table: [u32; 3] = [2, 0, 3];
+        let eps = 1e-6f32;
+        let theta = 1_000_000.0f32;
+        let scale = (hd as f32).sqrt().recip();
+
+        let q_gate_in: Vec<f32> = (0..total_m * nq * 2 * hd)
+            .map(|_| lcg_f32(&mut rng))
+            .collect();
+        let k_in: Vec<f32> = (0..total_m * nkv * hd).map(|_| lcg_f32(&mut rng)).collect();
+        let v_in: Vec<f32> = (0..total_m * nkv * hd).map(|_| lcg_f32(&mut rng)).collect();
+        let q_norm: Vec<f32> = (0..hd)
+            .map(|_| 0.8 + 0.4 * lcg_f32(&mut rng).abs())
+            .collect();
+        let k_norm: Vec<f32> = (0..hd)
+            .map(|_| 0.8 + 0.4 * lcg_f32(&mut rng).abs())
+            .collect();
+
+        let kv_bytes = num_pages * page_size * nkv * kv_fmt.slot_bytes(hd);
+        let d_qg = GpuBuffer::alloc(&rt, q_gate_in.len() * 4).unwrap();
+        let d_ki = GpuBuffer::alloc(&rt, k_in.len() * 4).unwrap();
+        let d_vi = GpuBuffer::alloc(&rt, v_in.len() * 4).unwrap();
+        let d_qn = GpuBuffer::alloc(&rt, q_norm.len() * 4).unwrap();
+        let d_kn = GpuBuffer::alloc(&rt, k_norm.len() * 4).unwrap();
+        let d_bt = GpuBuffer::alloc(&rt, block_table.len() * 4).unwrap();
+        let d_qout = GpuBuffer::alloc_zeroed(&rt, total_m * nq * hd * 4, stream.raw()).unwrap();
+        let d_gout = GpuBuffer::alloc_zeroed(&rt, total_m * nq * hd * 4, stream.raw()).unwrap();
+        let d_kc = GpuBuffer::alloc_zeroed(&rt, kv_bytes, stream.raw()).unwrap();
+        let d_vc = GpuBuffer::alloc_zeroed(&rt, kv_bytes, stream.raw()).unwrap();
+        let d_aout = GpuBuffer::alloc_zeroed(&rt, total_m * nq * hd * 4, stream.raw()).unwrap();
+        let d_pos1 = GpuBuffer::alloc(&rt, 4).unwrap();
+        let d_aout1 = GpuBuffer::alloc_zeroed(&rt, nq * hd * 4, stream.raw()).unwrap();
+
+        d_qg.copy_from_slice_async(0, &q_gate_in, stream.raw())
+            .unwrap();
+        d_ki.copy_from_slice_async(0, &k_in, stream.raw()).unwrap();
+        d_vi.copy_from_slice_async(0, &v_in, stream.raw()).unwrap();
+        d_qn.copy_from_slice_async(0, &q_norm, stream.raw())
+            .unwrap();
+        d_kn.copy_from_slice_async(0, &k_norm, stream.raw())
+            .unwrap();
+        d_bt.copy_from_slice_async(0, &block_table, stream.raw())
+            .unwrap();
+        let last_pos = [(total_m - 1) as u32];
+        d_pos1
+            .copy_from_slice_async(0, &last_pos, stream.raw())
+            .unwrap();
+
+        kernels
+            .launch_qsa_prep_kv_append_f32(
+                stream.raw(),
+                Sm89QsaPrepKvAppendParams {
+                    q_gate_in: d_qg.dev_ptr(),
+                    k_in: d_ki.dev_ptr(),
+                    v_in: d_vi.dev_ptr(),
+                    idx_k_in: None,
+                    q_norm_w: Some(d_qn.dev_ptr()),
+                    k_norm_w: Some(d_kn.dev_ptr()),
+                    idx_k_norm_w: None,
+                    positions: None,
+                    mrope_pos3: None,
+                    block_table: Some(d_bt.dev_ptr()),
+                    q_out: d_qout.dev_ptr(),
+                    gate_out: Some(d_gout.dev_ptr()),
+                    k_cache: d_kc.dev_ptr(),
+                    v_cache: d_vc.dev_ptr(),
+                    idx_k_tail: None,
+                    idx_pooled_k: None,
+                    num_tokens: total_m as u32,
+                    num_q_heads: nq as u32,
+                    num_kv_heads: nkv as u32,
+                    head_dim: hd as u32,
+                    idx_dim: 0,
+                    rotary_dim: rot as u32,
+                    mrope_sections: [0, 0, 0],
+                    mrope_interleaved: false,
+                    page_size: page_size as u32,
+                    block_size: 1,
+                    start_pos: 0,
+                    q_gate_stride: (nq * 2 * hd) as u32,
+                    k_stride: (nkv * hd) as u32,
+                    v_stride: (nkv * hd) as u32,
+                    idx_k_stride: 0,
+                    in_dtype: DType::F32,
+                    norm_w_dtype: DType::F32,
+                    q_out_dtype: DType::F32,
+                    gate_out_dtype: DType::F32,
+                    kv_format: kv_fmt,
+                    eps,
+                    rope_theta: theta,
+                },
+            )
+            .unwrap();
+
+        kernels
+            .launch_qsa_full_attn_f32(
+                stream.raw(),
+                Sm89QsaFullAttnParams {
+                    q: d_qout.dev_ptr(),
+                    gate: Some(d_gout.dev_ptr()),
+                    k_cache: d_kc.dev_ptr(),
+                    v_cache: d_vc.dev_ptr(),
+                    block_table: Some(d_bt.dev_ptr()),
+                    positions: None,
+                    out: d_aout.dev_ptr(),
+                    num_queries: total_m as u32,
+                    num_q_heads: nq as u32,
+                    num_kv_heads: nkv as u32,
+                    head_dim: hd as u32,
+                    page_size: page_size as u32,
+                    start_pos: 0,
+                    total_kv_len: total_m as u32,
+                    q_dtype: DType::F32,
+                    gate_dtype: DType::F32,
+                    out_dtype: DType::F32,
+                    kv_format: kv_fmt,
+                    causal: true,
+                    scale,
+                },
+            )
+            .unwrap();
+
+        kernels
+            .launch_qsa_full_attn_f32(
+                stream.raw(),
+                Sm89QsaFullAttnParams {
+                    q: d_qout.ptr_at((total_m - 1) * nq * hd * 4).unwrap(),
+                    gate: Some(d_gout.ptr_at((total_m - 1) * nq * hd * 4).unwrap()),
+                    k_cache: d_kc.dev_ptr(),
+                    v_cache: d_vc.dev_ptr(),
+                    block_table: Some(d_bt.dev_ptr()),
+                    positions: Some(d_pos1.dev_ptr()),
+                    out: d_aout1.dev_ptr(),
+                    num_queries: 1,
+                    num_q_heads: nq as u32,
+                    num_kv_heads: nkv as u32,
+                    head_dim: hd as u32,
+                    page_size: page_size as u32,
+                    start_pos: 0,
+                    total_kv_len: 0,
+                    q_dtype: DType::F32,
+                    gate_dtype: DType::F32,
+                    out_dtype: DType::F32,
+                    kv_format: kv_fmt,
+                    causal: true,
+                    scale,
+                },
+            )
+            .unwrap();
+
+        let mut got_attn = vec![0.0f32; total_m * nq * hd];
+        let mut got_attn1 = vec![0.0f32; nq * hd];
+        d_aout
+            .copy_to_slice_async(0, &mut got_attn, stream.raw())
+            .unwrap();
+        d_aout1
+            .copy_to_slice_async(0, &mut got_attn1, stream.raw())
+            .unwrap();
+        stream.synchronize().unwrap();
+
+        let mut ref_q = vec![0.0f32; total_m * nq * hd];
+        let mut ref_g = vec![0.0f32; total_m * nq * hd];
+        let mut ref_k = vec![0.0f32; total_m * nkv * hd];
+        let mut ref_v = vec![0.0f32; total_m * nkv * hd];
+        for t in 0..total_m {
+            let p3 = [t as i32, t as i32, t as i32];
+            for qh in 0..nq {
+                let base = (t * nq + qh) * 2 * hd;
+                let mut qv = rms_norm_cpu(&q_gate_in[base..base + hd], &q_norm, eps);
+                apply_mrope_cpu(&mut qv, rot, p3, [0, 0, 0], false, theta);
+                ref_q[(t * nq + qh) * hd..(t * nq + qh + 1) * hd].copy_from_slice(&qv);
+                ref_g[(t * nq + qh) * hd..(t * nq + qh + 1) * hd]
+                    .copy_from_slice(&q_gate_in[base + hd..base + 2 * hd]);
+            }
+            for kh in 0..nkv {
+                let base = (t * nkv + kh) * hd;
+                let mut kv = rms_norm_cpu(&k_in[base..base + hd], &k_norm, eps);
+                apply_mrope_cpu(&mut kv, rot, p3, [0, 0, 0], false, theta);
+                let vv = &v_in[base..base + hd];
+                match kv_fmt {
+                    Sm89QsaKvFormat::Bf16 => {
+                        for d in 0..hd {
+                            ref_k[base + d] = bf16_to_f32(f32_to_bf16(kv[d]));
+                            ref_v[base + d] = bf16_to_f32(f32_to_bf16(vv[d]));
+                        }
+                    }
+                    Sm89QsaKvFormat::Q8_0 => {
+                        let (_, kd) = quantize_q8_0_vec_cpu(&kv);
+                        let (_, vd) = quantize_q8_0_vec_cpu(vv);
+                        ref_k[base..base + hd].copy_from_slice(&kd);
+                        ref_v[base..base + hd].copy_from_slice(&vd);
+                    }
+                }
+            }
+        }
+
+        let mut exp_attn = vec![0.0f32; total_m * nq * hd];
+        for q_i in 0..total_m {
+            for qh in 0..nq {
+                let kvh = qh / (nq / nkv);
+                let qv = &ref_q[(q_i * nq + qh) * hd..(q_i * nq + qh + 1) * hd];
+                let gv = &ref_g[(q_i * nq + qh) * hd..(q_i * nq + qh + 1) * hd];
+                let scores: Vec<f32> = (0..=q_i)
+                    .map(|tp| {
+                        let kv = &ref_k[(tp * nkv + kvh) * hd..(tp * nkv + kvh + 1) * hd];
+                        let dot: f64 = qv
+                            .iter()
+                            .zip(kv.iter())
+                            .map(|(&a, &c)| (a as f64) * (c as f64))
+                            .sum();
+                        (dot as f32) * scale
+                    })
+                    .collect();
+                let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let exps: Vec<f64> = scores.iter().map(|&s| ((s - mx) as f64).exp()).collect();
+                let sum_e: f64 = exps.iter().sum();
+                for d in 0..hd {
+                    let mut acc = 0.0f64;
+                    for (tp, &ep) in exps.iter().enumerate() {
+                        acc += ep * (ref_v[(tp * nkv + kvh) * hd + d] as f64);
+                    }
+                    exp_attn[(q_i * nq + qh) * hd + d] =
+                        ((acc / sum_e) as f32) * sigmoid_f32(gv[d]);
+                }
+            }
+        }
+
+        let (c_fa, e_fa) = cos_sim_and_max_abs(&exp_attn, &got_attn);
+        let (c_g1, e_g1) = cos_sim_and_max_abs(&got_attn[(total_m - 1) * nq * hd..], &got_attn1);
+        eprintln!(
+            "sm89_qsa_full_attn_f32 (kv={kv_fmt:?}): cos={c_fa:.7} max_abs={e_fa:.3e} dev_pos_cos={c_g1:.7} dev_pos_err={e_g1:.3e}"
+        );
+        assert!(c_fa >= 0.99999 && e_fa < 2e-4);
+        assert_eq!(e_g1, 0.0);
     }
 }

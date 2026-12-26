@@ -95,6 +95,10 @@ pub fn is_gguf_path(path: &Path) -> bool {
     false
 }
 
+fn default_max_running() -> usize {
+    2
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolicyConfig {
     pub model_path: PathBuf,
@@ -104,6 +108,8 @@ pub struct PolicyConfig {
     pub lora: Option<PathBuf>,
     pub loop_breaker: LoopBreakerMode,
     pub allow_bg_batch_2: bool,
+    #[serde(default = "default_max_running")]
+    pub max_running: usize,
     pub spec_depth: usize,
     pub use_mtp: bool,
     pub park_dir: Option<PathBuf>,
@@ -155,6 +161,7 @@ impl PolicyConfig {
                 LoopBreakerMode::Observe
             },
             allow_bg_batch_2: true,
+            max_running: default_max_running(),
             spec_depth: if is_qwen4 {
                 7
             } else if is_glimmer {

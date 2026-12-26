@@ -438,6 +438,23 @@ impl RerankerModel {
         documents: &[&str],
     ) -> Result<Vec<Vec<u32>>, ModelError> {
         let max_ctx = self.embedder.config().max_context_len.max(1);
+        let pool = caldera_cpu::CpuComputePool::global();
+        if documents.len() >= 4 && pool.num_threads() > 1 {
+            let results = pool.parallel_map(documents.len(), |i| {
+                tokenize_rerank_pair(
+                    self.embedder.tokenizer(),
+                    &self.rerank_template,
+                    query,
+                    documents[i],
+                    max_ctx,
+                )
+            });
+            let mut seqs = Vec::with_capacity(results.len());
+            for r in results {
+                seqs.push(r?);
+            }
+            return Ok(seqs);
+        }
         let mut seqs = Vec::with_capacity(documents.len());
         for &doc in documents {
             let ids = tokenize_rerank_pair(

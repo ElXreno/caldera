@@ -709,6 +709,7 @@ extern "C" __global__ void paged_gqa_attention_f32_bf16(
     u32 page_size,
     float scale,
     u32 causal,
+    u32 sliding_window,
     u32 pdl
 ) {
     pdl_wait(pdl);
@@ -719,6 +720,7 @@ extern "C" __global__ void paged_gqa_attention_f32_bf16(
     u32 kvh = qh / gqa_ratio;
     u32 kv_end = causal ? (past_len + tq + 1u) : total_kv_len;
     if (kv_end > total_kv_len) kv_end = total_kv_len;
+    u32 kv_start = (sliding_window > 0u && kv_end > sliding_window) ? (kv_end - sliding_window) : 0u;
 
     u32 tid = threadIdx.x;
     u32 warp_id = tid >> 5;
@@ -736,7 +738,7 @@ extern "C" __global__ void paged_gqa_attention_f32_bf16(
     float m_w = -3.402823466e+38f;
     float l_w = 0.0f;
 
-    for (u32 t = warp_id; t < kv_end; t += 4u) {
+    for (u32 t = kv_start + warp_id; t < kv_end; t += 4u) {
         u32 page_id = block_table[t / page_size];
         u32 page_off = t % page_size;
         u64 kv_base = (((u64)page_id * num_kv_heads + kvh) * page_size + page_off) * head_dim;
@@ -811,6 +813,7 @@ extern "C" __global__ void paged_gqa_attention_bf16_bf16(
     u32 page_size,
     float scale,
     u32 causal,
+    u32 sliding_window,
     u32 pdl
 ) {
     pdl_wait(pdl);
@@ -821,6 +824,7 @@ extern "C" __global__ void paged_gqa_attention_bf16_bf16(
     u32 kvh = qh / gqa_ratio;
     u32 kv_end = causal ? (past_len + tq + 1u) : total_kv_len;
     if (kv_end > total_kv_len) kv_end = total_kv_len;
+    u32 kv_start = (sliding_window > 0u && kv_end > sliding_window) ? (kv_end - sliding_window) : 0u;
 
     u32 tid = threadIdx.x;
     u32 warp_id = tid >> 5;
@@ -838,7 +842,7 @@ extern "C" __global__ void paged_gqa_attention_bf16_bf16(
     float m_w = -3.402823466e+38f;
     float l_w = 0.0f;
 
-    for (u32 t = warp_id; t < kv_end; t += 4u) {
+    for (u32 t = kv_start + warp_id; t < kv_end; t += 4u) {
         u32 page_id = block_table[t / page_size];
         u32 page_off = t % page_size;
         u64 kv_base = (((u64)page_id * num_kv_heads + kvh) * page_size + page_off) * head_dim;
@@ -915,6 +919,7 @@ extern "C" __global__ void paged_gqa_attention_f32_fp8(
     float k_scale,
     float v_scale,
     u32 causal,
+    u32 sliding_window,
     u32 pdl
 ) {
     pdl_wait(pdl);
@@ -925,6 +930,7 @@ extern "C" __global__ void paged_gqa_attention_f32_fp8(
     u32 kvh = qh / gqa_ratio;
     u32 kv_end = causal ? (past_len + tq + 1u) : total_kv_len;
     if (kv_end > total_kv_len) kv_end = total_kv_len;
+    u32 kv_start = (sliding_window > 0u && kv_end > sliding_window) ? (kv_end - sliding_window) : 0u;
 
     u32 tid = threadIdx.x;
     u32 warp_id = tid >> 5;
@@ -943,7 +949,7 @@ extern "C" __global__ void paged_gqa_attention_f32_fp8(
     float l_w = 0.0f;
     float qk_scale = scale * k_scale;
 
-    for (u32 t = warp_id; t < kv_end; t += 4u) {
+    for (u32 t = kv_start + warp_id; t < kv_end; t += 4u) {
         u32 page_id = block_table[t / page_size];
         u32 page_off = t % page_size;
         u64 kv_base = (((u64)page_id * num_kv_heads + kvh) * page_size + page_off) * head_dim;
@@ -1020,6 +1026,7 @@ extern "C" __global__ void paged_gqa_attention_bf16_fp8(
     float k_scale,
     float v_scale,
     u32 causal,
+    u32 sliding_window,
     u32 pdl
 ) {
     pdl_wait(pdl);
@@ -1030,6 +1037,7 @@ extern "C" __global__ void paged_gqa_attention_bf16_fp8(
     u32 kvh = qh / gqa_ratio;
     u32 kv_end = causal ? (past_len + tq + 1u) : total_kv_len;
     if (kv_end > total_kv_len) kv_end = total_kv_len;
+    u32 kv_start = (sliding_window > 0u && kv_end > sliding_window) ? (kv_end - sliding_window) : 0u;
 
     u32 tid = threadIdx.x;
     u32 warp_id = tid >> 5;
@@ -1048,7 +1056,7 @@ extern "C" __global__ void paged_gqa_attention_bf16_fp8(
     float l_w = 0.0f;
     float qk_scale = scale * k_scale;
 
-    for (u32 t = warp_id; t < kv_end; t += 4u) {
+    for (u32 t = kv_start + warp_id; t < kv_end; t += 4u) {
         u32 page_id = block_table[t / page_size];
         u32 page_off = t % page_size;
         u64 kv_base = (((u64)page_id * num_kv_heads + kvh) * page_size + page_off) * head_dim;

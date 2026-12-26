@@ -20,10 +20,11 @@ use caldera_server::{
     AbortReason, ControlAck, ControlTelemetryResponse, DebugTapConfig, DebugTapStatus,
     EmbeddingItem, EmbeddingsRequest, EmbeddingsResponse, GenerationEvent, GenerationMetrics,
     GenerationRequest, GenerationStop, GenerationStream, GenerationSummary, GpuSchedulerTelemetry,
-    HardwareMemoryState, HostMemoryBrokerTelemetry, IdleReleaseAck, InferenceService,
-    ModelDescriptor, ModelResidency, ModelRuntimeState, ModelSlotTelemetry, RerankRequest,
-    RerankResponse, RerankResultItem, ServerError, ServiceUiSnapshot, SlotState, SwapAbl4Request,
-    SwapLoraRequest, TelemetryMetadata, TokenUsage, ToolChoice, VramBrokerTelemetry,
+    HardwareMemoryState, HostMemoryBrokerTelemetry, HostMemoryEventTelemetry, IdleReleaseAck,
+    InferenceService, ModelDescriptor, ModelResidency, ModelRuntimeState, ModelSlotTelemetry,
+    RerankRequest, RerankResponse, RerankResultItem, ServerError, ServiceUiSnapshot, SlotState,
+    SwapAbl4Request, SwapLoraRequest, TelemetryMetadata, TokenUsage, ToolChoice,
+    VramBrokerTelemetry,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -199,6 +200,16 @@ pub(crate) fn daemon_snapshot_to_telemetry(
             snap.host_memory_broker.tier_bytes[3] / mib_usize,
         ],
         evictions_by_tier: snap.host_memory_broker.evictions_by_tier,
+        last_ram_event: snap.host_memory_broker.last_event.as_ref().map(|ev| {
+            HostMemoryEventTelemetry {
+                kind: ev.kind.clone(),
+                reason: ev.reason.clone(),
+                tier: ev.tier,
+                bytes: ev.bytes,
+                avail_mib: ev.avail_mib,
+                timestamp_ms: ev.timestamp_ms,
+            }
+        }),
     };
     let gs = GpuSchedulerTelemetry {
         queued_interactive: snap.gpu_scheduler.queued_interactive,
@@ -1344,9 +1355,7 @@ impl InferenceService for AuxOnlyService {
             vram_used_mib: used_mib,
             vram_free_mib: free_mib,
             ram_pool_mib: (self.aux.pinned_host_bytes() as u64) / (1 << 20),
-            expert_hit_pct: 0.0,
-            active_requests: 0,
-            loop_breaker_events: 0,
+            ..TelemetryMetadata::default()
         }
     }
 
@@ -1370,6 +1379,10 @@ impl InferenceService for AuxOnlyService {
             vram_used_mib: base.vram_used_mib,
             vram_free_mib: base.vram_free_mib,
             ram_pool_mib: base.ram_pool_mib,
+            host_vmm_mapped_mib: base.host_vmm_mapped_mib,
+            host_vmm_total_mib: base.host_vmm_total_mib,
+            disk_fallback_reads: base.disk_fallback_reads,
+            disk_fallback_ms: base.disk_fallback_ms,
             expert_hit_pct: base.expert_hit_pct,
             active_requests: base.active_requests,
             loop_breaker_events: base.loop_breaker_events,
@@ -1444,6 +1457,9 @@ impl InferenceService for AuxOnlyService {
 
     fn idle_release(&self) -> Result<IdleReleaseAck, ServerError> {
         let aux_released = self.aux.release_gpu_handles();
+        if let Some(d) = self.aux.daemon() {
+            d.shared_uring().clear_file_cache();
+        }
         let dev_released = self
             .aux
             .daemon()
@@ -1801,12 +1817,7 @@ impl InferenceService for DeferredEngineService {
             Some(ReadyService::Registry(svc)) => svc.telemetry(),
             None => TelemetryMetadata {
                 active_model: self.served_model_name.clone().unwrap_or_default(),
-                vram_used_mib: 0,
-                vram_free_mib: 0,
-                ram_pool_mib: 0,
-                expert_hit_pct: 0.0,
-                active_requests: 0,
-                loop_breaker_events: 0,
+                ..TelemetryMetadata::default()
             },
         }
     }
@@ -1821,6 +1832,10 @@ impl InferenceService for DeferredEngineService {
                 vram_used_mib: 0,
                 vram_free_mib: 0,
                 ram_pool_mib: 0,
+                host_vmm_mapped_mib: 0,
+                host_vmm_total_mib: 0,
+                disk_fallback_reads: 0,
+                disk_fallback_ms: 0.0,
                 expert_hit_pct: 0.0,
                 active_requests: 0,
                 loop_breaker_events: 0,
@@ -2007,6 +2022,10 @@ impl InferenceService for EngineService {
             vram_used_mib: t.vram_used_mib,
             vram_free_mib: t.vram_free_mib,
             ram_pool_mib: t.ram_pool_mib,
+            host_vmm_mapped_mib: t.host_vmm_mapped_mib,
+            host_vmm_total_mib: t.host_vmm_total_mib,
+            disk_fallback_reads: t.disk_fallback_reads,
+            disk_fallback_ms: t.disk_fallback_ms,
             expert_hit_pct: t.expert_hit_pct,
             active_requests: t.active_requests,
             loop_breaker_events: t.loop_breaker_events,
@@ -2026,6 +2045,10 @@ impl InferenceService for EngineService {
             vram_used_mib: base.vram_used_mib,
             vram_free_mib: base.vram_free_mib,
             ram_pool_mib: base.ram_pool_mib,
+            host_vmm_mapped_mib: base.host_vmm_mapped_mib,
+            host_vmm_total_mib: base.host_vmm_total_mib,
+            disk_fallback_reads: base.disk_fallback_reads,
+            disk_fallback_ms: base.disk_fallback_ms,
             expert_hit_pct: base.expert_hit_pct,
             active_requests: base.active_requests,
             loop_breaker_events: base.loop_breaker_events,
@@ -2853,6 +2876,10 @@ impl InferenceService for EngineService {
             vram_used_mib: snap.telemetry.vram_used_mib,
             vram_free_mib: snap.telemetry.vram_free_mib,
             ram_pool_mib: snap.telemetry.ram_pool_mib,
+            host_vmm_mapped_mib: snap.telemetry.host_vmm_mapped_mib,
+            host_vmm_total_mib: snap.telemetry.host_vmm_total_mib,
+            disk_fallback_reads: snap.telemetry.disk_fallback_reads,
+            disk_fallback_ms: snap.telemetry.disk_fallback_ms,
             expert_hit_pct: snap.telemetry.expert_hit_pct,
             active_requests: snap.telemetry.active_requests,
             loop_breaker_events: snap.telemetry.loop_breaker_events,

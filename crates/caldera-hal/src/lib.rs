@@ -5,7 +5,7 @@ pub mod vram_watch;
 
 pub use broker::{
     BrokerClientId, EvictionTier, HostEvictionCallback, HostMemoryBroker, HostMemoryBrokerConfig,
-    HostMemoryBrokerSnapshot,
+    HostMemoryBrokerSnapshot, HostMemoryEvent,
 };
 pub use logging::{
     LogLevel, format_log_record, format_utc_timestamp, log_debug, log_enabled, log_info, log_level,
@@ -141,19 +141,50 @@ pub struct MemSnapshot {
     pub swap_free_bytes: u64,
     pub cgroup_memory_max: Option<u64>,
     pub cgroup_memory_current: Option<u64>,
+    pub cgroup_inactive_file_bytes: Option<u64>,
     pub psi_some_avg10: Option<f64>,
+    #[serde(default)]
+    pub psi_some_total_us: Option<u64>,
     pub zfs_arc_size_bytes: Option<u64>,
     pub zfs_arc_data_bytes: Option<u64>,
 }
 
+const ZFS_ARC_METADATA_BASELINE_BYTES: u64 = 2 << 30;
+
 impl MemSnapshot {
+    pub fn effective_cgroup_used_bytes(&self) -> Option<u64> {
+        let cg_cur = self.cgroup_memory_current?;
+        let inactive_file = self.cgroup_inactive_file_bytes.unwrap_or(0);
+        Some(cg_cur.saturating_sub(inactive_file))
+    }
+
+    pub fn zfs_arc_reclaimable_metadata_bytes(&self) -> u64 {
+        let (Some(size), Some(data)) = (self.zfs_arc_size_bytes, self.zfs_arc_data_bytes) else {
+            return 0;
+        };
+        let excess = size
+            .saturating_sub(data)
+            .saturating_sub(ZFS_ARC_METADATA_BASELINE_BYTES);
+        if self.mem_total_bytes > 0 {
+            excess.min(
+                self.mem_total_bytes
+                    .saturating_sub(self.mem_available_bytes),
+            )
+        } else {
+            excess
+        }
+    }
+
     pub fn effective_available_bytes(&self) -> u64 {
+        let host_avail = self
+            .mem_available_bytes
+            .saturating_add(self.zfs_arc_reclaimable_metadata_bytes());
         match self.cgroup_memory_max {
-            Some(cg_max) => match self.cgroup_memory_current {
-                Some(cg_cur) => self.mem_available_bytes.min(cg_max.saturating_sub(cg_cur)),
-                None => self.mem_available_bytes.min(cg_max),
+            Some(cg_max) => match self.effective_cgroup_used_bytes() {
+                Some(cg_used) => host_avail.min(cg_max.saturating_sub(cg_used)),
+                None => host_avail.min(cg_max),
             },
-            None => self.mem_available_bytes,
+            None => host_avail,
         }
     }
 }
@@ -586,10 +617,20 @@ pub fn parse_cgroup_v2_rel_path(proc_self_cgroup: &str) -> Option<PathBuf> {
     None
 }
 
-pub fn read_cgroup_v2_memory_from(
+pub fn parse_cgroup_v2_inactive_file(memory_stat: &str) -> Option<u64> {
+    for line in memory_stat.lines() {
+        let mut it = line.split_whitespace();
+        if it.next() == Some("inactive_file") {
+            return it.next().and_then(|v| v.parse::<u64>().ok());
+        }
+    }
+    None
+}
+
+pub fn read_cgroup_v2_memory_stats_from(
     cgroup_root: &Path,
     proc_self_cgroup: &str,
-) -> (Option<u64>, Option<u64>) {
+) -> (Option<u64>, Option<u64>, Option<u64>) {
     let rel = parse_cgroup_v2_rel_path(proc_self_cgroup).unwrap_or_default();
     let mut dirs = Vec::new();
     let mut cur_dir = cgroup_root.to_path_buf();
@@ -603,14 +644,20 @@ pub fn read_cgroup_v2_memory_from(
 
     let mut min_max: Option<u64> = None;
     let mut min_max_current: Option<u64> = None;
+    let mut min_max_inactive_file: Option<u64> = None;
     let mut deepest_current: Option<u64> = None;
+    let mut deepest_inactive_file: Option<u64> = None;
 
     for dir in &dirs {
         let cur_here = fs::read_to_string(dir.join("memory.current"))
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok());
+        let inactive_here = fs::read_to_string(dir.join("memory.stat"))
+            .ok()
+            .and_then(|s| parse_cgroup_v2_inactive_file(&s));
         if cur_here.is_some() {
             deepest_current = cur_here;
+            deepest_inactive_file = inactive_here;
         }
         if let Ok(raw_max) = fs::read_to_string(dir.join("memory.max")) {
             let trimmed = raw_max.trim();
@@ -621,22 +668,44 @@ pub fn read_cgroup_v2_memory_from(
                 min_max = Some(val);
                 if cur_here.is_some() {
                     min_max_current = cur_here;
+                    min_max_inactive_file = inactive_here;
                 }
             }
         }
     }
 
-    let effective_current = if min_max.is_some() {
-        min_max_current.or(deepest_current)
-    } else {
-        deepest_current
-    };
-    (min_max, effective_current)
+    let (effective_current, effective_inactive_file) =
+        if min_max.is_some() && min_max_current.is_some() {
+            (min_max_current, min_max_inactive_file)
+        } else {
+            (deepest_current, deepest_inactive_file)
+        };
+    (min_max, effective_current, effective_inactive_file)
+}
+
+pub fn read_cgroup_v2_memory_stats() -> (Option<u64>, Option<u64>, Option<u64>) {
+    let raw = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    read_cgroup_v2_memory_stats_from(Path::new("/sys/fs/cgroup"), &raw)
+}
+
+pub fn read_cgroup_v2_memory_from(
+    cgroup_root: &Path,
+    proc_self_cgroup: &str,
+) -> (Option<u64>, Option<u64>) {
+    let (max, cur, _) = read_cgroup_v2_memory_stats_from(cgroup_root, proc_self_cgroup);
+    (max, cur)
 }
 
 pub fn read_cgroup_v2_memory() -> (Option<u64>, Option<u64>) {
-    let raw = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-    read_cgroup_v2_memory_from(Path::new("/sys/fs/cgroup"), &raw)
+    let (max, cur, _) = read_cgroup_v2_memory_stats();
+    (max, cur)
+}
+
+pub fn advise_file_dontneed(file: &std::fs::File) {
+    use std::os::fd::AsRawFd;
+    unsafe {
+        let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+    }
 }
 
 pub fn read_mem_snapshot() -> MemSnapshot {
@@ -662,10 +731,14 @@ pub fn read_mem_snapshot() -> MemSnapshot {
             }
         }
     }
-    let (cg_max, cg_cur) = read_cgroup_v2_memory();
+    let (cg_max, cg_cur, cg_inactive_file) = read_cgroup_v2_memory_stats();
     snap.cgroup_memory_max = cg_max;
     snap.cgroup_memory_current = cg_cur;
-    snap.psi_some_avg10 = read_psi_memory_some_avg10();
+    snap.cgroup_inactive_file_bytes = cg_inactive_file;
+    if let Some(psi) = read_psi_memory() {
+        snap.psi_some_avg10 = Some(psi.some_avg10);
+        snap.psi_some_total_us = Some(psi.some_total_us);
+    }
     if let Ok(raw) = fs::read_to_string("/proc/spl/kstat/zfs/arcstats") {
         for line in raw.lines().skip(2) {
             let mut it = line.split_whitespace();
@@ -876,22 +949,29 @@ pub struct RamBudgetController {
     pub soft_free_bytes: u64,
     pub regrow_free_bytes: u64,
     pub high_free_bytes: u64,
+    pub emergency_free_bytes: u64,
     pub chunk_bytes: u64,
     pub shrink_step_bytes: u64,
     pub sustained_pressure_duration: Duration,
     pub psi_some_threshold_pct: f64,
+    pub emergency_psi_some_threshold_pct: f64,
     pub swap_drop_threshold_bps: f64,
     pub cgroup_high_utilization_ratio: f64,
+    pub emergency_cgroup_utilization_ratio: f64,
     pub regrow_hysteresis: Duration,
     pub max_ram_override: Option<u64>,
     pub burst_drop_threshold_bps: f64,
     pub burst_lookahead_secs: f64,
     pressure_since: Option<Instant>,
     high_since: Option<Instant>,
+    suppress_burst_until: Option<Instant>,
     last_sample: Option<(Instant, u64, u64, u64)>,
+    last_psi_sample: Option<(Instant, u64)>,
+    last_psi_pct: Option<f64>,
     pending_self_regrow_bytes: u64,
     last_rate_bps: f64,
     last_swap_drop_bps: f64,
+    last_pressure_reason: Option<&'static str>,
 }
 
 impl RamBudgetController {
@@ -900,22 +980,29 @@ impl RamBudgetController {
             soft_free_bytes: 12 * (1 << 30),
             regrow_free_bytes: DEFAULT_REGROW_FREE_BYTES,
             high_free_bytes: DEFAULT_REGROW_FREE_BYTES,
+            emergency_free_bytes: 4 * (1 << 30),
             chunk_bytes: 128 * (1 << 20),
             shrink_step_bytes: 512 * (1 << 20),
-            sustained_pressure_duration: Duration::from_secs(1),
+            sustained_pressure_duration: Duration::from_secs(2),
             psi_some_threshold_pct: 3.0,
+            emergency_psi_some_threshold_pct: 15.0,
             swap_drop_threshold_bps: 64.0 * 1024.0 * 1024.0,
             cgroup_high_utilization_ratio: 0.85,
+            emergency_cgroup_utilization_ratio: 0.92,
             regrow_hysteresis: Duration::from_secs(12),
             max_ram_override,
             burst_drop_threshold_bps: 256.0 * 1024.0 * 1024.0,
             burst_lookahead_secs: 2.0,
             pressure_since: None,
             high_since: None,
+            suppress_burst_until: None,
             last_sample: None,
+            last_psi_sample: None,
+            last_psi_pct: None,
             pending_self_regrow_bytes: 0,
             last_rate_bps: 0.0,
             last_swap_drop_bps: 0.0,
+            last_pressure_reason: None,
         }
     }
 
@@ -925,6 +1012,26 @@ impl RamBudgetController {
 
     pub fn swap_drop_rate_bps(&self) -> f64 {
         self.last_swap_drop_bps
+    }
+
+    pub fn last_psi_pct(&self) -> Option<f64> {
+        self.last_psi_pct
+    }
+
+    pub fn suppress_burst_for(&mut self, duration: Duration, now: Instant) {
+        let target = now + duration;
+        self.suppress_burst_until = Some(match self.suppress_burst_until {
+            Some(prev) if prev > target => prev,
+            _ => target,
+        });
+    }
+
+    pub fn record_self_regrow(&mut self, added_bytes: u64) {
+        self.pending_self_regrow_bytes = added_bytes;
+    }
+
+    pub fn last_pressure_reason(&self) -> Option<&'static str> {
+        self.last_pressure_reason
     }
 
     pub fn initial_budget_bytes(&self, snap: &MemSnapshot, cold_weights_bytes: u64) -> u64 {
@@ -952,6 +1059,7 @@ impl RamBudgetController {
     ) -> RamAction {
         let avail = snap.effective_available_bytes();
         let mut swap_drop_bps = 0.0f64;
+        let mut own_pool_grew = false;
 
         if let Some((prev_t, prev_avail, prev_swap_free, prev_pool)) = self.last_sample
             && now > prev_t
@@ -959,6 +1067,9 @@ impl RamBudgetController {
             let dt = now.duration_since(prev_t).as_secs_f64();
             if dt > 0.0 {
                 let pool_growth = current_pool_bytes.saturating_sub(prev_pool);
+                if pool_growth > 0 {
+                    own_pool_grew = true;
+                }
                 let self_regrow = pool_growth.max(self.pending_self_regrow_bytes);
                 let raw_delta = avail as f64 - prev_avail as f64;
                 let adjusted_delta = if raw_delta < 0.0 && self_regrow > 0 {
@@ -977,30 +1088,91 @@ impl RamBudgetController {
         self.last_swap_drop_bps = swap_drop_bps;
         self.last_sample = Some((now, avail, snap.swap_free_bytes, current_pool_bytes));
 
+        let effective_psi_pct = match snap.psi_some_total_us {
+            Some(cur_total) => match self.last_psi_sample {
+                Some((prev_t, prev_total)) if now > prev_t => {
+                    let dt = now.duration_since(prev_t).as_secs_f64();
+                    if dt >= 0.05 {
+                        let pct = ((cur_total.saturating_sub(prev_total) as f64)
+                            / (dt * 1_000_000.0))
+                            * 100.0;
+                        self.last_psi_sample = Some((now, cur_total));
+                        Some(pct)
+                    } else {
+                        Some(self.last_psi_pct.unwrap_or(0.0))
+                    }
+                }
+                Some(_) => Some(self.last_psi_pct.unwrap_or(0.0)),
+                None => {
+                    self.last_psi_sample = Some((now, cur_total));
+                    Some(0.0)
+                }
+            },
+            None => {
+                self.last_psi_sample = None;
+                snap.psi_some_avg10
+            }
+        };
+        self.last_psi_pct = effective_psi_pct;
+
+        let burst_suppressed =
+            own_pool_grew || self.suppress_burst_until.is_some_and(|until| now < until);
+        let regrow_thresh = if self.regrow_free_bytes != DEFAULT_REGROW_FREE_BYTES {
+            self.regrow_free_bytes
+        } else {
+            self.high_free_bytes
+        };
         let low_avail = avail < self.soft_free_bytes;
-        let burst_low = self.last_rate_bps <= -self.burst_drop_threshold_bps
+        let burst_low = !burst_suppressed
+            && self.last_rate_bps <= -self.burst_drop_threshold_bps
             && self.burst_lookahead_secs > 0.0
             && {
                 let drop_bps = -self.last_rate_bps;
                 let drop_bytes = (drop_bps * self.burst_lookahead_secs).min(u64::MAX as f64) as u64;
                 avail.saturating_sub(drop_bytes) < self.soft_free_bytes
             };
-        let psi_high = snap
-            .psi_some_avg10
-            .is_some_and(|psi| psi >= self.psi_some_threshold_pct);
+        let psi_eligible = !burst_suppressed && avail < regrow_thresh;
+        let psi_high =
+            psi_eligible && effective_psi_pct.is_some_and(|psi| psi >= self.psi_some_threshold_pct);
         let swap_dropping = swap_drop_bps > self.swap_drop_threshold_bps;
-        let cgroup_high = match (snap.cgroup_memory_max, snap.cgroup_memory_current) {
-            (Some(cg_max), Some(cg_cur)) if cg_max > 0 => {
-                (cg_cur as f64) > (cg_max as f64) * self.cgroup_high_utilization_ratio
-            }
-            _ => false,
+        let cgroup_ratio = match (snap.cgroup_memory_max, snap.effective_cgroup_used_bytes()) {
+            (Some(cg_max), Some(cg_used)) if cg_max > 0 => Some((cg_used as f64) / (cg_max as f64)),
+            _ => None,
         };
+        let cgroup_high = cgroup_ratio.is_some_and(|r| r > self.cgroup_high_utilization_ratio);
 
-        let immediate_pressure = psi_high || swap_dropping || cgroup_high;
-        let under_pressure = low_avail || burst_low || immediate_pressure;
+        let emergency_avail = avail < self.emergency_free_bytes;
+        let emergency_psi = psi_eligible
+            && effective_psi_pct.is_some_and(|psi| psi >= self.emergency_psi_some_threshold_pct);
+        let emergency_cgroup =
+            cgroup_ratio.is_some_and(|r| r > self.emergency_cgroup_utilization_ratio);
+
+        let immediate_pressure = emergency_avail || emergency_psi || emergency_cgroup;
+        let under_pressure = low_avail
+            || burst_low
+            || psi_high
+            || swap_dropping
+            || cgroup_high
+            || immediate_pressure;
 
         if under_pressure {
             self.high_since = None;
+            let reason = if emergency_psi {
+                "psi"
+            } else if emergency_cgroup {
+                "cgroup_high"
+            } else if emergency_avail || low_avail {
+                "low_avail"
+            } else if cgroup_high {
+                "cgroup_high"
+            } else if psi_high {
+                "psi"
+            } else if swap_dropping {
+                "swap"
+            } else {
+                "burst_low"
+            };
+            self.last_pressure_reason = Some(reason);
             let since = *self.pressure_since.get_or_insert(now);
             let sustained =
                 now.saturating_duration_since(since) >= self.sustained_pressure_duration;
@@ -1018,12 +1190,7 @@ impl RamBudgetController {
         }
 
         self.pressure_since = None;
-
-        let regrow_thresh = if self.regrow_free_bytes != DEFAULT_REGROW_FREE_BYTES {
-            self.regrow_free_bytes
-        } else {
-            self.high_free_bytes
-        };
+        self.last_pressure_reason = None;
 
         if avail >= regrow_thresh && current_pool_bytes < desired_pool_bytes {
             let since = *self.high_since.get_or_insert(now);
@@ -1492,11 +1659,11 @@ mod tests {
             RamAction::Hold
         );
         assert_eq!(
-            ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0 + Duration::from_millis(400)),
+            ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0 + Duration::from_secs(1)),
             RamAction::Hold
         );
         assert_eq!(
-            ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0 + Duration::from_secs(1)),
+            ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0 + Duration::from_secs(2)),
             RamAction::Shrink {
                 target_release_bytes: 512 << 20
             }
@@ -1504,11 +1671,11 @@ mod tests {
 
         snap.mem_available_bytes = 24 << 30;
         assert_eq!(
-            ctrl.evaluate(&snap, 32 << 30, 46 << 30, t0 + Duration::from_secs(2)),
+            ctrl.evaluate(&snap, 32 << 30, 46 << 30, t0 + Duration::from_secs(3)),
             RamAction::Hold
         );
         assert_eq!(
-            ctrl.evaluate(&snap, 32 << 30, 46 << 30, t0 + Duration::from_secs(14)),
+            ctrl.evaluate(&snap, 32 << 30, 46 << 30, t0 + Duration::from_secs(15)),
             RamAction::Regrow {
                 target_add_bytes: 512 << 20
             }
@@ -1519,7 +1686,7 @@ mod tests {
                 &snap,
                 (32 << 30) + (512 << 20),
                 46 << 30,
-                t0 + Duration::from_millis(14_100)
+                t0 + Duration::from_millis(15_100)
             ),
             RamAction::Hold
         );
@@ -1549,10 +1716,40 @@ mod tests {
 
         snap.mem_available_bytes = 13 << 30;
         assert_eq!(
-            ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0 + Duration::from_millis(1500)),
+            ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0 + Duration::from_millis(2500)),
             RamAction::Shrink {
                 target_release_bytes: 512 << 20
             }
+        );
+
+        let mut own_growth_ctrl = RamBudgetController::new(None);
+        snap.mem_available_bytes = 19 << 30;
+        assert_eq!(
+            own_growth_ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0),
+            RamAction::Hold
+        );
+        snap.mem_available_bytes = 16 << 30;
+        assert_eq!(
+            own_growth_ctrl.evaluate(&snap, 42 << 30, 46 << 30, t0 + Duration::from_millis(500)),
+            RamAction::Hold
+        );
+        snap.mem_available_bytes = 13 << 30;
+        assert_eq!(
+            own_growth_ctrl.evaluate(&snap, 44 << 30, 46 << 30, t0 + Duration::from_millis(2500)),
+            RamAction::Hold
+        );
+
+        let mut suppressed_ctrl = RamBudgetController::new(None);
+        suppressed_ctrl.suppress_burst_for(Duration::from_secs(5), t0);
+        snap.mem_available_bytes = 19 << 30;
+        assert_eq!(
+            suppressed_ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0),
+            RamAction::Hold
+        );
+        snap.mem_available_bytes = 13 << 30;
+        assert_eq!(
+            suppressed_ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0 + Duration::from_secs(3)),
+            RamAction::Hold
         );
 
         let mut transient_ctrl = RamBudgetController::new(None);
@@ -1567,7 +1764,7 @@ mod tests {
             RamAction::Hold
         );
         assert_eq!(
-            transient_ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0 + Duration::from_millis(1500)),
+            transient_ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0 + Duration::from_millis(2500)),
             RamAction::Hold
         );
 
@@ -1629,12 +1826,18 @@ mod tests {
             format!("{}\n", 56u64 << 30),
         )
         .unwrap();
+        fs::write(
+            slice_dir.join("memory.stat"),
+            format!("anon 1000\ninactive_file {}\n", 10u64 << 30),
+        )
+        .unwrap();
         fs::write(svc_dir.join("memory.max"), "max\n").unwrap();
         fs::write(svc_dir.join("memory.current"), format!("{}\n", 20u64 << 30)).unwrap();
-        let (cg_max, cg_cur) =
-            read_cgroup_v2_memory_from(&cg_root, "0::/system.slice/caldera.service\n");
+        let (cg_max, cg_cur, cg_inactive) =
+            read_cgroup_v2_memory_stats_from(&cg_root, "0::/system.slice/caldera.service\n");
         assert_eq!(cg_max, Some(64u64 << 30));
         assert_eq!(cg_cur, Some(56u64 << 30));
+        assert_eq!(cg_inactive, Some(10u64 << 30));
         let _ = fs::remove_dir_all(&cg_root);
 
         let psi_sample = "some avg10=4.25 avg60=1.50 avg300=0.20 total=987654\nfull avg10=0.50 avg60=0.10 avg300=0.00 total=12345\n";
@@ -1660,6 +1863,22 @@ mod tests {
         };
         assert_eq!(
             psi_ctrl.evaluate(&psi_snap, 40 << 30, 46 << 30, t0),
+            RamAction::Hold
+        );
+        assert_eq!(
+            psi_ctrl.evaluate(&psi_snap, 40 << 30, 46 << 30, t0 + Duration::from_secs(2)),
+            RamAction::Shrink {
+                target_release_bytes: 512 << 20
+            }
+        );
+
+        let mut emerg_psi_ctrl = RamBudgetController::new(None);
+        let emerg_psi_snap = MemSnapshot {
+            psi_some_avg10: Some(15.0),
+            ..psi_snap
+        };
+        assert_eq!(
+            emerg_psi_ctrl.evaluate(&emerg_psi_snap, 40 << 30, 46 << 30, t0),
             RamAction::Shrink {
                 target_release_bytes: 512 << 20
             }
@@ -1677,12 +1896,32 @@ mod tests {
             swap_ctrl.evaluate(&s0, 40 << 30, 46 << 30, t0),
             RamAction::Hold
         );
-        let s1 = MemSnapshot {
-            swap_free_bytes: (28 << 30) - (128 << 20),
+        let s_blip = MemSnapshot {
+            swap_free_bytes: (28 << 30) - (20 << 20),
             ..s0
         };
         assert_eq!(
-            swap_ctrl.evaluate(&s1, 40 << 30, 46 << 30, t0 + Duration::from_secs(1)),
+            swap_ctrl.evaluate(&s_blip, 40 << 30, 46 << 30, t0 + Duration::from_millis(250)),
+            RamAction::Hold
+        );
+        assert_eq!(
+            swap_ctrl.evaluate(&s_blip, 40 << 30, 46 << 30, t0 + Duration::from_millis(500)),
+            RamAction::Hold
+        );
+        let s_sust1 = MemSnapshot {
+            swap_free_bytes: (28 << 30) - (128 << 20),
+            ..s0
+        };
+        let s_sust2 = MemSnapshot {
+            swap_free_bytes: (28 << 30) - (384 << 20),
+            ..s0
+        };
+        assert_eq!(
+            swap_ctrl.evaluate(&s_sust1, 40 << 30, 46 << 30, t0 + Duration::from_secs(1)),
+            RamAction::Hold
+        );
+        assert_eq!(
+            swap_ctrl.evaluate(&s_sust2, 40 << 30, 46 << 30, t0 + Duration::from_secs(3)),
             RamAction::Shrink {
                 target_release_bytes: 512 << 20
             }
@@ -1699,10 +1938,53 @@ mod tests {
         assert_eq!(cg_snap.effective_available_bytes(), 8 << 30);
         assert_eq!(
             cg_ctrl.evaluate(&cg_snap, 40 << 30, 46 << 30, t0),
+            RamAction::Hold
+        );
+        assert_eq!(
+            cg_ctrl.evaluate(&cg_snap, 40 << 30, 46 << 30, t0 + Duration::from_secs(2)),
             RamAction::Shrink {
                 target_release_bytes: 512 << 20
             }
         );
+
+        let mut cg_emerg_ctrl = RamBudgetController::new(None);
+        let cg_emerg_snap = MemSnapshot {
+            cgroup_memory_current: Some(56 << 30),
+            ..cg_snap
+        };
+        assert_eq!(
+            cg_emerg_ctrl.evaluate(&cg_emerg_snap, 40 << 30, 46 << 30, t0),
+            RamAction::Shrink {
+                target_release_bytes: 512 << 20
+            }
+        );
+    }
+
+    #[test]
+    fn inactive_file_and_zfs_arc_metadata_prevent_false_eviction() {
+        let t0 = Instant::now();
+        let snap = MemSnapshot {
+            mem_total_bytes: 93 << 30,
+            mem_available_bytes: 8 << 30,
+            cgroup_memory_max: Some(88 << 30),
+            cgroup_memory_current: Some(78 << 30),
+            cgroup_inactive_file_bytes: Some(10 << 30),
+            zfs_arc_size_bytes: Some(14 << 30),
+            zfs_arc_data_bytes: Some(2 << 30),
+            psi_some_avg10: Some(0.0),
+            ..Default::default()
+        };
+        assert_eq!(snap.effective_cgroup_used_bytes(), Some(68 << 30));
+        assert_eq!(snap.zfs_arc_reclaimable_metadata_bytes(), 10 << 30);
+        assert_eq!(snap.effective_available_bytes(), 18 << 30);
+
+        let mut ctrl = RamBudgetController::new(None);
+        for step in 0..10u64 {
+            assert_eq!(
+                ctrl.evaluate(&snap, 46 << 30, 46 << 30, t0 + Duration::from_secs(step)),
+                RamAction::Hold
+            );
+        }
     }
 
     #[test]
@@ -1782,5 +2064,115 @@ Node 1, zone   Normal      0      0      0      0      0      0      0      0   
             (expected * 2 + 1) as usize
         ));
         let _ = read_buddyinfo_normal_order_ge9_bytes();
+    }
+
+    #[test]
+    fn ram_budget_psi_delta_ignores_decaying_avg10_and_gates_on_headroom_and_burst() {
+        let t0 = Instant::now();
+
+        let mut ghost_ctrl = RamBudgetController::new(None);
+        for sec in 0..=10u64 {
+            let snap = MemSnapshot {
+                mem_total_bytes: 93 << 30,
+                mem_available_bytes: 16 << 30,
+                psi_some_avg10: Some(10.66),
+                psi_some_total_us: Some(500_000),
+                ..Default::default()
+            };
+            assert_eq!(
+                ghost_ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0 + Duration::from_secs(sec)),
+                RamAction::Hold
+            );
+            assert_eq!(ghost_ctrl.last_psi_pct(), Some(0.0));
+        }
+
+        let mut high_avail_ctrl = RamBudgetController::new(None);
+        let mut total_us = 100_000u64;
+        for sec in 0..=5u64 {
+            let snap = MemSnapshot {
+                mem_total_bytes: 93 << 30,
+                mem_available_bytes: 25 << 30,
+                psi_some_avg10: Some(25.0),
+                psi_some_total_us: Some(total_us),
+                ..Default::default()
+            };
+            assert_eq!(
+                high_avail_ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0 + Duration::from_secs(sec)),
+                RamAction::Hold
+            );
+            total_us += 250_000;
+        }
+
+        let mut burst_ctrl = RamBudgetController::new(None);
+        burst_ctrl.suppress_burst_for(Duration::from_secs(10), t0);
+        let b0 = MemSnapshot {
+            mem_total_bytes: 93 << 30,
+            mem_available_bytes: 16 << 30,
+            psi_some_avg10: Some(25.0),
+            psi_some_total_us: Some(100_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            burst_ctrl.evaluate(&b0, 40 << 30, 46 << 30, t0),
+            RamAction::Hold
+        );
+        let b1 = MemSnapshot {
+            psi_some_total_us: Some(350_000),
+            ..b0
+        };
+        assert_eq!(
+            burst_ctrl.evaluate(&b1, 40 << 30, 46 << 30, t0 + Duration::from_secs(1)),
+            RamAction::Hold
+        );
+
+        let mut real_ctrl = RamBudgetController::new(None);
+        let r0 = MemSnapshot {
+            mem_total_bytes: 93 << 30,
+            mem_available_bytes: 16 << 30,
+            psi_some_avg10: Some(0.0),
+            psi_some_total_us: Some(1_000_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            real_ctrl.evaluate(&r0, 40 << 30, 46 << 30, t0),
+            RamAction::Hold
+        );
+        let r1 = MemSnapshot {
+            psi_some_total_us: Some(1_050_000),
+            ..r0
+        };
+        assert_eq!(
+            real_ctrl.evaluate(&r1, 40 << 30, 46 << 30, t0 + Duration::from_secs(1)),
+            RamAction::Hold
+        );
+        assert_eq!(real_ctrl.last_pressure_reason(), Some("psi"));
+        let r2 = MemSnapshot {
+            psi_some_total_us: Some(1_150_000),
+            ..r0
+        };
+        assert_eq!(
+            real_ctrl.evaluate(&r2, 40 << 30, 46 << 30, t0 + Duration::from_secs(3)),
+            RamAction::Shrink {
+                target_release_bytes: 512 << 20
+            }
+        );
+        assert_eq!(real_ctrl.last_pressure_reason(), Some("psi"));
+
+        let mut emerg_ctrl = RamBudgetController::new(None);
+        assert_eq!(
+            emerg_ctrl.evaluate(&r0, 40 << 30, 46 << 30, t0),
+            RamAction::Hold
+        );
+        let r_emerg = MemSnapshot {
+            psi_some_total_us: Some(1_200_000),
+            ..r0
+        };
+        assert_eq!(
+            emerg_ctrl.evaluate(&r_emerg, 40 << 30, 46 << 30, t0 + Duration::from_secs(1)),
+            RamAction::Shrink {
+                target_release_bytes: 512 << 20
+            }
+        );
+        assert_eq!(emerg_ctrl.last_pressure_reason(), Some("psi"));
     }
 }

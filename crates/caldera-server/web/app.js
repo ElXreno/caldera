@@ -136,8 +136,12 @@
     const hit = Number(tel.expert_hit_pct || 0);
     document.getElementById("expert-hit-val").textContent = fmt(hit, 1);
     document.getElementById("expert-hit-bar").style.width = Math.min(100, Math.max(0, hit)).toFixed(1) + "%";
+    const fbReads = Number(tel.disk_fallback_reads || 0);
+    const fbMs = Number(tel.disk_fallback_ms || 0);
     document.getElementById("expert-sub").textContent =
-      "loop breaker: " + (tel.loop_breaker_events || 0);
+      fbReads > 0
+        ? "disk fb: " + fbReads + " (" + fmt(fbMs, 1) + " ms) | loop: " + (tel.loop_breaker_events || 0)
+        : "loop breaker: " + (tel.loop_breaker_events || 0);
 
     const activeCount = Math.max(Number(tel.active_requests || 0), appState.activeReqs.size);
     document.getElementById("hero-active-reqs").textContent = String(activeCount);
@@ -152,12 +156,13 @@
 
     if (Array.isArray(data.models)) renderModels(data.models);
     if (Array.isArray(data.slots)) renderSlots(data.slots);
-    if (data.hardware || data.vram_broker || data.host_memory_broker || data.gpu_scheduler) {
+    if (data.hardware || data.vram_broker || data.host_memory_broker || data.gpu_scheduler || data.telemetry) {
       renderHardware(
         data.hardware || {},
         data.vram_broker || null,
         data.host_memory_broker || null,
-        data.gpu_scheduler || null
+        data.gpu_scheduler || null,
+        tel
       );
     }
     if (data.stats) renderStats(data.stats);
@@ -445,7 +450,9 @@
     el.innerHTML = rows
       .map(
         (r) =>
-          '<div class="hw-kv"><span class="hw-kv-label">' +
+          '<div class="hw-kv' +
+          (r[2] ? " " + r[2] : "") +
+          '"><span class="hw-kv-label">' +
           esc(r[0]) +
           '</span><span class="hw-kv-val">' +
           esc(r[1]) +
@@ -454,7 +461,16 @@
       .join("");
   }
 
-  function renderHardware(hw, vramBroker, hostBroker, gpuSched) {
+  function formatRamEvent(ev) {
+    if (!ev) return "none";
+    const mib = (Number(ev.bytes || 0) / (1024 * 1024));
+    const mibStr = mib >= 1 ? Math.round(mib) + " MiB" : fmt(mib, 2) + " MiB";
+    const tierStr = ev.tier != null ? " T" + ev.tier : "";
+    return (ev.kind || "event") + " / " + (ev.reason || "pressure") + " / " + mibStr + tierStr;
+  }
+
+  function renderHardware(hw, vramBroker, hostBroker, gpuSched, tel) {
+    const t = tel || {};
     const vTotal = Math.max(hw.vram_total_mib || 0, (hw.vram_used_mib || 0) + (hw.vram_free_mib || 0));
     const weights = hw.vram_weights_mib || 0;
     const experts = hw.vram_experts_mib || 0;
@@ -488,6 +504,15 @@
       { label: "ZFS ARC", val: rArc, color: "#a78bfa" },
       { label: "System", val: rOther, color: "#fbbf24" },
       { label: "Available", val: rAvail, color: "#1f293d" },
+    ]);
+    const vmmMapped = Number(t.host_vmm_mapped_mib || 0);
+    const vmmTotal = Number(t.host_vmm_total_mib || 0);
+    const fbReads = Number(t.disk_fallback_reads || 0);
+    const fbMs = Number(t.disk_fallback_ms || 0);
+    renderKvGrid("hw-ram-stats", [
+      ["HostVmm", vmmMapped + " / " + vmmTotal + " MiB"],
+      ["Disk Fallback", fbReads + " reads / " + fmt(fbMs, 1) + " ms"],
+      ["Last RAM Event", formatRamEvent(hostBroker ? hostBroker.last_ram_event : null), "hw-kv-wide"],
     ]);
 
     const vbSum = document.getElementById("hw-vram-broker-summary");
@@ -560,6 +585,7 @@
         ["Cgroup Current", cgCur],
         ["Cgroup Max", cgMax],
         ["PSI some_avg10", psiLabel],
+        ["Last RAM Event", formatRamEvent(hostBroker.last_ram_event), "hw-kv-wide"],
       ]);
     } else if (hbSum) {
       hbSum.textContent = "unavailable";

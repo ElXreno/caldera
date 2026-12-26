@@ -1658,6 +1658,15 @@ impl Sm89Kernels {
         stream: CuStream,
         p: Sm89FlashAttnParams,
     ) -> Result<(), CudaError> {
+        self.launch_flash_attn_prefill_bf16_window(stream, p, 0)
+    }
+
+    pub fn launch_flash_attn_prefill_bf16_window(
+        &self,
+        stream: CuStream,
+        p: Sm89FlashAttnParams,
+        sliding_window: u32,
+    ) -> Result<(), CudaError> {
         if p.q_len == 0 || p.num_q_heads == 0 || p.head_dim == 0 {
             return Ok(());
         }
@@ -1688,6 +1697,7 @@ impl Sm89Kernels {
                 KernelArg::U32(p.page_size),
                 KernelArg::F32(p.scale),
                 KernelArg::U32(u32::from(p.causal)),
+                KernelArg::U32(sliding_window),
             ],
         )
     }
@@ -1696,6 +1706,15 @@ impl Sm89Kernels {
         &self,
         stream: CuStream,
         p: Sm89FlashAttnFp8PrefillParams,
+    ) -> Result<(), CudaError> {
+        self.launch_flash_attn_prefill_fp8_window(stream, p, 0)
+    }
+
+    pub fn launch_flash_attn_prefill_fp8_window(
+        &self,
+        stream: CuStream,
+        p: Sm89FlashAttnFp8PrefillParams,
+        sliding_window: u32,
     ) -> Result<(), CudaError> {
         if p.q_len == 0 || p.num_q_heads == 0 || p.head_dim == 0 {
             return Ok(());
@@ -1729,6 +1748,7 @@ impl Sm89Kernels {
                 KernelArg::F32(p.k_scale),
                 KernelArg::F32(p.v_scale),
                 KernelArg::U32(u32::from(p.causal)),
+                KernelArg::U32(sliding_window),
             ],
         )
     }
@@ -1738,7 +1758,16 @@ impl Sm89Kernels {
         stream: CuStream,
         p: Sm89FlashAttnParams,
     ) -> Result<(), CudaError> {
-        self.launch_flash_attn_decode_splitk_bf16(
+        self.launch_flash_attn_decode_bf16_window(stream, p, 0)
+    }
+
+    pub fn launch_flash_attn_decode_bf16_window(
+        &self,
+        stream: CuStream,
+        p: Sm89FlashAttnParams,
+        sliding_window: u32,
+    ) -> Result<(), CudaError> {
+        self.launch_flash_attn_decode_splitk_bf16_window(
             stream,
             Sm89FlashAttnSplitKParams {
                 q: p.q,
@@ -1762,6 +1791,7 @@ impl Sm89Kernels {
                 v_scale: 1.0,
                 causal: p.causal,
             },
+            sliding_window,
         )
     }
 
@@ -1769,6 +1799,15 @@ impl Sm89Kernels {
         &self,
         stream: CuStream,
         p: Sm89FlashAttnSplitKParams,
+    ) -> Result<(), CudaError> {
+        self.launch_flash_attn_decode_splitk_bf16_window(stream, p, 0)
+    }
+
+    pub fn launch_flash_attn_decode_splitk_bf16_window(
+        &self,
+        stream: CuStream,
+        p: Sm89FlashAttnSplitKParams,
+        sliding_window: u32,
     ) -> Result<(), CudaError> {
         if p.q_len == 0 || p.num_q_heads == 0 || p.head_dim == 0 {
             return Ok(());
@@ -1809,6 +1848,7 @@ impl Sm89Kernels {
                 KernelArg::U32(p.page_size),
                 KernelArg::F32(p.scale),
                 KernelArg::U32(u32::from(p.causal)),
+                KernelArg::U32(sliding_window),
             ],
         )?;
         if splits > 1 {
@@ -1835,6 +1875,15 @@ impl Sm89Kernels {
         &self,
         stream: CuStream,
         p: Sm89FlashAttnSplitKParams,
+    ) -> Result<(), CudaError> {
+        self.launch_flash_attn_decode_splitk_fp8_window(stream, p, 0)
+    }
+
+    pub fn launch_flash_attn_decode_splitk_fp8_window(
+        &self,
+        stream: CuStream,
+        p: Sm89FlashAttnSplitKParams,
+        sliding_window: u32,
     ) -> Result<(), CudaError> {
         if p.q_len == 0 || p.num_q_heads == 0 || p.head_dim == 0 {
             return Ok(());
@@ -1878,6 +1927,7 @@ impl Sm89Kernels {
                 KernelArg::F32(p.k_scale),
                 KernelArg::F32(p.v_scale),
                 KernelArg::U32(u32::from(p.causal)),
+                KernelArg::U32(sliding_window),
             ],
         )?;
         if splits > 1 {

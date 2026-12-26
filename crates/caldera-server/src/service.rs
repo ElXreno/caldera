@@ -104,7 +104,17 @@ pub struct VramBrokerTelemetry {
     pub reclaim_count: u64,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostMemoryEventTelemetry {
+    pub kind: String,
+    pub reason: String,
+    pub tier: u8,
+    pub bytes: usize,
+    pub avail_mib: u64,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HostMemoryBrokerTelemetry {
     pub cgroup_max_mib: Option<u64>,
     pub cgroup_current_mib: Option<u64>,
@@ -112,6 +122,8 @@ pub struct HostMemoryBrokerTelemetry {
     pub psi_some_avg10: Option<f64>,
     pub tier_mib: [usize; 4],
     pub evictions_by_tier: [u64; 4],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ram_event: Option<HostMemoryEventTelemetry>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +142,14 @@ pub struct ControlTelemetryResponse {
     pub vram_used_mib: u64,
     pub vram_free_mib: u64,
     pub ram_pool_mib: u64,
+    #[serde(default)]
+    pub host_vmm_mapped_mib: u64,
+    #[serde(default)]
+    pub host_vmm_total_mib: u64,
+    #[serde(default)]
+    pub disk_fallback_reads: u64,
+    #[serde(default)]
+    pub disk_fallback_ms: f64,
     pub expert_hit_pct: f32,
     pub active_requests: usize,
     pub loop_breaker_events: u64,
@@ -419,6 +439,10 @@ pub trait InferenceService: Send + Sync + 'static {
             vram_used_mib: base.vram_used_mib,
             vram_free_mib: base.vram_free_mib,
             ram_pool_mib: base.ram_pool_mib,
+            host_vmm_mapped_mib: base.host_vmm_mapped_mib,
+            host_vmm_total_mib: base.host_vmm_total_mib,
+            disk_fallback_reads: base.disk_fallback_reads,
+            disk_fallback_ms: base.disk_fallback_ms,
             expert_hit_pct: base.expert_hit_pct,
             active_requests: base.active_requests,
             loop_breaker_events: base.loop_breaker_events,

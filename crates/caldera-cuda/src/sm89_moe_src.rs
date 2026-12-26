@@ -420,7 +420,8 @@ extern "C" __global__ __launch_bounds__(256) void sm89_moe_router_topk_f32(
     u32 num_experts,
     u32 top_k,
     u32 use_sigmoid,
-    u32 norm_weights
+    u32 norm_weights,
+    float weights_scale
 ) {
     u32 tok = blockIdx.x;
     if (tok >= num_tokens || top_k == 0u || num_experts == 0u) return;
@@ -532,7 +533,7 @@ extern "C" __global__ __launch_bounds__(256) void sm89_moe_router_topk_f32(
                 w_sum += s_top_w[k];
             }
         }
-        float inv_w = (norm_weights && w_sum > 0.0f) ? (1.0f / w_sum) : 1.0f;
+        float inv_w = ((norm_weights && w_sum > 0.0f) ? (1.0f / w_sum) : 1.0f) * weights_scale;
         for (u32 k = 0u; k < eff_k; ++k) {
             top_weights[(u64)tok * (u64)top_k + (u64)k] = s_top_w[k] * inv_w;
         }
@@ -2771,11 +2772,18 @@ extern "C" __global__ __launch_bounds__(128, 4) void sm89_qsa_indexed_attn_f32(
         kv_limit = total_kv_len;
     }
 
-    u32 n_sel = selected_counts[q_idx];
-    if (n_sel > max_sel) n_sel = max_sel;
-    u32 b_span = (sel_block_size > 0u) ? sel_block_size : 1u;
-    u32 n_cand = n_sel * b_span;
-    const u32* q_sel = selected_blocks + (u64)q_idx * (u64)max_sel;
+    bool full_attend = (selected_blocks == nullptr) || (selected_counts == nullptr);
+    u32 b_span = full_attend ? 1u : ((sel_block_size > 0u) ? sel_block_size : 1u);
+    u32 n_cand = 0u;
+    const u32* q_sel = nullptr;
+    if (full_attend) {
+        n_cand = kv_limit;
+    } else {
+        u32 n_sel = selected_counts[q_idx];
+        if (n_sel > max_sel) n_sel = max_sel;
+        n_cand = n_sel * b_span;
+        q_sel = selected_blocks + (u64)q_idx * (u64)max_sel;
+    }
     u32 n_q8_blocks = head_dim >> 5;
 
     float m_w = SM89_MOE_NEG_INF;
@@ -2783,7 +2791,9 @@ extern "C" __global__ __launch_bounds__(128, 4) void sm89_qsa_indexed_attn_f32(
 
     for (u32 idx = warp_id; idx < n_cand; idx += 4u) {
         u32 kv_pos;
-        if (b_span == 1u) {
+        if (full_attend) {
+            kv_pos = idx;
+        } else if (b_span == 1u) {
             kv_pos = q_sel[idx];
         } else {
             u32 bi = idx / b_span;
@@ -3081,6 +3091,62 @@ extern "C" __global__ __launch_bounds__(256) void sm89_ple_gate_conv_f32(
             r_streams[base + (u64)d] += gv + sm89_moe_silu(cv);
         }
         __syncthreads();
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256) void sm89_nextn_eh_concat_f32(
+    const void* __restrict__ e_in,
+    const void* __restrict__ enorm_w,
+    const float* __restrict__ h_in,
+    const void* __restrict__ hnorm_w,
+    void* __restrict__ eh_out,
+    u32 num_tokens,
+    u32 hidden_size,
+    u32 hc_count,
+    u32 e_dtype,
+    u32 enorm_w_dtype,
+    u32 hnorm_w_dtype,
+    u32 out_dtype,
+    float eps
+) {
+    u32 tok = blockIdx.x;
+    if (tok >= num_tokens || hidden_size == 0u || hc_count == 0u) return;
+
+    __shared__ float s_warp[8];
+    u32 tid = threadIdx.x;
+    u64 hc_dim = (u64)hc_count * (u64)hidden_size;
+    u64 e_base = (u64)tok * (u64)hidden_size;
+    const float* h_tok = h_in + (u64)tok * hc_dim;
+
+    float sq_e = 0.0f;
+    for (u32 d = tid; d < hidden_size; d += 256u) {
+        float ev = sm89_moe_read_elem(e_in, e_base + (u64)d, e_dtype);
+        sq_e = fmaf(ev, ev, sq_e);
+    }
+    float tot_e = sm89_moe_block_sum_256(sq_e, s_warp);
+    float inv_e = rsqrtf(tot_e / (float)hidden_size + eps);
+
+    float sq_h = 0.0f;
+    for (u64 k = (u64)tid; k < hc_dim; k += 256ull) {
+        float hv = h_tok[k];
+        sq_h = fmaf(hv, hv, sq_h);
+    }
+    float tot_h = sm89_moe_block_sum_256(sq_h, s_warp);
+    float inv_h = rsqrtf(tot_h / (float)hc_dim + eps);
+
+    u64 two_h = 2ull * (u64)hidden_size;
+    for (u32 d = tid; d < hidden_size; d += 256u) {
+        float ev = sm89_moe_read_elem(e_in, e_base + (u64)d, e_dtype);
+        float ew = sm89_moe_read_elem(enorm_w, (u64)d, enorm_w_dtype);
+        float e_norm = ev * inv_e * ew;
+        for (u32 s = 0u; s < hc_count; ++s) {
+            u64 k = (u64)s * (u64)hidden_size + (u64)d;
+            float hw = sm89_moe_read_elem(hnorm_w, k, hnorm_w_dtype);
+            float h_norm = h_tok[k] * inv_h * hw;
+            u64 row_off = ((u64)tok * (u64)hc_count + (u64)s) * two_h;
+            sm89_moe_write_elem(eh_out, row_off + (u64)d, e_norm, out_dtype);
+            sm89_moe_write_elem(eh_out, row_off + (u64)hidden_size + (u64)d, h_norm, out_dtype);
+        }
     }
 }
 "#;

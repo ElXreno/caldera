@@ -443,6 +443,12 @@ pub(crate) trait DaemonEngineHook: Send + Sync {
     fn on_prepare_for_sleep(&self, going_to_sleep: bool);
     fn on_nvml_vram_action(&self, action: VramAction, snap: VramSnapshot);
     fn try_shrink_for_peer(&self, target_bytes: usize) -> usize;
+    fn is_vram_resident(&self) -> bool {
+        true
+    }
+    fn has_unmapped_elastic_vram(&self) -> bool {
+        false
+    }
 }
 
 pub trait DaemonRuntimeHook: Send + Sync {
@@ -620,6 +626,68 @@ fn dispatch_daemon_sleep(
     }
 }
 
+fn dispatch_nvml_vram_action(
+    action: VramAction,
+    snap: VramSnapshot,
+    pending_ref: &AtomicUsize,
+    rr_cursor: &AtomicUsize,
+    hooks_lock: &Mutex<RegisteredHooks>,
+    runtime_hooks_lock: &Mutex<RegisteredRuntimeHooks>,
+) {
+    match action {
+        VramAction::Shrink {
+            target_release_bytes,
+        } => {
+            let target = usize::try_from(target_release_bytes).unwrap_or(usize::MAX);
+            pending_ref.store(target, Ordering::Release);
+        }
+        VramAction::Regrow { .. } => {
+            pending_ref.store(0, Ordering::Release);
+        }
+        VramAction::Hold => return,
+    }
+    for hook in collect_live_runtime_hooks(runtime_hooks_lock) {
+        hook.on_nvml_vram_action(action, snap);
+    }
+    let resident_hooks: Vec<Arc<dyn DaemonEngineHook>> = collect_live_hooks(hooks_lock)
+        .into_iter()
+        .filter(|h| h.is_vram_resident())
+        .collect();
+    if resident_hooks.is_empty() {
+        return;
+    }
+    let n = resident_hooks.len();
+    match action {
+        VramAction::Hold => {}
+        VramAction::Regrow { target_add_bytes } => {
+            let start = rr_cursor.fetch_add(1, Ordering::Relaxed) % n;
+            let chosen = (0..n)
+                .map(|off| &resident_hooks[(start + off) % n])
+                .find(|h| h.has_unmapped_elastic_vram())
+                .unwrap_or(&resident_hooks[start]);
+            chosen.on_nvml_vram_action(VramAction::Regrow { target_add_bytes }, snap);
+        }
+        VramAction::Shrink {
+            target_release_bytes,
+        } => {
+            let rem = pending_ref.load(Ordering::Acquire) as u64;
+            if rem == 0 {
+                return;
+            }
+            let act = VramAction::Shrink {
+                target_release_bytes: target_release_bytes.min(rem),
+            };
+            let start = rr_cursor.fetch_add(1, Ordering::Relaxed) % n;
+            for off in 0..n {
+                if pending_ref.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                resident_hooks[(start + off) % n].on_nvml_vram_action(act, snap);
+            }
+        }
+    }
+}
+
 pub struct DaemonRuntime {
     pub caps: HardwareCaps,
     pub device: Arc<SharedDeviceRuntime>,
@@ -633,6 +701,8 @@ pub struct DaemonRuntime {
     resolved_backend: BackendMode,
     nvrtc_cache_dir: Option<PathBuf>,
     nvml_shrunk_bytes: Arc<AtomicU64>,
+    #[allow(dead_code)]
+    nvml_rr_cursor: Arc<AtomicUsize>,
     nvml_watcher: Option<NvmlVramWatcher>,
     sleep_monitor: Option<SleepMonitor>,
     hooks: Arc<Mutex<RegisteredHooks>>,
@@ -732,6 +802,7 @@ impl DaemonRuntime {
         let gpu_scheduler = GpuScheduler::new_arc();
         let nvml_pending_shrink_bytes = Arc::new(AtomicUsize::new(0));
         let nvml_shrunk_bytes = Arc::new(AtomicU64::new(0));
+        let nvml_rr_cursor = Arc::new(AtomicUsize::new(0));
         let hooks: Arc<Mutex<RegisteredHooks>> = Arc::new(Mutex::new(Vec::new()));
         let runtime_hooks: Arc<Mutex<RegisteredRuntimeHooks>> = Arc::new(Mutex::new(Vec::new()));
 
@@ -740,51 +811,30 @@ impl DaemonRuntime {
             && vram_broker_cfg.headroom_bytes > 0
         {
             let pending_ref = Arc::clone(&nvml_pending_shrink_bytes);
+            let rr_ref = Arc::clone(&nvml_rr_cursor);
             let hooks_ref = Arc::clone(&hooks);
+            let hooks_want = Arc::clone(&hooks);
             let runtime_hooks_ref = Arc::clone(&runtime_hooks);
             let dev_idx = u32::try_from(config.device_id.max(0)).unwrap_or(0);
-            match NvmlVramWatcher::start_with_shared_shrunk(
+            match NvmlVramWatcher::start_with_shared_shrunk_and_want_regrow(
                 dev_idx,
                 vram_broker_cfg.headroom_bytes as u64,
                 config.nvml_poll_interval,
                 Arc::clone(&nvml_shrunk_bytes),
+                move || {
+                    collect_live_hooks(&hooks_want)
+                        .into_iter()
+                        .any(|h| h.is_vram_resident() && h.has_unmapped_elastic_vram())
+                },
                 move |action, snap| {
-                    match action {
-                        VramAction::Shrink {
-                            target_release_bytes,
-                        } => {
-                            let target =
-                                usize::try_from(target_release_bytes).unwrap_or(usize::MAX);
-                            pending_ref.fetch_max(target, Ordering::AcqRel);
-                        }
-                        VramAction::Regrow { .. } => {
-                            pending_ref.store(0, Ordering::Release);
-                        }
-                        VramAction::Hold => {}
-                    }
-                    for hook in collect_live_runtime_hooks(&runtime_hooks_ref) {
-                        hook.on_nvml_vram_action(action, snap);
-                    }
-                    let engine_action = match action {
-                        VramAction::Shrink {
-                            target_release_bytes,
-                        } => {
-                            let rem = pending_ref.load(Ordering::Acquire) as u64;
-                            if rem == 0 {
-                                None
-                            } else {
-                                Some(VramAction::Shrink {
-                                    target_release_bytes: target_release_bytes.min(rem),
-                                })
-                            }
-                        }
-                        other => Some(other),
-                    };
-                    if let Some(act) = engine_action {
-                        for hook in collect_live_hooks(&hooks_ref) {
-                            hook.on_nvml_vram_action(act, snap);
-                        }
-                    }
+                    dispatch_nvml_vram_action(
+                        action,
+                        snap,
+                        &pending_ref,
+                        &rr_ref,
+                        &hooks_ref,
+                        &runtime_hooks_ref,
+                    );
                 },
             ) {
                 Ok(w) => Some(w),
@@ -828,6 +878,7 @@ impl DaemonRuntime {
             resolved_backend,
             nvrtc_cache_dir: config.nvrtc_cache_dir,
             nvml_shrunk_bytes,
+            nvml_rr_cursor,
             nvml_watcher,
             sleep_monitor,
             hooks,
@@ -919,6 +970,13 @@ impl DaemonRuntime {
 
     pub fn active_engine_count(&self) -> usize {
         collect_live_hooks(&self.hooks).len()
+    }
+
+    pub fn active_vram_engine_count(&self) -> usize {
+        collect_live_hooks(&self.hooks)
+            .into_iter()
+            .filter(|h| h.is_vram_resident())
+            .count()
     }
 
     pub fn nvml_shrunk_bytes(&self) -> &Arc<AtomicU64> {
@@ -1351,5 +1409,224 @@ mod tests {
         daemon.unregister_runtime_hook(id);
         hook.cached.store(256 << 20, Ordering::Release);
         assert_eq!(daemon.request_peer_vram_shrink(256 << 20, None), 0);
+    }
+
+    #[test]
+    fn active_vram_engine_count_excludes_demoted_warm_ram_peer() {
+        struct FakeEngineHook {
+            vram_resident: AtomicBool,
+            unmapped_elastic: AtomicBool,
+        }
+
+        impl DaemonEngineHook for FakeEngineHook {
+            fn on_prepare_for_sleep(&self, _going_to_sleep: bool) {}
+            fn on_nvml_vram_action(&self, _action: VramAction, _snap: VramSnapshot) {}
+            fn try_shrink_for_peer(&self, _target_bytes: usize) -> usize {
+                0
+            }
+            fn is_vram_resident(&self) -> bool {
+                self.vram_resident.load(Ordering::Acquire)
+            }
+            fn has_unmapped_elastic_vram(&self) -> bool {
+                self.unmapped_elastic.load(Ordering::Acquire)
+            }
+        }
+
+        let cfg = DaemonRuntimeConfig {
+            backend: BackendMode::Cpu,
+            spawn_nvml_watcher: false,
+            spawn_sleep_monitor: false,
+            ..DaemonRuntimeConfig::default()
+        };
+        let daemon = DaemonRuntime::new(cfg).unwrap();
+        let active_gpu = Arc::new(FakeEngineHook {
+            vram_resident: AtomicBool::new(true),
+            unmapped_elastic: AtomicBool::new(true),
+        });
+        let warm_ram_peer = Arc::new(FakeEngineHook {
+            vram_resident: AtomicBool::new(false),
+            unmapped_elastic: AtomicBool::new(false),
+        });
+
+        let id_a =
+            daemon.register_engine_hook(Arc::downgrade(&active_gpu) as Weak<dyn DaemonEngineHook>);
+        let id_b = daemon
+            .register_engine_hook(Arc::downgrade(&warm_ram_peer) as Weak<dyn DaemonEngineHook>);
+
+        assert_eq!(daemon.active_engine_count(), 2);
+        assert_eq!(daemon.active_vram_engine_count(), 1);
+
+        warm_ram_peer.vram_resident.store(true, Ordering::Release);
+        assert_eq!(daemon.active_vram_engine_count(), 2);
+
+        warm_ram_peer.vram_resident.store(false, Ordering::Release);
+        assert_eq!(daemon.active_vram_engine_count(), 1);
+
+        daemon.unregister_engine_hook(id_b);
+        daemon.unregister_engine_hook(id_a);
+        assert_eq!(daemon.active_engine_count(), 0);
+        assert_eq!(daemon.active_vram_engine_count(), 0);
+    }
+
+    #[test]
+    fn nvml_vram_dispatch_skips_demoted_and_prevents_multi_model_overshoot() {
+        struct RecordingEngineHook {
+            vram_resident: AtomicBool,
+            unmapped_elastic: AtomicBool,
+            shrink_capacity: AtomicUsize,
+            pending_ref: Arc<AtomicUsize>,
+            events: Mutex<Vec<VramAction>>,
+        }
+
+        impl DaemonEngineHook for RecordingEngineHook {
+            fn on_prepare_for_sleep(&self, _going_to_sleep: bool) {}
+
+            fn on_nvml_vram_action(&self, action: VramAction, _snap: VramSnapshot) {
+                self.events.lock().unwrap().push(action);
+                if let VramAction::Shrink {
+                    target_release_bytes,
+                } = action
+                {
+                    let want = usize::try_from(target_release_bytes).unwrap_or(usize::MAX);
+                    let cap = self.shrink_capacity.load(Ordering::Acquire);
+                    let take = want.min(cap);
+                    self.shrink_capacity.store(cap - take, Ordering::Release);
+                    let mut cur = self.pending_ref.load(Ordering::Acquire);
+                    while let Err(next) = self.pending_ref.compare_exchange_weak(
+                        cur,
+                        cur.saturating_sub(take),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        cur = next;
+                    }
+                }
+            }
+
+            fn try_shrink_for_peer(&self, _target_bytes: usize) -> usize {
+                0
+            }
+
+            fn is_vram_resident(&self) -> bool {
+                self.vram_resident.load(Ordering::Acquire)
+            }
+
+            fn has_unmapped_elastic_vram(&self) -> bool {
+                self.unmapped_elastic.load(Ordering::Acquire)
+            }
+        }
+
+        let cfg = DaemonRuntimeConfig {
+            backend: BackendMode::Cpu,
+            spawn_nvml_watcher: false,
+            spawn_sleep_monitor: false,
+            ..DaemonRuntimeConfig::default()
+        };
+        let daemon = DaemonRuntime::new(cfg).unwrap();
+
+        let h_a = Arc::new(RecordingEngineHook {
+            vram_resident: AtomicBool::new(true),
+            unmapped_elastic: AtomicBool::new(true),
+            shrink_capacity: AtomicUsize::new(512 << 20),
+            pending_ref: Arc::clone(&daemon.nvml_pending_shrink_bytes),
+            events: Mutex::new(Vec::new()),
+        });
+        let h_b = Arc::new(RecordingEngineHook {
+            vram_resident: AtomicBool::new(true),
+            unmapped_elastic: AtomicBool::new(true),
+            shrink_capacity: AtomicUsize::new(512 << 20),
+            pending_ref: Arc::clone(&daemon.nvml_pending_shrink_bytes),
+            events: Mutex::new(Vec::new()),
+        });
+        let h_demoted = Arc::new(RecordingEngineHook {
+            vram_resident: AtomicBool::new(false),
+            unmapped_elastic: AtomicBool::new(false),
+            shrink_capacity: AtomicUsize::new(0),
+            pending_ref: Arc::clone(&daemon.nvml_pending_shrink_bytes),
+            events: Mutex::new(Vec::new()),
+        });
+
+        let id_a = daemon.register_engine_hook(Arc::downgrade(&h_a) as Weak<dyn DaemonEngineHook>);
+        let id_b = daemon.register_engine_hook(Arc::downgrade(&h_b) as Weak<dyn DaemonEngineHook>);
+        let id_d =
+            daemon.register_engine_hook(Arc::downgrade(&h_demoted) as Weak<dyn DaemonEngineHook>);
+
+        let snap = VramSnapshot {
+            total_bytes: 24 << 30,
+            used_bytes: 20 << 30,
+            free_bytes: 4 << 30,
+        };
+        let regrow_bytes = 256u64 << 20;
+        dispatch_nvml_vram_action(
+            VramAction::Regrow {
+                target_add_bytes: regrow_bytes,
+            },
+            snap,
+            &daemon.nvml_pending_shrink_bytes,
+            &daemon.nvml_rr_cursor,
+            &daemon.hooks,
+            &daemon.runtime_hooks,
+        );
+        let a_ev = h_a.events.lock().unwrap().len();
+        let b_ev = h_b.events.lock().unwrap().len();
+        let d_ev = h_demoted.events.lock().unwrap().len();
+        assert_eq!(a_ev + b_ev, 1);
+        assert_eq!(d_ev, 0);
+
+        dispatch_nvml_vram_action(
+            VramAction::Regrow {
+                target_add_bytes: regrow_bytes,
+            },
+            snap,
+            &daemon.nvml_pending_shrink_bytes,
+            &daemon.nvml_rr_cursor,
+            &daemon.hooks,
+            &daemon.runtime_hooks,
+        );
+        assert_eq!(h_a.events.lock().unwrap().len(), 1);
+        assert_eq!(h_b.events.lock().unwrap().len(), 1);
+        assert_eq!(h_demoted.events.lock().unwrap().len(), 0);
+
+        h_a.events.lock().unwrap().clear();
+        h_b.events.lock().unwrap().clear();
+
+        dispatch_nvml_vram_action(
+            VramAction::Shrink {
+                target_release_bytes: 256 << 20,
+            },
+            snap,
+            &daemon.nvml_pending_shrink_bytes,
+            &daemon.nvml_rr_cursor,
+            &daemon.hooks,
+            &daemon.runtime_hooks,
+        );
+        assert_eq!(
+            h_a.events.lock().unwrap().len() + h_b.events.lock().unwrap().len(),
+            1
+        );
+        assert_eq!(h_demoted.events.lock().unwrap().len(), 0);
+        assert_eq!(daemon.nvml_pending_shrink_bytes.load(Ordering::Acquire), 0);
+
+        h_a.events.lock().unwrap().clear();
+        h_b.events.lock().unwrap().clear();
+        h_a.shrink_capacity.store(128 << 20, Ordering::Release);
+        h_b.shrink_capacity.store(512 << 20, Ordering::Release);
+
+        dispatch_nvml_vram_action(
+            VramAction::Shrink {
+                target_release_bytes: 256 << 20,
+            },
+            snap,
+            &daemon.nvml_pending_shrink_bytes,
+            &daemon.nvml_rr_cursor,
+            &daemon.hooks,
+            &daemon.runtime_hooks,
+        );
+        assert_eq!(h_demoted.events.lock().unwrap().len(), 0);
+        assert_eq!(daemon.nvml_pending_shrink_bytes.load(Ordering::Acquire), 0);
+
+        daemon.unregister_engine_hook(id_d);
+        daemon.unregister_engine_hook(id_b);
+        daemon.unregister_engine_hook(id_a);
     }
 }

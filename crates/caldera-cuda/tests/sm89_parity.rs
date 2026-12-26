@@ -14,12 +14,12 @@ use caldera_cuda::sm89::{
     Sm89RopeParams, choose_sm89_decode_splits,
 };
 use caldera_cuda::{
-    CudaRuntime, GemmBackend, GemmExOp, GpuBuffer, KernelPackId, NvrtcApi, NvrtcGemmBackend,
-    OwnedCuStream, SharedDeviceRuntime, Sm89DequantParams, Sm89EmbedLookupParams,
-    Sm89FlashAttnParams, Sm89Fp8GemmParams, Sm89GemmParams, Sm89GemvParams, Sm89Kernels,
-    Sm89KvAppendParams, Sm89NvFp4DequantParams, Sm89NvFp4GemvParams, Sm89PerHeadRmsNormParams,
-    Sm89RmsNormParams, Sm89RopeNeoxParams, VRAM_BROKER_SLAB_BYTES, VramBrokerConfig,
-    compile_sm89_ptx_and_cubin, default_vram_headroom_mib_for_total,
+    CudaRuntime, GemmBackend, GemmExOp, GpuBuffer, KernelLibrary, KernelPackId, NvrtcApi,
+    NvrtcGemmBackend, OwnedCuStream, PagedAttentionParams, SharedDeviceRuntime, Sm89DequantParams,
+    Sm89EmbedLookupParams, Sm89FlashAttnParams, Sm89Fp8GemmParams, Sm89GemmParams, Sm89GemvParams,
+    Sm89Kernels, Sm89KvAppendParams, Sm89NvFp4DequantParams, Sm89NvFp4GemvParams,
+    Sm89PerHeadRmsNormParams, Sm89RmsNormParams, Sm89RopeNeoxParams, VRAM_BROKER_SLAB_BYTES,
+    VramBrokerConfig, compile_sm89_ptx_and_cubin, default_vram_headroom_mib_for_total,
     recommended_sm89_vram_budget_bytes,
 };
 use caldera_hal::DType;
@@ -2759,5 +2759,532 @@ fn sm89_kernels_live_gpu_zero_local_and_numerical_parity() {
             eprintln!("sm89_flash_attn_prefill_fp8: cos={cos_pf8:.7}");
             assert!(cos_pf8 >= 0.999);
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cpu_ref_sliding_window_attn(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    q_len: usize,
+    past_len: usize,
+    total_kv_len: usize,
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    scale: f32,
+    causal: bool,
+    sliding_window: usize,
+) -> Vec<f32> {
+    let gqa_ratio = num_q_heads / num_kv_heads;
+    let mut out = vec![0.0f32; q_len * num_q_heads * head_dim];
+    for tq in 0..q_len {
+        let kv_end = if causal {
+            (past_len + tq + 1).min(total_kv_len)
+        } else {
+            total_kv_len
+        };
+        let kv_start = if sliding_window > 0 {
+            kv_end.saturating_sub(sliding_window)
+        } else {
+            0
+        };
+        for qh in 0..num_q_heads {
+            let kvh = qh / gqa_ratio;
+            let qr = &q[(tq * num_q_heads + qh) * head_dim..(tq * num_q_heads + qh + 1) * head_dim];
+            let mut scores = Vec::with_capacity(kv_end.saturating_sub(kv_start));
+            let mut m = f32::NEG_INFINITY;
+            for kt in kv_start..kv_end {
+                let kr = &k[(kt * num_kv_heads + kvh) * head_dim
+                    ..(kt * num_kv_heads + kvh + 1) * head_dim];
+                let mut dot = 0.0f32;
+                for d in 0..head_dim {
+                    dot += qr[d] * kr[d];
+                }
+                let sc = dot * scale;
+                m = m.max(sc);
+                scores.push(sc);
+            }
+            let mut sum = 0.0f32;
+            for sc in &mut scores {
+                *sc = (*sc - m).exp();
+                sum += *sc;
+            }
+            let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+            let dst = &mut out
+                [(tq * num_q_heads + qh) * head_dim..(tq * num_q_heads + qh + 1) * head_dim];
+            for (idx, kt) in (kv_start..kv_end).enumerate() {
+                let p = scores[idx] * inv;
+                let vr = &v[(kt * num_kv_heads + kvh) * head_dim
+                    ..(kt * num_kv_heads + kvh + 1) * head_dim];
+                for d in 0..head_dim {
+                    dst[d] += p * vr[d];
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn sm89_and_sm120_flash_attn_sliding_window_parity_and_zero_local() {
+    let Ok(rt) = CudaRuntime::new(0) else {
+        eprintln!("skipping sliding_window parity: no CUDA GPU available");
+        return;
+    };
+    let kernels = Sm89Kernels::load_ptx_compute89(&rt, None).unwrap();
+    let sm89_stats = kernels.verify_zero_local_memory().unwrap();
+    assert_eq!(sm89_stats.len(), SM89_KERNEL_COUNT);
+    for (name, local) in &sm89_stats {
+        assert_eq!(*local, 0, "sm89 kernel {name} spilled {local}B local mem");
+    }
+
+    let kl = KernelLibrary::load(&rt, None).unwrap();
+    let mut checked_paged = 0usize;
+    for (name, regs, local, smem) in kl.kernel_resource_stats() {
+        if name.starts_with("paged_gqa_attention_") {
+            eprintln!("sm120 {name}: regs={regs} local={local} smem={smem}");
+            assert_eq!(local, 0, "{name} spilled {local}B local memory");
+            checked_paged += 1;
+        }
+    }
+    assert_eq!(checked_paged, 4);
+
+    let stream = OwnedCuStream::new_non_blocking(&rt).unwrap();
+    let mut rng = 0x51a7_d109_2026_u64;
+    let num_q_heads = 8usize;
+    let num_kv_heads = 2usize;
+    let head_dim = 64usize;
+    let page_size = 8usize;
+    let total_kv = 31usize;
+    let num_pages = total_kv.div_ceil(page_size);
+    let block_table: Vec<u32> = (0..num_pages as u32).rev().collect();
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+    let k_raw: Vec<u16> = (0..total_kv * num_kv_heads * head_dim)
+        .map(|_| f32_to_bf16(lcg_next(&mut rng) * 1.1))
+        .collect();
+    let v_raw: Vec<u16> = (0..total_kv * num_kv_heads * head_dim)
+        .map(|_| f32_to_bf16(lcg_next(&mut rng) * 1.1))
+        .collect();
+    let k_bf16_f32: Vec<f32> = k_raw.iter().copied().map(bf16_to_f32).collect();
+    let v_bf16_f32: Vec<f32> = v_raw.iter().copied().map(bf16_to_f32).collect();
+
+    let cache_elems = num_pages * num_kv_heads * page_size * head_dim;
+    let d_kin = GpuBuffer::alloc(&rt, k_raw.len() * 2).unwrap();
+    let d_vin = GpuBuffer::alloc(&rt, v_raw.len() * 2).unwrap();
+    let d_bt = GpuBuffer::alloc(&rt, block_table.len() * 4).unwrap();
+    let d_kc_bf16 = GpuBuffer::alloc_zeroed(&rt, cache_elems * 2, stream.raw()).unwrap();
+    let d_vc_bf16 = GpuBuffer::alloc_zeroed(&rt, cache_elems * 2, stream.raw()).unwrap();
+    let d_kc_fp8 = GpuBuffer::alloc_zeroed(&rt, cache_elems, stream.raw()).unwrap();
+    let d_vc_fp8 = GpuBuffer::alloc_zeroed(&rt, cache_elems, stream.raw()).unwrap();
+    d_kin
+        .copy_from_slice_async(0, &k_raw, stream.raw())
+        .unwrap();
+    d_vin
+        .copy_from_slice_async(0, &v_raw, stream.raw())
+        .unwrap();
+    d_bt.copy_from_slice_async(0, &block_table, stream.raw())
+        .unwrap();
+
+    kernels
+        .launch_kv_append_bf16(
+            stream.raw(),
+            Sm89KvAppendParams {
+                k_in: d_kin.dev_ptr(),
+                v_in: d_vin.dev_ptr(),
+                k_cache: d_kc_bf16.dev_ptr(),
+                v_cache: d_vc_bf16.dev_ptr(),
+                block_table: Some(d_bt.dev_ptr()),
+                num_tokens: total_kv as u32,
+                num_kv_heads: num_kv_heads as u32,
+                head_dim: head_dim as u32,
+                page_size: page_size as u32,
+                start_pos: 0,
+            },
+        )
+        .unwrap();
+    kernels
+        .launch_kv_append_fp8(
+            stream.raw(),
+            Sm89KvAppendFp8Params {
+                k_in: d_kin.dev_ptr(),
+                v_in: d_vin.dev_ptr(),
+                k_cache: d_kc_fp8.dev_ptr(),
+                v_cache: d_vc_fp8.dev_ptr(),
+                block_table: Some(d_bt.dev_ptr()),
+                step_meta: None,
+                num_tokens: total_kv as u32,
+                num_kv_heads: num_kv_heads as u32,
+                head_dim: head_dim as u32,
+                page_size: page_size as u32,
+                start_pos: 0,
+                k_scale: 1.0,
+                v_scale: 1.0,
+            },
+        )
+        .unwrap();
+
+    let mut kc_fp8_host = vec![0u8; cache_elems];
+    let mut vc_fp8_host = vec![0u8; cache_elems];
+    d_kc_fp8
+        .copy_to_slice_async(0, &mut kc_fp8_host, stream.raw())
+        .unwrap();
+    d_vc_fp8
+        .copy_to_slice_async(0, &mut vc_fp8_host, stream.raw())
+        .unwrap();
+    stream.synchronize().unwrap();
+    let mut k_fp8_f32 = vec![0.0f32; total_kv * num_kv_heads * head_dim];
+    let mut v_fp8_f32 = vec![0.0f32; total_kv * num_kv_heads * head_dim];
+    for t in 0..total_kv {
+        let pid = block_table[t / page_size] as usize;
+        let poff = t % page_size;
+        for kvh in 0..num_kv_heads {
+            let src_base = ((pid * num_kv_heads + kvh) * page_size + poff) * head_dim;
+            let dst_base = (t * num_kv_heads + kvh) * head_dim;
+            for d in 0..head_dim {
+                k_fp8_f32[dst_base + d] = fp8_e4m3_to_f32_host(kc_fp8_host[src_base + d]);
+                v_fp8_f32[dst_base + d] = fp8_e4m3_to_f32_host(vc_fp8_host[src_base + d]);
+            }
+        }
+    }
+
+    for &(window, q_len, past_len, splits) in &[
+        (5usize, 20usize, 11usize, 1u32),
+        (1usize, 12usize, 19usize, 1u32),
+        (5usize, 1usize, 30usize, 4u32),
+        (2usize, 1usize, 30usize, 4u32),
+    ] {
+        let q_bf16: Vec<u16> = (0..q_len * num_q_heads * head_dim)
+            .map(|_| f32_to_bf16(lcg_next(&mut rng) * 1.1))
+            .collect();
+        let q_f32: Vec<f32> = q_bf16.iter().copied().map(bf16_to_f32).collect();
+        let exp_bf16 = cpu_ref_sliding_window_attn(
+            &q_f32,
+            &k_bf16_f32,
+            &v_bf16_f32,
+            q_len,
+            past_len,
+            total_kv,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            scale,
+            true,
+            window,
+        );
+        let exp_fp8 = cpu_ref_sliding_window_attn(
+            &q_f32,
+            &k_fp8_f32,
+            &v_fp8_f32,
+            q_len,
+            past_len,
+            total_kv,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            scale,
+            true,
+            window,
+        );
+        let exp_full = cpu_ref_sliding_window_attn(
+            &q_f32,
+            &k_bf16_f32,
+            &v_bf16_f32,
+            q_len,
+            past_len,
+            total_kv,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            scale,
+            true,
+            0,
+        );
+        let (full_diff_cos, _) = cos_sim_and_max_abs(&exp_bf16, &exp_full);
+        assert!(
+            full_diff_cos < 0.99,
+            "window={window} test degenerate vs full causal cos={full_diff_cos}"
+        );
+
+        let d_q_bf16 = GpuBuffer::alloc(&rt, q_bf16.len() * 2).unwrap();
+        let d_q_f32 = GpuBuffer::alloc(&rt, q_f32.len() * 4).unwrap();
+        d_q_bf16
+            .copy_from_slice_async(0, &q_bf16, stream.raw())
+            .unwrap();
+        d_q_f32
+            .copy_from_slice_async(0, &q_f32, stream.raw())
+            .unwrap();
+
+        let d_o_pre_bf16 = GpuBuffer::alloc_zeroed(&rt, q_bf16.len() * 2, stream.raw()).unwrap();
+        let d_o_pre_fp8 = GpuBuffer::alloc_zeroed(&rt, q_bf16.len() * 2, stream.raw()).unwrap();
+        let d_o_dec_bf16 = GpuBuffer::alloc_zeroed(&rt, q_bf16.len() * 2, stream.raw()).unwrap();
+        let d_o_dec_fp8 = GpuBuffer::alloc_zeroed(&rt, q_bf16.len() * 2, stream.raw()).unwrap();
+        let d_pml = GpuBuffer::alloc_zeroed(
+            &rt,
+            q_len * num_q_heads * (splits as usize) * 8,
+            stream.raw(),
+        )
+        .unwrap();
+        let d_po = GpuBuffer::alloc_zeroed(
+            &rt,
+            q_len * num_q_heads * (splits as usize) * head_dim * 4,
+            stream.raw(),
+        )
+        .unwrap();
+        let step_meta = [0u32, past_len as u32, total_kv as u32, num_pages as u32];
+        let d_meta = GpuBuffer::alloc(&rt, 16).unwrap();
+        d_meta
+            .copy_from_slice_async(0, &step_meta, stream.raw())
+            .unwrap();
+
+        kernels
+            .launch_flash_attn_prefill_bf16_window(
+                stream.raw(),
+                Sm89FlashAttnParams {
+                    q: d_q_bf16.dev_ptr(),
+                    k_cache: d_kc_bf16.dev_ptr(),
+                    v_cache: d_vc_bf16.dev_ptr(),
+                    block_table: Some(d_bt.dev_ptr()),
+                    out: d_o_pre_bf16.dev_ptr(),
+                    q_len: q_len as u32,
+                    past_len: past_len as u32,
+                    total_kv_len: total_kv as u32,
+                    num_q_heads: num_q_heads as u32,
+                    num_kv_heads: num_kv_heads as u32,
+                    head_dim: head_dim as u32,
+                    page_size: page_size as u32,
+                    scale,
+                    causal: true,
+                },
+                window as u32,
+            )
+            .unwrap();
+        kernels
+            .launch_flash_attn_prefill_fp8_window(
+                stream.raw(),
+                Sm89FlashAttnFp8PrefillParams {
+                    q: d_q_bf16.dev_ptr(),
+                    k_cache: d_kc_fp8.dev_ptr(),
+                    v_cache: d_vc_fp8.dev_ptr(),
+                    block_table: Some(d_bt.dev_ptr()),
+                    out: d_o_pre_fp8.dev_ptr(),
+                    q_len: q_len as u32,
+                    past_len: past_len as u32,
+                    total_kv_len: total_kv as u32,
+                    num_q_heads: num_q_heads as u32,
+                    num_kv_heads: num_kv_heads as u32,
+                    head_dim: head_dim as u32,
+                    page_size: page_size as u32,
+                    scale,
+                    k_scale: 1.0,
+                    v_scale: 1.0,
+                    causal: true,
+                },
+                window as u32,
+            )
+            .unwrap();
+        kernels
+            .launch_flash_attn_decode_splitk_bf16_window(
+                stream.raw(),
+                Sm89FlashAttnSplitKParams {
+                    q: d_q_bf16.dev_ptr(),
+                    k_cache: d_kc_bf16.dev_ptr(),
+                    v_cache: d_vc_bf16.dev_ptr(),
+                    block_table: Some(d_bt.dev_ptr()),
+                    step_meta: (q_len == 1).then_some(d_meta.dev_ptr()),
+                    partial_ml: (splits > 1).then_some(d_pml.dev_ptr()),
+                    partial_o: (splits > 1).then_some(d_po.dev_ptr()),
+                    out: d_o_dec_bf16.dev_ptr(),
+                    q_len: q_len as u32,
+                    past_len: if q_len == 1 { 0 } else { past_len as u32 },
+                    total_kv_len: if q_len == 1 { 0 } else { total_kv as u32 },
+                    num_q_heads: num_q_heads as u32,
+                    num_kv_heads: num_kv_heads as u32,
+                    head_dim: head_dim as u32,
+                    page_size: page_size as u32,
+                    num_splits: splits,
+                    scale,
+                    k_scale: 1.0,
+                    v_scale: 1.0,
+                    causal: true,
+                },
+                window as u32,
+            )
+            .unwrap();
+        kernels
+            .launch_flash_attn_decode_splitk_fp8_window(
+                stream.raw(),
+                Sm89FlashAttnSplitKParams {
+                    q: d_q_bf16.dev_ptr(),
+                    k_cache: d_kc_fp8.dev_ptr(),
+                    v_cache: d_vc_fp8.dev_ptr(),
+                    block_table: Some(d_bt.dev_ptr()),
+                    step_meta: (q_len == 1).then_some(d_meta.dev_ptr()),
+                    partial_ml: (splits > 1).then_some(d_pml.dev_ptr()),
+                    partial_o: (splits > 1).then_some(d_po.dev_ptr()),
+                    out: d_o_dec_fp8.dev_ptr(),
+                    q_len: q_len as u32,
+                    past_len: if q_len == 1 { 0 } else { past_len as u32 },
+                    total_kv_len: if q_len == 1 { 0 } else { total_kv as u32 },
+                    num_q_heads: num_q_heads as u32,
+                    num_kv_heads: num_kv_heads as u32,
+                    head_dim: head_dim as u32,
+                    page_size: page_size as u32,
+                    num_splits: splits,
+                    scale,
+                    k_scale: 1.0,
+                    v_scale: 1.0,
+                    causal: true,
+                },
+                window as u32,
+            )
+            .unwrap();
+
+        let d_kl_f32_bf16 = GpuBuffer::alloc_zeroed(&rt, q_f32.len() * 4, stream.raw()).unwrap();
+        let d_kl_bf16_bf16 = GpuBuffer::alloc_zeroed(&rt, q_bf16.len() * 2, stream.raw()).unwrap();
+        let d_kl_f32_fp8 = GpuBuffer::alloc_zeroed(&rt, q_f32.len() * 4, stream.raw()).unwrap();
+        let d_kl_bf16_fp8 = GpuBuffer::alloc_zeroed(&rt, q_bf16.len() * 2, stream.raw()).unwrap();
+        for &(qo_dt, kv_dt, q_ptr, kc_ptr, vc_ptr, out_ptr) in &[
+            (
+                DType::F32,
+                DType::Bf16,
+                d_q_f32.dev_ptr(),
+                d_kc_bf16.dev_ptr(),
+                d_vc_bf16.dev_ptr(),
+                d_kl_f32_bf16.dev_ptr(),
+            ),
+            (
+                DType::Bf16,
+                DType::Bf16,
+                d_q_bf16.dev_ptr(),
+                d_kc_bf16.dev_ptr(),
+                d_vc_bf16.dev_ptr(),
+                d_kl_bf16_bf16.dev_ptr(),
+            ),
+            (
+                DType::F32,
+                DType::Fp8E4m3,
+                d_q_f32.dev_ptr(),
+                d_kc_fp8.dev_ptr(),
+                d_vc_fp8.dev_ptr(),
+                d_kl_f32_fp8.dev_ptr(),
+            ),
+            (
+                DType::Bf16,
+                DType::Fp8E4m3,
+                d_q_bf16.dev_ptr(),
+                d_kc_fp8.dev_ptr(),
+                d_vc_fp8.dev_ptr(),
+                d_kl_bf16_fp8.dev_ptr(),
+            ),
+        ] {
+            kl.paged_gqa_attention(
+                stream.raw(),
+                PagedAttentionParams {
+                    q: q_ptr,
+                    k_cache: kc_ptr,
+                    v_cache: vc_ptr,
+                    block_table: d_bt.dev_ptr(),
+                    out: out_ptr,
+                    q_len: q_len as u32,
+                    past_len: past_len as u32,
+                    total_kv_len: total_kv as u32,
+                    num_q_heads: num_q_heads as u32,
+                    num_kv_heads: num_kv_heads as u32,
+                    head_dim: head_dim as u32,
+                    page_size: page_size as u32,
+                    scale,
+                    k_scale: 1.0,
+                    v_scale: 1.0,
+                    causal: true,
+                    sliding_window: window as u32,
+                    qo_dtype: qo_dt,
+                    kv_dtype: kv_dt,
+                    enable_pdl: false,
+                },
+            )
+            .unwrap();
+        }
+
+        let mut o_pre_bf16 = vec![0u16; q_bf16.len()];
+        let mut o_pre_fp8 = vec![0u16; q_bf16.len()];
+        let mut o_dec_bf16 = vec![0u16; q_bf16.len()];
+        let mut o_dec_fp8 = vec![0u16; q_bf16.len()];
+        let mut o_kl_f32_bf16 = vec![0.0f32; q_f32.len()];
+        let mut o_kl_bf16_bf16 = vec![0u16; q_bf16.len()];
+        let mut o_kl_f32_fp8 = vec![0.0f32; q_f32.len()];
+        let mut o_kl_bf16_fp8 = vec![0u16; q_bf16.len()];
+
+        d_o_pre_bf16
+            .copy_to_slice_async(0, &mut o_pre_bf16, stream.raw())
+            .unwrap();
+        d_o_pre_fp8
+            .copy_to_slice_async(0, &mut o_pre_fp8, stream.raw())
+            .unwrap();
+        d_o_dec_bf16
+            .copy_to_slice_async(0, &mut o_dec_bf16, stream.raw())
+            .unwrap();
+        d_o_dec_fp8
+            .copy_to_slice_async(0, &mut o_dec_fp8, stream.raw())
+            .unwrap();
+        d_kl_f32_bf16
+            .copy_to_slice_async(0, &mut o_kl_f32_bf16, stream.raw())
+            .unwrap();
+        d_kl_bf16_bf16
+            .copy_to_slice_async(0, &mut o_kl_bf16_bf16, stream.raw())
+            .unwrap();
+        d_kl_f32_fp8
+            .copy_to_slice_async(0, &mut o_kl_f32_fp8, stream.raw())
+            .unwrap();
+        d_kl_bf16_fp8
+            .copy_to_slice_async(0, &mut o_kl_bf16_fp8, stream.raw())
+            .unwrap();
+        stream.synchronize().unwrap();
+
+        let (c_p_bf, e_p_bf) = cos_sim_and_max_abs(
+            &exp_bf16,
+            &o_pre_bf16.into_iter().map(bf16_to_f32).collect::<Vec<_>>(),
+        );
+        let (c_p_fp, e_p_fp) = cos_sim_and_max_abs(
+            &exp_fp8,
+            &o_pre_fp8.into_iter().map(bf16_to_f32).collect::<Vec<_>>(),
+        );
+        let (c_d_bf, e_d_bf) = cos_sim_and_max_abs(
+            &exp_bf16,
+            &o_dec_bf16.into_iter().map(bf16_to_f32).collect::<Vec<_>>(),
+        );
+        let (c_d_fp, e_d_fp) = cos_sim_and_max_abs(
+            &exp_fp8,
+            &o_dec_fp8.into_iter().map(bf16_to_f32).collect::<Vec<_>>(),
+        );
+        let (c_k_fb, e_k_fb) = cos_sim_and_max_abs(&exp_bf16, &o_kl_f32_bf16);
+        let (c_k_bb, e_k_bb) = cos_sim_and_max_abs(
+            &exp_bf16,
+            &o_kl_bf16_bf16
+                .into_iter()
+                .map(bf16_to_f32)
+                .collect::<Vec<_>>(),
+        );
+        let (c_k_ff, e_k_ff) = cos_sim_and_max_abs(&exp_fp8, &o_kl_f32_fp8);
+        let (c_k_bf, e_k_bf) = cos_sim_and_max_abs(
+            &exp_fp8,
+            &o_kl_bf16_fp8
+                .into_iter()
+                .map(bf16_to_f32)
+                .collect::<Vec<_>>(),
+        );
+        eprintln!(
+            "sliding_window(w={window} q={q_len} past={past_len} splits={splits}): sm89_pre_bf16={c_p_bf:.7} sm89_pre_fp8={c_p_fp:.7} sm89_dec_bf16={c_d_bf:.7} sm89_dec_fp8={c_d_fp:.7} sm120_f32_bf16={c_k_fb:.7} sm120_bf16_bf16={c_k_bb:.7} sm120_f32_fp8={c_k_ff:.7} sm120_bf16_fp8={c_k_bf:.7}"
+        );
+        assert!(c_p_bf >= 0.9999 && e_p_bf < 1e-2);
+        assert!(c_p_fp >= 0.9999 && e_p_fp < 1e-2);
+        assert!(c_d_bf >= 0.9999 && e_d_bf < 1e-2);
+        assert!(c_d_fp >= 0.9999 && e_d_fp < 1e-2);
+        assert!(c_k_fb >= 0.999999 && e_k_fb < 1e-4);
+        assert!(c_k_bb >= 0.9999 && e_k_bb < 1e-2);
+        assert!(c_k_ff >= 0.999999 && e_k_ff < 1e-4);
+        assert!(c_k_bf >= 0.9999 && e_k_bf < 1e-2);
     }
 }

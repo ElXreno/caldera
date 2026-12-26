@@ -1,6 +1,8 @@
-use crate::{DEFAULT_QUEUE_DEPTH, DirectFile, DirectUringReader, IoError, ReadSpan};
+use crate::{
+    DEFAULT_QUEUE_DEPTH, DIRECT_IO_ALIGN, DirectFile, DirectUringReader, IoError, ReadSpan,
+};
 use caldera_hal::{HardwareCaps, allowed_cpu_set, intersect_cpu_list, pin_current_thread};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
@@ -9,21 +11,45 @@ use std::time::Duration;
 pub const DEFAULT_SHARED_URING_STAGING_BYTES: usize = 16 << 20;
 const MAX_CACHED_OPEN_FILES: usize = 64;
 const MAX_COALESCED_BATCH: usize = 32;
-const IDLE_FILE_CACHE_DROP_MS: u64 = 50;
+const IDLE_FILE_CACHE_DROP_MS: u64 = 30_000;
+
+#[derive(Clone, Copy)]
+struct SendMutPtr(*mut u8);
+
+unsafe impl Send for SendMutPtr {}
+
+#[derive(Clone, Copy)]
+struct RawSliceSpan {
+    file_offset: u64,
+    dst_ptr: SendMutPtr,
+    len: usize,
+}
+
+#[derive(Clone, Copy)]
+struct StagedSubRead {
+    file_offset: u64,
+    aligned_off: u64,
+    aligned_len: usize,
+    lead: usize,
+    copy_len: usize,
+    dst_ptr: *mut u8,
+    staging_offset: usize,
+}
 
 enum FallbackCmd {
-    ReadSpans {
+    ReadSpansInto {
         path: PathBuf,
-        spans: Vec<(u64, usize)>,
-        reply: mpsc::SyncSender<Result<Vec<Vec<u8>>, IoError>>,
+        spans: Vec<RawSliceSpan>,
+        reply: mpsc::SyncSender<Result<usize, IoError>>,
     },
+    ClearFileCache,
     Shutdown,
 }
 
 struct PendingSpanReq {
     path: PathBuf,
-    spans: Vec<(u64, usize)>,
-    reply: mpsc::SyncSender<Result<Vec<Vec<u8>>, IoError>>,
+    spans: Vec<RawSliceSpan>,
+    reply: mpsc::SyncSender<Result<usize, IoError>>,
 }
 
 fn pick_shared_uring_cpu() -> Result<usize, IoError> {
@@ -59,9 +85,203 @@ fn get_or_open_direct<'a>(
     Ok(cache.get(path).unwrap())
 }
 
+fn read_raw_spans(
+    ring: &mut DirectUringReader,
+    df: &DirectFile,
+    raw_spans: &[RawSliceSpan],
+    fallback_scratch: &mut Vec<u8>,
+) -> Result<usize, IoError> {
+    let mut total_expected = 0usize;
+    for span in raw_spans {
+        span.file_offset
+            .checked_add(span.len as u64)
+            .ok_or_else(|| IoError::InvalidArg("read_spans file offset overflow".into()))?;
+        total_expected = total_expected
+            .checked_add(span.len)
+            .ok_or_else(|| IoError::InvalidArg("read_spans byte length overflow".into()))?;
+    }
+    if total_expected == 0 {
+        return Ok(0);
+    }
+
+    if ring.fixed_buffers_registered() {
+        let staging_bytes = ring.staging_bytes();
+        let max_io_bytes = staging_bytes.min(1 << 30);
+        let mut pending: VecDeque<StagedSubRead> = VecDeque::with_capacity(raw_spans.len());
+        for span in raw_spans {
+            if span.len == 0 {
+                continue;
+            }
+            let mut cur_file = span.file_offset;
+            let mut cur_dst = span.dst_ptr.0;
+            let mut rem = span.len;
+            while rem > 0 {
+                let aligned_off = cur_file & !(DIRECT_IO_ALIGN as u64 - 1);
+                let lead = (cur_file - aligned_off) as usize;
+                let max_payload = max_io_bytes.saturating_sub(lead);
+                if max_payload == 0 {
+                    return Err(IoError::InvalidArg(
+                        "staging buffer smaller than single page".into(),
+                    ));
+                }
+                let copy_len = rem.min(max_payload);
+                let aligned_len = (lead + copy_len).div_ceil(DIRECT_IO_ALIGN) * DIRECT_IO_ALIGN;
+                pending.push_back(StagedSubRead {
+                    file_offset: cur_file,
+                    aligned_off,
+                    aligned_len,
+                    lead,
+                    copy_len,
+                    dst_ptr: cur_dst,
+                    staging_offset: 0,
+                });
+                cur_file += copy_len as u64;
+                cur_dst = unsafe { cur_dst.add(copy_len) };
+                rem -= copy_len;
+            }
+        }
+
+        let max_qd = ring.queue_depth().min(ring.sq_entries() as usize).max(1);
+        let mut batch: Vec<StagedSubRead> = Vec::with_capacity(max_qd);
+        let mut stage_spans: Vec<ReadSpan> = Vec::with_capacity(max_qd);
+        let mut total_copied = 0usize;
+
+        while !pending.is_empty() {
+            batch.clear();
+            stage_spans.clear();
+            let mut staging_cursor = 0usize;
+            let mut expected_aligned_total = 0usize;
+
+            while batch.len() < max_qd {
+                let Some(front) = pending.front() else {
+                    break;
+                };
+                if staging_cursor + front.aligned_len > staging_bytes {
+                    if batch.is_empty() {
+                        return Err(IoError::InvalidArg(
+                            "sub-read exceeds staging buffer size".into(),
+                        ));
+                    }
+                    break;
+                }
+                let mut item = pending.pop_front().unwrap();
+                item.staging_offset = staging_cursor;
+                staging_cursor += item.aligned_len;
+                expected_aligned_total += item.aligned_len;
+                stage_spans.push(ReadSpan {
+                    file_offset: item.aligned_off,
+                    len: item.aligned_len,
+                    dst_offset: item.staging_offset,
+                });
+                batch.push(item);
+            }
+
+            let got_aligned = ring.read_spans_into_staging(df, &stage_spans)?;
+            if got_aligned < expected_aligned_total {
+                let file_len = df.file_len()?;
+                for item in &batch {
+                    if item.file_offset.saturating_add(item.copy_len as u64) > file_len {
+                        return Err(IoError::UnexpectedEof);
+                    }
+                }
+            }
+
+            let staging_base = ring.staging_ptr();
+            for item in &batch {
+                unsafe {
+                    let src = staging_base.add(item.staging_offset + item.lead);
+                    std::ptr::copy_nonoverlapping(src, item.dst_ptr, item.copy_len);
+                }
+                total_copied += item.copy_len;
+            }
+        }
+
+        return Ok(total_copied);
+    }
+
+    if raw_spans.len() == 1 {
+        let s = raw_spans[0];
+        let dst = unsafe { std::slice::from_raw_parts_mut(s.dst_ptr.0, s.len) };
+        let got = ring.read_fd_spans_into_buffer(
+            df,
+            &[ReadSpan {
+                file_offset: s.file_offset,
+                len: s.len,
+                dst_offset: 0,
+            }],
+            dst,
+        )?;
+        if got != s.len {
+            return Err(IoError::UnexpectedEof);
+        }
+        return Ok(got);
+    }
+
+    let wave_cap = ring.staging_bytes().max(DIRECT_IO_ALIGN);
+    let mut wave_spans: Vec<ReadSpan> = Vec::with_capacity(raw_spans.len());
+    let mut wave_dsts: Vec<(*mut u8, usize, usize)> = Vec::with_capacity(raw_spans.len());
+    let mut total_copied = 0usize;
+    let mut idx = 0usize;
+    let mut part_off = 0usize;
+
+    while idx < raw_spans.len() {
+        wave_spans.clear();
+        wave_dsts.clear();
+        let mut wave_bytes = 0usize;
+
+        while idx < raw_spans.len() {
+            let s = raw_spans[idx];
+            if s.len == 0 {
+                idx += 1;
+                part_off = 0;
+                continue;
+            }
+            let rem = s.len - part_off;
+            let space = wave_cap.saturating_sub(wave_bytes);
+            if space == 0 {
+                break;
+            }
+            let take = rem.min(space);
+            wave_spans.push(ReadSpan {
+                file_offset: s.file_offset + part_off as u64,
+                len: take,
+                dst_offset: wave_bytes,
+            });
+            wave_dsts.push((unsafe { s.dst_ptr.0.add(part_off) }, wave_bytes, take));
+            wave_bytes += take;
+            part_off += take;
+            if part_off == s.len {
+                idx += 1;
+                part_off = 0;
+            }
+        }
+
+        if wave_bytes == 0 {
+            continue;
+        }
+        if fallback_scratch.len() < wave_bytes {
+            fallback_scratch.resize(wave_bytes, 0);
+        }
+        let got =
+            ring.read_fd_spans_into_buffer(df, &wave_spans, &mut fallback_scratch[..wave_bytes])?;
+        if got != wave_bytes {
+            return Err(IoError::UnexpectedEof);
+        }
+        for &(dst_ptr, src_off, len) in &wave_dsts {
+            unsafe {
+                std::ptr::copy_nonoverlapping(fallback_scratch.as_ptr().add(src_off), dst_ptr, len);
+            }
+            total_copied += len;
+        }
+    }
+
+    Ok(total_copied)
+}
+
 fn service_batch(
     ring: &mut DirectUringReader,
     file_cache: &mut HashMap<PathBuf, DirectFile>,
+    fallback_scratch: &mut Vec<u8>,
     mut batch: Vec<PendingSpanReq>,
 ) {
     let mut groups: HashMap<PathBuf, Vec<usize>> = HashMap::new();
@@ -69,8 +289,7 @@ fn service_batch(
         groups.entry(req.path.clone()).or_default().push(idx);
     }
 
-    let mut results: Vec<Option<Result<Vec<Vec<u8>>, IoError>>> =
-        (0..batch.len()).map(|_| None).collect();
+    let mut results: Vec<Option<Result<usize, IoError>>> = (0..batch.len()).map(|_| None).collect();
 
     for (path, indices) in groups {
         let df = match get_or_open_direct(file_cache, &path) {
@@ -88,40 +307,44 @@ fn service_batch(
             }
         };
 
-        let mut combined_spans: Vec<ReadSpan> = Vec::new();
+        if indices.len() == 1 {
+            let idx = indices[0];
+            results[idx] = Some(read_raw_spans(
+                ring,
+                df,
+                &batch[idx].spans,
+                fallback_scratch,
+            ));
+            continue;
+        }
+
+        let mut combined_spans: Vec<RawSliceSpan> = Vec::new();
+        let mut per_req_bytes: Vec<(usize, usize)> = Vec::with_capacity(indices.len());
         let mut total_bytes = 0usize;
-        let mut per_req_ranges: Vec<(usize, Vec<(usize, usize)>)> =
-            Vec::with_capacity(indices.len());
         let mut overflow_indices: Vec<usize> = Vec::new();
 
         for &idx in &indices {
             let req = &batch[idx];
-            let mut req_ranges = Vec::with_capacity(req.spans.len());
-            let mut req_total = total_bytes;
+            let mut req_bytes = 0usize;
             let mut bad = false;
-            for &(_file_offset, len) in &req.spans {
-                let Some(next_total) = req_total.checked_add(len) else {
+            for span in &req.spans {
+                if span.file_offset.checked_add(span.len as u64).is_none() {
+                    bad = true;
+                    break;
+                }
+                let Some(next_req) = req_bytes.checked_add(span.len) else {
                     bad = true;
                     break;
                 };
-                req_ranges.push((req_total, len));
-                req_total = next_total;
+                req_bytes = next_req;
             }
-            if bad {
+            if bad || total_bytes.checked_add(req_bytes).is_none() {
                 overflow_indices.push(idx);
                 continue;
             }
-            for (&(file_offset, len), &(dst_offset, _)) in req.spans.iter().zip(req_ranges.iter()) {
-                if len > 0 {
-                    combined_spans.push(ReadSpan {
-                        file_offset,
-                        len,
-                        dst_offset,
-                    });
-                }
-            }
-            total_bytes = req_total;
-            per_req_ranges.push((idx, req_ranges));
+            combined_spans.extend_from_slice(&req.spans);
+            total_bytes += req_bytes;
+            per_req_bytes.push((idx, req_bytes));
         }
 
         for idx in overflow_indices {
@@ -130,31 +353,24 @@ fn service_batch(
             )));
         }
 
-        if per_req_ranges.is_empty() {
+        if per_req_bytes.is_empty() {
             continue;
         }
 
-        let mut combined_buf = vec![0u8; total_bytes];
-        let batch_read_res = if combined_spans.is_empty() {
-            Ok(0usize)
-        } else {
-            ring.read_fd_spans_into_buffer(df, &combined_spans, &mut combined_buf)
-        };
-
-        match batch_read_res {
+        match read_raw_spans(ring, df, &combined_spans, fallback_scratch) {
             Ok(got) if got == total_bytes => {
-                for (idx, ranges) in per_req_ranges {
-                    let mut chunks = Vec::with_capacity(ranges.len());
-                    for (off, len) in ranges {
-                        chunks.push(combined_buf[off..off + len].to_vec());
-                    }
-                    results[idx] = Some(Ok(chunks));
+                for (idx, req_bytes) in per_req_bytes {
+                    results[idx] = Some(Ok(req_bytes));
                 }
             }
             Ok(_) | Err(_) => {
-                for (idx, _) in per_req_ranges {
-                    let req = &batch[idx];
-                    results[idx] = Some(execute_single_request(ring, df, &req.spans));
+                for (idx, _) in per_req_bytes {
+                    results[idx] = Some(read_raw_spans(
+                        ring,
+                        df,
+                        &batch[idx].spans,
+                        fallback_scratch,
+                    ));
                 }
             }
         }
@@ -165,42 +381,6 @@ fn service_batch(
         let _ = batch[idx].reply.send(res);
     }
     batch.clear();
-}
-
-fn execute_single_request(
-    ring: &mut DirectUringReader,
-    df: &DirectFile,
-    spans: &[(u64, usize)],
-) -> Result<Vec<Vec<u8>>, IoError> {
-    let mut total = 0usize;
-    let mut u_spans = Vec::with_capacity(spans.len());
-    for &(file_offset, len) in spans {
-        let next = total
-            .checked_add(len)
-            .ok_or_else(|| IoError::InvalidArg("read_spans length overflow".into()))?;
-        if len > 0 {
-            u_spans.push(ReadSpan {
-                file_offset,
-                len,
-                dst_offset: total,
-            });
-        }
-        total = next;
-    }
-    let mut buf = vec![0u8; total];
-    if !u_spans.is_empty() {
-        let got = ring.read_fd_spans_into_buffer(df, &u_spans, &mut buf)?;
-        if got != total {
-            return Err(IoError::UnexpectedEof);
-        }
-    }
-    let mut out = Vec::with_capacity(spans.len());
-    let mut cursor = 0usize;
-    for &(_, len) in spans {
-        out.push(buf[cursor..cursor + len].to_vec());
-        cursor += len;
-    }
-    Ok(out)
 }
 
 pub struct SharedUringDiskFallback {
@@ -247,6 +427,7 @@ impl SharedUringDiskFallback {
                 }
 
                 let mut file_cache: HashMap<PathBuf, DirectFile> = HashMap::new();
+                let mut fallback_scratch: Vec<u8> = Vec::new();
                 let mut batch: Vec<PendingSpanReq> = Vec::with_capacity(MAX_COALESCED_BATCH);
                 let idle_timeout = Duration::from_millis(IDLE_FILE_CACHE_DROP_MS);
 
@@ -268,9 +449,14 @@ impl SharedUringDiskFallback {
                     };
 
                     let mut shutdown = false;
+                    let mut clear_after_batch = false;
                     match first {
-                        FallbackCmd::ReadSpans { path, spans, reply } => {
+                        FallbackCmd::ReadSpansInto { path, spans, reply } => {
                             batch.push(PendingSpanReq { path, spans, reply });
+                        }
+                        FallbackCmd::ClearFileCache => {
+                            file_cache.clear();
+                            continue;
                         }
                         FallbackCmd::Shutdown => {
                             shutdown = true;
@@ -279,8 +465,12 @@ impl SharedUringDiskFallback {
 
                     while !shutdown && batch.len() < MAX_COALESCED_BATCH {
                         match rx.try_recv() {
-                            Ok(FallbackCmd::ReadSpans { path, spans, reply }) => {
+                            Ok(FallbackCmd::ReadSpansInto { path, spans, reply }) => {
                                 batch.push(PendingSpanReq { path, spans, reply });
+                            }
+                            Ok(FallbackCmd::ClearFileCache) => {
+                                clear_after_batch = true;
+                                break;
                             }
                             Ok(FallbackCmd::Shutdown) => {
                                 shutdown = true;
@@ -297,7 +487,11 @@ impl SharedUringDiskFallback {
                     if !batch.is_empty() {
                         let to_run =
                             std::mem::replace(&mut batch, Vec::with_capacity(MAX_COALESCED_BATCH));
-                        service_batch(&mut ring, &mut file_cache, to_run);
+                        service_batch(&mut ring, &mut file_cache, &mut fallback_scratch, to_run);
+                    }
+
+                    if clear_after_batch {
+                        file_cache.clear();
                     }
 
                     if shutdown {
@@ -335,15 +529,71 @@ impl SharedUringDiskFallback {
         self.worker_tid
     }
 
+    pub fn clear_file_cache(&self) {
+        if let Some(ref tx) = self.tx {
+            let _ = tx.send(FallbackCmd::ClearFileCache);
+        }
+    }
+
+    pub fn read_spans_into_slices(
+        &self,
+        path: impl AsRef<Path>,
+        spans: &mut [(u64, &mut [u8])],
+    ) -> Result<usize, IoError> {
+        if spans.is_empty() {
+            return Ok(0);
+        }
+        let Some(ref tx) = self.tx else {
+            return Err(IoError::InvalidArg(
+                "SharedUringDiskFallback already shut down".into(),
+            ));
+        };
+        let mut raw_spans = Vec::with_capacity(spans.len());
+        let mut total = 0usize;
+        for (file_offset, slice) in spans.iter_mut() {
+            let len = slice.len();
+            file_offset
+                .checked_add(len as u64)
+                .ok_or_else(|| IoError::InvalidArg("read_spans file offset overflow".into()))?;
+            total = total
+                .checked_add(len)
+                .ok_or_else(|| IoError::InvalidArg("read_spans byte length overflow".into()))?;
+            raw_spans.push(RawSliceSpan {
+                file_offset: *file_offset,
+                dst_ptr: SendMutPtr(slice.as_mut_ptr()),
+                len,
+            });
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send(FallbackCmd::ReadSpansInto {
+            path: path.as_ref().to_path_buf(),
+            spans: raw_spans,
+            reply: reply_tx,
+        })
+        .map_err(|_| {
+            IoError::InvalidArg("SharedUringDiskFallback worker channel disconnected".into())
+        })?;
+        let got = reply_rx.recv().map_err(|_| {
+            IoError::InvalidArg("SharedUringDiskFallback worker dropped reply".into())
+        })??;
+        if got != total {
+            return Err(IoError::UnexpectedEof);
+        }
+        Ok(got)
+    }
+
     pub fn read_exact(
         &self,
         path: impl AsRef<Path>,
         file_offset: u64,
         len: usize,
     ) -> Result<Vec<u8>, IoError> {
-        let mut vecs = self.read_spans(path, &[(file_offset, len)])?;
-        vecs.pop()
-            .ok_or_else(|| IoError::InvalidArg("empty read_spans reply".into()))
+        let mut out = vec![0u8; len];
+        let got = self.read_exact_into(path, file_offset, &mut out)?;
+        if got != len {
+            return Err(IoError::UnexpectedEof);
+        }
+        Ok(out)
     }
 
     pub fn read_exact_into(
@@ -352,12 +602,8 @@ impl SharedUringDiskFallback {
         file_offset: u64,
         dst: &mut [u8],
     ) -> Result<usize, IoError> {
-        let bytes = self.read_exact(path, file_offset, dst.len())?;
-        if bytes.len() != dst.len() {
-            return Err(IoError::UnexpectedEof);
-        }
-        dst.copy_from_slice(&bytes);
-        Ok(bytes.len())
+        let mut spans = [(file_offset, dst)];
+        self.read_spans_into_slices(path, &mut spans)
     }
 
     pub fn read_spans(
@@ -368,23 +614,26 @@ impl SharedUringDiskFallback {
         if spans.is_empty() {
             return Ok(Vec::new());
         }
-        let Some(ref tx) = self.tx else {
-            return Err(IoError::InvalidArg(
-                "SharedUringDiskFallback already shut down".into(),
-            ));
-        };
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        tx.send(FallbackCmd::ReadSpans {
-            path: path.as_ref().to_path_buf(),
-            spans: spans.to_vec(),
-            reply: reply_tx,
-        })
-        .map_err(|_| {
-            IoError::InvalidArg("SharedUringDiskFallback worker channel disconnected".into())
-        })?;
-        reply_rx.recv().map_err(|_| {
-            IoError::InvalidArg("SharedUringDiskFallback worker dropped reply".into())
-        })?
+        let mut total = 0usize;
+        for &(off, len) in spans {
+            off.checked_add(len as u64)
+                .ok_or_else(|| IoError::InvalidArg("read_spans file offset overflow".into()))?;
+            total = total
+                .checked_add(len)
+                .ok_or_else(|| IoError::InvalidArg("read_spans byte length overflow".into()))?;
+        }
+        let _ = total;
+        let mut bufs: Vec<Vec<u8>> = Vec::with_capacity(spans.len());
+        for &(_, len) in spans {
+            bufs.push(vec![0u8; len]);
+        }
+        let mut slice_reqs: Vec<(u64, &mut [u8])> = spans
+            .iter()
+            .zip(bufs.iter_mut())
+            .map(|(&(off, _), buf)| (off, buf.as_mut_slice()))
+            .collect();
+        self.read_spans_into_slices(path, &mut slice_reqs)?;
+        Ok(bufs)
     }
 }
 
@@ -485,5 +734,83 @@ mod tests {
         drop(shared);
         let _ = fs::remove_file(&path_a);
         let _ = fs::remove_file(&path_b);
+    }
+
+    #[test]
+    fn shared_uring_batched_slices_clear_cache_and_errors() {
+        let path = std::env::temp_dir().join(format!(
+            "caldera_shared_uring_batched_{}.bin",
+            std::process::id()
+        ));
+        let file_len = 131_072 + 777;
+        let data: Vec<u8> = (0..file_len as u32)
+            .map(|i| ((i.wrapping_mul(131) ^ (i >> 3) ^ 0x5a) & 0xff) as u8)
+            .collect();
+        fs::write(&path, &data).unwrap();
+
+        let shared = SharedUringDiskFallback::new_arc().unwrap();
+
+        let specs: [(u64, usize); 8] = [
+            (0, 4096),
+            (4096, 8192),
+            (13_500, 3333),
+            (32_768, 4096),
+            (45_057, 7777),
+            (81_920, 12_288),
+            (102_403, 5119),
+            ((file_len - 1500) as u64, 1500),
+        ];
+        let mut bufs: Vec<Vec<u8>> = specs.iter().map(|&(_, len)| vec![0u8; len]).collect();
+        let expected_total: usize = specs.iter().map(|&(_, len)| len).sum();
+        {
+            let mut reqs: Vec<(u64, &mut [u8])> = specs
+                .iter()
+                .zip(bufs.iter_mut())
+                .map(|(&(off, _), b)| (off, b.as_mut_slice()))
+                .collect();
+            let got = shared.read_spans_into_slices(&path, &mut reqs).unwrap();
+            assert_eq!(got, expected_total);
+        }
+        for (&(off, len), buf) in specs.iter().zip(bufs.iter()) {
+            assert_eq!(buf.as_slice(), &data[off as usize..off as usize + len]);
+        }
+
+        let mut direct_dst = vec![0u8; 6000];
+        let got_direct = shared
+            .read_exact_into(&path, 9001, &mut direct_dst)
+            .unwrap();
+        assert_eq!(got_direct, 6000);
+        assert_eq!(direct_dst.as_slice(), &data[9001..15_001]);
+
+        let new_data: Vec<u8> = data.iter().map(|&b| b ^ 0xff).collect();
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, &new_data).unwrap();
+
+        let mut still_cached = vec![0u8; 4096];
+        shared.read_exact_into(&path, 0, &mut still_cached).unwrap();
+        assert_eq!(still_cached.as_slice(), &data[..4096]);
+
+        shared.clear_file_cache();
+        let mut after_clear = vec![0u8; 4096];
+        shared.read_exact_into(&path, 0, &mut after_clear).unwrap();
+        assert_eq!(after_clear.as_slice(), &new_data[..4096]);
+
+        let mut eof_buf = vec![0u8; 2048];
+        let mut eof_reqs = [((file_len - 1024) as u64, eof_buf.as_mut_slice())];
+        let eof_err = shared.read_spans_into_slices(&path, &mut eof_reqs);
+        assert!(matches!(eof_err, Err(IoError::UnexpectedEof)));
+
+        let missing = std::env::temp_dir().join(format!(
+            "caldera_shared_uring_missing_{}.bin",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&missing);
+        let mut miss_buf = vec![0u8; 64];
+        let mut miss_reqs = [(0u64, miss_buf.as_mut_slice())];
+        let miss_err = shared.read_spans_into_slices(&missing, &mut miss_reqs);
+        assert!(matches!(miss_err, Err(IoError::Os(_))));
+
+        drop(shared);
+        let _ = fs::remove_file(&path);
     }
 }

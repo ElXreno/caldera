@@ -135,8 +135,7 @@ impl InferenceService for CodecBackedService {
             vram_free_mib: 19_000,
             ram_pool_mib: 8192,
             expert_hit_pct: 91.0,
-            active_requests: 0,
-            loop_breaker_events: 0,
+            ..TelemetryMetadata::default()
         }
     }
 
@@ -640,8 +639,7 @@ impl InferenceService for TekkenCodecService {
             vram_free_mib: 5_000,
             ram_pool_mib: 47_000,
             expert_hit_pct: 88.5,
-            active_requests: 0,
-            loop_breaker_events: 0,
+            ..TelemetryMetadata::default()
         }
     }
 
@@ -940,12 +938,8 @@ async fn anthropic_adaptive_thinking_workspace_note_array_tool_result_tool_choic
         fn telemetry(&self) -> TelemetryMetadata {
             TelemetryMetadata {
                 active_model: "mistral-5-nano-test".to_string(),
-                vram_used_mib: 0,
-                vram_free_mib: 0,
-                ram_pool_mib: 0,
                 expert_hit_pct: 100.0,
-                active_requests: 0,
-                loop_breaker_events: 0,
+                ..TelemetryMetadata::default()
             }
         }
         fn swap_abl4(&self, req: SwapAbl4Request) -> Result<ControlAck, ServerError> {
@@ -1396,12 +1390,8 @@ async fn multimodal_openai_and_anthropic_protocol_decoding_and_validation() {
         fn telemetry(&self) -> TelemetryMetadata {
             TelemetryMetadata {
                 active_model: "mistral-5-nano".to_string(),
-                vram_used_mib: 0,
-                vram_free_mib: 0,
-                ram_pool_mib: 0,
                 expert_hit_pct: 100.0,
-                active_requests: 0,
-                loop_breaker_events: 0,
+                ..TelemetryMetadata::default()
             }
         }
         fn swap_abl4(&self, req: SwapAbl4Request) -> Result<ControlAck, ServerError> {
@@ -1623,6 +1613,10 @@ async fn live_mistral5_multimodal_openai_and_anthropic_e2e() {
                 vram_used_mib: t.vram_used_mib,
                 vram_free_mib: t.vram_free_mib,
                 ram_pool_mib: t.ram_pool_mib,
+                host_vmm_mapped_mib: t.host_vmm_mapped_mib,
+                host_vmm_total_mib: t.host_vmm_total_mib,
+                disk_fallback_reads: t.disk_fallback_reads,
+                disk_fallback_ms: t.disk_fallback_ms,
                 expert_hit_pct: t.expert_hit_pct,
                 active_requests: t.active_requests,
                 loop_breaker_events: t.loop_breaker_events,
@@ -1962,6 +1956,7 @@ impl InferenceService for Wave4MockService {
             expert_hit_pct: 92.5,
             active_requests: 0,
             loop_breaker_events: 1,
+            ..TelemetryMetadata::default()
         }
     }
 
@@ -2831,6 +2826,10 @@ impl InferenceService for MultiModelControlMock {
             vram_used_mib,
             vram_free_mib: 24_576u64.saturating_sub(vram_used_mib),
             ram_pool_mib,
+            host_vmm_mapped_mib: 8192,
+            host_vmm_total_mib: 16_384,
+            disk_fallback_reads: 12,
+            disk_fallback_ms: 4.5,
             expert_hit_pct: 92.5,
             active_requests: 0,
             loop_breaker_events: 0,
@@ -2849,6 +2848,10 @@ impl InferenceService for MultiModelControlMock {
             vram_used_mib: base.vram_used_mib,
             vram_free_mib: base.vram_free_mib,
             ram_pool_mib: base.ram_pool_mib,
+            host_vmm_mapped_mib: base.host_vmm_mapped_mib,
+            host_vmm_total_mib: base.host_vmm_total_mib,
+            disk_fallback_reads: base.disk_fallback_reads,
+            disk_fallback_ms: base.disk_fallback_ms,
             expert_hit_pct: base.expert_hit_pct,
             active_requests: base.active_requests,
             loop_breaker_events: base.loop_breaker_events,
@@ -2869,6 +2872,14 @@ impl InferenceService for MultiModelControlMock {
                 psi_some_avg10: Some(0.12),
                 tier_mib: [128, 4096, 8192, 1024],
                 evictions_by_tier: [5, 1, 0, 0],
+                last_ram_event: Some(caldera_server::HostMemoryEventTelemetry {
+                    kind: "shrink".to_string(),
+                    reason: "psi_high".to_string(),
+                    tier: 2,
+                    bytes: 512 << 20,
+                    avail_mib: 12_288,
+                    timestamp_ms: 1_700_000_000_000,
+                }),
             }),
             gpu_scheduler: Some(caldera_server::GpuSchedulerTelemetry {
                 queued_interactive: 1,
@@ -3061,6 +3072,10 @@ async fn stage_b3b_model_scoped_controls_demote_and_expanded_telemetry_json() {
             "vram_used_mib",
             "vram_free_mib",
             "ram_pool_mib",
+            "host_vmm_mapped_mib",
+            "host_vmm_total_mib",
+            "disk_fallback_reads",
+            "disk_fallback_ms",
             "expert_hit_pct",
             "active_requests",
             "loop_breaker_events",
@@ -3069,6 +3084,23 @@ async fn stage_b3b_model_scoped_controls_demote_and_expanded_telemetry_json() {
             "host_memory_broker",
             "gpu_scheduler",
         ],
+    );
+    assert_eq!(tel["host_vmm_mapped_mib"], 8192);
+    assert_eq!(tel["host_vmm_total_mib"], 16_384);
+    assert_eq!(tel["disk_fallback_reads"], 12);
+    assert_eq!(tel["disk_fallback_ms"], 4.5);
+    assert_eq!(
+        tel["host_memory_broker"]["last_ram_event"]["kind"],
+        "shrink"
+    );
+    assert_eq!(
+        tel["host_memory_broker"]["last_ram_event"]["reason"],
+        "psi_high"
+    );
+    assert_eq!(tel["host_memory_broker"]["last_ram_event"]["tier"], 2);
+    assert_eq!(
+        tel["host_memory_broker"]["last_ram_event"]["bytes"],
+        512 << 20
     );
     assert_eq!(tel["models"].as_array().unwrap().len(), 2);
     assert_eq!(tel["models"][0]["id"], "model-alpha");

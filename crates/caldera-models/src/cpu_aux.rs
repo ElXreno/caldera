@@ -1,30 +1,80 @@
 use crate::ModelError;
-use crate::cpu_backend::{
-    CpuMatrix, dequantize_row_to_f32, read_gguf_vec_f32, rmsnorm_f32, rope_inplace_f32,
-};
+use crate::cpu_backend::{CpuMatrix, dequantize_row_to_f32, read_gguf_vec_f32, rmsnorm_f32};
 use crate::embedder::{AuxQwen3Config, EmbedBatchResult, GgufBpeTokenizer, l2_normalize_f32};
 use crate::reranker::{
     DEFAULT_QWEN3_RERANK_TEMPLATE, RerankBatchResult, format_rerank_template,
     sort_and_truncate_scores, tokenize_rerank_pair,
 };
+use caldera_cpu::{
+    CpuComputePool, CpuGemmScratch, VarlenQuerySpec, cpu_add_rmsnorm_batch_f32,
+    cpu_gqa_attention_queries_f32, cpu_qknorm_rope_heads_f32, cpu_qknorm_rope_qkv_f32,
+    cpu_rmsnorm_batch_f32, cpu_swiglu_gate_up_f32, cpu_swiglu_separate_f32,
+};
 use caldera_formats::GgufFile;
-use caldera_hal::allowed_cpu_set;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+const MAX_CPU_AUX_BATCH_TOKENS: usize = 8192;
+
+enum AuxQkvWeights {
+    Fused(CpuMatrix),
+    Separate {
+        q: CpuMatrix,
+        k: CpuMatrix,
+        v: CpuMatrix,
+    },
+}
+
+impl AuxQkvWeights {
+    fn from_parts(q: CpuMatrix, k: CpuMatrix, v: CpuMatrix) -> Self {
+        if let Some(qkv) = CpuMatrix::try_concat_rows(&[&q, &k, &v]) {
+            Self::Fused(qkv)
+        } else {
+            Self::Separate { q, k, v }
+        }
+    }
+
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Fused(qkv) => qkv.byte_len(),
+            Self::Separate { q, k, v } => q.byte_len() + k.byte_len() + v.byte_len(),
+        }
+    }
+}
+
+enum AuxMlpUpWeights {
+    Fused(CpuMatrix),
+    Separate { gate: CpuMatrix, up: CpuMatrix },
+}
+
+impl AuxMlpUpWeights {
+    fn from_parts(gate: CpuMatrix, up: CpuMatrix) -> Self {
+        if let Some(gu) = CpuMatrix::try_concat_rows(&[&gate, &up]) {
+            Self::Fused(gu)
+        } else {
+            Self::Separate { gate, up }
+        }
+    }
+
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Fused(gu) => gu.byte_len(),
+            Self::Separate { gate, up } => gate.byte_len() + up.byte_len(),
+        }
+    }
+}
 
 struct CpuAuxLayer {
     attn_norm: Vec<f32>,
     ffn_norm: Vec<f32>,
     q_norm: Option<Vec<f32>>,
     k_norm: Option<Vec<f32>>,
-    q_proj: CpuMatrix,
-    k_proj: CpuMatrix,
-    v_proj: CpuMatrix,
+    qkv: AuxQkvWeights,
     o_proj: CpuMatrix,
-    gate_proj: CpuMatrix,
-    up_proj: CpuMatrix,
+    mlp_up: AuxMlpUpWeights,
     down_proj: CpuMatrix,
 }
 
@@ -34,26 +84,48 @@ impl CpuAuxLayer {
             + self.ffn_norm.len() * 4
             + self.q_norm.as_ref().map_or(0, |v| v.len() * 4)
             + self.k_norm.as_ref().map_or(0, |v| v.len() * 4)
-            + self.q_proj.byte_len()
-            + self.k_proj.byte_len()
-            + self.v_proj.byte_len()
+            + self.qkv.byte_len()
             + self.o_proj.byte_len()
-            + self.gate_proj.byte_len()
-            + self.up_proj.byte_len()
+            + self.mlp_up.byte_len()
             + self.down_proj.byte_len()
     }
+}
+
+#[derive(Default)]
+struct CpuAuxScratch {
+    hidden: Vec<f32>,
+    norm_x: Vec<f32>,
+    proj_out: Vec<f32>,
+    work_a: Vec<f32>,
+    work_b: Vec<f32>,
+    q_sep: Vec<f32>,
+    k_sep: Vec<f32>,
+    v_sep: Vec<f32>,
+    hidden_last: Vec<f32>,
+    norm_last: Vec<f32>,
+    cos_table: Vec<f32>,
+    sin_table: Vec<f32>,
+    rope_cached_positions: usize,
+    token_ids: Vec<u32>,
+    token_positions: Vec<usize>,
+    last_positions: Vec<usize>,
+    all_queries: Vec<VarlenQuerySpec>,
+    last_queries: Vec<VarlenQuerySpec>,
+    doc_suffix_offsets: Vec<usize>,
+    gemm: CpuGemmScratch,
 }
 
 struct CpuAuxBackbone {
     config: AuxQwen3Config,
     tokenizer: GgufBpeTokenizer,
-    num_threads: usize,
+    pool: Arc<CpuComputePool>,
     rope_inv_freq: Vec<f64>,
     token_embd: CpuMatrix,
     output_norm: Vec<f32>,
     cls_output: Option<Vec<f32>>,
     layers: Vec<CpuAuxLayer>,
     weights_bytes: usize,
+    scratch: Mutex<CpuAuxScratch>,
 }
 
 fn read_gguf_matrix_row_f32(
@@ -84,6 +156,111 @@ fn read_gguf_matrix_row_f32(
     let mut out = vec![0.0f32; cols];
     dequantize_row_to_f32(meta.weight_format, &raw, cols, &mut out)?;
     Ok(out)
+}
+
+#[inline]
+fn ensure_f32_len(buf: &mut Vec<f32>, needed: usize) {
+    if buf.len() < needed {
+        buf.resize(needed, 0.0);
+    }
+}
+
+fn ensure_rope_tables_f32(inv_freq: &[f64], max_pos_inclusive: usize, sc: &mut CpuAuxScratch) {
+    let half = inv_freq.len();
+    let needed_positions = max_pos_inclusive + 1;
+    if sc.rope_cached_positions >= needed_positions
+        && sc.cos_table.len() >= needed_positions * half
+        && sc.sin_table.len() >= needed_positions * half
+    {
+        return;
+    }
+    let start_pos = sc.rope_cached_positions;
+    let total_elems = needed_positions * half;
+    ensure_f32_len(&mut sc.cos_table, total_elems);
+    ensure_f32_len(&mut sc.sin_table, total_elems);
+    for pos in start_pos..needed_positions {
+        let pf = pos as f64;
+        let base = pos * half;
+        for (i, &freq) in inv_freq.iter().enumerate() {
+            let (s, c) = (pf * freq).sin_cos();
+            sc.cos_table[base + i] = c as f32;
+            sc.sin_table[base + i] = s as f32;
+        }
+    }
+    sc.rope_cached_positions = needed_positions;
+}
+
+fn pair_causal_prefix_len(a: &[u32], b: &[u32], cap: usize) -> usize {
+    let limit = cap
+        .min(a.len().saturating_sub(1))
+        .min(b.len().saturating_sub(1));
+    if limit < 8 {
+        return 0;
+    }
+    let mut p = 0usize;
+    while p < limit && a[p] == b[p] {
+        p += 1;
+    }
+    if p >= 8 { p } else { 0 }
+}
+
+fn common_causal_prefix_len(seqs: &[&[u32]]) -> usize {
+    if seqs.len() < 2 {
+        return 0;
+    }
+    let min_len = seqs.iter().map(|s| s.len()).min().unwrap_or(0);
+    let max_prefix = min_len.saturating_sub(1);
+    if max_prefix < 8 {
+        return 0;
+    }
+    let first = seqs[0];
+    let rest = &seqs[1..];
+    let mut p = 0usize;
+    while p < max_prefix {
+        let tok = first[p];
+        if !rest.iter().all(|s| s[p] == tok) {
+            break;
+        }
+        p += 1;
+    }
+    if p >= 8 { p } else { 0 }
+}
+
+fn partition_cpu_microbatches<'a>(
+    seqs: &[&'a [u32]],
+    token_cap: usize,
+    causal: bool,
+) -> Vec<Vec<&'a [u32]>> {
+    let mut chunks: Vec<Vec<&'a [u32]>> = Vec::new();
+    let mut cur: Vec<&'a [u32]> = Vec::new();
+    let mut cur_raw_tokens = 0usize;
+    let mut cur_prefix = usize::MAX;
+    for &s in seqs {
+        if !cur.is_empty() {
+            let next_prefix = if causal {
+                let p = pair_causal_prefix_len(cur[0], s, cur_prefix);
+                if p >= 8 { p } else { 0 }
+            } else {
+                0
+            };
+            let next_raw = cur_raw_tokens + s.len();
+            let next_dedup = next_raw - cur.len() * next_prefix;
+            if next_dedup > token_cap {
+                chunks.push(cur);
+                cur = Vec::new();
+                cur_raw_tokens = 0;
+                cur_prefix = usize::MAX;
+            } else {
+                cur_prefix = next_prefix;
+            }
+        }
+        cur.push(s);
+        cur_raw_tokens += s.len();
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    chunks
 }
 
 impl CpuAuxBackbone {
@@ -121,17 +298,20 @@ impl CpuAuxBackbone {
             } else {
                 (None, None)
             };
+            let q_proj = CpuMatrix::from_gguf(&gguf, &format!("{lp}.attn_q.weight"), qd, h)?;
+            let k_proj = CpuMatrix::from_gguf(&gguf, &format!("{lp}.attn_k.weight"), kvd, h)?;
+            let v_proj = CpuMatrix::from_gguf(&gguf, &format!("{lp}.attn_v.weight"), kvd, h)?;
+            let gate_proj =
+                CpuMatrix::from_gguf(&gguf, &format!("{lp}.ffn_gate.weight"), inter, h)?;
+            let up_proj = CpuMatrix::from_gguf(&gguf, &format!("{lp}.ffn_up.weight"), inter, h)?;
             layers.push(CpuAuxLayer {
                 attn_norm: read_gguf_vec_f32(&gguf, &format!("{lp}.attn_norm.weight"), h)?,
                 ffn_norm: read_gguf_vec_f32(&gguf, &format!("{lp}.ffn_norm.weight"), h)?,
                 q_norm,
                 k_norm,
-                q_proj: CpuMatrix::from_gguf(&gguf, &format!("{lp}.attn_q.weight"), qd, h)?,
-                k_proj: CpuMatrix::from_gguf(&gguf, &format!("{lp}.attn_k.weight"), kvd, h)?,
-                v_proj: CpuMatrix::from_gguf(&gguf, &format!("{lp}.attn_v.weight"), kvd, h)?,
+                qkv: AuxQkvWeights::from_parts(q_proj, k_proj, v_proj),
                 o_proj: CpuMatrix::from_gguf(&gguf, &format!("{lp}.attn_output.weight"), h, qd)?,
-                gate_proj: CpuMatrix::from_gguf(&gguf, &format!("{lp}.ffn_gate.weight"), inter, h)?,
-                up_proj: CpuMatrix::from_gguf(&gguf, &format!("{lp}.ffn_up.weight"), inter, h)?,
+                mlp_up: AuxMlpUpWeights::from_parts(gate_proj, up_proj),
                 down_proj: CpuMatrix::from_gguf(&gguf, &format!("{lp}.ffn_down.weight"), h, inter)?,
             });
         }
@@ -181,219 +361,697 @@ impl CpuAuxBackbone {
         let rope_inv_freq: Vec<f64> = (0..half)
             .map(|i| rope_theta.powf(-2.0 * (i as f64) / (hd as f64)))
             .collect();
-        let num_threads = allowed_cpu_set().len().max(1);
+        let pool = CpuComputePool::for_allowed_cpus();
 
         Ok((
             Self {
                 config,
                 tokenizer,
-                num_threads,
+                pool,
                 rope_inv_freq,
                 token_embd,
                 output_norm,
                 cls_output,
                 layers,
                 weights_bytes,
+                scratch: Mutex::new(CpuAuxScratch::default()),
             },
             gguf,
         ))
     }
 
-    fn forward_last_hidden_normed(&self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
-        if tokens.is_empty() {
+    fn run_microbatch_into(&self, chunk: &[&[u32]], sc: &mut CpuAuxScratch, out_batch: &mut [f32]) {
+        let b = chunk.len();
+        if b == 0 {
+            return;
+        }
+        let h = self.config.hidden_size;
+        let qd = self.config.q_dim();
+        let kvd = self.config.kv_dim();
+        let qkv_d = qd + 2 * kvd;
+        let inter = self.config.intermediate_size;
+        let hd = self.config.head_dim;
+        let n_qh = self.config.num_q_heads;
+        let n_kvh = self.config.num_kv_heads;
+        let eps = self.config.rms_norm_eps;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let causal = self.config.causal;
+        let rotary_half = self.rope_inv_freq.len();
+        let pool = &self.pool;
+
+        let prefix_len = if causal {
+            common_causal_prefix_len(chunk)
+        } else {
+            0
+        };
+        let suffix_sum: usize = chunk.iter().map(|s| s.len() - prefix_len).sum();
+        let m = prefix_len + suffix_sum;
+
+        sc.token_ids.clear();
+        sc.token_ids.reserve(m);
+        sc.token_positions.clear();
+        sc.token_positions.reserve(m);
+        sc.all_queries.clear();
+        sc.all_queries.reserve(m);
+        sc.last_queries.clear();
+        sc.last_queries.reserve(b);
+        sc.last_positions.clear();
+        sc.last_positions.reserve(b);
+        sc.doc_suffix_offsets.clear();
+        sc.doc_suffix_offsets.reserve(b + 1);
+
+        let mut max_pos = 0usize;
+        for (t, &tok) in chunk[0][..prefix_len].iter().enumerate() {
+            sc.token_ids.push(tok);
+            sc.token_positions.push(t);
+            max_pos = max_pos.max(t);
+            sc.all_queries.push(VarlenQuerySpec {
+                q_row_idx: t,
+                prefix_end: 0,
+                seg_start: 0,
+                seg_end: if causal { t + 1 } else { prefix_len },
+            });
+        }
+
+        let mut cur = prefix_len;
+        sc.doc_suffix_offsets.push(cur);
+        for (s_idx, &seq) in chunk.iter().enumerate() {
+            let suf = &seq[prefix_len..];
+            let s_start = cur;
+            let s_end = s_start + suf.len();
+            for (j, &tok) in suf.iter().enumerate() {
+                let gt = s_start + j;
+                let pos = prefix_len + j;
+                max_pos = max_pos.max(pos);
+                sc.token_ids.push(tok);
+                sc.token_positions.push(pos);
+                sc.all_queries.push(VarlenQuerySpec {
+                    q_row_idx: gt,
+                    prefix_end: prefix_len,
+                    seg_start: s_start,
+                    seg_end: if causal { gt + 1 } else { s_end },
+                });
+            }
+            sc.last_positions.push(seq.len() - 1);
+            sc.last_queries.push(VarlenQuerySpec {
+                q_row_idx: s_idx,
+                prefix_end: prefix_len,
+                seg_start: s_start,
+                seg_end: s_end,
+            });
+            cur = s_end;
+            sc.doc_suffix_offsets.push(cur);
+        }
+
+        ensure_rope_tables_f32(&self.rope_inv_freq, max_pos, sc);
+
+        ensure_f32_len(&mut sc.hidden, m * h);
+        let vocab_size = self.config.vocab_size;
+        let tok_ids = &sc.token_ids[..m];
+        if m >= 16 && pool.num_threads() > 1 {
+            let chunk_toks = m.div_ceil(pool.num_threads() * 2).max(1);
+            pool.parallel_chunks_mut(
+                &mut sc.hidden[..m * h],
+                chunk_toks * h,
+                |_, elem_off, sub| {
+                    let t_start = elem_off / h;
+                    let n_tok = sub.len() / h;
+                    for lt in 0..n_tok {
+                        let tok = tok_ids[t_start + lt] as usize;
+                        let dst = &mut sub[lt * h..(lt + 1) * h];
+                        if tok < vocab_size {
+                            self.token_embd.row_f32(tok, dst);
+                        } else {
+                            dst.fill(0.0);
+                        }
+                    }
+                },
+            );
+        } else {
+            for (t, &tok) in tok_ids.iter().enumerate() {
+                let dst = &mut sc.hidden[t * h..(t + 1) * h];
+                if (tok as usize) < vocab_size {
+                    self.token_embd.row_f32(tok as usize, dst);
+                } else {
+                    dst.fill(0.0);
+                }
+            }
+        }
+
+        let num_layers = self.layers.len();
+        if num_layers == 0 {
+            for s in 0..b {
+                let last_gt = sc.doc_suffix_offsets[s + 1] - 1;
+                rmsnorm_f32(
+                    &sc.hidden[last_gt * h..(last_gt + 1) * h],
+                    &self.output_norm,
+                    eps,
+                    &mut out_batch[s * h..(s + 1) * h],
+                );
+            }
+            return;
+        }
+
+        ensure_f32_len(&mut sc.norm_x, m * h);
+        ensure_f32_len(&mut sc.proj_out, m * h);
+        ensure_f32_len(&mut sc.work_a, m * qkv_d.max(2 * inter));
+        ensure_f32_len(&mut sc.work_b, m * qd.max(inter));
+
+        cpu_rmsnorm_batch_f32(
+            pool,
+            &sc.hidden[..m * h],
+            &self.layers[0].attn_norm,
+            h,
+            m,
+            eps,
+            &mut sc.norm_x[..m * h],
+        );
+
+        let interior_layers = num_layers.saturating_sub(1);
+        for l in 0..interior_layers {
+            let layer = &self.layers[l];
+            let qn = layer.q_norm.as_deref();
+            let kn = layer.k_norm.as_deref();
+
+            match &layer.qkv {
+                AuxQkvWeights::Fused(qkv) => {
+                    let qkv_buf = &mut sc.work_a[..m * qkv_d];
+                    qkv.matmul_batch_pool(
+                        pool,
+                        &sc.norm_x[..m * h],
+                        m,
+                        qkv_buf,
+                        None,
+                        Some(&mut sc.gemm),
+                    );
+                    cpu_qknorm_rope_qkv_f32(
+                        pool,
+                        qkv_buf,
+                        qkv_d,
+                        m,
+                        n_qh,
+                        n_kvh,
+                        hd,
+                        qn,
+                        kn,
+                        eps,
+                        &sc.token_positions,
+                        &sc.cos_table,
+                        &sc.sin_table,
+                        rotary_half,
+                        false,
+                    );
+                    cpu_gqa_attention_queries_f32(
+                        pool,
+                        qkv_buf,
+                        0,
+                        qkv_d,
+                        qkv_buf,
+                        qd,
+                        qkv_d,
+                        qkv_buf,
+                        qd + kvd,
+                        qkv_d,
+                        &sc.all_queries,
+                        n_qh,
+                        n_kvh,
+                        hd,
+                        scale,
+                        &mut sc.work_b[..m * qd],
+                    );
+                }
+                AuxQkvWeights::Separate { q, k, v } => {
+                    ensure_f32_len(&mut sc.q_sep, m * qd);
+                    ensure_f32_len(&mut sc.k_sep, m * kvd);
+                    ensure_f32_len(&mut sc.v_sep, m * kvd);
+                    q.matmul_batch_pool(
+                        pool,
+                        &sc.norm_x[..m * h],
+                        m,
+                        &mut sc.q_sep[..m * qd],
+                        None,
+                        Some(&mut sc.gemm),
+                    );
+                    k.matmul_batch_pool(
+                        pool,
+                        &sc.norm_x[..m * h],
+                        m,
+                        &mut sc.k_sep[..m * kvd],
+                        None,
+                        Some(&mut sc.gemm),
+                    );
+                    v.matmul_batch_pool(
+                        pool,
+                        &sc.norm_x[..m * h],
+                        m,
+                        &mut sc.v_sep[..m * kvd],
+                        None,
+                        Some(&mut sc.gemm),
+                    );
+                    cpu_qknorm_rope_heads_f32(
+                        pool,
+                        &mut sc.q_sep[..m * qd],
+                        qd,
+                        0,
+                        m,
+                        n_qh,
+                        hd,
+                        qn,
+                        eps,
+                        &sc.token_positions,
+                        &sc.cos_table,
+                        &sc.sin_table,
+                        rotary_half,
+                        false,
+                    );
+                    cpu_qknorm_rope_heads_f32(
+                        pool,
+                        &mut sc.k_sep[..m * kvd],
+                        kvd,
+                        0,
+                        m,
+                        n_kvh,
+                        hd,
+                        kn,
+                        eps,
+                        &sc.token_positions,
+                        &sc.cos_table,
+                        &sc.sin_table,
+                        rotary_half,
+                        false,
+                    );
+                    cpu_gqa_attention_queries_f32(
+                        pool,
+                        &sc.q_sep[..m * qd],
+                        0,
+                        qd,
+                        &sc.k_sep[..m * kvd],
+                        0,
+                        kvd,
+                        &sc.v_sep[..m * kvd],
+                        0,
+                        kvd,
+                        &sc.all_queries,
+                        n_qh,
+                        n_kvh,
+                        hd,
+                        scale,
+                        &mut sc.work_b[..m * qd],
+                    );
+                }
+            }
+
+            layer.o_proj.matmul_batch_pool(
+                pool,
+                &sc.work_b[..m * qd],
+                m,
+                &mut sc.proj_out[..m * h],
+                None,
+                Some(&mut sc.gemm),
+            );
+            cpu_add_rmsnorm_batch_f32(
+                pool,
+                &mut sc.hidden[..m * h],
+                &sc.proj_out[..m * h],
+                &layer.ffn_norm,
+                h,
+                m,
+                eps,
+                &mut sc.norm_x[..m * h],
+            );
+
+            match &layer.mlp_up {
+                AuxMlpUpWeights::Fused(gu) => {
+                    let gu_buf = &mut sc.work_a[..m * 2 * inter];
+                    gu.matmul_batch_pool(
+                        pool,
+                        &sc.norm_x[..m * h],
+                        m,
+                        gu_buf,
+                        None,
+                        Some(&mut sc.gemm),
+                    );
+                    cpu_swiglu_gate_up_f32(pool, gu_buf, inter, m, &mut sc.work_b[..m * inter]);
+                }
+                AuxMlpUpWeights::Separate { gate, up } => {
+                    let (gate_buf, up_buf) = sc.work_a[..m * 2 * inter].split_at_mut(m * inter);
+                    gate.matmul_batch_pool(
+                        pool,
+                        &sc.norm_x[..m * h],
+                        m,
+                        gate_buf,
+                        None,
+                        Some(&mut sc.gemm),
+                    );
+                    up.matmul_batch_pool(
+                        pool,
+                        &sc.norm_x[..m * h],
+                        m,
+                        up_buf,
+                        None,
+                        Some(&mut sc.gemm),
+                    );
+                    cpu_swiglu_separate_f32(pool, gate_buf, up_buf, &mut sc.work_b[..m * inter]);
+                }
+            }
+
+            layer.down_proj.matmul_batch_pool(
+                pool,
+                &sc.work_b[..m * inter],
+                m,
+                &mut sc.proj_out[..m * h],
+                None,
+                Some(&mut sc.gemm),
+            );
+            cpu_add_rmsnorm_batch_f32(
+                pool,
+                &mut sc.hidden[..m * h],
+                &sc.proj_out[..m * h],
+                &self.layers[l + 1].attn_norm,
+                h,
+                m,
+                eps,
+                &mut sc.norm_x[..m * h],
+            );
+        }
+
+        let last_layer = &self.layers[num_layers - 1];
+        let qn = last_layer.q_norm.as_deref();
+        let kn = last_layer.k_norm.as_deref();
+
+        ensure_f32_len(&mut sc.hidden_last, b * h);
+        ensure_f32_len(&mut sc.norm_last, b * h);
+        for s in 0..b {
+            let last_gt = sc.doc_suffix_offsets[s + 1] - 1;
+            sc.hidden_last[s * h..(s + 1) * h]
+                .copy_from_slice(&sc.hidden[last_gt * h..(last_gt + 1) * h]);
+            sc.norm_last[s * h..(s + 1) * h]
+                .copy_from_slice(&sc.norm_x[last_gt * h..(last_gt + 1) * h]);
+        }
+
+        match &last_layer.qkv {
+            AuxQkvWeights::Fused(qkv) => {
+                let kv_stride = 2 * kvd;
+                let kv_buf = &mut sc.work_a[..m * kv_stride];
+                qkv.matmul_subrows_batch_pool(
+                    pool,
+                    qd,
+                    kv_stride,
+                    &sc.norm_x[..m * h],
+                    m,
+                    kv_buf,
+                    None,
+                    Some(&mut sc.gemm),
+                );
+                cpu_qknorm_rope_heads_f32(
+                    pool,
+                    kv_buf,
+                    kv_stride,
+                    0,
+                    m,
+                    n_kvh,
+                    hd,
+                    kn,
+                    eps,
+                    &sc.token_positions,
+                    &sc.cos_table,
+                    &sc.sin_table,
+                    rotary_half,
+                    false,
+                );
+                ensure_f32_len(&mut sc.q_sep, b * qd);
+                qkv.matmul_subrows_batch_pool(
+                    pool,
+                    0,
+                    qd,
+                    &sc.norm_last[..b * h],
+                    b,
+                    &mut sc.q_sep[..b * qd],
+                    None,
+                    Some(&mut sc.gemm),
+                );
+                cpu_qknorm_rope_heads_f32(
+                    pool,
+                    &mut sc.q_sep[..b * qd],
+                    qd,
+                    0,
+                    b,
+                    n_qh,
+                    hd,
+                    qn,
+                    eps,
+                    &sc.last_positions,
+                    &sc.cos_table,
+                    &sc.sin_table,
+                    rotary_half,
+                    false,
+                );
+                cpu_gqa_attention_queries_f32(
+                    pool,
+                    &sc.q_sep[..b * qd],
+                    0,
+                    qd,
+                    kv_buf,
+                    0,
+                    kv_stride,
+                    kv_buf,
+                    kvd,
+                    kv_stride,
+                    &sc.last_queries,
+                    n_qh,
+                    n_kvh,
+                    hd,
+                    scale,
+                    &mut sc.work_b[..b * qd],
+                );
+            }
+            AuxQkvWeights::Separate { q, k, v } => {
+                ensure_f32_len(&mut sc.q_sep, b * qd);
+                ensure_f32_len(&mut sc.k_sep, m * kvd);
+                ensure_f32_len(&mut sc.v_sep, m * kvd);
+                k.matmul_batch_pool(
+                    pool,
+                    &sc.norm_x[..m * h],
+                    m,
+                    &mut sc.k_sep[..m * kvd],
+                    None,
+                    Some(&mut sc.gemm),
+                );
+                v.matmul_batch_pool(
+                    pool,
+                    &sc.norm_x[..m * h],
+                    m,
+                    &mut sc.v_sep[..m * kvd],
+                    None,
+                    Some(&mut sc.gemm),
+                );
+                q.matmul_batch_pool(
+                    pool,
+                    &sc.norm_last[..b * h],
+                    b,
+                    &mut sc.q_sep[..b * qd],
+                    None,
+                    Some(&mut sc.gemm),
+                );
+                cpu_qknorm_rope_heads_f32(
+                    pool,
+                    &mut sc.k_sep[..m * kvd],
+                    kvd,
+                    0,
+                    m,
+                    n_kvh,
+                    hd,
+                    kn,
+                    eps,
+                    &sc.token_positions,
+                    &sc.cos_table,
+                    &sc.sin_table,
+                    rotary_half,
+                    false,
+                );
+                cpu_qknorm_rope_heads_f32(
+                    pool,
+                    &mut sc.q_sep[..b * qd],
+                    qd,
+                    0,
+                    b,
+                    n_qh,
+                    hd,
+                    qn,
+                    eps,
+                    &sc.last_positions,
+                    &sc.cos_table,
+                    &sc.sin_table,
+                    rotary_half,
+                    false,
+                );
+                cpu_gqa_attention_queries_f32(
+                    pool,
+                    &sc.q_sep[..b * qd],
+                    0,
+                    qd,
+                    &sc.k_sep[..m * kvd],
+                    0,
+                    kvd,
+                    &sc.v_sep[..m * kvd],
+                    0,
+                    kvd,
+                    &sc.last_queries,
+                    n_qh,
+                    n_kvh,
+                    hd,
+                    scale,
+                    &mut sc.work_b[..b * qd],
+                );
+            }
+        }
+
+        last_layer.o_proj.matmul_batch_pool(
+            pool,
+            &sc.work_b[..b * qd],
+            b,
+            &mut sc.proj_out[..b * h],
+            None,
+            Some(&mut sc.gemm),
+        );
+        cpu_add_rmsnorm_batch_f32(
+            pool,
+            &mut sc.hidden_last[..b * h],
+            &sc.proj_out[..b * h],
+            &last_layer.ffn_norm,
+            h,
+            b,
+            eps,
+            &mut sc.norm_last[..b * h],
+        );
+
+        match &last_layer.mlp_up {
+            AuxMlpUpWeights::Fused(gu) => {
+                let gu_buf = &mut sc.work_a[..b * 2 * inter];
+                gu.matmul_batch_pool(
+                    pool,
+                    &sc.norm_last[..b * h],
+                    b,
+                    gu_buf,
+                    None,
+                    Some(&mut sc.gemm),
+                );
+                cpu_swiglu_gate_up_f32(pool, gu_buf, inter, b, &mut sc.work_b[..b * inter]);
+            }
+            AuxMlpUpWeights::Separate { gate, up } => {
+                let (gate_buf, up_buf) = sc.work_a[..b * 2 * inter].split_at_mut(b * inter);
+                gate.matmul_batch_pool(
+                    pool,
+                    &sc.norm_last[..b * h],
+                    b,
+                    gate_buf,
+                    None,
+                    Some(&mut sc.gemm),
+                );
+                up.matmul_batch_pool(
+                    pool,
+                    &sc.norm_last[..b * h],
+                    b,
+                    up_buf,
+                    None,
+                    Some(&mut sc.gemm),
+                );
+                cpu_swiglu_separate_f32(pool, gate_buf, up_buf, &mut sc.work_b[..b * inter]);
+            }
+        }
+
+        last_layer.down_proj.matmul_batch_pool(
+            pool,
+            &sc.work_b[..b * inter],
+            b,
+            &mut sc.proj_out[..b * h],
+            None,
+            Some(&mut sc.gemm),
+        );
+        cpu_add_rmsnorm_batch_f32(
+            pool,
+            &mut sc.hidden_last[..b * h],
+            &sc.proj_out[..b * h],
+            &self.output_norm,
+            h,
+            b,
+            eps,
+            out_batch,
+        );
+    }
+
+    fn forward_batch_last_hidden_normed(
+        &self,
+        sequences: &[Vec<u32>],
+    ) -> Result<Vec<f32>, ModelError> {
+        if sequences.is_empty() {
+            return Ok(Vec::new());
+        }
+        if sequences.iter().any(Vec::is_empty) {
             return Err(ModelError::InvalidConfig(
                 "empty token sequence in CPU aux forward".into(),
             ));
         }
         let max_ctx = self.config.max_context_len.max(1);
-        let tokens = &tokens[..tokens.len().min(max_ctx)];
-        let seq_len = tokens.len();
+        let clamped: Vec<&[u32]> = sequences
+            .iter()
+            .map(|s| &s[..s.len().min(max_ctx)])
+            .collect();
         let h = self.config.hidden_size;
-        let qd = self.config.q_dim();
-        let kvd = self.config.kv_dim();
-        let inter = self.config.intermediate_size;
-        let hd = self.config.head_dim;
-        let n_qh = self.config.num_q_heads;
-        let n_kvh = self.config.num_kv_heads;
-        let gqa = n_qh / n_kvh;
-        let eps = self.config.rms_norm_eps;
-        let scale = 1.0f32 / (hd as f32).sqrt();
-        let threads = self.num_threads;
+        let max_single = clamped.iter().map(|s| s.len()).max().unwrap_or(1);
+        let token_cap = MAX_CPU_AUX_BATCH_TOKENS.max(max_single);
+        let chunks = partition_cpu_microbatches(&clamped, token_cap, self.config.causal);
 
-        let mut hidden = vec![0.0f32; seq_len * h];
-        for (t, &tok) in tokens.iter().enumerate() {
-            if (tok as usize) < self.config.vocab_size {
-                self.token_embd
-                    .row_f32(tok as usize, &mut hidden[t * h..(t + 1) * h]);
+        let mut out = vec![0.0f32; sequences.len() * h];
+        let mut local_scratch;
+        let mut guard = self.scratch.try_lock();
+        let sc: &mut CpuAuxScratch = match guard {
+            Ok(ref mut g) => g,
+            Err(_) => {
+                local_scratch = CpuAuxScratch::default();
+                &mut local_scratch
             }
+        };
+
+        let mut out_idx = 0usize;
+        for chunk in &chunks {
+            let n = chunk.len();
+            self.run_microbatch_into(chunk, sc, &mut out[out_idx * h..(out_idx + n) * h]);
+            out_idx += n;
         }
-
-        let mut norm_x = vec![0.0f32; seq_len * h];
-        let mut q = vec![0.0f32; seq_len * qd];
-        let mut k = vec![0.0f32; seq_len * kvd];
-        let mut v = vec![0.0f32; seq_len * kvd];
-        let mut attn_out = vec![0.0f32; seq_len * qd];
-        let mut attn_proj = vec![0.0f32; seq_len * h];
-        let mut gate = vec![0.0f32; seq_len * inter];
-        let mut up = vec![0.0f32; seq_len * inter];
-        let mut mlp_out = vec![0.0f32; seq_len * h];
-        let mut tmp_hd = vec![0.0f32; hd];
-        let mut scores = vec![0.0f32; seq_len];
-
-        for layer in &self.layers {
-            for t in 0..seq_len {
-                rmsnorm_f32(
-                    &hidden[t * h..(t + 1) * h],
-                    &layer.attn_norm,
-                    eps,
-                    &mut norm_x[t * h..(t + 1) * h],
-                );
-            }
-
-            layer.q_proj.matmul_batch(&norm_x, seq_len, &mut q, threads);
-            layer.k_proj.matmul_batch(&norm_x, seq_len, &mut k, threads);
-            layer.v_proj.matmul_batch(&norm_x, seq_len, &mut v, threads);
-
-            if let (Some(qn), Some(kn)) = (&layer.q_norm, &layer.k_norm) {
-                for t in 0..seq_len {
-                    let qs = &mut q[t * qd..(t + 1) * qd];
-                    for head in 0..n_qh {
-                        let s = head * hd;
-                        rmsnorm_f32(&qs[s..s + hd], qn, eps, &mut tmp_hd);
-                        qs[s..s + hd].copy_from_slice(&tmp_hd);
-                    }
-                    let ks = &mut k[t * kvd..(t + 1) * kvd];
-                    for head in 0..n_kvh {
-                        let s = head * hd;
-                        rmsnorm_f32(&ks[s..s + hd], kn, eps, &mut tmp_hd);
-                        ks[s..s + hd].copy_from_slice(&tmp_hd);
-                    }
-                }
-            }
-
-            for t in 0..seq_len {
-                rope_inplace_f32(
-                    &mut q[t * qd..(t + 1) * qd],
-                    n_qh,
-                    hd,
-                    t,
-                    &self.rope_inv_freq,
-                    false,
-                );
-                rope_inplace_f32(
-                    &mut k[t * kvd..(t + 1) * kvd],
-                    n_kvh,
-                    hd,
-                    t,
-                    &self.rope_inv_freq,
-                    false,
-                );
-            }
-
-            for t in 0..seq_len {
-                let kv_end = if self.config.causal { t + 1 } else { seq_len };
-                let q_tok = &q[t * qd..(t + 1) * qd];
-                let out_tok = &mut attn_out[t * qd..(t + 1) * qd];
-                for qh in 0..n_qh {
-                    let kvh = qh / gqa;
-                    let q_sl = &q_tok[qh * hd..(qh + 1) * hd];
-                    let kv_col = kvh * hd;
-                    let mut max_s = f32::NEG_INFINITY;
-                    for kv_t in 0..kv_end {
-                        let k_sl = &k[kv_t * kvd + kv_col..kv_t * kvd + kv_col + hd];
-                        let mut dot = 0.0f32;
-                        for d in 0..hd {
-                            dot += q_sl[d] * k_sl[d];
-                        }
-                        let s = dot * scale;
-                        if s > max_s {
-                            max_s = s;
-                        }
-                        scores[kv_t] = s;
-                    }
-                    let mut sum_p = 0.0f32;
-                    for s in scores.iter_mut().take(kv_end) {
-                        *s = (*s - max_s).exp();
-                        sum_p += *s;
-                    }
-                    let inv_sum = if sum_p > 0.0 { 1.0f32 / sum_p } else { 0.0 };
-                    let out_sl = &mut out_tok[qh * hd..(qh + 1) * hd];
-                    out_sl.fill(0.0);
-                    for (kv_t, &p) in scores.iter().enumerate().take(kv_end) {
-                        let w = p * inv_sum;
-                        let v_sl = &v[kv_t * kvd + kv_col..kv_t * kvd + kv_col + hd];
-                        for d in 0..hd {
-                            out_sl[d] += w * v_sl[d];
-                        }
-                    }
-                }
-            }
-
-            layer
-                .o_proj
-                .matmul_batch(&attn_out, seq_len, &mut attn_proj, threads);
-            for i in 0..seq_len * h {
-                hidden[i] += attn_proj[i];
-            }
-
-            for t in 0..seq_len {
-                rmsnorm_f32(
-                    &hidden[t * h..(t + 1) * h],
-                    &layer.ffn_norm,
-                    eps,
-                    &mut norm_x[t * h..(t + 1) * h],
-                );
-            }
-
-            layer
-                .gate_proj
-                .matmul_batch(&norm_x, seq_len, &mut gate, threads);
-            layer
-                .up_proj
-                .matmul_batch(&norm_x, seq_len, &mut up, threads);
-            for i in 0..seq_len * inter {
-                let g = gate[i];
-                gate[i] = (g / (1.0f32 + (-g).exp())) * up[i];
-            }
-            layer
-                .down_proj
-                .matmul_batch(&gate, seq_len, &mut mlp_out, threads);
-            for i in 0..seq_len * h {
-                hidden[i] += mlp_out[i];
-            }
-        }
-
-        let mut normed = vec![0.0f32; h];
-        rmsnorm_f32(
-            &hidden[(seq_len - 1) * h..seq_len * h],
-            &self.output_norm,
-            eps,
-            &mut normed,
-        );
-        Ok(normed)
+        Ok(out)
     }
 
-    fn score_rerank_tokens(&self, tokens: &[u32]) -> Result<f32, ModelError> {
-        let hidden = self.forward_last_hidden_normed(tokens)?;
-        let h = self.config.hidden_size;
+    fn score_rerank_batches(&self, sequences: &[Vec<u32>]) -> Result<Vec<f32>, ModelError> {
+        if sequences.is_empty() {
+            return Ok(Vec::new());
+        }
         let cls = self
             .cls_output
             .as_ref()
             .ok_or_else(|| ModelError::InvalidConfig("reranker cls_output not loaded".into()))?;
-        let mut dot_yes = 0.0f64;
-        let mut dot_no = 0.0f64;
-        for i in 0..h {
-            let x = hidden[i] as f64;
-            dot_yes += x * (cls[i] as f64);
-            dot_no += x * (cls[h + i] as f64);
+        let flat_hidden = self.forward_batch_last_hidden_normed(sequences)?;
+        let h = self.config.hidden_size;
+        let mut scores = Vec::with_capacity(sequences.len());
+        for s in 0..sequences.len() {
+            let hidden = &flat_hidden[s * h..(s + 1) * h];
+            let mut dot_yes = 0.0f64;
+            let mut dot_no = 0.0f64;
+            for i in 0..h {
+                let x = hidden[i] as f64;
+                dot_yes += x * (cls[i] as f64);
+                dot_no += x * (cls[h + i] as f64);
+            }
+            let diff = dot_yes - dot_no;
+            let score = if diff >= 0.0 {
+                (1.0 / (1.0 + (-diff).exp())) as f32
+            } else {
+                let e = diff.exp();
+                (e / (1.0 + e)) as f32
+            };
+            scores.push(score);
         }
-        let diff = dot_yes - dot_no;
-        if diff >= 0.0 {
-            Ok((1.0 / (1.0 + (-diff).exp())) as f32)
-        } else {
-            let e = diff.exp();
-            Ok((e / (1.0 + e)) as f32)
-        }
+        Ok(scores)
     }
 }
 
@@ -420,16 +1078,31 @@ impl CpuEmbedderModel {
     }
 
     pub fn num_threads(&self) -> usize {
-        self.backbone.num_threads
+        self.backbone.pool.num_threads()
     }
 
     pub fn host_ram_used_bytes(&self) -> usize {
         self.backbone.weights_bytes
     }
 
-    pub fn tokenize_texts<S: AsRef<str>>(&self, texts: &[S]) -> Result<Vec<Vec<u32>>, ModelError> {
-        let mut seqs = Vec::with_capacity(texts.len());
+    pub fn tokenize_texts<S: AsRef<str> + Sync>(
+        &self,
+        texts: &[S],
+    ) -> Result<Vec<Vec<u32>>, ModelError> {
         let max_ctx = self.backbone.config.max_context_len.max(1);
+        if texts.len() >= 4 && self.backbone.pool.num_threads() > 1 {
+            let results = self.backbone.pool.parallel_map(texts.len(), |i| {
+                self.backbone
+                    .tokenizer
+                    .tokenize_for_embed(texts[i].as_ref(), max_ctx)
+            });
+            let mut seqs = Vec::with_capacity(results.len());
+            for r in results {
+                seqs.push(r?);
+            }
+            return Ok(seqs);
+        }
+        let mut seqs = Vec::with_capacity(texts.len());
         for text in texts {
             let ids = self
                 .backbone
@@ -447,10 +1120,12 @@ impl CpuEmbedderModel {
     ) -> Result<EmbedBatchResult, ModelError> {
         let t0 = Instant::now();
         let total_tokens: usize = sequences.iter().map(Vec::len).sum();
-        let mut embeddings = Vec::with_capacity(sequences.len());
         let t_comp = Instant::now();
-        for seq in sequences {
-            let mut v = self.backbone.forward_last_hidden_normed(seq)?;
+        let flat = self.backbone.forward_batch_last_hidden_normed(sequences)?;
+        let h = self.backbone.config.hidden_size;
+        let mut embeddings = Vec::with_capacity(sequences.len());
+        for chunk in flat.chunks_exact(h) {
+            let mut v = chunk.to_vec();
             if normalize {
                 l2_normalize_f32(&mut v);
             }
@@ -513,7 +1188,7 @@ impl CpuRerankerModel {
     }
 
     pub fn num_threads(&self) -> usize {
-        self.backbone.num_threads
+        self.backbone.pool.num_threads()
     }
 
     pub fn host_ram_used_bytes(&self) -> usize {
@@ -524,12 +1199,28 @@ impl CpuRerankerModel {
         format_rerank_template(&self.rerank_template, query, document)
     }
 
-    pub fn tokenize_pairs<S: AsRef<str>>(
+    pub fn tokenize_pairs<S: AsRef<str> + Sync>(
         &self,
         query: &str,
         documents: &[S],
     ) -> Result<Vec<Vec<u32>>, ModelError> {
         let max_ctx = self.backbone.config.max_context_len.max(1);
+        if documents.len() >= 4 && self.backbone.pool.num_threads() > 1 {
+            let results = self.backbone.pool.parallel_map(documents.len(), |i| {
+                tokenize_rerank_pair(
+                    &self.backbone.tokenizer,
+                    &self.rerank_template,
+                    query,
+                    documents[i].as_ref(),
+                    max_ctx,
+                )
+            });
+            let mut seqs = Vec::with_capacity(results.len());
+            for r in results {
+                seqs.push(r?);
+            }
+            return Ok(seqs);
+        }
         let mut seqs = Vec::with_capacity(documents.len());
         for doc in documents {
             let ids = tokenize_rerank_pair(
@@ -545,11 +1236,7 @@ impl CpuRerankerModel {
     }
 
     pub fn score_token_batches(&self, sequences: &[Vec<u32>]) -> Result<Vec<f32>, ModelError> {
-        let mut scores = Vec::with_capacity(sequences.len());
-        for seq in sequences {
-            scores.push(self.backbone.score_rerank_tokens(seq)?);
-        }
-        Ok(scores)
+        self.backbone.score_rerank_batches(sequences)
     }
 
     pub fn rerank(
@@ -570,7 +1257,7 @@ impl CpuRerankerModel {
         self.rerank_generic(query, documents, top_n)
     }
 
-    fn rerank_generic<S: AsRef<str>>(
+    fn rerank_generic<S: AsRef<str> + Sync>(
         &self,
         query: &str,
         documents: &[S],

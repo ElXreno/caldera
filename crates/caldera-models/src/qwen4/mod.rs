@@ -15,8 +15,9 @@ use crate::common::TENSOR_ALIGN;
 use crate::common::adapters::compute_adapter_identity_hash;
 use crate::common::dflash2::tree_primary_chain;
 use crate::common::vision::{
-    CachedVisionEmbedding, DecodedImage, ImagePlan, VisionEmbeddingCache, VisionMediaCache,
-    decode_image_bytes, plan_image,
+    CachedVisionEmbedding, DecodedImage, ImagePlan, Qwen3VlVisionEncoder, VisionEmbeddingCache,
+    VisionMediaCache, decode_image_bytes, encode_qwen3vl_image_cached_arc_with_broker,
+    encode_qwen3vl_image_cached_arc_with_hash, plan_image, read_mmproj_plan_params_from_span,
 };
 use crate::{CapturedLayerOutput, Model, ModelConfig, ModelError};
 use caldera_cuda::{
@@ -27,10 +28,6 @@ use caldera_hal::DType;
 use caldera_kv::{KvSlotKind, KvSlotSchema, RunningStateRegion, RunningStateSchema};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use vision::{
-    Qwen4VisionEncoder, encode_qwen4_image_cached_arc_with_broker,
-    encode_qwen4_image_cached_arc_with_hash, read_mmproj_plan_params_from_span,
-};
 
 pub use cpu_ref::{
     CpuQwen4Ref, Qwen4Config, Qwen4DFlash2Config, Qwen4ForwardOutput, Qwen4LayerKind,
@@ -255,7 +252,7 @@ pub struct Qwen4Model {
     nvrtc_cache_dir: Option<PathBuf>,
     vision_loc: Option<(PathBuf, u64, usize)>,
     vision_plan_params: Option<(usize, usize, usize)>,
-    vision_encoder: Option<Qwen4VisionEncoder>,
+    vision_encoder: Option<Qwen3VlVisionEncoder>,
     vision_cache: VisionMediaCache,
     vision_embedding_cache: VisionEmbeddingCache,
     qwen4_cfg: Qwen4Config,
@@ -696,7 +693,7 @@ impl Qwen4Model {
             let (part_path, sec_off, sec_len) = self.vision_loc.as_ref().ok_or_else(|| {
                 ModelError::InvalidConfig("model has no vision mmproj section".into())
             })?;
-            let enc = Qwen4VisionEncoder::load_from_span(
+            let enc = Qwen3VlVisionEncoder::load_from_span(
                 &self.storage.rt,
                 part_path,
                 *sec_off,
@@ -715,7 +712,7 @@ impl Qwen4Model {
         );
         if let Some(ref broker) = self.storage.vram_broker {
             let pre_free = broker.snapshot().free_physical_slabs;
-            match encode_qwen4_image_cached_arc_with_broker(
+            match encode_qwen3vl_image_cached_arc_with_broker(
                 enc,
                 &mut self.vision_cache,
                 broker,
@@ -731,7 +728,7 @@ impl Qwen4Model {
                     Ok(res)
                 }
                 Err(ModelError::Cuda(caldera_cuda::CudaError::OutOfArena)) => {
-                    encode_qwen4_image_cached_arc_with_hash(
+                    encode_qwen3vl_image_cached_arc_with_hash(
                         enc,
                         &mut self.vision_cache,
                         &self.gemm,
@@ -743,7 +740,7 @@ impl Qwen4Model {
                 Err(e) => Err(e),
             }
         } else {
-            encode_qwen4_image_cached_arc_with_hash(
+            encode_qwen3vl_image_cached_arc_with_hash(
                 enc,
                 &mut self.vision_cache,
                 &self.gemm,
@@ -1244,7 +1241,7 @@ impl ModelBackend for Qwen4Model {
         let vision_host = self
             .vision_encoder
             .as_ref()
-            .map_or(0, Qwen4VisionEncoder::host_pinned_bytes);
+            .map_or(0, Qwen3VlVisionEncoder::host_pinned_bytes);
         self.storage.host_ram_used_bytes() + vision_host + self.vision_embedding_cache.byte_len()
     }
 
@@ -1695,6 +1692,28 @@ impl VramShrinkable for Qwen4Model {
     fn vram_elastic_bytes(&self) -> usize {
         self.storage.vram_elastic_bytes(&self.qwen4_cfg)
     }
+
+    fn has_unmapped_elastic_vram(&self) -> bool {
+        if self.storage.is_demoted() {
+            return false;
+        }
+        let broker_has_avail = self.storage.vram_broker.as_ref().is_none_or(|b| {
+            let snap = b.snapshot();
+            b.max_slabs()
+                .saturating_sub(snap.total_leased_slabs() + snap.transient_slabs)
+                > 0
+        });
+        self.storage.slots.iter().any(|slot| {
+            slot.kv_vmm.as_ref().is_some_and(|vmm| match vmm {
+                loader::Qwen4VmmArena::Brokered(a) => {
+                    broker_has_avail && a.mapped_slabs() < a.slab_count()
+                }
+                loader::Qwen4VmmArena::Coarse(p) => {
+                    (0..p.slab_count()).any(|idx| !p.is_slab_mapped(idx))
+                }
+            })
+        })
+    }
 }
 
 impl WarmRamStandby for Qwen4Model {
@@ -1714,5 +1733,76 @@ impl WarmRamStandby for Qwen4Model {
 
     fn warm_ram_demote_extra_bytes(&self) -> usize {
         self.storage.warm_ram_demote_extra_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use caldera_cuda::{VramBroker, VramBrokerConfig};
+
+    #[test]
+    fn qwen4_has_unmapped_elastic_vram_tracks_shrink_regrow_and_demote() {
+        let Ok(rt) = CudaRuntime::new(0) else {
+            return;
+        };
+        if rt.info.cc_major != 12 {
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("caldera_qwen4_elastic_unit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let basalt_path = dir.join("qwen4_tiny_unit.basalt");
+        let cfg = Qwen4Config::synthetic_tiny();
+        write_synthetic_qwen4_basalt(&basalt_path, &cfg, 0x5177_656e_3400_0101).unwrap();
+
+        let broker = VramBroker::new(
+            &rt,
+            VramBrokerConfig {
+                budget_bytes: Some(128 << 20),
+                headroom_bytes: 0,
+                slab_bytes: 2 << 20,
+                enforce_live_headroom: false,
+            },
+        )
+        .unwrap();
+        let kernels = Arc::new(KernelLibrary::load(&rt, None).unwrap());
+        let gemm = Arc::new(NvrtcGemmBackend::new(&rt, None).unwrap());
+        let mut model = Qwen4Model::open_with_shared(
+            Arc::clone(&rt),
+            kernels,
+            gemm,
+            &basalt_path,
+            Qwen4LoadOptions {
+                max_context_len: 1024,
+                vram_broker: Some(Arc::clone(&broker)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert!(model.has_unmapped_elastic_vram());
+        let initial_regrow = model.regrow_vram_bytes(usize::MAX).unwrap();
+        assert!(initial_regrow > 0);
+        assert!(!model.has_unmapped_elastic_vram());
+
+        let elastic = model.vram_elastic_bytes();
+        assert!(elastic > 0);
+        let freed = model.shrink_vram_bytes(elastic).unwrap();
+        assert_eq!(freed, elastic);
+        assert!(model.has_unmapped_elastic_vram());
+
+        let regrown = model.regrow_vram_bytes(freed).unwrap();
+        assert_eq!(regrown, freed);
+        assert!(!model.has_unmapped_elastic_vram());
+
+        let _ = model.shrink_vram_bytes(elastic).unwrap();
+        assert!(model.has_unmapped_elastic_vram());
+        let _ = model.demote_to_warm_ram().unwrap();
+        assert!(!model.has_unmapped_elastic_vram());
+
+        drop(model);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

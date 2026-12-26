@@ -45,6 +45,59 @@ pub fn vram_exceeds_quota(rt: &CudaRuntime) -> bool {
     used.saturating_mul(100) > (total as u128).saturating_mul(VRAM_QUOTA_PCT)
 }
 
+fn atomic_u64_saturating_add(atom: &AtomicU64, delta: u64) {
+    let mut cur = atom.load(Ordering::Acquire);
+    while let Err(next) = atom.compare_exchange_weak(
+        cur,
+        cur.saturating_add(delta),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        cur = next;
+    }
+}
+
+fn atomic_u64_saturating_sub(atom: &AtomicU64, delta: u64) {
+    let mut cur = atom.load(Ordering::Acquire);
+    while let Err(next) = atom.compare_exchange_weak(
+        cur,
+        cur.saturating_sub(delta),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        cur = next;
+    }
+}
+
+fn atomic_usize_saturating_sub(atom: &AtomicUsize, delta: usize) {
+    let mut cur = atom.load(Ordering::Acquire);
+    while let Err(next) = atom.compare_exchange_weak(
+        cur,
+        cur.saturating_sub(delta),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        cur = next;
+    }
+}
+
+fn claim_pending_shrink_bytes(atom: &AtomicUsize, max_take: usize) -> usize {
+    if max_take == 0 {
+        return 0;
+    }
+    let mut cur = atom.load(Ordering::Acquire);
+    loop {
+        if cur == 0 {
+            return 0;
+        }
+        let take = cur.min(max_take);
+        match atom.compare_exchange_weak(cur, cur - take, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return take,
+            Err(next) => cur = next,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn poll_vram_pressure_for_model(
     shrinkable: &mut dyn VramShrinkable,
@@ -62,7 +115,6 @@ pub fn poll_vram_pressure_for_model(
         VramAction::Shrink {
             target_release_bytes,
         } => {
-            let target_mib = target_release_bytes / (1 << 20);
             let now = Instant::now();
             if state
                 .last_release_at
@@ -73,6 +125,12 @@ pub fn poll_vram_pressure_for_model(
             if state.shrink_backoff_until.is_some_and(|until| now < until) {
                 return 0;
             }
+            let target_usize = usize::try_from(target_release_bytes).unwrap_or(usize::MAX);
+            let claimed = claim_pending_shrink_bytes(nvml_pending_shrink_bytes, target_usize);
+            if claimed == 0 {
+                return 0;
+            }
+            let target_mib = (claimed as u64) / (1 << 20);
             let new_episode = state
                 .last_shrink_at
                 .is_none_or(|t| now.saturating_duration_since(t) > Duration::from_secs(60));
@@ -81,9 +139,13 @@ pub fn poll_vram_pressure_for_model(
                 state.shrink_exhausted = false;
                 state.shrink_backoff_secs = 0;
             }
-            let target_usize = usize::try_from(target_release_bytes).unwrap_or(usize::MAX);
-            match shrinkable.shrink_vram_bytes(target_usize) {
+            match shrinkable.shrink_vram_bytes(claimed) {
                 Ok(released) => {
+                    if released < claimed {
+                        nvml_pending_shrink_bytes.fetch_add(claimed - released, Ordering::AcqRel);
+                    } else if released > claimed {
+                        atomic_usize_saturating_sub(nvml_pending_shrink_bytes, released - claimed);
+                    }
                     if released > 0 {
                         if let Some(broker) = vram_broker {
                             let slab = broker.slab_bytes().max(1);
@@ -93,18 +155,7 @@ pub fn poll_vram_pressure_for_model(
                         state.shrink_backoff_until = None;
                         state.shrink_backoff_secs = 0;
                         state.last_release_at = Some(now);
-                        let rel_u64 = released as u64;
-                        let prev = vram_shrunk_bytes.load(Ordering::Acquire);
-                        vram_shrunk_bytes.store(prev.saturating_add(rel_u64), Ordering::Release);
-                        let mut cur = nvml_pending_shrink_bytes.load(Ordering::Acquire);
-                        while let Err(next) = nvml_pending_shrink_bytes.compare_exchange_weak(
-                            cur,
-                            cur.saturating_sub(released),
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        ) {
-                            cur = next;
-                        }
+                        atomic_u64_saturating_add(vram_shrunk_bytes, released as u64);
                         log_warn(
                             "vram",
                             &format!(
@@ -134,6 +185,7 @@ pub fn poll_vram_pressure_for_model(
                     }
                 }
                 Err(e) => {
+                    nvml_pending_shrink_bytes.fetch_add(claimed, Ordering::AcqRel);
                     log_warn("vram", &format!("nvml shrink error: {e}"));
                     0
                 }
@@ -145,8 +197,7 @@ pub fn poll_vram_pressure_for_model(
             let target_usize = usize::try_from(target_add_bytes).unwrap_or(usize::MAX);
             match shrinkable.regrow_vram_bytes(target_usize) {
                 Ok(added) => {
-                    let prev = vram_shrunk_bytes.load(Ordering::Acquire);
-                    vram_shrunk_bytes.store(prev.saturating_sub(added as u64), Ordering::Release);
+                    atomic_u64_saturating_sub(vram_shrunk_bytes, added as u64);
                     if added > 0 {
                         log_info(
                             "vram",
@@ -164,5 +215,137 @@ pub fn poll_vram_pressure_for_model(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use caldera_models::ModelError;
+
+    struct MockShrinkable {
+        available: usize,
+        shrink_calls: usize,
+    }
+
+    impl VramShrinkable for MockShrinkable {
+        fn vram_min_resident_bytes(&self) -> usize {
+            0
+        }
+
+        fn vram_elastic_bytes(&self) -> usize {
+            self.available
+        }
+
+        fn shrink_vram_bytes(&mut self, target_bytes: usize) -> Result<usize, ModelError> {
+            self.shrink_calls += 1;
+            let take = self.available.min(target_bytes);
+            self.available -= take;
+            Ok(take)
+        }
+
+        fn regrow_vram_bytes(&mut self, target_bytes: usize) -> Result<usize, ModelError> {
+            self.available += target_bytes;
+            Ok(target_bytes)
+        }
+    }
+
+    #[test]
+    fn atomic_claim_prevents_double_shrink_and_returns_unclaimed_remainder() {
+        let snap = VramSnapshot {
+            total_bytes: 24 << 30,
+            used_bytes: 23 << 30,
+            free_bytes: 1 << 30,
+        };
+        let shrunk = AtomicU64::new(0);
+        let pending = AtomicUsize::new(256 << 20);
+        let mut m1 = MockShrinkable {
+            available: 512 << 20,
+            shrink_calls: 0,
+        };
+        let mut m2 = MockShrinkable {
+            available: 512 << 20,
+            shrink_calls: 0,
+        };
+        let mut st1 = VramPressureState::default();
+        let mut st2 = VramPressureState::default();
+        let act = VramAction::Shrink {
+            target_release_bytes: 256 << 20,
+        };
+
+        let r1 = poll_vram_pressure_for_model(
+            &mut m1, None, &mut st1, act, snap, 1331, &shrunk, &pending,
+        );
+        assert_eq!(r1, 256 << 20);
+        assert_eq!(pending.load(Ordering::Acquire), 0);
+
+        let r2 = poll_vram_pressure_for_model(
+            &mut m2, None, &mut st2, act, snap, 1331, &shrunk, &pending,
+        );
+        assert_eq!(r2, 0);
+        assert_eq!(m2.shrink_calls, 0);
+        assert!(!st2.shrink_exhausted);
+
+        let pending2 = AtomicUsize::new(256 << 20);
+        let mut m_empty = MockShrinkable {
+            available: 0,
+            shrink_calls: 0,
+        };
+        let mut m_partial = MockShrinkable {
+            available: 128 << 20,
+            shrink_calls: 0,
+        };
+        let mut m_full = MockShrinkable {
+            available: 512 << 20,
+            shrink_calls: 0,
+        };
+        let mut st_e = VramPressureState::default();
+        let mut st_p = VramPressureState::default();
+        let mut st_f = VramPressureState::default();
+
+        assert_eq!(
+            poll_vram_pressure_for_model(
+                &mut m_empty,
+                None,
+                &mut st_e,
+                act,
+                snap,
+                1331,
+                &shrunk,
+                &pending2,
+            ),
+            0
+        );
+        assert_eq!(pending2.load(Ordering::Acquire), 256 << 20);
+
+        assert_eq!(
+            poll_vram_pressure_for_model(
+                &mut m_partial,
+                None,
+                &mut st_p,
+                act,
+                snap,
+                1331,
+                &shrunk,
+                &pending2,
+            ),
+            128 << 20
+        );
+        assert_eq!(pending2.load(Ordering::Acquire), 128 << 20);
+
+        assert_eq!(
+            poll_vram_pressure_for_model(
+                &mut m_full,
+                None,
+                &mut st_f,
+                act,
+                snap,
+                1331,
+                &shrunk,
+                &pending2,
+            ),
+            128 << 20
+        );
+        assert_eq!(pending2.load(Ordering::Acquire), 0);
     }
 }

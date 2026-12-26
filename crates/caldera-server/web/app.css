@@ -627,6 +627,10 @@ body {
   gap: 2px;
 }
 
+.hw-kv-wide {
+  grid-column: span 2;
+}
+
 .hw-kv-label {
   font-size: 10px;
   text-transform: uppercase;
@@ -640,6 +644,7 @@ body {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   color: var(--text);
+  word-break: break-word;
 }
 
 .hw-head {

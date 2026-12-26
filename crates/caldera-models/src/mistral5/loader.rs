@@ -1,23 +1,23 @@
 use super::aux_kernels::AuxKernelLib;
 use super::{
-    ActivationScratch, BASE_SCRATCH_CHUNK, BELL_PREFILL_BANK_TASKS, BlockWeightPtrs,
-    HostBrokerRegistration, MAX_BATCH, MAX_DRAFT_CHAIN_DEPTH, MAX_GRAPH_TOKENS, MAX_LOGITS_BATCH,
-    MAX_PROMPT_CHUNK, MAX_VERIFY_REPLAY, MISTRAL5_CUSTOM_SLOT_WEIGHTS, Mistral5Bell,
-    Mistral5DiskFallback, Mistral5LoadOptions, Mistral5Model, Mistral5PhaseProfile,
-    Mistral5VisionState, MoeWeightPtrs, MtpWeightPtrs, SeqRuntimeState, SharedBasaltDiskFallback,
-    StandbyShadowEvictor, StepParamBuffers, SubPhaseTimers, VisionEncoder, VisionEncoderConfig,
-    VisionMediaCache,
+    ActivationScratch, BASE_SCRATCH_CHUNK, BELL_PREFILL_BANK_TASKS, BlockWeightPtrs, MAX_BATCH,
+    MAX_DRAFT_CHAIN_DEPTH, MAX_GRAPH_TOKENS, MAX_LOGITS_BATCH, MAX_PROMPT_CHUNK, MAX_VERIFY_REPLAY,
+    MISTRAL5_CUSTOM_SLOT_WEIGHTS, Mistral5Bell, Mistral5DiskFallback, Mistral5LoadOptions,
+    Mistral5Model, Mistral5PhaseProfile, Mistral5VisionState, MoeWeightPtrs, MtpWeightPtrs,
+    SeqRuntimeState, SharedBasaltDiskFallback, StepParamBuffers, SubPhaseTimers, VisionEncoder,
+    VisionEncoderConfig, VisionMediaCache,
 };
 use crate::backend::{ModelTopology, PosEncodingKind, SideTableSchema};
 use crate::common::adapters::{RuntimeAdapterSlots, compute_adapter_identity_hash};
 use crate::common::arena_host::{
     BasaltUringDiskFallback, DensePlanner, HostTokenEmbd, capture_mem_audit,
-    ensure_two_sided_kv_sbs_mapped, init_brokered_vram_arena, lend_free_sbs_to_experts,
+    ensure_two_sided_kv_sbs_mapped, lend_free_sbs_to_experts,
     load_host_vmm_experts_from_basalt_with_fallback, reclaim_expert_sbs,
     two_sided_kv_sbs_need_mapping, upload_dense_slab_from_basalt,
 };
 use crate::common::kv::{PrefixBundleDims, park_prefix_block_common, restore_prefix_block_common};
 use crate::common::moe::{
+    HostBrokerRegistration, HostExpertStoreEvictor, VramOwnerGuard, WarmShadowEvictor,
     create_moe_bell_for_store, detect_mxfp4_down_colmajor, poll_and_sync_promotions_common,
     register_store_on_shared_bell, schedule_async_promotions_common, seed_expert_cache_to_vram,
 };
@@ -31,16 +31,14 @@ use crate::mistral5_profile::MISTRAL5_RANKED_EXPERTS;
 use crate::{Mistral5BlockKind, Mistral5BlockSpec, Mistral5Config, ModelConfig, ModelError};
 use caldera_cpu::BellControlBlock;
 use caldera_cuda::{
-    ArenaOwnerId, CuDevicePtr, CuStream, CudaError, CudaRuntimeRef, GpuBuffer, HostVmmExpertStore,
-    KernelLibrary, MISTRAL5_HOST_CHUNK_BYTES, MXFP4_QUANT3_BLOCK_BYTES, MappedBellBuffer,
-    MxHeadProxyPackParams, NvrtcGemmBackend, OwnedCuEvent, OwnedCuStream, PinnedHostMmap,
-    SideStreamForkJoin, TwoSidedSuperblockArena, VramBroker, WarmGpuSlice, WarmRamBundle,
-    mx_head_proxy_bytes,
+    CuDevicePtr, CuStream, CudaError, CudaRuntimeRef, DEFAULT_FINE_HOST_CHUNK_BYTES, GpuBuffer,
+    HostVmmExpertStore, KernelLibrary, MISTRAL5_HOST_CHUNK_BYTES, MXFP4_QUANT3_BLOCK_BYTES,
+    MappedBellBuffer, MxHeadProxyPackParams, NvrtcGemmBackend, OwnedCuEvent, OwnedCuStream,
+    PinnedHostMmap, SideStreamForkJoin, TwoSidedSuperblockArena, VramBroker, WarmGpuSlice,
+    WarmRamBundle, mx_head_proxy_bytes,
 };
 use caldera_formats::{Abl4File, BasaltFile, DenseLoraFile, ExpertLayoutTable, WeightFormat};
-use caldera_hal::{
-    DType, EvictionTier, HardwareCaps, HostEvictionCallback, RamBudgetController, read_mem_snapshot,
-};
+use caldera_hal::{DType, EvictionTier, HardwareCaps, RamBudgetController, read_mem_snapshot};
 use caldera_kv::{
     AsyncPromotionOp, BlockHash, CachePhase, ExpertCacheBank, GdpCheckpointHandle,
     GdpCheckpointPool, K_VICTIM_HALF_LIFE, KvPageHandle, KvPageLayout, KvSlotKind, KvSlotSchema,
@@ -51,37 +49,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
-
-struct HostExpertStoreEvictor {
-    store: Arc<HostVmmExpertStore>,
-}
-
-impl HostEvictionCallback for HostExpertStoreEvictor {
-    fn current_bytes(&self) -> usize {
-        self.store.mapped_bytes()
-    }
-
-    fn evict_bytes(&self, target_bytes: usize) -> usize {
-        if target_bytes == 0 {
-            return 0;
-        }
-        self.store.shrink_unpinned(target_bytes).unwrap_or(0)
-    }
-}
-
-struct VramOwnerGuard {
-    broker: Option<Arc<VramBroker>>,
-    owner_id: ArenaOwnerId,
-}
-
-impl Drop for VramOwnerGuard {
-    fn drop(&mut self) {
-        if let Some(ref b) = self.broker {
-            b.unregister_owner(self.owner_id);
-        }
-    }
-}
+use std::time::{Duration, Instant};
 
 fn plan_mistral5_dense_only(
     basalt: &BasaltFile,
@@ -731,12 +699,20 @@ impl Mistral5Model {
         let head_proxy_bytes = head_proxy_buf.len();
         load_mem_checkpoints.push(capture_mem_audit("after_dense_and_embd", Some(&rt)));
 
-        let expert_store = Arc::new(HostVmmExpertStore::new(
+        let host_chunk_bytes = if opts.shared_uring.is_some()
+            && expert_blob_bytes.is_multiple_of(4096)
+            && expert_blob_bytes <= DEFAULT_FINE_HOST_CHUNK_BYTES
+        {
+            DEFAULT_FINE_HOST_CHUNK_BYTES
+        } else {
+            MISTRAL5_HOST_CHUNK_BYTES
+        };
+        let expert_store = Arc::new(HostVmmExpertStore::with_chunk_bytes(
             &rt,
             n_expert_layers,
             expert_count,
             expert_blob_bytes,
-            MISTRAL5_HOST_CHUNK_BYTES,
+            host_chunk_bytes,
         )?);
         load_mem_checkpoints.push(capture_mem_audit("after_host_vmm_va_reserve", Some(&rt)));
 
@@ -776,16 +752,28 @@ impl Mistral5Model {
         };
 
         let host_vmm_full_bytes = expert_store.reserved_bytes() as u64;
+        if let Some(ref hmb) = opts.host_memory_broker {
+            hmb.notify_model_load_burst(Duration::from_secs(5));
+        }
         let snap = read_mem_snapshot();
         let budget = RamBudgetController::new(opts.max_ram_bytes);
         let initial_ram_budget = budget.initial_budget_bytes(&snap, host_vmm_full_bytes);
+        let desired_host_vmm_bytes = match opts.max_ram_bytes {
+            Some(0) => 0,
+            Some(cap) => {
+                let capped = usize::try_from(cap)
+                    .unwrap_or(usize::MAX)
+                    .min(expert_store.reserved_bytes());
+                (capped / host_chunk_bytes) * host_chunk_bytes
+            }
+            None => expert_store.reserved_bytes(),
+        };
         let initial_chunks = if opts.max_ram_bytes == Some(0) || initial_ram_budget == 0 {
             0
         } else if initial_ram_budget >= host_vmm_full_bytes {
             expert_store.total_chunks()
         } else {
-            ((initial_ram_budget as usize) / MISTRAL5_HOST_CHUNK_BYTES)
-                .min(expert_store.total_chunks())
+            ((initial_ram_budget as usize) / host_chunk_bytes).min(expert_store.total_chunks())
         };
         let experts_t0 = Instant::now();
         let experts_disk_bytes = load_host_vmm_experts_from_basalt_with_fallback(
@@ -1398,24 +1386,77 @@ impl Mistral5Model {
                 (VramBroker::with_budget(&rt, desired_arena_bytes, 0)?, false)
             };
             let vram_owner_id = vram_broker.register_owner(&m5_config.name);
-            let mut owner_guard = VramOwnerGuard {
-                broker: Some(Arc::clone(&vram_broker)),
-                owner_id: vram_owner_id,
+            let mut owner_guard = VramOwnerGuard::new(Arc::clone(&vram_broker), vram_owner_id);
+            let slab_bytes = vram_broker.slab_bytes().max(SUPERBLOCK_BYTES);
+            let broker_snap = vram_broker.snapshot();
+            let avail_slabs = vram_broker
+                .max_slabs()
+                .saturating_sub(broker_snap.total_leased_slabs() + broker_snap.transient_slabs)
+                .max(1);
+            let (free_driver_bytes, total_driver_bytes) = rt.free_vram()?;
+            let pooled_bytes = broker_snap.free_physical_slabs.saturating_mul(slab_bytes);
+            let usable_live_bytes = free_driver_bytes
+                .saturating_sub(broker_snap.headroom_bytes)
+                .saturating_add(pooled_bytes);
+            let live_slabs = (usable_live_bytes / slab_bytes).max(1).min(avail_slabs);
+            let initial_target_slabs = if let Some(b) = opts.max_vram_arena_bytes {
+                (b / slab_bytes).max(1).min(live_slabs)
+            } else if total_cold_bytes < (64 << 20) {
+                1
+            } else {
+                live_slabs
             };
-            let (vram_vmm, mut arena) = init_brokered_vram_arena(
-                &vram_broker,
-                vram_owner_id,
-                opts.max_vram_arena_bytes,
-                total_cold_bytes,
-            )?;
+            let reserve_slabs = if let Some(b) = opts.max_vram_arena_bytes {
+                (b / slab_bytes).max(1).min(vram_broker.max_slabs())
+            } else if total_cold_bytes < (64 << 20) {
+                1
+            } else {
+                let static_approx = dense_bytes
+                    .saturating_add(head_proxy_bytes)
+                    .saturating_add(scratch_bytes_cap)
+                    .saturating_add(step_params_bytes)
+                    .saturating_add(staging_bytes)
+                    .saturating_add((MAX_BATCH + MAX_BATCH) * seq_state_stride);
+                let device_max_arena = total_driver_bytes
+                    .saturating_sub(static_approx)
+                    .saturating_sub(broker_snap.headroom_bytes);
+                let sbs_per_slab = (slab_bytes / SUPERBLOCK_BYTES).max(1);
+                let slots_per_sb_est = (SUPERBLOCK_BYTES / expert_blob_bytes.max(1)).max(1);
+                let max_sbs_for_all = (n_expert_layers * expert_count).div_ceil(slots_per_sb_est);
+                let model_max_slabs = max_sbs_for_all
+                    .saturating_add(KV_HEADROOM_SUPERBLOCKS.max(4))
+                    .div_ceil(sbs_per_slab)
+                    .max(1);
+                let dev_slabs = (device_max_arena / slab_bytes).max(initial_target_slabs);
+                dev_slabs
+                    .min(vram_broker.max_slabs())
+                    .min(model_max_slabs.max(initial_target_slabs))
+                    .max(initial_target_slabs)
+            };
+            let mut vram_vmm =
+                vram_broker.create_arena(vram_owner_id, reserve_slabs * slab_bytes)?;
+            let mut mapped_slabs = 0usize;
+            for idx in 0..initial_target_slabs {
+                match vram_vmm.map_slab(idx) {
+                    Ok(_) => mapped_slabs += 1,
+                    Err(CudaError::OutOfArena) if mapped_slabs >= 1 => break,
+                    Err(e) => return Err(ModelError::Cuda(e)),
+                }
+            }
+            let mut arena = TwoSidedSuperblockArena::new(
+                vram_vmm.base_ptr(),
+                vram_vmm.reserved_bytes(),
+                SUPERBLOCK_BYTES,
+            );
             vision_pin_gate.allow();
 
             let max_total_experts = n_expert_layers * expert_count;
             let slots_per_sb = SUPERBLOCK_BYTES / expert_blob_bytes;
-            let kv_headroom_sbs = KV_HEADROOM_SUPERBLOCKS.min((arena.total_blocks / 4).max(1));
+            let mapped_sbs = vram_vmm.mapped_bytes() / SUPERBLOCK_BYTES;
+            let kv_headroom_sbs = KV_HEADROOM_SUPERBLOCKS.min((mapped_sbs / 4).max(1));
             let allow_dynamic_lending = opts.expert_cache_slots.is_none()
                 && max_total_experts > 32
-                && arena.total_blocks > kv_headroom_sbs;
+                && mapped_sbs > kv_headroom_sbs;
             let expert_slot_weights = if n_expert_layers == 29 && expert_count == 512 {
                 MISTRAL5_CUSTOM_SLOT_WEIGHTS.to_vec()
             } else {
@@ -1426,10 +1467,10 @@ impl Mistral5Model {
             } else if max_total_experts <= 32 {
                 max_total_experts
             } else if allow_dynamic_lending {
-                let budget_sbs = arena.total_blocks.saturating_sub(kv_headroom_sbs);
+                let budget_sbs = mapped_sbs.saturating_sub(kv_headroom_sbs);
                 (budget_sbs * slots_per_sb.max(1)).min(max_total_experts)
             } else {
-                let budget_sbs = (arena.total_blocks * 60) / 100;
+                let budget_sbs = (mapped_sbs * 60) / 100;
                 (budget_sbs * slots_per_sb.max(1)).min(max_total_experts)
             };
 
@@ -1726,7 +1767,7 @@ impl Mistral5Model {
             );
             let warm_dense_bundle = WarmRamBundle::new_immutable(&rt);
             let is_demoted = Arc::new(AtomicBool::new(false));
-            owner_guard.broker = None;
+            owner_guard.disarm();
 
             let mut model = Self {
                 bell: Some(bell),
@@ -1876,21 +1917,24 @@ impl Mistral5Model {
             };
 
             if let Some(ref hmb) = opts.host_memory_broker {
+                let alive = Arc::new(AtomicBool::new(true));
                 let mut client_ids = Vec::with_capacity(2);
                 client_ids.push(hmb.register_client(
                     EvictionTier::HostExpertVmm,
                     &format!("{}:experts", model.m5_config.name),
-                    Arc::new(HostExpertStoreEvictor {
-                        store: Arc::clone(&model.expert_store),
-                    }),
+                    Arc::new(HostExpertStoreEvictor::new(
+                        Arc::clone(&model.expert_store),
+                        model.disk_fallback.as_dyn(),
+                        desired_host_vmm_bytes,
+                        Arc::clone(&model.is_demoted),
+                        Arc::clone(&alive),
+                        None,
+                    )),
                 ));
                 client_ids.push(hmb.register_client(
                     EvictionTier::WarmRamStandby,
                     &format!("{}:warm_dense", model.m5_config.name),
-                    Arc::new(StandbyShadowEvictor {
-                        bundle: Arc::clone(&model.warm_dense_bundle),
-                        is_demoted: Arc::clone(&model.is_demoted),
-                    }),
+                    Arc::new(WarmShadowEvictor::new(Arc::clone(&model.warm_dense_bundle))),
                 ));
                 let accounted_pinned = model.host_embd.host_bytes()
                     + model.vision_host_weights_bytes()
@@ -1900,11 +1944,13 @@ impl Mistral5Model {
                 {
                     hmb.record_accounted_bytes(EvictionTier::AccountedPinned, pos);
                 }
-                model._host_broker_reg = Some(HostBrokerRegistration {
-                    broker: Arc::clone(hmb),
+                hmb.notify_model_load_burst(Duration::from_secs(5));
+                model._host_broker_reg = Some(HostBrokerRegistration::new(
+                    Arc::clone(hmb),
                     client_ids,
                     accounted_pinned,
-                });
+                    alive,
+                ));
             }
 
             if let Some((ref abl, scale)) = opts.abl4 {
@@ -3124,13 +3170,24 @@ impl Mistral5Model {
             return Ok(0);
         }
         self.rt.bind_current_thread()?;
-        let added = self.vram_vmm.regrow_slabs(target_add_bytes)?;
+        let slab_bytes = self.vram_vmm.slab_bytes();
+        let mut added = 0usize;
+        for idx in 0..self.vram_vmm.slab_count() {
+            if added >= target_add_bytes {
+                break;
+            }
+            if !self.vram_vmm.is_slab_mapped(idx) {
+                match self.vram_vmm.map_slab(idx) {
+                    Ok(_) => added = added.saturating_add(slab_bytes),
+                    Err(CudaError::OutOfArena) => break,
+                    Err(e) => return Err(ModelError::Cuda(e)),
+                }
+            }
+        }
         if added > 0 {
             self.phase_profile.arena_bytes = self.vram_vmm.mapped_bytes();
-            if self.vram_vmm.mapped_bytes() == self.vram_vmm.reserved_bytes() {
-                let _ = self.maybe_lend_free_sbs_to_experts();
-                self.refresh_all_on_card();
-            }
+            let _ = self.maybe_lend_free_sbs_to_experts();
+            self.refresh_all_on_card();
         }
         Ok(added)
     }

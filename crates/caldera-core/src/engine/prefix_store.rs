@@ -230,6 +230,7 @@ pub fn write_file_atomic_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        caldera_hal::advise_file_dontneed(&f);
         Ok(())
     })();
     if let Err(e) = write_res {
@@ -244,6 +245,18 @@ pub fn write_file_atomic_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()
         let _ = dir_fd.sync_all();
     }
     Ok(())
+}
+
+fn read_park_file_dontneed(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    if let Ok(meta) = f.metadata() {
+        buf.reserve(meta.len() as usize);
+    }
+    f.read_to_end(&mut buf)?;
+    caldera_hal::advise_file_dontneed(&f);
+    Ok(buf)
 }
 
 pub enum V3ParkWriteOp {
@@ -286,7 +299,7 @@ impl V3ParkWriter {
                             bytes,
                         } => {
                             if path.is_file()
-                                && let Ok(existing) = std::fs::read(&path)
+                                && let Ok(existing) = read_park_file_dontneed(&path)
                                 && decode_v3_page_bytes(&existing, &schema_hash, &hash).is_some()
                             {
                                 continue;
@@ -411,7 +424,7 @@ struct V3StoreInner {
     max_ram_pages_bytes: usize,
     max_ram_ckpts: usize,
     max_disk_ckpts: usize,
-    last_disk_park_len: [usize; 2],
+    last_disk_park_len: Vec<usize>,
 }
 
 impl V3StoreInner {
@@ -428,8 +441,19 @@ impl V3StoreInner {
             max_ram_pages_bytes,
             max_ram_ckpts: max_ram_ckpts.max(1),
             max_disk_ckpts: max_disk_ckpts.max(1),
-            last_disk_park_len: [0; 2],
+            last_disk_park_len: Vec::new(),
         }
+    }
+
+    fn last_disk_park_len(&self, seq_slot: usize) -> usize {
+        self.last_disk_park_len.get(seq_slot).copied().unwrap_or(0)
+    }
+
+    fn set_last_disk_park_len(&mut self, seq_slot: usize, len: usize) {
+        if seq_slot >= self.last_disk_park_len.len() {
+            self.last_disk_park_len.resize(seq_slot + 1, 0);
+        }
+        self.last_disk_park_len[seq_slot] = len;
     }
 
     fn current_ram_bytes(&self) -> usize {
@@ -794,7 +818,7 @@ impl V3PagedPrefixStore {
                     let _ = std::fs::remove_file(&path);
                     continue;
                 }
-                let Some((hdr, _)) = std::fs::read(&path).ok().and_then(|raw| {
+                let Some((hdr, _)) = read_park_file_dontneed(&path).ok().and_then(|raw| {
                     decode_v3_ckpt_bytes(
                         &raw,
                         Some(schema_hash),
@@ -823,7 +847,7 @@ impl V3PagedPrefixStore {
                         break;
                     }
                     let ppath = v3_page_path(park_dir, model_id, schema_hash, &ph);
-                    let page_ok = std::fs::read(&ppath)
+                    let page_ok = read_park_file_dontneed(&ppath)
                         .ok()
                         .and_then(|raw| decode_v3_page_bytes(&raw, schema_hash, &ph))
                         .is_some();
@@ -1185,9 +1209,7 @@ impl V3PagedPrefixStore {
                     },
                 );
                 self.collect_disk_evictions_locked(&mut guard, tip, park_dir, &mut ops);
-                if seq_slot < 2 {
-                    guard.last_disk_park_len[seq_slot] = tok_len;
-                }
+                guard.set_last_disk_park_len(seq_slot, tok_len);
                 result = Some((tip, tok_len));
                 break;
             }
@@ -1326,11 +1348,7 @@ pub fn park_prefix_v3(
 
     let (need_disk, missing_indices, already_satisfied) = {
         let mut guard = store.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let last_park = if seq_slot < 2 {
-            guard.last_disk_park_len[seq_slot]
-        } else {
-            0
-        };
+        let last_park = guard.last_disk_park_len(seq_slot);
         let need_disk = store.park_dir.is_some()
             && (force_disk || aligned_len.abs_diff(last_park) >= V3_DISK_CKPT_GAP_TOKENS);
         let has_ram_ckpt = guard.ram_ckpts.contains_key(&tip_hash);
@@ -1472,9 +1490,7 @@ pub fn park_prefix_v3(
                     },
                 );
                 store.collect_disk_evictions_locked(&mut guard, tip_hash, park_dir, &mut write_ops);
-                if seq_slot < 2 {
-                    guard.last_disk_park_len[seq_slot] = aligned_len;
-                }
+                guard.set_last_disk_park_len(seq_slot, aligned_len);
             }
         }
     }
@@ -1602,7 +1618,7 @@ pub fn restore_prefix_v3(
     } else if let Some(path) = disk_ckpt_path {
         store.flush();
         disk_flushed = true;
-        let Some((hdr, rs_bytes)) = std::fs::read(&path).ok().and_then(|raw| {
+        let Some((hdr, rs_bytes)) = read_park_file_dontneed(&path).ok().and_then(|raw| {
             decode_v3_ckpt_bytes(
                 &raw,
                 Some(&store.schema_hash),
@@ -1641,7 +1657,7 @@ pub fn restore_prefix_v3(
             disk_flushed = true;
         }
         let ppath = v3_page_path(dir, &store.model_id, &store.schema_hash, &ph);
-        let Some(decoded) = std::fs::read(&ppath)
+        let Some(decoded) = read_park_file_dontneed(&ppath)
             .ok()
             .and_then(|raw| decode_v3_page_bytes(&raw, &store.schema_hash, &ph))
         else {
@@ -2543,5 +2559,60 @@ mod tests {
             .unwrap();
 
         let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn v3_disk_park_gap_tracks_slots_beyond_two() {
+        let dir = std::env::temp_dir().join(format!(
+            "caldera-v3-multislot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let schema = [0x42u8; 32];
+        let page_tokens = 256usize;
+        let page_bytes = 64usize;
+        let state_bytes = 32usize;
+        let store = V3PagedPrefixStore::with_limits(
+            "test-multislot",
+            schema,
+            page_tokens,
+            Some(dir.clone()),
+            None,
+            page_bytes * 64,
+            16,
+            16,
+        );
+        let mut mock = MockParkableModel::new(schema, page_tokens, page_bytes, state_bytes);
+        let slot = 5usize;
+
+        let toks1: Vec<u32> = (1..=(V3_DISK_CKPT_GAP_TOKENS as u32)).collect();
+        mock.load_synthetic_sequence(&toks1);
+        let tr1 = SeqSlotTracker {
+            tokens: toks1.clone(),
+            ..Default::default()
+        };
+        let _ = park_prefix_v3(&mut mock, &store, slot, &tr1, false).unwrap();
+        store.flush();
+        assert_eq!(store.disk_ckpts_snapshot().len(), 1);
+
+        let mut toks2 = toks1;
+        toks2.extend((0..page_tokens as u32).map(|i| 100_000 + i));
+        mock.load_synthetic_sequence(&toks2);
+        let tr2 = SeqSlotTracker {
+            tokens: toks2,
+            ..Default::default()
+        };
+        let _ = park_prefix_v3(&mut mock, &store, slot, &tr2, false).unwrap();
+        store.flush();
+        assert_eq!(store.disk_ckpts_snapshot().len(), 1);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

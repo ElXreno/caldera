@@ -1678,3 +1678,87 @@ fn aux_hardening_truncation_injection_bpe_dos_and_validation() {
         assert!((g.relevance_score - c.relevance_score).abs() < 1e-3);
     }
 }
+
+#[test]
+fn synthetic_12doc_reranker_shared_prefix_parity() {
+    let Ok(rt) = CudaRuntime::new(0) else {
+        return;
+    };
+    let gemm = Arc::new(NvrtcGemmBackend::new(&rt, None).unwrap());
+    let dir = TempDir::new("aux_12doc_prefix");
+    let rr_bf16 = dir.path.join("rr12_bf16.gguf");
+    let rr_f16 = dir.path.join("rr12_f16.gguf");
+    write_synthetic_qwen3_gguf(
+        &rr_bf16,
+        DType::Bf16,
+        2,
+        128,
+        256,
+        4,
+        2,
+        64,
+        1_000_000.0,
+        true,
+        0x1212,
+    );
+    write_synthetic_qwen3_gguf(
+        &rr_f16,
+        DType::F16,
+        2,
+        128,
+        256,
+        4,
+        2,
+        64,
+        1_000_000.0,
+        true,
+        0x3434,
+    );
+
+    let query = "declarative system configuration and two-sided superblock memory management across multi-tenant compute nodes";
+    let docs = [
+        "yes match one alpha beta gamma",
+        "no unrelated two delta epsilon",
+        "partial three zeta eta theta iota",
+        "yes match four kappa lambda mu nu",
+        "no five xi omicron pi rho sigma",
+        "yes match one alpha beta gamma",
+        "six tau upsilon phi chi psi omega",
+        "seven rust memory safety ownership",
+        "eight kernel slab allocator page",
+        "nine tensor core matrix multiply",
+        "ten vector dot product register",
+        "eleven cache hierarchy prefetch",
+    ];
+
+    for path in [&rr_bf16, &rr_f16] {
+        let rr = RerankerModel::open(&rt, &gemm, path).unwrap();
+        for (name, local) in rr.verify_zero_local_spills().unwrap() {
+            assert_eq!(local, 0, "kernel {name} spilled {local}B");
+        }
+        let seqs = rr.tokenize_pairs(query, &docs).unwrap();
+        assert!(seqs.iter().all(|s| s.len() > 40));
+        let (batched, _, _, _) = rr.score_token_batches(&seqs).unwrap();
+        assert_eq!(batched.len(), 12);
+        assert_eq!(batched[0], batched[5]);
+
+        let cpu_tol = if path == &rr_bf16 { 4e-3 } else { 1e-3 };
+        let cpu_ref = CpuRerankerRef::open(path).unwrap();
+        let ref_scores = cpu_ref.score_pairs(query, &docs);
+        for (i, (&g, &c)) in batched.iter().zip(ref_scores.iter()).enumerate() {
+            let single = rr
+                .score_token_batches(std::slice::from_ref(&seqs[i]))
+                .unwrap()
+                .0[0];
+            assert_eq!(
+                g.to_bits(),
+                single.to_bits(),
+                "GPU 12-doc prefix-dedup vs single-doc bit mismatch doc {i}: batch={g} single={single}"
+            );
+            assert!(
+                (g - c).abs() <= cpu_tol,
+                "GPU 12-doc prefix-dedup vs CPU ref mismatch doc {i}: gpu={g} cpu={c}"
+            );
+        }
+    }
+}

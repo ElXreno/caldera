@@ -49,7 +49,13 @@ impl VramPressureController {
         self.high_since = None;
     }
 
-    pub fn evaluate(&mut self, snap: VramSnapshot, shrunk_bytes: u64, now: Instant) -> VramAction {
+    pub fn evaluate_with_want_regrow(
+        &mut self,
+        snap: VramSnapshot,
+        shrunk_bytes: u64,
+        want_regrow: bool,
+        now: Instant,
+    ) -> VramAction {
         if snap.total_bytes == 0 {
             return VramAction::Hold;
         }
@@ -65,14 +71,18 @@ impl VramPressureController {
         }
 
         let regrow_threshold = self.headroom_bytes.saturating_add(self.regrow_margin_bytes);
-        if snap.free_bytes >= regrow_threshold && (shrunk_bytes > 0 || self.pressure_active) {
+        if snap.free_bytes >= regrow_threshold
+            && (shrunk_bytes > 0 || self.pressure_active || want_regrow)
+        {
             let since = *self.high_since.get_or_insert(now);
             if now.duration_since(since) >= self.regrow_hysteresis {
                 self.pressure_active = false;
                 self.high_since = None;
                 let excess = snap.free_bytes - regrow_threshold;
                 let aligned = (excess / step).max(1) * step;
-                let add = if shrunk_bytes > 0 {
+                let add = if want_regrow {
+                    aligned
+                } else if shrunk_bytes > 0 {
                     aligned.min(shrunk_bytes)
                 } else {
                     step
@@ -85,6 +95,10 @@ impl VramPressureController {
             self.high_since = None;
         }
         VramAction::Hold
+    }
+
+    pub fn evaluate(&mut self, snap: VramSnapshot, shrunk_bytes: u64, now: Instant) -> VramAction {
+        self.evaluate_with_want_regrow(snap, shrunk_bytes, false, now)
     }
 }
 
@@ -276,12 +290,36 @@ impl NvmlVramWatcher {
     where
         F: FnMut(VramAction, VramSnapshot) + Send + 'static,
     {
-        Self::start_with_shared_shrunk_and_pause(
+        Self::start_with_shared_shrunk_pause_and_want_regrow(
             device_index,
             headroom_bytes,
             poll_interval,
             shrunk_bytes,
             Arc::new(AtomicBool::new(false)),
+            || false,
+            on_event,
+        )
+    }
+
+    pub fn start_with_shared_shrunk_and_want_regrow<W, F>(
+        device_index: u32,
+        headroom_bytes: u64,
+        poll_interval: Duration,
+        shrunk_bytes: Arc<AtomicU64>,
+        want_regrow: W,
+        on_event: F,
+    ) -> Result<Self, HalError>
+    where
+        W: FnMut() -> bool + Send + 'static,
+        F: FnMut(VramAction, VramSnapshot) + Send + 'static,
+    {
+        Self::start_with_shared_shrunk_pause_and_want_regrow(
+            device_index,
+            headroom_bytes,
+            poll_interval,
+            shrunk_bytes,
+            Arc::new(AtomicBool::new(false)),
+            want_regrow,
             on_event,
         )
     }
@@ -297,6 +335,30 @@ impl NvmlVramWatcher {
     where
         F: FnMut(VramAction, VramSnapshot) + Send + 'static,
     {
+        Self::start_with_shared_shrunk_pause_and_want_regrow(
+            device_index,
+            headroom_bytes,
+            poll_interval,
+            shrunk_bytes,
+            paused,
+            || false,
+            on_event,
+        )
+    }
+
+    pub fn start_with_shared_shrunk_pause_and_want_regrow<W, F>(
+        device_index: u32,
+        headroom_bytes: u64,
+        poll_interval: Duration,
+        shrunk_bytes: Arc<AtomicU64>,
+        paused: Arc<AtomicBool>,
+        want_regrow: W,
+        on_event: F,
+    ) -> Result<Self, HalError>
+    where
+        W: FnMut() -> bool + Send + 'static,
+        F: FnMut(VramAction, VramSnapshot) + Send + 'static,
+    {
         let initial_reader = if paused.load(Ordering::Acquire) {
             None
         } else {
@@ -307,7 +369,7 @@ impl NvmlVramWatcher {
         let reader_pause = Arc::clone(&reader_slot);
         let ctrl = VramPressureController::new(headroom_bytes);
         let interval = poll_interval.clamp(Duration::from_millis(250), Duration::from_millis(500));
-        Ok(Self::start_with_sampler_shrunk_and_pause(
+        Ok(Self::start_with_sampler_shrunk_pause_and_want_regrow(
             move || {
                 let mut guard = reader_sample.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.is_none() {
@@ -323,6 +385,7 @@ impl NvmlVramWatcher {
             interval,
             shrunk_bytes,
             paused,
+            want_regrow,
             on_event,
         ))
     }
@@ -369,17 +432,46 @@ impl NvmlVramWatcher {
     }
 
     pub fn start_with_sampler_shrunk_and_pause<S, P, F>(
+        sampler: S,
+        on_pause: P,
+        controller: VramPressureController,
+        poll_interval: Duration,
+        shrunk_bytes: Arc<AtomicU64>,
+        paused: Arc<AtomicBool>,
+        on_event: F,
+    ) -> Self
+    where
+        S: FnMut() -> Option<VramSnapshot> + Send + 'static,
+        P: FnMut() + Send + 'static,
+        F: FnMut(VramAction, VramSnapshot) + Send + 'static,
+    {
+        Self::start_with_sampler_shrunk_pause_and_want_regrow(
+            sampler,
+            on_pause,
+            controller,
+            poll_interval,
+            shrunk_bytes,
+            paused,
+            || false,
+            on_event,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_sampler_shrunk_pause_and_want_regrow<S, P, W, F>(
         mut sampler: S,
         mut on_pause: P,
         mut controller: VramPressureController,
         poll_interval: Duration,
         shrunk_bytes: Arc<AtomicU64>,
         paused: Arc<AtomicBool>,
+        mut want_regrow: W,
         mut on_event: F,
     ) -> Self
     where
         S: FnMut() -> Option<VramSnapshot> + Send + 'static,
         P: FnMut() + Send + 'static,
+        W: FnMut() -> bool + Send + 'static,
         F: FnMut(VramAction, VramSnapshot) + Send + 'static,
     {
         let signal = Arc::new(WatcherSignal {
@@ -438,7 +530,12 @@ impl NvmlVramWatcher {
                         if let Some(snap) = sampler() {
                             *latest_t.lock().unwrap_or_else(|e| e.into_inner()) = snap;
                             let shrunk = shrunk_t.load(Ordering::Acquire);
-                            let action = controller.evaluate(snap, shrunk, Instant::now());
+                            let action = controller.evaluate_with_want_regrow(
+                                snap,
+                                shrunk,
+                                want_regrow(),
+                                Instant::now(),
+                            );
                             if action != VramAction::Hold {
                                 on_event(action, snap);
                             }
@@ -789,5 +886,62 @@ mod tests {
 
         drop(watcher);
         assert!(!handle_open.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn vram_pressure_controller_regrows_under_allocated_arena_when_want_regrow() {
+        let headroom = 1331 * (1 << 20);
+        let mut ctrl = VramPressureController::new(headroom);
+        let t0 = Instant::now();
+        let total = 24 * (1 << 30);
+        let free = 2414 * (1 << 20);
+        let snap = VramSnapshot {
+            total_bytes: total,
+            used_bytes: total - free,
+            free_bytes: free,
+        };
+
+        assert_eq!(ctrl.evaluate(snap, 0, t0), VramAction::Hold);
+        assert_eq!(
+            ctrl.evaluate_with_want_regrow(snap, 0, true, t0),
+            VramAction::Hold
+        );
+        assert_eq!(
+            ctrl.evaluate_with_want_regrow(snap, 0, true, t0 + Duration::from_secs(5)),
+            VramAction::Hold
+        );
+        assert_eq!(
+            ctrl.evaluate_with_want_regrow(snap, 0, true, t0 + Duration::from_secs(10)),
+            VramAction::Regrow {
+                target_add_bytes: 512 * (1 << 20)
+            }
+        );
+
+        let want = Arc::new(AtomicBool::new(true));
+        let want_c = Arc::clone(&want);
+        let mut fast_ctrl = VramPressureController::new(headroom);
+        fast_ctrl.regrow_hysteresis = Duration::from_millis(20);
+        let (tx, rx) = mpsc::channel();
+        let watcher = NvmlVramWatcher::start_with_sampler_shrunk_pause_and_want_regrow(
+            move || Some(snap),
+            || {},
+            fast_ctrl,
+            Duration::from_millis(10),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            move || want_c.load(Ordering::Acquire),
+            move |act, _| {
+                let _ = tx.send(act);
+            },
+        );
+        let act = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            act,
+            VramAction::Regrow {
+                target_add_bytes: 512 * (1 << 20)
+            }
+        );
+        want.store(false, Ordering::Release);
+        drop(watcher);
     }
 }

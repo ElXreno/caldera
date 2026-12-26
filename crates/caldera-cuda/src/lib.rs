@@ -144,6 +144,7 @@ pub const CU_STREAM_WRITE_VALUE_DEFAULT: c_uint = 0x0;
 pub const CU_STREAM_WRITE_VALUE_NO_MEMORY_BARRIER: c_uint = 0x1;
 
 pub const MISTRAL5_HOST_CHUNK_BYTES: usize = 128 << 20;
+pub const DEFAULT_FINE_HOST_CHUNK_BYTES: usize = 32 << 20;
 pub const MISTRAL5_EXPERT_BLOB_BYTES: usize = 3_342_336;
 pub const MISTRAL5_EXPERTS_PER_CHUNK: usize = 40;
 pub const MISTRAL5_CHUNKS_PER_LAYER: usize = 13;
@@ -2054,6 +2055,7 @@ impl CoarseVmmPool {
 pub enum ChunkState {
     Unmapped = 0,
     Mapped = 1,
+    Evicting = 2,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2069,6 +2071,18 @@ pub trait HostExpertDiskFallback: Send + Sync {
         expert_id: usize,
         dst: &mut [u8],
     ) -> Result<usize, CudaError>;
+
+    fn read_experts_batch(
+        &self,
+        layer: usize,
+        reqs: &mut [(usize, &mut [u8])],
+    ) -> Result<usize, CudaError> {
+        let mut total = 0usize;
+        for (expert_id, dst) in reqs.iter_mut() {
+            total = total.saturating_add(self.read_expert(layer, *expert_id, dst)?);
+        }
+        Ok(total)
+    }
 }
 
 pub struct PinnedHostMmap {
@@ -2298,6 +2312,8 @@ struct MappedHostChunk {
 struct HostExpertChunk {
     pin_count: AtomicU32,
     state: AtomicU8,
+    access_count: AtomicU64,
+    last_access_epoch: AtomicU64,
     mapping: Mutex<Option<MappedHostChunk>>,
 }
 
@@ -2310,6 +2326,7 @@ struct HostVmmExpertStoreInner {
     chunk_bytes: usize,
     experts_per_chunk: usize,
     chunks_per_layer: usize,
+    access_clock: AtomicU64,
     chunks: Vec<HostExpertChunk>,
 }
 
@@ -2317,8 +2334,15 @@ unsafe impl Send for HostVmmExpertStoreInner {}
 unsafe impl Sync for HostVmmExpertStoreInner {}
 
 impl HostVmmExpertStoreInner {
+    fn touch_chunk(&self, chunk: &HostExpertChunk) {
+        chunk.access_count.fetch_add(1, Ordering::Relaxed);
+        let epoch = self.access_clock.fetch_add(1, Ordering::Relaxed) + 1;
+        chunk.last_access_epoch.store(epoch, Ordering::Relaxed);
+    }
+
     fn pin_chunk(&self, chunk_idx: usize) -> Option<(CuDevicePtr, usize)> {
         let chunk = self.chunks.get(chunk_idx)?;
+        self.touch_chunk(chunk);
         let guard = chunk.mapping.lock().unwrap_or_else(|e| e.into_inner());
         let m = guard.as_ref()?;
         if chunk.state.load(Ordering::Acquire) != ChunkState::Mapped as u8 {
@@ -2573,6 +2597,22 @@ impl HostVmmExpertStore {
         )
     }
 
+    pub fn with_chunk_bytes(
+        rt: impl CudaRuntimeRef,
+        num_layers: usize,
+        experts_per_layer: usize,
+        expert_blob_bytes: usize,
+        chunk_bytes: usize,
+    ) -> Result<Self, CudaError> {
+        Self::new(
+            rt,
+            num_layers,
+            experts_per_layer,
+            expert_blob_bytes,
+            chunk_bytes,
+        )
+    }
+
     pub fn new(
         rt: impl CudaRuntimeRef,
         num_layers: usize,
@@ -2613,6 +2653,8 @@ impl HostVmmExpertStore {
             chunks.push(HostExpertChunk {
                 pin_count: AtomicU32::new(0),
                 state: AtomicU8::new(ChunkState::Unmapped as u8),
+                access_count: AtomicU64::new(0),
+                last_access_epoch: AtomicU64::new(0),
                 mapping: Mutex::new(None),
             });
         }
@@ -2627,6 +2669,7 @@ impl HostVmmExpertStore {
                 chunk_bytes,
                 experts_per_chunk,
                 chunks_per_layer,
+                access_clock: AtomicU64::new(0),
                 chunks,
             }),
         })
@@ -2707,6 +2750,7 @@ impl HostVmmExpertStore {
             .map(|c| c.state.load(Ordering::Acquire))
         {
             Some(1) => ChunkState::Mapped,
+            Some(2) => ChunkState::Evicting,
             _ => ChunkState::Unmapped,
         }
     }
@@ -2717,6 +2761,15 @@ impl HostVmmExpertStore {
             .get(chunk_idx)
             .map(|c| c.pin_count.load(Ordering::Acquire))
             .unwrap_or(0)
+    }
+
+    pub fn chunk_access_stats(&self, chunk_idx: usize) -> Option<(u64, u64)> {
+        self.inner.chunks.get(chunk_idx).map(|c| {
+            (
+                c.access_count.load(Ordering::Relaxed),
+                c.last_access_epoch.load(Ordering::Relaxed),
+            )
+        })
     }
 
     pub fn mapped_chunks(&self) -> usize {
@@ -2746,7 +2799,10 @@ impl HostVmmExpertStore {
             .get(chunk_idx)
             .ok_or(CudaError::OutOfArena)?;
         {
-            let guard = chunk.mapping.lock().unwrap();
+            let guard = chunk.mapping.lock().unwrap_or_else(|e| e.into_inner());
+            if chunk.state.load(Ordering::Acquire) == ChunkState::Evicting as u8 {
+                return Err(CudaError::OutOfArena);
+            }
             if let Some(ref m) = *guard {
                 chunk
                     .state
@@ -2755,14 +2811,21 @@ impl HostVmmExpertStore {
             }
         }
         let buf = HostMmapBuffer::alloc(self.inner.chunk_bytes, remaining_needed_bytes)?;
-        self.register_and_install_chunk(chunk_idx, buf)
+        let _ = self.register_and_install_chunk(chunk_idx, buf)?;
+        let guard = chunk.mapping.lock().unwrap_or_else(|e| e.into_inner());
+        if chunk.state.load(Ordering::Acquire) == ChunkState::Mapped as u8
+            && let Some(ref m) = *guard
+        {
+            return Ok(m.ptr as CuDevicePtr);
+        }
+        Err(CudaError::OutOfArena)
     }
 
     pub fn register_and_install_chunk(
         &self,
         chunk_idx: usize,
         buf: HostMmapBuffer,
-    ) -> Result<CuDevicePtr, CudaError> {
+    ) -> Result<bool, CudaError> {
         let chunk = self
             .inner
             .chunks
@@ -2775,6 +2838,10 @@ impl HostVmmExpertStore {
                 self.inner.chunk_bytes
             )));
         }
+        if chunk.state.load(Ordering::Acquire) != ChunkState::Unmapped as u8 {
+            drop(buf);
+            return Ok(false);
+        }
         self.inner.rt.bind_current_thread()?;
         unsafe {
             cu_ok((self.inner.rt.api.cu_mem_host_register)(
@@ -2783,16 +2850,22 @@ impl HostVmmExpertStore {
                 CU_MEMHOSTREGISTER_PORTABLE,
             ))?;
         }
-        let mut guard = chunk.mapping.lock().unwrap();
-        if let Some(ref existing) = *guard {
-            unsafe {
-                let _ = (self.inner.rt.api.cu_mem_host_unregister)(buf.as_ptr() as *mut c_void);
+        let mut guard = chunk.mapping.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_some() || chunk.state.load(Ordering::Acquire) != ChunkState::Unmapped as u8 {
+            let rc =
+                unsafe { (self.inner.rt.api.cu_mem_host_unregister)(buf.as_ptr() as *mut c_void) };
+            if rc != CUDA_SUCCESS {
+                caldera_hal::log_warn(
+                    "cuda",
+                    &format!(
+                        "cuMemHostUnregister failed ({rc}) discarding redundant chunk {chunk_idx}; leaking pinned mapping instead of munmap"
+                    ),
+                );
+                std::mem::forget(buf);
+            } else {
+                drop(buf);
             }
-            drop(buf);
-            chunk
-                .state
-                .store(ChunkState::Mapped as u8, Ordering::Release);
-            return Ok(existing.ptr as CuDevicePtr);
+            return Ok(false);
         }
         let (ptr, len, hugepage_advised) = buf.into_raw();
         *guard = Some(MappedHostChunk {
@@ -2803,7 +2876,7 @@ impl HostVmmExpertStore {
         chunk
             .state
             .store(ChunkState::Mapped as u8, Ordering::Release);
-        Ok(ptr as CuDevicePtr)
+        Ok(true)
     }
 
     pub fn regrow_chunk(&self, chunk_idx: usize) -> Result<CuDevicePtr, CudaError> {
@@ -2815,8 +2888,24 @@ impl HostVmmExpertStore {
         target_add_bytes: usize,
         mut fill: impl FnMut(usize, &mut [u8]) -> Result<(), CudaError>,
     ) -> Result<usize, CudaError> {
+        let mut candidates: Vec<(u64, u64, usize)> = Vec::new();
+        for (chunk_idx, chunk) in self.inner.chunks.iter().enumerate() {
+            if chunk.state.load(Ordering::Acquire) == ChunkState::Unmapped as u8 {
+                candidates.push((
+                    chunk.access_count.load(Ordering::Relaxed),
+                    chunk.last_access_epoch.load(Ordering::Relaxed),
+                    chunk_idx,
+                ));
+            }
+        }
+        candidates.sort_unstable_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+
         let mut added = 0usize;
-        for chunk_idx in 0..self.inner.chunks.len() {
+        for (_, _, chunk_idx) in candidates {
             if added >= target_add_bytes {
                 break;
             }
@@ -2827,8 +2916,9 @@ impl HostVmmExpertStore {
                     buf.prefault_write_parallel(4);
                 }
                 fill(chunk_idx, buf.as_mut_slice())?;
-                self.register_and_install_chunk(chunk_idx, buf)?;
-                added += self.inner.chunk_bytes;
+                if self.register_and_install_chunk(chunk_idx, buf)? {
+                    added += self.inner.chunk_bytes;
+                }
             }
         }
         Ok(added)
@@ -2838,21 +2928,42 @@ impl HostVmmExpertStore {
         if target_release_bytes == 0 {
             return Ok(0);
         }
+        let mut candidates: Vec<(u64, u64, usize)> = Vec::new();
+        for (chunk_idx, chunk) in self.inner.chunks.iter().enumerate() {
+            if chunk.state.load(Ordering::Acquire) == ChunkState::Mapped as u8
+                && chunk.pin_count.load(Ordering::Acquire) == 0
+            {
+                candidates.push((
+                    chunk.access_count.load(Ordering::Relaxed),
+                    chunk.last_access_epoch.load(Ordering::Relaxed),
+                    chunk_idx,
+                ));
+            }
+        }
+        candidates.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| b.2.cmp(&a.2))
+        });
+
         let mut taken: Vec<(usize, MappedHostChunk)> = Vec::new();
         let mut planned_bytes = 0usize;
-        for chunk_idx in (0..self.inner.chunks.len()).rev() {
+        for (_, _, chunk_idx) in candidates {
             if planned_bytes >= target_release_bytes {
                 break;
             }
             let chunk = &self.inner.chunks[chunk_idx];
             let mut guard = chunk.mapping.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.is_none() || chunk.pin_count.load(Ordering::Acquire) > 0 {
+            if chunk.state.load(Ordering::Acquire) != ChunkState::Mapped as u8
+                || guard.is_none()
+                || chunk.pin_count.load(Ordering::Acquire) > 0
+            {
                 continue;
             }
             let m = guard.take().unwrap();
             chunk
                 .state
-                .store(ChunkState::Unmapped as u8, Ordering::Release);
+                .store(ChunkState::Evicting as u8, Ordering::Release);
             planned_bytes += self.inner.chunk_bytes;
             taken.push((chunk_idx, m));
         }
@@ -2864,6 +2975,10 @@ impl HostVmmExpertStore {
         let restore_chunk = |idx: usize, m: MappedHostChunk| {
             let c = &self.inner.chunks[idx];
             let mut g = c.mapping.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                g.is_none(),
+                "HostVmmExpertStore chunk {idx} overwritten while Evicting"
+            );
             *g = Some(m);
             c.state.store(ChunkState::Mapped as u8, Ordering::Release);
         };
@@ -2872,7 +2987,7 @@ impl HostVmmExpertStore {
             .inner
             .rt
             .bind_current_thread()
-            .and_then(|()| unsafe { cu_ok((self.inner.rt.api.cu_ctx_synchronize)()) });
+            .and_then(|()| self.inner.rt.blocking_sync_copy());
         if let Err(err) = sync_res {
             for (idx, m) in taken {
                 restore_chunk(idx, m);
@@ -2899,6 +3014,11 @@ impl HostVmmExpertStore {
             }
             unsafe {
                 libc::munmap(m.ptr as *mut c_void, m.len);
+            }
+            {
+                let c = &self.inner.chunks[chunk_idx];
+                let _g = c.mapping.lock().unwrap_or_else(|e| e.into_inner());
+                c.state.store(ChunkState::Unmapped as u8, Ordering::Release);
             }
             released += self.inner.chunk_bytes;
         }
@@ -3639,5 +3759,136 @@ mod tests {
             .unwrap();
         assert!(hit_again.cache_hit);
         let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn host_vmm_lfu_evicts_coldest_first_and_regrows_hottest_first() {
+        let Ok(rt) = CudaRuntime::new(0) else {
+            return;
+        };
+        let chunk_bytes = 65536usize;
+        let store = HostVmmExpertStore::with_chunk_bytes(&rt, 4, 1, 4096, chunk_bytes).unwrap();
+        assert_eq!(store.total_chunks(), 4);
+        for c in 0..4 {
+            store.ensure_chunk_mapped(c).unwrap();
+        }
+        assert_eq!(store.mapped_chunks(), 4);
+
+        for _ in 0..5 {
+            let _lease = store.pin_chunk_lease(3).unwrap();
+        }
+        for _ in 0..3 {
+            let _lease = store.pin_chunk_lease(1).unwrap();
+        }
+        {
+            let _lease = store.pin_chunk_lease(0).unwrap();
+        }
+
+        assert_eq!(store.chunk_access_stats(2).unwrap().0, 0);
+        assert_eq!(store.chunk_access_stats(0).unwrap().0, 1);
+        assert_eq!(store.chunk_access_stats(1).unwrap().0, 3);
+        assert_eq!(store.chunk_access_stats(3).unwrap().0, 5);
+
+        let freed = store.shrink_unpinned(2 * chunk_bytes).unwrap();
+        assert_eq!(freed, 2 * chunk_bytes);
+        assert_eq!(store.chunk_state(2), ChunkState::Unmapped);
+        assert_eq!(store.chunk_state(0), ChunkState::Unmapped);
+        assert_eq!(store.chunk_state(1), ChunkState::Mapped);
+        assert_eq!(store.chunk_state(3), ChunkState::Mapped);
+
+        for _ in 0..4 {
+            assert!(store.pin_chunk(2).is_none());
+        }
+        assert_eq!(store.chunk_access_stats(2).unwrap().0, 4);
+        assert_eq!(store.chunk_access_stats(0).unwrap().0, 1);
+
+        let mut regrown_ids = Vec::new();
+        let added = store
+            .regrow_chunks(chunk_bytes, |cidx, slice| {
+                regrown_ids.push(cidx);
+                slice.fill(0xab);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(added, chunk_bytes);
+        assert_eq!(regrown_ids, vec![2]);
+        assert_eq!(store.chunk_state(2), ChunkState::Mapped);
+        assert_eq!(store.chunk_state(0), ChunkState::Unmapped);
+
+        let mut regrown_ids2 = Vec::new();
+        let added2 = store
+            .regrow_chunks(chunk_bytes, |cidx, slice| {
+                regrown_ids2.push(cidx);
+                slice.fill(0xcd);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(added2, chunk_bytes);
+        assert_eq!(regrown_ids2, vec![0]);
+        assert_eq!(store.mapped_chunks(), 4);
+    }
+
+    #[test]
+    fn host_vmm_evicting_state_and_regrow_accounting() {
+        let Ok(rt) = CudaRuntime::new(0) else {
+            return;
+        };
+        let chunk_bytes = 65536usize;
+        let store = HostVmmExpertStore::with_chunk_bytes(&rt, 3, 1, 4096, chunk_bytes).unwrap();
+
+        let buf0 = HostMmapBuffer::alloc(chunk_bytes, chunk_bytes).unwrap();
+        assert!(store.register_and_install_chunk(0, buf0).unwrap());
+        let dup_buf0 = HostMmapBuffer::alloc(chunk_bytes, chunk_bytes).unwrap();
+        assert!(!store.register_and_install_chunk(0, dup_buf0).unwrap());
+        assert_eq!(store.chunk_state(0), ChunkState::Mapped);
+
+        {
+            let c1 = &store.inner.chunks[1];
+            let _g = c1.mapping.lock().unwrap();
+            c1.state
+                .store(ChunkState::Evicting as u8, Ordering::Release);
+        }
+        assert_eq!(store.chunk_state(1), ChunkState::Evicting);
+        assert!(store.pin_chunk(1).is_none());
+        assert!(matches!(
+            store.ensure_chunk_mapped(1),
+            Err(CudaError::OutOfArena)
+        ));
+        let evict_buf = HostMmapBuffer::alloc(chunk_bytes, chunk_bytes).unwrap();
+        assert!(!store.register_and_install_chunk(1, evict_buf).unwrap());
+        assert_eq!(store.chunk_state(1), ChunkState::Evicting);
+
+        let added = store
+            .regrow_chunks(2 * chunk_bytes, |cidx, slice| {
+                assert_ne!(cidx, 1);
+                slice.fill(0x55);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(added, chunk_bytes);
+        assert_eq!(store.chunk_state(1), ChunkState::Evicting);
+        assert_eq!(store.chunk_state(2), ChunkState::Mapped);
+
+        {
+            let c1 = &store.inner.chunks[1];
+            let _g = c1.mapping.lock().unwrap();
+            c1.state
+                .store(ChunkState::Unmapped as u8, Ordering::Release);
+        }
+        let added_race = store
+            .regrow_chunks(chunk_bytes, |cidx, slice| {
+                slice.fill(0x77);
+                store.ensure_chunk_mapped(cidx)?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(added_race, 0);
+        assert_eq!(store.chunk_state(1), ChunkState::Mapped);
+        assert_eq!(store.mapped_chunks(), 3);
+        assert_eq!(
+            store.shrink_unpinned(3 * chunk_bytes).unwrap(),
+            3 * chunk_bytes
+        );
+        assert_eq!(store.mapped_chunks(), 0);
     }
 }

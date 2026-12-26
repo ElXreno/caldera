@@ -17,10 +17,11 @@ pub use service::{
     AbortReason, CompletedToolCall, ControlAck, ControlTelemetryResponse, DebugTapConfig,
     DebugTapStatus, EmbeddingItem, EmbeddingsRequest, EmbeddingsResponse, GenerationEvent,
     GenerationMetrics, GenerationRequest, GenerationStop, GenerationStream, GenerationSummary,
-    GpuSchedulerTelemetry, HardwareMemoryState, HostMemoryBrokerTelemetry, IdleReleaseAck,
-    IdleReleaseRequest, InferenceService, ModelDescriptor, ModelResidency, ModelRuntimeState,
-    ModelSlotTelemetry, RerankRequest, RerankResponse, RerankResultItem, ServiceUiSnapshot,
-    SlotState, SwapAbl4Request, SwapLoraRequest, TokenUsage, ToolChoice, VramBrokerTelemetry,
+    GpuSchedulerTelemetry, HardwareMemoryState, HostMemoryBrokerTelemetry,
+    HostMemoryEventTelemetry, IdleReleaseAck, IdleReleaseRequest, InferenceService,
+    ModelDescriptor, ModelResidency, ModelRuntimeState, ModelSlotTelemetry, RerankRequest,
+    RerankResponse, RerankResultItem, ServiceUiSnapshot, SlotState, SwapAbl4Request,
+    SwapLoraRequest, TokenUsage, ToolChoice, VramBrokerTelemetry,
 };
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
@@ -161,12 +162,20 @@ pub enum AnthropicStopReason {
     ToolUse,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TelemetryMetadata {
     pub active_model: String,
     pub vram_used_mib: u64,
     pub vram_free_mib: u64,
     pub ram_pool_mib: u64,
+    #[serde(default)]
+    pub host_vmm_mapped_mib: u64,
+    #[serde(default)]
+    pub host_vmm_total_mib: u64,
+    #[serde(default)]
+    pub disk_fallback_reads: u64,
+    #[serde(default)]
+    pub disk_fallback_ms: f64,
     pub expert_hit_pct: f32,
     pub active_requests: usize,
     pub loop_breaker_events: u64,
@@ -227,6 +236,7 @@ mod tests {
                 expert_hit_pct: 78.5,
                 active_requests: 1,
                 loop_breaker_events: 0,
+                ..TelemetryMetadata::default()
             }
         }
 
@@ -353,6 +363,10 @@ mod tests {
                 "vram_used_mib",
                 "vram_free_mib",
                 "ram_pool_mib",
+                "host_vmm_mapped_mib",
+                "host_vmm_total_mib",
+                "disk_fallback_reads",
+                "disk_fallback_ms",
                 "expert_hit_pct",
                 "active_requests",
                 "loop_breaker_events",
@@ -1042,12 +1056,7 @@ mod tests {
                         .alias
                         .clone()
                         .unwrap_or_else(|| "mistral-5-nano".to_string()),
-                    vram_used_mib: 0,
-                    vram_free_mib: 0,
-                    ram_pool_mib: 0,
-                    expert_hit_pct: 0.0,
-                    active_requests: 0,
-                    loop_breaker_events: 0,
+                    ..TelemetryMetadata::default()
                 }
             }
 
@@ -1294,9 +1303,7 @@ mod tests {
                 vram_used_mib: 0,
                 vram_free_mib: 22_000,
                 ram_pool_mib: 2_400,
-                expert_hit_pct: 0.0,
-                active_requests: 0,
-                loop_breaker_events: 0,
+                ..TelemetryMetadata::default()
             }
         }
 

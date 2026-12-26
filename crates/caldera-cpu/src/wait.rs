@@ -107,7 +107,7 @@ pub fn tsc_ticks_per_us() -> u64 {
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
-            1
+            0
         }
     })
 }
@@ -182,6 +182,7 @@ impl Drop for SleepCounterGuard<'_> {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 fn try_umwait_c02(
     atom: &AtomicU32,
@@ -189,43 +190,39 @@ fn try_umwait_c02(
     max_umwait_us: u64,
     umwait_max_tsc: Option<u32>,
 ) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let clamped_us = max_umwait_us.min(MAX_UMWAIT_US);
-        if clamped_us > 0 && has_waitpkg() {
-            let budget_tsc = clamped_us.saturating_mul(tsc_ticks_per_us());
-            let step_cap = umwait_max_tsc
-                .map(|v| v as u64)
-                .filter(|&v| v > 0)
-                .unwrap_or(budget_tsc)
-                .min(budget_tsc);
-            let end_tsc = rdtsc().wrapping_add(budget_tsc);
-            loop {
-                let now = rdtsc();
-                let remaining = end_tsc.wrapping_sub(now) as i64;
-                if remaining <= 0 {
-                    break;
-                }
-                unsafe {
-                    umonitor_ptr(atom as *const AtomicU32 as *const u8);
-                }
-                if atom.load(Ordering::Acquire) != expected {
-                    return true;
-                }
-                let step = (remaining as u64).min(step_cap);
-                let deadline = now.wrapping_add(step);
-                let _ = unsafe { umwait_c02_deadline(deadline) };
-                if atom.load(Ordering::Acquire) != expected {
-                    return true;
-                }
+    let clamped_us = max_umwait_us.min(MAX_UMWAIT_US);
+    if clamped_us > 0 && has_waitpkg() {
+        let budget_tsc = clamped_us.saturating_mul(tsc_ticks_per_us());
+        let step_cap = umwait_max_tsc
+            .map(|v| v as u64)
+            .filter(|&v| v > 0)
+            .unwrap_or(budget_tsc)
+            .min(budget_tsc);
+        let end_tsc = rdtsc().wrapping_add(budget_tsc);
+        loop {
+            let now = rdtsc();
+            let remaining = end_tsc.wrapping_sub(now) as i64;
+            if remaining <= 0 {
+                break;
+            }
+            unsafe {
+                umonitor_ptr(atom as *const AtomicU32 as *const u8);
+            }
+            if atom.load(Ordering::Acquire) != expected {
+                return true;
+            }
+            let step = (remaining as u64).min(step_cap);
+            let deadline = now.wrapping_add(step);
+            let _ = unsafe { umwait_c02_deadline(deadline) };
+            if atom.load(Ordering::Acquire) != expected {
+                return true;
             }
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = (atom, expected, max_umwait_us, umwait_max_tsc);
     false
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 fn try_mwaitx(
     atom: &AtomicU32,
@@ -233,48 +230,44 @@ fn try_mwaitx(
     max_umwait_us: u64,
     umwait_max_tsc: Option<u32>,
 ) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let clamped_us = max_umwait_us.min(MAX_UMWAIT_US);
-        if clamped_us > 0 && !has_waitpkg() && has_mwaitx() {
-            let budget_tsc = clamped_us.saturating_mul(tsc_ticks_per_us());
-            let step_cap = umwait_max_tsc
-                .map(|v| v as u64)
-                .filter(|&v| v > 0)
-                .unwrap_or(budget_tsc)
-                .min(budget_tsc)
-                .min(u32::MAX as u64);
-            let end_tsc = rdtsc().wrapping_add(budget_tsc);
-            loop {
-                let now = rdtsc();
-                let remaining = end_tsc.wrapping_sub(now) as i64;
-                if remaining <= 0 {
-                    break;
-                }
-                unsafe {
-                    monitorx_ptr(atom as *const AtomicU32 as *const u8);
-                }
-                if atom.load(Ordering::Acquire) != expected {
-                    return true;
-                }
-                let step = (remaining as u64).min(step_cap).min(u32::MAX as u64) as u32;
-                if step == 0 {
-                    break;
-                }
-                unsafe {
-                    mwaitx_timed(step);
-                }
-                if atom.load(Ordering::Acquire) != expected {
-                    return true;
-                }
+    let clamped_us = max_umwait_us.min(MAX_UMWAIT_US);
+    if clamped_us > 0 && !has_waitpkg() && has_mwaitx() {
+        let budget_tsc = clamped_us.saturating_mul(tsc_ticks_per_us());
+        let step_cap = umwait_max_tsc
+            .map(|v| v as u64)
+            .filter(|&v| v > 0)
+            .unwrap_or(budget_tsc)
+            .min(budget_tsc)
+            .min(u32::MAX as u64);
+        let end_tsc = rdtsc().wrapping_add(budget_tsc);
+        loop {
+            let now = rdtsc();
+            let remaining = end_tsc.wrapping_sub(now) as i64;
+            if remaining <= 0 {
+                break;
+            }
+            unsafe {
+                monitorx_ptr(atom as *const AtomicU32 as *const u8);
+            }
+            if atom.load(Ordering::Acquire) != expected {
+                return true;
+            }
+            let step = (remaining as u64).min(step_cap).min(u32::MAX as u64) as u32;
+            if step == 0 {
+                break;
+            }
+            unsafe {
+                mwaitx_timed(step);
+            }
+            if atom.load(Ordering::Acquire) != expected {
+                return true;
             }
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = (atom, expected, max_umwait_us, umwait_max_tsc);
     false
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 fn try_user_wait(
     atom: &AtomicU32,
@@ -302,9 +295,12 @@ pub fn wait_until_ne_umwait_futex(
         return WaitOutcome::Immediate;
     }
 
+    #[cfg(target_arch = "x86_64")]
     if let Some(outcome) = try_user_wait(atom, expected, max_umwait_us, umwait_max_tsc) {
         return outcome;
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (max_umwait_us, umwait_max_tsc);
 
     if let Some(counter) = sleeping_counter {
         counter.fetch_add(1, Ordering::SeqCst);
@@ -314,6 +310,7 @@ pub fn wait_until_ne_umwait_futex(
             if atom.load(Ordering::Acquire) != expected {
                 return WaitOutcome::Futex;
             }
+            #[cfg(target_arch = "x86_64")]
             if let Some(outcome) = try_user_wait(atom, expected, max_umwait_us, umwait_max_tsc) {
                 return outcome;
             }
@@ -324,6 +321,7 @@ pub fn wait_until_ne_umwait_futex(
             if atom.load(Ordering::Acquire) != expected {
                 return WaitOutcome::Futex;
             }
+            #[cfg(target_arch = "x86_64")]
             if let Some(outcome) = try_user_wait(atom, expected, max_umwait_us, umwait_max_tsc) {
                 return outcome;
             }
@@ -348,9 +346,12 @@ pub fn wait_until_ne_umwait_futex_active(
         return WaitOutcome::Immediate;
     }
 
+    #[cfg(target_arch = "x86_64")]
     if let Some(outcome) = try_user_wait(atom, expected, max_umwait_us, umwait_max_tsc) {
         return outcome;
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (max_umwait_us, umwait_max_tsc);
 
     let base_timeout_ns = active_futex_timeout_ns.max(10_000);
     let mut cur_timeout_ns = base_timeout_ns;
@@ -378,6 +379,7 @@ pub fn wait_until_ne_umwait_futex_active(
             if atom.load(Ordering::Acquire) != expected || stop.load(Ordering::Acquire) != 0 {
                 return WaitOutcome::Futex;
             }
+            #[cfg(target_arch = "x86_64")]
             if cur_timeout_ns <= 160_000
                 && let Some(outcome) = try_user_wait(atom, expected, max_umwait_us, umwait_max_tsc)
             {
@@ -405,6 +407,7 @@ pub fn wait_until_ne_umwait_futex_active(
             if atom.load(Ordering::Acquire) != expected || stop.load(Ordering::Acquire) != 0 {
                 return WaitOutcome::Futex;
             }
+            #[cfg(target_arch = "x86_64")]
             if cur_timeout_ns <= 160_000
                 && let Some(outcome) = try_user_wait(atom, expected, max_umwait_us, umwait_max_tsc)
             {

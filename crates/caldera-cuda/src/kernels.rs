@@ -189,6 +189,7 @@ pub struct PagedAttentionParams {
     pub k_scale: f32,
     pub v_scale: f32,
     pub causal: bool,
+    pub sliding_window: u32,
     pub qo_dtype: DType,
     pub kv_dtype: DType,
     pub enable_pdl: bool,
@@ -3367,6 +3368,22 @@ impl KernelLibrary {
         let funcs: &[(&'static str, Option<CuFunction>)] = &[
             ("wide_residual_step", Some(self.wide_residual_step_fn)),
             (
+                "paged_gqa_attention_f32_bf16",
+                Some(self.paged_gqa_attention_f32_bf16),
+            ),
+            (
+                "paged_gqa_attention_bf16_bf16",
+                Some(self.paged_gqa_attention_bf16_bf16),
+            ),
+            (
+                "paged_gqa_attention_f32_fp8",
+                Some(self.paged_gqa_attention_f32_fp8),
+            ),
+            (
+                "paged_gqa_attention_bf16_fp8",
+                Some(self.paged_gqa_attention_bf16_fp8),
+            ),
+            (
                 "wide_residual_step_abl4",
                 Some(self.wide_residual_step_abl4_fn),
             ),
@@ -4002,7 +4019,7 @@ impl KernelLibrary {
         let cfg = PdlLaunchConfig::new([p.num_q_heads, p.q_len, 1], [128, 1, 1], 0, p.enable_pdl);
         match (p.qo_dtype, p.kv_dtype) {
             (DType::F32, DType::Bf16) => {
-                let mut args: [*mut c_void; 15] = [
+                let mut args: [*mut c_void; 16] = [
                     &mut p.q as *mut CuDevicePtr as *mut c_void,
                     &mut p.k_cache as *mut CuDevicePtr as *mut c_void,
                     &mut p.v_cache as *mut CuDevicePtr as *mut c_void,
@@ -4017,6 +4034,7 @@ impl KernelLibrary {
                     &mut p.page_size as *mut u32 as *mut c_void,
                     &mut p.scale as *mut f32 as *mut c_void,
                     &mut causal as *mut u32 as *mut c_void,
+                    &mut p.sliding_window as *mut u32 as *mut c_void,
                     &mut pdl as *mut u32 as *mut c_void,
                 ];
                 unsafe {
@@ -4029,7 +4047,7 @@ impl KernelLibrary {
                 }
             }
             (DType::Bf16, DType::Bf16) => {
-                let mut args: [*mut c_void; 15] = [
+                let mut args: [*mut c_void; 16] = [
                     &mut p.q as *mut CuDevicePtr as *mut c_void,
                     &mut p.k_cache as *mut CuDevicePtr as *mut c_void,
                     &mut p.v_cache as *mut CuDevicePtr as *mut c_void,
@@ -4044,6 +4062,7 @@ impl KernelLibrary {
                     &mut p.page_size as *mut u32 as *mut c_void,
                     &mut p.scale as *mut f32 as *mut c_void,
                     &mut causal as *mut u32 as *mut c_void,
+                    &mut p.sliding_window as *mut u32 as *mut c_void,
                     &mut pdl as *mut u32 as *mut c_void,
                 ];
                 unsafe {
@@ -4056,7 +4075,7 @@ impl KernelLibrary {
                 }
             }
             (DType::F32, DType::Fp8E4m3) => {
-                let mut args: [*mut c_void; 17] = [
+                let mut args: [*mut c_void; 18] = [
                     &mut p.q as *mut CuDevicePtr as *mut c_void,
                     &mut p.k_cache as *mut CuDevicePtr as *mut c_void,
                     &mut p.v_cache as *mut CuDevicePtr as *mut c_void,
@@ -4073,6 +4092,7 @@ impl KernelLibrary {
                     &mut p.k_scale as *mut f32 as *mut c_void,
                     &mut p.v_scale as *mut f32 as *mut c_void,
                     &mut causal as *mut u32 as *mut c_void,
+                    &mut p.sliding_window as *mut u32 as *mut c_void,
                     &mut pdl as *mut u32 as *mut c_void,
                 ];
                 unsafe {
@@ -4085,7 +4105,7 @@ impl KernelLibrary {
                 }
             }
             (DType::Bf16, DType::Fp8E4m3) => {
-                let mut args: [*mut c_void; 17] = [
+                let mut args: [*mut c_void; 18] = [
                     &mut p.q as *mut CuDevicePtr as *mut c_void,
                     &mut p.k_cache as *mut CuDevicePtr as *mut c_void,
                     &mut p.v_cache as *mut CuDevicePtr as *mut c_void,
@@ -4102,6 +4122,7 @@ impl KernelLibrary {
                     &mut p.k_scale as *mut f32 as *mut c_void,
                     &mut p.v_scale as *mut f32 as *mut c_void,
                     &mut causal as *mut u32 as *mut c_void,
+                    &mut p.sliding_window as *mut u32 as *mut c_void,
                     &mut pdl as *mut u32 as *mut c_void,
                 ];
                 unsafe {

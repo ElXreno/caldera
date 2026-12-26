@@ -327,14 +327,17 @@ __device__ __forceinline__ void flash_attn_impl(
     u32 head_dim,
     u32 qkv_stride,
     float scale,
-    u32 causal
+    u32 causal,
+    u32 prefix_len
 ) {
     u32 seq_idx = blockIdx.z;
     u32 q_head = blockIdx.y;
-    if (seq_idx >= num_seqs || q_head >= num_q_heads) return;
+    u32 total_z = num_seqs + ((prefix_len > 0u) ? 1u : 0u);
+    if (seq_idx >= total_z || q_head >= num_q_heads) return;
 
-    u32 s_start = seq_offsets[seq_idx];
-    u32 s_end = seq_offsets[seq_idx + 1u];
+    bool is_prefix = (seq_idx == num_seqs);
+    u32 s_start = is_prefix ? 0u : seq_offsets[seq_idx];
+    u32 s_end = is_prefix ? prefix_len : seq_offsets[seq_idx + 1u];
     u32 s_len = s_end - s_start;
     u32 q_tile_base = blockIdx.x * 4u;
     if (q_tile_base >= s_len) return;
@@ -374,50 +377,57 @@ __device__ __forceinline__ void flash_attn_impl(
     __shared__ float sV[16u * 128u];
     if (head_dim == 0u || head_dim > 128u) return;
 
-    u32 kv_limit = causal ? ((q_tile_base + 4u < s_len) ? (q_tile_base + 4u) : s_len) : s_len;
-    for (u32 kv_base = 0u; kv_base < kv_limit; kv_base += 16u) {
-        u32 tile_len = (kv_limit - kv_base < 16u) ? (kv_limit - kv_base) : 16u;
-        u32 total_elems = tile_len * head_dim;
-        for (u32 idx = tid; idx < total_elems; idx += 128u) {
-            u32 j = idx / head_dim;
-            u32 d = idx - j * head_dim;
-            u64 row_off = (u64)(s_start + kv_base + j) * qkv_stride;
-            sK[j * 128u + d] = load_half<IS_BF16>(qkv[row_off + k_col_off + d]);
-            sV[j * 128u + d] = load_half<IS_BF16>(qkv[row_off + v_col_off + d]);
-        }
-        __syncthreads();
+    u32 first_stage = (!is_prefix && prefix_len > 0u) ? 0u : 1u;
+    for (u32 stage = first_stage; stage < 2u; ++stage) {
+        u32 seg_start = (stage == 0u) ? 0u : s_start;
+        u32 seg_limit = (stage == 0u)
+            ? prefix_len
+            : (causal ? ((q_tile_base + 4u < s_len) ? (q_tile_base + 4u) : s_len) : s_len);
+        bool seg_causal = (stage == 1u) && (causal != 0u);
+        for (u32 kv_base = 0u; kv_base < seg_limit; kv_base += 16u) {
+            u32 tile_len = (seg_limit - kv_base < 16u) ? (seg_limit - kv_base) : 16u;
+            u32 total_elems = tile_len * head_dim;
+            for (u32 idx = tid; idx < total_elems; idx += 128u) {
+                u32 j = idx / head_dim;
+                u32 d = idx - j * head_dim;
+                u64 row_off = (u64)(seg_start + kv_base + j) * qkv_stride;
+                sK[j * 128u + d] = load_half<IS_BF16>(qkv[row_off + k_col_off + d]);
+                sV[j * 128u + d] = load_half<IS_BF16>(qkv[row_off + v_col_off + d]);
+            }
+            __syncthreads();
 
-        if (q_valid) {
-            u32 j_end = tile_len;
-            if (causal) {
-                if (q_pos < kv_base) {
-                    j_end = 0u;
-                } else {
-                    u32 max_j = q_pos - kv_base + 1u;
-                    if (max_j < j_end) j_end = max_j;
+            if (q_valid) {
+                u32 j_end = tile_len;
+                if (seg_causal) {
+                    if (q_pos < kv_base) {
+                        j_end = 0u;
+                    } else {
+                        u32 max_j = q_pos - kv_base + 1u;
+                        if (max_j < j_end) j_end = max_j;
+                    }
+                }
+                for (u32 j = 0u; j < j_end; ++j) {
+                    const float* k_row = sK + j * 128u;
+                    const float* v_row = sV + j * 128u;
+                    float dot = 0.0f;
+                    if (d0 < head_dim) dot = fmaf(q0, k_row[d0], dot);
+                    if (d1 < head_dim) dot = fmaf(q1, k_row[d1], dot);
+                    if (d2 < head_dim) dot = fmaf(q2, k_row[d2], dot);
+                    if (d3 < head_dim) dot = fmaf(q3, k_row[d3], dot);
+                    dot = warp_reduce_sum(dot) * scale;
+                    float m_new = fmaxf(m_i, dot);
+                    float alpha = (l_i > 0.0f) ? expf(m_i - m_new) : 0.0f;
+                    float p = expf(dot - m_new);
+                    l_i = l_i * alpha + p;
+                    if (d0 < head_dim) o0 = fmaf(p, v_row[d0], o0 * alpha);
+                    if (d1 < head_dim) o1 = fmaf(p, v_row[d1], o1 * alpha);
+                    if (d2 < head_dim) o2 = fmaf(p, v_row[d2], o2 * alpha);
+                    if (d3 < head_dim) o3 = fmaf(p, v_row[d3], o3 * alpha);
+                    m_i = m_new;
                 }
             }
-            for (u32 j = 0u; j < j_end; ++j) {
-                const float* k_row = sK + j * 128u;
-                const float* v_row = sV + j * 128u;
-                float dot = 0.0f;
-                if (d0 < head_dim) dot = fmaf(q0, k_row[d0], dot);
-                if (d1 < head_dim) dot = fmaf(q1, k_row[d1], dot);
-                if (d2 < head_dim) dot = fmaf(q2, k_row[d2], dot);
-                if (d3 < head_dim) dot = fmaf(q3, k_row[d3], dot);
-                dot = warp_reduce_sum(dot) * scale;
-                float m_new = fmaxf(m_i, dot);
-                float alpha = (l_i > 0.0f) ? expf(m_i - m_new) : 0.0f;
-                float p = expf(dot - m_new);
-                l_i = l_i * alpha + p;
-                if (d0 < head_dim) o0 = fmaf(p, v_row[d0], o0 * alpha);
-                if (d1 < head_dim) o1 = fmaf(p, v_row[d1], o1 * alpha);
-                if (d2 < head_dim) o2 = fmaf(p, v_row[d2], o2 * alpha);
-                if (d3 < head_dim) o3 = fmaf(p, v_row[d3], o3 * alpha);
-                m_i = m_new;
-            }
+            __syncthreads();
         }
-        __syncthreads();
     }
 
     if (q_valid) {
@@ -433,20 +443,20 @@ __device__ __forceinline__ void flash_attn_impl(
 extern "C" __global__ __launch_bounds__(128, 2) void aux_qwen3_flash_attn_f16(
     const u16* qkv, u16* out, const u32* seq_offsets,
     u32 num_seqs, u32 num_q_heads, u32 num_kv_heads, u32 head_dim, u32 qkv_stride,
-    float scale, u32 causal
+    float scale, u32 causal, u32 prefix_len
 ) {
     flash_attn_impl<false>(
-        qkv, out, seq_offsets, num_seqs, num_q_heads, num_kv_heads, head_dim, qkv_stride, scale, causal
+        qkv, out, seq_offsets, num_seqs, num_q_heads, num_kv_heads, head_dim, qkv_stride, scale, causal, prefix_len
     );
 }
 
 extern "C" __global__ __launch_bounds__(128, 2) void aux_qwen3_flash_attn_bf16(
     const u16* qkv, u16* out, const u32* seq_offsets,
     u32 num_seqs, u32 num_q_heads, u32 num_kv_heads, u32 head_dim, u32 qkv_stride,
-    float scale, u32 causal
+    float scale, u32 causal, u32 prefix_len
 ) {
     flash_attn_impl<true>(
-        qkv, out, seq_offsets, num_seqs, num_q_heads, num_kv_heads, head_dim, qkv_stride, scale, causal
+        qkv, out, seq_offsets, num_seqs, num_q_heads, num_kv_heads, head_dim, qkv_stride, scale, causal, prefix_len
     );
 }
 
@@ -791,6 +801,7 @@ impl AuxQwen3Kernels {
         qkv_stride: u32,
         scale: f32,
         causal: bool,
+        prefix_len: u32,
     ) -> Result<(), CudaError> {
         let f = match dtype {
             DType::F16 => &self.flash_attn_f16,
@@ -802,9 +813,10 @@ impl AuxQwen3Kernels {
             }
         };
         let grid_x = max_seq_len.div_ceil(4).max(1);
+        let grid_z = num_seqs + u32::from(prefix_len > 0);
         f.launch(
             stream,
-            (grid_x, num_q_heads, num_seqs),
+            (grid_x, num_q_heads, grid_z),
             (128, 1, 1),
             0,
             &[
@@ -818,6 +830,7 @@ impl AuxQwen3Kernels {
                 KernelArg::U32(qkv_stride),
                 KernelArg::F32(scale),
                 KernelArg::U32(u32::from(causal)),
+                KernelArg::U32(prefix_len),
             ],
         )
     }
@@ -1296,6 +1309,75 @@ impl GgufBpeTokenizer {
             out.extend_from_slice(init_ids);
             return;
         }
+        if n <= 32 {
+            let mut tok = [0u32; 32];
+            let mut prev = [u8::MAX; 32];
+            let mut next = [u8::MAX; 32];
+            let mut pair_rank = [u32::MAX; 32];
+            let mut pair_merged = [0u32; 32];
+            tok[..n].copy_from_slice(init_ids);
+            for i in 0..n {
+                if i > 0 {
+                    prev[i] = (i - 1) as u8;
+                }
+                if i + 1 < n {
+                    next[i] = (i + 1) as u8;
+                    if let Some(&(rank, mid)) = self.merges.get(&(tok[i], tok[i + 1])) {
+                        pair_rank[i] = rank;
+                        pair_merged[i] = mid;
+                    }
+                }
+            }
+            loop {
+                let mut best_rank = u32::MAX;
+                let mut best_left = usize::MAX;
+                let mut cur = 0u8;
+                while cur != u8::MAX {
+                    let idx = cur as usize;
+                    let r = pair_rank[idx];
+                    if r < best_rank {
+                        best_rank = r;
+                        best_left = idx;
+                    }
+                    cur = next[idx];
+                }
+                if best_left == usize::MAX {
+                    break;
+                }
+                let right = next[best_left] as usize;
+                tok[best_left] = pair_merged[best_left];
+                let nr = next[right];
+                next[best_left] = nr;
+                if nr != u8::MAX {
+                    prev[nr as usize] = best_left as u8;
+                    if let Some(&(r, mid)) = self.merges.get(&(tok[best_left], tok[nr as usize])) {
+                        pair_rank[best_left] = r;
+                        pair_merged[best_left] = mid;
+                    } else {
+                        pair_rank[best_left] = u32::MAX;
+                    }
+                } else {
+                    pair_rank[best_left] = u32::MAX;
+                }
+                let pl = prev[best_left];
+                if pl != u8::MAX {
+                    let p = pl as usize;
+                    if let Some(&(r, mid)) = self.merges.get(&(tok[p], tok[best_left])) {
+                        pair_rank[p] = r;
+                        pair_merged[p] = mid;
+                    } else {
+                        pair_rank[p] = u32::MAX;
+                    }
+                }
+            }
+            let mut cur = 0u8;
+            while cur != u8::MAX {
+                let idx = cur as usize;
+                out.push(tok[idx]);
+                cur = next[idx];
+            }
+            return;
+        }
         let mut tok = init_ids.to_vec();
         let mut prev = vec![u32::MAX; n];
         let mut next = vec![u32::MAX; n];
@@ -1367,6 +1449,20 @@ impl GgufBpeTokenizer {
             return Ok(());
         }
         let bytes = piece.as_bytes();
+        if bytes.len() <= 32 {
+            let mut stack_ids = [0u32; 32];
+            for (i, &b) in bytes.iter().enumerate() {
+                stack_ids[i] = self.byte_to_token[b as usize]
+                    .or(self.unk_token_id)
+                    .ok_or_else(|| {
+                        ModelError::InvalidConfig(format!(
+                            "tokenizer missing byte fallback for byte 0x{b:02x}"
+                        ))
+                    })?;
+            }
+            self.run_bpe_heap(&stack_ids[..bytes.len()], out);
+            return Ok(());
+        }
         let mut init_ids = Vec::with_capacity(bytes.len());
         for &b in bytes {
             let id = self.byte_to_token[b as usize]
@@ -1387,6 +1483,18 @@ impl GgufBpeTokenizer {
             return;
         }
         let bytes = piece.as_bytes();
+        if bytes.len() <= 32 {
+            let mut stack_ids = [0u32; 32];
+            let mut len = 0usize;
+            for &b in bytes {
+                if let Some(id) = self.byte_to_token[b as usize].or(self.unk_token_id) {
+                    stack_ids[len] = id;
+                    len += 1;
+                }
+            }
+            self.run_bpe_heap(&stack_ids[..len], out);
+            return;
+        }
         let mut init_ids = Vec::with_capacity(bytes.len());
         for &b in bytes {
             if let Some(id) = self.byte_to_token[b as usize].or(self.unk_token_id) {
@@ -2394,12 +2502,38 @@ impl AuxQwen3HostWeights {
                 "empty token sequence in aux batch".into(),
             ));
         }
-        let total_tokens: usize = sequences.iter().map(|s| s.len()).sum();
-        if total_tokens == 0 {
+        let raw_total_tokens: usize = sequences.iter().map(|s| s.len()).sum();
+        if raw_total_tokens == 0 {
             return Err(ModelError::InvalidConfig(
                 "aux batch has total_tokens == 0".into(),
             ));
         }
+        let prefix_len = if self.config.causal && num_seqs >= 2 {
+            let min_len = sequences.iter().map(|s| s.len()).min().unwrap_or(0);
+            let max_prefix = min_len.saturating_sub(1);
+            let first = sequences[0];
+            let rest = &sequences[1..];
+            let mut common = 0usize;
+            while common < max_prefix {
+                let tok = first[common];
+                if !rest.iter().all(|s| s[common] == tok) {
+                    break;
+                }
+                common += 1;
+            }
+            (common / 16) * 16
+        } else {
+            0
+        };
+        let total_tokens: usize = if prefix_len > 0 {
+            prefix_len
+                + sequences
+                    .iter()
+                    .map(|s| s.len() - prefix_len)
+                    .sum::<usize>()
+        } else {
+            raw_total_tokens
+        };
         let h = self.config.hidden_size;
         let qd = self.config.q_dim();
         let qkv_d = self.config.qkv_dim();
@@ -2471,16 +2605,31 @@ impl AuxQwen3HostWeights {
         let vocab_size = self.config.vocab_size;
 
         let run_res = (|| -> Result<Vec<f32>, ModelError> {
-            let mut max_seq_len = 0usize;
+            let mut max_seq_len = prefix_len;
             if total_stage_bytes <= exec.staging_host.len() {
                 {
                     let dst_bytes = exec.staging_host.as_bytes_mut();
                     let mut t_idx = 0usize;
-                    let mut cur_off = 0u32;
-                    dst_bytes[seq_off..seq_off + 4].copy_from_slice(&0u32.to_le_bytes());
+                    for (pos, &tok) in sequences[0][..prefix_len].iter().enumerate() {
+                        let dst_row = &mut dst_bytes[t_idx * row_bytes..(t_idx + 1) * row_bytes];
+                        let t = tok as usize;
+                        if t < vocab_size {
+                            let src_off = t * row_bytes;
+                            dst_row.copy_from_slice(&embd_src_bytes[src_off..src_off + row_bytes]);
+                        } else {
+                            dst_row.fill(0);
+                        }
+                        let p_dst = pos_off + t_idx * 4;
+                        dst_bytes[p_dst..p_dst + 4].copy_from_slice(&(pos as u32).to_le_bytes());
+                        t_idx += 1;
+                    }
+                    let mut cur_off = prefix_len as u32;
+                    dst_bytes[seq_off..seq_off + 4].copy_from_slice(&cur_off.to_le_bytes());
                     for (s_idx, seq) in sequences.iter().enumerate() {
-                        max_seq_len = max_seq_len.max(seq.len());
-                        for (pos, &tok) in seq.iter().enumerate() {
+                        let suf = &seq[prefix_len..];
+                        max_seq_len = max_seq_len.max(suf.len());
+                        for (j, &tok) in suf.iter().enumerate() {
+                            let pos = prefix_len + j;
                             let dst_row =
                                 &mut dst_bytes[t_idx * row_bytes..(t_idx + 1) * row_bytes];
                             let t = tok as usize;
@@ -2496,7 +2645,7 @@ impl AuxQwen3HostWeights {
                                 .copy_from_slice(&(pos as u32).to_le_bytes());
                             t_idx += 1;
                         }
-                        cur_off += seq.len() as u32;
+                        cur_off += suf.len() as u32;
                         let s_dst = seq_off + (s_idx + 1) * 4;
                         dst_bytes[s_dst..s_dst + 4].copy_from_slice(&cur_off.to_le_bytes());
                     }
@@ -2526,12 +2675,24 @@ impl AuxQwen3HostWeights {
                 let mut tmp = vec![0u8; embd_in_bytes];
                 let mut seq_offsets = Vec::with_capacity(num_seqs + 1);
                 let mut token_pos = Vec::with_capacity(total_tokens);
-                let mut cur_off = 0u32;
-                seq_offsets.push(0u32);
                 let mut t_idx = 0usize;
+                for (pos, &tok) in sequences[0][..prefix_len].iter().enumerate() {
+                    let t = tok as usize;
+                    if t < vocab_size {
+                        let src_off = t * row_bytes;
+                        tmp[t_idx * row_bytes..(t_idx + 1) * row_bytes]
+                            .copy_from_slice(&embd_src_bytes[src_off..src_off + row_bytes]);
+                    }
+                    token_pos.push(pos as u32);
+                    t_idx += 1;
+                }
+                let mut cur_off = prefix_len as u32;
+                seq_offsets.push(cur_off);
                 for seq in sequences {
-                    max_seq_len = max_seq_len.max(seq.len());
-                    for (pos, &tok) in seq.iter().enumerate() {
+                    let suf = &seq[prefix_len..];
+                    max_seq_len = max_seq_len.max(suf.len());
+                    for (j, &tok) in suf.iter().enumerate() {
+                        let pos = prefix_len + j;
                         let t = tok as usize;
                         if t < vocab_size {
                             let src_off = t * row_bytes;
@@ -2541,7 +2702,7 @@ impl AuxQwen3HostWeights {
                         token_pos.push(pos as u32);
                         t_idx += 1;
                     }
-                    cur_off += seq.len() as u32;
+                    cur_off += suf.len() as u32;
                     seq_offsets.push(cur_off);
                 }
                 self.rt.copy_htod_sync(d_hidden, &tmp)?;
@@ -2704,6 +2865,7 @@ impl AuxQwen3HostWeights {
                     qkv_d as u32,
                     scale,
                     self.config.causal,
+                    prefix_len as u32,
                 )?;
 
                 self.gemm.matmul_nt(
@@ -2819,6 +2981,36 @@ impl AuxQwen3HostWeights {
         run_res
     }
 
+    fn max_tokens_for_slab_budget(
+        &self,
+        total_tokens: usize,
+        num_seqs: usize,
+        out_floats: usize,
+        weights_resident: bool,
+        budget_bytes: usize,
+        max_single: usize,
+    ) -> usize {
+        let hi_max = total_tokens.clamp(1, MAX_AUX_MICROBATCH_TOKENS);
+        if self.slab_bytes_for_batch(hi_max, num_seqs.min(hi_max), out_floats, weights_resident)
+            <= budget_bytes
+        {
+            return hi_max.max(max_single);
+        }
+        let mut lo = 64usize.min(hi_max);
+        let mut hi = hi_max;
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if self.slab_bytes_for_batch(mid, num_seqs.min(mid), out_floats, weights_resident)
+                <= budget_bytes
+            {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo.max(max_single)
+    }
+
     pub(crate) fn run_batched_standalone(
         &self,
         sequences: &[Vec<u32>],
@@ -2858,14 +3050,14 @@ impl AuxQwen3HostWeights {
             free_vram / 2
         };
         let max_single = clamped.iter().map(|s| s.len()).max().unwrap_or(1);
-        let mut token_cap = MAX_AUX_MICROBATCH_TOKENS;
-        while token_cap > 64
-            && self.slab_bytes_for_batch(token_cap, clamped.len().min(token_cap), out_floats, false)
-                > usable_vram
-        {
-            token_cap /= 2;
-        }
-        token_cap = token_cap.max(max_single);
+        let token_cap = self.max_tokens_for_slab_budget(
+            total_tokens,
+            clamped.len(),
+            out_floats,
+            false,
+            usable_vram,
+            max_single,
+        );
 
         let chunks = partition_microbatches(&clamped, token_cap);
         let peak_tokens = chunks
@@ -2949,18 +3141,14 @@ impl AuxQwen3HostWeights {
         }
 
         let plan_chunks = |weights_resident: bool| -> (Vec<Vec<&[u32]>>, usize) {
-            let mut token_cap = MAX_AUX_MICROBATCH_TOKENS;
-            while token_cap > 64
-                && self.slab_bytes_for_batch(
-                    token_cap,
-                    clamped.len().min(token_cap),
-                    out_floats,
-                    weights_resident,
-                ) > slab_bytes
-            {
-                token_cap /= 2;
-            }
-            token_cap = token_cap.max(max_single);
+            let token_cap = self.max_tokens_for_slab_budget(
+                total_tokens,
+                clamped.len(),
+                out_floats,
+                weights_resident,
+                slab_bytes,
+                max_single,
+            );
             let chunks = partition_microbatches(&clamped, token_cap);
             let peak_tokens = chunks
                 .iter()
@@ -3075,15 +3263,15 @@ impl AuxQwen3HostWeights {
 
         let avail_sbs = arena.free_blocks() + max_shrink_sbs.min(arena.expert_hi);
         let max_avail_bytes = avail_sbs * SUPERBLOCK_BYTES;
-        let mut token_cap = MAX_AUX_MICROBATCH_TOKENS;
-        while token_cap > 64
-            && self.slab_bytes_for_batch(token_cap, clamped.len().min(token_cap), out_floats, false)
-                > max_avail_bytes
-        {
-            token_cap /= 2;
-        }
         let max_single = clamped.iter().map(|s| s.len()).max().unwrap_or(1);
-        token_cap = token_cap.max(max_single);
+        let token_cap = self.max_tokens_for_slab_budget(
+            total_tokens,
+            clamped.len(),
+            out_floats,
+            false,
+            max_avail_bytes,
+            max_single,
+        );
 
         let chunks = partition_microbatches(&clamped, token_cap);
         let peak_tokens = chunks
@@ -3240,8 +3428,21 @@ impl EmbedderModel {
     }
 
     pub fn tokenize_texts(&self, texts: &[&str]) -> Result<Vec<Vec<u32>>, ModelError> {
-        let mut seqs = Vec::with_capacity(texts.len());
         let max_ctx = self.backbone.config.max_context_len.max(1);
+        let pool = caldera_cpu::CpuComputePool::global();
+        if texts.len() >= 4 && pool.num_threads() > 1 {
+            let results = pool.parallel_map(texts.len(), |i| {
+                self.backbone
+                    .tokenizer
+                    .tokenize_for_embed(texts[i], max_ctx)
+            });
+            let mut seqs = Vec::with_capacity(results.len());
+            for r in results {
+                seqs.push(r?);
+            }
+            return Ok(seqs);
+        }
+        let mut seqs = Vec::with_capacity(texts.len());
         for &text in texts {
             let ids = self.backbone.tokenizer.tokenize_for_embed(text, max_ctx)?;
             seqs.push(ids);

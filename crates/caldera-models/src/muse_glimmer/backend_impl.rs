@@ -11,7 +11,9 @@ use crate::common::dflash2::{
 use crate::common::vision::{VisionEmbeddingCache, decode_image_bytes};
 use crate::common::{TENSOR_ALIGN, align_up};
 use crate::muse_glimmer::dflash2::build_pending_tree_from_explicit;
-use crate::muse_glimmer::loader::{MuseGlimmerModel, near_cells_for_mapped_bytes};
+use crate::muse_glimmer::loader::{
+    MuseGlimmerModel, kv_bytes_for_near_cells, near_cells_for_mapped_bytes,
+};
 use crate::muse_glimmer::vision::plan_glimmer_image;
 use crate::muse_glimmer::{GLIMMER_ABL4_SLOT_BYTES, GLIMMER_MAX_BATCH, GLIMMER_MAX_VERIFY_ROWS};
 use crate::{Model, ModelConfig, ModelError};
@@ -525,6 +527,23 @@ impl Model for MuseGlimmerModel {
     }
 }
 
+impl MuseGlimmerModel {
+    fn desired_kv_slabs(&self) -> usize {
+        let slab_bytes = self.kv_arena.slab_bytes().max(1);
+        let num_global_planes = GLIMMER_MAX_BATCH * self.kv_ring_layout.global_count * 2;
+        let full_kv_bytes = kv_bytes_for_near_cells(
+            self.kv_ring_layout.rings_end_off,
+            num_global_planes,
+            self.global_cell_bytes,
+            self.configured_near_kv_cells,
+        );
+        let full_kv_slabs = full_kv_bytes.div_ceil(slab_bytes).max(self.min_kv_slabs);
+        full_kv_slabs
+            .max(self.initial_kv_slabs)
+            .min(self.kv_arena.slab_count())
+    }
+}
+
 impl VramShrinkable for MuseGlimmerModel {
     fn shrink_vram_bytes(&mut self, target_bytes: usize) -> Result<usize, ModelError> {
         if target_bytes == 0 || self.demoted {
@@ -589,11 +608,15 @@ impl VramShrinkable for MuseGlimmerModel {
         if target_bytes == 0 || self.demoted {
             return Ok(0);
         }
+        let desired_slabs = self.desired_kv_slabs();
+        if self.kv_arena.mapped_slabs() >= desired_slabs {
+            return Ok(0);
+        }
         self.rt.bind_current_thread()?;
         let slab_bytes = self.kv_arena.slab_bytes();
         let mut added = 0usize;
-        for idx in 0..self.kv_arena.slab_count() {
-            if added >= target_bytes {
+        for idx in 0..desired_slabs {
+            if added >= target_bytes || self.kv_arena.mapped_slabs() >= desired_slabs {
                 break;
             }
             if !self.kv_arena.is_slab_mapped(idx) {
@@ -639,6 +662,21 @@ impl VramShrinkable for MuseGlimmerModel {
         self.kv_arena
             .mapped_bytes()
             .saturating_sub(self.min_kv_slabs * self.kv_arena.slab_bytes())
+    }
+
+    fn has_unmapped_elastic_vram(&self) -> bool {
+        if self.demoted {
+            return false;
+        }
+        let desired_slabs = self.desired_kv_slabs();
+        if self.kv_arena.mapped_slabs() >= desired_slabs {
+            return false;
+        }
+        let snap = self.vram_broker.snapshot();
+        self.vram_broker
+            .max_slabs()
+            .saturating_sub(snap.total_leased_slabs() + snap.transient_slabs)
+            > 0
     }
 }
 
@@ -1724,5 +1762,107 @@ impl ModelBackend for MuseGlimmerModel {
 
     fn as_warm_ram_standby(&mut self) -> Option<&mut dyn WarmRamStandby> {
         Some(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::muse_glimmer::{
+        MuseGlimmerLoadOptions, make_synthetic_muse_glimmer, write_synthetic_muse_glimmer_basalt,
+    };
+    use caldera_cuda::{
+        CudaRuntime, KernelLibrary, NvrtcGemmBackend, VramBroker, VramBrokerConfig,
+    };
+    use caldera_hal::DType;
+
+    #[test]
+    fn glimmer_has_unmapped_elastic_vram_respects_desired_cap_and_demote() {
+        let Ok(rt) = CudaRuntime::new(0) else {
+            return;
+        };
+        if rt.info.cc_major != 12 {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "caldera_glimmer_elastic_unit_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (cfg, synth) = make_synthetic_muse_glimmer(2, false);
+        let basalt_path = write_synthetic_muse_glimmer_basalt(&dir, &cfg, &synth).unwrap();
+
+        let kernels = Arc::new(KernelLibrary::load(&rt, None).unwrap());
+        let gemm = Arc::new(NvrtcGemmBackend::new(&rt, None).unwrap());
+        let slab = 4usize << 20;
+        let broker = VramBroker::new(
+            &rt,
+            VramBrokerConfig {
+                budget_bytes: Some(4 * slab),
+                headroom_bytes: 0,
+                slab_bytes: slab,
+                enforce_live_headroom: false,
+            },
+        )
+        .unwrap();
+
+        let mut at_cap_model = MuseGlimmerModel::load_basalt(
+            Arc::clone(&rt),
+            Arc::clone(&kernels),
+            Arc::clone(&gemm),
+            &basalt_path,
+            MuseGlimmerLoadOptions {
+                ctx_size: 128,
+                near_kv_cells: Some(64),
+                farkv_chunk_cells: Some(32),
+                nvrtc_cache_dir: None,
+                abl4: None,
+                kv_dtype: DType::NvFp4,
+                vram_broker: Some(Arc::clone(&broker)),
+                shared_uring: None,
+                host_memory_broker: None,
+                elastic_kv_initial_slabs: None,
+            },
+        )
+        .unwrap();
+        assert!(at_cap_model.kv_arena.slab_count() >= 2);
+        assert_eq!(at_cap_model.kv_arena.mapped_slabs(), 1);
+        assert!(!at_cap_model.has_unmapped_elastic_vram());
+        assert_eq!(at_cap_model.regrow_vram_bytes(slab).unwrap(), 0);
+        drop(at_cap_model);
+
+        let mut elastic_model = MuseGlimmerModel::load_basalt(
+            Arc::clone(&rt),
+            kernels,
+            gemm,
+            &basalt_path,
+            MuseGlimmerLoadOptions {
+                ctx_size: 128,
+                near_kv_cells: Some(64),
+                farkv_chunk_cells: Some(32),
+                nvrtc_cache_dir: None,
+                abl4: None,
+                kv_dtype: DType::NvFp4,
+                vram_broker: Some(Arc::clone(&broker)),
+                shared_uring: None,
+                host_memory_broker: None,
+                elastic_kv_initial_slabs: Some(2),
+            },
+        )
+        .unwrap();
+        assert!(!elastic_model.has_unmapped_elastic_vram());
+        let shrunk = elastic_model.shrink_vram_bytes(slab).unwrap();
+        assert_eq!(shrunk, slab);
+        assert!(elastic_model.has_unmapped_elastic_vram());
+        let regrown = elastic_model.regrow_vram_bytes(slab).unwrap();
+        assert_eq!(regrown, slab);
+        assert!(!elastic_model.has_unmapped_elastic_vram());
+        let _ = elastic_model.shrink_vram_bytes(slab).unwrap();
+        assert!(elastic_model.has_unmapped_elastic_vram());
+        let _ = elastic_model.demote_to_warm_ram().unwrap();
+        assert!(!elastic_model.has_unmapped_elastic_vram());
+        drop(elastic_model);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

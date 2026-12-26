@@ -87,6 +87,7 @@ Options:
   --no-mtp                     Disable multi-token prediction drafting
   --allow-bg-batch-2           Allow concurrent background batch-2 decoding (default)
   --no-bg-batch-2              Disable concurrent background batch-2 decoding
+  --max-running <1..=8>        Maximum concurrent running sequence slots (default: 2)
   --max-ram-gib <GIB>          Override maximum host RAM pool size in GiB
   --vram-headroom-mib <MIB>    Free VRAM headroom guarded by NVML watcher in MiB (default: 1331)
   --park-dir <PATH>            Directory for persistent FlatCake prefix parking bundles
@@ -121,6 +122,7 @@ Options:
   --no-mtp                     Disable multi-token prediction drafting
   --allow-bg-batch-2           Enable concurrent background batch-2 decoding
   --no-bg-batch-2              Disable concurrent background batch-2 decoding
+  --max-running <1..=8>        Maximum concurrent running sequence slots (default: 2)
   --max-ram-gib <GIB>          Override maximum host RAM pool size in GiB
   --log-level <warn|info|debug> Log verbosity (default: info)
   --json                       Emit BenchReport as pretty JSON
@@ -217,6 +219,16 @@ pub fn parse_spec_depth(s: &str) -> Result<usize, String> {
     let v = s.parse::<usize>().map_err(|e| format!("bad --spec: {e}"))?;
     if v > 15 {
         return Err(format!("unsupported --spec '{v}' (expected 0..=15)"));
+    }
+    Ok(v)
+}
+
+pub fn parse_max_running(s: &str) -> Result<usize, String> {
+    let v = s
+        .parse::<usize>()
+        .map_err(|e| format!("bad --max-running: {e}"))?;
+    if !(1..=8).contains(&v) {
+        return Err(format!("unsupported --max-running '{v}' (expected 1..=8)"));
     }
     Ok(v)
 }
@@ -603,6 +615,7 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
     let mut spec_depth: Option<usize> = None;
     let mut no_mtp = false;
     let mut allow_bg_batch_2: Option<bool> = None;
+    let mut max_running: Option<usize> = None;
     let mut max_ram_gib: Option<u64> = None;
     let mut vram_headroom_mib: Option<usize> = None;
     let mut park_dir: Option<PathBuf> = None;
@@ -669,6 +682,9 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
                     allow_bg_batch_2 = Some(false);
                     Ok(())
                 }
+                "--max-running" => next_flag_val(args, &mut i, arg)
+                    .and_then(|v| parse_max_running(&v))
+                    .map(|v| max_running = Some(v)),
                 "--max-ram-gib" => next_flag_val(args, &mut i, arg)
                     .and_then(|v| {
                         v.parse::<u64>()
@@ -743,6 +759,9 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
         }
         if allow_bg_batch_2.is_some() {
             bad_flags.push("--allow-bg-batch-2/--no-bg-batch-2");
+        }
+        if max_running.is_some() {
+            bad_flags.push("--max-running");
         }
         if max_ram_gib.is_some() {
             bad_flags.push("--max-ram-gib");
@@ -970,6 +989,9 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
         if let Some(bg) = allow_bg_batch_2 {
             policy.allow_bg_batch_2 = bg;
         }
+        if let Some(mr) = max_running {
+            policy.max_running = mr;
+        }
         policy.max_ram_gib = max_ram_gib;
         if let Some(headroom) = vram_headroom_mib {
             policy.vram_headroom_mib = headroom;
@@ -1191,6 +1213,7 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
     let mut spec_depth: Option<usize> = None;
     let mut no_mtp = false;
     let mut allow_bg_batch_2: Option<bool> = None;
+    let mut max_running: Option<usize> = None;
     let mut max_ram_gib: Option<u64> = None;
     let mut backend_override: Option<BackendMode> = None;
     let mut json_out = false;
@@ -1249,6 +1272,9 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
                 allow_bg_batch_2 = Some(false);
                 Ok(())
             }
+            "--max-running" => next_flag_val(args, &mut i, arg)
+                .and_then(|v| parse_max_running(&v))
+                .map(|v| max_running = Some(v)),
             "--max-ram-gib" => next_flag_val(args, &mut i, arg)
                 .and_then(|v| {
                     v.parse::<u64>()
@@ -1311,6 +1337,9 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
     }
     if let Some(bg) = allow_bg_batch_2 {
         policy.allow_bg_batch_2 = bg;
+    }
+    if let Some(mr) = max_running {
+        policy.max_running = mr;
     }
     policy.max_ram_gib = max_ram_gib;
 
@@ -1616,6 +1645,12 @@ mod tests {
         assert_eq!(parse_spec_depth("4").unwrap(), 4);
         assert_eq!(parse_spec_depth("15").unwrap(), 15);
         assert!(parse_spec_depth("16").is_err());
+        assert_eq!(parse_max_running("1").unwrap(), 1);
+        assert_eq!(parse_max_running("2").unwrap(), 2);
+        assert_eq!(parse_max_running("4").unwrap(), 4);
+        assert_eq!(parse_max_running("8").unwrap(), 8);
+        assert!(parse_max_running("0").is_err());
+        assert!(parse_max_running("9").is_err());
         assert_eq!(parse_loop_breaker("nudge").unwrap(), LoopBreakerMode::Nudge);
         assert_eq!(parse_kv_dtype("fp8").unwrap(), DType::Fp8E4m3);
         assert_eq!(parse_kv_dtype("nvfp4").unwrap(), DType::NvFp4);

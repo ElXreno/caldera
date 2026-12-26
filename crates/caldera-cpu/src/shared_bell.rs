@@ -13,9 +13,9 @@ use crate::kernels::{
     quant_matmul_rows_fast, quant_matvec_rows_fast, quantize_q8_4_ptrs,
     swiglu_gate_up_matmul_rows_fast, swiglu_gate_up_rows_fast,
 };
-use crate::wait::{
-    MAX_UMWAIT_US, WaitOutcome, rdtsc, tsc_ticks_per_us, wait_until_ne_umwait_futex,
-};
+use crate::wait::{MAX_UMWAIT_US, WaitOutcome, wait_until_ne_umwait_futex};
+#[cfg(target_arch = "x86_64")]
+use crate::wait::{rdtsc, tsc_ticks_per_us};
 use caldera_hal::{
     CpuTopology, allowed_cpu_set, futex_wait, futex_wait_timeout, futex_wake_all,
     intersect_cpu_list, pin_current_thread,
@@ -45,11 +45,27 @@ pub trait ExpertHostSource: Send + Sync {
             "expert chunk unmapped and no disk fallback configured".into(),
         ))
     }
+
+    fn read_experts_fallback_batch(
+        &self,
+        layer: usize,
+        reqs: &mut [(usize, &mut [u8])],
+    ) -> Result<usize, CpuError> {
+        let mut total = 0usize;
+        for (expert_id, dst) in reqs.iter_mut() {
+            total = total.saturating_add(self.read_expert_fallback(layer, *expert_id, dst)?);
+        }
+        Ok(total)
+    }
 }
+
+type BatchFallbackFn =
+    Box<dyn Fn(usize, &mut [(usize, &mut [u8])]) -> Result<usize, CpuError> + Send + Sync>;
 
 pub struct FallbackExpertHostSource<F> {
     primary: Arc<dyn ExpertHostSource>,
     fallback: F,
+    batch_fallback: Option<BatchFallbackFn>,
 }
 
 impl<F> FallbackExpertHostSource<F>
@@ -57,7 +73,22 @@ where
     F: Fn(usize, usize, &mut [u8]) -> Result<usize, CpuError> + Send + Sync,
 {
     pub fn new(primary: Arc<dyn ExpertHostSource>, fallback: F) -> Self {
-        Self { primary, fallback }
+        Self {
+            primary,
+            fallback,
+            batch_fallback: None,
+        }
+    }
+
+    pub fn with_batch<B>(primary: Arc<dyn ExpertHostSource>, fallback: F, batch_fallback: B) -> Self
+    where
+        B: Fn(usize, &mut [(usize, &mut [u8])]) -> Result<usize, CpuError> + Send + Sync + 'static,
+    {
+        Self {
+            primary,
+            fallback,
+            batch_fallback: Some(Box::new(batch_fallback)),
+        }
     }
 }
 
@@ -80,6 +111,22 @@ where
         dst: &mut [u8],
     ) -> Result<usize, CpuError> {
         (self.fallback)(layer, expert_id, dst)
+    }
+
+    fn read_experts_fallback_batch(
+        &self,
+        layer: usize,
+        reqs: &mut [(usize, &mut [u8])],
+    ) -> Result<usize, CpuError> {
+        if let Some(ref batch_fn) = self.batch_fallback {
+            batch_fn(layer, reqs)
+        } else {
+            let mut total = 0usize;
+            for (expert_id, dst) in reqs.iter_mut() {
+                total = total.saturating_add((self.fallback)(layer, *expert_id, dst)?);
+            }
+            Ok(total)
+        }
     }
 }
 
@@ -239,6 +286,7 @@ struct SharedBellPoolState {
     executed_cpu_tasks: AtomicU64,
     bypassed_gpu_tasks: AtomicU64,
     disk_fallbacks: AtomicU64,
+    disk_fallback_ns: AtomicU64,
     timing_dispatches: AtomicU64,
     timing_tasks: AtomicU64,
     timing_bytes: AtomicU64,
@@ -974,6 +1022,7 @@ fn run_candidates_under_chunk_pins(
     pack_ns: &mut u64,
     phase1_ns: &mut u64,
     disk_fallbacks: &mut u32,
+    disk_fallback_ns: &mut u64,
     total_executed_cpu: &mut u32,
     any_error: &mut bool,
 ) {
@@ -996,14 +1045,19 @@ fn run_candidates_under_chunk_pins(
 
     let mut leaf = Some(|pinned_slices: &[(usize, *const u8, usize)]| {
         scratch.active_tasks.clear();
-        for cand in candidates {
+        let fb_bytes = entry.layout.expert_blob_bytes.max(need_blob_bytes);
+        let mut blob_ptrs: [Option<*const u8>; MAX_BELL_TASKS] = [None; MAX_BELL_TASKS];
+        let mut missing_by_task: [Option<(usize, usize)>; MAX_BELL_TASKS] = [None; MAX_BELL_TASKS];
+        let mut missing_count = 0usize;
+
+        for (ci, cand) in candidates.iter().enumerate() {
             let idx = cand.task_idx;
             let pinned_match = pinned_slices
                 .binary_search_by_key(&cand.chunk_idx, |&(cid, _, _)| cid)
                 .ok()
                 .map(|pos| (pinned_slices[pos].1, pinned_slices[pos].2));
 
-            let blob_ptr = if let Some((chunk_ptr, chunk_len)) = pinned_match {
+            if let Some((chunk_ptr, chunk_len)) = pinned_match {
                 let Some(end_in_chunk) = cand.offset_in_chunk.checked_add(need_blob_bytes) else {
                     if write_ctrl_task_status {
                         let ctrl = unsafe { &mut *(ctrl_mut_ptr as *mut crate::BellControlBlock) };
@@ -1020,32 +1074,70 @@ fn run_candidates_under_chunk_pins(
                     *any_error = true;
                     continue;
                 }
-                unsafe { chunk_ptr.add(cand.offset_in_chunk) }
+                blob_ptrs[ci] = Some(unsafe { chunk_ptr.add(cand.offset_in_chunk) });
             } else {
-                let fb_bytes = entry.layout.expert_blob_bytes.max(need_blob_bytes);
                 if scratch.fallback_bufs[idx].len() < fb_bytes {
                     scratch.fallback_bufs[idx].resize(fb_bytes, 0);
                 }
-                match entry.source.read_expert_fallback(
-                    layer,
-                    cand.expert_id,
-                    &mut scratch.fallback_bufs[idx][..fb_bytes],
-                ) {
-                    Ok(got) if got >= need_blob_bytes => {
-                        *disk_fallbacks += 1;
-                        scratch.fallback_bufs[idx].as_ptr()
-                    }
-                    _ => {
-                        if write_ctrl_task_status {
-                            let ctrl =
-                                unsafe { &mut *(ctrl_mut_ptr as *mut crate::BellControlBlock) };
-                            ctrl.tasks[idx].status = BELL_STATUS_ERROR;
+                missing_by_task[idx] = Some((ci, cand.expert_id));
+                missing_count += 1;
+            }
+        }
+
+        if missing_count > 0 {
+            let t_fb = std::time::Instant::now();
+            let mut batch_order: Vec<(usize, usize, usize)> = Vec::with_capacity(missing_count);
+            let mut batch_reqs: Vec<(usize, &mut [u8])> = Vec::with_capacity(missing_count);
+            for (task_idx, buf) in scratch.fallback_bufs.iter_mut().enumerate() {
+                if let Some((ci, expert_id)) = missing_by_task[task_idx] {
+                    batch_order.push((ci, task_idx, expert_id));
+                    batch_reqs.push((expert_id, &mut buf[..fb_bytes]));
+                }
+            }
+            let batch_ok = match entry
+                .source
+                .read_experts_fallback_batch(layer, &mut batch_reqs)
+            {
+                Ok(got) => got == missing_count.saturating_mul(fb_bytes),
+                Err(_) => false,
+            };
+            drop(batch_reqs);
+            if batch_ok {
+                *disk_fallbacks += missing_count as u32;
+                for &(ci, task_idx, _) in &batch_order {
+                    blob_ptrs[ci] = Some(scratch.fallback_bufs[task_idx].as_ptr());
+                }
+            } else {
+                for &(ci, task_idx, expert_id) in &batch_order {
+                    match entry.source.read_expert_fallback(
+                        layer,
+                        expert_id,
+                        &mut scratch.fallback_bufs[task_idx][..fb_bytes],
+                    ) {
+                        Ok(got) if got >= need_blob_bytes => {
+                            *disk_fallbacks += 1;
+                            blob_ptrs[ci] = Some(scratch.fallback_bufs[task_idx].as_ptr());
                         }
-                        *any_error = true;
-                        continue;
+                        _ => {
+                            if write_ctrl_task_status {
+                                let ctrl =
+                                    unsafe { &mut *(ctrl_mut_ptr as *mut crate::BellControlBlock) };
+                                ctrl.tasks[task_idx].status = BELL_STATUS_ERROR;
+                            }
+                            *any_error = true;
+                        }
                     }
                 }
+            }
+            *disk_fallback_ns = disk_fallback_ns
+                .saturating_add(u64::try_from(t_fb.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        }
+
+        for (ci, cand) in candidates.iter().enumerate() {
+            let Some(blob_ptr) = blob_ptrs[ci] else {
+                continue;
             };
+            let idx = cand.task_idx;
 
             if scratch.hidden_bufs[idx].len() < cand.need_hidden {
                 scratch.hidden_bufs[idx].resize(cand.need_hidden, 0.0);
@@ -1214,6 +1306,7 @@ fn service_registered_source(
         let mut total_executed_cpu = 0u32;
         let mut bypassed_gpu = 0u32;
         let mut disk_fallbacks = 0u32;
+        let mut disk_fallback_ns = 0u64;
         let mut any_error = false;
         let mut acquire_ns = 0u64;
         let mut pack_ns = 0u64;
@@ -1293,6 +1386,7 @@ fn service_registered_source(
                     &mut pack_ns,
                     &mut phase1_ns,
                     &mut disk_fallbacks,
+                    &mut disk_fallback_ns,
                     &mut total_executed_cpu,
                     &mut any_error,
                 );
@@ -1409,6 +1503,7 @@ fn service_registered_source(
                 &mut pack_ns,
                 &mut phase1_ns,
                 &mut disk_fallbacks,
+                &mut disk_fallback_ns,
                 &mut total_executed_cpu,
                 &mut any_error,
             );
@@ -1446,6 +1541,8 @@ fn service_registered_source(
             .fetch_add(bypassed_gpu as u64, Ordering::Relaxed);
         st.disk_fallbacks
             .fetch_add(disk_fallbacks as u64, Ordering::Relaxed);
+        st.disk_fallback_ns
+            .fetch_add(disk_fallback_ns, Ordering::Relaxed);
 
         ctrl.done_seq.store(seq, Ordering::SeqCst);
         if st.done_waiter_sleeping.0.load(Ordering::SeqCst) > 0 {
@@ -1518,6 +1615,7 @@ fn run_shared_coordinator_loop(st: &SharedBellPoolState, coord_core: usize, n_sp
     let mut unique_chunks = Vec::with_capacity(MAX_BELL_TASKS);
     let mut pinned_scratch = Vec::with_capacity(MAX_BELL_TASKS);
     let mut rr_cursor = 0usize;
+    #[cfg(target_arch = "x86_64")]
     let spin_ticks = st.umwait_budget_us.saturating_mul(tsc_ticks_per_us());
 
     let n_total_threads = n_spawned + 1;
@@ -1548,35 +1646,38 @@ fn run_shared_coordinator_loop(st: &SharedBellPoolState, coord_core: usize, n_sp
             continue;
         }
 
-        let spin_start = rdtsc();
-        let mut found = None;
-        while spin_ticks > 0 && rdtsc().wrapping_sub(spin_start) < spin_ticks {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let spin_start = rdtsc();
+            let mut found = None;
+            while spin_ticks > 0 && rdtsc().wrapping_sub(spin_start) < spin_ticks {
+                if st.stop.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Some(hit) = find_ready_source(st, &mut rr_cursor) {
+                    found = Some(hit);
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+            if let Some((entry, seq)) = found {
+                st.umwait_wakes.fetch_add(1, Ordering::Relaxed);
+                service_registered_source(
+                    st,
+                    &entry,
+                    seq,
+                    n_spawned,
+                    n_total_threads,
+                    &mut scratch,
+                    &mut candidates,
+                    &mut unique_chunks,
+                    &mut pinned_scratch,
+                );
+                continue;
+            }
             if st.stop.load(Ordering::Acquire) {
-                break;
+                continue;
             }
-            if let Some(hit) = find_ready_source(st, &mut rr_cursor) {
-                found = Some(hit);
-                break;
-            }
-            std::hint::spin_loop();
-        }
-        if let Some((entry, seq)) = found {
-            st.umwait_wakes.fetch_add(1, Ordering::Relaxed);
-            service_registered_source(
-                st,
-                &entry,
-                seq,
-                n_spawned,
-                n_total_threads,
-                &mut scratch,
-                &mut candidates,
-                &mut unique_chunks,
-                &mut pinned_scratch,
-            );
-            continue;
-        }
-        if st.stop.load(Ordering::Acquire) {
-            continue;
         }
 
         let seen_wake = st.wake_state.0.load(Ordering::SeqCst);
@@ -1666,6 +1767,7 @@ impl SharedMoeBell {
             executed_cpu_tasks: AtomicU64::new(0),
             bypassed_gpu_tasks: AtomicU64::new(0),
             disk_fallbacks: AtomicU64::new(0),
+            disk_fallback_ns: AtomicU64::new(0),
             timing_dispatches: AtomicU64::new(0),
             timing_tasks: AtomicU64::new(0),
             timing_bytes: AtomicU64::new(0),
@@ -2122,6 +2224,7 @@ impl SharedMoeBell {
             executed_cpu_tasks: self.state.executed_cpu_tasks.load(Ordering::Relaxed),
             bypassed_gpu_tasks: self.state.bypassed_gpu_tasks.load(Ordering::Relaxed),
             disk_fallbacks: self.state.disk_fallbacks.load(Ordering::Relaxed),
+            disk_fallback_ns: self.state.disk_fallback_ns.load(Ordering::Relaxed),
         }
     }
 
@@ -3367,5 +3470,179 @@ mod tests {
             }
             bell.unregister_source(sid_odd);
         }
+    }
+
+    #[test]
+    fn shared_bell_batches_disk_fallback_reads_in_single_wave_and_tracks_ns() {
+        let caps = HardwareCaps::detect();
+        let bell = SharedMoeBell::from_topology(&caps.cpu).unwrap();
+        let latent_dim = 64usize;
+        let hidden_dim = 64usize;
+        let mut blobs = Vec::new();
+        for e in 0..4usize {
+            let up = make_mxfp4_matrix(hidden_dim, latent_dim, 50 + e * 3);
+            let down = make_mxfp4_matrix(latent_dim, hidden_dim, 60 + e * 5);
+            let mut b = Vec::with_capacity(up.len() + down.len());
+            b.extend_from_slice(&up);
+            b.extend_from_slice(&down);
+            blobs.push(b);
+        }
+        let blob_bytes = blobs[0].len();
+        let batch_calls = Arc::new(AtomicU64::new(0));
+        let single_calls = Arc::new(AtomicU64::new(0));
+        let blobs_single = Arc::new(blobs.clone());
+        let blobs_batch = Arc::new(blobs.clone());
+        let bc = Arc::clone(&batch_calls);
+        let sc = Arc::clone(&single_calls);
+
+        let primary = MockChunkedHostSource::new(vec![None; 4], None);
+        let source: Arc<dyn ExpertHostSource> = Arc::new(FallbackExpertHostSource::with_batch(
+            primary,
+            move |_layer, eid, dst| {
+                sc.fetch_add(1, Ordering::Relaxed);
+                let src = blobs_single
+                    .get(eid)
+                    .ok_or_else(|| CpuError::InvalidDimensions("bad eid".into()))?;
+                dst[..src.len()].copy_from_slice(src);
+                Ok(src.len())
+            },
+            move |_layer, reqs| {
+                bc.fetch_add(1, Ordering::Relaxed);
+                let mut total = 0usize;
+                for (eid, dst) in reqs.iter_mut() {
+                    let src = blobs_batch
+                        .get(*eid)
+                        .ok_or_else(|| CpuError::InvalidDimensions("bad eid".into()))?;
+                    dst[..src.len()].copy_from_slice(src);
+                    total += src.len();
+                }
+                Ok(total)
+            },
+        ));
+
+        let layout = BellSourceLayout::new(1, 4, blob_bytes, blob_bytes).with_payload_elems(4096);
+        let sid = bell.register_source(source, layout);
+        let x: Vec<f32> = (0..latent_dim).map(|i| (i as f32 + 1.0) * 0.01).collect();
+        bell.write_payload_f32(sid, 0, &x).unwrap();
+
+        let tasks: Vec<BellExpertTask> = (0..4usize)
+            .map(|e| BellExpertTask {
+                expert_id: e as u32,
+                batch_count: 1,
+                lat_offset_elems: 0,
+                out_offset_elems: ((e + 1) * latent_dim) as u32,
+                weight: 1.0,
+                flags: 0,
+                status: BELL_STATUS_PENDING,
+                reserved: 0,
+            })
+            .collect();
+        let sum = bell
+            .dispatch_and_wait(sid, 0, latent_dim as u32, hidden_dim as u32, 0.0, &tasks, 1)
+            .unwrap();
+        assert_eq!(sum.status, 0);
+        assert_eq!(sum.executed_cpu, 4);
+        assert_eq!(sum.disk_fallbacks, 4);
+        assert_eq!(batch_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(single_calls.load(Ordering::Relaxed), 0);
+        let stats = bell.stats();
+        assert_eq!(stats.disk_fallbacks, 4);
+        assert!(stats.disk_fallback_ns > 0);
+        bell.unregister_source(sid);
+    }
+
+    #[test]
+    fn shared_bell_batch_short_read_falls_back_to_per_expert_reads() {
+        let caps = HardwareCaps::detect();
+        let bell = SharedMoeBell::from_topology(&caps.cpu).unwrap();
+        let latent_dim = 64usize;
+        let hidden_dim = 64usize;
+        let mut blobs = Vec::new();
+        for e in 0..3usize {
+            let up = make_mxfp4_matrix(hidden_dim, latent_dim, 90 + e * 3);
+            let down = make_mxfp4_matrix(latent_dim, hidden_dim, 110 + e * 5);
+            let mut b = Vec::with_capacity(up.len() + down.len());
+            b.extend_from_slice(&up);
+            b.extend_from_slice(&down);
+            blobs.push(b);
+        }
+        let need_bytes = blobs[0].len();
+        let padded_fb_bytes = need_bytes + 64;
+        let batch_calls = Arc::new(AtomicU64::new(0));
+        let single_calls = Arc::new(AtomicU64::new(0));
+        let blobs_single = Arc::new(blobs.clone());
+        let blobs_batch = Arc::new(blobs.clone());
+        let bc = Arc::clone(&batch_calls);
+        let sc = Arc::clone(&single_calls);
+
+        let primary = MockChunkedHostSource::new(vec![None; 3], None);
+        let source: Arc<dyn ExpertHostSource> = Arc::new(FallbackExpertHostSource::with_batch(
+            primary,
+            move |_layer, eid, dst| {
+                sc.fetch_add(1, Ordering::Relaxed);
+                let src = blobs_single
+                    .get(eid)
+                    .ok_or_else(|| CpuError::InvalidDimensions("bad eid".into()))?;
+                dst.fill(0);
+                dst[..src.len()].copy_from_slice(src);
+                Ok(dst.len())
+            },
+            move |_layer, reqs| {
+                bc.fetch_add(1, Ordering::Relaxed);
+                let n_reqs = reqs.len();
+                let mut total = 0usize;
+                for (idx, (eid, dst)) in reqs.iter_mut().enumerate() {
+                    let src = blobs_batch
+                        .get(*eid)
+                        .ok_or_else(|| CpuError::InvalidDimensions("bad eid".into()))?;
+                    if idx + 1 < n_reqs {
+                        dst.fill(0);
+                        dst[..src.len()].copy_from_slice(src);
+                        total += dst.len();
+                    } else {
+                        dst.fill(0xff);
+                        total += need_bytes / 2;
+                    }
+                }
+                Ok(total)
+            },
+        ));
+
+        let layout =
+            BellSourceLayout::new(1, 3, padded_fb_bytes, padded_fb_bytes).with_payload_elems(4096);
+        let sid = bell.register_source(source, layout);
+        let x: Vec<f32> = (0..latent_dim).map(|i| (i as f32 + 1.0) * 0.015).collect();
+        bell.write_payload_f32(sid, 0, &x).unwrap();
+
+        let tasks: Vec<BellExpertTask> = (0..3usize)
+            .map(|e| BellExpertTask {
+                expert_id: e as u32,
+                batch_count: 1,
+                lat_offset_elems: 0,
+                out_offset_elems: ((e + 1) * latent_dim) as u32,
+                weight: 1.0,
+                flags: 0,
+                status: BELL_STATUS_PENDING,
+                reserved: 0,
+            })
+            .collect();
+        let sum = bell
+            .dispatch_and_wait(sid, 0, latent_dim as u32, hidden_dim as u32, 0.0, &tasks, 1)
+            .unwrap();
+        assert_eq!(sum.status, 0);
+        assert_eq!(sum.executed_cpu, 3);
+        assert_eq!(sum.disk_fallbacks, 3);
+        assert_eq!(batch_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(single_calls.load(Ordering::Relaxed), 3);
+
+        let mut got2 = vec![0.0f32; latent_dim];
+        bell.read_payload_f32(sid, 3 * latent_dim, &mut got2)
+            .unwrap();
+        let mut ref2 = vec![0.0f32; latent_dim];
+        ref_expert_blob(&blobs[2], &x, &mut ref2, latent_dim, hidden_dim, 0.0);
+        for i in 0..latent_dim {
+            assert!((got2[i] - ref2[i]).abs() < 1e-4);
+        }
+        bell.unregister_source(sid);
     }
 }

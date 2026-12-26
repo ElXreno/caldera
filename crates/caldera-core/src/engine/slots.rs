@@ -3,10 +3,11 @@ use crate::{EngineError, RequestPriority};
 use caldera_codec::{ConservativeLoopBreaker, LoopAction};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const BG_BATCH_WINDOW: Duration = Duration::from_millis(55);
 pub const INTERACTIVE_PAIR_WINDOW: Duration = Duration::from_millis(4);
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone)]
 pub struct DraftChanceCalib {
@@ -231,22 +232,228 @@ pub enum DecodeStepOut {
 pub(crate) struct PendingBatchDecode {
     pub(crate) seq_slot: usize,
     pub(crate) token: u32,
+    pub(crate) priority: RequestPriority,
     pub(crate) want_greedy: bool,
     pub(crate) paired_spec_k: usize,
     pub(crate) persistent_banned: Vec<u32>,
 }
 
 pub(crate) struct BatchState {
-    pub(crate) slot_owners: [Option<RequestPriority>; 2],
-    pub(crate) in_decode: [bool; 2],
+    pub(crate) max_slots: usize,
+    pub(crate) slot_owners: Vec<Option<RequestPriority>>,
+    pub(crate) in_decode: Vec<bool>,
     pub(crate) interactive_waiting: usize,
-    pub(crate) pending: Option<PendingBatchDecode>,
-    pub(crate) in_flight: [bool; 2],
-    pub(crate) completed: [Option<Result<DecodeStepOut, String>>; 2],
+    pub(crate) pending: Vec<PendingBatchDecode>,
+    pub(crate) batch_leader: Option<usize>,
+    pub(crate) interactive_batch_deadline: Option<Instant>,
+    pub(crate) in_flight: Vec<bool>,
+    pub(crate) completed: Vec<Option<Result<(DecodeStepOut, usize), String>>>,
     pub(crate) verify_owner: Option<usize>,
 }
 
+impl BatchState {
+    fn batch_target(&self, max_batch: usize) -> usize {
+        let cap = max_batch.min(self.max_slots).max(1);
+        let ready_decoders = (0..self.max_slots)
+            .filter(|&s| self.in_decode[s] && !self.in_flight[s])
+            .count()
+            .clamp(1, cap);
+        let active_slots = self
+            .slot_owners
+            .iter()
+            .filter(|o| o.is_some())
+            .count()
+            .clamp(1, cap);
+        let has_interactive = self
+            .pending
+            .iter()
+            .any(|p| p.priority == RequestPriority::Interactive);
+        if has_interactive {
+            ready_decoders
+        } else if active_slots >= 2 {
+            ready_decoders.max(2).min(cap)
+        } else {
+            ready_decoders
+        }
+    }
+
+    fn refresh_interactive_deadline(&mut self) {
+        if !self
+            .pending
+            .iter()
+            .any(|p| p.priority == RequestPriority::Interactive)
+        {
+            self.interactive_batch_deadline = None;
+        }
+    }
+
+    fn claim_pending_for_caller(
+        &mut self,
+        caller_slot: usize,
+        max_batch: usize,
+    ) -> Vec<PendingBatchDecode> {
+        let cap = max_batch.min(self.max_slots).max(1);
+        let mut batch = Vec::with_capacity(cap.min(self.pending.len()));
+        if let Some(pos) = self.pending.iter().position(|p| p.seq_slot == caller_slot) {
+            batch.push(self.pending.remove(pos));
+        }
+        while batch.len() < cap && !self.pending.is_empty() {
+            let next_idx = self
+                .pending
+                .iter()
+                .position(|p| p.priority == RequestPriority::Interactive)
+                .unwrap_or(0);
+            batch.push(self.pending.remove(next_idx));
+        }
+        for item in &batch {
+            self.in_flight[item.seq_slot] = true;
+            self.completed[item.seq_slot] = None;
+        }
+        if self.batch_leader.is_some_and(|leader| {
+            batch.iter().any(|p| p.seq_slot == leader)
+                || !self.pending.iter().any(|p| p.seq_slot == leader)
+        }) {
+            self.batch_leader = None;
+        }
+        self.refresh_interactive_deadline();
+        batch
+    }
+}
+
+pub(crate) struct InFlightBatchGuard<'a> {
+    coord: &'a BatchCoordinator,
+    leader_slot: usize,
+    peer_slots: Vec<usize>,
+    active: bool,
+}
+
+impl<'a> InFlightBatchGuard<'a> {
+    pub(crate) fn new(
+        coord: &'a BatchCoordinator,
+        leader_slot: usize,
+        peer_slots: Vec<usize>,
+    ) -> Self {
+        Self {
+            coord,
+            leader_slot,
+            peer_slots,
+            active: true,
+        }
+    }
+
+    pub(crate) fn finish_ok<I>(mut self, peer_outputs: I, batch_size: usize)
+    where
+        I: IntoIterator<Item = (usize, DecodeStepOut)>,
+    {
+        let mut st = self.coord.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.leader_slot < st.in_flight.len() {
+            st.in_flight[self.leader_slot] = false;
+        }
+        let mut delivered = vec![false; self.peer_slots.len()];
+        for (slot, out) in peer_outputs {
+            if let Some(pos) = self.peer_slots.iter().position(|&s| s == slot) {
+                delivered[pos] = true;
+            }
+            if slot < st.in_flight.len() {
+                st.in_flight[slot] = false;
+                st.completed[slot] = Some(Ok((out, batch_size)));
+            }
+        }
+        for (idx, &slot) in self.peer_slots.iter().enumerate() {
+            if !delivered[idx] && slot < st.in_flight.len() {
+                st.in_flight[slot] = false;
+                st.completed[slot] = Some(Err("missing batched decode output".to_string()));
+            }
+        }
+        self.active = false;
+        self.coord.cv.notify_all();
+    }
+
+    pub(crate) fn finish_err(mut self, err_msg: String) {
+        let mut st = self.coord.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.leader_slot < st.in_flight.len() {
+            st.in_flight[self.leader_slot] = false;
+        }
+        for &slot in &self.peer_slots {
+            if slot < st.in_flight.len() {
+                st.in_flight[slot] = false;
+                st.completed[slot] = Some(Err(err_msg.clone()));
+            }
+        }
+        self.active = false;
+        self.coord.cv.notify_all();
+    }
+
+    pub(crate) fn requeue_peers<I>(mut self, peers: I)
+    where
+        I: IntoIterator<Item = PendingBatchDecode>,
+    {
+        let mut st = self.coord.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.leader_slot < st.in_flight.len() {
+            st.in_flight[self.leader_slot] = false;
+        }
+        let now = Instant::now();
+        let mut requeued_slots = Vec::new();
+        for peer in peers {
+            let s = peer.seq_slot;
+            requeued_slots.push(s);
+            if s < st.in_flight.len() {
+                st.in_flight[s] = false;
+                st.completed[s] = None;
+                if st.slot_owners[s].is_some() {
+                    if peer.priority == RequestPriority::Interactive {
+                        let d = now + INTERACTIVE_PAIR_WINDOW;
+                        st.interactive_batch_deadline = Some(match st.interactive_batch_deadline {
+                            Some(old) => old.min(d),
+                            None => d,
+                        });
+                    }
+                    st.pending.push(peer);
+                }
+            }
+        }
+        for &slot in &self.peer_slots {
+            if !requeued_slots.contains(&slot) && slot < st.in_flight.len() {
+                st.in_flight[slot] = false;
+                st.completed[slot] = Some(Err("decode batch leader aborted".to_string()));
+            }
+        }
+        self.active = false;
+        self.coord.cv.notify_all();
+    }
+}
+
+impl Drop for InFlightBatchGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut st = self.coord.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.leader_slot < st.in_flight.len() {
+            st.in_flight[self.leader_slot] = false;
+        }
+        for &slot in &self.peer_slots {
+            if slot < st.in_flight.len() {
+                st.in_flight[slot] = false;
+                st.completed[slot] = Some(Err("decode batch leader aborted".to_string()));
+            }
+        }
+        self.active = false;
+        self.coord.cv.notify_all();
+    }
+}
+
+pub(crate) enum DecodeBatchPlan<'a> {
+    Execute {
+        items: Vec<PendingBatchDecode>,
+        batch_priority: RequestPriority,
+        guard: InFlightBatchGuard<'a>,
+    },
+    Completed(Result<(DecodeStepOut, usize), String>),
+}
+
 pub struct BatchCoordinator {
+    max_slots: usize,
     pub(crate) state: Mutex<BatchState>,
     pub(crate) cv: Condvar,
 }
@@ -258,19 +465,32 @@ impl Default for BatchCoordinator {
 }
 
 impl BatchCoordinator {
-    pub fn new() -> Self {
+    pub fn with_max_slots(max_slots: usize) -> Self {
+        let n = max_slots.max(1);
         Self {
+            max_slots: n,
             state: Mutex::new(BatchState {
-                slot_owners: [None, None],
-                in_decode: [false, false],
+                max_slots: n,
+                slot_owners: vec![None; n],
+                in_decode: vec![false; n],
                 interactive_waiting: 0,
-                pending: None,
-                in_flight: [false, false],
-                completed: [None, None],
+                pending: Vec::with_capacity(n),
+                batch_leader: None,
+                interactive_batch_deadline: None,
+                in_flight: vec![false; n],
+                completed: (0..n).map(|_| None).collect(),
                 verify_owner: None,
             }),
             cv: Condvar::new(),
         }
+    }
+
+    pub fn new() -> Self {
+        Self::with_max_slots(2)
+    }
+
+    pub fn max_slots(&self) -> usize {
+        self.max_slots
     }
 
     pub fn acquire_verify(&self, slot: usize) -> VerifySessionGuard<'_> {
@@ -287,68 +507,85 @@ impl BatchCoordinator {
         priority: RequestPriority,
         allow_bg_batch_2: bool,
     ) -> SeqSlotLease<'_> {
+        self.acquire_slot_cancellable(priority, allow_bg_batch_2, None)
+            .expect("uncancellable acquire_slot must return a lease")
+    }
+
+    pub fn acquire_slot_cancellable(
+        &self,
+        priority: RequestPriority,
+        allow_bg_batch_2: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<SeqSlotLease<'_>> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut waited_as_interactive = false;
         loop {
             if priority == RequestPriority::Interactive {
-                if st.slot_owners[0].is_none() {
+                if let Some(slot) = st.slot_owners.iter().position(Option::is_none) {
                     if waited_as_interactive {
                         st.interactive_waiting -= 1;
                     }
-                    st.slot_owners[0] = Some(priority);
+                    st.slot_owners[slot] = Some(priority);
                     self.cv.notify_all();
-                    return SeqSlotLease {
-                        coord: self,
-                        slot: 0,
-                    };
+                    return Some(SeqSlotLease { coord: self, slot });
                 }
-                if st.slot_owners[1].is_none() {
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                     if waited_as_interactive {
                         st.interactive_waiting -= 1;
+                        self.cv.notify_all();
                     }
-                    st.slot_owners[1] = Some(priority);
-                    self.cv.notify_all();
-                    return SeqSlotLease {
-                        coord: self,
-                        slot: 1,
-                    };
+                    return None;
                 }
                 if !waited_as_interactive {
                     st.interactive_waiting += 1;
                     waited_as_interactive = true;
                     self.cv.notify_all();
                 }
-            } else if st.interactive_waiting == 0 {
-                if allow_bg_batch_2 {
-                    if st.slot_owners[1].is_none() {
-                        st.slot_owners[1] = Some(priority);
-                        return SeqSlotLease {
-                            coord: self,
-                            slot: 1,
-                        };
-                    }
-                    if st.slot_owners[0].is_none() {
-                        st.slot_owners[0] = Some(priority);
-                        return SeqSlotLease {
-                            coord: self,
-                            slot: 0,
-                        };
-                    }
-                } else if st.slot_owners[0].is_none() {
-                    st.slot_owners[0] = Some(priority);
-                    return SeqSlotLease {
-                        coord: self,
-                        slot: 0,
+            } else {
+                if st.interactive_waiting == 0 {
+                    let chosen = if allow_bg_batch_2 && st.max_slots > 1 {
+                        (1..st.max_slots)
+                            .find(|&s| st.slot_owners[s].is_none())
+                            .or_else(|| st.slot_owners[0].is_none().then_some(0))
+                    } else {
+                        st.slot_owners[0].is_none().then_some(0)
                     };
+                    if let Some(slot) = chosen {
+                        st.slot_owners[slot] = Some(priority);
+                        self.cv.notify_all();
+                        return Some(SeqSlotLease { coord: self, slot });
+                    }
+                }
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return None;
                 }
             }
-            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            st = if cancel.is_some() {
+                self.cv
+                    .wait_timeout(st, CANCEL_POLL_INTERVAL)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+            } else {
+                self.cv.wait(st).unwrap_or_else(|e| e.into_inner())
+            };
         }
     }
 
     pub fn interactive_waiting(&self) -> bool {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.interactive_waiting > 0
+    }
+
+    pub fn should_yield_for_interactive(&self, my_slot: usize) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.interactive_waiting == 0 {
+            return false;
+        }
+        if st.slot_owners.get(my_slot).copied().flatten() != Some(RequestPriority::Background) {
+            return false;
+        }
+        let free_slots = st.slot_owners.iter().filter(|o| o.is_none()).count();
+        free_slots < st.interactive_waiting
     }
 
     pub fn wait_while_interactive(&self) {
@@ -358,30 +595,242 @@ impl BatchCoordinator {
         }
     }
 
-    pub fn other_slot_busy(&self, my_slot: usize) -> bool {
+    pub fn any_other_slot_busy(&self, my_slot: usize) -> bool {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.slot_owners[1 - my_slot].is_some()
+        st.slot_owners
+            .iter()
+            .enumerate()
+            .any(|(i, o)| i != my_slot && o.is_some())
+    }
+
+    pub fn other_slot_busy(&self, my_slot: usize) -> bool {
+        self.any_other_slot_busy(my_slot)
+    }
+
+    pub fn any_other_slot_in_decode(&self, my_slot: usize) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_decode
+            .iter()
+            .enumerate()
+            .any(|(i, &active)| i != my_slot && active)
     }
 
     pub fn other_slot_in_decode(&self, my_slot: usize) -> bool {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.in_decode[1 - my_slot]
+        self.any_other_slot_in_decode(my_slot)
     }
 
-    pub fn slot_busy_flags(&self) -> [bool; 2] {
+    pub fn active_slot_count(&self) -> usize {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        [st.slot_owners[0].is_some(), st.slot_owners[1].is_some()]
+        st.slot_owners.iter().filter(|o| o.is_some()).count()
     }
 
-    pub fn snapshot_flags(&self) -> ([Option<RequestPriority>; 2], [bool; 2]) {
+    pub fn slot_busy_flags(&self) -> Vec<bool> {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        (st.slot_owners, st.in_decode)
+        st.slot_owners.iter().map(Option::is_some).collect()
+    }
+
+    pub fn snapshot_flags(&self) -> (Vec<Option<RequestPriority>>, Vec<bool>) {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (st.slot_owners.clone(), st.in_decode.clone())
     }
 
     pub fn set_in_decode(&self, slot: usize, active: bool) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.in_decode[slot] = active;
+        if slot < st.in_decode.len() {
+            st.in_decode[slot] = active;
+            self.cv.notify_all();
+        }
+    }
+
+    pub(crate) fn try_coalesce_decode_batch(
+        &self,
+        item: PendingBatchDecode,
+        max_batch: usize,
+        interactive_pair_window: Duration,
+        should_yield_bg: impl Fn() -> bool,
+        cancel: Option<&AtomicBool>,
+    ) -> DecodeBatchPlan<'_> {
+        let seq_slot = item.seq_slot;
+        let my_priority = item.priority;
+        let my_spec_k = item.paired_spec_k;
+        let cap = max_batch.min(self.max_slots).max(1);
+
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if cap <= 1 {
+            st.in_flight[seq_slot] = true;
+            st.completed[seq_slot] = None;
+            return DecodeBatchPlan::Execute {
+                items: vec![item],
+                batch_priority: my_priority,
+                guard: InFlightBatchGuard::new(self, seq_slot, Vec::new()),
+            };
+        }
+
+        let other_ready_decoders = (0..st.max_slots)
+            .filter(|&s| s != seq_slot && st.in_decode[s] && !st.in_flight[s])
+            .count();
+        if st.pending.is_empty()
+            && my_priority == RequestPriority::Interactive
+            && other_ready_decoders == 0
+        {
+            st.in_flight[seq_slot] = true;
+            st.completed[seq_slot] = None;
+            return DecodeBatchPlan::Execute {
+                items: vec![item],
+                batch_priority: my_priority,
+                guard: InFlightBatchGuard::new(self, seq_slot, Vec::new()),
+            };
+        }
+
+        let my_window = if my_priority == RequestPriority::Interactive {
+            if my_spec_k > 0 {
+                interactive_pair_window.max(Duration::from_millis(20))
+            } else {
+                interactive_pair_window
+            }
+        } else {
+            BG_BATCH_WINDOW
+        };
+        let my_deadline = Instant::now() + my_window;
+
+        st.pending.retain(|p| p.seq_slot != seq_slot);
+        st.in_flight[seq_slot] = false;
+        st.completed[seq_slot] = None;
+        st.pending.push(item);
+        if my_priority == RequestPriority::Interactive {
+            st.interactive_batch_deadline = Some(match st.interactive_batch_deadline {
+                Some(old) => old.min(my_deadline),
+                None => my_deadline,
+            });
+        }
+
+        let target = st.batch_target(cap);
+        if st.pending.len() >= target {
+            let items = st.claim_pending_for_caller(seq_slot, cap);
+            let batch_priority = if items
+                .iter()
+                .any(|p| p.priority == RequestPriority::Interactive)
+            {
+                RequestPriority::Interactive
+            } else {
+                RequestPriority::Background
+            };
+            let peer_slots = items[1..].iter().map(|p| p.seq_slot).collect();
+            self.cv.notify_all();
+            return DecodeBatchPlan::Execute {
+                items,
+                batch_priority,
+                guard: InFlightBatchGuard::new(self, seq_slot, peer_slots),
+            };
+        }
+
         self.cv.notify_all();
+
+        loop {
+            if let Some(res) = st.completed[seq_slot].take() {
+                self.cv.notify_all();
+                return DecodeBatchPlan::Completed(res);
+            }
+            if st.in_flight[seq_slot] {
+                st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            let my_pos = st.pending.iter().position(|p| p.seq_slot == seq_slot);
+            let Some(pos) = my_pos else {
+                st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+
+            let cancelled = cancel.is_some_and(|c| c.load(Ordering::Acquire));
+            let bg_yield = my_priority == RequestPriority::Background
+                && !st
+                    .pending
+                    .iter()
+                    .any(|p| p.priority == RequestPriority::Interactive)
+                && (st.interactive_waiting > 0 || should_yield_bg());
+            if cancelled || bg_yield {
+                let mine = st.pending.remove(pos);
+                if st.batch_leader == Some(seq_slot) {
+                    st.batch_leader = None;
+                }
+                st.refresh_interactive_deadline();
+                st.in_flight[seq_slot] = true;
+                st.completed[seq_slot] = None;
+                self.cv.notify_all();
+                return DecodeBatchPlan::Execute {
+                    items: vec![mine],
+                    batch_priority: my_priority,
+                    guard: InFlightBatchGuard::new(self, seq_slot, Vec::new()),
+                };
+            }
+
+            if st.batch_leader.is_none() {
+                st.batch_leader = Some(seq_slot);
+            }
+
+            if st.batch_leader == Some(seq_slot) {
+                let target = st.batch_target(cap);
+                let eff_deadline = match st.interactive_batch_deadline {
+                    Some(id) => my_deadline.min(id),
+                    None => my_deadline,
+                };
+                let now = Instant::now();
+                if st.pending.len() >= target || now >= eff_deadline {
+                    let items = st.claim_pending_for_caller(seq_slot, cap);
+                    let batch_priority = if items
+                        .iter()
+                        .any(|p| p.priority == RequestPriority::Interactive)
+                    {
+                        RequestPriority::Interactive
+                    } else {
+                        RequestPriority::Background
+                    };
+                    let peer_slots = items[1..].iter().map(|p| p.seq_slot).collect();
+                    self.cv.notify_all();
+                    return DecodeBatchPlan::Execute {
+                        items,
+                        batch_priority,
+                        guard: InFlightBatchGuard::new(self, seq_slot, peer_slots),
+                    };
+                }
+                let mut wait_dur = eff_deadline.saturating_duration_since(now);
+                if cancel.is_some() || my_priority == RequestPriority::Background {
+                    wait_dur = wait_dur.min(CANCEL_POLL_INTERVAL);
+                }
+                st = self
+                    .cv
+                    .wait_timeout(st, wait_dur)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            } else if cancel.is_some() || my_priority == RequestPriority::Background {
+                st = self
+                    .cv
+                    .wait_timeout(st, CANCEL_POLL_INTERVAL)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            } else {
+                st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+    #[cfg(test)]
+    fn drain_pending_batch(
+        &self,
+        max_batch: usize,
+    ) -> Option<(Vec<PendingBatchDecode>, InFlightBatchGuard<'_>)> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let first_slot = st.pending.first()?.seq_slot;
+        let items = st.claim_pending_for_caller(first_slot, max_batch);
+        if items.is_empty() {
+            return None;
+        }
+        let leader_slot = items[0].seq_slot;
+        let peer_slots = items[1..].iter().map(|p| p.seq_slot).collect();
+        self.cv.notify_all();
+        Some((
+            items,
+            InFlightBatchGuard::new(self, leader_slot, peer_slots),
+        ))
     }
 }
 
@@ -393,13 +842,17 @@ pub struct SeqSlotLease<'a> {
 impl Drop for SeqSlotLease<'_> {
     fn drop(&mut self) {
         let mut st = self.coord.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.slot_owners[self.slot] = None;
-        st.in_decode[self.slot] = false;
-        st.in_flight[self.slot] = false;
-        st.completed[self.slot] = None;
-        if st.pending.as_ref().is_some_and(|p| p.seq_slot == self.slot) {
-            st.pending = None;
+        if self.slot < st.slot_owners.len() {
+            st.slot_owners[self.slot] = None;
+            st.in_decode[self.slot] = false;
+            st.in_flight[self.slot] = false;
+            st.completed[self.slot] = None;
         }
+        st.pending.retain(|p| p.seq_slot != self.slot);
+        if st.batch_leader == Some(self.slot) {
+            st.batch_leader = None;
+        }
+        st.refresh_interactive_deadline();
         if st.verify_owner == Some(self.slot) {
             st.verify_owner = None;
         }
@@ -675,5 +1128,238 @@ pub fn mtp_k0_sync_target(has_mtp: bool, mtp_before: usize) -> Option<usize> {
         Some(mtp_before + 1)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+    use std::thread;
+
+    #[test]
+    fn four_slot_concurrent_interactive_and_background_coalescing() {
+        let coord = Arc::new(BatchCoordinator::with_max_slots(4));
+        let barrier = Arc::new(Barrier::new(4));
+        let max_batch_seen = Arc::new(AtomicUsize::new(1));
+        let total_batches = Arc::new(AtomicUsize::new(0));
+        let total_steps_done = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for tid in 0..4usize {
+            let c = Arc::clone(&coord);
+            let b = Arc::clone(&barrier);
+            let mb = Arc::clone(&max_batch_seen);
+            let tb = Arc::clone(&total_batches);
+            let td = Arc::clone(&total_steps_done);
+            handles.push(thread::spawn(move || {
+                let prio = if tid < 2 {
+                    RequestPriority::Interactive
+                } else {
+                    RequestPriority::Background
+                };
+                let lease = c.acquire_slot(prio, true);
+                let slot = lease.slot;
+                let _dp = DecodePhaseGuard::enter(&c, slot);
+                b.wait();
+                for step in 0..24u32 {
+                    let tok = (tid as u32) * 100 + step;
+                    let plan = c.try_coalesce_decode_batch(
+                        PendingBatchDecode {
+                            seq_slot: slot,
+                            token: tok,
+                            priority: prio,
+                            want_greedy: true,
+                            paired_spec_k: 0,
+                            persistent_banned: Vec::new(),
+                        },
+                        4,
+                        Duration::from_millis(20),
+                        || false,
+                        None,
+                    );
+                    let (out_tok, bs) = match plan {
+                        DecodeBatchPlan::Execute { items, guard, .. } => {
+                            let bs = items.len();
+                            mb.fetch_max(bs, Ordering::AcqRel);
+                            tb.fetch_add(1, Ordering::AcqRel);
+                            thread::sleep(Duration::from_millis(1));
+                            let my_out = items[0].token + 10_000;
+                            let peer_outs: Vec<(usize, DecodeStepOut)> = items[1..]
+                                .iter()
+                                .map(|p| (p.seq_slot, DecodeStepOut::Greedy(p.token + 10_000, 1.0)))
+                                .collect();
+                            guard.finish_ok(peer_outs, bs);
+                            (my_out, bs)
+                        }
+                        DecodeBatchPlan::Completed(res) => match res.unwrap() {
+                            (DecodeStepOut::Greedy(t, _), bs) => (t, bs),
+                            _ => panic!("unexpected decode output variant"),
+                        },
+                    };
+                    assert_eq!(out_tok, tok + 10_000);
+                    mb.fetch_max(bs, Ordering::AcqRel);
+                    td.fetch_add(1, Ordering::AcqRel);
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(total_steps_done.load(Ordering::Acquire), 96);
+        assert!(
+            max_batch_seen.load(Ordering::Acquire) >= 3,
+            "expected multi-slot coalesced batch >= 3, got {}",
+            max_batch_seen.load(Ordering::Acquire)
+        );
+        assert!(
+            total_batches.load(Ordering::Acquire) < 60,
+            "expected coalesced execution far below 96 solo steps, got {}",
+            total_batches.load(Ordering::Acquire)
+        );
+        assert_eq!(coord.active_slot_count(), 0);
+    }
+
+    #[test]
+    fn four_slot_preemption_cancellation_and_requeue_no_deadlock() {
+        let coord = Arc::new(BatchCoordinator::with_max_slots(4));
+
+        let l0 = coord.acquire_slot(RequestPriority::Background, true);
+        let l1 = coord.acquire_slot(RequestPriority::Background, true);
+        let l2 = coord.acquire_slot(RequestPriority::Background, true);
+        assert_eq!(l0.slot, 1);
+        assert_eq!(l1.slot, 2);
+        assert_eq!(l2.slot, 3);
+        assert_eq!(coord.active_slot_count(), 3);
+
+        let l_int = coord.acquire_slot(RequestPriority::Interactive, true);
+        assert_eq!(l_int.slot, 0);
+        assert!(!coord.interactive_waiting());
+        assert!(!coord.should_yield_for_interactive(1));
+        assert_eq!(coord.active_slot_count(), 4);
+
+        let cancel_waiter = Arc::new(AtomicBool::new(false));
+        let c_w = Arc::clone(&coord);
+        let cw_flag = Arc::clone(&cancel_waiter);
+        let cancelled_handle = thread::spawn(move || {
+            c_w.acquire_slot_cancellable(RequestPriority::Interactive, true, Some(&cw_flag))
+                .is_some()
+        });
+        while !coord.interactive_waiting() {
+            thread::yield_now();
+        }
+        assert!(coord.should_yield_for_interactive(1));
+        assert!(!coord.should_yield_for_interactive(0));
+        cancel_waiter.store(true, Ordering::Release);
+        assert!(!cancelled_handle.join().unwrap());
+        assert!(!coord.interactive_waiting());
+
+        let c_preempt = Arc::clone(&coord);
+        let int_acquired = Arc::new(AtomicBool::new(false));
+        let ia_c = Arc::clone(&int_acquired);
+        let int_handle = thread::spawn(move || {
+            let lease = c_preempt.acquire_slot(RequestPriority::Interactive, true);
+            ia_c.store(true, Ordering::Release);
+            let slot = lease.slot;
+            drop(lease);
+            slot
+        });
+        while !coord.interactive_waiting() {
+            thread::yield_now();
+        }
+        assert!(coord.should_yield_for_interactive(3));
+        drop(l2);
+        assert!(!coord.should_yield_for_interactive(2));
+        let got_slot = int_handle.join().unwrap();
+        assert_eq!(got_slot, 3);
+        assert!(int_acquired.load(Ordering::Acquire));
+
+        let c_req = Arc::clone(&coord);
+        let p_slot = l1.slot;
+        coord.set_in_decode(l0.slot, true);
+        coord.set_in_decode(p_slot, true);
+        let requeue_thread = thread::spawn(move || {
+            let plan = c_req.try_coalesce_decode_batch(
+                PendingBatchDecode {
+                    seq_slot: p_slot,
+                    token: 777,
+                    priority: RequestPriority::Background,
+                    want_greedy: true,
+                    paired_spec_k: 0,
+                    persistent_banned: Vec::new(),
+                },
+                4,
+                Duration::from_millis(20),
+                || false,
+                None,
+            );
+            match plan {
+                DecodeBatchPlan::Execute { items, guard, .. } => {
+                    let tok = items[0].token;
+                    guard.finish_ok(Vec::new(), items.len());
+                    tok
+                }
+                DecodeBatchPlan::Completed(res) => match res.unwrap() {
+                    (DecodeStepOut::Greedy(t, _), _) => t,
+                    _ => panic!("unexpected variant"),
+                },
+            }
+        });
+
+        let mut coalesced = None;
+        for _ in 0..200 {
+            if let Some(pair) = coord.drain_pending_batch(4) {
+                coalesced = Some(pair);
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        let (items, guard) = coalesced.expect("expected pending peer to coalesce");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].seq_slot, p_slot);
+        guard.requeue_peers(items);
+
+        assert_eq!(requeue_thread.join().unwrap(), 777);
+
+        drop(l_int);
+        drop(l1);
+        drop(l0);
+        assert_eq!(coord.active_slot_count(), 0);
+    }
+
+    #[test]
+    fn solo_background_executes_immediately_without_batch_window_wait() {
+        let coord = BatchCoordinator::with_max_slots(4);
+        let lease = coord.acquire_slot(RequestPriority::Background, true);
+        let _dp = DecodePhaseGuard::enter(&coord, lease.slot);
+
+        let t0 = Instant::now();
+        let plan = coord.try_coalesce_decode_batch(
+            PendingBatchDecode {
+                seq_slot: lease.slot,
+                token: 42,
+                priority: RequestPriority::Background,
+                want_greedy: true,
+                paired_spec_k: 0,
+                persistent_banned: Vec::new(),
+            },
+            4,
+            INTERACTIVE_PAIR_WINDOW,
+            || false,
+            None,
+        );
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(20),
+            "solo background request must not sleep for BG_BATCH_WINDOW: elapsed={elapsed:?}"
+        );
+        match plan {
+            DecodeBatchPlan::Execute { items, guard, .. } => {
+                assert_eq!(items.len(), 1);
+                guard.finish_ok(Vec::new(), 1);
+            }
+            DecodeBatchPlan::Completed(_) => panic!("solo background must execute directly"),
+        }
     }
 }

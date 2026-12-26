@@ -4,16 +4,16 @@ use crate::engine::prefix_store::{
     restore_prefix_v3,
 };
 use crate::engine::slots::{
-    BG_BATCH_WINDOW, BatchCoordinator, DecodePhaseGuard, DecodeStepOut, DraftChanceCalib,
-    INTERACTIVE_PAIR_WINDOW, PendingBatchDecode, PriorityLease, SeqSlotLease, SeqSlotTracker,
-    cancel_atomic_ref, clamp_prefix_outside_images, extend_chunk_past_images,
+    BatchCoordinator, DecodeBatchPlan, DecodePhaseGuard, DecodeStepOut, DraftChanceCalib,
+    INTERACTIVE_PAIR_WINDOW, InFlightBatchGuard, PendingBatchDecode, PriorityLease, SeqSlotLease,
+    SeqSlotTracker, cancel_atomic_ref, clamp_prefix_outside_images, extend_chunk_past_images,
     image_hashes_match_live_prefix, image_hashes_match_prefix, is_cancelled,
     longest_common_token_prefix, mtp_k0_sync_target, observe_loop_breaker_step,
     sample_logits_checked,
 };
 use crate::engine::{
     CalderaEngine, DebugTapSettings, LoadedModel, Mistral5Runtime, MtpBenchStats, RunResult,
-    StepTokenInfo, TokenStepDecision,
+    StepTokenInfo, TokenStepDecision, park_backend_slot_v3,
 };
 use crate::sampler::SamplingParams;
 use crate::{CascadeUtilityGate, EngineError, PolicyConfig, RequestPriority};
@@ -38,7 +38,7 @@ pub const B2_PREFILL_INTERLEAVE_CHUNK: usize = 2048;
 
 pub struct BackendRuntimeView<'a, B: ModelBackend> {
     pub backend: &'a mut B,
-    pub trackers: &'a mut [SeqSlotTracker; 2],
+    pub trackers: &'a mut [SeqSlotTracker],
     pub v3_store: Option<&'a V3PagedPrefixStore>,
     pub mtp_stats: &'a mut MtpBenchStats,
     pub b2_batches_executed: &'a mut u64,
@@ -60,8 +60,8 @@ pub trait BackendSlotHost<B: ModelBackend> {
     fn acquire_gate(&self, priority: RequestPriority) -> PriorityLease<'_>;
     fn should_yield_bg(&self, priority: RequestPriority) -> bool;
     fn wait_no_interactive(&self, cancel: Option<&AtomicBool>);
-    fn poll_vram_pressure(&self, protected_slots: [bool; 2], priority: RequestPriority);
-    fn finish_vram_quota(&self, protected_slots: [bool; 2]);
+    fn poll_vram_pressure(&self, protected_slots: &[bool], priority: RequestPriority);
+    fn finish_vram_quota(&self, finished_slot: usize, protected_slots: &[bool]);
     fn with_runtime<R>(
         &self,
         f: impl FnOnce(BackendRuntimeView<'_, B>) -> Result<R, EngineError>,
@@ -211,13 +211,14 @@ fn generic_preempt_bg_slot<'a, B: ModelBackend, H: BackendSlotHost<B>>(
     if priority != RequestPriority::Background || capture_trace {
         return Ok(());
     }
-    if !host.should_yield_bg(priority) && !host.batch_coord().interactive_waiting() {
-        return Ok(());
-    }
     let old_slot = slot_lease
         .as_ref()
         .ok_or_else(|| EngineError::Invalid("missing sequence slot lease".to_string()))?
         .slot;
+    if !host.should_yield_bg(priority) && !host.batch_coord().should_yield_for_interactive(old_slot)
+    {
+        return Ok(());
+    }
     {
         let _quantum = host.daemon().gpu_scheduler.acquire_quantum(
             SchedulerClass::Interactive {
@@ -230,23 +231,14 @@ fn generic_preempt_bg_slot<'a, B: ModelBackend, H: BackendSlotHost<B>>(
             view.backend.bind_current_thread()?;
             if view.backend.seq_len(old_slot) > 0 {
                 if let Some(store) = view.v3_store {
-                    let page_toks = store.page_tokens();
-                    let cur_len = view.backend.seq_len(old_slot);
-                    if cur_len >= page_toks && !cur_len.is_multiple_of(page_toks) {
-                        let aligned = (cur_len / page_toks) * page_toks;
-                        if view.backend.rewind_seq(old_slot, aligned).unwrap_or(false) {
-                            view.trackers[old_slot].truncate(aligned);
-                        }
-                    }
-                    if let Some(parkable) = view.backend.as_prefix_parkable() {
-                        let _ = park_prefix_v3(
-                            parkable,
-                            store,
-                            old_slot,
-                            &view.trackers[old_slot],
-                            true,
-                        );
-                    }
+                    let _ = park_backend_slot_v3(
+                        view.backend,
+                        &mut view.trackers[old_slot],
+                        store,
+                        old_slot,
+                        true,
+                        true,
+                    );
                 }
                 view.backend.reset_seq(old_slot)?;
                 view.trackers[old_slot] = SeqSlotTracker::default();
@@ -350,269 +342,150 @@ fn generic_preempt_bg_slot<'a, B: ModelBackend, H: BackendSlotHost<B>>(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn generic_exec_single_decode<B: ModelBackend, H: BackendSlotHost<B>>(
+fn generic_exec_decode_batch<B: ModelBackend, H: BackendSlotHost<B>>(
     host: &H,
-    seq_slot: usize,
-    token: u32,
-    want_greedy: bool,
-    persistent_banned: &[u32],
-) -> Result<(DecodeStepOut, f64), EngineError> {
+    items: &[PendingBatchDecode],
+    guard: InFlightBatchGuard<'_>,
+) -> Result<(DecodeStepOut, usize, f64), EngineError> {
+    let batch_len = items.len();
     let t0 = Instant::now();
-    let out = host.with_runtime(|view| {
+    let res: Result<Vec<DecodeStepOut>, EngineError> = host.with_runtime(|mut view| {
         view.backend.bind_current_thread()?;
-        let items = [StepBatchItem {
-            seq_slot,
-            token,
-            banned_tokens: persistent_banned,
-        }];
-        let mut outs = view.backend.decode_batch(&items, !want_greedy)?;
-        let step = outs.remove(0);
-        view.trackers[seq_slot].tokens.push(token);
-        view.trackers[seq_slot].abl4_hash = view.abl4_hash;
-        view.trackers[seq_slot].adapter_hash = view.adapter_hash;
-        if want_greedy {
-            Ok(DecodeStepOut::Greedy(step.argmax_token, step.p_max))
-        } else {
-            Ok(DecodeStepOut::Full(step.logits_f32.unwrap_or_default()))
-        }
-    })?;
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let _ = host.with_runtime(|view| {
-        if *view.ema_decode1_ms <= 0.0 {
-            *view.ema_decode1_ms = elapsed_ms;
-        } else {
-            *view.ema_decode1_ms = 0.85 * (*view.ema_decode1_ms) + 0.15 * elapsed_ms;
-        }
-        Ok(())
-    });
-    Ok((out, elapsed_ms))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn generic_exec_paired_decode<B: ModelBackend, H: BackendSlotHost<B>>(
-    host: &H,
-    slot_a: usize,
-    tok_a: u32,
-    greedy_a: bool,
-    spec_k_a: usize,
-    banned_a: &[u32],
-    slot_b: usize,
-    tok_b: u32,
-    greedy_b: bool,
-    spec_k_b: usize,
-    banned_b: &[u32],
-) -> Result<(DecodeStepOut, f64), EngineError> {
-    let t0 = Instant::now();
-    let res: Result<(DecodeStepOut, DecodeStepOut), EngineError> = host.with_runtime(|mut view| {
-        view.backend.bind_current_thread()?;
-        let both_greedy = greedy_a && greedy_b && !view.tap_enabled;
-        if both_greedy
-            && spec_k_a > 0
-            && spec_k_b > 0
+        let all_greedy = !view.tap_enabled && items.iter().all(|it| it.want_greedy);
+        if batch_len == 2
+            && all_greedy
+            && items[0].paired_spec_k > 0
+            && items[1].paired_spec_k > 0
             && let Some(spec_res) = host.exec_paired_spec_b2(
-                &mut view, slot_a, tok_a, spec_k_a, banned_a, slot_b, tok_b, spec_k_b, banned_b,
+                &mut view,
+                items[0].seq_slot,
+                items[0].token,
+                items[0].paired_spec_k,
+                &items[0].persistent_banned,
+                items[1].seq_slot,
+                items[1].token,
+                items[1].paired_spec_k,
+                &items[1].persistent_banned,
             )
         {
-            return spec_res;
+            let (oa, ob) = spec_res?;
+            return Ok(vec![oa, ob]);
         }
 
-        let items = [
-            StepBatchItem {
-                seq_slot: slot_a,
-                token: tok_a,
-                banned_tokens: banned_a,
-            },
-            StepBatchItem {
-                seq_slot: slot_b,
-                token: tok_b,
-                banned_tokens: banned_b,
-            },
-        ];
-        let mut outs = view.backend.decode_batch(&items, !both_greedy)?;
-        let step_b = outs.remove(1);
-        let step_a = outs.remove(0);
-        view.trackers[slot_a].tokens.push(tok_a);
-        view.trackers[slot_a].abl4_hash = view.abl4_hash;
-        view.trackers[slot_a].adapter_hash = view.adapter_hash;
-        view.trackers[slot_b].tokens.push(tok_b);
-        view.trackers[slot_b].abl4_hash = view.abl4_hash;
-        view.trackers[slot_b].adapter_hash = view.adapter_hash;
-        *view.b2_batches_executed += 1;
-        let oa = if both_greedy {
-            DecodeStepOut::Greedy(step_a.argmax_token, step_a.p_max)
-        } else {
-            DecodeStepOut::Full(step_a.logits_f32.unwrap_or_default())
-        };
-        let ob = if both_greedy {
-            DecodeStepOut::Greedy(step_b.argmax_token, step_b.p_max)
-        } else {
-            DecodeStepOut::Full(step_b.logits_f32.unwrap_or_default())
-        };
-        Ok((oa, ob))
+        let step_items: Vec<StepBatchItem<'_>> = items
+            .iter()
+            .map(|it| StepBatchItem {
+                seq_slot: it.seq_slot,
+                token: it.token,
+                banned_tokens: &it.persistent_banned,
+            })
+            .collect();
+        let outs = view.backend.decode_batch(&step_items, !all_greedy)?;
+        if outs.len() != batch_len {
+            return Err(EngineError::Invalid(format!(
+                "decode_batch returned {} outputs for {} items",
+                outs.len(),
+                batch_len
+            )));
+        }
+        let mut decoded = Vec::with_capacity(batch_len);
+        for (item, step) in items.iter().zip(outs) {
+            let tr = &mut view.trackers[item.seq_slot];
+            tr.tokens.push(item.token);
+            tr.abl4_hash = view.abl4_hash;
+            tr.adapter_hash = view.adapter_hash;
+            decoded.push(if all_greedy {
+                DecodeStepOut::Greedy(step.argmax_token, step.p_max)
+            } else {
+                DecodeStepOut::Full(step.logits_f32.unwrap_or_default())
+            });
+        }
+        if batch_len >= 2 {
+            *view.b2_batches_executed += 1;
+        }
+        Ok(decoded)
     });
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    match res {
-        Ok((out_a, out_b)) => {
-            {
-                let mut st = host
-                    .batch_coord()
-                    .state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                st.in_flight[slot_b] = false;
-                st.completed[slot_b] = Some(Ok(out_b));
-                host.batch_coord().cv.notify_all();
+    if batch_len == 1 && res.is_ok() {
+        let _ = host.with_runtime(|view| {
+            if *view.ema_decode1_ms <= 0.0 {
+                *view.ema_decode1_ms = elapsed_ms;
+            } else {
+                *view.ema_decode1_ms = 0.85 * (*view.ema_decode1_ms) + 0.15 * elapsed_ms;
             }
-            Ok((out_a, elapsed_ms))
+            Ok(())
+        });
+    }
+    match res {
+        Ok(mut outputs) => {
+            let my_out = outputs.remove(0);
+            guard.finish_ok(
+                items[1..].iter().map(|p| p.seq_slot).zip(outputs),
+                batch_len,
+            );
+            Ok((my_out, batch_len, elapsed_ms))
         }
         Err(e) => {
-            let msg = e.to_string();
-            {
-                let mut st = host
-                    .batch_coord()
-                    .state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                st.in_flight[slot_b] = false;
-                st.completed[slot_b] = Some(Err(msg));
-                host.batch_coord().cv.notify_all();
-            }
+            guard.finish_err(e.to_string());
             Err(e)
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn coordinate_b2_decode_step<FSingle, FPair, FEma>(
+fn coordinate_decode_batch<FExec, FEma>(
     batch_coord: &BatchCoordinator,
     daemon: &DaemonRuntime,
     model_id: &str,
-    seq_slot: usize,
-    token: u32,
-    priority: RequestPriority,
+    item: PendingBatchDecode,
     allow_bg_batch_2: bool,
     tap_enabled: bool,
-    want_greedy: bool,
-    paired_spec_k: usize,
-    persistent_banned: &[u32],
     interactive_pair_window: Duration,
     cancel: Option<&Arc<AtomicBool>>,
     wait_no_interactive: impl FnOnce(Option<&AtomicBool>),
     should_yield_bg: impl Fn(RequestPriority) -> bool,
-    mut run_single: FSingle,
-    run_pair: FPair,
+    exec_batch: FExec,
     read_ema_ms: FEma,
-) -> Result<(DecodeStepOut, f64), EngineError>
+) -> Result<(DecodeStepOut, usize, f64), EngineError>
 where
-    FSingle: FnMut(SchedulerClass) -> Result<(DecodeStepOut, f64), EngineError>,
-    FPair: FnOnce(SchedulerClass, PendingBatchDecode) -> Result<(DecodeStepOut, f64), EngineError>,
+    FExec: FnOnce(
+        SchedulerClass,
+        RequestPriority,
+        Vec<PendingBatchDecode>,
+        InFlightBatchGuard<'_>,
+    ) -> Result<(DecodeStepOut, usize, f64), EngineError>,
     FEma: FnOnce() -> f64,
 {
-    let sched_cls = scheduler_class_for(model_id, priority);
-    if !allow_bg_batch_2 || tap_enabled {
-        return run_single(sched_cls);
-    }
-    if priority == RequestPriority::Background {
+    let priority = item.priority;
+    let max_slots = batch_coord.max_slots();
+    let can_coalesce = !tap_enabled
+        && max_slots > 1
+        && (allow_bg_batch_2 || (priority == RequestPriority::Interactive && max_slots > 2));
+    if can_coalesce && priority == RequestPriority::Background {
         wait_no_interactive(cancel_atomic_ref(cancel));
     }
-
-    enum PairPlan {
-        PairWith(PendingBatchDecode),
-        WaitAsPending,
-        RunSolo,
-    }
-
-    let plan = {
-        let mut st = batch_coord.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.pending.as_ref().is_some_and(|p| p.seq_slot != seq_slot) {
-            let p = st.pending.take().unwrap();
-            st.in_flight[p.seq_slot] = true;
-            st.completed[p.seq_slot] = None;
-            batch_coord.cv.notify_all();
-            PairPlan::PairWith(p)
-        } else if st.pending.is_none()
-            && (priority == RequestPriority::Background || st.in_decode[1 - seq_slot])
-        {
-            st.in_flight[seq_slot] = false;
-            st.completed[seq_slot] = None;
-            st.pending = Some(PendingBatchDecode {
-                seq_slot,
-                token,
-                want_greedy,
-                paired_spec_k,
-                persistent_banned: persistent_banned.to_vec(),
-            });
-            batch_coord.cv.notify_all();
-            PairPlan::WaitAsPending
-        } else {
-            PairPlan::RunSolo
-        }
-    };
-
+    let max_batch = if can_coalesce { max_slots } else { 1 };
+    let plan = batch_coord.try_coalesce_decode_batch(
+        item,
+        max_batch,
+        interactive_pair_window,
+        || should_yield_bg(priority) || daemon.gpu_scheduler.should_yield_background(),
+        cancel_atomic_ref(cancel),
+    );
     match plan {
-        PairPlan::PairWith(p) => run_pair(sched_cls, p),
-        PairPlan::WaitAsPending => {
-            let window = if priority == RequestPriority::Interactive {
-                if paired_spec_k > 0 {
-                    interactive_pair_window.max(Duration::from_millis(20))
-                } else {
-                    interactive_pair_window
-                }
-            } else {
-                BG_BATCH_WINDOW
-            };
-            let deadline = Instant::now() + window;
-            let mut paired_result: Option<Result<DecodeStepOut, String>> = None;
-            {
-                let mut st = batch_coord.state.lock().unwrap_or_else(|e| e.into_inner());
-                loop {
-                    if let Some(res) = st.completed[seq_slot].take() {
-                        paired_result = Some(res);
-                        batch_coord.cv.notify_all();
-                        break;
-                    }
-                    if st.in_flight[seq_slot] {
-                        st = batch_coord.cv.wait(st).unwrap_or_else(|e| e.into_inner());
-                        continue;
-                    }
-                    if !st.pending.as_ref().is_some_and(|p| p.seq_slot == seq_slot) {
-                        break;
-                    }
-                    if priority == RequestPriority::Background
-                        && (st.interactive_waiting > 0
-                            || should_yield_bg(priority)
-                            || daemon.gpu_scheduler.should_yield_background())
-                    {
-                        st.pending = None;
-                        batch_coord.cv.notify_all();
-                        break;
-                    }
-                    if priority == RequestPriority::Interactive && !st.in_decode[1 - seq_slot] {
-                        st.pending = None;
-                        batch_coord.cv.notify_all();
-                        break;
-                    }
-                    let now = Instant::now();
-                    if now >= deadline {
-                        st.pending = None;
-                        batch_coord.cv.notify_all();
-                        break;
-                    }
-                    st = batch_coord
-                        .cv
-                        .wait_timeout(st, deadline - now)
-                        .unwrap_or_else(|e| e.into_inner())
-                        .0;
-                }
-            }
-            if let Some(res) = paired_result {
-                return Ok((res.map_err(EngineError::Invalid)?, read_ema_ms()));
-            }
-            run_single(sched_cls)
+        DecodeBatchPlan::Completed(res) => {
+            let (out, bs) = res.map_err(EngineError::Invalid)?;
+            Ok((out, bs, read_ema_ms()))
         }
-        PairPlan::RunSolo => run_single(sched_cls),
+        DecodeBatchPlan::Execute {
+            items,
+            batch_priority,
+            guard,
+        } => {
+            let sched_cls = scheduler_class_for(model_id, batch_priority);
+            exec_batch(sched_cls, batch_priority, items, guard)
+        }
     }
 }
 
@@ -628,50 +501,48 @@ fn generic_decode_step_coordinated<B: ModelBackend, H: BackendSlotHost<B>>(
     paired_spec_k: usize,
     persistent_banned: &[u32],
     cancel: Option<&Arc<AtomicBool>>,
-) -> Result<(DecodeStepOut, f64), EngineError> {
-    coordinate_b2_decode_step(
+) -> Result<(DecodeStepOut, usize, f64), EngineError> {
+    coordinate_decode_batch(
         host.batch_coord(),
         host.daemon(),
         host.model_id(),
-        seq_slot,
-        token,
-        priority,
+        PendingBatchDecode {
+            seq_slot,
+            token,
+            priority,
+            want_greedy,
+            paired_spec_k,
+            persistent_banned: persistent_banned.to_vec(),
+        },
         allow_bg_batch_2,
         tap_enabled,
-        want_greedy,
-        paired_spec_k,
-        persistent_banned,
         host.interactive_pair_window(),
         cancel,
         |c| host.wait_no_interactive(c),
         |p| host.should_yield_bg(p),
-        |cls| {
-            let _q = host
+        |cls, batch_prio, items, guard| {
+            let _verify_guard = (items.len() == 2
+                && !tap_enabled
+                && items[0].want_greedy
+                && items[1].want_greedy
+                && items[0].paired_spec_k > 0
+                && items[1].paired_spec_k > 0)
+                .then(|| host.batch_coord().acquire_verify(items[0].seq_slot));
+            let _q = match host
                 .daemon()
                 .gpu_scheduler
-                .acquire_quantum(cls, cancel_atomic_ref(cancel))?;
-            let _g = host.acquire_gate(priority);
-            generic_exec_single_decode(host, seq_slot, token, want_greedy, persistent_banned)
-        },
-        |cls, p| {
-            let _q = host
-                .daemon()
-                .gpu_scheduler
-                .acquire_quantum(cls, cancel_atomic_ref(cancel))?;
-            let _g = host.acquire_gate(priority);
-            generic_exec_paired_decode(
-                host,
-                seq_slot,
-                token,
-                want_greedy,
-                paired_spec_k,
-                persistent_banned,
-                p.seq_slot,
-                p.token,
-                p.want_greedy,
-                p.paired_spec_k,
-                &p.persistent_banned,
-            )
+                .acquire_quantum(cls, cancel_atomic_ref(cancel))
+            {
+                Ok(q) => q,
+                Err(e) => {
+                    if items.len() > 1 {
+                        guard.requeue_peers(items.into_iter().skip(1));
+                    }
+                    return Err(e);
+                }
+            };
+            let _g = host.acquire_gate(batch_prio);
+            generic_exec_decode_batch(host, &items, guard)
         },
         || {
             host.with_runtime(|view| {
@@ -850,7 +721,26 @@ where
         ))
     })?;
 
-    let mut slot_lease = Some(host.batch_coord().acquire_slot(priority, allow_bg_batch_2));
+    let Some(initial_lease) = host.batch_coord().acquire_slot_cancellable(
+        priority,
+        allow_bg_batch_2,
+        cancel_atomic_ref(cancel),
+    ) else {
+        return Ok(RunResult {
+            prompt_tokens: prompt_tokens.len(),
+            cached_tokens: 0,
+            generated_tokens: Vec::new(),
+            trace: None,
+            ttft_ns: 0,
+            decode_ns: 0,
+            hit_max_tokens: false,
+            expert_hit_pct: 100.0,
+            mtp_accepted: 0,
+            mtp_drafts: 0,
+            batch_size: 1,
+        });
+    };
+    let mut slot_lease = Some(initial_lease);
     let mut seq_slot = slot_lease.as_ref().unwrap().slot;
 
     let (encoded_media, req_image_hashes) = if images.is_empty() {
@@ -910,7 +800,7 @@ where
             .gpu_scheduler
             .acquire_quantum(sched_cls.clone(), cancel_atomic_ref(cancel))?;
         let _gate = host.acquire_gate(priority);
-        let other_busy = host.batch_coord().other_slot_busy(seq_slot);
+        let busy_slots = host.batch_coord().slot_busy_flags();
         host.with_runtime(|view| {
             view.backend.bind_current_thread()?;
             let abl4_h = view.abl4_hash;
@@ -941,11 +831,16 @@ where
                 Vec::new()
             };
 
-            let other_slot = 1 - seq_slot;
-            let other_cands = if !other_busy
-                && view.trackers[other_slot].abl4_hash == abl4_h
-                && view.trackers[other_slot].adapter_hash == adapter_h
-            {
+            let mut best_other: Option<(usize, Vec<usize>)> = None;
+            for other_slot in 0..view.trackers.len() {
+                if other_slot == seq_slot || busy_slots.get(other_slot).copied().unwrap_or(false) {
+                    continue;
+                }
+                if view.trackers[other_slot].abl4_hash != abl4_h
+                    || view.trackers[other_slot].adapter_hash != adapter_h
+                {
+                    continue;
+                }
                 let live_other = view.backend.seq_len(other_slot);
                 let raw_lcp = longest_common_token_prefix(
                     &view.trackers[other_slot].tokens,
@@ -953,20 +848,27 @@ where
                     max_reuse.min(live_other),
                 );
                 let clamped = clamp_prefix_outside_images(raw_lcp, &req_image_hashes);
-                view.trackers[other_slot].candidate_rewind_positions(
+                let cands = view.trackers[other_slot].candidate_rewind_positions(
                     clamped,
                     page_tokens,
                     &req_image_hashes,
-                )
-            } else {
-                Vec::new()
-            };
+                );
+                let top = cands.first().copied().unwrap_or(0);
+                if top
+                    > best_other
+                        .as_ref()
+                        .and_then(|(_, prev)| prev.first().copied())
+                        .unwrap_or(0)
+                {
+                    best_other = Some((other_slot, cands));
+                }
+            }
 
-            let best_live_est = self_cands
-                .first()
-                .copied()
-                .unwrap_or(0)
-                .max(other_cands.first().copied().unwrap_or(0));
+            let best_other_top = best_other
+                .as_ref()
+                .and_then(|(_, c)| c.first().copied())
+                .unwrap_or(0);
+            let best_live_est = self_cands.first().copied().unwrap_or(0).max(best_other_top);
 
             let best_v3 = view.v3_store.and_then(|store| {
                 find_best_parked_v3(
@@ -980,11 +882,12 @@ where
             });
 
             if best_v3.is_none() {
-                let top_other = other_cands.first().copied().unwrap_or(0);
                 let top_self = self_cands.first().copied().unwrap_or(0);
 
-                if top_other > top_self {
-                    for cand in &other_cands {
+                if let Some((other_slot, ref other_cands)) = best_other
+                    && best_other_top > top_self
+                {
+                    for cand in other_cands {
                         if *cand <= top_self {
                             break;
                         }
@@ -1028,23 +931,25 @@ where
                     }
                 }
 
-                for &cand in &other_cands {
-                    if view
-                        .backend
-                        .clone_seq_prefix(other_slot, seq_slot, cand)
-                        .unwrap_or(false)
-                    {
-                        view.trackers[seq_slot].tokens = prompt_tokens[..cand].to_vec();
-                        view.trackers[seq_slot].abl4_hash = abl4_h;
-                        view.trackers[seq_slot].adapter_hash = adapter_h;
-                        view.trackers[seq_slot].image_hashes = req_image_hashes
-                            .iter()
-                            .copied()
-                            .filter(|&(s, _, _)| s < cand)
-                            .collect();
-                        view.trackers[seq_slot].ckpt_positions.clear();
-                        view.trackers[seq_slot].record_ckpt_pos(cand);
-                        return Ok(cand);
+                if let Some((other_slot, ref other_cands)) = best_other {
+                    for &cand in other_cands {
+                        if view
+                            .backend
+                            .clone_seq_prefix(other_slot, seq_slot, cand)
+                            .unwrap_or(false)
+                        {
+                            view.trackers[seq_slot].tokens = prompt_tokens[..cand].to_vec();
+                            view.trackers[seq_slot].abl4_hash = abl4_h;
+                            view.trackers[seq_slot].adapter_hash = adapter_h;
+                            view.trackers[seq_slot].image_hashes = req_image_hashes
+                                .iter()
+                                .copied()
+                                .filter(|&(s, _, _)| s < cand)
+                                .collect();
+                            view.trackers[seq_slot].ckpt_positions.clear();
+                            view.trackers[seq_slot].record_ckpt_pos(cand);
+                            return Ok(cand);
+                        }
                     }
                 }
             }
@@ -1176,8 +1081,10 @@ where
                 });
             }
             let mut protected = host.batch_coord().slot_busy_flags();
-            protected[seq_slot] = true;
-            host.poll_vram_pressure(protected, priority);
+            if seq_slot < protected.len() {
+                protected[seq_slot] = true;
+            }
+            host.poll_vram_pressure(&protected, priority);
 
             generic_preempt_bg_slot(
                 host,
@@ -1193,8 +1100,8 @@ where
             seq_slot = slot_lease.as_ref().unwrap().slot;
 
             let co_resident_active = host.daemon().gpu_scheduler.has_waiters()
-                || host.daemon().active_engine_count() > 1
-                || host.batch_coord().other_slot_busy(seq_slot)
+                || host.daemon().active_vram_engine_count() > 1
+                || host.batch_coord().any_other_slot_busy(seq_slot)
                 || priority == RequestPriority::Background;
             let step_chunk = if co_resident_active {
                 host.prefill_quantum_tokens()
@@ -1311,6 +1218,7 @@ where
     let t_decode_start = Instant::now();
     let mut last_decode_log = t_decode_start;
     let mut last_decode_log_tok = 0usize;
+    let mut max_batch_seen = 1usize;
 
     let decode_res: Result<(), EngineError> = (|| {
         if max_new_tokens == 0 {
@@ -1326,7 +1234,7 @@ where
             .with_runtime(|view| Ok(*view.ema_decode1_ms))
             .unwrap_or(0.0);
 
-        if !host.batch_coord().other_slot_busy(seq_slot) {
+        if !host.batch_coord().any_other_slot_busy(seq_slot) {
             let _ = host.with_runtime(|view| {
                 *view.utility_gate = req_utility_gate;
                 Ok(())
@@ -1339,8 +1247,10 @@ where
                 break;
             }
             let mut protected = host.batch_coord().slot_busy_flags();
-            protected[seq_slot] = true;
-            host.poll_vram_pressure(protected, priority);
+            if seq_slot < protected.len() {
+                protected[seq_slot] = true;
+            }
+            host.poll_vram_pressure(&protected, priority);
 
             if generated.len() >= max_new_tokens {
                 hit_max_tokens = true;
@@ -1409,11 +1319,7 @@ where
                         generated.len(),
                         win_toks as f64 / win_secs,
                         generated.len() as f64 / secs,
-                        if host.batch_coord().other_slot_busy(seq_slot) {
-                            2
-                        } else {
-                            1
-                        },
+                        host.batch_coord().active_slot_count().max(1),
                     ),
                 );
                 last_decode_log = now_log;
@@ -1476,7 +1382,7 @@ where
                 && active_sampling.min_p <= 0.0
                 && !capture_trace
                 && !tap_enabled
-                && !host.batch_coord().other_slot_in_decode(seq_slot);
+                && !host.batch_coord().any_other_slot_in_decode(seq_slot);
             let want_draft = can_spec && req_utility_gate.should_draft();
 
             if !want_draft {
@@ -1497,7 +1403,7 @@ where
                 } else {
                     0
                 };
-                let (step_out, d1_ms) = generic_decode_step_coordinated(
+                let (step_out, step_batch, d1_ms) = generic_decode_step_coordinated(
                     host,
                     seq_slot,
                     tok_0,
@@ -1509,6 +1415,7 @@ where
                     persistent_banned_tokens,
                     cancel,
                 )?;
+                max_batch_seen = max_batch_seen.max(step_batch);
                 let sd_ns = t_sd.elapsed().as_nanos() as u64;
                 let mut burst_stopped = false;
                 let mut did_burst = false;
@@ -1908,7 +1815,7 @@ where
                 if hashes_unchanged
                     && !capture_trace
                     && !view.tap_enabled
-                    && !host.batch_coord().other_slot_busy(seq_slot)
+                    && !host.batch_coord().any_other_slot_busy(seq_slot)
                     && page_tokens > 0
                     && view.trackers[seq_slot].tokens.len() >= page_tokens
                     && cur_len >= page_tokens
@@ -1931,7 +1838,9 @@ where
             };
             let ma = view.mtp_stats.total_accepted.saturating_sub(start_mtp_acc);
             let md = view.mtp_stats.total_drafts.saturating_sub(start_mtp_drafts);
-            let bs = if *view.b2_batches_executed > start_b2 {
+            let bs = if max_batch_seen >= 2 {
+                max_batch_seen
+            } else if *view.b2_batches_executed > start_b2 {
                 2
             } else {
                 1
@@ -1940,8 +1849,10 @@ where
         })?;
 
         let mut protected = host.batch_coord().slot_busy_flags();
-        protected[seq_slot] = true;
-        host.finish_vram_quota(protected);
+        if seq_slot < protected.len() {
+            protected[seq_slot] = true;
+        }
+        host.finish_vram_quota(seq_slot, &protected);
         metrics
     };
     drop(slot_lease);
@@ -1996,72 +1907,86 @@ macro_rules! impl_engine_host_common {
                 .gpu_scheduler
                 .wait_until_no_interactive_or_aux(cancel);
         }
-        fn poll_vram_pressure(&self, protected_slots: [bool; 2], priority: RequestPriority) {
+        impl_engine_host_common!(@vram $protect_mode);
+    };
+    (@vram cpu) => {
+        fn poll_vram_pressure(&self, _protected_slots: &[bool], _priority: RequestPriority) {}
+        fn finish_vram_quota(&self, _finished_slot: usize, _protected_slots: &[bool]) {}
+    };
+    (@vram clear) => {
+        fn poll_vram_pressure(&self, protected_slots: &[bool], priority: RequestPriority) {
             self.0
                 .poll_pending_vram_if_needed(protected_slots, priority);
         }
-        fn finish_vram_quota(&self, protected_slots: [bool; 2]) {
-            let eff = impl_engine_host_common!(@slots $protect_mode, protected_slots);
+        fn finish_vram_quota(&self, finished_slot: usize, protected_slots: &[bool]) {
+            let mut eff = protected_slots.to_vec();
+            if finished_slot < eff.len() {
+                eff[finished_slot] = false;
+            }
             let mut guard = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.update_vram_peak();
-            guard.apply_pending_vram_pressure(eff, &self.0.pending_vram, &self.0.daemon);
-            let _ = guard.enforce_vram_quota(eff);
+            guard.apply_pending_vram_pressure(&eff, &self.0.pending_vram, &self.0.daemon);
+            let _ = guard.enforce_vram_quota(&eff);
         }
     };
-    (@slots clear, $p:ident) => {{
-        let _ = $p;
-        [false, false]
-    }};
-    (@slots keep, $p:ident) => {
-        $p
+    (@vram keep) => {
+        fn poll_vram_pressure(&self, protected_slots: &[bool], priority: RequestPriority) {
+            self.0
+                .poll_pending_vram_if_needed(protected_slots, priority);
+        }
+        fn finish_vram_quota(&self, _finished_slot: usize, protected_slots: &[bool]) {
+            let mut guard = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.update_vram_peak();
+            guard.apply_pending_vram_pressure(protected_slots, &self.0.pending_vram, &self.0.daemon);
+            let _ = guard.enforce_vram_quota(protected_slots);
+        }
+    };
+}
+
+macro_rules! impl_gpu_with_runtime {
+    ($model:ty, $variant:ident) => {
+        fn with_runtime<R>(
+            &self,
+            f: impl FnOnce(BackendRuntimeView<'_, $model>) -> Result<R, EngineError>,
+        ) -> Result<R, EngineError> {
+            let mut guard = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let inner = &mut *guard;
+            let abl4_hash = inner.abl4_hash;
+            let adapter_hash = inner.adapter_hash;
+            let tap_enabled = inner.debug_taps.enabled;
+            let debug_taps = inner.debug_taps.clone();
+            let burst_stop_tokens = inner.paired_burst_stop_tokens.clone();
+            let Some(crate::engine::ActiveModelContext::Gpu(ref mut gpu)) = inner.active else {
+                return Err(EngineError::Invalid("gpu context is released".to_string()));
+            };
+            let LoadedModel::$variant(ref mut rt) = gpu.loaded else {
+                return Err(EngineError::Invalid("unexpected model variant".to_string()));
+            };
+            let res = f(BackendRuntimeView {
+                backend: &mut rt.model,
+                trackers: &mut rt.slots.seq_trackers,
+                v3_store: rt.slots.v3_store.as_ref(),
+                mtp_stats: &mut rt.slots.mtp_stats,
+                b2_batches_executed: &mut rt.slots.b2_batches_executed,
+                ema_decode1_ms: &mut rt.slots.ema_decode1_ms,
+                abl4_hash,
+                adapter_hash,
+                tap_enabled,
+                debug_taps,
+                burst_stop_tokens,
+                loop_breaker_events: &mut inner.loop_breaker_events,
+                utility_gate: &mut inner.utility_gate,
+            });
+            inner.update_vram_peak();
+            res
+        }
     };
 }
 
 pub(crate) struct CpuDenseGqaHost<'a>(pub(crate) &'a CalderaEngine);
 
 impl BackendSlotHost<CpuDenseGqaBackend> for CpuDenseGqaHost<'_> {
-    fn model_id(&self) -> &str {
-        &self.0.model_config.model_id
-    }
-
-    fn daemon(&self) -> &Arc<DaemonRuntime> {
-        &self.0.daemon
-    }
-
-    fn batch_coord(&self) -> &BatchCoordinator {
-        &self.0.batch_coord
-    }
-
-    fn policy(&self) -> PolicyConfig {
-        self.0
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .policy
-            .clone()
-    }
-
-    fn acquire_gate(&self, priority: RequestPriority) -> PriorityLease<'_> {
-        self.0.gate.acquire(priority)
-    }
-
-    fn should_yield_bg(&self, priority: RequestPriority) -> bool {
-        self.0.gate.should_yield(priority)
-            || (priority == RequestPriority::Background
-                && self.0.daemon.gpu_scheduler.should_yield_background())
-    }
-
-    fn wait_no_interactive(&self, cancel: Option<&AtomicBool>) {
-        self.0.gate.wait_until_no_interactive();
-        self.0
-            .daemon
-            .gpu_scheduler
-            .wait_until_no_interactive_or_aux(cancel);
-    }
-
-    fn poll_vram_pressure(&self, _protected_slots: [bool; 2], _priority: RequestPriority) {}
-
-    fn finish_vram_quota(&self, _protected_slots: [bool; 2]) {}
+    impl_engine_host_common!(cpu);
 
     fn prefill_quantum_tokens(&self) -> usize {
         32
@@ -2092,11 +2017,11 @@ impl BackendSlotHost<CpuDenseGqaBackend> for CpuDenseGqaHost<'_> {
         };
         f(BackendRuntimeView {
             backend: &mut cpu.model,
-            trackers: &mut cpu.seq_trackers,
-            v3_store: None,
-            mtp_stats: &mut cpu.mtp_stats,
-            b2_batches_executed: &mut cpu.b2_batches_executed,
-            ema_decode1_ms: &mut cpu.ema_decode1_ms,
+            trackers: &mut cpu.slots.seq_trackers,
+            v3_store: cpu.slots.v3_store.as_ref(),
+            mtp_stats: &mut cpu.slots.mtp_stats,
+            b2_batches_executed: &mut cpu.slots.b2_batches_executed,
+            ema_decode1_ms: &mut cpu.slots.ema_decode1_ms,
             abl4_hash,
             adapter_hash,
             tap_enabled,
@@ -2130,42 +2055,7 @@ pub(crate) struct DenseGqaHost<'a>(pub(crate) &'a CalderaEngine);
 
 impl BackendSlotHost<DenseGqaModel> for DenseGqaHost<'_> {
     impl_engine_host_common!(clear);
-
-    fn with_runtime<R>(
-        &self,
-        f: impl FnOnce(BackendRuntimeView<'_, DenseGqaModel>) -> Result<R, EngineError>,
-    ) -> Result<R, EngineError> {
-        let mut guard = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let inner = &mut *guard;
-        let abl4_hash = inner.abl4_hash;
-        let adapter_hash = inner.adapter_hash;
-        let tap_enabled = inner.debug_taps.enabled;
-        let debug_taps = inner.debug_taps.clone();
-        let burst_stop_tokens = inner.paired_burst_stop_tokens.clone();
-        let Some(crate::engine::ActiveModelContext::Gpu(ref mut gpu)) = inner.active else {
-            return Err(EngineError::Invalid("gpu context is released".to_string()));
-        };
-        let LoadedModel::DenseGqa(ref mut dg) = gpu.loaded else {
-            return Err(EngineError::Invalid("unexpected model variant".to_string()));
-        };
-        let res = f(BackendRuntimeView {
-            backend: &mut dg.model,
-            trackers: &mut dg.seq_trackers,
-            v3_store: None,
-            mtp_stats: &mut dg.mtp_stats,
-            b2_batches_executed: &mut dg.b2_batches_executed,
-            ema_decode1_ms: &mut dg.ema_decode1_ms,
-            abl4_hash,
-            adapter_hash,
-            tap_enabled,
-            debug_taps,
-            burst_stop_tokens,
-            loop_breaker_events: &mut inner.loop_breaker_events,
-            utility_gate: &mut inner.utility_gate,
-        });
-        inner.update_vram_peak();
-        res
-    }
+    impl_gpu_with_runtime!(DenseGqaModel, DenseGqa);
 
     fn effective_spec_depth(&self, policy_spec_depth: usize, max_draft_depth: usize) -> usize {
         if policy_spec_depth == 3 && max_draft_depth > 3 {
@@ -2319,42 +2209,7 @@ pub(crate) struct HybridMoeHost<'a>(pub(crate) &'a CalderaEngine);
 
 impl BackendSlotHost<HybridMoeGgufModel> for HybridMoeHost<'_> {
     impl_engine_host_common!(keep);
-
-    fn with_runtime<R>(
-        &self,
-        f: impl FnOnce(BackendRuntimeView<'_, HybridMoeGgufModel>) -> Result<R, EngineError>,
-    ) -> Result<R, EngineError> {
-        let mut guard = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let inner = &mut *guard;
-        let abl4_hash = inner.abl4_hash;
-        let adapter_hash = inner.adapter_hash;
-        let tap_enabled = inner.debug_taps.enabled;
-        let debug_taps = inner.debug_taps.clone();
-        let burst_stop_tokens = inner.paired_burst_stop_tokens.clone();
-        let Some(crate::engine::ActiveModelContext::Gpu(ref mut gpu)) = inner.active else {
-            return Err(EngineError::Invalid("gpu context is released".to_string()));
-        };
-        let LoadedModel::HybridMoe(ref mut hm) = gpu.loaded else {
-            return Err(EngineError::Invalid("unexpected model variant".to_string()));
-        };
-        let res = f(BackendRuntimeView {
-            backend: &mut hm.model,
-            trackers: &mut hm.seq_trackers,
-            v3_store: None,
-            mtp_stats: &mut hm.mtp_stats,
-            b2_batches_executed: &mut hm.b2_batches_executed,
-            ema_decode1_ms: &mut hm.ema_decode1_ms,
-            abl4_hash,
-            adapter_hash,
-            tap_enabled,
-            debug_taps,
-            burst_stop_tokens,
-            loop_breaker_events: &mut inner.loop_breaker_events,
-            utility_gate: &mut inner.utility_gate,
-        });
-        inner.update_vram_peak();
-        res
-    }
+    impl_gpu_with_runtime!(HybridMoeGgufModel, HybridMoe);
 
     fn retain_on_complete(
         &self,
@@ -2379,6 +2234,7 @@ pub(crate) struct Qwen4Host<'a>(pub(crate) &'a CalderaEngine);
 
 impl BackendSlotHost<Qwen4Model> for Qwen4Host<'_> {
     impl_engine_host_common!(keep);
+    impl_gpu_with_runtime!(Qwen4Model, Qwen4);
 
     fn interactive_pair_window(&self) -> Duration {
         Duration::from_millis(25)
@@ -2386,42 +2242,6 @@ impl BackendSlotHost<Qwen4Model> for Qwen4Host<'_> {
 
     fn min_utility_ratio(&self) -> f64 {
         0.50
-    }
-
-    fn with_runtime<R>(
-        &self,
-        f: impl FnOnce(BackendRuntimeView<'_, Qwen4Model>) -> Result<R, EngineError>,
-    ) -> Result<R, EngineError> {
-        let mut guard = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let inner = &mut *guard;
-        let abl4_hash = inner.abl4_hash;
-        let adapter_hash = inner.adapter_hash;
-        let tap_enabled = inner.debug_taps.enabled;
-        let debug_taps = inner.debug_taps.clone();
-        let burst_stop_tokens = inner.paired_burst_stop_tokens.clone();
-        let Some(crate::engine::ActiveModelContext::Gpu(ref mut gpu)) = inner.active else {
-            return Err(EngineError::Invalid("gpu context is released".to_string()));
-        };
-        let LoadedModel::Qwen4(ref mut q4) = gpu.loaded else {
-            return Err(EngineError::Invalid("unexpected model variant".to_string()));
-        };
-        let res = f(BackendRuntimeView {
-            backend: &mut q4.model,
-            trackers: &mut q4.seq_trackers,
-            v3_store: Some(&q4.v3_store),
-            mtp_stats: &mut q4.mtp_stats,
-            b2_batches_executed: &mut q4.b2_batches_executed,
-            ema_decode1_ms: &mut q4.ema_decode1_ms,
-            abl4_hash,
-            adapter_hash,
-            tap_enabled,
-            debug_taps,
-            burst_stop_tokens,
-            loop_breaker_events: &mut inner.loop_breaker_events,
-            utility_gate: &mut inner.utility_gate,
-        });
-        inner.update_vram_peak();
-        res
     }
 
     fn effective_spec_depth(&self, policy_spec_depth: usize, max_draft_depth: usize) -> usize {
@@ -2606,6 +2426,7 @@ pub(crate) struct MuseGlimmerHost<'a>(pub(crate) &'a CalderaEngine);
 
 impl BackendSlotHost<MuseGlimmerModel> for MuseGlimmerHost<'_> {
     impl_engine_host_common!(keep);
+    impl_gpu_with_runtime!(MuseGlimmerModel, MuseGlimmer);
 
     fn min_utility_ratio(&self) -> f64 {
         0.60
@@ -2617,42 +2438,6 @@ impl BackendSlotHost<MuseGlimmerModel> for MuseGlimmerHost<'_> {
         } else {
             policy_spec_depth.min(max_draft_depth)
         }
-    }
-
-    fn with_runtime<R>(
-        &self,
-        f: impl FnOnce(BackendRuntimeView<'_, MuseGlimmerModel>) -> Result<R, EngineError>,
-    ) -> Result<R, EngineError> {
-        let mut guard = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let inner = &mut *guard;
-        let abl4_hash = inner.abl4_hash;
-        let adapter_hash = inner.adapter_hash;
-        let tap_enabled = inner.debug_taps.enabled;
-        let debug_taps = inner.debug_taps.clone();
-        let burst_stop_tokens = inner.paired_burst_stop_tokens.clone();
-        let Some(crate::engine::ActiveModelContext::Gpu(ref mut gpu)) = inner.active else {
-            return Err(EngineError::Invalid("gpu context is released".to_string()));
-        };
-        let LoadedModel::MuseGlimmer(ref mut mg) = gpu.loaded else {
-            return Err(EngineError::Invalid("unexpected model variant".to_string()));
-        };
-        let res = f(BackendRuntimeView {
-            backend: &mut mg.model,
-            trackers: &mut mg.seq_trackers,
-            v3_store: Some(&mg.v3_store),
-            mtp_stats: &mut mg.mtp_stats,
-            b2_batches_executed: &mut mg.b2_batches_executed,
-            ema_decode1_ms: &mut mg.ema_decode1_ms,
-            abl4_hash,
-            adapter_hash,
-            tap_enabled,
-            debug_taps,
-            burst_stop_tokens,
-            loop_breaker_events: &mut inner.loop_breaker_events,
-            utility_gate: &mut inner.utility_gate,
-        });
-        inner.update_vram_peak();
-        res
     }
 
     fn prefill_trace_override(
@@ -2716,14 +2501,18 @@ impl BackendSlotHost<MuseGlimmerModel> for MuseGlimmerHost<'_> {
         k_b: usize,
         banned_b: &[u32],
     ) -> Option<Result<(DecodeStepOut, DecodeStepOut), EngineError>> {
-        if banned_a.len() > 16 || banned_b.len() > 16 || !view.backend.has_dflash() {
+        if banned_a.len() > 16
+            || banned_b.len() > 16
+            || slot_a >= caldera_models::muse_glimmer::GLIMMER_MAX_BATCH
+            || slot_b >= caldera_models::muse_glimmer::GLIMMER_MAX_BATCH
+            || !view.backend.has_dflash()
+        {
             return None;
         }
         let paired_k = k_a.min(k_b).min(view.backend.dflash_max_depth()).min(15);
         if paired_k == 0 {
             return None;
         }
-        let _verify_guard = self.0.batch_coord.acquire_verify(slot_a);
         let run = (|| -> Result<Option<(DecodeStepOut, DecodeStepOut)>, EngineError> {
             let t_dr = Instant::now();
             let pairs_a = view.backend.draft_dflash2_slot(slot_a, tok_a, paired_k)?;
@@ -2741,9 +2530,11 @@ impl BackendSlotHost<MuseGlimmerModel> for MuseGlimmerHost<'_> {
             ver_b.push(tok_b);
             ver_b.extend_from_slice(&drafts_b);
 
-            let mut banned_per_slot: [&[u32]; 2] = [&[], &[]];
-            banned_per_slot[slot_a] = banned_a;
-            banned_per_slot[slot_b] = banned_b;
+            let mut banned_vec: Vec<&[u32]> = vec![&[]; slot_a.max(slot_b) + 1];
+            banned_vec[slot_a] = banned_a;
+            banned_vec[slot_b] = banned_b;
+            let banned_per_slot: [&[u32]; caldera_models::muse_glimmer::GLIMMER_MAX_BATCH] =
+                std::array::from_fn(|i| banned_vec.get(i).copied().unwrap_or(&[]));
 
             let t_ver = Instant::now();
             let seg_outs = view.backend.forward_decode_segments_per_slot(
@@ -2869,13 +2660,16 @@ pub(crate) fn park_mistral5_slot_v3(
     seq_slot: usize,
     force_disk: bool,
 ) -> Result<(), EngineError> {
-    let _ = park_prefix_v3(
-        &mut m5.model,
-        &m5.v3_store,
-        seq_slot,
-        &m5.seq_trackers[seq_slot],
-        force_disk,
-    )?;
+    if let Some(store) = m5.slots.v3_store.as_ref() {
+        let _ = park_backend_slot_v3(
+            &mut m5.model,
+            &mut m5.slots.seq_trackers[seq_slot],
+            store,
+            seq_slot,
+            force_disk,
+            false,
+        )?;
+    }
     Ok(())
 }
 
@@ -2950,7 +2744,7 @@ impl CalderaEngine {
             }
             p_cur = p_end;
         }
-        m5.seq_trackers[seq_slot] = SeqSlotTracker {
+        m5.slots.seq_trackers[seq_slot] = SeqSlotTracker {
             tokens: context_tokens.to_vec(),
             abl4_hash: abl4_h,
             adapter_hash: adapter_h,
@@ -2972,19 +2766,21 @@ impl CalderaEngine {
         paired_spec_k: usize,
         persistent_banned: &[u32],
         cancel: Option<&Arc<AtomicBool>>,
-    ) -> Result<(DecodeStepOut, f64), EngineError> {
-        coordinate_b2_decode_step(
+    ) -> Result<(DecodeStepOut, usize, f64), EngineError> {
+        coordinate_decode_batch(
             &self.batch_coord,
             &self.daemon,
             &self.model_config.model_id,
-            seq_slot,
-            token,
-            priority,
+            PendingBatchDecode {
+                seq_slot,
+                token,
+                priority,
+                want_greedy,
+                paired_spec_k,
+                persistent_banned: persistent_banned.to_vec(),
+            },
             allow_bg_batch_2,
             tap_enabled,
-            want_greedy,
-            paired_spec_k,
-            persistent_banned,
             INTERACTIVE_PAIR_WINDOW,
             cancel,
             |c| {
@@ -2994,37 +2790,68 @@ impl CalderaEngine {
                     .wait_until_no_interactive_or_aux(c);
             },
             |p| self.gate.should_yield(p),
-            |cls| {
-                let _q = self
+            |cls, batch_prio, items, guard| {
+                let _verify_guard = (items.len() == 2
+                    && !tap_enabled
+                    && items[0].want_greedy
+                    && items[1].want_greedy
+                    && items[0].paired_spec_k > 0
+                    && items[1].paired_spec_k > 0)
+                    .then(|| self.batch_coord.acquire_verify(items[0].seq_slot));
+                let _q = match self
                     .daemon
                     .gpu_scheduler
-                    .acquire_quantum(cls, cancel_atomic_ref(cancel))?;
-                let _l = self.gate.acquire(priority);
-                self.exec_single_decode_m5(seq_slot, token, want_greedy, persistent_banned)
-            },
-            |cls, p| {
-                let _q = self
-                    .daemon
-                    .gpu_scheduler
-                    .acquire_quantum(cls, cancel_atomic_ref(cancel))?;
-                let _l = self.gate.acquire(priority);
-                self.exec_paired_decode_m5(
-                    seq_slot,
-                    token,
-                    want_greedy,
-                    paired_spec_k,
-                    persistent_banned,
-                    p.seq_slot,
-                    p.token,
-                    p.want_greedy,
-                    p.paired_spec_k,
-                    &p.persistent_banned,
-                )
+                    .acquire_quantum(cls, cancel_atomic_ref(cancel))
+                {
+                    Ok(q) => q,
+                    Err(e) => {
+                        if items.len() > 1 {
+                            guard.requeue_peers(items.into_iter().skip(1));
+                        }
+                        return Err(e);
+                    }
+                };
+                let _l = self.gate.acquire(batch_prio);
+                if items.len() == 2 {
+                    let a = &items[0];
+                    let b = &items[1];
+                    self.exec_paired_decode_m5(
+                        a.seq_slot,
+                        a.token,
+                        a.want_greedy,
+                        a.paired_spec_k,
+                        &a.persistent_banned,
+                        b.seq_slot,
+                        b.token,
+                        b.want_greedy,
+                        b.paired_spec_k,
+                        &b.persistent_banned,
+                        guard,
+                    )
+                } else {
+                    let a = &items[0];
+                    let res = self.exec_single_decode_m5(
+                        a.seq_slot,
+                        a.token,
+                        a.want_greedy,
+                        &a.persistent_banned,
+                    );
+                    match res {
+                        Ok((out, ms)) => {
+                            guard.finish_ok(Vec::new(), 1);
+                            Ok((out, 1, ms))
+                        }
+                        Err(e) => {
+                            guard.finish_err(e.to_string());
+                            Err(e)
+                        }
+                    }
+                }
             },
             || {
                 let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(LoadedModel::Mistral5(m5)) = guard.loaded_ref() {
-                    m5.ema_decode1_ms.max(0.1)
+                    m5.slots.ema_decode1_ms.max(0.1)
                 } else {
                     1.0
                 }
@@ -3074,9 +2901,9 @@ impl CalderaEngine {
                 let mut outs = m5.model.decode_batch(&[(seq_slot, token)], &mut tap)?;
                 DecodeStepOut::Full(outs.remove(0).logits)
             };
-            m5.seq_trackers[seq_slot].tokens.push(token);
-            m5.seq_trackers[seq_slot].abl4_hash = abl4_h;
-            m5.seq_trackers[seq_slot].adapter_hash = adapter_h;
+            m5.slots.seq_trackers[seq_slot].tokens.push(token);
+            m5.slots.seq_trackers[seq_slot].abl4_hash = abl4_h;
+            m5.slots.seq_trackers[seq_slot].adapter_hash = adapter_h;
             if let Some(target_len) = prev_mtp {
                 m5.model.commit_mtp_k0_gpu(seq_slot, target_len, token)?;
             }
@@ -3084,10 +2911,10 @@ impl CalderaEngine {
         };
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         if let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut() {
-            if m5.ema_decode1_ms <= 0.0 {
-                m5.ema_decode1_ms = elapsed_ms;
+            if m5.slots.ema_decode1_ms <= 0.0 {
+                m5.slots.ema_decode1_ms = elapsed_ms;
             } else {
-                m5.ema_decode1_ms = 0.85 * m5.ema_decode1_ms + 0.15 * elapsed_ms;
+                m5.slots.ema_decode1_ms = 0.85 * m5.slots.ema_decode1_ms + 0.15 * elapsed_ms;
             }
         }
         inner.ngram_index.push(token);
@@ -3108,7 +2935,8 @@ impl CalderaEngine {
         greedy_b: bool,
         spec_k_b: usize,
         banned_b: &[u32],
-    ) -> Result<(DecodeStepOut, f64), EngineError> {
+        batch_guard: InFlightBatchGuard<'_>,
+    ) -> Result<(DecodeStepOut, usize, f64), EngineError> {
         let t0 = Instant::now();
         let res = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -3143,7 +2971,6 @@ impl CalderaEngine {
                             paired_k -= 1;
                         }
                         if use_greedy && paired_k > 0 && has_mtp {
-                            let _verify_guard = self.batch_coord.acquire_verify(slot_a);
                             let mtp_before_a = m5.model.mtp_pos(slot_a);
                             let mtp_before_b = m5.model.mtp_pos(slot_b);
                             let t_dr = Instant::now();
@@ -3251,29 +3078,29 @@ impl CalderaEngine {
                             }
                             let commit_ns = t_cm.elapsed().as_nanos() as u64;
 
-                            m5.seq_trackers[slot_a]
+                            m5.slots.seq_trackers[slot_a]
                                 .tokens
                                 .extend_from_slice(&ver_a[..1 + acc_a]);
-                            m5.seq_trackers[slot_a].abl4_hash = abl4_h;
-                            m5.seq_trackers[slot_a].adapter_hash = adapter_h;
-                            m5.seq_trackers[slot_b]
+                            m5.slots.seq_trackers[slot_a].abl4_hash = abl4_h;
+                            m5.slots.seq_trackers[slot_a].adapter_hash = adapter_h;
+                            m5.slots.seq_trackers[slot_b]
                                 .tokens
                                 .extend_from_slice(&ver_b[..1 + acc_b]);
-                            m5.seq_trackers[slot_b].abl4_hash = abl4_h;
-                            m5.seq_trackers[slot_b].adapter_hash = adapter_h;
+                            m5.slots.seq_trackers[slot_b].abl4_hash = abl4_h;
+                            m5.slots.seq_trackers[slot_b].adapter_hash = adapter_h;
 
-                            m5.b2_batches_executed += 1;
+                            m5.slots.b2_batches_executed += 1;
                             let trials = ((acc_a + 1).min(paired_k) + (acc_b + 1).min(paired_k))
                                 .max(1) as f64;
                             let step_p = ((acc_a + acc_b) as f64) / trials;
                             m5.paired_ema_p = 0.75 * m5.paired_ema_p + 0.25 * step_p;
-                            m5.mtp_stats.spec_steps += 1;
-                            m5.mtp_stats.total_drafts += (2 * paired_k) as u64;
-                            m5.mtp_stats.total_accepted += (acc_a + acc_b) as u64;
-                            m5.mtp_stats.draft_ns += draft_ns;
-                            m5.mtp_stats.verify_ns += verify_ns;
-                            m5.mtp_stats.replay_ns += replay_ns;
-                            m5.mtp_stats.commit_ns += commit_ns;
+                            m5.slots.mtp_stats.spec_steps += 1;
+                            m5.slots.mtp_stats.total_drafts += (2 * paired_k) as u64;
+                            m5.slots.mtp_stats.total_accepted += (acc_a + acc_b) as u64;
+                            m5.slots.mtp_stats.draft_ns += draft_ns;
+                            m5.slots.mtp_stats.verify_ns += verify_ns;
+                            m5.slots.mtp_stats.replay_ns += replay_ns;
+                            m5.slots.mtp_stats.commit_ns += commit_ns;
 
                             return Ok((
                                 DecodeStepOut::GreedyBurst {
@@ -3328,19 +3155,19 @@ impl CalderaEngine {
                             let oa = DecodeStepOut::Full(outs.remove(0).logits);
                             (oa, ob)
                         };
-                        m5.seq_trackers[slot_a].tokens.push(tok_a);
-                        m5.seq_trackers[slot_a].abl4_hash = abl4_h;
-                        m5.seq_trackers[slot_a].adapter_hash = adapter_h;
-                        m5.seq_trackers[slot_b].tokens.push(tok_b);
-                        m5.seq_trackers[slot_b].abl4_hash = abl4_h;
-                        m5.seq_trackers[slot_b].adapter_hash = adapter_h;
+                        m5.slots.seq_trackers[slot_a].tokens.push(tok_a);
+                        m5.slots.seq_trackers[slot_a].abl4_hash = abl4_h;
+                        m5.slots.seq_trackers[slot_a].adapter_hash = adapter_h;
+                        m5.slots.seq_trackers[slot_b].tokens.push(tok_b);
+                        m5.slots.seq_trackers[slot_b].abl4_hash = abl4_h;
+                        m5.slots.seq_trackers[slot_b].adapter_hash = adapter_h;
                         if let Some(target_len) = prev_mtp_a {
                             m5.model.commit_mtp_k0_gpu(slot_a, target_len, tok_a)?;
                         }
                         if let Some(target_len) = prev_mtp_b {
                             m5.model.commit_mtp_k0_gpu(slot_b, target_len, tok_b)?;
                         }
-                        m5.b2_batches_executed += 1;
+                        m5.slots.b2_batches_executed += 1;
                         Ok((out_a, out_b))
                     })(
                     );
@@ -3357,30 +3184,11 @@ impl CalderaEngine {
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         match res {
             Ok((out_a, out_b)) => {
-                {
-                    let mut st = self
-                        .batch_coord
-                        .state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    st.in_flight[slot_b] = false;
-                    st.completed[slot_b] = Some(Ok(out_b));
-                    self.batch_coord.cv.notify_all();
-                }
-                Ok((out_a, elapsed_ms))
+                batch_guard.finish_ok([(slot_b, out_b)], 2);
+                Ok((out_a, 2, elapsed_ms))
             }
             Err(e) => {
-                let msg = e.to_string();
-                {
-                    let mut st = self
-                        .batch_coord
-                        .state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    st.in_flight[slot_b] = false;
-                    st.completed[slot_b] = Some(Err(msg));
-                    self.batch_coord.cv.notify_all();
-                }
+                batch_guard.finish_err(e.to_string());
                 Err(e)
             }
         }
@@ -3401,16 +3209,16 @@ impl CalderaEngine {
         if priority != RequestPriority::Background || capture_trace {
             return Ok(());
         }
-        if !self.gate.should_yield(priority)
-            && !self.batch_coord.interactive_waiting()
-            && !self.daemon.gpu_scheduler.should_yield_background()
-        {
-            return Ok(());
-        }
         let old_slot = slot_lease
             .as_ref()
             .ok_or_else(|| EngineError::Invalid("missing seq slot lease".to_string()))?
             .slot;
+        if !self.gate.should_yield(priority)
+            && !self.batch_coord.should_yield_for_interactive(old_slot)
+            && !self.daemon.gpu_scheduler.should_yield_background()
+        {
+            return Ok(());
+        }
         {
             let _quantum = self.daemon.gpu_scheduler.acquire_quantum(
                 SchedulerClass::Interactive {
@@ -3427,7 +3235,7 @@ impl CalderaEngine {
             {
                 let _ = park_mistral5_slot_v3(m5, old_slot, true);
                 m5.model.reset_seq(old_slot)?;
-                m5.seq_trackers[old_slot] = SeqSlotTracker::default();
+                m5.slots.seq_trackers[old_slot] = SeqSlotTracker::default();
             }
         }
         *slot_lease = None;
@@ -3444,11 +3252,11 @@ impl CalderaEngine {
         let need_resync = {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(LoadedModel::Mistral5(m5)) = guard.loaded_ref() {
-                m5.seq_trackers[new_slot].abl4_hash != guard.abl4_hash
-                    || m5.seq_trackers[new_slot].adapter_hash != guard.adapter_hash
-                    || m5.seq_trackers[new_slot].tokens != synced_tokens
+                m5.slots.seq_trackers[new_slot].abl4_hash != guard.abl4_hash
+                    || m5.slots.seq_trackers[new_slot].adapter_hash != guard.adapter_hash
+                    || m5.slots.seq_trackers[new_slot].tokens != synced_tokens
                     || !image_hashes_match_prefix(
-                        &m5.seq_trackers[new_slot].image_hashes,
+                        &m5.slots.seq_trackers[new_slot].image_hashes,
                         req_image_hashes,
                         synced_tokens.len(),
                     )
@@ -3473,26 +3281,28 @@ impl CalderaEngine {
                 if let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut() {
                     let mut probe = synced_tokens.to_vec();
                     probe.push(0);
-                    if let Some(hit) = find_best_parked_v3(
-                        &m5.v3_store,
-                        &probe,
-                        req_image_hashes,
-                        &adapter_h,
-                        &abl4_h,
-                        0,
-                    ) && hit.token_count <= synced_tokens.len()
+                    if let Some(store) = m5.slots.v3_store.as_ref()
+                        && let Some(hit) = find_best_parked_v3(
+                            store,
+                            &probe,
+                            req_image_hashes,
+                            &adapter_h,
+                            &abl4_h,
+                            0,
+                        )
+                        && hit.token_count <= synced_tokens.len()
                         && let Some(tc) = restore_prefix_v3(
                             &mut m5.model,
-                            &m5.v3_store,
+                            store,
                             new_slot,
-                            &m5.seq_trackers[new_slot],
+                            &m5.slots.seq_trackers[new_slot],
                             &hit,
                         )
                     {
-                        m5.seq_trackers[new_slot].tokens = synced_tokens[..tc].to_vec();
-                        m5.seq_trackers[new_slot].abl4_hash = abl4_h;
-                        m5.seq_trackers[new_slot].adapter_hash = adapter_h;
-                        m5.seq_trackers[new_slot].image_hashes = req_image_hashes
+                        m5.slots.seq_trackers[new_slot].tokens = synced_tokens[..tc].to_vec();
+                        m5.slots.seq_trackers[new_slot].abl4_hash = abl4_h;
+                        m5.slots.seq_trackers[new_slot].adapter_hash = adapter_h;
+                        m5.slots.seq_trackers[new_slot].image_hashes = req_image_hashes
                             .iter()
                             .copied()
                             .filter(|&(s, _, _)| s < tc)
@@ -3501,7 +3311,7 @@ impl CalderaEngine {
                     }
                     if restored == 0 {
                         m5.model.reset_seq(new_slot)?;
-                        m5.seq_trackers[new_slot].reset_with_hashes(abl4_h, adapter_h);
+                        m5.slots.seq_trackers[new_slot].reset_with_hashes(abl4_h, adapter_h);
                     }
                 }
                 restored
@@ -3553,10 +3363,12 @@ impl CalderaEngine {
                             &mut tap,
                         )?;
                     }
-                    m5.seq_trackers[new_slot].tokens.extend_from_slice(slice);
-                    m5.seq_trackers[new_slot].abl4_hash = abl4_h;
-                    m5.seq_trackers[new_slot].adapter_hash = adapter_h;
-                    m5.seq_trackers[new_slot].image_hashes = req_image_hashes
+                    m5.slots.seq_trackers[new_slot]
+                        .tokens
+                        .extend_from_slice(slice);
+                    m5.slots.seq_trackers[new_slot].abl4_hash = abl4_h;
+                    m5.slots.seq_trackers[new_slot].adapter_hash = adapter_h;
+                    m5.slots.seq_trackers[new_slot].image_hashes = req_image_hashes
                         .iter()
                         .copied()
                         .filter(|&(s, _, _)| s < end)
@@ -3618,9 +3430,9 @@ impl CalderaEngine {
                 }
                 (
                     m5.model.expert_cache_telemetry(),
-                    m5.mtp_stats.total_accepted,
-                    m5.mtp_stats.total_drafts,
-                    m5.b2_batches_executed,
+                    m5.slots.mtp_stats.total_accepted,
+                    m5.slots.mtp_stats.total_drafts,
+                    m5.slots.b2_batches_executed,
                 )
             } else {
                 (Default::default(), 0, 0, 0)
@@ -3667,7 +3479,7 @@ impl CalderaEngine {
             };
             let req_imgs = compute_mistral5_image_hashes(&m5.model, prompt_tokens, images);
 
-            let prev_len = m5.seq_trackers[seq_slot].tokens.len();
+            let prev_len = m5.slots.seq_trackers[seq_slot].tokens.len();
             let candidate_len = if prev_len == prompt_tokens.len() {
                 prev_len.saturating_sub(1)
             } else {
@@ -3675,12 +3487,12 @@ impl CalderaEngine {
             };
             let can_reuse = !capture_trace
                 && !tap_enabled
-                && m5.seq_trackers[seq_slot].abl4_hash == abl4_h
-                && m5.seq_trackers[seq_slot].adapter_hash == adapter_h
+                && m5.slots.seq_trackers[seq_slot].abl4_hash == abl4_h
+                && m5.slots.seq_trackers[seq_slot].adapter_hash == adapter_h
                 && candidate_len > 0
-                && prompt_tokens.starts_with(&m5.seq_trackers[seq_slot].tokens)
+                && prompt_tokens.starts_with(&m5.slots.seq_trackers[seq_slot].tokens)
                 && image_hashes_match_prefix(
-                    &m5.seq_trackers[seq_slot].image_hashes,
+                    &m5.slots.seq_trackers[seq_slot].image_hashes,
                     &req_imgs,
                     candidate_len,
                 );
@@ -3691,12 +3503,12 @@ impl CalderaEngine {
                 let mut miss_lcp = 0usize;
                 let live_rewind_target = if !capture_trace
                     && !tap_enabled
-                    && m5.seq_trackers[seq_slot].abl4_hash == abl4_h
-                    && m5.seq_trackers[seq_slot].adapter_hash == adapter_h
+                    && m5.slots.seq_trackers[seq_slot].abl4_hash == abl4_h
+                    && m5.slots.seq_trackers[seq_slot].adapter_hash == adapter_h
                     && prev_len >= MISTRAL5_SDSA_TOKENS_PER_PAGE
                     && prompt_tokens.len() > MISTRAL5_SDSA_TOKENS_PER_PAGE
                 {
-                    let prev_toks = &m5.seq_trackers[seq_slot].tokens;
+                    let prev_toks = &m5.slots.seq_trackers[seq_slot].tokens;
                     let max_cmp = prev_toks.len().min(prompt_tokens.len() - 1);
                     let mut lcp = 0usize;
                     while lcp < max_cmp && prev_toks[lcp] == prompt_tokens[lcp] {
@@ -3708,7 +3520,7 @@ impl CalderaEngine {
                         .into_iter()
                         .find(|&p| {
                             image_hashes_match_live_prefix(
-                                &m5.seq_trackers[seq_slot].image_hashes,
+                                &m5.slots.seq_trackers[seq_slot].image_hashes,
                                 &req_imgs,
                                 p,
                             )
@@ -3717,31 +3529,33 @@ impl CalderaEngine {
                     None
                 };
 
-                let other_slot = 1 - seq_slot;
-                let sibling_clone_target = if !capture_trace
+                let other_slot = if m5.slots.seq_trackers.len() >= 2 && seq_slot < 2 {
+                    Some(1 - seq_slot)
+                } else {
+                    None
+                };
+                let sibling_clone_target = if let Some(os) = other_slot
+                    && !capture_trace
                     && !tap_enabled
-                    && m5.seq_trackers[other_slot].abl4_hash == abl4_h
-                    && m5.seq_trackers[other_slot].adapter_hash == adapter_h
-                    && m5.seq_trackers[other_slot].tokens.len() >= MISTRAL5_SDSA_TOKENS_PER_PAGE
+                    && m5.slots.seq_trackers[os].abl4_hash == abl4_h
+                    && m5.slots.seq_trackers[os].adapter_hash == adapter_h
+                    && m5.slots.seq_trackers[os].tokens.len() >= MISTRAL5_SDSA_TOKENS_PER_PAGE
                     && prompt_tokens.len() > MISTRAL5_SDSA_TOKENS_PER_PAGE
                 {
-                    let other_toks = &m5.seq_trackers[other_slot].tokens;
+                    let other_toks = &m5.slots.seq_trackers[os].tokens;
                     let max_cmp = other_toks.len().min(prompt_tokens.len() - 1);
                     let mut lcp = 0usize;
                     while lcp < max_cmp && other_toks[lcp] == prompt_tokens[lcp] {
                         lcp += 1;
                     }
-                    m5.model
-                        .ckpt_positions_le(other_slot, lcp)
-                        .into_iter()
-                        .find(|&p| {
-                            p > live_rewind_target.unwrap_or(0)
-                                && image_hashes_match_live_prefix(
-                                    &m5.seq_trackers[other_slot].image_hashes,
-                                    &req_imgs,
-                                    p,
-                                )
-                        })
+                    m5.model.ckpt_positions_le(os, lcp).into_iter().find(|&p| {
+                        p > live_rewind_target.unwrap_or(0)
+                            && image_hashes_match_live_prefix(
+                                &m5.slots.seq_trackers[os].image_hashes,
+                                &req_imgs,
+                                p,
+                            )
+                    })
                 } else {
                     None
                 };
@@ -3750,21 +3564,23 @@ impl CalderaEngine {
                     .unwrap_or(0)
                     .max(sibling_clone_target.unwrap_or(0));
                 let best_parked = if !capture_trace && !tap_enabled {
-                    find_best_parked_v3(
-                        &m5.v3_store,
-                        prompt_tokens,
-                        &req_imgs,
-                        &adapter_h,
-                        &abl4_h,
-                        best_live_len,
-                    )
+                    m5.slots.v3_store.as_ref().and_then(|store| {
+                        find_best_parked_v3(
+                            store,
+                            prompt_tokens,
+                            &req_imgs,
+                            &adapter_h,
+                            &abl4_h,
+                            best_live_len,
+                        )
+                    })
                 } else {
                     None
                 };
 
                 let mut restored_len = 0usize;
                 if best_parked.is_none()
-                    && let Some(target_pos) = sibling_clone_target
+                    && let (Some(os), Some(target_pos)) = (other_slot, sibling_clone_target)
                 {
                     if m5.model.seq_len(seq_slot) > 0
                         && let Err(e) = park_mistral5_slot_v3(m5, seq_slot, true)
@@ -3773,12 +3589,13 @@ impl CalderaEngine {
                     }
                     if m5
                         .model
-                        .clone_seq_prefix_from_slot(seq_slot, other_slot, target_pos)?
+                        .clone_seq_prefix_from_slot(seq_slot, os, target_pos)?
                     {
-                        m5.seq_trackers[seq_slot].tokens = prompt_tokens[..target_pos].to_vec();
-                        m5.seq_trackers[seq_slot].abl4_hash = abl4_h;
-                        m5.seq_trackers[seq_slot].adapter_hash = adapter_h;
-                        m5.seq_trackers[seq_slot].image_hashes = req_imgs
+                        m5.slots.seq_trackers[seq_slot].tokens =
+                            prompt_tokens[..target_pos].to_vec();
+                        m5.slots.seq_trackers[seq_slot].abl4_hash = abl4_h;
+                        m5.slots.seq_trackers[seq_slot].adapter_hash = adapter_h;
+                        m5.slots.seq_trackers[seq_slot].image_hashes = req_imgs
                             .iter()
                             .copied()
                             .filter(|&(s, _, _)| s < target_pos)
@@ -3787,7 +3604,7 @@ impl CalderaEngine {
                         log_info(
                             "cache",
                             &format!(
-                                "slot={seq_slot} cloned_from={other_slot} matched={target_pos} in_tok={}",
+                                "slot={seq_slot} cloned_from={os} matched={target_pos} in_tok={}",
                                 prompt_tokens.len(),
                             ),
                         );
@@ -3798,20 +3615,22 @@ impl CalderaEngine {
                     && let Some(target_pos) = live_rewind_target
                     && m5.model.rewind_seq_to_ckpt(seq_slot, target_pos)?
                 {
-                    m5.seq_trackers[seq_slot].truncate(target_pos);
+                    m5.slots.seq_trackers[seq_slot].truncate(target_pos);
                     restored_len = target_pos;
                 }
                 if restored_len == 0 {
                     let fallback_parked = best_parked.or_else(|| {
                         if !capture_trace && !tap_enabled {
-                            find_best_parked_v3(
-                                &m5.v3_store,
-                                prompt_tokens,
-                                &req_imgs,
-                                &adapter_h,
-                                &abl4_h,
-                                0,
-                            )
+                            m5.slots.v3_store.as_ref().and_then(|store| {
+                                find_best_parked_v3(
+                                    store,
+                                    prompt_tokens,
+                                    &req_imgs,
+                                    &adapter_h,
+                                    &abl4_h,
+                                    0,
+                                )
+                            })
                         } else {
                             None
                         }
@@ -3821,19 +3640,21 @@ impl CalderaEngine {
                     {
                         log_warn("park", &format!("slot={seq_slot} park failed: {e}"));
                     }
-                    if let Some(ref hit) = fallback_parked
+                    if let (Some(hit), Some(store)) =
+                        (fallback_parked.as_ref(), m5.slots.v3_store.as_ref())
                         && let Some(token_count) = restore_prefix_v3(
                             &mut m5.model,
-                            &m5.v3_store,
+                            store,
                             seq_slot,
-                            &m5.seq_trackers[seq_slot],
+                            &m5.slots.seq_trackers[seq_slot],
                             hit,
                         )
                     {
-                        m5.seq_trackers[seq_slot].tokens = prompt_tokens[..token_count].to_vec();
-                        m5.seq_trackers[seq_slot].abl4_hash = abl4_h;
-                        m5.seq_trackers[seq_slot].adapter_hash = adapter_h;
-                        m5.seq_trackers[seq_slot].image_hashes = req_imgs
+                        m5.slots.seq_trackers[seq_slot].tokens =
+                            prompt_tokens[..token_count].to_vec();
+                        m5.slots.seq_trackers[seq_slot].abl4_hash = abl4_h;
+                        m5.slots.seq_trackers[seq_slot].adapter_hash = adapter_h;
+                        m5.slots.seq_trackers[seq_slot].image_hashes = req_imgs
                             .iter()
                             .copied()
                             .filter(|&(s, _, _)| s < token_count)
@@ -3842,7 +3663,7 @@ impl CalderaEngine {
                     }
                     if restored_len == 0 {
                         m5.model.reset_seq(seq_slot)?;
-                        m5.seq_trackers[seq_slot].reset_with_hashes(abl4_h, adapter_h);
+                        m5.slots.seq_trackers[seq_slot].reset_with_hashes(abl4_h, adapter_h);
                     }
                 }
                 if prompt_tokens.len().saturating_sub(restored_len) >= 4096 {
@@ -3878,8 +3699,8 @@ impl CalderaEngine {
                     let cur_pos = m5.model.snapshot_seq_state(seq_slot, backup)?;
                     if cur_pos > cursor {
                         m5.model.reset_seq(seq_slot)?;
-                        m5.seq_trackers[seq_slot].tokens.clear();
-                        m5.seq_trackers[seq_slot].image_hashes.clear();
+                        m5.slots.seq_trackers[seq_slot].tokens.clear();
+                        m5.slots.seq_trackers[seq_slot].image_hashes.clear();
                         cursor = 0;
                         matched_len = 0;
                     }
@@ -3905,8 +3726,10 @@ impl CalderaEngine {
                     });
                 }
                 let mut protected = self.batch_coord.slot_busy_flags();
-                protected[seq_slot] = true;
-                self.poll_pending_vram_if_needed(protected, priority);
+                if seq_slot < protected.len() {
+                    protected[seq_slot] = true;
+                }
+                self.poll_pending_vram_if_needed(&protected, priority);
 
                 self.maybe_preempt_bg_slot_m5(
                     priority,
@@ -3921,7 +3744,7 @@ impl CalderaEngine {
                 seq_slot = slot_lease.as_ref().unwrap().slot;
                 let other_busy = self.batch_coord.other_slot_busy(seq_slot);
                 let co_resident = self.daemon.gpu_scheduler.has_waiters()
-                    || self.daemon.active_engine_count() > 1;
+                    || self.daemon.active_vram_engine_count() > 1;
                 let step_chunk =
                     if (priority == RequestPriority::Background || co_resident) && !capture_trace {
                         MISTRAL5_CHUNK_TOKENS
@@ -3993,10 +3816,12 @@ impl CalderaEngine {
                                 )?;
                                 g_opt.unwrap()
                             };
-                            m5.seq_trackers[seq_slot].tokens.extend_from_slice(slice);
-                            m5.seq_trackers[seq_slot].abl4_hash = abl4_h;
-                            m5.seq_trackers[seq_slot].adapter_hash = adapter_h;
-                            m5.seq_trackers[seq_slot].image_hashes = req_image_hashes
+                            m5.slots.seq_trackers[seq_slot]
+                                .tokens
+                                .extend_from_slice(slice);
+                            m5.slots.seq_trackers[seq_slot].abl4_hash = abl4_h;
+                            m5.slots.seq_trackers[seq_slot].adapter_hash = adapter_h;
+                            m5.slots.seq_trackers[seq_slot].image_hashes = req_image_hashes
                                 .iter()
                                 .copied()
                                 .filter(|&(s, _, _)| s < end)
@@ -4044,10 +3869,12 @@ impl CalderaEngine {
                                 )?;
                                 f_opt.unwrap()
                             };
-                            m5.seq_trackers[seq_slot].tokens.extend_from_slice(slice);
-                            m5.seq_trackers[seq_slot].abl4_hash = abl4_h;
-                            m5.seq_trackers[seq_slot].adapter_hash = adapter_h;
-                            m5.seq_trackers[seq_slot].image_hashes = req_image_hashes
+                            m5.slots.seq_trackers[seq_slot]
+                                .tokens
+                                .extend_from_slice(slice);
+                            m5.slots.seq_trackers[seq_slot].abl4_hash = abl4_h;
+                            m5.slots.seq_trackers[seq_slot].adapter_hash = adapter_h;
+                            m5.slots.seq_trackers[seq_slot].image_hashes = req_image_hashes
                                 .iter()
                                 .copied()
                                 .filter(|&(s, _, _)| s < end)
@@ -4159,8 +3986,10 @@ impl CalderaEngine {
                     break;
                 }
                 let mut protected = self.batch_coord.slot_busy_flags();
-                protected[seq_slot] = true;
-                self.poll_pending_vram_if_needed(protected, priority);
+                if seq_slot < protected.len() {
+                    protected[seq_slot] = true;
+                }
+                self.poll_pending_vram_if_needed(&protected, priority);
 
                 if generated.len() >= max_new_tokens {
                     hit_max_tokens = true;
@@ -4311,7 +4140,7 @@ impl CalderaEngine {
                     } else {
                         0
                     };
-                    let (step_out, d1_ms) = self.decode_step_mistral5(
+                    let (step_out, _step_batch, d1_ms) = self.decode_step_mistral5(
                         seq_slot,
                         tok_0,
                         priority,
@@ -4418,8 +4247,8 @@ impl CalderaEngine {
                             guard.utility_gate = req_utility_gate;
                         }
                         if let Some(LoadedModel::Mistral5(m5)) = guard.loaded_mut() {
-                            m5.mtp_stats.k0_steps += 1;
-                            m5.mtp_stats.single_decode_ns += sd_ns;
+                            m5.slots.mtp_stats.k0_steps += 1;
+                            m5.slots.mtp_stats.single_decode_ns += sd_ns;
                         }
                     }
                     if burst_stopped {
@@ -4435,6 +4264,7 @@ impl CalderaEngine {
                 let max_k = spec_depth.min(remaining).min(4);
                 let r_rate = (r_ema_tok / r_ema_ms.max(0.1))
                     .max(1.0 / (ver_ms_est[1] + 0.5 * draft_step_ms));
+                let _verify_guard = self.batch_coord.acquire_verify(seq_slot);
                 let _quantum_spec = self
                     .daemon
                     .gpu_scheduler
@@ -4558,22 +4388,23 @@ impl CalderaEngine {
                             let mut outs = m5.model.decode_batch(&[(seq_slot, tok_0)], &mut tap)?;
                             Some(DecodeStepOut::Full(outs.remove(0).logits))
                         };
-                        m5.seq_trackers[seq_slot].tokens.push(tok_0);
-                        m5.seq_trackers[seq_slot].abl4_hash = abl4_h;
-                        m5.seq_trackers[seq_slot].adapter_hash = adapter_h;
+                        m5.slots.seq_trackers[seq_slot].tokens.push(tok_0);
+                        m5.slots.seq_trackers[seq_slot].abl4_hash = abl4_h;
+                        m5.slots.seq_trackers[seq_slot].adapter_hash = adapter_h;
                         if used_mtp {
                             m5.model.commit_mtp(seq_slot, mtp_pos_before + 1);
                         }
                         let ver_ns = t_ver.elapsed().as_nanos() as u64;
-                        m5.mtp_stats.spec_steps += 1;
-                        m5.mtp_stats.draft_ns += draft_ns;
-                        m5.mtp_stats.verify_ns += ver_ns;
+                        m5.slots.mtp_stats.spec_steps += 1;
+                        m5.slots.mtp_stats.draft_ns += draft_ns;
+                        m5.slots.mtp_stats.verify_ns += ver_ns;
                         let did_cap = m5.model.graph_capture_count() != caps_before;
                         inner.ngram_index.push(tok_0);
                         inner.update_vram_peak();
                         (step_out, did_cap)
                     };
                     drop(_quantum_spec);
+                    drop(_verify_guard);
                     match step_out {
                         None => {}
                         Some(DecodeStepOut::Greedy(tok, p_max)) => {
@@ -4641,7 +4472,6 @@ impl CalderaEngine {
                     && !tap_enabled
                     && verify_tokens.len() <= 5;
 
-                let _verify_guard = self.batch_coord.acquire_verify(seq_slot);
                 let t_ver = Instant::now();
                 let (
                     snap_pos,
@@ -4898,11 +4728,11 @@ impl CalderaEngine {
                         }
                         replay_ns = t_rep.elapsed().as_nanos() as u64;
                     }
-                    m5.seq_trackers[seq_slot]
+                    m5.slots.seq_trackers[seq_slot]
                         .tokens
                         .extend_from_slice(accepted_slice);
-                    m5.seq_trackers[seq_slot].abl4_hash = abl4_h;
-                    m5.seq_trackers[seq_slot].adapter_hash = adapter_h;
+                    m5.slots.seq_trackers[seq_slot].abl4_hash = abl4_h;
+                    m5.slots.seq_trackers[seq_slot].adapter_hash = adapter_h;
 
                     let t_cm = Instant::now();
                     if used_mtp {
@@ -4949,19 +4779,19 @@ impl CalderaEngine {
                     }
                     let commit_ns = t_cm.elapsed().as_nanos() as u64;
 
-                    m5.mtp_stats.spec_steps += 1;
-                    m5.mtp_stats.total_drafts += drafts.len() as u64;
-                    m5.mtp_stats.total_accepted += accepted_drafts as u64;
+                    m5.slots.mtp_stats.spec_steps += 1;
+                    m5.slots.mtp_stats.total_drafts += drafts.len() as u64;
+                    m5.slots.mtp_stats.total_accepted += accepted_drafts as u64;
                     if accepted_drafts == drafts.len() {
-                        m5.mtp_stats.full_accepts += 1;
+                        m5.slots.mtp_stats.full_accepts += 1;
                     } else {
-                        m5.mtp_stats.partial_replays += 1;
+                        m5.slots.mtp_stats.partial_replays += 1;
                     }
-                    m5.mtp_stats.draft_ns += draft_ns;
-                    m5.mtp_stats.verify_ns += verify_ns;
-                    m5.mtp_stats.replay_ns += replay_ns;
-                    m5.mtp_stats.commit_ns += commit_ns;
-                    m5.mtp_stats.sample_ns += sample_ns;
+                    m5.slots.mtp_stats.draft_ns += draft_ns;
+                    m5.slots.mtp_stats.verify_ns += verify_ns;
+                    m5.slots.mtp_stats.replay_ns += replay_ns;
+                    m5.slots.mtp_stats.commit_ns += commit_ns;
+                    m5.slots.mtp_stats.sample_ns += sample_ns;
 
                     for &tok in accepted_slice {
                         inner.ngram_index.push(tok);
@@ -5070,14 +4900,14 @@ impl CalderaEngine {
             if !inner.debug_taps.enabled
                 && let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut()
             {
-                let tracker_len = m5.seq_trackers[seq_slot].tokens.len();
+                let tracker_len = m5.slots.seq_trackers[seq_slot].tokens.len();
                 if tracker_len >= MISTRAL5_SDSA_TOKENS_PER_PAGE
                     && let Some(park_pos) = m5
                         .model
                         .ckpt_positions_le(seq_slot, tracker_len)
                         .into_iter()
                         .find(|&p| {
-                            !m5.seq_trackers[seq_slot]
+                            !m5.slots.seq_trackers[seq_slot]
                                 .image_hashes
                                 .iter()
                                 .any(|&(s, e, _)| s < p && e > p)
@@ -5107,7 +4937,7 @@ impl CalderaEngine {
                 && let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut()
             {
                 let _ = m5.model.reset_seq(seq_slot);
-                m5.seq_trackers[seq_slot] = SeqSlotTracker::default();
+                m5.slots.seq_trackers[seq_slot] = SeqSlotTracker::default();
             }
             let metrics = if let Some(LoadedModel::Mistral5(m5)) = inner.loaded_ref() {
                 let end_exp = m5.model.expert_cache_telemetry();
@@ -5124,9 +4954,17 @@ impl CalderaEngine {
                 } else {
                     100.0
                 };
-                let ma = m5.mtp_stats.total_accepted.saturating_sub(start_mtp_acc);
-                let md = m5.mtp_stats.total_drafts.saturating_sub(start_mtp_drafts);
-                let bs = if m5.b2_batches_executed > start_b2 {
+                let ma = m5
+                    .slots
+                    .mtp_stats
+                    .total_accepted
+                    .saturating_sub(start_mtp_acc);
+                let md = m5
+                    .slots
+                    .mtp_stats
+                    .total_drafts
+                    .saturating_sub(start_mtp_drafts);
+                let bs = if m5.slots.b2_batches_executed > start_b2 {
                     2
                 } else {
                     1
@@ -5136,10 +4974,12 @@ impl CalderaEngine {
                 (100.0, 0, 0, 1)
             };
             let mut protected = self.batch_coord.slot_busy_flags();
-            protected[seq_slot] = true;
+            if seq_slot < protected.len() {
+                protected[seq_slot] = true;
+            }
             inner.update_vram_peak();
-            inner.apply_pending_vram_pressure(protected, &self.pending_vram, &self.daemon);
-            let _ = inner.enforce_vram_quota(protected);
+            inner.apply_pending_vram_pressure(&protected, &self.pending_vram, &self.daemon);
+            let _ = inner.enforce_vram_quota(&protected);
             metrics
         };
 

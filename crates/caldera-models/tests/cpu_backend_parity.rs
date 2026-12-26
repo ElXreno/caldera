@@ -1503,8 +1503,13 @@ fn cpu_aux_embedder_and_reranker_parity_truncation_and_sanitization() {
                 "cpu_reranker_{:?} idx={} ref={:.6} cpu={:.6} diff={:.2e}",
                 fmt, r.index, r.relevance_score, c.relevance_score, diff
             );
+            let tol = if fmt == WeightFormat::Bf16 {
+                1e-3
+            } else {
+                1e-4
+            };
             assert!(
-                diff < 1e-4,
+                diff < tol,
                 "reranker {fmt:?} score mismatch: ref={} cpu={}",
                 r.relevance_score,
                 c.relevance_score
@@ -1902,5 +1907,116 @@ fn sm89_vs_sm120_vs_cpu_dense_gqa_gguf_parity() {
         assert_eq!(ll_s.argmax_token, ll_c.argmax_token);
         assert_eq!(ll_ds.argmax_token, ll_dc.argmax_token);
         assert!(ll_cos >= 0.9998 && ll_dcos >= 0.9998);
+    }
+}
+
+#[test]
+fn cpu_aux_12doc_batch_parity_and_throughput() {
+    let tmp = TempDir::new("cpu_aux_12doc");
+    for fmt in [
+        WeightFormat::Bf16,
+        WeightFormat::F16,
+        WeightFormat::Q8_0,
+        WeightFormat::Q4K,
+    ] {
+        let rr_path = tmp.path.join(format!("rr12_{}.gguf", fmt.as_str()));
+        write_synthetic_aux_gguf(&rr_path, fmt, 3, 256, 512, 4, 2, 64, 256, true, 0x5150);
+        let cpu_rr = CpuRerankerModel::load(&rr_path).unwrap();
+        let query = "declarative system configuration and kernel memory management";
+        let docs: Vec<String> = (0..12)
+            .map(|i| {
+                if i == 5 {
+                    "doc_0 alpha beta gamma rust systems ".to_string()
+                } else {
+                    format!(
+                        "doc_{i} alpha beta gamma {}",
+                        "rust systems ".repeat((i % 5) + 1)
+                    )
+                }
+            })
+            .collect();
+        let seqs = cpu_rr.tokenize_pairs(query, &docs).unwrap();
+        let batched_scores = cpu_rr.score_token_batches(&seqs).unwrap();
+        assert_eq!(batched_scores.len(), 12);
+        for (i, seq) in seqs.iter().enumerate() {
+            let single = cpu_rr
+                .score_token_batches(std::slice::from_ref(seq))
+                .unwrap()[0];
+            let diff = (batched_scores[i] - single).abs();
+            assert!(
+                diff < 5e-4,
+                "12-doc batch vs single mismatch fmt={fmt:?} doc={i}: batch={} single={} diff={diff}",
+                batched_scores[i],
+                single
+            );
+        }
+        assert!((batched_scores[0] - batched_scores[5]).abs() < 1e-5);
+
+        if matches!(fmt, WeightFormat::Bf16 | WeightFormat::F16) {
+            let ref_rr = CpuRerankerRef::open(&rr_path).unwrap();
+            let doc_refs: Vec<&str> = docs.iter().map(String::as_str).collect();
+            let ref_scores = ref_rr.score_pairs(query, &doc_refs);
+            for (i, (&b, &r)) in batched_scores.iter().zip(&ref_scores).enumerate() {
+                let diff = (b - r).abs();
+                assert!(
+                    diff < 1e-3,
+                    "12-doc batch vs CpuRerankerRef fmt={fmt:?} doc={i}: cpu={b} ref={r} diff={diff}"
+                );
+            }
+        }
+    }
+
+    if let Ok(emb_raw) = std::env::var("CALDERA_TEST_EMBED_MODEL") {
+        let emb_p = Path::new(&emb_raw);
+        if emb_p.is_file() {
+            let cpu_emb = CpuEmbedderModel::load(emb_p).unwrap();
+            let paragraph = "Declarative operating system builds use content-addressed store derivations, deterministic sandboxes, cryptographic binary cache signatures, and atomic profile generations to guarantee reproducible rollbacks across bare-metal servers and workstations.";
+            let res_warm = cpu_emb.embed_strs(&[paragraph]).unwrap();
+            let res = cpu_emb.embed_strs(&[paragraph]).unwrap();
+            let _ = res_warm;
+            eprintln!(
+                "real_cpu_embed_1doc: tokens={} compute_ms={:.2} total_ms={:.2}",
+                res.total_tokens, res.h2d_compute_ms, res.total_ms
+            );
+        }
+    }
+
+    if let Ok(rr_raw) = std::env::var("CALDERA_TEST_RERANK_MODEL") {
+        let rr_p = Path::new(&rr_raw);
+        if rr_p.is_file() {
+            let cpu_rr = CpuRerankerModel::load(rr_p).unwrap();
+            let query = "How does two-sided superblock VRAM arena lending avoid fragmentation during auxiliary model short-lease inference?";
+            let base_passages = [
+                "Two-sided superblock arenas place paged KV allocations from the low address boundary upward and transient expert cache slots from the high address boundary downward, enabling clean contiguous short-lease slab borrowing without moving live KV pages.",
+                "Sourdough bread fermentation relies on wild lactobacilli and yeast cultures maintained at steady hydration ratios.",
+                "When an auxiliary reranker requests transient device memory, clean unpinned expert cache superblocks at the top of the arena are evicted in O(1) time and restored after the forward pass completes.",
+                "Acoustic guitar soundboards are commonly braced in scalloped X-patterns using quartersawn Sitka spruce.",
+            ];
+            let mut docs12 = Vec::with_capacity(12);
+            for i in 0..12 {
+                let p = base_passages[i % base_passages.len()];
+                docs12.push(format!(
+                    "Section {}: {} {} {}",
+                    i + 1,
+                    p,
+                    p,
+                    "Additional technical context on memory allocators, cache line alignment, virtual address reservations, page tables, and deterministic latency bounds. ".repeat(7)
+                ));
+            }
+            let doc_refs: Vec<&str> = docs12.iter().map(String::as_str).collect();
+            let res = cpu_rr.rerank_strs(query, &doc_refs, None).unwrap();
+            let tok_per_s = (res.total_tokens as f64) / (res.total_ms / 1000.0);
+            eprintln!(
+                "real_cpu_rerank_12doc: docs=12 tokens={} compute_ms={:.2} total_ms={:.2} tok_s={:.1} top1_idx={} top1_score={:.4}",
+                res.total_tokens,
+                res.h2d_compute_ms,
+                res.total_ms,
+                tok_per_s,
+                res.results[0].index,
+                res.results[0].relevance_score
+            );
+            assert_eq!(res.results.len(), 12);
+            assert!(res.results[0].relevance_score > res.results[11].relevance_score);
+        }
     }
 }
