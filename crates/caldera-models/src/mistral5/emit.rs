@@ -999,7 +999,7 @@ impl Mistral5Model {
             let q_sub = self.scratch.sdsa_qkv + (q_off * qkv_stride * 4) as u64;
             let cat_sub = self.scratch.sdsa_attn_cat + (q_off * q_dim * 4) as u64;
             let t_at = if sync_sub { Some(Instant::now()) } else { None };
-            self.kernels.sdsa_attend(
+            self.kernels.sdsa_attend_with_scratch(
                 stream,
                 SdsaAttendParams {
                     q: q_sub,
@@ -1022,6 +1022,9 @@ impl Mistral5Model {
                     is_bf16_kv: false,
                     enable_pdl,
                 },
+                self.scratch.sdsa_topk_scratch,
+                self.scratch.sdsa_topk_scratch_bytes,
+                kv_bucket.min(self.m5_config.idx_top_k) as u32,
             )?;
             if let Some(t0) = t_at {
                 self.rt.blocking_sync_compute()?;

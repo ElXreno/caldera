@@ -1,9 +1,10 @@
-use crate::{FormatError, SafetensorsFile};
+use crate::{FormatError, GgufFile, SafetensorsFile, WeightFormat};
 use caldera_hal::DType;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -13,11 +14,16 @@ pub enum DenseLoraTarget {
     AttnK,
     AttnV,
     AttnOut,
+    AttnQA,
+    AttnQB,
+    AttnKv,
+    AttnOutB,
     IdxQ,
     IdxKw,
     GdpIn,
     GdpAb,
     GdpOut,
+    ShexpGate,
     ShexpUp,
     ShexpDown,
     FfnGate,
@@ -36,13 +42,18 @@ impl DenseLoraTarget {
             "k_proj" | "attn_k" => Some(Self::AttnK),
             "v_proj" | "attn_v" => Some(Self::AttnV),
             "o_proj" | "attn_out" | "attn_output" => Some(Self::AttnOut),
+            "attn_q_a" | "wq_a" | "q_a_proj" => Some(Self::AttnQA),
+            "attn_q_b" | "wq_b" | "q_b_proj" => Some(Self::AttnQB),
+            "attn_kv" | "wkv" | "kv_a_proj_with_mqa" | "kv_proj" => Some(Self::AttnKv),
+            "attn_output_b" | "wo_b" | "o_b_proj" => Some(Self::AttnOutB),
             "idx_q" => Some(Self::IdxQ),
             "idx_kw" => Some(Self::IdxKw),
             "gdp_in" | "in_proj" | "in_proj_qkvz" => Some(Self::GdpIn),
             "gdp_ab" | "in_proj_ba" => Some(Self::GdpAb),
             "gdp_out" | "out_proj" => Some(Self::GdpOut),
-            "shexp_up" => Some(Self::ShexpUp),
-            "shexp_down" => Some(Self::ShexpDown),
+            "shexp_gate" | "ffn_gate_shexp" => Some(Self::ShexpGate),
+            "shexp_up" | "ffn_up_shexp" => Some(Self::ShexpUp),
+            "shexp_down" | "ffn_down_shexp" => Some(Self::ShexpDown),
             "ffn_gate" | "gate_proj" | "w1" => Some(Self::FfnGate),
             "ffn_up" | "up_proj" | "w3" => Some(Self::FfnUp),
             "ffn_down" | "down_proj" | "w2" => Some(Self::FfnDown),
@@ -158,31 +169,47 @@ fn f16_to_f32(bits: u16) -> f32 {
     f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
 }
 
-fn decode_f32_tensor(
-    st: &SafetensorsFile,
-    name: &str,
-    dtype: DType,
-) -> Result<Vec<f32>, FormatError> {
-    let raw = st.read_tensor_bytes(name)?;
+fn decode_raw_f32_bytes(raw: &[u8], name: &str, dtype: DType) -> Result<Vec<f32>, FormatError> {
     let vals: Vec<f32> = match dtype {
-        DType::F32 => raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| f32::from_le_bytes(c))
-            .collect(),
-        DType::Bf16 => raw
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&c| bf16_to_f32(u16::from_le_bytes(c)))
-            .collect(),
-        DType::F16 => raw
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&c| f16_to_f32(u16::from_le_bytes(c)))
-            .collect(),
+        DType::F32 => {
+            if !raw.len().is_multiple_of(4) {
+                return Err(FormatError::Invalid(format!(
+                    "dense LoRA tensor {name} F32 byte len {} not divisible by 4",
+                    raw.len()
+                )));
+            }
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect()
+        }
+        DType::Bf16 => {
+            if !raw.len().is_multiple_of(2) {
+                return Err(FormatError::Invalid(format!(
+                    "dense LoRA tensor {name} BF16 byte len {} not divisible by 2",
+                    raw.len()
+                )));
+            }
+            raw.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| bf16_to_f32(u16::from_le_bytes(c)))
+                .collect()
+        }
+        DType::F16 => {
+            if !raw.len().is_multiple_of(2) {
+                return Err(FormatError::Invalid(format!(
+                    "dense LoRA tensor {name} F16 byte len {} not divisible by 2",
+                    raw.len()
+                )));
+            }
+            raw.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| f16_to_f32(u16::from_le_bytes(c)))
+                .collect()
+        }
         other => {
             return Err(FormatError::UnsupportedDType(format!(
                 "dense LoRA tensor {name} has unsupported dtype {other:?}"
@@ -195,6 +222,15 @@ fn decode_f32_tensor(
         )));
     }
     Ok(vals)
+}
+
+fn decode_f32_tensor(
+    st: &SafetensorsFile,
+    name: &str,
+    dtype: DType,
+) -> Result<Vec<f32>, FormatError> {
+    let raw = st.read_tensor_bytes(name)?;
+    decode_raw_f32_bytes(&raw, name, dtype)
 }
 
 fn is_routed_expert_segment(seg: &str) -> bool {
@@ -269,8 +305,9 @@ fn parse_lora_key(
 
     let target = if parent_raw == "shared_expert" || parent_raw == "shared_experts" {
         match proj_raw {
-            "up_proj" => Some(DenseLoraTarget::ShexpUp),
-            "down_proj" => Some(DenseLoraTarget::ShexpDown),
+            "gate_proj" | "w1" => Some(DenseLoraTarget::ShexpGate),
+            "up_proj" | "w3" => Some(DenseLoraTarget::ShexpUp),
+            "down_proj" | "w2" => Some(DenseLoraTarget::ShexpDown),
             _ => None,
         }
     } else if parent_raw == "mtp" && proj_raw == "eh_proj" {
@@ -321,10 +358,111 @@ fn read_adapter_config_alpha_rank(dir: &Path) -> Result<(Option<f32>, Option<usi
     Ok((alpha, rank))
 }
 
+fn parse_gguf_lora_key(
+    name: &str,
+) -> Result<(usize, DenseLoraTarget, LoraTensorRole, String), FormatError> {
+    if name.contains("block_sparse_moe")
+        || name.contains("moe_experts")
+        || name.contains("routed_experts")
+        || name.contains(".experts.")
+        || name.contains(".expert.")
+        || name.contains("_exps.")
+        || name.contains("ffn_exps_")
+        || name.contains("experts_")
+        || name.contains("expert_")
+    {
+        return Err(FormatError::Invalid(format!(
+            "dense LoRA only; routed expert LoRA is unsupported ({name})"
+        )));
+    }
+    let (base, role) = if let Some(b) = name
+        .strip_suffix(".lora_a")
+        .or_else(|| name.strip_suffix(".lora_A"))
+    {
+        (b, LoraTensorRole::A)
+    } else if let Some(b) = name
+        .strip_suffix(".lora_b")
+        .or_else(|| name.strip_suffix(".lora_B"))
+    {
+        (b, LoraTensorRole::B)
+    } else {
+        return Err(FormatError::Invalid(format!(
+            "unrecognized GGUF LoRA tensor key: {name}"
+        )));
+    };
+    let stem = base.strip_suffix(".weight").unwrap_or(base);
+    let parts: Vec<&str> = stem.split('.').collect();
+    if parts.iter().any(|&p| is_routed_expert_segment(p)) {
+        return Err(FormatError::Invalid(format!(
+            "dense LoRA only; routed expert LoRA is unsupported ({name})"
+        )));
+    }
+    let proj_raw = *parts.last().filter(|s| !s.is_empty()).ok_or_else(|| {
+        FormatError::Invalid(format!("missing projection in GGUF LoRA key: {name}"))
+    })?;
+    let parent_raw = if parts.len() >= 2 {
+        parts[parts.len() - 2]
+    } else {
+        ""
+    };
+    let target = if parent_raw == "shared_expert" || parent_raw == "shared_experts" {
+        match proj_raw {
+            "gate_proj" | "w1" => Some(DenseLoraTarget::ShexpGate),
+            "up_proj" | "w3" => Some(DenseLoraTarget::ShexpUp),
+            "down_proj" | "w2" => Some(DenseLoraTarget::ShexpDown),
+            _ => None,
+        }
+    } else if parent_raw == "mtp" && proj_raw == "eh_proj" {
+        Some(DenseLoraTarget::MtpEhProj)
+    } else {
+        DenseLoraTarget::from_projection_str(proj_raw)
+    }
+    .ok_or_else(|| FormatError::Invalid(format!("unsupported dense LoRA target in {name}")))?;
+
+    let mut layer_index = None;
+    for w in parts.windows(2) {
+        if (w[0] == "blk" || w[0] == "layers" || w[0] == "h")
+            && let Ok(idx) = w[1].parse::<usize>()
+        {
+            layer_index = Some(idx);
+            break;
+        }
+    }
+    let layer_index = match layer_index {
+        Some(idx) => idx,
+        None if target == DenseLoraTarget::MtpEhProj => 0,
+        None => {
+            return Err(FormatError::Invalid(format!(
+                "missing layer index in GGUF LoRA key: {name}"
+            )));
+        }
+    };
+    Ok((layer_index, target, role, base.to_string()))
+}
+
+fn is_gguf_file(path: &Path) -> bool {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+    {
+        return true;
+    }
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && &magic == b"GGUF"
+}
+
 impl DenseLoraFile {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, FormatError> {
         let p = path.as_ref();
         let meta = fs::metadata(p)?;
+        if meta.is_file() && is_gguf_file(p) {
+            let gguf = GgufFile::open(p)?;
+            return Self::from_gguf(&gguf);
+        }
         let (st_path, cfg_dir) = if meta.is_dir() {
             let candidate = p.join("adapter_model.safetensors");
             if candidate.is_file() {
@@ -489,6 +627,159 @@ impl DenseLoraFile {
         layers.sort_by_key(|l| (l.layer_index, l.target));
         Ok(Self {
             path: Some(st.path.clone()),
+            rank: max_rank,
+            alpha: first_alpha.unwrap_or(max_rank as f32),
+            layers,
+        })
+    }
+
+    pub fn from_gguf(gguf: &GgufFile) -> Result<Self, FormatError> {
+        if let Some(gtype) = gguf.meta_str("general.type")
+            && !gtype.eq_ignore_ascii_case("adapter")
+        {
+            return Err(FormatError::Invalid(format!(
+                "GGUF general.type={gtype}, expected adapter"
+            )));
+        }
+        if let Some(atype) = gguf.meta_str("adapter.type")
+            && !atype.eq_ignore_ascii_case("lora")
+        {
+            return Err(FormatError::Invalid(format!(
+                "GGUF adapter.type={atype}, expected lora"
+            )));
+        }
+        let raw_alpha = match gguf.meta("adapter.lora.alpha") {
+            Some(v) => {
+                let a = v.as_f64().ok_or_else(|| {
+                    FormatError::Invalid("GGUF adapter.lora.alpha must be float".into())
+                })? as f32;
+                if !a.is_finite() || a < 0.0 {
+                    return Err(FormatError::Invalid(format!(
+                        "GGUF adapter.lora.alpha must be finite and >= 0, got {a}"
+                    )));
+                }
+                if a > 0.0 { Some(a) } else { None }
+            }
+            None => None,
+        };
+
+        struct GgufPairSlot {
+            layer_index: usize,
+            target: DenseLoraTarget,
+            a_name: Option<String>,
+            b_name: Option<String>,
+        }
+
+        let mut slots: BTreeMap<String, GgufPairSlot> = BTreeMap::new();
+        for name in &gguf.tensor_order {
+            let (layer_index, target, role, prefix) = parse_gguf_lora_key(name)?;
+            let slot = slots.entry(prefix).or_insert_with(|| GgufPairSlot {
+                layer_index,
+                target,
+                a_name: None,
+                b_name: None,
+            });
+            match role {
+                LoraTensorRole::A => {
+                    if slot.a_name.is_some() {
+                        return Err(FormatError::Invalid(format!("duplicate lora_a for {name}")));
+                    }
+                    slot.a_name = Some(name.clone());
+                }
+                LoraTensorRole::B => {
+                    if slot.b_name.is_some() {
+                        return Err(FormatError::Invalid(format!("duplicate lora_b for {name}")));
+                    }
+                    slot.b_name = Some(name.clone());
+                }
+                LoraTensorRole::Alpha => unreachable!(),
+            }
+        }
+
+        if slots.is_empty() {
+            return Err(FormatError::Invalid(
+                "no dense LoRA tensors found in GGUF".into(),
+            ));
+        }
+
+        let decode_gguf_lora_tensor = |name: &str| -> Result<Vec<f32>, FormatError> {
+            let meta = gguf.tensor_meta(name).ok_or_else(|| {
+                FormatError::Invalid(format!("missing GGUF LoRA tensor metadata: {name}"))
+            })?;
+            let dtype = match (meta.ggml_type, meta.weight_format) {
+                (0, WeightFormat::F32) => DType::F32,
+                (1, WeightFormat::F16) => DType::F16,
+                (30, WeightFormat::Bf16) => DType::Bf16,
+                _ => {
+                    return Err(FormatError::UnsupportedDType(format!(
+                        "GGUF LoRA tensor {name} has unsupported ggml_type={} ({:?})",
+                        meta.ggml_type, meta.weight_format
+                    )));
+                }
+            };
+            let raw = gguf.read_tensor_bytes(name)?;
+            decode_raw_f32_bytes(&raw, name, dtype)
+        };
+
+        let mut layers = Vec::with_capacity(slots.len());
+        let mut seen_targets: BTreeSet<(usize, DenseLoraTarget)> = BTreeSet::new();
+        let mut max_rank = 0usize;
+        let mut first_alpha: Option<f32> = raw_alpha;
+
+        for (prefix, slot) in slots {
+            if !seen_targets.insert((slot.layer_index, slot.target)) {
+                return Err(FormatError::Invalid(format!(
+                    "duplicate GGUF dense LoRA target {:?} at layer {} ({prefix})",
+                    slot.target, slot.layer_index
+                )));
+            }
+            let a_name = slot.a_name.ok_or_else(|| {
+                FormatError::Invalid(format!("missing lora_a for GGUF LoRA prefix {prefix}"))
+            })?;
+            let b_name = slot.b_name.ok_or_else(|| {
+                FormatError::Invalid(format!("missing lora_b for GGUF LoRA prefix {prefix}"))
+            })?;
+            let a_meta = gguf.tensor_meta(&a_name).unwrap();
+            let b_meta = gguf.tensor_meta(&b_name).unwrap();
+            if a_meta.shape.len() != 2 || b_meta.shape.len() != 2 {
+                return Err(FormatError::Invalid(format!(
+                    "GGUF LoRA tensors for {prefix} must be 2D"
+                )));
+            }
+            let in_features = a_meta.shape[0];
+            let rank_a = a_meta.shape[1];
+            let rank_b = b_meta.shape[0];
+            let out_features = b_meta.shape[1];
+            if rank_a == 0 || rank_a != rank_b || in_features == 0 || out_features == 0 {
+                return Err(FormatError::Invalid(format!(
+                    "GGUF LoRA shape mismatch for {prefix}: A={:?}, B={:?}",
+                    a_meta.shape, b_meta.shape
+                )));
+            }
+            let lora_a = decode_gguf_lora_tensor(&a_name)?;
+            let lora_b = decode_gguf_lora_tensor(&b_name)?;
+            let alpha = raw_alpha.unwrap_or(rank_a as f32);
+            let scale = alpha / (rank_a as f32);
+            if first_alpha.is_none() {
+                first_alpha = Some(alpha);
+            }
+            max_rank = max_rank.max(rank_a);
+            layers.push(DenseLoraLayer {
+                layer_index: slot.layer_index,
+                target: slot.target,
+                in_features,
+                out_features,
+                rank: rank_a,
+                alpha,
+                scale,
+                lora_a,
+                lora_b,
+            });
+        }
+
+        layers.sort_by_key(|l| (l.layer_index, l.target));
+        Ok(Self {
+            path: gguf.path.clone(),
             rank: max_rank,
             alpha: first_alpha.unwrap_or(max_rank as f32),
             layers,
@@ -809,6 +1100,165 @@ mod tests {
         let p_dup = dir.join("dup.safetensors");
         fs::write(&p_dup, &dup).unwrap();
         assert!(DenseLoraFile::open(&p_dup).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn build_lora_gguf_bytes(
+        alpha: Option<f32>,
+        tensors: &[(&str, &[u64], u32, &[u8])],
+    ) -> Vec<u8> {
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        let mut kv_count = 3u64;
+        if alpha.is_some() {
+            kv_count += 1;
+        }
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&kv_count.to_le_bytes());
+
+        for (k, v) in [
+            ("general.type", "adapter"),
+            ("adapter.type", "lora"),
+            ("general.architecture", "deepseek41"),
+        ] {
+            push_str(&mut buf, k);
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            push_str(&mut buf, v);
+        }
+        if let Some(a) = alpha {
+            push_str(&mut buf, "adapter.lora.alpha");
+            buf.extend_from_slice(&6u32.to_le_bytes());
+            buf.extend_from_slice(&a.to_le_bytes());
+        }
+
+        let mut rel = 0u64;
+        let mut offsets = Vec::with_capacity(tensors.len());
+        for &(name, dims, gtype, payload) in tensors {
+            push_str(&mut buf, name);
+            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                buf.extend_from_slice(&d.to_le_bytes());
+            }
+            buf.extend_from_slice(&gtype.to_le_bytes());
+            buf.extend_from_slice(&rel.to_le_bytes());
+            offsets.push(rel);
+            rel = (rel + payload.len() as u64 + 31) & !31;
+        }
+        let pad = (32 - (buf.len() % 32)) % 32;
+        buf.resize(buf.len() + pad, 0);
+        let data_start = buf.len();
+        buf.resize(data_start + rel as usize, 0);
+        for (idx, &(_, _, _, payload)) in tensors.iter().enumerate() {
+            let start = data_start + offsets[idx] as usize;
+            buf[start..start + payload.len()].copy_from_slice(payload);
+        }
+        buf
+    }
+
+    #[test]
+    fn parses_gguf_ds41_lora_targets_dtypes_and_math() {
+        let dir =
+            std::env::temp_dir().join(format!("caldera_gguf_lora_ds41_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let a_f32 = f32_bytes(&[1.0, 2.0, 3.0, 0.5, -1.0, 1.5]);
+        let b_f32 = f32_bytes(&[2.0, 0.5, -1.0, 1.0]);
+        let a_bf16 = bf16_bytes(&[1.0, 0.0, 0.0, 1.0]);
+        let b_bf16 = bf16_bytes(&[0.5, 1.5, 2.0, -0.5]);
+        let f16_one = 0x3c00u16.to_le_bytes();
+        let mut a_f16 = Vec::new();
+        let mut b_f16 = Vec::new();
+        for _ in 0..4 {
+            a_f16.extend_from_slice(&f16_one);
+            b_f16.extend_from_slice(&f16_one);
+        }
+
+        let raw = build_lora_gguf_bytes(
+            Some(6.0),
+            &[
+                ("blk.0.attn_q_a.weight.lora_a", &[3, 2], 0, &a_f32),
+                ("blk.0.attn_q_a.weight.lora_b", &[2, 2], 0, &b_f32),
+                ("blk.0.attn_q_b.weight.lora_a", &[2, 2], 30, &a_bf16),
+                ("blk.0.attn_q_b.weight.lora_b", &[2, 2], 30, &b_bf16),
+                ("blk.0.attn_kv.weight.lora_a", &[2, 2], 1, &a_f16),
+                ("blk.0.attn_kv.weight.lora_b", &[2, 2], 1, &b_f16),
+                ("blk.1.attn_output_b.weight.lora_a", &[3, 2], 0, &a_f32),
+                ("blk.1.attn_output_b.weight.lora_b", &[2, 2], 0, &b_f32),
+                ("blk.1.ffn_gate_shexp.weight.lora_a", &[2, 2], 30, &a_bf16),
+                ("blk.1.ffn_gate_shexp.weight.lora_b", &[2, 2], 30, &b_bf16),
+                ("blk.1.ffn_up_shexp.weight.lora_a", &[2, 2], 1, &a_f16),
+                ("blk.1.ffn_up_shexp.weight.lora_b", &[2, 2], 1, &b_f16),
+                ("blk.1.ffn_down_shexp.weight.lora_a", &[3, 2], 0, &a_f32),
+                ("blk.1.ffn_down_shexp.weight.lora_b", &[2, 2], 0, &b_f32),
+            ],
+        );
+        let p = dir.join("ds41_lora.gguf");
+        fs::write(&p, &raw).unwrap();
+
+        let lora = DenseLoraFile::open(&p).unwrap();
+        assert_eq!(lora.rank, 2);
+        assert_eq!(lora.alpha, 6.0);
+        assert_eq!(lora.layers.len(), 7);
+        for (il, tgt) in [
+            (0, DenseLoraTarget::AttnQA),
+            (0, DenseLoraTarget::AttnQB),
+            (0, DenseLoraTarget::AttnKv),
+            (1, DenseLoraTarget::AttnOutB),
+            (1, DenseLoraTarget::ShexpGate),
+            (1, DenseLoraTarget::ShexpUp),
+            (1, DenseLoraTarget::ShexpDown),
+        ] {
+            let l = lora.layer(il, tgt).unwrap();
+            assert_eq!(l.scale, 3.0);
+        }
+
+        let qa = lora.layer(0, DenseLoraTarget::AttnQA).unwrap();
+        let mut out = vec![0.0f32; 2];
+        qa.apply_row(&[1.0, 1.0, 1.0], &mut out, 1.0).unwrap();
+        assert!((out[0] - 37.5).abs() < 1e-5);
+        assert!((out[1] - (-15.0)).abs() < 1e-5);
+
+        let zero_alpha_raw = build_lora_gguf_bytes(
+            Some(0.0),
+            &[
+                ("blk.0.attn_output_b.weight.lora_a", &[3, 2], 0, &a_f32),
+                ("blk.0.attn_output_b.weight.lora_b", &[2, 2], 0, &b_f32),
+            ],
+        );
+        let p_zero = dir.join("zero_alpha.gguf");
+        fs::write(&p_zero, &zero_alpha_raw).unwrap();
+        let lora_zero = DenseLoraFile::open(&p_zero).unwrap();
+        assert_eq!(lora_zero.alpha, 2.0);
+        assert_eq!(
+            lora_zero.layer(0, DenseLoraTarget::AttnOutB).unwrap().scale,
+            1.0
+        );
+
+        let orphan_raw = build_lora_gguf_bytes(
+            Some(4.0),
+            &[("blk.0.attn_output_b.weight.lora_a", &[3, 2], 0, &a_f32)],
+        );
+        let p_orphan = dir.join("orphan.gguf");
+        fs::write(&p_orphan, &orphan_raw).unwrap();
+        assert!(DenseLoraFile::open(&p_orphan).is_err());
+
+        let routed_raw = build_lora_gguf_bytes(
+            Some(4.0),
+            &[
+                ("blk.0.ffn_gate_exps.weight.lora_a", &[3, 2], 0, &a_f32),
+                ("blk.0.ffn_gate_exps.weight.lora_b", &[2, 2], 0, &b_f32),
+            ],
+        );
+        let p_routed = dir.join("routed.gguf");
+        fs::write(&p_routed, &routed_raw).unwrap();
+        assert!(DenseLoraFile::open(&p_routed).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

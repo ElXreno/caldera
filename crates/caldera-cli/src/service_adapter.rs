@@ -329,15 +329,7 @@ fn record_aux_nvml_shrink(daemon: &DaemonRuntime, freed: usize) {
     daemon
         .nvml_shrunk_bytes()
         .fetch_add(freed as u64, Ordering::AcqRel);
-    let mut cur = daemon.nvml_pending_shrink_bytes.load(Ordering::Acquire);
-    while let Err(next) = daemon.nvml_pending_shrink_bytes.compare_exchange_weak(
-        cur,
-        cur.saturating_sub(freed),
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    ) {
-        cur = next;
-    }
+    daemon.nvml_pending_shrink.saturating_sub_current(freed);
 }
 
 impl AuxDaemonHookImpl {

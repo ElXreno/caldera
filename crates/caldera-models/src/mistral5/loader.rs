@@ -32,20 +32,21 @@ use crate::{Mistral5BlockKind, Mistral5BlockSpec, Mistral5Config, ModelConfig, M
 use caldera_cpu::BellControlBlock;
 use caldera_cuda::{
     CuDevicePtr, CuStream, CudaError, CudaRuntimeRef, DEFAULT_FINE_HOST_CHUNK_BYTES, GpuBuffer,
-    HostVmmExpertStore, KernelLibrary, MISTRAL5_HOST_CHUNK_BYTES, MXFP4_QUANT3_BLOCK_BYTES,
-    MappedBellBuffer, MxHeadProxyPackParams, NvrtcGemmBackend, OwnedCuEvent, OwnedCuStream,
-    PinnedHostMmap, SideStreamForkJoin, TwoSidedSuperblockArena, VramBroker, WarmGpuSlice,
-    WarmRamBundle, mx_head_proxy_bytes,
+    HostExpertDiskFallback, HostVmmExpertStore, KernelLibrary, MISTRAL5_HOST_CHUNK_BYTES,
+    MXFP4_QUANT3_BLOCK_BYTES, MappedBellBuffer, MxHeadProxyPackParams, NvrtcGemmBackend,
+    OwnedCuEvent, OwnedCuStream, PinnedHostMmap, SideStreamForkJoin, TwoSidedSuperblockArena,
+    VramBroker, WarmGpuSlice, WarmRamBundle, mx_head_proxy_bytes,
 };
 use caldera_formats::{Abl4File, BasaltFile, DenseLoraFile, ExpertLayoutTable, WeightFormat};
 use caldera_hal::{DType, EvictionTier, HardwareCaps, RamBudgetController, read_mem_snapshot};
 use caldera_kv::{
     AsyncPromotionOp, BlockHash, CachePhase, ExpertCacheBank, GdpCheckpointHandle,
     GdpCheckpointPool, K_VICTIM_HALF_LIFE, KvPageHandle, KvPageLayout, KvSlotKind, KvSlotSchema,
-    PagedKvAllocator, PrefixDag, RunningStateRegion, RunningStateSchema,
+    PagedKvAllocator, PrefixDag, RunningStateRegion, RunningStateSchema, SeededSlot,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -955,8 +956,13 @@ impl Mistral5Model {
                 256,
             );
             let sdsa_scores_cap_elems = (4 * m5_config.context_length).min(4 * 1_048_576);
-            let sdsa_topk_scratch_bytes =
-                KernelLibrary::sdsa_idx_topk_scratch_bytes(m5_config.idx_top_k as u32);
+            let sdsa_topk_scratch_bytes = KernelLibrary::sdsa_idx_topk_scratch_bytes(
+                m5_config.idx_top_k as u32,
+            )
+            .max(KernelLibrary::sdsa_attend_splitk_scratch_bytes(
+                MAX_GRAPH_TOKENS as u32,
+                m5_config.attn_head_count as u32,
+            ));
 
             let mut s_off = 0usize;
             let mut s_res = |bytes: usize| -> usize {
@@ -1691,6 +1697,8 @@ impl Mistral5Model {
             let host_pinned_ev = OwnedCuEvent::new_blocking(&rt)?;
 
             let all_on_card = (0..n_expert_layers).all(|l| expert_cache.is_layer_all_resident(l));
+            let mtp_all_on_card =
+                all_on_card || expert_cache.is_layer_all_resident(m5_config.expert_layer_count);
 
             let vision = if let Some(handle) = vision_weights_handle {
                 let weights = handle.join().map_err(|_| {
@@ -1908,6 +1916,7 @@ impl Mistral5Model {
                 conv_state_layer_bytes,
                 ckpt_bytes,
                 all_on_card,
+                mtp_all_on_card,
                 cold_weights_bytes,
                 warm_dense_bundle,
                 is_demoted,
@@ -3057,12 +3066,20 @@ impl Mistral5Model {
     pub(super) fn refresh_all_on_card(&mut self) -> bool {
         let new_val =
             (0..self._n_expert_layers).all(|l| self.expert_cache.is_layer_all_resident(l));
+        let new_mtp = new_val
+            || self
+                .expert_cache
+                .is_layer_all_resident(self.m5_config.expert_layer_count);
         let changed = new_val != self.all_on_card;
+        let mtp_changed = new_mtp != self.mtp_all_on_card;
         self.all_on_card = new_val;
+        self.mtp_all_on_card = new_mtp;
         if changed {
             self.invalidate_captured_graphs();
+        } else if mtp_changed {
+            self.draft_chain_graphs.clear();
         }
-        changed
+        changed || mtp_changed
     }
 
     pub(super) fn reclaim_empty_kv_and_gdp_sbs(&mut self) -> usize {
@@ -3187,6 +3204,7 @@ impl Mistral5Model {
         if added > 0 {
             self.phase_profile.arena_bytes = self.vram_vmm.mapped_bytes();
             let _ = self.maybe_lend_free_sbs_to_experts();
+            let _ = self.refill_empty_expert_slots(usize::MAX);
             self.refresh_all_on_card();
         }
         Ok(added)
@@ -3253,13 +3271,30 @@ impl Mistral5Model {
         Ok(added)
     }
 
-    pub(super) fn reclaim_expert_sbs_for_kv(
+    pub(super) fn migrate_and_shrink_expert_sbs(
         &mut self,
         blocks_to_free: usize,
     ) -> Result<usize, ModelError> {
+        if blocks_to_free == 0 || self.arena.expert_hi == 0 {
+            return Ok(0);
+        }
         self.quiesce_for_vram_reclaim()?;
+        let migrations = self
+            .expert_cache
+            .plan_shrink_migrations(&self.arena, blocks_to_free);
+        for m in &migrations {
+            self.rt.copy_dtod_async(
+                m.dst_ptr,
+                m.src_ptr,
+                self.expert_blob_bytes,
+                self.rt.compute_stream,
+            )?;
+        }
+        if !migrations.is_empty() {
+            self.expert_cache.commit_shrink_migrations(&migrations);
+        }
         let freed = reclaim_expert_sbs(&mut self.arena, &mut self.expert_cache, blocks_to_free);
-        if freed > 0 {
+        if freed > 0 || !migrations.is_empty() {
             self.refresh_all_on_card();
             self.refresh_expert_slot_profile();
             self.upload_vram_table_async(self.rt.compute_stream)?;
@@ -3269,6 +3304,150 @@ impl Mistral5Model {
         Ok(freed)
     }
 
+    pub(super) fn refill_empty_expert_slots(
+        &mut self,
+        max_per_layer: usize,
+    ) -> Result<usize, ModelError> {
+        if max_per_layer == 0 || self.expert_blob_bytes == 0 {
+            return Ok(0);
+        }
+        self.drain_mtp_promos(true)?;
+        let planned: Vec<SeededSlot> = if self._n_expert_layers == 29 && self.expert_count == 512 {
+            let ranked: Vec<Vec<usize>> = MISTRAL5_RANKED_EXPERTS
+                .iter()
+                .map(|s| s.iter().map(|&id| id as usize).collect())
+                .collect();
+            self.expert_cache
+                .refill_empty_slots_plan_with_ranked(max_per_layer, &ranked)
+        } else {
+            self.expert_cache.refill_empty_slots_plan(max_per_layer)
+        };
+        if planned.is_empty() {
+            return Ok(0);
+        }
+
+        let blob_bytes = self.expert_blob_bytes;
+        let mut completed_idx = 0usize;
+        let mut pending_batch_start = 0usize;
+        let mut batch_dsts: Vec<CuDevicePtr> = Vec::with_capacity(planned.len().min(256));
+        let mut batch_srcs: Vec<*const c_void> = Vec::with_capacity(planned.len().min(256));
+        let mut batch_sizes: Vec<usize> = Vec::with_capacity(planned.len().min(256));
+        let mut fb_pinned: Option<PinnedHostMmap> = None;
+
+        let copy_res: Result<(), ModelError> = (|| {
+            for (idx, slot) in planned.iter().enumerate() {
+                if slot.dst_device_ptr == 0 {
+                    completed_idx = idx + 1;
+                    continue;
+                }
+                let coord = self.expert_store.locate(slot.layer, slot.expert_id)?;
+                if let Ok(lease) = self.expert_store.pin_chunk_lease(coord.chunk_idx) {
+                    let end = coord
+                        .offset_in_chunk
+                        .checked_add(blob_bytes)
+                        .ok_or_else(|| {
+                            ModelError::InvalidConfig("refill expert slice offset overflow".into())
+                        })?;
+                    let chunk_slice = lease.as_slice();
+                    if end > chunk_slice.len() {
+                        drop(lease);
+                        return Err(ModelError::Cuda(CudaError::OutOfArena));
+                    }
+                    let exp_slice = &chunk_slice[coord.offset_in_chunk..end];
+                    if batch_dsts.is_empty() {
+                        pending_batch_start = idx;
+                    }
+                    batch_dsts.push(slot.dst_device_ptr);
+                    batch_srcs.push(exp_slice.as_ptr() as *const c_void);
+                    batch_sizes.push(blob_bytes);
+                    self.mtp_promo_leases.push(lease);
+                } else {
+                    if !batch_dsts.is_empty() {
+                        self.rt.memcpy_htod_batch_async(
+                            &batch_dsts,
+                            &batch_srcs,
+                            &batch_sizes,
+                            self.rt.copy_stream,
+                        )?;
+                        self.rt.blocking_sync_copy()?;
+                        batch_dsts.clear();
+                        batch_srcs.clear();
+                        batch_sizes.clear();
+                        self.mtp_promo_leases.clear();
+                        completed_idx = idx;
+                    }
+                    if fb_pinned.is_none() {
+                        fb_pinned = Some(PinnedHostMmap::alloc_and_register(
+                            &self.rt,
+                            blob_bytes.max(4096),
+                            0,
+                        )?);
+                    }
+                    let stage = fb_pinned.as_mut().expect("allocated above");
+                    self.disk_fallback.read_expert(
+                        slot.layer,
+                        slot.expert_id,
+                        &mut stage.as_bytes_mut()[..blob_bytes],
+                    )?;
+                    self.rt.copy_htod_pinned_async(
+                        slot.dst_device_ptr,
+                        stage,
+                        0,
+                        blob_bytes,
+                        self.rt.copy_stream,
+                    )?;
+                    self.rt.blocking_sync_copy()?;
+                    completed_idx = idx + 1;
+                }
+            }
+            if !batch_dsts.is_empty() {
+                self.rt.memcpy_htod_batch_async(
+                    &batch_dsts,
+                    &batch_srcs,
+                    &batch_sizes,
+                    self.rt.copy_stream,
+                )?;
+                self.mtp_promo_ev.record(self.rt.copy_stream)?;
+                self.mtp_promo_in_use = true;
+                self.mtp_promo_ev.stream_wait(self.rt.compute_stream)?;
+                completed_idx = planned.len();
+            }
+            Ok(())
+        })();
+
+        if let Err(e) = copy_res {
+            let _ = self.rt.blocking_sync_copy();
+            self.mtp_promo_leases.clear();
+            self.mtp_promo_in_use = false;
+            let rollback_from = if !batch_dsts.is_empty() {
+                pending_batch_start.min(completed_idx)
+            } else {
+                completed_idx
+            };
+            for slot in &planned[rollback_from..] {
+                self.expert_cache.clear_refilled_slot(slot);
+            }
+            self.refresh_all_on_card();
+            self.refresh_expert_slot_profile();
+            let _ = self.upload_vram_table_async(self.rt.compute_stream);
+            self.mtp_tab_dirty = true;
+            return Err(e);
+        }
+
+        self.refresh_all_on_card();
+        self.refresh_expert_slot_profile();
+        self.upload_vram_table_async(self.rt.compute_stream)?;
+        self.mtp_tab_dirty = true;
+        Ok(planned.len())
+    }
+
+    pub(super) fn reclaim_expert_sbs_for_kv(
+        &mut self,
+        blocks_to_free: usize,
+    ) -> Result<usize, ModelError> {
+        self.migrate_and_shrink_expert_sbs(blocks_to_free)
+    }
+
     pub(super) fn alloc_kv_page_with_reclaim(&mut self) -> Result<KvPageHandle, ModelError> {
         if !self.kv_allocator.has_free_page() {
             self.ensure_kv_sbs_mapped(1)?;
@@ -3276,7 +3455,7 @@ impl Mistral5Model {
         let h = match self.kv_allocator.alloc_page(&mut self.arena) {
             Ok(h) => h,
             Err(caldera_kv::KvError::Cuda(CudaError::OutOfArena)) => {
-                if self.reclaim_expert_sbs_for_kv(16)? == 0 {
+                if self.reclaim_expert_sbs_for_kv(8)? == 0 {
                     return Err(ModelError::Kv(caldera_kv::KvError::Cuda(
                         CudaError::OutOfArena,
                     )));
@@ -4132,6 +4311,10 @@ impl Mistral5Model {
         self.prefix_dag = PrefixDag::default();
 
         self.all_on_card = (0..n_expert_layers).all(|l| self.expert_cache.is_layer_all_resident(l));
+        self.mtp_all_on_card = self.all_on_card
+            || self
+                .expert_cache
+                .is_layer_all_resident(self.m5_config.expert_layer_count);
         self.refresh_expert_slot_profile();
         self.invalidate_captured_graphs();
         self.last_seq_ids_shape = Some((2, 1));

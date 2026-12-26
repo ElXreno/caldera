@@ -1446,6 +1446,10 @@ struct HybridVerifySnapshot {
     ple_prev_tokens_dev: GpuBuffer,
     ple_prev_tokens_host: Vec<i32>,
     pending_pos3: [i32; 3],
+    mtp_pending_r: GpuBuffer,
+    mtp_seq_len: usize,
+    mtp_has_pending_r: bool,
+    mtp_pages_len: usize,
 }
 
 impl HybridVerifySnapshot {
@@ -1487,6 +1491,11 @@ impl HybridVerifySnapshot {
         } else {
             GpuBuffer::alloc(rt, slot.ple_prev_tokens_dev.len())?
         };
+        let mtp_pending_r = if slot.mtp_pending_r.is_empty() {
+            GpuBuffer::empty(rt)
+        } else {
+            GpuBuffer::alloc(rt, slot.mtp_pending_r.len())?
+        };
         Ok(Self {
             gdn_conv_states,
             gdn_s_states,
@@ -1495,11 +1504,15 @@ impl HybridVerifySnapshot {
             ple_prev_tokens_dev,
             ple_prev_tokens_host: slot.ple_prev_tokens_host.clone(),
             pending_pos3: slot.pending_pos3,
+            mtp_pending_r,
+            mtp_seq_len: slot.mtp_seq_len,
+            mtp_has_pending_r: slot.mtp_has_pending_r,
+            mtp_pages_len: slot.mtp_pages.len(),
         })
     }
 
     fn vram_bytes(&self) -> usize {
-        let mut sum = self.ple_prev_tokens_dev.len();
+        let mut sum = self.ple_prev_tokens_dev.len() + self.mtp_pending_r.len();
         for b in &self.gdn_conv_states {
             sum += b.len();
         }
@@ -1788,6 +1801,7 @@ impl HybridSeqSlot {
         self.ple_prev_tokens_host.fill(-1);
         self.mtp_seq_len = 0;
         self.mtp_has_pending_r = false;
+        self.pending_pos3 = [0, 0, 0];
         self.mtp_pending_r = GpuBuffer::empty(rt);
         self.mtp_pages.clear();
         self.mtp_idx_tail = GpuBuffer::empty(rt);
@@ -4001,6 +4015,55 @@ fn create_local_vram_broker(
     )?)
 }
 
+fn sliding_window_u32(sliding_window: Option<usize>) -> u32 {
+    sliding_window.map_or(0, |w| u32::try_from(w).unwrap_or(u32::MAX))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_hybrid_expert_slab_caps(
+    total_vram: usize,
+    free_vram: usize,
+    headroom: usize,
+    pooled_bytes: usize,
+    fixed_vram_spent: usize,
+    slab_bytes: usize,
+    avail_broker_slabs: usize,
+    broker_max_slabs: usize,
+    max_slabs_for_all: usize,
+    max_vram_arena_bytes: Option<usize>,
+    requested_slabs: Option<usize>,
+) -> (usize, usize) {
+    let live_usable = if max_vram_arena_bytes.is_some() {
+        free_vram.saturating_add(pooled_bytes)
+    } else {
+        let raw = free_vram
+            .saturating_sub(headroom)
+            .saturating_add(pooled_bytes);
+        if total_vram <= (9usize << 30) {
+            raw.min(recommended_sm89_vram_budget_bytes(total_vram).saturating_sub(fixed_vram_spent))
+        } else {
+            raw
+        }
+    };
+    let live_slabs = (live_usable / slab_bytes).min(avail_broker_slabs);
+
+    let sm89_cap_slabs = if total_vram <= (9usize << 30) {
+        recommended_sm89_vram_budget_bytes(total_vram).saturating_sub(fixed_vram_spent) / slab_bytes
+    } else {
+        usize::MAX
+    };
+    let mut elastic_cap_slabs = if let Some(cap_bytes) = max_vram_arena_bytes {
+        max_slabs_for_all.min(cap_bytes / slab_bytes)
+    } else {
+        max_slabs_for_all.min(sm89_cap_slabs)
+    };
+    if let Some(req_slabs) = requested_slabs {
+        elastic_cap_slabs = elastic_cap_slabs.min(req_slabs);
+    }
+    elastic_cap_slabs = elastic_cap_slabs.min(broker_max_slabs);
+    (live_slabs, elastic_cap_slabs)
+}
+
 impl HybridMoeGgufModel {
     pub fn is_hybrid_moe_gguf(gguf: &GgufFile) -> bool {
         if gguf
@@ -4136,6 +4199,8 @@ impl HybridMoeGgufModel {
         for _ in 0..max_slots {
             seq_slots.push(HybridSeqSlot::alloc(&rt, &meta)?);
         }
+        let seq_vram: usize = seq_slots.iter().map(HybridSeqSlot::vram_bytes).sum();
+        let ple_gpu_bytes = ple_state.as_ref().map_or(0, PleRuntimeState::gpu_bytes);
 
         let num_moe_layers = expert_specs.len();
         let expert_blob_bytes = expert_specs.iter().map(|s| s.blob_bytes).max().unwrap_or(0);
@@ -4290,43 +4355,28 @@ impl HybridMoeGgufModel {
                 default_vram_headroom_mib_for_total(total_vram) << 20
             };
             let pooled_bytes = snap.free_physical_slabs.saturating_mul(slab_bytes);
-            let live_usable = if opts.max_vram_arena_bytes.is_some() {
-                free_vram.saturating_add(pooled_bytes)
-            } else {
-                let raw = free_vram
-                    .saturating_sub(headroom)
-                    .saturating_add(pooled_bytes);
-                if total_vram <= (9usize << 30) {
-                    let spent = dense_bytes
-                        + scratch.byte_len()
-                        + slot_bt_buf.len()
-                        + kv_pool.vmm.mapped_bytes();
-                    raw.min(recommended_sm89_vram_budget_bytes(total_vram).saturating_sub(spent))
-                } else {
-                    raw
-                }
-            };
-            let live_slabs = (live_usable / slab_bytes).min(avail_broker_slabs);
-
-            let sm89_cap_slabs = if total_vram <= (9usize << 30) {
-                let spent = dense_bytes
-                    + scratch.byte_len()
-                    + slot_bt_buf.len()
-                    + kv_pool.vmm.mapped_bytes();
-                recommended_sm89_vram_budget_bytes(total_vram).saturating_sub(spent) / slab_bytes
-            } else {
-                usize::MAX
-            };
+            let fixed_vram_spent = dense_bytes
+                .saturating_add(ple_gpu_bytes)
+                .saturating_add(scratch.byte_len())
+                .saturating_add(slot_bt_buf.len())
+                .saturating_add(kv_pool.vmm.mapped_bytes())
+                .saturating_add(seq_vram);
             let max_slabs_for_all = sbs_for_slots(all_slots).div_ceil(sbs_per_slab).max(1);
-            let mut elastic_cap_slabs = max_slabs_for_all.min(sm89_cap_slabs);
-            if let Some(cap_bytes) = opts.max_vram_arena_bytes {
-                elastic_cap_slabs = elastic_cap_slabs.min(cap_bytes / slab_bytes);
-            }
-            if let Some(req_slots) = requested_slots {
-                elastic_cap_slabs =
-                    elastic_cap_slabs.min(sbs_for_slots(req_slots).div_ceil(sbs_per_slab));
-            }
-            elastic_cap_slabs = elastic_cap_slabs.min(vram_broker.max_slabs());
+            let requested_slabs =
+                requested_slots.map(|req| sbs_for_slots(req).div_ceil(sbs_per_slab));
+            let (live_slabs, elastic_cap_slabs) = compute_hybrid_expert_slab_caps(
+                total_vram,
+                free_vram,
+                headroom,
+                pooled_bytes,
+                fixed_vram_spent,
+                slab_bytes,
+                avail_broker_slabs,
+                vram_broker.max_slabs(),
+                max_slabs_for_all,
+                opts.max_vram_arena_bytes,
+                requested_slabs,
+            );
             let target_slabs = live_slabs.min(elastic_cap_slabs);
             let reserve_slabs = elastic_cap_slabs.max(target_slabs).max(1);
             let mut expert_vmm =
@@ -4482,8 +4532,6 @@ impl HybridMoeGgufModel {
         } else {
             0.0
         };
-        let seq_vram: usize = seq_slots.iter().map(HybridSeqSlot::vram_bytes).sum();
-        let ple_gpu_bytes = ple_state.as_ref().map_or(0, PleRuntimeState::gpu_bytes);
         let host_ram_bytes = expert_store
             .as_ref()
             .map_or(0, |s| s.mapped_bytes())
@@ -7162,7 +7210,7 @@ impl HybridMoeGgufModel {
                                 v_scale: 1.0,
                             },
                         )?;
-                        let sw = cfg.sliding_window.unwrap_or(0) as u32;
+                        let sw = sliding_window_u32(cfg.sliding_window);
                         if m <= 8 {
                             let splits = choose_sm89_decode_splits(
                                 cfg.num_q_heads as u32,
@@ -8172,7 +8220,7 @@ impl HybridMoeGgufModel {
                             v_scale: 1.0,
                         },
                     )?;
-                    let sw = cfg.sliding_window.unwrap_or(0) as u32;
+                    let sw = sliding_window_u32(cfg.sliding_window);
                     let splits = choose_sm89_decode_splits(cfg.num_q_heads as u32, 0, true);
                     self.sm89.launch_flash_attn_decode_splitk_bf16_window(
                         stream,
@@ -8674,10 +8722,29 @@ impl HybridMoeGgufModel {
                 stream,
             )?;
         }
+        if !slot.mtp_pending_r.is_empty() {
+            self.rt.copy_dtod_async(
+                snap.mtp_pending_r.dev_ptr(),
+                slot.mtp_pending_r.dev_ptr(),
+                slot.mtp_pending_r.len(),
+                stream,
+            )?;
+        }
+        if !slot.mtp_idx_tail.is_empty() {
+            self.rt.copy_dtod_async(
+                slot.mtp_idx_tail_snap.dev_ptr(),
+                slot.mtp_idx_tail.dev_ptr(),
+                slot.mtp_idx_tail.len(),
+                stream,
+            )?;
+        }
         snap.ple_prev_tokens_host.clear();
         snap.ple_prev_tokens_host
             .extend_from_slice(&slot.ple_prev_tokens_host);
         snap.pending_pos3 = slot.pending_pos3;
+        snap.mtp_seq_len = slot.mtp_seq_len;
+        snap.mtp_has_pending_r = slot.mtp_has_pending_r;
+        snap.mtp_pages_len = slot.mtp_pages.len();
         Ok(())
     }
 
@@ -8692,6 +8759,20 @@ impl HybridMoeGgufModel {
         for pages in &mut self.seq_slots[seq_slot].attn_pages {
             while pages.len() > keep_pages {
                 if let Some(p) = pages.pop() {
+                    self.kv_pool.free_page(p);
+                    trimmed_any = true;
+                }
+            }
+        }
+        let restore_mtp = target_keep_len == pos0;
+        if restore_mtp {
+            let keep_mtp_pages = self.seq_slots[seq_slot]
+                .verify_snap
+                .as_ref()
+                .ok_or_else(|| ModelError::InvalidConfig("missing verify snapshot".into()))?
+                .mtp_pages_len;
+            while self.seq_slots[seq_slot].mtp_pages.len() > keep_mtp_pages {
+                if let Some(p) = self.seq_slots[seq_slot].mtp_pages.pop() {
                     self.kv_pool.free_page(p);
                     trimmed_any = true;
                 }
@@ -8738,6 +8819,26 @@ impl HybridMoeGgufModel {
                 stream,
             )?;
         }
+        if restore_mtp {
+            if !slot.mtp_pending_r.is_empty() {
+                self.rt.copy_dtod_async(
+                    slot.mtp_pending_r.dev_ptr(),
+                    snap.mtp_pending_r.dev_ptr(),
+                    slot.mtp_pending_r.len(),
+                    stream,
+                )?;
+            }
+            if !slot.mtp_idx_tail.is_empty() {
+                self.rt.copy_dtod_async(
+                    slot.mtp_idx_tail.dev_ptr(),
+                    slot.mtp_idx_tail_snap.dev_ptr(),
+                    slot.mtp_idx_tail.len(),
+                    stream,
+                )?;
+            }
+            slot.mtp_seq_len = snap.mtp_seq_len;
+            slot.mtp_has_pending_r = snap.mtp_has_pending_r;
+        }
         slot.ple_prev_tokens_host.clear();
         slot.ple_prev_tokens_host
             .extend_from_slice(&snap.ple_prev_tokens_host);
@@ -8763,6 +8864,19 @@ impl HybridMoeGgufModel {
                 "draft_proposal requires a non-empty prefilled sequence".into(),
             ));
         }
+        let LayerTokenMixer::Qsa(qsa) = mtp.layer.mixer else {
+            return Err(ModelError::InvalidConfig(
+                "MTP layer requires Qsa mixer".into(),
+            ));
+        };
+        let hc_a = mtp
+            .layer
+            .hc_attn
+            .ok_or_else(|| ModelError::InvalidConfig("MTP missing hc_attn".into()))?;
+        let hc_f = mtp
+            .layer
+            .hc_ffn
+            .ok_or_else(|| ModelError::InvalidConfig("MTP missing hc_ffn".into()))?;
         self.rt.bind_current_thread()?;
         self.sync_and_upload_expert_ptrs(true)?;
 
@@ -8797,20 +8911,6 @@ impl HybridMoeGgufModel {
             (0..self.num_moe_layers).map(|_| Vec::new()).collect();
         let mut dummy_hits = 0u64;
         let mut dummy_misses = 0u64;
-
-        let LayerTokenMixer::Qsa(qsa) = mtp.layer.mixer else {
-            return Err(ModelError::InvalidConfig(
-                "MTP layer requires Qsa mixer".into(),
-            ));
-        };
-        let hc_a = mtp
-            .layer
-            .hc_attn
-            .ok_or_else(|| ModelError::InvalidConfig("MTP missing hc_attn".into()))?;
-        let hc_f = mtp
-            .layer
-            .hc_ffn
-            .ok_or_else(|| ModelError::InvalidConfig("MTP missing hc_ffn".into()))?;
 
         let draft_res: Result<(), ModelError> = (|| {
             let mut cur_tok = last_token;
@@ -10200,6 +10300,11 @@ impl PrefixParkable for HybridMoeGgufModel {
             i32::from_le_bytes(sections[0][20..24].try_into().expect("4 bytes")),
             i32::from_le_bytes(sections[0][24..28].try_into().expect("4 bytes")),
         ];
+        if pending_pos3.iter().any(|&c| c < 0) {
+            return Err(ModelError::InvalidConfig(format!(
+                "running state pending_pos3 has negative coordinate: {pending_pos3:?}"
+            )));
+        }
         let rec_prev_len =
             u32::from_le_bytes(sections[0][28..32].try_into().expect("4 bytes")) as usize;
         if rec_prev_len != exp_prev_len {
@@ -10860,18 +10965,36 @@ impl SpeculativeBackend for HybridMoeGgufModel {
             } else {
                 None
             };
-            self.commit_mtp_after_trunk_chunk(
-                seq_slot,
-                &verify_in,
-                &[],
-                0,
-                verify_pos3.as_deref(),
-            )?;
-            self.rt.blocking_sync_compute()?;
-            self.record_deferred_lfu_promotions(&verify_routed, m)?;
+            let commit_res: Result<(), ModelError> = (|| {
+                self.commit_mtp_after_trunk_chunk(
+                    seq_slot,
+                    &verify_in,
+                    &[],
+                    0,
+                    verify_pos3.as_deref(),
+                )?;
+                self.rt.blocking_sync_compute()?;
+                self.record_deferred_lfu_promotions(&verify_routed, m)?;
+                Ok(())
+            })();
+            if let Err(e) = commit_res {
+                let _ = self.rt.blocking_sync_compute();
+                let _ = self.restore_verify_snapshot(seq_slot, pos0, pos0);
+                let _ = self.rt.blocking_sync_compute();
+                return Err(e);
+            }
         } else {
-            self.restore_verify_snapshot(seq_slot, pos0, pos0 + n_keep)?;
-            let _ = self.forward_tokens_mode(seq_slot, &verify_in[..n_keep], 3, true, true)?;
+            let replay_res: Result<(), ModelError> = (|| {
+                self.restore_verify_snapshot(seq_slot, pos0, pos0 + n_keep)?;
+                let _ = self.forward_tokens_mode(seq_slot, &verify_in[..n_keep], 3, true, true)?;
+                Ok(())
+            })();
+            if let Err(e) = replay_res {
+                let _ = self.rt.blocking_sync_compute();
+                let _ = self.restore_verify_snapshot(seq_slot, pos0, pos0);
+                let _ = self.rt.blocking_sync_compute();
+                return Err(e);
+            }
         }
 
         Ok(VerifyOutcome {
@@ -13577,5 +13700,196 @@ mod tests {
 
         drop(model);
         assert_eq!(host_broker.snapshot().total_tracked_bytes(), 0);
+    }
+
+    #[test]
+    fn unit_hybrid_moe_sm89_cap_includes_seq_ple_and_allows_explicit_override() {
+        let total_8g = 8usize << 30;
+        let slab = 16usize << 20;
+        let budget = recommended_sm89_vram_budget_bytes(total_8g);
+        let base_spent = 1usize << 30;
+        let seq_and_ple = 512usize << 20;
+
+        let (_, cap_without_seq_ple) = compute_hybrid_expert_slab_caps(
+            total_8g,
+            6usize << 30,
+            1usize << 30,
+            0,
+            base_spent,
+            slab,
+            512,
+            512,
+            512,
+            None,
+            None,
+        );
+        let (_, cap_with_seq_ple) = compute_hybrid_expert_slab_caps(
+            total_8g,
+            6usize << 30,
+            1usize << 30,
+            0,
+            base_spent + seq_and_ple,
+            slab,
+            512,
+            512,
+            512,
+            None,
+            None,
+        );
+        assert_eq!(
+            cap_without_seq_ple,
+            budget.saturating_sub(base_spent) / slab
+        );
+        assert_eq!(
+            cap_with_seq_ple,
+            budget.saturating_sub(base_spent + seq_and_ple) / slab
+        );
+        assert_eq!(cap_without_seq_ple - cap_with_seq_ple, seq_and_ple / slab);
+
+        let explicit_bytes = (cap_with_seq_ple + 8) * slab;
+        let (_, cap_explicit) = compute_hybrid_expert_slab_caps(
+            total_8g,
+            6usize << 30,
+            1usize << 30,
+            0,
+            base_spent + seq_and_ple,
+            slab,
+            512,
+            512,
+            512,
+            Some(explicit_bytes),
+            None,
+        );
+        assert_eq!(cap_explicit, cap_with_seq_ple + 8);
+
+        assert_eq!(sliding_window_u32(None), 0);
+        assert_eq!(sliding_window_u32(Some(4096)), 4096);
+        assert_eq!(sliding_window_u32(Some(usize::MAX)), u32::MAX);
+    }
+
+    #[test]
+    fn unit_hybrid_moe_p2_release_gpu_negative_pos3_and_mtp_verify_rollback() {
+        let Some(srt) = make_unit_shared_rt(96 << 20, 2 << 20) else {
+            return;
+        };
+        let rt = srt.runtime().unwrap();
+        let sm89 = srt.sm89_kernels().unwrap();
+        let sm89_moe = srt.sm89_moe_kernels().unwrap();
+        let gemm = srt.gemm_backend().unwrap();
+        let broker = srt.vram_broker().unwrap();
+        let caps = HardwareCaps::detect();
+        let bell = SharedMoeBell::from_topology(&caps.cpu).unwrap();
+
+        let dir = HybUnitDir::new("p2_rollback_and_pos3");
+        let gguf_path = write_unit_qwen4exp_with_mtp_gguf(&dir.path, 0x2026_9911);
+
+        let mut model = HybridMoeGgufModel::open_gguf(
+            Arc::clone(&rt),
+            sm89,
+            sm89_moe,
+            gemm,
+            &gguf_path,
+            HybridMoeLoadOptions {
+                max_ram_bytes: Some(128 << 20),
+                max_vram_arena_bytes: Some(16 << 20),
+                expert_cache_slots: None,
+                kv_dtype: DType::Bf16,
+                max_context_len: 128,
+                vram_broker: Some(broker),
+                shared_bell: Some(bell),
+                shared_uring: None,
+                host_memory_broker: None,
+                mmproj_path: None,
+                max_slots: Some(2),
+            },
+        )
+        .unwrap();
+
+        let prompt: Vec<u32> = (0..10).map(|i| ((i * 7 + 3) % 200) as u32).collect();
+        let pf0 = model.prefill_chunk(0, &prompt, &[]).unwrap();
+        let _ = model.prefill_chunk(1, &prompt, &[]).unwrap();
+        let anchor = pf0.argmax_token;
+
+        let valid_blob = model.export_running_state(0).unwrap();
+        let page0 = model.export_kv_page(0, 0).unwrap();
+        let mut sections = decode_parked_running_state(
+            &valid_blob,
+            HYBRID_MOE_RUNNING_STATE_MAGIC,
+            &model.topology,
+        )
+        .unwrap();
+        for coord_idx in 0..3usize {
+            let mut bad_meta = sections[0].to_vec();
+            let off = 16 + coord_idx * 4;
+            bad_meta[off..off + 4].copy_from_slice(&(-1i32).to_le_bytes());
+            let bad_sections: [&[u8]; 6] = [
+                &bad_meta,
+                sections[1],
+                sections[2],
+                sections[3],
+                sections[4],
+                sections[5],
+            ];
+            let bad_blob = encode_parked_running_state(
+                HYBRID_MOE_RUNNING_STATE_MAGIC,
+                &model.topology,
+                valid_blob.token_count,
+                &bad_sections,
+            );
+            let err = model.restore_kv_pages_and_state(1, 0, &[page0.as_slice()], &bad_blob);
+            assert!(
+                matches!(err, Err(ModelError::InvalidConfig(_))),
+                "expected InvalidConfig for negative pending_pos3 coord {coord_idx}, got {err:?}"
+            );
+        }
+        sections.clear();
+
+        let saved_hc_attn = model.mtp.as_mut().unwrap().layer.hc_attn.take();
+        let mtp_pages_before = model.seq_slots[0].mtp_pages.len();
+        let mtp_cap_toks = model.scratch.max_pages_per_layer * model.kv_pool.page_tokens;
+        let orig_mtp_len = model.seq_slots[0].mtp_seq_len;
+        model.seq_slots[0].mtp_seq_len = model.kv_pool.page_tokens;
+        let bad_draft = model.draft_proposal(0, anchor, 2);
+        assert!(matches!(bad_draft, Err(ModelError::InvalidConfig(_))));
+        assert_eq!(model.seq_slots[0].mtp_pages.len(), mtp_pages_before);
+        model.seq_slots[0].mtp_seq_len = orig_mtp_len;
+        model.mtp.as_mut().unwrap().layer.hc_attn = saved_hc_attn;
+
+        let prop_full = model.draft_proposal(0, anchor, 1).unwrap();
+        let pos3_before = model.seq_slots[0].pending_pos3;
+        model.seq_slots[0].mtp_seq_len = mtp_cap_toks;
+        let err_full = model.verify_proposal(0, &prop_full, 0.0, 1.0, &[]);
+        assert!(err_full.is_err());
+        assert_eq!(model.seq_len(0), prompt.len());
+        assert_eq!(model.seq_slots[0].mtp_seq_len, mtp_cap_toks);
+        assert_eq!(model.seq_slots[0].pending_pos3, pos3_before);
+        model.seq_slots[0].mtp_seq_len = orig_mtp_len;
+
+        let _ = model.draft_proposal(0, anchor, 1).unwrap();
+        let bad_tok = (prop_full.tokens()[0] + 1) % 200;
+        let prop_partial = DraftProposal::Chain {
+            tokens: vec![bad_tok],
+            proposal_probs: None,
+        };
+        model.seq_slots[0].mtp_seq_len = mtp_cap_toks;
+        let err_partial = model.verify_proposal(0, &prop_partial, 0.0, 1.0, &[]);
+        assert!(err_partial.is_err());
+        assert_eq!(model.seq_len(0), prompt.len());
+        assert_eq!(model.seq_slots[0].mtp_seq_len, mtp_cap_toks);
+        assert_eq!(model.seq_slots[0].pending_pos3, pos3_before);
+        model.seq_slots[0].mtp_seq_len = orig_mtp_len;
+
+        let draft_after0 = model.draft_proposal(0, anchor, 2).unwrap();
+        let draft_after1 = model.draft_proposal(1, anchor, 2).unwrap();
+        assert_eq!(draft_after0, draft_after1);
+
+        let dec0 = model.decode_one(0, anchor, true).unwrap();
+        let dec1 = model.decode_one(1, anchor, true).unwrap();
+        assert_eq!(dec0.argmax_token, dec1.argmax_token);
+        assert_eq!(dec0.logits_f32, dec1.logits_f32);
+
+        assert_ne!(model.seq_slots[0].pending_pos3, [0, 0, 0]);
+        let _ = model.demote_to_warm_ram().unwrap();
+        assert_eq!(model.seq_slots[0].pending_pos3, [0, 0, 0]);
     }
 }

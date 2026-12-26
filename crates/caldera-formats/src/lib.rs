@@ -4,6 +4,7 @@ pub mod abl4;
 pub mod arch_registry;
 pub mod basalt;
 pub mod basalt_tok;
+pub mod exl3;
 pub mod expert_layout;
 pub mod gguf;
 pub mod hf_config;
@@ -48,11 +49,23 @@ pub use basalt::{
     parse_qwen4_dense_index, sha256, sha256_reader, stq_pair1_n,
 };
 pub use basalt_tok::BasaltTokenizerBundle;
+pub use exl3::{
+    DS41_EXL3_SIDECAR_TYPE_ID, DSPARK_EXL3_ENTRY_BYTES, DSPARK_EXL3_HEADER_BYTES,
+    DSPARK_EXL3_MAGIC, DSPARK_EXL3_VERSION, DSparkExl3Entry, DSparkExl3File, DSparkExl3Header,
+    EXL3_BLOB_ALIGN_BYTES, EXL3_CODEBOOK_MUL1, EXL3_HALF_BASE, EXL3_PACK_ENTRY_BYTES,
+    EXL3_PACK_FLAG_K2, EXL3_PACK_HEADER_BYTES, EXL3_PACK_MAGIC, EXL3_PACK_VERSION,
+    EXL3_RECORD_HEADER_BYTES, EXL3_RECORD_MAGIC, EXL3_TYPE_BASE, EXL3_TYPE_MAX, EXL3_TYPE_MIN,
+    Exl3ExpertLayout, Exl3MatLayout, Exl3PackEntry, Exl3PackFile, Exl3PackHeader, Exl3RateClass,
+    Exl3RecordHeader, exl3_align256, exl3_expert_layout, exl3_k2_from_type, exl3_mat_layout_k2,
+    exl3_record_bytes, exl3_trellis_bytes_k2, exl3_type_for_k2, is_valid_exl3_mul1_k2,
+    parse_expert_rank_bytes, read_expert_rank_bin, read_expert_rank_bin_checked,
+};
 pub use expert_layout::{ExpertLayoutTable, ExpertSlotSpec, LayerExpertLayout, RateBucket};
 pub use gguf::{
-    GgufArray, GgufFile, GgufHeader, GgufQwen4ExpMeta, GgufQwen4ExpPleMeta, GgufTensorMeta,
-    GgufTokenizerMeta, GgufValue, GgufValueType, ggml_weight_format_byte_len, parse_ggml_dtype,
-    parse_ggml_weight_format,
+    DeepSeek41EngramBatch, DeepSeek41EngramHistoryEntry, DeepSeek41EngramReader,
+    DeepSeek41GgufMeta, DeepSeek41YarnParams, GgufArray, GgufFile, GgufHeader, GgufQwen4ExpMeta,
+    GgufQwen4ExpPleMeta, GgufTensorMeta, GgufTokenizerMeta, GgufValue, GgufValueType,
+    ggml_weight_format_byte_len, parse_ggml_dtype, parse_ggml_weight_format,
 };
 pub use hf_config::{HfModelConfig, HfModelFamily};
 pub use lora::{DenseLoraFile, DenseLoraLayer, DenseLoraTarget};
@@ -67,5 +80,6 @@ pub use safetensors::{
 pub use weight_format::{
     BASALT_TYPE_EXL3, BASALT_TYPE_FP8_BLOCK128, BASALT_TYPE_FP8_E4M3, BASALT_TYPE_NVFP4_BASALT,
     BASALT_TYPE_NVFP4_GGML, BASALT_TYPE_NVFP4_PLANES, BASALT_TYPE_Q4_K, BASALT_TYPE_Q5_K,
-    BASALT_TYPE_Q6_K, BASALT_TYPE_TQ1_0, WeightFormat, exl3_tile_bytes, stq_pair1_tile_bytes,
+    BASALT_TYPE_Q6_K, BASALT_TYPE_TQ1_0, WeightFormat, exl3_tile_bytes, exl3_tile_bytes_k2,
+    stq_pair1_tile_bytes,
 };

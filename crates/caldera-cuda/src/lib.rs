@@ -1,6 +1,8 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 mod cuda_src;
+pub mod deepseek_v4;
+mod deepseek_v4_src;
 mod dflash2_src;
 mod farkv_src;
 pub mod graph;
@@ -20,6 +22,18 @@ pub mod virtual_headers;
 pub mod vram_broker;
 
 pub use caldera_io::{HOST_MMAP_ALIGN_BYTES, HostMmapBuffer};
+pub use deepseek_v4::{
+    DEEPSEEK_V4_KERNEL_COUNT, DeepSeekV4Kernels, Ds41ClampedSwigluParams, Ds41CpuHcResult,
+    Ds41CsaFlashAttnD512Params, Ds41EngramGateAddParams, Ds41Exl3Mul1GemvParams,
+    Ds41FakeQuantFp8Pow2Params, Ds41Had128MulParams, Ds41HcMixSinkhornParams,
+    Ds41KvCompressPool2Params, Ds41RopeTail64Params, Ds41RouterTopkParams, Ds41YarnConfig,
+    compile_deepseek_v4_ptx_and_cubin, ds41_cpu_clamped_swiglu_f32,
+    ds41_cpu_csa_flash_attn_d512_f32, ds41_cpu_decode_mul1_state, ds41_cpu_engram_gate_add_f32,
+    ds41_cpu_exl3_mul1_gemv, ds41_cpu_fake_quant_fp8_pow2_32_f32, ds41_cpu_had128_mul_f16,
+    ds41_cpu_hc_mix_sinkhorn_f32, ds41_cpu_kv_compress_pool2_f32, ds41_cpu_read_trellis_state_k2,
+    ds41_cpu_rope_tail64_normal_f32, ds41_cpu_router_sqrt_softplus_topk_f32, ds41_f16_to_f32,
+    ds41_f32_to_f16, ds41_had128_in_place_f32, ds41_yarn_corr_dims,
+};
 pub use graph::{
     CU_LAUNCH_ATTRIBUTE_IGNORE, CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
     CU_STREAM_CAPTURE_MODE_GLOBAL, CU_STREAM_CAPTURE_MODE_RELAXED,

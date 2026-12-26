@@ -15,7 +15,11 @@ pub use slots::{
     BatchCoordinator, DecodeStepOut, DraftChanceCalib, PriorityGate, PriorityLease, SeqSlotLease,
     SeqSlotTracker, VerifySessionGuard,
 };
-pub use vram_pressure::{VramPressureState, poll_vram_pressure_for_model, vram_exceeds_quota};
+pub use vram_pressure::{
+    NvmlPendingShrink, VramPressureState, poll_vram_pressure_for_model, vram_exceeds_quota,
+};
+
+use crate::engine::vram_pressure::{VramPressureTarget, poll_vram_pressure_target};
 
 use crate::daemon::{DaemonEngineHook, DaemonRuntime, SchedulerClass};
 use crate::engine::driver::{
@@ -702,7 +706,7 @@ impl EngineInner {
     pub(crate) fn apply_pending_vram_pressure(
         &mut self,
         protected_slots: &[bool],
-        pending_vram: &Mutex<Option<(VramAction, VramSnapshot)>>,
+        pending_vram: &Mutex<Option<(u64, VramAction, VramSnapshot)>>,
         daemon: &DaemonRuntime,
     ) {
         if daemon.is_cpu_only() {
@@ -720,21 +724,31 @@ impl EngineInner {
             self.refresh_vram_hook_flags();
             return;
         }
-        let mut action_opt = pending_vram
+        let queued = pending_vram
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        if action_opt.is_none() {
-            let daemon_need = daemon.nvml_pending_shrink_bytes.load(Ordering::Acquire);
-            if daemon_need > 0 {
-                let snap = daemon.latest_vram_snapshot().unwrap_or_default();
-                action_opt = Some((
-                    VramAction::Shrink {
-                        target_release_bytes: daemon_need as u64,
-                    },
-                    snap,
-                ));
+        let cur_epoch = daemon.nvml_pending_shrink.epoch();
+        let daemon_need = daemon.nvml_pending_shrink.pending_bytes();
+        let mut action_opt = match queued {
+            Some((queued_epoch, action @ VramAction::Regrow { .. }, snap)) => {
+                if queued_epoch == cur_epoch && daemon_need == 0 {
+                    Some((action, snap))
+                } else {
+                    None
+                }
             }
+            Some((_, action, snap)) => Some((action, snap)),
+            None => None,
+        };
+        if daemon_need > 0 && !matches!(action_opt, Some((VramAction::Shrink { .. }, _))) {
+            let snap = daemon.latest_vram_snapshot().unwrap_or_default();
+            action_opt = Some((
+                VramAction::Shrink {
+                    target_release_bytes: daemon_need as u64,
+                },
+                snap,
+            ));
         }
         let Some((action, snap)) = action_opt else {
             return;
@@ -743,28 +757,73 @@ impl EngineInner {
             return;
         };
         if matches!(action, VramAction::Shrink { .. })
-            && daemon.nvml_pending_shrink_bytes.load(Ordering::Acquire) == 0
+            && (!self.vram_pressure.can_shrink_at(Instant::now())
+                || daemon.nvml_pending_shrink.pending_bytes() == 0)
         {
             return;
         }
-        let _ = gpu.bind_ctx();
-        if matches!(action, VramAction::Shrink { .. }) {
-            let _ = gpu.loaded.park_and_reset_unprotected_slots(protected_slots);
+        if matches!(action, VramAction::Regrow { .. }) {
+            let _ = gpu.bind_ctx();
         }
+        struct GpuShrinkTarget<'a> {
+            gpu: &'a mut GpuContext,
+            protected_slots: &'a [bool],
+        }
+
+        impl VramPressureTarget for GpuShrinkTarget<'_> {
+            fn has_shrinkable(&mut self) -> bool {
+                self.gpu
+                    .loaded
+                    .as_backend_mut()
+                    .as_vram_shrinkable()
+                    .is_some()
+            }
+
+            fn prepare_for_shrink(&mut self) {
+                let _ = self.gpu.bind_ctx();
+                let _ = self
+                    .gpu
+                    .loaded
+                    .park_and_reset_unprotected_slots(self.protected_slots);
+            }
+
+            fn shrink_vram_bytes(
+                &mut self,
+                target_bytes: usize,
+            ) -> Result<usize, caldera_models::ModelError> {
+                match self.gpu.loaded.as_backend_mut().as_vram_shrinkable() {
+                    Some(s) => s.shrink_vram_bytes(target_bytes),
+                    None => Ok(0),
+                }
+            }
+
+            fn regrow_vram_bytes(
+                &mut self,
+                target_bytes: usize,
+            ) -> Result<usize, caldera_models::ModelError> {
+                match self.gpu.loaded.as_backend_mut().as_vram_shrinkable() {
+                    Some(s) => s.regrow_vram_bytes(target_bytes),
+                    None => Ok(0),
+                }
+            }
+        }
+
         let headroom_mib = self.policy.vram_headroom_mib;
-        if let Some(shrinkable) = gpu.loaded.as_backend_mut().as_vram_shrinkable() {
-            let broker_opt = daemon.vram_broker().ok();
-            let _ = poll_vram_pressure_for_model(
-                shrinkable,
-                broker_opt.as_deref(),
-                &mut self.vram_pressure,
-                action,
-                snap,
-                headroom_mib,
-                daemon.nvml_shrunk_bytes(),
-                &daemon.nvml_pending_shrink_bytes,
-            );
-        }
+        let broker_opt = daemon.vram_broker().ok();
+        let mut target = GpuShrinkTarget {
+            gpu,
+            protected_slots,
+        };
+        let _ = poll_vram_pressure_target(
+            &mut target,
+            broker_opt.as_deref(),
+            &mut self.vram_pressure,
+            action,
+            snap,
+            headroom_mib,
+            daemon.nvml_shrunk_bytes(),
+            &daemon.nvml_pending_shrink,
+        );
         self.refresh_vram_hook_flags();
     }
 
@@ -1501,7 +1560,7 @@ struct EngineDaemonHookImpl {
     daemon: Arc<DaemonRuntime>,
     gate: Arc<PriorityGate>,
     inner: Arc<Mutex<EngineInner>>,
-    pending_vram: Arc<Mutex<Option<(VramAction, VramSnapshot)>>>,
+    pending_vram: Arc<Mutex<Option<(u64, VramAction, VramSnapshot)>>>,
     vram_resident: Arc<AtomicBool>,
     unmapped_elastic_vram: Arc<AtomicBool>,
 }
@@ -1547,7 +1606,11 @@ impl DaemonEngineHook for EngineDaemonHookImpl {
         if !self.vram_resident.load(Ordering::Acquire) {
             return;
         }
-        *self.pending_vram.lock().unwrap_or_else(|e| e.into_inner()) = Some((action, snap));
+        if matches!(action, VramAction::Hold) {
+            return;
+        }
+        let epoch = self.daemon.nvml_pending_shrink.epoch();
+        *self.pending_vram.lock().unwrap_or_else(|e| e.into_inner()) = Some((epoch, action, snap));
         if self.gate.active_requests.load(Ordering::Acquire) == 0
             && let Ok(mut guard) = self.inner.try_lock()
         {
@@ -1609,7 +1672,7 @@ pub struct CalderaEngine {
     pub(crate) gate: Arc<PriorityGate>,
     pub(crate) batch_coord: BatchCoordinator,
     pub(crate) inner: Arc<Mutex<EngineInner>>,
-    pub(crate) pending_vram: Arc<Mutex<Option<(VramAction, VramSnapshot)>>>,
+    pub(crate) pending_vram: Arc<Mutex<Option<(u64, VramAction, VramSnapshot)>>>,
     epoch: Instant,
     last_activity_ms: Arc<AtomicU64>,
     pub(crate) model_config: ModelConfig,
@@ -1731,7 +1794,7 @@ impl CalderaEngine {
 
         let inner_arc = Arc::new(Mutex::new(inner));
         let gate = Arc::new(PriorityGate::new());
-        let pending_vram: Arc<Mutex<Option<(VramAction, VramSnapshot)>>> =
+        let pending_vram: Arc<Mutex<Option<(u64, VramAction, VramSnapshot)>>> =
             Arc::new(Mutex::new(None));
         let epoch = Instant::now();
         let last_activity_ms = Arc::new(AtomicU64::new(0));
@@ -2022,11 +2085,7 @@ impl CalderaEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_some();
-        let has_daemon = self
-            .daemon
-            .nvml_pending_shrink_bytes
-            .load(Ordering::Acquire)
-            > 0;
+        let has_daemon = self.daemon.nvml_pending_shrink.pending_bytes() > 0;
         if !has_local && !has_daemon {
             return;
         }
@@ -4450,6 +4509,138 @@ mod tests {
             broker.release_all_free_slabs().unwrap();
         }
         assert!(daemon.release_device_if_idle().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_pending_vram_pressure_does_not_park_during_cooldown_backoff_or_zero_pending() {
+        let Ok(probe_rt) = CudaRuntime::new(0) else {
+            return;
+        };
+        drop(probe_rt);
+
+        let dir = std::env::temp_dir().join(format!(
+            "caldera-vram-park-guard-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let gguf_path = dir.join("synth_park_guard.gguf");
+        write_synthetic_dense_gqa_gguf_for_test(
+            &gguf_path,
+            SynthDenseTestCfg {
+                vocab_size: 256,
+                hidden_size: 512,
+                intermediate_size: 512,
+                num_layers: 2,
+                num_q_heads: 8,
+                num_kv_heads: 4,
+                head_dim: 128,
+                context_length: 512,
+                seed: 0x5652_414d_5041_524b,
+            },
+        );
+
+        let daemon_cfg = DaemonRuntimeConfig {
+            vram_broker: VramBrokerConfig {
+                budget_bytes: Some(8 * VRAM_BROKER_SLAB_BYTES),
+                headroom_bytes: 0,
+                slab_bytes: 16 << 20,
+                enforce_live_headroom: false,
+            },
+            host_memory_broker: HostMemoryBrokerConfig::manual(),
+            spawn_nvml_watcher: false,
+            spawn_sleep_monitor: false,
+            ..DaemonRuntimeConfig::default()
+        };
+        let daemon = DaemonRuntime::new(daemon_cfg).unwrap();
+
+        {
+            let mut pol = PolicyConfig::default_for(gguf_path);
+            pol.ctx_size = 256;
+            pol.max_running = 2;
+            let eng = CalderaEngine::load_with_daemon(pol, Arc::clone(&daemon)).unwrap();
+            let prompt: Vec<u32> = (0..16u32).map(|i| ((i * 5 + 3) % 240) + 1).collect();
+
+            let snap = VramSnapshot {
+                total_bytes: 24 << 30,
+                used_bytes: 23 << 30,
+                free_bytes: 1 << 30,
+            };
+            let shrink = VramAction::Shrink {
+                target_release_bytes: 32 << 20,
+            };
+
+            let mut guard = eng.inner.lock().unwrap();
+            {
+                let gpu = guard.gpu_mut().unwrap();
+                gpu.bind_ctx().unwrap();
+                let _ = gpu
+                    .loaded
+                    .as_backend_mut()
+                    .prefill_chunk(0, &prompt, &[])
+                    .unwrap();
+            }
+            let live_len = guard.gpu_ref().unwrap().loaded.as_backend().seq_len(0);
+            assert_eq!(live_len, prompt.len());
+
+            let ep0 = daemon.nvml_pending_shrink.set_new_target(0);
+            *eng.pending_vram.lock().unwrap() = Some((ep0, shrink, snap));
+            guard.apply_pending_vram_pressure(&[], &eng.pending_vram, &daemon);
+            assert_eq!(
+                guard.gpu_ref().unwrap().loaded.as_backend().seq_len(0),
+                live_len
+            );
+
+            let ep1 = daemon.nvml_pending_shrink.set_new_target(32 << 20);
+            guard.vram_pressure.last_release_at = Some(Instant::now());
+            *eng.pending_vram.lock().unwrap() = Some((ep1, shrink, snap));
+            guard.apply_pending_vram_pressure(&[], &eng.pending_vram, &daemon);
+            assert_eq!(
+                guard.gpu_ref().unwrap().loaded.as_backend().seq_len(0),
+                live_len
+            );
+            assert_eq!(daemon.nvml_pending_shrink.pending_bytes(), 32 << 20);
+
+            guard.vram_pressure.last_release_at = None;
+            guard.vram_pressure.shrink_backoff_until =
+                Some(Instant::now() + Duration::from_secs(10));
+            *eng.pending_vram.lock().unwrap() = Some((ep1, shrink, snap));
+            guard.apply_pending_vram_pressure(&[], &eng.pending_vram, &daemon);
+            assert_eq!(
+                guard.gpu_ref().unwrap().loaded.as_backend().seq_len(0),
+                live_len
+            );
+            assert_eq!(daemon.nvml_pending_shrink.pending_bytes(), 32 << 20);
+
+            let stale_regrow_ep = daemon.nvml_pending_shrink.set_new_target(0);
+            let _new_shrink_ep = daemon.nvml_pending_shrink.set_new_target(32 << 20);
+            let (_, claimed_by_peer) = daemon.nvml_pending_shrink.claim(32 << 20);
+            assert_eq!(claimed_by_peer, 32 << 20);
+            assert_eq!(daemon.nvml_pending_shrink.pending_bytes(), 0);
+            guard.vram_pressure.shrink_exhausted = true;
+            *eng.pending_vram.lock().unwrap() = Some((
+                stale_regrow_ep,
+                VramAction::Regrow {
+                    target_add_bytes: 32 << 20,
+                },
+                snap,
+            ));
+            guard.apply_pending_vram_pressure(&[], &eng.pending_vram, &daemon);
+            assert!(guard.vram_pressure.shrink_exhausted);
+
+            let ep2 = daemon.nvml_pending_shrink.set_new_target(32 << 20);
+            guard.vram_pressure.shrink_backoff_until = None;
+            *eng.pending_vram.lock().unwrap() = Some((ep2, shrink, snap));
+            guard.apply_pending_vram_pressure(&[], &eng.pending_vram, &daemon);
+            assert_eq!(guard.gpu_ref().unwrap().loaded.as_backend().seq_len(0), 0);
+        }
+
+        let _ = daemon.release_device_if_idle();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

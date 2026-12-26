@@ -653,6 +653,19 @@ impl Sm89Kernels {
         ]
     }
 
+    pub fn kernel_resource_stats(&self) -> Result<Vec<(String, i32, i32, i32)>, CudaError> {
+        let mut out = Vec::with_capacity(SM89_KERNEL_COUNT);
+        for f in self.all_functions() {
+            out.push((
+                f.name().to_string(),
+                f.num_regs()?,
+                f.local_size_bytes()?,
+                f.shared_size_bytes()?,
+            ));
+        }
+        Ok(out)
+    }
+
     pub fn verify_zero_local_memory(&self) -> Result<Vec<(String, i32)>, CudaError> {
         let mut out = Vec::with_capacity(SM89_KERNEL_COUNT);
         let mut spilled = Vec::new();

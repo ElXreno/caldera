@@ -30,7 +30,6 @@ impl Default for DraftChanceCalib {
 
 impl DraftChanceCalib {
     const EDGES: [f32; 8] = [0.20, 0.35, 0.50, 0.65, 0.80, 0.90, 0.95, 0.98];
-    const TOPS: [f64; 9] = [0.20, 0.35, 0.50, 0.65, 0.80, 0.90, 0.95, 0.98, 1.00];
     const PRIOR_N: f64 = 8.0;
     const DECAY: f64 = 0.98;
 
@@ -48,21 +47,42 @@ impl DraftChanceCalib {
         (self.c_ok[b] + Self::PRIOR_N * c) / (self.c_n[b] + Self::PRIOR_N)
     }
 
-    fn best_rate(&self) -> f64 {
-        let mut hi = 0.0f64;
+    fn best_observed_rate(&self, fallback: f64) -> f64 {
+        let mut hi = fallback;
         for b in 0..9 {
-            let r = (self.c_ok[b] + Self::PRIOR_N * Self::TOPS[b]) / (self.c_n[b] + Self::PRIOR_N);
-            if r > hi {
-                hi = r;
+            if self.c_n[b] >= 2.0 {
+                let r = (self.c_ok[b] + Self::PRIOR_N * fallback) / (self.c_n[b] + Self::PRIOR_N);
+                if r > hi {
+                    hi = r;
+                }
             }
         }
-        hi.clamp(0.5, 0.96)
+        hi
     }
 
-    fn next_rate(&self) -> f64 {
-        let mean = (self.mean_ok + 2.0) / (self.mean_n + 4.0);
-        let best = self.best_rate();
-        (0.25 * mean + 0.75 * best).clamp(0.50, 0.96)
+    pub fn next_rate(&self) -> f64 {
+        let mean = (self.mean_ok + 2.6) / (self.mean_n + 4.0);
+        let best = self.best_observed_rate(mean);
+        let best_w = if self.mean_n >= 8.0 { 0.15 } else { 0.25 };
+        ((1.0 - best_w) * mean + best_w * best).clamp(0.20, 0.95)
+    }
+
+    pub fn should_prefuse_two(
+        &self,
+        max_k: usize,
+        ver_ms: &[f64],
+        draft_step_ms: f64,
+        r_rate: f64,
+    ) -> bool {
+        if max_k < 2 || ver_ms.len() <= 3 || self.mean_n < 6.0 {
+            return false;
+        }
+        let nq = self.next_rate();
+        if nq < 0.72 {
+            return false;
+        }
+        let marginal_ver_ms = (ver_ms[3] - ver_ms[2]).max(0.0);
+        nq * nq > r_rate * (marginal_ver_ms + 0.85 * draft_step_ms)
     }
 
     pub fn should_extend(
@@ -1361,5 +1381,53 @@ mod tests {
             }
             DecodeBatchPlan::Completed(_) => panic!("solo background must execute directly"),
         }
+    }
+
+    #[test]
+    fn draft_chance_calib_regimes_low_medium_and_high_acceptance() {
+        let ver_ms = [0.0, 8.10, 9.48, 11.40, 13.80, 17.50];
+        let draft_step_ms = 0.85;
+
+        let mut low = DraftChanceCalib::default();
+        for i in 0..60 {
+            let accepted = usize::from(i % 20 < 9);
+            low.observe(&[0.48], 2, accepted);
+        }
+        assert!(
+            low.next_rate() < 0.52,
+            "low regime next_rate={}",
+            low.next_rate()
+        );
+        assert!(!low.should_prefuse_two(4, &ver_ms, draft_step_ms, 0.14));
+        assert!(!low.should_extend(&[(10, 0.55)], 4, &ver_ms, draft_step_ms, 0.14));
+        assert!(!low.should_extend(&[(10, 0.85), (11, 0.70)], 4, &ver_ms, draft_step_ms, 0.14));
+
+        let mut med = DraftChanceCalib::default();
+        for i in 0..60 {
+            let accepted = usize::from(i % 5 < 3);
+            med.observe(&[0.62], 2, accepted);
+        }
+        assert!(
+            med.next_rate() > 0.54 && med.next_rate() < 0.68,
+            "medium regime next_rate={}",
+            med.next_rate()
+        );
+        assert!(!med.should_prefuse_two(4, &ver_ms, draft_step_ms, 0.155));
+        assert!(!med.should_extend(&[(10, 0.62)], 4, &ver_ms, draft_step_ms, 0.155));
+        assert!(!med.should_extend(&[(10, 0.90), (11, 0.75)], 4, &ver_ms, draft_step_ms, 0.155));
+
+        let mut high = DraftChanceCalib::default();
+        for i in 0..60 {
+            let acc = if i % 12 == 0 { 0 } else { 3 };
+            high.observe(&[0.94, 0.93, 0.92], 4, acc);
+        }
+        assert!(
+            high.next_rate() > 0.88,
+            "high regime next_rate={}",
+            high.next_rate()
+        );
+        assert!(high.should_prefuse_two(4, &ver_ms, draft_step_ms, 0.19));
+        assert!(high.should_extend(&[(10, 0.94)], 4, &ver_ms, draft_step_ms, 0.19));
+        assert!(high.should_extend(&[(10, 0.94), (11, 0.93)], 4, &ver_ms, draft_step_ms, 0.19));
     }
 }

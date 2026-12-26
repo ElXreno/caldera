@@ -711,28 +711,87 @@ def run_model_scenarios(
         {
             "model": model_id,
             "messages": [{"role": "user", "content": long_prompt}],
-            "max_tokens": 32,
+            "max_tokens": 64,
             "temperature": 0.0,
             "reasoning_effort": "none",
         },
         timeout=300.0,
     )
+    st_pf_tel, pf_tel, _ = http_json(host, port, "GET", "/v1/control/telemetry", timeout=10.0)
     prefill_tok_s = float(r_pf.get("prefill_tok_s", 0.0))
+    long_dec_tok_s = float(r_pf.get("dec_tok_s", 0.0))
+    long_exp_hit = float((pf_tel or {}).get("expert_hit_pct", 0.0)) if st_pf_tel == 200 else 0.0
     metrics["long_prefill_tok_s"] = prefill_tok_s
+    metrics["long_prefill_dec_tok_s"] = long_dec_tok_s
+    metrics["long_prefill_expert_hit_pct"] = long_exp_hit
     min_prompt_tok = min(1024, max(eff_prefill_tokens // 2, 1))
+    long_dec_ratio = (long_dec_tok_s / greedy_tok_s) if greedy_tok_s > 0 else 0.0
+    long_dec_floor_ratio = 0.40 if is_cpu else 0.50
     ok_05 = (
         r_pf["status"] == 200
         and r_pf.get("prompt_tokens", 0) >= min_prompt_tok
         and r_pf.get("completion_tokens", 0) >= 8
+        and (greedy_tok_s <= 0.0 or long_dec_ratio >= long_dec_floor_ratio)
+        and (is_cpu or long_exp_hit <= 0.0 or long_exp_hit >= 70.0)
     )
     if baseline_model and float(baseline_model.get("long_prefill_tok_s") or 0.0) > 0.0:
         pf_floor = float(baseline_model["long_prefill_tok_s"]) * 0.75
         if prefill_tok_s < pf_floor:
             ok_05 = False
+    if baseline_model and float(baseline_model.get("long_prefill_dec_tok_s") or 0.0) > 0.0:
+        dec_floor = float(baseline_model["long_prefill_dec_tok_s"]) * 0.85
+        if long_dec_tok_s < dec_floor:
+            ok_05 = False
     rec(
         "05_long_prefill",
         "PASS" if ok_05 else "FAIL",
-        f"prompt={r_pf.get('prompt_tokens')} ttft={r_pf.get('ttft_ms')}ms prefill={prefill_tok_s} tok/s dec={r_pf.get('dec_tok_s')} tok/s",
+        f"prompt={r_pf.get('prompt_tokens')} ttft={r_pf.get('ttft_ms')}ms prefill={prefill_tok_s} tok/s dec={long_dec_tok_s:.1f} tok/s ({long_dec_ratio:.2f}x >= {long_dec_floor_ratio}) exp_hit={long_exp_hit:.1f}%",
+    )
+
+    r_long_ru = stream_openai(
+        host,
+        port,
+        {
+            "model": model_id,
+            "messages": [
+                {"role": "user", "content": long_prompt},
+                {"role": "assistant", "content": r_pf.get("content", "First and last helper functions noted.")},
+                {
+                    "role": "user",
+                    "content": (
+                        "Ответь строго на русском языке в 4-5 предложениях: "
+                        "что именно делают эти функции seg_fn и какие параметры они принимают?"
+                    ),
+                },
+            ],
+            "max_tokens": 96,
+            "temperature": 0.7,
+            "top_p": 0.95,
+            "seed": 42,
+            "reasoning_effort": "none",
+        },
+        timeout=300.0,
+    )
+    long_ru_cyr = sum(1 for ch in r_long_ru.get("content", "") if "\u0400" <= ch <= "\u04FF")
+    long_ru_tok_s = float(r_long_ru.get("dec_tok_s", 0.0))
+    long_ru_ratio = (long_ru_tok_s / greedy_tok_s) if greedy_tok_s > 0 else 0.0
+    long_ru_floor_ratio = 0.35 if is_cpu else 0.45
+    metrics["long_ru_stoch_tok_s"] = long_ru_tok_s
+    ok_05b = (
+        r_long_ru["status"] == 200
+        and r_long_ru.get("completion_tokens", 0) >= 16
+        and r_long_ru.get("cached_tokens", 0) > 0
+        and long_ru_cyr >= 20
+        and (greedy_tok_s <= 0.0 or long_ru_ratio >= long_ru_floor_ratio)
+    )
+    if baseline_model and float(baseline_model.get("long_ru_stoch_tok_s") or 0.0) > 0.0:
+        ru_floor = float(baseline_model["long_ru_stoch_tok_s"]) * 0.85
+        if long_ru_tok_s < ru_floor:
+            ok_05b = False
+    rec(
+        "05b_long_ctx_ru_stoch",
+        "PASS" if ok_05b else "FAIL",
+        f"cached={r_long_ru.get('cached_tokens')} ttft={r_long_ru.get('ttft_ms')}ms dec={long_ru_tok_s:.1f} tok/s ({long_ru_ratio:.2f}x >= {long_ru_floor_ratio}) cyr={long_ru_cyr}",
     )
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:

@@ -2821,3 +2821,102 @@ fn mistral5_kv_growth_migrates_expert_slab_after_nvml_shrink() {
     drop(model);
     assert_eq!(vram_broker.snapshot().total_leased_slabs(), 0);
 }
+
+#[test]
+fn synthetic_mistral5_adaptive_mtp_fused2_and_vmm_regrow_refill() {
+    let dir = TempDir::new("m5_adaptive_mtp_fused2");
+    let basalt_path = build_synthetic_mistral5_basalt_with_ctx(&dir.path, 16_384);
+    let nvrtc_cache = shared_nvrtc_cache_dir();
+    let gpu = GpuCtx::new(Some(&nvrtc_cache));
+    let (rt, kernels, gemm) = gpu.refs();
+
+    let slab_bytes = caldera_models::common::SUPERBLOCK_BYTES;
+    let vram_broker = VramBroker::new(
+        &rt,
+        VramBrokerConfig {
+            budget_bytes: Some(3 * slab_bytes),
+            headroom_bytes: 0,
+            slab_bytes,
+            enforce_live_headroom: false,
+        },
+    )
+    .unwrap();
+    let caps = HardwareCaps::detect();
+    let shared_bell = SharedMoeBell::from_topology(&caps.cpu).unwrap();
+    let shared_uring = SharedUringDiskFallback::new_arc().unwrap();
+    let host_broker = HostMemoryBroker::new(HostMemoryBrokerConfig::manual());
+
+    let mut model = Mistral5Model::load_basalt(
+        &rt,
+        kernels,
+        gemm,
+        &basalt_path,
+        Mistral5LoadOptions {
+            expert_cache_slots: Some(8),
+            max_vram_arena_bytes: Some(3 * slab_bytes),
+            nvrtc_cache_dir: Some(nvrtc_cache),
+            vram_broker: Some(Arc::clone(&vram_broker)),
+            shared_bell: Some(Arc::clone(&shared_bell)),
+            shared_uring: Some(Arc::clone(&shared_uring)),
+            host_memory_broker: Some(Arc::clone(&host_broker)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let prompt: Vec<u32> = (0..32).map(|i| ((i * 7 + 3) % 64) as u32).collect();
+    let (tok0, _) = model.prefill_seq_greedy_with_mtp(0, &prompt).unwrap();
+
+    let mut seq_pairs = model.draft_mtp_greedy_with_conf(0, tok0, 1).unwrap();
+    let p1 = model
+        .draft_mtp_continue_greedy_with_conf(0, seq_pairs[0].0)
+        .unwrap();
+    seq_pairs.push(p1);
+    let p2 = model
+        .draft_mtp_continue_greedy_with_conf(0, seq_pairs[1].0)
+        .unwrap();
+    seq_pairs.push(p2);
+
+    model.reset_state().unwrap();
+    let (tok0_b, _) = model.prefill_seq_greedy_with_mtp(0, &prompt).unwrap();
+    assert_eq!(tok0_b, tok0);
+    let (adap_pairs, step_ms) = model
+        .draft_mtp_adaptive_greedy_with_conf(0, tok0_b, 2, 3, |pairs| pairs.len() < 3)
+        .unwrap();
+    assert!(step_ms.is_some());
+    assert_eq!(adap_pairs.len(), 3);
+    for i in 0..3 {
+        assert_eq!(
+            adap_pairs[i].0, seq_pairs[i].0,
+            "token mismatch at step {i}"
+        );
+        assert_eq!(
+            adap_pairs[i].1.to_bits(),
+            seq_pairs[i].1.to_bits(),
+            "prob bits mismatch at step {i}: {} vs {}",
+            adap_pairs[i].1,
+            seq_pairs[i].1
+        );
+    }
+
+    model.reset_state().unwrap();
+    let baseline = ModelBackend::prefill_chunk(&mut model, 0, &prompt, &[]).unwrap();
+    let baseline_logits = baseline.logits_f32.clone().unwrap();
+    ModelBackend::reset_seq(&mut model, 0).unwrap();
+
+    let shrunk = VramShrinkable::shrink_vram_bytes(&mut model, slab_bytes).unwrap();
+    assert_eq!(shrunk, slab_bytes);
+    let regrown = VramShrinkable::regrow_vram_bytes(&mut model, slab_bytes).unwrap();
+    assert_eq!(regrown, slab_bytes);
+
+    let after = ModelBackend::prefill_chunk(&mut model, 0, &prompt, &[]).unwrap();
+    assert_eq!(after.argmax_token, baseline.argmax_token);
+    assert_logits_parity(
+        &baseline_logits,
+        after.logits_f32.as_ref().unwrap(),
+        "regrow_refill_parity",
+    );
+
+    drop(model);
+    assert_eq!(vram_broker.snapshot().total_leased_slabs(), 0);
+}

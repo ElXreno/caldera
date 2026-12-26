@@ -1682,6 +1682,9 @@ impl VramShrinkable for Qwen4Model {
     }
 
     fn regrow_vram_bytes(&mut self, target_bytes: usize) -> Result<usize, ModelError> {
+        if self.storage.is_demoted() {
+            return Ok(0);
+        }
         self.storage.regrow_vram_bytes(target_bytes)
     }
 
@@ -1801,6 +1804,8 @@ mod tests {
         assert!(model.has_unmapped_elastic_vram());
         let _ = model.demote_to_warm_ram().unwrap();
         assert!(!model.has_unmapped_elastic_vram());
+        assert_eq!(model.regrow_vram_bytes(usize::MAX).unwrap(), 0);
+        assert_eq!(broker.snapshot().total_leased_slabs(), 0);
 
         drop(model);
         let _ = std::fs::remove_dir_all(&dir);

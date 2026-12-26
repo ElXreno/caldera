@@ -91,6 +91,17 @@ pub struct SeededSlot {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShrinkMigration {
+    pub layer: usize,
+    pub src_slot: usize,
+    pub dst_slot: usize,
+    pub src_ptr: CuDevicePtr,
+    pub dst_ptr: CuDevicePtr,
+    pub hot_eid: usize,
+    pub cold_eid: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayerPromotionOp {
     pub layer: usize,
     pub slot: usize,
@@ -1223,6 +1234,260 @@ impl ExpertCacheBank {
     pub fn set_decay_period(&mut self, decay_period: u64) {
         for cache in &mut self.layers {
             cache.set_decay_period(decay_period);
+        }
+    }
+
+    pub fn plan_shrink_migrations(
+        &self,
+        arena: &TwoSidedSuperblockArena,
+        blocks_to_free: usize,
+    ) -> Vec<ShrinkMigration> {
+        if blocks_to_free == 0 || arena.expert_hi == 0 || self.expert_blob_bytes == 0 {
+            return Vec::new();
+        }
+        let free_n = blocks_to_free.min(arena.expert_hi);
+        let new_expert_hi = arena.expert_hi - free_n;
+        let cutoff_ptr = arena.block_ptr(new_expert_hi);
+        let blob = self.expert_blob_bytes as u64;
+        let mut out = Vec::new();
+
+        for layer in 0..self.layers.len() {
+            let cache = &self.layers[layer];
+            let num_slots = cache.num_slots();
+            let keep = self.slot_ptrs[layer]
+                .iter()
+                .take_while(|&&p| p == 0 || p.saturating_add(blob) <= cutoff_ptr)
+                .count();
+            if keep == 0 || keep >= num_slots {
+                continue;
+            }
+
+            let mut hot_tail: Vec<(usize, CuDevicePtr, usize, u16, u64)> = Vec::new();
+            for src_slot in keep..num_slots {
+                if self.slot_pending[layer]
+                    .get(src_slot)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let src_ptr = self.slot_ptrs[layer].get(src_slot).copied().unwrap_or(0);
+                if src_ptr == 0 {
+                    continue;
+                }
+                let Some(hot_eid) = cache.exp_in_slot(src_slot) else {
+                    continue;
+                };
+                if self.vram_table[layer].get(hot_eid).copied().unwrap_or(0) != src_ptr {
+                    continue;
+                }
+                let f = cache.freq(hot_eid);
+                let lu = cache.last_use_of_slot(src_slot).unwrap_or(0);
+                hot_tail.push((src_slot, src_ptr, hot_eid, f, lu));
+            }
+            if hot_tail.is_empty() {
+                continue;
+            }
+            hot_tail.sort_unstable_by(|a, b| {
+                b.3.cmp(&a.3)
+                    .then_with(|| b.4.cmp(&a.4))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+
+            let mut cold_kept: Vec<(usize, CuDevicePtr, Option<usize>, u16, u64)> = Vec::new();
+            for dst_slot in 0..keep {
+                if self.slot_pending[layer]
+                    .get(dst_slot)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let dst_ptr = self.slot_ptrs[layer].get(dst_slot).copied().unwrap_or(0);
+                if dst_ptr == 0 {
+                    continue;
+                }
+                let cold_eid = cache.exp_in_slot(dst_slot);
+                let f = cold_eid.map(|e| cache.freq(e)).unwrap_or(0);
+                let lu = if cold_eid.is_some() {
+                    cache.last_use_of_slot(dst_slot).unwrap_or(0)
+                } else {
+                    0
+                };
+                cold_kept.push((dst_slot, dst_ptr, cold_eid, f, lu));
+            }
+            if cold_kept.is_empty() {
+                continue;
+            }
+            cold_kept.sort_unstable_by(|a, b| {
+                b.2.is_none()
+                    .cmp(&a.2.is_none())
+                    .then_with(|| a.3.cmp(&b.3))
+                    .then_with(|| a.4.cmp(&b.4))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+
+            for (hot, cold) in hot_tail.into_iter().zip(cold_kept) {
+                let (src_slot, src_ptr, hot_eid, hot_f, _) = hot;
+                let (dst_slot, dst_ptr, cold_eid, cold_f, _) = cold;
+                if cold_eid.is_some() && hot_f <= cold_f {
+                    break;
+                }
+                out.push(ShrinkMigration {
+                    layer,
+                    src_slot,
+                    dst_slot,
+                    src_ptr,
+                    dst_ptr,
+                    hot_eid,
+                    cold_eid,
+                });
+            }
+        }
+        out
+    }
+
+    pub fn commit_shrink_migrations(&mut self, migrations: &[ShrinkMigration]) {
+        for m in migrations {
+            if m.layer >= self.layers.len() {
+                continue;
+            }
+            let num_slots = self.layers[m.layer].num_slots();
+            if m.src_slot >= num_slots || m.dst_slot >= num_slots || m.src_slot == m.dst_slot {
+                continue;
+            }
+            if self.slot_pending[m.layer][m.src_slot] || self.slot_pending[m.layer][m.dst_slot] {
+                continue;
+            }
+            if self.layers[m.layer].exp_in_slot(m.src_slot) != Some(m.hot_eid)
+                || self.layers[m.layer].exp_in_slot(m.dst_slot) != m.cold_eid
+            {
+                continue;
+            }
+            if let Some((hot_eid, evicted)) =
+                self.layers[m.layer].migrate_slot(m.src_slot, m.dst_slot)
+            {
+                if let Some(ce) = evicted {
+                    self.vram_table[m.layer][ce] = 0;
+                }
+                self.vram_table[m.layer][hot_eid] = m.dst_ptr;
+            }
+        }
+    }
+
+    pub fn refill_empty_slots_plan(&mut self, max_per_layer: usize) -> Vec<SeededSlot> {
+        let empty: [&[usize]; 0] = [];
+        self.refill_empty_slots_plan_with_ranked(max_per_layer, &empty)
+    }
+
+    pub fn refill_empty_slots_plan_with_ranked<S: AsRef<[usize]>>(
+        &mut self,
+        max_per_layer: usize,
+        per_layer_ranked: &[S],
+    ) -> Vec<SeededSlot> {
+        if max_per_layer == 0 || self.num_experts == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for layer in 0..self.layers.len() {
+            let num_slots = self.layers[layer].num_slots();
+            let mut empty_slots: Vec<(usize, CuDevicePtr)> = Vec::new();
+            for s in 0..num_slots {
+                if empty_slots.len() >= max_per_layer {
+                    break;
+                }
+                let ptr = self.slot_ptrs[layer].get(s).copied().unwrap_or(0);
+                if ptr != 0
+                    && !self.slot_pending[layer].get(s).copied().unwrap_or(false)
+                    && self.layers[layer].exp_in_slot(s).is_none()
+                {
+                    empty_slots.push((s, ptr));
+                }
+            }
+            if empty_slots.is_empty() {
+                continue;
+            }
+
+            let need = empty_slots.len();
+            let mut blocked = vec![false; self.num_experts];
+            for s in 0..num_slots {
+                if let Some(eid) = self.layers[layer].exp_in_slot(s)
+                    && eid < self.num_experts
+                {
+                    blocked[eid] = true;
+                }
+            }
+            for op in &self.promotion_queue {
+                if op.layer == layer && op.expert_id < self.num_experts {
+                    blocked[op.expert_id] = true;
+                }
+            }
+
+            let mut warm: Vec<(u16, usize)> = Vec::new();
+            for (eid, &is_blocked) in blocked.iter().enumerate() {
+                if !is_blocked {
+                    let f = self.layers[layer].freq(eid);
+                    if f > 0 {
+                        warm.push((f, eid));
+                    }
+                }
+            }
+            warm.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+            let mut chosen: Vec<usize> = Vec::with_capacity(need);
+            for (_, eid) in warm {
+                if chosen.len() >= need {
+                    break;
+                }
+                blocked[eid] = true;
+                chosen.push(eid);
+            }
+            if chosen.len() < need
+                && let Some(ranked) = per_layer_ranked.get(layer)
+            {
+                for &eid in ranked.as_ref() {
+                    if chosen.len() >= need {
+                        break;
+                    }
+                    if eid < self.num_experts && !blocked[eid] {
+                        blocked[eid] = true;
+                        chosen.push(eid);
+                    }
+                }
+            }
+            if chosen.len() < need {
+                for (eid, is_blocked) in blocked.iter_mut().enumerate() {
+                    if chosen.len() >= need {
+                        break;
+                    }
+                    if !*is_blocked {
+                        *is_blocked = true;
+                        chosen.push(eid);
+                    }
+                }
+            }
+
+            for ((slot, ptr), expert_id) in empty_slots.into_iter().zip(chosen) {
+                if self.layers[layer].assign_empty_slot(slot, expert_id) {
+                    self.vram_table[layer][expert_id] = ptr;
+                    out.push(SeededSlot {
+                        layer,
+                        slot,
+                        expert_id,
+                        dst_device_ptr: ptr,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    pub fn clear_refilled_slot(&mut self, slot: &SeededSlot) {
+        if slot.layer < self.layers.len() {
+            if slot.expert_id < self.num_experts {
+                self.vram_table[slot.layer][slot.expert_id] = 0;
+            }
+            self.layers[slot.layer].clear_slot_if_expert(slot.slot, slot.expert_id);
         }
     }
 

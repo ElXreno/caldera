@@ -1184,6 +1184,8 @@ fn synthetic_vision_encoder_gpu_vs_cpu_parity_hd128_and_generic() {
     let cache = shared_nvrtc_cache_dir();
     let gpu = GpuCtx::new(Some(&cache));
     let (rt, _, gemm) = gpu.refs();
+    let _warm_vision_kernels =
+        caldera_models::common::vision::VisionKernelLib::load(&rt, Some(&cache)).unwrap();
     let tmp = TempDir::new("vision_parity_synth");
 
     for (label, v_width, v_ff, v_heads, img_w, img_h) in [

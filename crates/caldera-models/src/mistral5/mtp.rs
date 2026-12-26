@@ -15,6 +15,8 @@ use caldera_hal::DType;
 use std::sync::Arc;
 use std::time::Instant;
 
+pub type AdaptiveMtpDraftResult = (Vec<(u32, f32)>, Option<f64>);
+
 pub struct MtpDrafter<'m> {
     model: &'m mut Mistral5Model,
 }
@@ -84,7 +86,7 @@ impl Mistral5Model {
         depth: usize,
     ) -> Result<Mistral5MtpOutput, ModelError> {
         let (mut outs, _) =
-            self.draft_mtp_batch_inner(&[(seq_slot, start_tok)], depth, true, false)?;
+            self.draft_mtp_batch_inner(&[(seq_slot, start_tok)], depth, true, false, false, None)?;
         Ok(outs.remove(0))
     }
 
@@ -95,7 +97,7 @@ impl Mistral5Model {
         depth: usize,
     ) -> Result<Vec<u32>, ModelError> {
         let (mut outs, _) =
-            self.draft_mtp_batch_inner(&[(seq_slot, start_tok)], depth, false, false)?;
+            self.draft_mtp_batch_inner(&[(seq_slot, start_tok)], depth, false, false, false, None)?;
         Ok(outs.remove(0).draft_tokens)
     }
 
@@ -106,7 +108,7 @@ impl Mistral5Model {
         depth: usize,
     ) -> Result<Vec<(u32, f32)>, ModelError> {
         let (mut outs, mut probs) =
-            self.draft_mtp_batch_inner(&[(seq_slot, start_tok)], depth, false, false)?;
+            self.draft_mtp_batch_inner(&[(seq_slot, start_tok)], depth, false, false, false, None)?;
         let toks = outs.remove(0).draft_tokens;
         let ps = probs.remove(0);
         Ok(toks.into_iter().zip(ps).collect())
@@ -118,10 +120,112 @@ impl Mistral5Model {
         prev_tok: u32,
     ) -> Result<(u32, f32), ModelError> {
         let (mut outs, mut probs) =
-            self.draft_mtp_batch_inner(&[(seq_slot, prev_tok)], 1, false, true)?;
+            self.draft_mtp_batch_inner(&[(seq_slot, prev_tok)], 1, false, true, false, None)?;
         let tok = outs.remove(0).draft_tokens[0];
         let p = probs.remove(0)[0];
         Ok((tok, p))
+    }
+
+    pub fn draft_mtp_adaptive_greedy_with_conf<F>(
+        &mut self,
+        seq_slot: usize,
+        start_tok: u32,
+        initial_depth: usize,
+        max_k: usize,
+        mut should_extend: F,
+    ) -> Result<AdaptiveMtpDraftResult, ModelError>
+    where
+        F: FnMut(&[(u32, f32)]) -> bool,
+    {
+        self.ensure_not_demoted()?;
+        let init_d = initial_depth.clamp(1, max_k.max(1));
+        if max_k == 0 {
+            return Ok((Vec::new(), None));
+        }
+        let mtp_expert_layer = self.m5_config.expert_layer_count;
+        let mut bell_window =
+            if !(self.all_on_card || self.expert_cache.is_layer_all_resident(mtp_expert_layer)) {
+                self.bell.as_ref().map(|b| b.enter_active_window())
+            } else {
+                None
+            };
+        let top_k = self.m5_config.expert_used_count;
+        let mut deferred_eids = Vec::with_capacity(max_k * top_k);
+
+        let t_init = Instant::now();
+        let (mut outs, mut probs) = self.draft_mtp_batch_inner(
+            &[(seq_slot, start_tok)],
+            init_d,
+            false,
+            false,
+            bell_window.is_some(),
+            Some(&mut deferred_eids),
+        )?;
+        let init_elapsed_ms = t_init.elapsed().as_secs_f64() * 1000.0;
+        let mut pairs: Vec<(u32, f32)> = outs
+            .remove(0)
+            .draft_tokens
+            .into_iter()
+            .zip(probs.remove(0))
+            .collect();
+
+        let mut cont_ms_sum = 0.0f64;
+        let mut cont_cnt = 0u32;
+        while pairs.len() < max_k && should_extend(&pairs) {
+            if bell_window.is_none()
+                && !(self.all_on_card || self.expert_cache.is_layer_all_resident(mtp_expert_layer))
+            {
+                bell_window = self.bell.as_ref().map(|b| b.enter_active_window());
+            }
+            let prev_tok = pairs.last().unwrap().0;
+            let t_c = Instant::now();
+            match self.draft_mtp_batch_inner(
+                &[(seq_slot, prev_tok)],
+                1,
+                false,
+                true,
+                bell_window.is_some(),
+                Some(&mut deferred_eids),
+            ) {
+                Ok((mut c_outs, mut c_probs)) => {
+                    cont_ms_sum += t_c.elapsed().as_secs_f64() * 1000.0;
+                    cont_cnt += 1;
+                    let tok = c_outs.remove(0).draft_tokens[0];
+                    let p = c_probs.remove(0)[0];
+                    pairs.push((tok, p));
+                }
+                Err(_) => break,
+            }
+        }
+        drop(bell_window);
+
+        let mtp_all_on_card_now =
+            self.all_on_card || self.expert_cache.is_layer_all_resident(mtp_expert_layer);
+        if !mtp_all_on_card_now && !deferred_eids.is_empty() {
+            let inflight_promo_ops: usize =
+                self.in_flight_promotions.iter().map(|b| b.ops.len()).sum();
+            if mtp_expert_layer < self.expert_cache.num_layers() && inflight_promo_ops < 48 {
+                let t_h2d = Instant::now();
+                let budget = 16usize.min(48usize.saturating_sub(inflight_promo_ops));
+                let _ = self.expert_cache.record_layer_async_capped(
+                    mtp_expert_layer,
+                    &deferred_eids,
+                    budget,
+                )?;
+                let queued = self.expert_cache.drain_pending_promotions();
+                self.schedule_async_promotions(queued)?;
+                self.phase_profile.mtp_draft_h2d_ns += t_h2d.elapsed().as_nanos() as u64;
+            }
+        }
+
+        let step_ms = if cont_cnt > 0 {
+            Some(cont_ms_sum / (cont_cnt as f64))
+        } else if init_d >= 2 {
+            Some(init_elapsed_ms / (init_d as f64))
+        } else {
+            None
+        };
+        Ok((pairs, step_ms))
     }
 
     pub fn draft_mtp_batch_greedy(
@@ -129,7 +233,7 @@ impl Mistral5Model {
         items: &[(usize, u32)],
         depth: usize,
     ) -> Result<Vec<Vec<u32>>, ModelError> {
-        let (outs, _) = self.draft_mtp_batch_inner(items, depth, false, false)?;
+        let (outs, _) = self.draft_mtp_batch_inner(items, depth, false, false, false, None)?;
         Ok(outs.into_iter().map(|o| o.draft_tokens).collect())
     }
 
@@ -139,6 +243,8 @@ impl Mistral5Model {
         depth: usize,
         collect_outputs: bool,
         continue_chain: bool,
+        external_bell_window: bool,
+        defer_promo_eids: Option<&mut Vec<usize>>,
     ) -> Result<(Vec<Mistral5MtpOutput>, Vec<Vec<f32>>), ModelError> {
         self.ensure_not_demoted()?;
         let mtp = self
@@ -162,9 +268,8 @@ impl Mistral5Model {
                 ));
             }
         }
-        self.rt.bind_current_thread()?;
-        self.verify_logits_rows = 0;
         if !continue_chain {
+            self.rt.bind_current_thread()?;
             self.poll_and_sync_promotions(false)?;
             self.flush_pending_verify_routing()?;
             for &(_, start_tok) in items {
@@ -176,7 +281,10 @@ impl Mistral5Model {
                     self.bell_scatter_in_use[b] = false;
                 }
             }
+        } else if !external_bell_window {
+            self.rt.bind_current_thread()?;
         }
+        self.verify_logits_rows = 0;
         self.phase_profile.mtp_draft_calls += 1;
 
         let batch = items.len();
@@ -204,9 +312,6 @@ impl Mistral5Model {
 
         if self.mtp_promo_in_use {
             self.mtp_promo_ev.stream_wait(stream)?;
-        }
-        if self.mtp_k0_pinned_in_use || self.host_pinned_in_use {
-            self.wait_host_pinned_idle()?;
         }
         if self.mtp_tab_dirty {
             if let Some(row) = self.expert_cache.layer_vram_table(mtp_expert_layer) {
@@ -256,11 +361,7 @@ impl Mistral5Model {
             rb_topk_off + align_up(self.n_moe.max(1) * MAX_GRAPH_TOKENS * top_k * 4, 64);
         let exp_tab =
             self.step_params.expert_tables + (mtp_expert_layer * self.expert_count * 8) as u64;
-        let mtp_all_on_card =
-            self.all_on_card || self.expert_cache.is_layer_all_resident(mtp_expert_layer);
         let gpu_only_mtp = !collect_outputs;
-        let use_bell = !gpu_only_mtp && !mtp_all_on_card && self.bell.is_some();
-        let use_stream_wait = use_bell && self.rt.can_stream_mem_ops();
         let use_draft_chain =
             gpu_only_mtp && !self.profile_gpu_phases && self.host_embd.dev_ptr().is_some();
         let bell_done_seq_dev = self.bell_ctrl.dev_ptr() + 4;
@@ -297,7 +398,6 @@ impl Mistral5Model {
                 )?;
                 self.draft_vocab.dirty_dyn = false;
             }
-            let record_eids = !mtp_all_on_card;
             let mut done = 0usize;
             while done < depth {
                 let step_depth = (depth - done).min(MAX_DRAFT_CHAIN_DEPTH);
@@ -319,6 +419,10 @@ impl Mistral5Model {
                     scalars[32 + bi] = cur_toks[bi];
                     max_end_kv = max_end_kv.max(end_kv_len);
                 }
+                let mtp_all_on_card =
+                    self.all_on_card || self.expert_cache.is_layer_all_resident(mtp_expert_layer);
+                let record_eids = !mtp_all_on_card;
+                let use_mtp_bell = !mtp_all_on_card && self.bell.is_some();
                 self.rt.copy_htod_pinned_async(
                     self.step_params.draft_chain_pos,
                     &self.mtp_draft_scalars_host,
@@ -364,11 +468,17 @@ impl Mistral5Model {
                 let max_ctx = self.m5_config.context_length.max(256);
                 let min_kv_bucket = self.m5_config.idx_top_k.min(max_ctx).max(256);
                 let kv_bucket = super::decode::sdsa_kv_bucket(max_end_kv, min_kv_bucket, max_ctx);
-                let gkey = (batch, step_depth, kv_bucket, record_eids);
+                let gkey = (batch, step_depth, kv_bucket, record_eids, use_mtp_bell);
                 if !self.draft_chain_graphs.contains_key(&gkey) {
-                    self.capture_draft_chain_graph(batch, step_depth, kv_bucket, record_eids)?;
+                    self.capture_draft_chain_graph(
+                        batch,
+                        step_depth,
+                        kv_bucket,
+                        record_eids,
+                        use_mtp_bell,
+                    )?;
                 }
-                if !mtp_all_on_card && self.bell.is_some() {
+                if use_mtp_bell {
                     self.mtp_draft_scalars_host.as_u32_mut()[48] = self.bell_seq;
                     self.rt.copy_htod_pinned_async(
                         self.step_params.seq_counter,
@@ -378,7 +488,7 @@ impl Mistral5Model {
                         stream,
                     )?;
                 }
-                let _mtp_bell_window = if !mtp_all_on_card {
+                let _mtp_bell_window = if use_mtp_bell && !external_bell_window {
                     self.bell.as_ref().map(|b| b.enter_active_window())
                 } else {
                     None
@@ -423,7 +533,7 @@ impl Mistral5Model {
                 self.decode_done_ev.record(stream)?;
                 self.decode_done_ev.synchronize()?;
                 drop(_mtp_bell_window);
-                if !mtp_all_on_card && let Some(ref bell) = self.bell {
+                if use_mtp_bell && let Some(ref bell) = self.bell {
                     self.bell_seq = bell.doorbell_seq();
                 }
                 self.host_pinned_in_use = false;
@@ -479,6 +589,10 @@ impl Mistral5Model {
                     scalars[8 + bi] = new_kv_len as u32;
                     max_new_kv = max_new_kv.max(new_kv_len);
                 }
+                let mtp_all_on_card =
+                    self.all_on_card || self.expert_cache.is_layer_all_resident(mtp_expert_layer);
+                let use_bell = !gpu_only_mtp && !mtp_all_on_card && self.bell.is_some();
+                let use_stream_wait = use_bell && self.rt.can_stream_mem_ops();
 
                 {
                     let gather_slice =
@@ -993,13 +1107,14 @@ impl Mistral5Model {
             }
         }
 
-        if !mtp_all_on_card {
+        if let Some(out_eids) = defer_promo_eids {
+            out_eids.extend_from_slice(&all_draft_eids);
+        } else if !all_draft_eids.is_empty()
+            && !(self.all_on_card || self.expert_cache.is_layer_all_resident(mtp_expert_layer))
+        {
             let inflight_promo_ops: usize =
                 self.in_flight_promotions.iter().map(|b| b.ops.len()).sum();
-            if !all_draft_eids.is_empty()
-                && mtp_expert_layer < self.expert_cache.num_layers()
-                && inflight_promo_ops < 48
-            {
+            if mtp_expert_layer < self.expert_cache.num_layers() && inflight_promo_ops < 48 {
                 let t_h2d = Instant::now();
                 let budget = 16usize.min(48usize.saturating_sub(inflight_promo_ops));
                 let _ = self.expert_cache.record_layer_async_capped(

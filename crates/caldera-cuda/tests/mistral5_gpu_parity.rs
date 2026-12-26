@@ -3644,6 +3644,8 @@ fn parity_sdsa_idx_scores_decode_qmma_and_split_topk() {
         let scores_stride = max_kv_len;
         let d_scores = DevBuf::alloc(&rt, nq * scores_stride * 4);
         for causal in [true, false] {
+            let poison = vec![1.0e30f32; nq * scores_stride];
+            rt.copy_htod_sync(d_scores.ptr, &poison).unwrap();
             lib.sdsa_idx_scores(
                 rt.compute_stream,
                 SdsaIdxScoresParams {
@@ -3680,7 +3682,12 @@ fn parity_sdsa_idx_scores_decode_qmma_and_split_topk() {
                 } else {
                     klen
                 };
-                for t in 0..max_kv_len {
+                let partial_tile_end = if ve > 0 {
+                    ve.next_multiple_of(64).min(max_kv_len)
+                } else {
+                    0
+                };
+                for t in 0..partial_tile_end {
                     let got = gpu_scores[tq * scores_stride + t];
                     if t >= ve {
                         assert!(
@@ -3710,6 +3717,47 @@ fn parity_sdsa_idx_scores_decode_qmma_and_split_topk() {
                 cos >= 0.999999 && err < 1e-3,
                 "decode_qmma nq={nq} causal={causal}: cos={cos} err={err}"
             );
+
+            let tk_test = 128usize;
+            let d_tk_idx = DevBuf::alloc(&rt, nq * tk_test * 4);
+            let d_tk_cnt = DevBuf::alloc(&rt, nq * 4);
+            lib.sdsa_idx_topk(
+                rt.compute_stream,
+                SdsaIdxTopkParams {
+                    scores: d_scores.ptr,
+                    kv_lens: d_kv_lens.ptr,
+                    q_positions: d_qpos.ptr,
+                    seq_ids: d_seq.ptr,
+                    out_indices: d_tk_idx.ptr,
+                    out_counts: d_tk_cnt.ptr,
+                    num_queries: nq as u32,
+                    scores_stride: scores_stride as u32,
+                    top_k: tk_test as u32,
+                    causal,
+                    enable_pdl: false,
+                    scratch: 0,
+                    scratch_bytes: 0,
+                },
+            )
+            .unwrap();
+            let tk_cnts: Vec<u32> = d_tk_cnt.to_vec(nq);
+            let tk_idxs: Vec<u32> = d_tk_idx.to_vec(nq * tk_test);
+            for tq in 0..nq {
+                let seq = seq_ids[tq] as usize;
+                let klen = kv_lens[seq] as usize;
+                let ve = if causal {
+                    klen.min(q_positions[tq] as usize + 1)
+                } else {
+                    klen
+                };
+                assert_eq!(tk_cnts[tq] as usize, ve.min(tk_test));
+                for &idx in &tk_idxs[tq * tk_test..tq * tk_test + tk_cnts[tq] as usize] {
+                    assert!(
+                        (idx as usize) < ve,
+                        "topk read poisoned tail index {idx} >= {ve}"
+                    );
+                }
+            }
         }
     }
 
@@ -5518,4 +5566,315 @@ fn parity_sm120_mx_screen_and_vhead() {
         graph.launch(rt.compute_stream).unwrap();
     }
     rt.blocking_sync_compute().unwrap();
+}
+
+#[test]
+fn parity_sdsa_attend_grouped4_splitk_192k_and_local_zero() {
+    let rt = CudaRuntime::new(0).expect("live GPU required");
+    let lib = KernelLibrary::load(&rt, None).unwrap();
+    for (name, _regs, local, _smem) in lib.kernel_resource_stats() {
+        assert_eq!(local, 0, "kernel {name} spilled {local} bytes to LOCAL");
+    }
+
+    let mut rng = 0x7712_3344_8899_aabbu64;
+    let page_bytes = 262_144usize;
+    let tokens_per_page = 384usize;
+    let kv_offset_in_page = 0usize;
+    let idx_offset_in_page = 202_752usize;
+    let head_dim = 256usize;
+    let num_q_heads = 16usize;
+    let idx_heads = 4usize;
+    let idx_dim = 128usize;
+    let top_k = 2048usize;
+    let scale = 1.0f32 / 16.0;
+
+    let phys_pages = 32usize;
+    let phys_tokens = phys_pages * tokens_per_page;
+    let k_in: Vec<f32> = (0..phys_tokens * head_dim)
+        .map(|_| lcg_next(&mut rng) * 1.4)
+        .collect();
+    let v_in: Vec<f32> = (0..phys_tokens * head_dim)
+        .map(|_| lcg_next(&mut rng) * 1.4)
+        .collect();
+    let phys_bt: Vec<u32> = (0..phys_pages as u32).collect();
+    let phys_pos: Vec<u32> = (0..phys_tokens as u32).collect();
+
+    let d_pages = DevBuf::alloc(&rt, phys_pages * page_bytes);
+    rt.memset_async(d_pages.ptr, 0, phys_pages * page_bytes, rt.compute_stream)
+        .unwrap();
+    let d_phys_bt = DevBuf::from_slice(&rt, &phys_bt);
+    let d_phys_pos = DevBuf::from_slice(&rt, &phys_pos);
+    let d_kin = DevBuf::from_slice(&rt, &k_in);
+    let d_vin = DevBuf::from_slice(&rt, &v_in);
+    lib.sdsa_kv_store(
+        rt.compute_stream,
+        SdsaKvStoreParams {
+            k_in: d_kin.ptr,
+            v_in: d_vin.ptr,
+            kv_pages: d_pages.ptr,
+            block_tables: d_phys_bt.ptr,
+            positions: d_phys_pos.ptr,
+            seq_ids: 0,
+            num_tokens: phys_tokens as u32,
+            k_stride: head_dim as u32,
+            v_stride: head_dim as u32,
+            head_dim: head_dim as u32,
+            page_bytes: page_bytes as u32,
+            tokens_per_page: tokens_per_page as u32,
+            kv_offset_in_page: kv_offset_in_page as u32,
+            block_table_stride: phys_pages as u32,
+            is_bf16_kv: false,
+            enable_pdl: false,
+        },
+    )
+    .unwrap();
+
+    let mut host_idx_blob = vec![0u8; phys_pages * page_bytes];
+    rt.copy_dtoh_sync(&mut host_idx_blob, d_pages.ptr).unwrap();
+    for p in 0..phys_pages {
+        for tip in 0..tokens_per_page {
+            let off = p * page_bytes + idx_offset_in_page + tip * (idx_dim + 4);
+            let sk = 2.0f32.powi(-6 + ((p * 7 + tip) % 4) as i32);
+            for d in 0..idx_dim {
+                host_idx_blob[off + d] = f32_to_fp8_e4m3(lcg_next(&mut rng) * 24.0);
+            }
+            host_idx_blob[off + idx_dim..off + idx_dim + 4].copy_from_slice(&sk.to_le_bytes());
+        }
+    }
+    rt.copy_htod_sync(d_pages.ptr, &host_idx_blob).unwrap();
+
+    let max_kv_cap = 196_608usize;
+    let max_logical_pages = max_kv_cap.div_ceil(tokens_per_page);
+    let logical_bt: Vec<u32> = (0..max_logical_pages)
+        .map(|lp| ((lp * 13 + 5) % phys_pages) as u32)
+        .collect();
+    let d_bt = DevBuf::from_slice(&rt, &logical_bt);
+
+    let max_m = 16usize;
+    let q_attn: Vec<f32> = (0..max_m * num_q_heads * head_dim)
+        .map(|_| lcg_next(&mut rng))
+        .collect();
+    let d_q = DevBuf::from_slice(&rt, &q_attn);
+
+    let splitk_scratch_bytes =
+        KernelLibrary::sdsa_attend_splitk_scratch_bytes(max_m as u32, num_q_heads as u32)
+            .max(KernelLibrary::sdsa_idx_topk_scratch_bytes(top_k as u32));
+    let d_scratch = DevBuf::alloc(&rt, splitk_scratch_bytes);
+    let d_out_ref = DevBuf::alloc(&rt, max_m * num_q_heads * head_dim * 4);
+    let d_out_sk = DevBuf::alloc(&rt, max_m * num_q_heads * head_dim * 4);
+
+    for &kv_len in &[256usize, 2048, 8192, 65_536, 196_608] {
+        let k_sel = kv_len.min(top_k);
+        for &m in &[1usize, 2, 3, 4, 8, 16] {
+            let mut sel_indices = vec![0u32; m * top_k];
+            let mut sel_counts = vec![0u32; m];
+            for tq in 0..m {
+                sel_counts[tq] = k_sel as u32;
+                let step = (kv_len / k_sel.max(1)).max(1);
+                for j in 0..k_sel {
+                    sel_indices[tq * top_k + j] = ((j * step + tq * 17) % kv_len) as u32;
+                }
+            }
+            let d_sel = DevBuf::from_slice(&rt, &sel_indices);
+            let d_cnt = DevBuf::from_slice(&rt, &sel_counts);
+
+            let params_ref = SdsaAttendParams {
+                q: d_q.ptr,
+                kv_pages: d_pages.ptr,
+                block_tables: d_bt.ptr,
+                sel_indices: d_sel.ptr,
+                sel_counts: d_cnt.ptr,
+                seq_ids: 0,
+                out: d_out_ref.ptr,
+                num_queries: m as u32,
+                q_stride: (num_q_heads * head_dim) as u32,
+                top_k_stride: top_k as u32,
+                num_q_heads: num_q_heads as u32,
+                head_dim: head_dim as u32,
+                page_bytes: page_bytes as u32,
+                tokens_per_page: tokens_per_page as u32,
+                kv_offset_in_page: kv_offset_in_page as u32,
+                block_table_stride: max_logical_pages as u32,
+                scale,
+                is_bf16_kv: false,
+                enable_pdl: false,
+            };
+            lib.sdsa_attend(rt.compute_stream, params_ref).unwrap();
+
+            let mut params_sk = params_ref;
+            params_sk.out = d_out_sk.ptr;
+            params_sk.enable_pdl = rt.info.is_sm120();
+            lib.sdsa_attend_with_scratch(
+                rt.compute_stream,
+                params_sk,
+                d_scratch.ptr,
+                splitk_scratch_bytes,
+                k_sel as u32,
+            )
+            .unwrap();
+
+            let ref_vec: Vec<f32> = d_out_ref.to_vec(m * num_q_heads * head_dim);
+            let sk_vec: Vec<f32> = d_out_sk.to_vec(m * num_q_heads * head_dim);
+            let (cos, max_abs) = cos_sim_and_max_err(&ref_vec, &sk_vec);
+            assert!(
+                cos >= 0.999999 && max_abs < 1e-4,
+                "splitk attend mismatch kv_len={kv_len} M={m}: cos={cos} max_abs={max_abs}"
+            );
+        }
+    }
+
+    {
+        let m = 2usize;
+        let sel_indices = vec![0u32; m * top_k];
+        let sel_counts = vec![0u32, 5u32];
+        let d_sel = DevBuf::from_slice(&rt, &sel_indices);
+        let d_cnt = DevBuf::from_slice(&rt, &sel_counts);
+        let p_ref = SdsaAttendParams {
+            q: d_q.ptr,
+            kv_pages: d_pages.ptr,
+            block_tables: d_bt.ptr,
+            sel_indices: d_sel.ptr,
+            sel_counts: d_cnt.ptr,
+            seq_ids: 0,
+            out: d_out_ref.ptr,
+            num_queries: m as u32,
+            q_stride: (num_q_heads * head_dim) as u32,
+            top_k_stride: top_k as u32,
+            num_q_heads: num_q_heads as u32,
+            head_dim: head_dim as u32,
+            page_bytes: page_bytes as u32,
+            tokens_per_page: tokens_per_page as u32,
+            kv_offset_in_page: kv_offset_in_page as u32,
+            block_table_stride: max_logical_pages as u32,
+            scale,
+            is_bf16_kv: false,
+            enable_pdl: false,
+        };
+        lib.sdsa_attend(rt.compute_stream, p_ref).unwrap();
+        let mut p_sk = p_ref;
+        p_sk.out = d_out_sk.ptr;
+        lib.sdsa_attend_with_scratch(
+            rt.compute_stream,
+            p_sk,
+            d_scratch.ptr,
+            splitk_scratch_bytes,
+            2048,
+        )
+        .unwrap();
+        let ref_vec: Vec<f32> = d_out_ref.to_vec(m * num_q_heads * head_dim);
+        let sk_vec: Vec<f32> = d_out_sk.to_vec(m * num_q_heads * head_dim);
+        let (_, max_abs) = cos_sim_and_max_err(&ref_vec, &sk_vec);
+        assert!(max_abs < 1e-5, "edge k_sel=0,5 max_abs={max_abs}");
+    }
+
+    if rt.info.is_sm120() {
+        let nq = 3usize;
+        let valid_kv = 175_000usize;
+        let bucket_kv = 196_608usize;
+        let qf: Vec<f32> = (0..nq * idx_heads * idx_dim)
+            .map(|_| fp8_e4m3_to_f32(f32_to_fp8_e4m3(lcg_next(&mut rng) * 12.0)))
+            .collect();
+        let qw: Vec<f32> = (0..nq * idx_heads)
+            .map(|_| lcg_next(&mut rng) * 0.1)
+            .collect();
+        let d_qf = DevBuf::from_slice(&rt, &qf);
+        let d_qw = DevBuf::from_slice(&rt, &qw);
+        let d_kvl = DevBuf::from_slice(&rt, &[valid_kv as u32]);
+        let d_qpos = DevBuf::from_slice(
+            &rt,
+            &[
+                (valid_kv - 3) as u32,
+                (valid_kv - 2) as u32,
+                (valid_kv - 1) as u32,
+            ],
+        );
+        let d_scores_uninit = DevBuf::alloc(&rt, nq * bucket_kv * 4);
+        let d_sel_idx = DevBuf::alloc(&rt, nq * top_k * 4);
+        let d_sel_cnt = DevBuf::alloc(&rt, nq * 4);
+
+        lib.sdsa_idx_scores(
+            rt.compute_stream,
+            SdsaIdxScoresParams {
+                qf: d_qf.ptr,
+                qw: d_qw.ptr,
+                kv_pages: d_pages.ptr,
+                block_tables: d_bt.ptr,
+                kv_lens: d_kvl.ptr,
+                q_positions: d_qpos.ptr,
+                seq_ids: 0,
+                scores_out: d_scores_uninit.ptr,
+                num_queries: nq as u32,
+                max_kv_len: bucket_kv as u32,
+                scores_stride: bucket_kv as u32,
+                idx_heads: idx_heads as u32,
+                idx_dim: idx_dim as u32,
+                page_bytes: page_bytes as u32,
+                tokens_per_page: tokens_per_page as u32,
+                idx_offset_in_page: idx_offset_in_page as u32,
+                block_table_stride: max_logical_pages as u32,
+                causal: true,
+                enable_pdl: true,
+            },
+        )
+        .unwrap();
+        lib.sdsa_idx_topk(
+            rt.compute_stream,
+            SdsaIdxTopkParams {
+                scores: d_scores_uninit.ptr,
+                kv_lens: d_kvl.ptr,
+                q_positions: d_qpos.ptr,
+                seq_ids: 0,
+                out_indices: d_sel_idx.ptr,
+                out_counts: d_sel_cnt.ptr,
+                num_queries: nq as u32,
+                scores_stride: bucket_kv as u32,
+                top_k: top_k as u32,
+                causal: true,
+                enable_pdl: true,
+                scratch: d_scratch.ptr,
+                scratch_bytes: splitk_scratch_bytes,
+            },
+        )
+        .unwrap();
+        lib.sdsa_attend_with_scratch(
+            rt.compute_stream,
+            SdsaAttendParams {
+                q: d_q.ptr,
+                kv_pages: d_pages.ptr,
+                block_tables: d_bt.ptr,
+                sel_indices: d_sel_idx.ptr,
+                sel_counts: d_sel_cnt.ptr,
+                seq_ids: 0,
+                out: d_out_sk.ptr,
+                num_queries: nq as u32,
+                q_stride: (num_q_heads * head_dim) as u32,
+                top_k_stride: top_k as u32,
+                num_q_heads: num_q_heads as u32,
+                head_dim: head_dim as u32,
+                page_bytes: page_bytes as u32,
+                tokens_per_page: tokens_per_page as u32,
+                kv_offset_in_page: kv_offset_in_page as u32,
+                block_table_stride: max_logical_pages as u32,
+                scale,
+                is_bf16_kv: false,
+                enable_pdl: true,
+            },
+            d_scratch.ptr,
+            splitk_scratch_bytes,
+            top_k as u32,
+        )
+        .unwrap();
+        let cnts: Vec<u32> = d_sel_cnt.to_vec(nq);
+        let idxs: Vec<u32> = d_sel_idx.to_vec(nq * top_k);
+        assert_eq!(cnts, vec![top_k as u32; nq]);
+        for tq in 0..nq {
+            let lim = valid_kv - 2 + tq;
+            for &idx in &idxs[tq * top_k..(tq + 1) * top_k] {
+                assert!(
+                    (idx as usize) < lim,
+                    "selected out-of-range idx {idx} >= {lim}"
+                );
+            }
+        }
+    }
 }

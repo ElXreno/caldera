@@ -539,13 +539,20 @@ impl Mistral5Model {
         depth: usize,
         kv_bucket: usize,
         record_eids: bool,
+        use_mtp_bell: bool,
     ) -> Result<(), ModelError> {
         self.rt.blocking_sync_compute()?;
         self.rt.blocking_sync_side()?;
         self.host_pinned_in_use = false;
         self.mtp_k0_pinned_in_use = false;
         self.adapters.force_adapter_nodes = true;
-        let res = self.capture_draft_chain_graph_inner(batch, depth, kv_bucket, record_eids);
+        let res = self.capture_draft_chain_graph_inner(
+            batch,
+            depth,
+            kv_bucket,
+            record_eids,
+            use_mtp_bell,
+        );
         self.adapters.force_adapter_nodes = false;
         res
     }
@@ -556,6 +563,7 @@ impl Mistral5Model {
         depth: usize,
         kv_bucket: usize,
         record_eids: bool,
+        use_mtp_bell: bool,
     ) -> Result<(), ModelError> {
         let mtp = self
             .mtp_weights
@@ -564,11 +572,11 @@ impl Mistral5Model {
             ModelError::InvalidConfig("host_embd missing device mapping for draft_chain".into())
         })?;
         if self.draft_chain_graphs.len() >= 8 {
-            let stale: Vec<(usize, usize, usize, bool)> = self
+            let stale: Vec<(usize, usize, usize, bool, bool)> = self
                 .draft_chain_graphs
                 .keys()
                 .copied()
-                .filter(|&(b, d, kv, _)| b == batch && d == depth && kv != kv_bucket)
+                .filter(|&(b, d, kv, _, _)| b == batch && d == depth && kv != kv_bucket)
                 .collect();
             for k in stale {
                 self.draft_chain_graphs.remove(&k);
@@ -582,9 +590,6 @@ impl Mistral5Model {
         let top_k = self.m5_config.expert_used_count;
         let clamp = self.m5_config.activation_clamp as f32;
         let mtp_expert_layer = self.m5_config.expert_layer_count;
-        let use_mtp_bell = !self.all_on_card
-            && !self.expert_cache.is_layer_all_resident(mtp_expert_layer)
-            && self.bell.is_some();
         let mtp_seq_ptr = self.step_params.layer_seq + (mtp_expert_layer * 4) as u64;
         let use_proxy_screen = self.head_proxy != 0
             && batch <= MAX_LOGITS_BATCH
@@ -1013,8 +1018,10 @@ impl Mistral5Model {
             }
             Ok(())
         })?;
-        self.draft_chain_graphs
-            .insert((batch, depth, kv_bucket, record_eids), seg_graph);
+        self.draft_chain_graphs.insert(
+            (batch, depth, kv_bucket, record_eids, use_mtp_bell),
+            seg_graph,
+        );
         self.graph_capture_count += 1;
         Ok(())
     }

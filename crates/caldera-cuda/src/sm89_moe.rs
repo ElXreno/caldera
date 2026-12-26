@@ -1302,6 +1302,20 @@ impl Sm89MoeKernels {
             return Ok(());
         }
 
+        let end_pos = p.start_pos.saturating_add(p.num_tokens);
+        let par_idx = do_idx && p.positions.is_none() && p.num_tokens >= p.block_size;
+        let need_split_tail = par_idx
+            && p.idx_k_tail.is_some()
+            && !p.start_pos.is_multiple_of(p.block_size)
+            && !end_pos.is_multiple_of(p.block_size);
+        let first_idx_mode = if !par_idx {
+            0u32
+        } else if need_split_tail {
+            1u32
+        } else {
+            3u32
+        };
+
         self.qsa_prep_kv_append_f32.launch(
             stream,
             (p.num_tokens, grid_y, 1),
@@ -1348,8 +1362,65 @@ impl Sm89MoeKernels {
                 KernelArg::U32(u32::from(p.kv_format.is_q8_0())),
                 KernelArg::F32(p.eps),
                 KernelArg::F32(p.rope_theta),
+                KernelArg::U32(first_idx_mode),
             ],
-        )
+        )?;
+
+        if need_split_tail {
+            let tail_len = end_pos % p.block_size;
+            if tail_len > 0 {
+                self.qsa_prep_kv_append_f32.launch(
+                    stream,
+                    (tail_len, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &[
+                        KernelArg::Ptr(p.q_gate_in),
+                        KernelArg::Ptr(p.k_in),
+                        KernelArg::Ptr(p.v_in),
+                        KernelArg::Ptr(p.idx_k_in.unwrap_or(0)),
+                        KernelArg::Ptr(p.q_norm_w.unwrap_or(0)),
+                        KernelArg::Ptr(p.k_norm_w.unwrap_or(0)),
+                        KernelArg::Ptr(p.idx_k_norm_w.unwrap_or(0)),
+                        KernelArg::Ptr(p.positions.unwrap_or(0)),
+                        KernelArg::Ptr(p.mrope_pos3.unwrap_or(0)),
+                        KernelArg::Ptr(p.block_table.unwrap_or(0)),
+                        KernelArg::Ptr(p.q_out),
+                        KernelArg::Ptr(p.gate_out.unwrap_or(0)),
+                        KernelArg::Ptr(p.k_cache),
+                        KernelArg::Ptr(p.v_cache),
+                        KernelArg::Ptr(p.idx_k_tail.unwrap_or(0)),
+                        KernelArg::Ptr(p.idx_pooled_k.unwrap_or(0)),
+                        KernelArg::U32(p.num_tokens),
+                        KernelArg::U32(p.num_q_heads),
+                        KernelArg::U32(p.num_kv_heads),
+                        KernelArg::U32(p.head_dim),
+                        KernelArg::U32(p.idx_dim),
+                        KernelArg::U32(p.rotary_dim),
+                        KernelArg::U32(p.mrope_sections[0]),
+                        KernelArg::U32(p.mrope_sections[1]),
+                        KernelArg::U32(p.mrope_sections[2]),
+                        KernelArg::U32(u32::from(p.mrope_interleaved)),
+                        KernelArg::U32(p.page_size),
+                        KernelArg::U32(p.block_size),
+                        KernelArg::U32(p.start_pos),
+                        KernelArg::U32(qg_stride),
+                        KernelArg::U32(k_stride),
+                        KernelArg::U32(v_stride),
+                        KernelArg::U32(ik_stride),
+                        KernelArg::U32(in_dt),
+                        KernelArg::U32(nw_dt),
+                        KernelArg::U32(qo_dt),
+                        KernelArg::U32(go_dt),
+                        KernelArg::U32(u32::from(p.kv_format.is_q8_0())),
+                        KernelArg::F32(p.eps),
+                        KernelArg::F32(p.rope_theta),
+                        KernelArg::U32(2u32),
+                    ],
+                )?;
+            }
+        }
+        Ok(())
     }
 
     pub fn launch_qsa_indexer_select_f32(
@@ -1455,10 +1526,15 @@ impl Sm89MoeKernels {
         let g_dt = sm89_moe_dtype_code(p.gate_dtype)?;
         let o_dt = sm89_moe_dtype_code(p.out_dtype)?;
         let sel_b = p.sel_block_size.max(1);
+        let gqa_ratio = p.num_q_heads / p.num_kv_heads;
+        let groups_per_kv = gqa_ratio.div_ceil(4);
+        let grid_x = p.num_kv_heads.checked_mul(groups_per_kv).ok_or_else(|| {
+            CudaError::InvalidArg("sm89_qsa_indexed_attn_f32 grid dimension overflow".into())
+        })?;
         self.qsa_indexed_attn_f32.launch(
             stream,
-            (p.num_q_heads, p.num_queries, 1),
-            (128, 1, 1),
+            (grid_x, p.num_queries, 1),
+            (256, 1, 1),
             0,
             &[
                 KernelArg::Ptr(p.q),

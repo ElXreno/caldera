@@ -8,53 +8,71 @@
 - `TwoSidedSuperblockArena` grows resident weights and expert cache upward (`expert_hi`) from the low end and KV / state checkpoints downward (`kv_lo`) from the high end.
 - **Hard invariant**: `expert_hi <= kv_lo` at all times, and every device pointer handed to a kernel or CUDA graph MUST lie inside a currently mapped slab. Multi-slab allocations (such as 31.65 MiB GDP checkpoints needing 2 superblocks) must map all required slabs before writing.
 - **KV priority and atomic in-arena slab remapping (`BrokeredVmmArena::remap_slab`)**: when KV/checkpoint growth crosses into a slab that was unmapped by `nvml shrink` and `VramBroker::map_slab` returns `OutOfArena` (saturated budget or `enforce_live_headroom`), shared helper `caldera_models::common::arena_host::ensure_two_sided_kv_sbs_mapped` reclaims resident experts from the highest mapped donor slab `< dst_slab` and atomically remaps that physical handle via `BrokeredVmmArena::remap_slab(donor, dst)` (`cuMemUnmap` + `cuMemMap` with rollback on failure, zero `free_slabs` bounce, zero net VRAM allocation). Any future two-sided MoE/hybrid model MUST reuse this shared primitive instead of re-implementing VMM mapping locally.
+- **Compact GPU budget parity (`HybridMoeGgufModel` and `DenseGqaModel`)**: on GPUs with `<= 9 GiB` VRAM, both models cap elastic VRAM arenas against `recommended_sm89_vram_budget_bytes(total_vram)` minus already-allocated fixed VRAM (including `seq_vram` and `ple_gpu_bytes` on `HybridMoeGgufModel`). An explicit caller budget (`max_vram_arena_bytes = Some(...)` / `kv_vram_budget_bytes = Some(...)`) overrides the automatic compact-GPU cap consistently across both models.
 - Any VMM unmap (`shrink_vram_vmm`, `remap_slab`, or slab handoff) MUST:
   1. Flush pending verification routing and invalidate captured CUDA graphs.
   2. Synchronize `compute_stream`, `side_stream`, `copy_stream`, and `promo_stream`.
   3. Only then call `cuMemUnmap` and `cuMemRelease` (or return/remap the physical `CuMemHandle` in `VramBroker`).
 - **Layering rule**: patch inside a single model file only when 100% certain the bug is model-specific and cannot manifest on other models; whenever unsure or reproducible across models (VMM, broker, KV/prefix, scheduler, driver, codec, server), fix it globally in the shared crate (`caldera-cuda`, `caldera-kv`, `caldera-models/src/common/`, `caldera-core`, `caldera-codec`, `caldera-server`).
 
-### Chunked `128 MiB` Host Expert Store
-- Cold experts live in chunked `128 MiB` anonymous `mmap` regions marked `MADV_DONTDUMP | MADV_DONTFORK`, with `MADV_HUGEPAGE` gated by `/proc/buddyinfo` high-order page availability.
-- Experts are never packed across a `128 MiB` chunk boundary.
-- Each chunk is registered with CUDA (`cuMemHostRegister(PORTABLE)`) and reference-counted with an atomic `pin_count` (decremented via saturating CAS to prevent underflow).
-- **Hard invariant**: `shrink_unpinned` MUST synchronize all DMA streams (`copy_stream`, `promo_stream`, `side_stream`, or full context sync) BEFORE calling `cuMemHostUnregister`, and MUST NEVER call `munmap` if `cuMemHostUnregister` fails.
+### Fine-Grained `32 MiB` LFU `HostVmmExpertStore`
+- Cold experts live in chunked anonymous `mmap` regions using `DEFAULT_FINE_HOST_CHUNK_BYTES = 32 MiB` (scaled down automatically for tiny models), marked `MADV_DONTDUMP | MADV_DONTFORK`, with `MADV_HUGEPAGE` gated by `/proc/buddyinfo` high-order page availability.
+- Experts are never packed across a chunk boundary.
+- Each chunk is registered with CUDA (`cuMemHostRegister(PORTABLE)`), tracks LFU access scores for victim selection, and transitions through `ChunkState::{Unmapped, Mapped, Evicting}` with an atomic `pin_count` (decremented via saturating CAS to prevent underflow).
+- **Hard invariant**: eviction transitions victim chunks to `ChunkState::Evicting` before releasing locks, blocks new pins or regrows on `Evicting` chunks, synchronizes DMA via `blocking_sync_copy()` (plus `promo_stream`/`side_stream` as needed) BEFORE calling `cuMemHostUnregister`, and MUST NEVER call `munmap` if `cuMemHostUnregister` fails.
 
-### `io_uring` and `O_DIRECT` Storage
+### `io_uring`, `SharedUringDiskFallback`, and `O_DIRECT` Storage
 - `DirectUringReader` uses `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_COOP_TASKRUN` on a single dedicated worker thread pinned inside `sched_getaffinity(0)`. Never use `IORING_SETUP_SQPOLL`.
+- `SharedUringDiskFallback` runs one daemon-wide worker with a `16 MiB` registered staging slab (`DEFAULT_SHARED_URING_STAGING_BYTES`), submits batched zero-copy `QD=N` reads across up to `MAX_COALESCED_BATCH = 32` coalesced spans per turn, and drops cached open file descriptors after `30 s` of inactivity (`IDLE_FILE_CACHE_DROP_MS = 30_000`) or on model release.
+- Buffered metadata/weight loaders advise `POSIX_FADV_DONTNEED` (`caldera_hal::advise_file_dontneed`) so sequential weight reads do not bloat the kernel page cache.
 - Never `mmap` a ZFS file opened with `O_DIRECT`.
 - **Drop order invariant**: unregister fixed buffers (`IORING_UNREGISTER_BUFFERS`) and close the `io_uring` fd BEFORE calling `cuMemHostUnregister` or `munmap` on staging buffers. If `io_uring_enter` fails with in-flight SQEs, drain/cancel completions and poison the ring before returning `Err` so the kernel cannot DMA into freed host memory.
 
-## 2. Stream Topology and Synchronization
+## 2. Stream Topology, Shared Primitives, and Kernel Pack Isolation
 
 - `compute_stream`: primary forward pass (attention, mixers, dense/shared MLP, logits, sampling).
 - `side_stream`: overlapped routed MoE execution forked/joined via `SideStreamForkJoin` (`cuEventRecord` + `cuStreamWaitEvent`). Never fork/join without explicit events.
 - `copy_stream` / `promo_stream`: asynchronous H2D weight/expert promotion and staged vision/KV transfers.
 - **No mid-step host syncs**: decode, draft, and verify loops run without per-layer `cuEventSynchronize`. Pinned staging buffers (`host_pinned`, `mtp_k0_pinned`, `logits_readback`) MUST track ownership with dedicated events/flags so the CPU never overwrites a pinned slice while an async H2D/D2H copy is still reading or writing it.
 - **Thread binding**: every CUDA driver call on a thread that may not own the context (including `Drop` paths, background shrinkers, and Tokio worker tasks) MUST call `bind_current_thread()` (`cuCtxSetCurrent`) first.
+- **Shared model layer (`crates/caldera-models/src/common/`)**:
+  - `common/arena_host.rs`: shared two-sided VMM slab mapping/remapping (`ensure_two_sided_kv_sbs_mapped`).
+  - `common/moe.rs`: shared async promotion polling/scheduling, `SharedMoeBell` registration, `WarmShadowEvictor`, and `VramOwnerGuard`.
+  - `common/prefix_park.rs`: versioned running-state blob codec (`encode_parked_running_state`, `decode_parked_running_state`), `PagedKvLayerSpan`, staged pinned KV page export/import, and `validate_restore_page_counts`.
+  - `common/vision.rs`: shared `Qwen3VlVisionEncoder` with `VisionMediaCache` and `VisionEmbeddingCache`.
+- **Kernel pack isolation (`KernelPackId`)**: `KernelPackRegistry` separates all 9 packs (`CoreDense`, `Mistral5`, `Qwen4`, `MuseGlimmer`, `Vision`, `Aux`, `Sm89`, `Sm89Moe`, `DeepSeekV4`). Ada (`sm_89`) dense and hybrid MoE kernels live exclusively in `Sm89` (`sm89_src.rs`) and `Sm89Moe` (`sm89_moe_src.rs`) with zero `#ifdef SM89` directives in SM120 sources.
+- **N-slot continuous batching**: `CalderaEngine` and `ModelBackend` implementations (`DenseGqaModel`, `HybridMoeGgufModel`, `CpuDenseGqaBackend`, and native SM120 models) support configurable `--max-running 1..=8` with strict per-slot isolation (`seq_slot`-indexed KV pages, block tables, recurrent states, `pending_pos3`, and verify snapshots).
 
-## 3. CPU Affinity and `MoeBell`
+## 3. CPU Affinity, `CpuComputePool`, and `MoeBell`
 
 - `HardwareCaps::detect()` intersects discovered P-core and E-core topology lists with the process affinity mask returned by `sched_getaffinity(0)`.
-- `MoeBell` workers and `DirectUringReader` MUST stay strictly inside the allowed CPU set (never migrating onto restricted cores when a systemd `CPUAffinity` mask is configured).
+- `CpuComputePool` drives CPU-only dense GQA and CPU aux/MoE math across allowed CPUs, optionally capped by `CALDERA_CPU_THREADS` (`>= 1`). Under KVM/hypervisors (`is_hypervisor()` via CPUID leaf 1 ECX bit 31), worker epoch waits perform only a brief 2-iteration spin before entering `futex_wait` immediately instead of long `UMWAIT`/busy-spin loops that waste vCPU time slices.
+- `MoeBell` / `SharedMoeBell` workers and `DirectUringReader` MUST stay strictly inside the allowed CPU set (never migrating onto restricted cores when a systemd `CPUAffinity` mask is configured).
 - `ActiveWindowGuard` uses an atomic reference count (not a single bit) so nested scopes do not prematurely deactivate the window.
 - Every worker thread and coordinator dispatch holds a panic unwind guard that marks the epoch failed and wakes waiting threads, eliminating deadlocks on panic.
-- Waiting uses bounded `UMWAIT C0.2` (Intel) or `MWAITX` (AMD Zen 4) for `<= 20 us` before escalating to `futex_wait`. Never busy-spin in idle pauses.
+- On bare metal, waiting uses bounded `UMWAIT C0.2` (Intel) or `MWAITX` (AMD Zen 4) for `<= 20 us` before escalating to `futex_wait`. Never busy-spin indefinitely in idle pauses.
 
 ## 4. Prefix Parking Store (`v2/` and `v3/`)
 
 - Prefix parking writes atomic temporary files (`<name>.{pid}.{seq}.tmp`), calls `sync_all()` on the file, renames atomically into place, and fsyncs the parent directory.
-- Every `.kvp` page and state checkpoint validates exact byte length and BLAKE3 integrity on load; corrupted entries are evicted immediately rather than causing infinite retry loops.
+- Every `.kvp` page and state checkpoint validates exact byte length, coordinate/bounds invariants (for example non-negative `pending_pos3`), and BLAKE3 integrity on load; corrupted entries are evicted immediately rather than causing infinite retry loops.
 - RAM page LRU eviction MUST bump or pin the current sequence's page hashes before inserting new pages, and disk checkpoints are only committed once all referenced page files exist with matching refcounts.
 - `park_dir = None` disables disk parking completely; there is no hidden default filesystem path.
 
 ## 5. Adaptive RAM, NVML VRAM, and System Sleep
 
-- **NVML VRAM Guard**: tracks free VRAM against `vram_headroom_mib`. Subtracts only the actually added bytes on regrow, backs off exponentially when `released_bytes == 0` (no 300 ms spin loop), parks idle slots before VMM shrinking, and reports true released bytes (`0` when nothing was freed).
-- **Adaptive RAM (`RamBudgetController`)**: reads `/proc/meminfo` (`MemAvailable`, `SwapFree`), `/proc/self/cgroup` (`memory.max`, `memory.current`), and kernel PSI `/proc/pressure/memory` via `poll(2)` (`some 30000 1000000`, 30 ms stall in 1 s).
-  - Plain filesystem cache scans (`rg`, backups) do not trigger PSI stalls or collapse `MemAvailable` and therefore do not cause false evictions.
-  - Real memory pressure (`MemAvailable < 12 GiB` sustained `>= 1 s`, `PSI some >= 3%`, rising swap usage, or `cgroup > 85%`) triggers staged eviction (prefix RAM cache -> standby shadows -> cold 128 MiB expert chunks in 512 MiB steps).
-  - Regrowth requires `MemAvailable > 20 GiB` and `PSI some < 0.5%` sustained for `15 s` with self-delta accounting to prevent oscillation.
+- **NVML VRAM Guard (`NvmlVramWatcher`, `DaemonRuntime`, `vram_pressure.rs`)**:
+  - `DaemonRuntime::active_vram_engine_count()` counts only VRAM-resident engines, excluding demoted warm-RAM peers.
+  - `NvmlVramWatcher` dispatches actions round-robin across VRAM-resident engines, skipping demoted peers on both `Shrink` and `Regrow`, and directing each `Regrow` to a single target engine that reports `has_unmapped_elastic_vram()`.
+  - `nvml_pending_shrink` (`NvmlPendingShrink`) packs `(epoch, pending_bytes)` into a single 64-bit atomic updated once per poll in `dispatch_nvml_vram_action`, so co-resident engines can atomically claim and refund within the same poll without double-shrinking while stale partial/error refunds from an earlier poll never resurrect `0` after `Regrow` or corrupt a newer `Shrink` target.
+  - Unprotected idle slots are parked and reset only after an engine passes cooldown (`VRAM_SHRINK_COOLDOWN`) and backoff (`shrink_backoff_until`) checks and wins a nonzero atomic claim from `nvml_pending_shrink`.
+  - Demoted models short-circuit `regrow_vram_bytes` to `Ok(0)` and report `has_unmapped_elastic_vram() == false`.
+- **Adaptive RAM (`RamBudgetController` and `HostMemoryBroker`)**:
+  - Reads `/proc/meminfo` (`MemAvailable`, `SwapFree`), cgroup v2 `memory.max`, `memory.current`, and `memory.stat` `inactive_file`, ZFS `/proc/spl/kstat/zfs/arcstats` (`size`, `data_size`), and kernel PSI `/proc/pressure/memory` (`some` `total` microseconds via `psi_some_total_us` with a `50 ms` minimum derivative window, falling back to `avg10` when `total` is unavailable).
+  - `MemSnapshot::effective_cgroup_used_bytes()` subtracts reclaimable `inactive_file` from `memory.current`, and `zfs_arc_reclaimable_metadata_bytes()` adds reclaimable ZFS ARC metadata above a `2 GiB` baseline into `effective_available_bytes()` so filesystem cache scans and ZFS metadata do not cause false evictions.
+  - Burst and PSI triggers are gated by `!burst_suppressed` (suppressing transient drops during own pool regrowth or a model load burst window).
+  - Real memory pressure triggers staged eviction across tiers (prefix RAM cache -> standby shadows -> cold 32 MiB LFU expert chunks).
+  - **Proactive heavy-model peer unload**: before loading a heavy model whose estimated host RAM or minimum VRAM exceeds the heavy threshold, the model registry (`evict_peer_warm_ram_if_tight_with_avail`) proactively unloads LRU idle warm-RAM peers to cold when available RAM is below the safe headroom target.
 - **Sleep Lifecycle**: `SleepMonitor` acquires a systemd-logind `delay` inhibitor (`Inhibit("sleep", ...)`), drains active GPU streams and parks state upon `PrepareForSleep(true)`, blocks new GPU work behind a suspend barrier, releases the inhibitor, and probes CUDA context health on `PrepareForSleep(false)`.
 
 ## 6. Server, Cancellation, and Embedded Web UI
@@ -63,6 +81,7 @@
 - Blocking inference and model swap operations run inside `tokio::task::spawn_blocking` so Axum I/O and control endpoints stay responsive.
 - **Privacy and zero-overhead contract**:
   - `/v1/control/telemetry` and process logs are strictly metadata-only (request counts, timings, token counts, VRAM/RAM metrics, never prompt/thinking/output text).
+  - Control and Web UI telemetry expose `host_vmm_mapped_mib`, `host_vmm_total_mib`, `disk_fallback_reads`, `disk_fallback_ms`, and `host_memory_broker.last_ram_event` (`kind`, `reason`, `tier`, `bytes`, `avail_mib`, `timestamp_ms`) alongside VRAM broker and GPU scheduler snapshots.
   - The embedded Web UI (`crates/caldera-server/web/{index.html,app.css,app.js,monitor.js}`, embedded with `include_str!` and optional `--web-dir` override) serves live console metrics and an in-memory API request ring buffer (100 entries, 128 KiB per field cap) strictly under `/api/ui/*`.
   - Base64 image payloads are replaced by compact `[image: WxH fmt, size, blake3]` markers before entering the ring buffer.
   - Decode hot-path telemetry pushes use non-blocking `try_send` so UI lag never stalls inference.

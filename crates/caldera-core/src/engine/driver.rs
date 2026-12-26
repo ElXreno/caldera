@@ -4275,65 +4275,59 @@ impl CalderaEngine {
                     let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     let inner = &mut *guard;
                     inner.bind_ctx()?;
-                    inner
-                        .ngram_index
-                        .draft(&context_tokens, max_k.max(1), &mut ngram_buf);
-                    let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut() else {
-                        return Err(EngineError::Invalid("unexpected model variant".to_string()));
-                    };
-                    let caps_0 = m5.model.graph_capture_count();
-                    let mtp_before = m5.model.mtp_pos(seq_slot);
-                    if use_mtp && max_k >= 1 {
-                        match m5.model.draft_mtp_greedy_with_conf(seq_slot, tok_0, 1) {
-                            Ok(mut pairs) => {
-                                let mut cont_ms_sum = 0.0f64;
-                                let mut cont_cnt = 0u32;
-                                while pairs.len() < max_k
-                                    && chance_calib.should_extend(
-                                        &pairs,
+                    let (caps_0, mtp_before, mtp_outcome) = {
+                        let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut() else {
+                            return Err(EngineError::Invalid(
+                                "unexpected model variant".to_string(),
+                            ));
+                        };
+                        let caps_0 = m5.model.graph_capture_count();
+                        let mtp_before = m5.model.mtp_pos(seq_slot);
+                        let res = if use_mtp && max_k >= 1 {
+                            let initial_depth = if chance_calib.should_prefuse_two(
+                                max_k,
+                                &ver_ms_est,
+                                draft_step_ms,
+                                r_rate,
+                            ) {
+                                2
+                            } else {
+                                1
+                            };
+                            Some(m5.model.draft_mtp_adaptive_greedy_with_conf(
+                                seq_slot,
+                                tok_0,
+                                initial_depth,
+                                max_k,
+                                |pairs| {
+                                    chance_calib.should_extend(
+                                        pairs,
                                         max_k,
                                         &ver_ms_est,
                                         draft_step_ms,
                                         r_rate,
                                     )
-                                {
-                                    let prev_tok = pairs.last().unwrap().0;
-                                    let t_c = Instant::now();
-                                    match m5
-                                        .model
-                                        .draft_mtp_continue_greedy_with_conf(seq_slot, prev_tok)
-                                    {
-                                        Ok(next_pair) => {
-                                            cont_ms_sum += t_c.elapsed().as_secs_f64() * 1000.0;
-                                            cont_cnt += 1;
-                                            pairs.push(next_pair);
-                                        }
-                                        Err(_) => break,
-                                    }
-                                }
-                                let cont_avg = if cont_cnt > 0 {
-                                    Some(cont_ms_sum / (cont_cnt as f64))
-                                } else {
-                                    None
-                                };
-                                (pairs, mtp_before, true, caps_0, cont_avg)
-                            }
-                            Err(_) => (
+                                },
+                            ))
+                        } else {
+                            None
+                        };
+                        (caps_0, mtp_before, res)
+                    };
+                    match mtp_outcome {
+                        Some(Ok((pairs, cont_avg))) => (pairs, mtp_before, true, caps_0, cont_avg),
+                        Some(Err(_)) | None => {
+                            inner
+                                .ngram_index
+                                .draft(&context_tokens, max_k.max(1), &mut ngram_buf);
+                            (
                                 ngram_buf.iter().map(|&t| (t, 1.0f32)).collect(),
                                 mtp_before,
                                 false,
                                 caps_0,
                                 None,
-                            ),
+                            )
                         }
-                    } else {
-                        (
-                            ngram_buf.iter().map(|&t| (t, 1.0f32)).collect(),
-                            mtp_before,
-                            false,
-                            caps_0,
-                            None,
-                        )
                     }
                 };
                 let draft_ns = t_dr.elapsed().as_nanos() as u64;
@@ -4439,13 +4433,13 @@ impl CalderaEngine {
                             } else {
                                 ver_ms_est[1] = 0.75 * ver_ms_est[1] + 0.25 * v1_ms;
                             }
-                            let scale = ver_ms_est[1] / BASE_VER_MS[1];
                             for j in 2..=5 {
-                                let implied = BASE_VER_MS[j] * scale;
+                                let implied =
+                                    (ver_ms_est[1] + (BASE_VER_MS[j] - BASE_VER_MS[1])).max(1.0);
                                 if !ver_seen[j] {
                                     ver_ms_est[j] = implied;
                                 } else {
-                                    ver_ms_est[j] = 0.88 * ver_ms_est[j] + 0.12 * implied;
+                                    ver_ms_est[j] = 0.90 * ver_ms_est[j] + 0.10 * implied;
                                 }
                             }
                         }
@@ -4836,14 +4830,15 @@ impl CalderaEngine {
                             } else {
                                 ver_ms_est[t_used] = 0.75 * ver_ms_est[t_used] + 0.25 * ver_obs_ms;
                             }
-                            let scale = ver_ms_est[t_used] / BASE_VER_MS[t_used];
                             for j in 1..=5 {
                                 if j != t_used {
-                                    let implied = BASE_VER_MS[j] * scale;
+                                    let implied = (ver_ms_est[t_used]
+                                        + (BASE_VER_MS[j] - BASE_VER_MS[t_used]))
+                                        .max(1.0);
                                     if !ver_seen[j] {
                                         ver_ms_est[j] = implied;
                                     } else {
-                                        ver_ms_est[j] = 0.88 * ver_ms_est[j] + 0.12 * implied;
+                                        ver_ms_est[j] = 0.90 * ver_ms_est[j] + 0.10 * implied;
                                     }
                                 }
                             }

@@ -22,7 +22,7 @@ pub use cache_bank::{
     AsyncPromotionOp, CachePhase, ExpertCacheBank, ExpertCacheTelemetry, K_ADMIT_USES,
     K_CLAIMS_PER_ROW, K_LAYER_SLOT_WEIGHTS, K_VICTIM_HALF_LIFE, LayerPromotionOp,
     MISTRAL5_EXPERT_BLOB_BYTES, MISTRAL5_EXPERT_LAYERS, MISTRAL5_EXPERTS_PER_LAYER, SeededSlot,
-    allocate_weighted_slots,
+    ShrinkMigration, allocate_weighted_slots,
 };
 pub use checkpoint_pool::{
     DEFAULT_CHECKPOINT_ALIGN_BYTES, ParkedStateCheckpointMeta, StateCheckpointHandle,
@@ -653,6 +653,47 @@ impl InclusiveDecayLfuCache {
         }
     }
 
+    pub fn assign_empty_slot(&mut self, slot: usize, expert_id: usize) -> bool {
+        if slot >= self.num_slots
+            || expert_id >= self.num_experts
+            || self.exp_in_slot[slot] >= 0
+            || self.slot_of_exp[expert_id] >= 0
+        {
+            return false;
+        }
+        self.exp_in_slot[slot] = expert_id as i32;
+        self.slot_of_exp[expert_id] = slot as i32;
+        self.last_use[slot] = 0;
+        true
+    }
+
+    pub fn migrate_slot(
+        &mut self,
+        src_slot: usize,
+        dst_slot: usize,
+    ) -> Option<(usize, Option<usize>)> {
+        if src_slot >= self.num_slots || dst_slot >= self.num_slots || src_slot == dst_slot {
+            return None;
+        }
+        let hot_raw = self.exp_in_slot[src_slot];
+        if hot_raw < 0 {
+            return None;
+        }
+        let hot_eid = hot_raw as usize;
+        let hot_lu = self.last_use[src_slot];
+        let old_raw = self.exp_in_slot[dst_slot];
+        let cold_eid = (old_raw >= 0).then_some(old_raw as usize);
+        if let Some(ce) = cold_eid {
+            self.slot_of_exp[ce] = -1;
+        }
+        self.exp_in_slot[dst_slot] = hot_eid as i32;
+        self.slot_of_exp[hot_eid] = dst_slot as i32;
+        self.last_use[dst_slot] = hot_lu;
+        self.exp_in_slot[src_slot] = -1;
+        self.last_use[src_slot] = 0;
+        Some((hot_eid, cold_eid))
+    }
+
     pub fn peek_slot(&self, expert_id: usize) -> Option<usize> {
         if expert_id >= self.num_experts {
             return None;
@@ -693,7 +734,7 @@ impl InclusiveDecayLfuCache {
         if self.num_slots == 0
             || expert_id >= self.num_experts
             || self.slot_of_exp[expert_id] >= 0
-            || self.freq[expert_id] < self.admit_uses
+            || self.freq[expert_id] == 0
         {
             return None;
         }
@@ -718,6 +759,9 @@ impl InclusiveDecayLfuCache {
                 best_t = self.last_use[s];
                 victim = Some(s);
             }
+        }
+        if !best_empty && self.freq[expert_id] < self.admit_uses {
+            return None;
         }
         let victim = victim?;
         let threshold = if best_empty || best_f == 0 {
@@ -1896,6 +1940,144 @@ mod tests {
             KvPageLease::alloc(&alloc, &mut broken),
             Err(KvError::ArenaInvariantViolation { .. })
         ));
+    }
+
+    #[test]
+    fn empty_slots_admit_on_first_miss_while_occupied_require_admit_uses() {
+        let mut cache = InclusiveDecayLfuCache::with_admit_uses(16, 4, 64, 2);
+        cache.set_initial_slot_freq(0);
+        assert!(cache.lookup(10).is_none());
+        assert_eq!(cache.freq(10), 1);
+        assert!(cache.consider_promote(10).is_none());
+
+        cache.extend_slots(2);
+        assert_eq!(cache.num_slots(), 6);
+        assert!(cache.lookup(11).is_none());
+        assert_eq!(cache.freq(11), 1);
+        let (op11, ev11) = cache.consider_promote_with_mask(11, &[]).unwrap();
+        assert_eq!(op11.slot, 4);
+        assert_eq!(op11.expert_id, 11);
+        assert!(ev11.is_none());
+        assert_eq!(cache.peek_slot(11), Some(4));
+
+        assert!(cache.lookup(12).is_none());
+        let busy = [false, false, false, false, false, true];
+        assert!(cache.consider_promote_with_mask(12, &busy).is_none());
+        let (op12, ev12) = cache.consider_promote_with_mask(12, &[]).unwrap();
+        assert_eq!(op12.slot, 5);
+        assert!(ev12.is_none());
+
+        assert!(cache.lookup(13).is_none());
+        assert_eq!(cache.freq(13), 1);
+        assert!(cache.consider_promote_with_mask(13, &[]).is_none());
+        assert!(cache.lookup(13).is_none());
+        assert_eq!(cache.freq(13), 2);
+        let (_op13, ev13) = cache.consider_promote_with_mask(13, &[]).unwrap();
+        assert!(ev13.is_some());
+    }
+
+    #[test]
+    fn shrink_migrations_preserve_hottest_experts_and_refill_empty_slots() {
+        let sb = 4 << 20;
+        let blob = 1 << 20;
+        let mut arena = TwoSidedSuperblockArena::new(0x7000_0000, 6 * sb, sb);
+        let weights = [10u32, 10u32];
+        let mut bank = ExpertCacheBank::with_layer_slots_and_policy(32, &[8, 8], K_ADMIT_USES, 256);
+        let used_sbs = bank
+            .allocate_striped_slots_from_arena(&mut arena, blob, &weights)
+            .unwrap();
+        assert_eq!(used_sbs, 4);
+        let ranked = [(0usize..16).collect::<Vec<_>>(), (0usize..16).collect()];
+        let _ = bank.seed_from_layer_profiles(&ranked);
+        bank.set_initial_slot_freq(0);
+
+        for _ in 0..5 {
+            let _ = bank.record_layer(0, &[6, 7]).unwrap();
+            let _ = bank.record_layer(1, &[5, 7]).unwrap();
+        }
+        for _ in 0..2 {
+            let _ = bank.record_layer(0, &[0]).unwrap();
+        }
+        assert!(bank.expert_freq(0, 6) > bank.expert_freq(0, 1));
+        assert!(bank.expert_freq(0, 7) > bank.expert_freq(0, 2));
+        assert!(bank.expert_freq(1, 5) > bank.expert_freq(1, 0));
+        assert!(bank.expert_freq(1, 7) > bank.expert_freq(1, 1));
+
+        let migrations = bank.plan_shrink_migrations(&arena, 2);
+        assert!(!migrations.is_empty());
+        for m in &migrations {
+            assert!(m.dst_slot < 4);
+            assert!(m.src_slot >= 4);
+            assert_ne!(m.src_ptr, 0);
+            assert_ne!(m.dst_ptr, 0);
+        }
+        bank.commit_shrink_migrations(&migrations);
+        let freed = bank.shrink_top_superblocks(&mut arena, 2);
+        assert_eq!(freed, 2);
+        assert_eq!(bank.layer_slots(0), Some(4));
+        assert_eq!(bank.layer_slots(1), Some(4));
+
+        assert_ne!(bank.vram_slot_ptr(0, 6), 0);
+        assert_ne!(bank.vram_slot_ptr(0, 7), 0);
+        assert_ne!(bank.vram_slot_ptr(0, 0), 0);
+        assert_ne!(bank.vram_slot_ptr(1, 5), 0);
+        assert_ne!(bank.vram_slot_ptr(1, 7), 0);
+
+        for layer in 0..2 {
+            let mut resident_count = 0usize;
+            for eid in 0..32 {
+                let ptr = bank.vram_slot_ptr(layer, eid);
+                if let Some(slot) = bank.peek_slot(layer, eid) {
+                    assert!(slot < 4);
+                    assert_ne!(ptr, 0);
+                    resident_count += 1;
+                } else {
+                    assert_eq!(ptr, 0);
+                }
+            }
+            assert_eq!(resident_count, 4);
+        }
+
+        for _ in 0..4 {
+            let _ = bank.record_step_async_tokens_with_phase(
+                &[vec![20, 21], vec![25]],
+                1,
+                0,
+                CachePhase::Prefill,
+            );
+        }
+        let grown = bank
+            .grow_striped_slots_from_arena(&mut arena, 2, &weights)
+            .unwrap();
+        assert_eq!(grown, 2);
+        assert_eq!(bank.layer_slots(0), Some(8));
+        assert_eq!(bank.layer_slots(1), Some(8));
+
+        let fallback = [vec![15usize, 14, 13, 12, 11], vec![19usize, 18, 17, 16, 15]];
+        let refilled = bank.refill_empty_slots_plan_with_ranked(usize::MAX, &fallback);
+        assert_eq!(refilled.len(), 8);
+        assert_ne!(bank.vram_slot_ptr(0, 20), 0);
+        assert_ne!(bank.vram_slot_ptr(0, 21), 0);
+        assert_ne!(bank.vram_slot_ptr(0, 15), 0);
+        assert_ne!(bank.vram_slot_ptr(1, 25), 0);
+        assert_ne!(bank.vram_slot_ptr(1, 19), 0);
+
+        for layer in 0..2 {
+            let mut seen_ptrs = std::collections::HashSet::new();
+            let mut resident_count = 0usize;
+            for eid in 0..32 {
+                let ptr = bank.vram_slot_ptr(layer, eid);
+                if let Some(slot) = bank.peek_slot(layer, eid) {
+                    assert!(slot < 8);
+                    assert_ne!(ptr, 0);
+                    assert!(seen_ptrs.insert(ptr));
+                    resident_count += 1;
+                } else {
+                    assert_eq!(ptr, 0);
+                }
+            }
+            assert_eq!(resident_count, 8);
+        }
     }
 
     mod lease_proptests {

@@ -684,6 +684,25 @@ struct DenseGqaBackendState {
     seq_slots: Vec<DenseGqaSeqSlot>,
 }
 
+fn zero_mapped_slabs_with<E, FMem, FSync>(
+    mapped_ptrs: &[CuDevicePtr],
+    slab_bytes: usize,
+    mut memset_fn: FMem,
+    mut sync_fn: FSync,
+) -> Result<(), E>
+where
+    FMem: FnMut(CuDevicePtr, usize) -> Result<(), E>,
+    FSync: FnMut() -> Result<(), E>,
+{
+    for &ptr in mapped_ptrs {
+        if let Err(e) = memset_fn(ptr, slab_bytes) {
+            let _ = sync_fn();
+            return Err(e);
+        }
+    }
+    sync_fn()
+}
+
 impl DenseGqaBackendState {
     fn new(
         rt: &Arc<CudaRuntime>,
@@ -755,10 +774,12 @@ impl DenseGqaBackendState {
             mapped_ptrs.push(vmm.map_slab(idx)?);
         }
         let vmm_slab_bytes = vmm.slab_bytes();
-        for ptr in mapped_ptrs {
-            rt.memset_async(ptr, 0, vmm_slab_bytes, rt.compute_stream)?;
-        }
-        rt.blocking_sync_compute()?;
+        zero_mapped_slabs_with(
+            &mapped_ptrs,
+            vmm_slab_bytes,
+            |ptr, bytes| rt.memset_async(ptr, 0, bytes, rt.compute_stream),
+            || rt.blocking_sync_compute(),
+        )?;
 
         let kv_half_bytes = half_slabs * slab_bytes;
         let k_cache_base = vmm.base_ptr();
@@ -5036,5 +5057,49 @@ mod tests {
         drop(model);
         assert!(broker.snapshot().leased_by_owner.is_empty());
         assert!(broker.is_idle());
+    }
+
+    #[test]
+    fn dense_gqa_zero_mapped_slabs_syncs_on_mid_loop_error() {
+        let ptrs = [0x1000u64, 0x2000u64, 0x3000u64];
+        let mut calls = Vec::new();
+        let mut syncs = 0usize;
+        let err = zero_mapped_slabs_with(
+            &ptrs,
+            4096,
+            |ptr, _| {
+                calls.push(ptr);
+                if ptr == 0x2000 {
+                    Err("injected memset error")
+                } else {
+                    Ok(())
+                }
+            },
+            || {
+                syncs += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(err, Err("injected memset error"));
+        assert_eq!(calls, vec![0x1000, 0x2000]);
+        assert_eq!(syncs, 1);
+
+        let mut ok_calls = Vec::new();
+        let mut ok_syncs = 0usize;
+        let ok = zero_mapped_slabs_with::<&str, _, _>(
+            &ptrs,
+            4096,
+            |ptr, _| {
+                ok_calls.push(ptr);
+                Ok(())
+            },
+            || {
+                ok_syncs += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(ok, Ok(()));
+        assert_eq!(ok_calls, vec![0x1000, 0x2000, 0x3000]);
+        assert_eq!(ok_syncs, 1);
     }
 }

@@ -1,3 +1,4 @@
+use crate::engine::vram_pressure::NvmlPendingShrink;
 use crate::{EngineError, PolicyConfig};
 use caldera_cpu::SharedMoeBell;
 use caldera_cuda::{
@@ -629,7 +630,7 @@ fn dispatch_daemon_sleep(
 fn dispatch_nvml_vram_action(
     action: VramAction,
     snap: VramSnapshot,
-    pending_ref: &AtomicUsize,
+    pending_ref: &NvmlPendingShrink,
     rr_cursor: &AtomicUsize,
     hooks_lock: &Mutex<RegisteredHooks>,
     runtime_hooks_lock: &Mutex<RegisteredRuntimeHooks>,
@@ -639,10 +640,10 @@ fn dispatch_nvml_vram_action(
             target_release_bytes,
         } => {
             let target = usize::try_from(target_release_bytes).unwrap_or(usize::MAX);
-            pending_ref.store(target, Ordering::Release);
+            pending_ref.set_new_target(target);
         }
         VramAction::Regrow { .. } => {
-            pending_ref.store(0, Ordering::Release);
+            pending_ref.set_new_target(0);
         }
         VramAction::Hold => return,
     }
@@ -670,7 +671,7 @@ fn dispatch_nvml_vram_action(
         VramAction::Shrink {
             target_release_bytes,
         } => {
-            let rem = pending_ref.load(Ordering::Acquire) as u64;
+            let rem = pending_ref.pending_bytes() as u64;
             if rem == 0 {
                 return;
             }
@@ -679,7 +680,7 @@ fn dispatch_nvml_vram_action(
             };
             let start = rr_cursor.fetch_add(1, Ordering::Relaxed) % n;
             for off in 0..n {
-                if pending_ref.load(Ordering::Acquire) == 0 {
+                if pending_ref.pending_bytes() == 0 {
                     break;
                 }
                 resident_hooks[(start + off) % n].on_nvml_vram_action(act, snap);
@@ -696,7 +697,7 @@ pub struct DaemonRuntime {
     pub shared_uring: Arc<SharedUringDiskFallback>,
     pub sleep_gate: Arc<SleepGate>,
     pub gpu_scheduler: Arc<GpuScheduler>,
-    pub nvml_pending_shrink_bytes: Arc<AtomicUsize>,
+    pub nvml_pending_shrink: Arc<NvmlPendingShrink>,
     requested_backend: BackendMode,
     resolved_backend: BackendMode,
     nvrtc_cache_dir: Option<PathBuf>,
@@ -800,7 +801,7 @@ impl DaemonRuntime {
         let host_memory_broker = HostMemoryBroker::new(config.host_memory_broker);
         let sleep_gate = Arc::new(SleepGate::new());
         let gpu_scheduler = GpuScheduler::new_arc();
-        let nvml_pending_shrink_bytes = Arc::new(AtomicUsize::new(0));
+        let nvml_pending_shrink = Arc::new(NvmlPendingShrink::new(0));
         let nvml_shrunk_bytes = Arc::new(AtomicU64::new(0));
         let nvml_rr_cursor = Arc::new(AtomicUsize::new(0));
         let hooks: Arc<Mutex<RegisteredHooks>> = Arc::new(Mutex::new(Vec::new()));
@@ -810,7 +811,7 @@ impl DaemonRuntime {
             && config.spawn_nvml_watcher
             && vram_broker_cfg.headroom_bytes > 0
         {
-            let pending_ref = Arc::clone(&nvml_pending_shrink_bytes);
+            let pending_ref = Arc::clone(&nvml_pending_shrink);
             let rr_ref = Arc::clone(&nvml_rr_cursor);
             let hooks_ref = Arc::clone(&hooks);
             let hooks_want = Arc::clone(&hooks);
@@ -873,7 +874,7 @@ impl DaemonRuntime {
             shared_uring,
             sleep_gate,
             gpu_scheduler,
-            nvml_pending_shrink_bytes,
+            nvml_pending_shrink,
             requested_backend: config.backend,
             resolved_backend,
             nvrtc_cache_dir: config.nvrtc_cache_dir,
@@ -1474,7 +1475,7 @@ mod tests {
             vram_resident: AtomicBool,
             unmapped_elastic: AtomicBool,
             shrink_capacity: AtomicUsize,
-            pending_ref: Arc<AtomicUsize>,
+            pending_ref: Arc<NvmlPendingShrink>,
             events: Mutex<Vec<VramAction>>,
         }
 
@@ -1488,17 +1489,15 @@ mod tests {
                 } = action
                 {
                     let want = usize::try_from(target_release_bytes).unwrap_or(usize::MAX);
+                    let (epoch, claimed) = self.pending_ref.claim(want);
+                    if claimed == 0 {
+                        return;
+                    }
                     let cap = self.shrink_capacity.load(Ordering::Acquire);
-                    let take = want.min(cap);
+                    let take = claimed.min(cap);
                     self.shrink_capacity.store(cap - take, Ordering::Release);
-                    let mut cur = self.pending_ref.load(Ordering::Acquire);
-                    while let Err(next) = self.pending_ref.compare_exchange_weak(
-                        cur,
-                        cur.saturating_sub(take),
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        cur = next;
+                    if take < claimed {
+                        assert!(self.pending_ref.refund_if_epoch(epoch, claimed - take));
                     }
                 }
             }
@@ -1528,21 +1527,21 @@ mod tests {
             vram_resident: AtomicBool::new(true),
             unmapped_elastic: AtomicBool::new(true),
             shrink_capacity: AtomicUsize::new(512 << 20),
-            pending_ref: Arc::clone(&daemon.nvml_pending_shrink_bytes),
+            pending_ref: Arc::clone(&daemon.nvml_pending_shrink),
             events: Mutex::new(Vec::new()),
         });
         let h_b = Arc::new(RecordingEngineHook {
             vram_resident: AtomicBool::new(true),
             unmapped_elastic: AtomicBool::new(true),
             shrink_capacity: AtomicUsize::new(512 << 20),
-            pending_ref: Arc::clone(&daemon.nvml_pending_shrink_bytes),
+            pending_ref: Arc::clone(&daemon.nvml_pending_shrink),
             events: Mutex::new(Vec::new()),
         });
         let h_demoted = Arc::new(RecordingEngineHook {
             vram_resident: AtomicBool::new(false),
             unmapped_elastic: AtomicBool::new(false),
             shrink_capacity: AtomicUsize::new(0),
-            pending_ref: Arc::clone(&daemon.nvml_pending_shrink_bytes),
+            pending_ref: Arc::clone(&daemon.nvml_pending_shrink),
             events: Mutex::new(Vec::new()),
         });
 
@@ -1562,7 +1561,7 @@ mod tests {
                 target_add_bytes: regrow_bytes,
             },
             snap,
-            &daemon.nvml_pending_shrink_bytes,
+            &daemon.nvml_pending_shrink,
             &daemon.nvml_rr_cursor,
             &daemon.hooks,
             &daemon.runtime_hooks,
@@ -1578,7 +1577,7 @@ mod tests {
                 target_add_bytes: regrow_bytes,
             },
             snap,
-            &daemon.nvml_pending_shrink_bytes,
+            &daemon.nvml_pending_shrink,
             &daemon.nvml_rr_cursor,
             &daemon.hooks,
             &daemon.runtime_hooks,
@@ -1595,7 +1594,7 @@ mod tests {
                 target_release_bytes: 256 << 20,
             },
             snap,
-            &daemon.nvml_pending_shrink_bytes,
+            &daemon.nvml_pending_shrink,
             &daemon.nvml_rr_cursor,
             &daemon.hooks,
             &daemon.runtime_hooks,
@@ -1605,25 +1604,29 @@ mod tests {
             1
         );
         assert_eq!(h_demoted.events.lock().unwrap().len(), 0);
-        assert_eq!(daemon.nvml_pending_shrink_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(daemon.nvml_pending_shrink.pending_bytes(), 0);
 
         h_a.events.lock().unwrap().clear();
         h_b.events.lock().unwrap().clear();
         h_a.shrink_capacity.store(128 << 20, Ordering::Release);
-        h_b.shrink_capacity.store(512 << 20, Ordering::Release);
+        h_b.shrink_capacity.store(128 << 20, Ordering::Release);
 
         dispatch_nvml_vram_action(
             VramAction::Shrink {
                 target_release_bytes: 256 << 20,
             },
             snap,
-            &daemon.nvml_pending_shrink_bytes,
+            &daemon.nvml_pending_shrink,
             &daemon.nvml_rr_cursor,
             &daemon.hooks,
             &daemon.runtime_hooks,
         );
+        assert_eq!(h_a.events.lock().unwrap().len(), 1);
+        assert_eq!(h_b.events.lock().unwrap().len(), 1);
         assert_eq!(h_demoted.events.lock().unwrap().len(), 0);
-        assert_eq!(daemon.nvml_pending_shrink_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(h_a.shrink_capacity.load(Ordering::Acquire), 0);
+        assert_eq!(h_b.shrink_capacity.load(Ordering::Acquire), 0);
+        assert_eq!(daemon.nvml_pending_shrink.pending_bytes(), 0);
 
         daemon.unregister_engine_hook(id_d);
         daemon.unregister_engine_hook(id_b);

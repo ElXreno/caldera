@@ -2078,6 +2078,8 @@ pub struct KernelLibrary {
     sdsa_idx_topk_merge_fn: CuFunction,
     sdsa_attend_fn: CuFunction,
     sdsa_attend_grouped4_fn: CuFunction,
+    sdsa_attend_grouped4_splitk_fn: CuFunction,
+    sdsa_attend_splitk_reduce_fn: CuFunction,
     moe_router_sigmoid_top10_fn: CuFunction,
     moe_router_sigmoid_top10_w32_fn: CuFunction,
     moe_ring_fn: CuFunction,
@@ -2649,6 +2651,10 @@ impl KernelLibrary {
             let sdsa_attend_fn = load_module_fn(rt, mistral5_general_module, "sdsa_attend")?;
             let sdsa_attend_grouped4_fn =
                 load_module_fn(rt, mistral5_general_module, "sdsa_attend_grouped4")?;
+            let sdsa_attend_grouped4_splitk_fn =
+                load_module_fn(rt, mistral5_general_module, "sdsa_attend_grouped4_splitk")?;
+            let sdsa_attend_splitk_reduce_fn =
+                load_module_fn(rt, mistral5_general_module, "sdsa_attend_splitk_reduce")?;
             let moe_router_sigmoid_top10_fn =
                 load_module_fn(rt, mistral5_general_module, "moe_router_sigmoid_top10")?;
             let moe_router_sigmoid_top10_w32_fn =
@@ -3175,6 +3181,8 @@ impl KernelLibrary {
                 sdsa_idx_topk_merge_fn,
                 sdsa_attend_fn,
                 sdsa_attend_grouped4_fn,
+                sdsa_attend_grouped4_splitk_fn,
+                sdsa_attend_splitk_reduce_fn,
                 moe_router_sigmoid_top10_fn,
                 moe_router_sigmoid_top10_w32_fn,
                 moe_ring_fn,
@@ -3418,6 +3426,14 @@ impl KernelLibrary {
             ("sdsa_idx_topk_merge", Some(self.sdsa_idx_topk_merge_fn)),
             ("sdsa_attend", Some(self.sdsa_attend_fn)),
             ("sdsa_attend_grouped4", Some(self.sdsa_attend_grouped4_fn)),
+            (
+                "sdsa_attend_grouped4_splitk",
+                Some(self.sdsa_attend_grouped4_splitk_fn),
+            ),
+            (
+                "sdsa_attend_splitk_reduce",
+                Some(self.sdsa_attend_splitk_reduce_fn),
+            ),
             ("sdsa_attend_flash16", self.sdsa_attend_flash16_fn),
             (
                 "moe_router_sigmoid_top10_w32",
@@ -6454,8 +6470,12 @@ impl KernelLibrary {
         }
         let mut causal = u32::from(p.causal);
         let mut pdl = u32::from(p.enable_pdl);
-        if p.scores_stride >= 32_768 && p.scratch != 0 && p.top_k <= 8192 {
-            let min_chunk = 8192u32.max(p.top_k);
+        if p.scores_stride >= 16_384 && p.scratch != 0 && p.top_k <= 8192 {
+            let min_chunk = if p.scores_stride < 32_768 {
+                4096u32.max(p.top_k)
+            } else {
+                8192u32.max(p.top_k)
+            };
             let by_keys = p.scores_stride.div_ceil(min_chunk);
             let by_budget = 512u32 / p.num_queries.max(1);
             let raw_chunks = by_keys.min(by_budget).min(128);
@@ -6626,7 +6646,28 @@ impl KernelLibrary {
         unsafe { cfg.launch(&self.rt, self.sdsa_idx_topk_fn, stream, &mut args) }
     }
 
-    pub fn sdsa_attend(&self, stream: CuStream, mut p: SdsaAttendParams) -> Result<(), CudaError> {
+    pub fn sdsa_attend_splitk_scratch_bytes(max_queries: u32, num_q_heads: u32) -> usize {
+        let max_partials = (max_queries as usize)
+            .saturating_mul(num_q_heads as usize)
+            .saturating_mul(32);
+        let ml_bytes = (max_partials * 8).next_multiple_of(256);
+        let o_bytes = (max_partials * 1024).next_multiple_of(256);
+        ml_bytes + o_bytes
+    }
+
+    pub fn sdsa_attend(&self, stream: CuStream, p: SdsaAttendParams) -> Result<(), CudaError> {
+        let max_k_sel = p.top_k_stride;
+        self.sdsa_attend_with_scratch(stream, p, 0, 0, max_k_sel)
+    }
+
+    pub fn sdsa_attend_with_scratch(
+        &self,
+        stream: CuStream,
+        mut p: SdsaAttendParams,
+        scratch: CuDevicePtr,
+        scratch_bytes: usize,
+        max_k_sel: u32,
+    ) -> Result<(), CudaError> {
         if p.num_queries == 0 || p.num_q_heads == 0 || p.head_dim == 0 {
             return Ok(());
         }
@@ -6638,6 +6679,85 @@ impl KernelLibrary {
         }
         let mut is_bf16 = u32::from(p.is_bf16_kv);
         let mut pdl = u32::from(p.enable_pdl);
+        let can_grouped4 = p.num_q_heads.is_multiple_of(4) && p.head_dim == 256 && !p.is_bf16_kv;
+        if can_grouped4 && p.num_queries < 32 && scratch != 0 {
+            let head_groups = p.num_q_heads / 4;
+            let base_ctas = head_groups.saturating_mul(p.num_queries).max(1);
+            let sm_count = (self.rt.info.sm_count.max(1) as u32).min(256);
+            let eff_k = max_k_sel.min(p.top_k_stride).max(1);
+            let by_sm = ((sm_count * 2) / base_ctas).max(1);
+            let by_keys = (eff_k / 64).max(1);
+            let mut splits = by_sm.min(by_keys).min(32);
+            if splits >= 2 {
+                let total_partials = (p.num_queries as usize)
+                    .saturating_mul(p.num_q_heads as usize)
+                    .saturating_mul(splits as usize);
+                let ml_bytes = (total_partials * 8).next_multiple_of(256);
+                let o_bytes = (total_partials * 1024).next_multiple_of(256);
+                if scratch_bytes >= ml_bytes + o_bytes {
+                    let mut partial_ml = scratch;
+                    let mut partial_o = scratch + ml_bytes as u64;
+                    let mut sk_args: [*mut c_void; 19] = [
+                        &mut p.q as *mut CuDevicePtr as *mut c_void,
+                        &mut p.kv_pages as *mut CuDevicePtr as *mut c_void,
+                        &mut p.block_tables as *mut CuDevicePtr as *mut c_void,
+                        &mut p.sel_indices as *mut CuDevicePtr as *mut c_void,
+                        &mut p.sel_counts as *mut CuDevicePtr as *mut c_void,
+                        &mut p.seq_ids as *mut CuDevicePtr as *mut c_void,
+                        &mut partial_ml as *mut CuDevicePtr as *mut c_void,
+                        &mut partial_o as *mut CuDevicePtr as *mut c_void,
+                        &mut p.num_queries as *mut u32 as *mut c_void,
+                        &mut p.q_stride as *mut u32 as *mut c_void,
+                        &mut p.top_k_stride as *mut u32 as *mut c_void,
+                        &mut p.num_q_heads as *mut u32 as *mut c_void,
+                        &mut p.page_bytes as *mut u32 as *mut c_void,
+                        &mut p.tokens_per_page as *mut u32 as *mut c_void,
+                        &mut p.kv_offset_in_page as *mut u32 as *mut c_void,
+                        &mut p.block_table_stride as *mut u32 as *mut c_void,
+                        &mut splits as *mut u32 as *mut c_void,
+                        &mut p.scale as *mut f32 as *mut c_void,
+                        &mut pdl as *mut u32 as *mut c_void,
+                    ];
+                    let sk_cfg = PdlLaunchConfig::new(
+                        [head_groups, p.num_queries, splits],
+                        [128, 1, 1],
+                        0,
+                        p.enable_pdl,
+                    );
+                    unsafe {
+                        sk_cfg.launch(
+                            &self.rt,
+                            self.sdsa_attend_grouped4_splitk_fn,
+                            stream,
+                            &mut sk_args,
+                        )?;
+                    }
+                    let mut red_args: [*mut c_void; 7] = [
+                        &mut partial_ml as *mut CuDevicePtr as *mut c_void,
+                        &mut partial_o as *mut CuDevicePtr as *mut c_void,
+                        &mut p.out as *mut CuDevicePtr as *mut c_void,
+                        &mut p.num_queries as *mut u32 as *mut c_void,
+                        &mut p.num_q_heads as *mut u32 as *mut c_void,
+                        &mut splits as *mut u32 as *mut c_void,
+                        &mut pdl as *mut u32 as *mut c_void,
+                    ];
+                    let red_cfg = PdlLaunchConfig::new(
+                        [p.num_q_heads, p.num_queries, 1],
+                        [256, 1, 1],
+                        0,
+                        p.enable_pdl,
+                    );
+                    return unsafe {
+                        red_cfg.launch(
+                            &self.rt,
+                            self.sdsa_attend_splitk_reduce_fn,
+                            stream,
+                            &mut red_args,
+                        )
+                    };
+                }
+            }
+        }
         let mut args: [*mut c_void; 19] = [
             &mut p.q as *mut CuDevicePtr as *mut c_void,
             &mut p.kv_pages as *mut CuDevicePtr as *mut c_void,
@@ -6668,10 +6788,7 @@ impl KernelLibrary {
             let cfg = PdlLaunchConfig::new([p.num_queries, 1, 1], [256, 1, 1], 0, p.enable_pdl);
             return unsafe { cfg.launch(&self.rt, flash16_fn, stream, &mut args) };
         }
-        let use_grouped4 = p.num_queries >= 8
-            && p.num_q_heads.is_multiple_of(4)
-            && p.head_dim == 256
-            && !p.is_bf16_kv;
+        let use_grouped4 = p.num_queries >= 4 && can_grouped4;
         let grid_x = if use_grouped4 {
             p.num_q_heads / 4
         } else {

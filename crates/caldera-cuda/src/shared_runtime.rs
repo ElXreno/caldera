@@ -1,4 +1,6 @@
 use crate::cuda_src::{SM120_GENERAL_KERNELS_SRC, SM120_MMA_KERNELS_SRC};
+use crate::deepseek_v4::DeepSeekV4Kernels;
+use crate::deepseek_v4_src::DEEPSEEK_V4_KERNELS_SRC;
 use crate::dflash2_src::SM120_DFLASH2_KERNELS_SRC;
 use crate::farkv_src::SM120_FARKV_KERNELS_SRC;
 use crate::mistral5_src::{MISTRAL5_GENERAL_KERNELS_SRC, MISTRAL5_MMA_KERNELS_SRC};
@@ -61,10 +63,11 @@ pub enum KernelPackId {
     Aux = 5,
     Sm89 = 6,
     Sm89Moe = 7,
+    DeepSeekV4 = 8,
 }
 
 impl KernelPackId {
-    pub const ALL: [KernelPackId; 8] = [
+    pub const ALL: [KernelPackId; 9] = [
         KernelPackId::CoreDense,
         KernelPackId::Mistral5,
         KernelPackId::Qwen4,
@@ -73,6 +76,7 @@ impl KernelPackId {
         KernelPackId::Aux,
         KernelPackId::Sm89,
         KernelPackId::Sm89Moe,
+        KernelPackId::DeepSeekV4,
     ];
 
     pub const fn as_index(self) -> usize {
@@ -89,6 +93,7 @@ impl KernelPackId {
             KernelPackId::Aux => "aux",
             KernelPackId::Sm89 => "sm89",
             KernelPackId::Sm89Moe => "sm89_moe",
+            KernelPackId::DeepSeekV4 => "deepseek_v4",
         }
     }
 }
@@ -131,8 +136,8 @@ impl KernelPack {
 pub struct KernelPackRegistry {
     rt: Arc<CudaRuntime>,
     cache_dir: Option<PathBuf>,
-    packs: [OnceLock<Arc<KernelPack>>; 8],
-    init_locks: [Mutex<()>; 8],
+    packs: [OnceLock<Arc<KernelPack>>; 9],
+    init_locks: [Mutex<()>; 9],
     custom_modules: Mutex<HashMap<(KernelPackId, String), Arc<OwnedCuModule>>>,
 }
 
@@ -150,8 +155,10 @@ impl KernelPackRegistry {
                 OnceLock::new(),
                 OnceLock::new(),
                 OnceLock::new(),
+                OnceLock::new(),
             ],
             init_locks: [
+                Mutex::new(()),
                 Mutex::new(()),
                 Mutex::new(()),
                 Mutex::new(()),
@@ -381,6 +388,20 @@ impl KernelPackRegistry {
                     "caldera_sm89_moe_builtin",
                     SM89_MOE_KERNELS_SRC,
                     &[sm89_opt],
+                    cache,
+                )?);
+            }
+            KernelPackId::DeepSeekV4 => {
+                let ds4_opt = if is_sm120 {
+                    arch_acc_opt.as_str()
+                } else {
+                    arch_family_opt.as_str()
+                };
+                modules.push(OwnedCuModule::compile_and_load(
+                    &self.rt,
+                    "caldera_deepseek_v4_builtin",
+                    DEEPSEEK_V4_KERNELS_SRC,
+                    &[ds4_opt],
                     cache,
                 )?);
             }
@@ -751,6 +772,11 @@ impl SharedDeviceRuntime {
         guard
             .as_ref()
             .is_some_and(|s| s.sm89_moe_kernels.get().is_some())
+    }
+
+    pub fn deepseek_v4_kernels(&self) -> Result<Arc<DeepSeekV4Kernels>, CudaError> {
+        let pack = self.kernel_pack(KernelPackId::DeepSeekV4)?;
+        DeepSeekV4Kernels::from_pack(&pack)
     }
 
     pub fn release_if_idle(&self) -> Result<bool, CudaError> {

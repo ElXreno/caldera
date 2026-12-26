@@ -322,6 +322,14 @@ pub fn stq_pair1_tile_bytes(n: usize) -> Result<usize, FormatError> {
         .ok_or_else(|| FormatError::Invalid("stq_pair1 tile byte overflow".into()))
 }
 
+pub const fn exl3_tile_bytes_k2(k2: usize) -> Option<usize> {
+    if k2 >= 2 && k2 <= 16 {
+        k2.checked_mul(16)
+    } else {
+        None
+    }
+}
+
 pub fn exl3_tile_bytes(bits_per_weight: usize) -> Result<usize, FormatError> {
     if !(1..=8).contains(&bits_per_weight) {
         return Err(FormatError::Invalid(format!(
@@ -407,6 +415,12 @@ mod tests {
         assert_eq!(exl3_tile_bytes(4).unwrap(), 128);
         assert_eq!(exl3_tile_bytes(2).unwrap(), 64);
         assert!(exl3_tile_bytes(9).is_err());
+        assert_eq!(exl3_tile_bytes_k2(1), None);
+        assert_eq!(exl3_tile_bytes_k2(2), Some(32));
+        assert_eq!(exl3_tile_bytes_k2(5), Some(80));
+        assert_eq!(exl3_tile_bytes_k2(8), Some(128));
+        assert_eq!(exl3_tile_bytes_k2(16), Some(256));
+        assert_eq!(exl3_tile_bytes_k2(17), None);
     }
 
     #[test]

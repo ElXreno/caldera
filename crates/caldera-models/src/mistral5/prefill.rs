@@ -1195,11 +1195,8 @@ impl Mistral5Model {
             shrunk_n,
             &self.expert_slot_weights,
         )?;
-        self.refresh_all_on_card();
+        let _ = self.refill_empty_expert_slots(usize::MAX)?;
         self.invalidate_captured_graphs();
-        self.refresh_expert_slot_profile();
-        self.upload_vram_table_async(self.rt.compute_stream)?;
-        self.mtp_tab_dirty = true;
         self.rt.blocking_sync_compute()?;
         Ok(())
     }
@@ -1350,15 +1347,7 @@ impl Mistral5Model {
         let mapped_free = self.mapped_free_expert_sbs();
         let shrink_n = need_sbs.saturating_sub(mapped_free);
         let shrunk_n = if shrink_n > 0 {
-            let freed = self
-                .expert_cache
-                .shrink_top_superblocks(&mut self.arena, shrink_n);
-            if freed > 0 {
-                self.all_on_card =
-                    (0..self._n_expert_layers).all(|l| self.expert_cache.is_layer_all_resident(l));
-                self.refresh_expert_slot_profile();
-            }
-            freed
+            self.migrate_and_shrink_expert_sbs(shrink_n)?
         } else {
             0
         };
@@ -1787,17 +1776,7 @@ impl Mistral5Model {
         let mapped_free = self.mapped_free_expert_sbs();
         let shrink_n = need_sbs.saturating_sub(mapped_free);
         let shrunk_n = if shrink_n > 0 {
-            let freed = self
-                .expert_cache
-                .shrink_top_superblocks(&mut self.arena, shrink_n);
-            if freed > 0 {
-                self.all_on_card =
-                    (0..self._n_expert_layers).all(|l| self.expert_cache.is_layer_all_resident(l));
-                self.refresh_expert_slot_profile();
-                self.upload_vram_table_async(self.rt.compute_stream)?;
-                self.mtp_tab_dirty = true;
-            }
-            freed
+            self.migrate_and_shrink_expert_sbs(shrink_n)?
         } else {
             0
         };
@@ -2309,19 +2288,7 @@ impl Mistral5Model {
 
         let shrink_n = loan_sbs.saturating_sub(mapped_free_sbs);
         let shrunk_experts = if shrink_n > 0 {
-            self.quiesce_for_vram_reclaim()?;
-            let freed = self
-                .expert_cache
-                .shrink_top_superblocks(&mut self.arena, shrink_n);
-            if freed > 0 {
-                self.refresh_all_on_card();
-                self.refresh_expert_slot_profile();
-                self.upload_vram_table_async(self.rt.compute_stream)?;
-                self.mtp_tab_dirty = true;
-                true
-            } else {
-                false
-            }
+            self.migrate_and_shrink_expert_sbs(shrink_n)? > 0
         } else {
             false
         };
@@ -2329,10 +2296,7 @@ impl Mistral5Model {
         if mapped_free_after < loan_sbs {
             if shrunk_experts {
                 let _ = self.maybe_lend_free_sbs_to_experts()?;
-                self.refresh_all_on_card();
-                self.refresh_expert_slot_profile();
-                self.upload_vram_table_async(self.rt.compute_stream)?;
-                self.mtp_tab_dirty = true;
+                let _ = self.refill_empty_expert_slots(usize::MAX)?;
                 self.rt.blocking_sync_compute()?;
             }
             return Ok(None);
@@ -2407,10 +2371,13 @@ impl Mistral5Model {
         self.arena.expert_hi = loan.loan_start_hi;
         if loan.shrunk_experts {
             let _ = self.maybe_lend_free_sbs_to_experts()?;
-            self.refresh_all_on_card();
-            self.refresh_expert_slot_profile();
-            self.upload_vram_table_async(self.rt.compute_stream)?;
-            self.mtp_tab_dirty = true;
+            let refilled = self.refill_empty_expert_slots(usize::MAX)?;
+            if refilled == 0 {
+                self.refresh_all_on_card();
+                self.refresh_expert_slot_profile();
+                self.upload_vram_table_async(self.rt.compute_stream)?;
+                self.mtp_tab_dirty = true;
+            }
             self.rt.blocking_sync_compute()?;
         }
         Ok(())

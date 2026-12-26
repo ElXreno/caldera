@@ -2138,3 +2138,148 @@ fn bench_m04_sm120_roofline() {
         );
     }
 }
+
+#[test]
+#[ignore]
+fn bench_sdsa_192k_decode_splitk() {
+    let rt = CudaRuntime::new(0).expect("live GPU required");
+    let lib = KernelLibrary::load(&rt, None).unwrap();
+    for (name, regs, local, smem) in lib.kernel_resource_stats() {
+        if name.starts_with("sdsa_") {
+            eprintln!("RESOURCE {name:32} regs={regs:3} local={local}B smem={smem}B");
+            assert_eq!(local, 0, "{name} spilled {local}B");
+        }
+    }
+
+    let page_bytes = 262_144usize;
+    let tokens_per_page = 384usize;
+    let kv_len = 175_000usize;
+    let bucket_kv = 196_608usize;
+    let n_pages = bucket_kv.div_ceil(tokens_per_page);
+    let head_dim = 256usize;
+    let num_q_heads = 16usize;
+    let idx_heads = 4usize;
+    let idx_dim = 128usize;
+    let top_k = 2048usize;
+
+    let d_pages = DevBuf::alloc_u8_fill(&rt, n_pages * page_bytes, 0x3c);
+    let bt: Vec<u32> = (0..n_pages as u32)
+        .map(|i| (i * 197 + 31) % (n_pages as u32))
+        .collect();
+    let d_bt = DevBuf::from_slice(&rt, &bt);
+    let scratch_bytes = KernelLibrary::sdsa_attend_splitk_scratch_bytes(16, num_q_heads as u32)
+        .max(KernelLibrary::sdsa_idx_topk_scratch_bytes(top_k as u32));
+    let d_scratch = DevBuf::alloc(&rt, scratch_bytes);
+    let enable_pdl = rt.info.is_sm120();
+
+    for &nq in &[1usize, 2, 3, 4] {
+        let d_q = DevBuf::alloc_f32_pattern(&rt, nq * num_q_heads * head_dim, 58);
+        let d_ao = DevBuf::alloc(&rt, nq * num_q_heads * head_dim * 4);
+        let mut sel = vec![0u32; nq * top_k];
+        for q in 0..nq {
+            for j in 0..top_k {
+                sel[q * top_k + j] = ((j * 85 + q * 13) % kv_len) as u32;
+            }
+        }
+        let cnt = vec![top_k as u32; nq];
+        let d_sel = DevBuf::from_slice(&rt, &sel);
+        let d_cnt = DevBuf::from_slice(&rt, &cnt);
+
+        let p_base = SdsaAttendParams {
+            q: d_q.ptr,
+            kv_pages: d_pages.ptr,
+            block_tables: d_bt.ptr,
+            sel_indices: d_sel.ptr,
+            sel_counts: d_cnt.ptr,
+            seq_ids: 0,
+            out: d_ao.ptr,
+            num_queries: nq as u32,
+            q_stride: (num_q_heads * head_dim) as u32,
+            top_k_stride: top_k as u32,
+            num_q_heads: num_q_heads as u32,
+            head_dim: head_dim as u32,
+            page_bytes: page_bytes as u32,
+            tokens_per_page: tokens_per_page as u32,
+            kv_offset_in_page: 0,
+            block_table_stride: n_pages as u32,
+            scale: 1.0 / 16.0,
+            is_bf16_kv: false,
+            enable_pdl,
+        };
+        let us_old = bench_kernel(&rt, 10, 100, || {
+            lib.sdsa_attend(rt.compute_stream, p_base).unwrap();
+        });
+        let us_new = bench_kernel(&rt, 10, 100, || {
+            lib.sdsa_attend_with_scratch(
+                rt.compute_stream,
+                p_base,
+                d_scratch.ptr,
+                scratch_bytes,
+                top_k as u32,
+            )
+            .unwrap();
+        });
+        eprintln!(
+            "SDSA_ATTEND_192K M={nq}: no_scratch={us_old:.2} us  splitk_grouped4={us_new:.2} us  speedup={:.2}x",
+            us_old / us_new
+        );
+    }
+
+    for &nq in &[1usize, 3] {
+        let d_qf = DevBuf::alloc_f32_pattern(&rt, nq * idx_heads * idx_dim, 55);
+        let d_qw = DevBuf::alloc_f32_pattern(&rt, nq * idx_heads, 56);
+        let d_kvl = DevBuf::from_slice(&rt, &[kv_len as u32]);
+        let qpos: Vec<u32> = (0..nq).map(|i| (kv_len - nq + i) as u32).collect();
+        let d_qpos = DevBuf::from_slice(&rt, &qpos);
+        let d_scores = DevBuf::alloc(&rt, nq * bucket_kv * 4);
+        let d_sel_idx = DevBuf::alloc(&rt, nq * top_k * 4);
+        let d_sel_cnt = DevBuf::alloc(&rt, nq * 4);
+        let us_pipe = bench_kernel(&rt, 10, 80, || {
+            lib.sdsa_idx_scores(
+                rt.compute_stream,
+                SdsaIdxScoresParams {
+                    qf: d_qf.ptr,
+                    qw: d_qw.ptr,
+                    kv_pages: d_pages.ptr,
+                    block_tables: d_bt.ptr,
+                    kv_lens: d_kvl.ptr,
+                    q_positions: d_qpos.ptr,
+                    seq_ids: 0,
+                    scores_out: d_scores.ptr,
+                    num_queries: nq as u32,
+                    max_kv_len: bucket_kv as u32,
+                    scores_stride: bucket_kv as u32,
+                    idx_heads: idx_heads as u32,
+                    idx_dim: idx_dim as u32,
+                    page_bytes: page_bytes as u32,
+                    tokens_per_page: tokens_per_page as u32,
+                    idx_offset_in_page: 202_752,
+                    block_table_stride: n_pages as u32,
+                    causal: true,
+                    enable_pdl,
+                },
+            )
+            .unwrap();
+            lib.sdsa_idx_topk(
+                rt.compute_stream,
+                SdsaIdxTopkParams {
+                    scores: d_scores.ptr,
+                    kv_lens: d_kvl.ptr,
+                    q_positions: d_qpos.ptr,
+                    seq_ids: 0,
+                    out_indices: d_sel_idx.ptr,
+                    out_counts: d_sel_cnt.ptr,
+                    num_queries: nq as u32,
+                    scores_stride: bucket_kv as u32,
+                    top_k: top_k as u32,
+                    causal: true,
+                    enable_pdl,
+                    scratch: d_scratch.ptr,
+                    scratch_bytes,
+                },
+            )
+            .unwrap();
+        });
+        eprintln!("SDSA_SCORES_TOPK_175K_BUCKET192K M={nq}: {us_pipe:.2} us");
+    }
+}

@@ -16,7 +16,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub const ABL4_SLOT_BYTES: usize = 2 << 20;
-pub const LORA_TARGET_SLOTS_PER_LAYER: usize = 18;
+pub const LORA_TARGET_SLOTS_PER_LAYER: usize = 23;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AblAdapterFormat {
@@ -147,6 +147,11 @@ pub fn lora_target_slot_offset(target: DenseLoraTarget) -> usize {
         DenseLoraTarget::MoeLatDown => 15,
         DenseLoraTarget::MoeLatUp => 16,
         DenseLoraTarget::MtpEhProj => 17,
+        DenseLoraTarget::AttnQA => 18,
+        DenseLoraTarget::AttnQB => 19,
+        DenseLoraTarget::AttnKv => 20,
+        DenseLoraTarget::AttnOutB => 21,
+        DenseLoraTarget::ShexpGate => 22,
     }
 }
 
@@ -170,6 +175,11 @@ pub fn lora_target_name(target: DenseLoraTarget) -> &'static str {
         DenseLoraTarget::MoeLatDown => "moe_lat_down",
         DenseLoraTarget::MoeLatUp => "moe_lat_up",
         DenseLoraTarget::MtpEhProj => "mtp_eh_proj",
+        DenseLoraTarget::AttnQA => "attn_q_a",
+        DenseLoraTarget::AttnQB => "attn_q_b",
+        DenseLoraTarget::AttnKv => "attn_kv",
+        DenseLoraTarget::AttnOutB => "attn_out_b",
+        DenseLoraTarget::ShexpGate => "shexp_gate",
     }
 }
 

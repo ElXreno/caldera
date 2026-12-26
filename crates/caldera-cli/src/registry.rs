@@ -1336,6 +1336,12 @@ impl ModelRegistryService {
                 let _ = broker.release_all_free_slabs();
             }
         }
+        if (driver_short() > 0 || broker_tight(&broker.snapshot()))
+            && let Some(ref aux) = self.aux
+            && aux.evict_vram_cache() > 0
+        {
+            let _ = broker.release_all_free_slabs();
+        }
     }
 
     fn ensure_resident(
@@ -1434,11 +1440,15 @@ impl ModelRegistryService {
         let t0 = Instant::now();
         let mut promote_res = svc.engine().promote_from_warm_ram();
         let mut oom_retries = 0usize;
+        let max_oom_retries = self.slots.len().saturating_add(1);
         while let Err(ref err) = promote_res
             && is_oom_engine_error(err)
-            && oom_retries < self.slots.len()
+            && oom_retries < max_oom_retries
         {
-            if !self.evict_one_lru_idle_peer_locked(&slot.entry.id, 0) {
+            let freed_peer = self.evict_one_lru_idle_peer_locked(&slot.entry.id, 0);
+            let freed_aux =
+                !freed_peer && self.aux.as_ref().is_some_and(|a| a.evict_vram_cache() > 0);
+            if !freed_peer && !freed_aux {
                 break;
             }
             if let Ok(broker) = daemon.vram_broker() {
@@ -1548,12 +1558,16 @@ impl ModelRegistryService {
         let mut engine_res =
             CalderaEngine::load_with_daemon(entry.policy.clone(), Arc::clone(&daemon));
         let mut oom_retries = 0usize;
+        let max_oom_retries = self.slots.len().saturating_add(1);
         while !daemon.is_cpu_only()
             && let Err(ref err) = engine_res
             && is_oom_engine_error(err)
-            && oom_retries < self.slots.len()
+            && oom_retries < max_oom_retries
         {
-            if !self.evict_one_lru_idle_peer_locked(&entry.id, est_host_ram_bytes) {
+            let freed_peer = self.evict_one_lru_idle_peer_locked(&entry.id, est_host_ram_bytes);
+            let freed_aux =
+                !freed_peer && self.aux.as_ref().is_some_and(|a| a.evict_vram_cache() > 0);
+            if !freed_peer && !freed_aux {
                 break;
             }
             if let Ok(broker) = daemon.vram_broker() {
