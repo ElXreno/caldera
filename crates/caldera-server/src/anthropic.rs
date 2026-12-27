@@ -636,6 +636,9 @@ async fn collect_anthropic_response(
             GenerationEvent::PrefillProgress { done, total, tok_s } => {
                 monitor.record_prefill_progress(&req_id, done, total, tok_s);
             }
+            GenerationEvent::DecodeTick { tool_preview } => {
+                monitor.record_decode_tick(&req_id, &tool_preview);
+            }
             GenerationEvent::ThinkingDelta(t) => {
                 monitor.record_text_delta(&req_id, "reasoning", &t);
                 if thinking_enabled {
@@ -970,6 +973,9 @@ async fn drive_anthropic_sse(
             }
             GenerationEvent::PrefillProgress { done, total, tok_s } => {
                 monitor.record_prefill_progress(&req_id, done, total, tok_s);
+            }
+            GenerationEvent::DecodeTick { tool_preview } => {
+                monitor.record_decode_tick(&req_id, &tool_preview);
             }
             GenerationEvent::ThinkingDelta(t) => {
                 monitor.record_text_delta(&req_id, "reasoning", &t);
@@ -1429,13 +1435,16 @@ async fn drive_anthropic_sse(
             GenerationEvent::ToolCallArgsDelta {
                 id: tc_id, delta, ..
             } => {
-                if delta.is_empty() || !streamed_tool_ids.contains(&tc_id) {
+                if delta.is_empty() {
+                    continue;
+                }
+                monitor.record_tool_delta(&req_id, &delta);
+                if !streamed_tool_ids.contains(&tc_id) {
                     continue;
                 }
                 let Some((idx, OpenBlockKind::ToolUse)) = open_block else {
                     continue;
                 };
-                monitor.record_tool_delta(&req_id, &delta);
                 streamed_chunks = streamed_chunks.saturating_add(1);
                 if send_block_delta(
                     &tx,

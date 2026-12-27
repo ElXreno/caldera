@@ -2842,12 +2842,14 @@ impl InferenceService for EngineService {
                             prompt_tokens: prompt_len,
                             completion_tokens,
                         };
+                        let mut emitted_monitor_tick = false;
                         for ev in step_out.events {
                             match ev {
                                 ParseEvent::TextDelta(t) => {
                                     let (safe, matched) = stop_filter.push(&t);
                                     if !safe.is_empty() {
                                         emitted_any_client_event = true;
+                                        emitted_monitor_tick = true;
                                         if tx
                                             .blocking_send(GenerationEvent::TextDelta(safe))
                                             .is_err()
@@ -2865,6 +2867,9 @@ impl InferenceService for EngineService {
                                     if req.enable_thinking && !disable_mistral_think {
                                         emitted_any_client_event = true;
                                     }
+                                    if !t.is_empty() {
+                                        emitted_monitor_tick = true;
+                                    }
                                     if tx.blocking_send(GenerationEvent::ThinkingDelta(t)).is_err()
                                     {
                                         cancel_flag.store(true, Ordering::Release);
@@ -2876,6 +2881,7 @@ impl InferenceService for EngineService {
                                         let tail = stop_filter.flush_remaining();
                                         if !tail.is_empty() {
                                             emitted_any_client_event = true;
+                                            emitted_monitor_tick = true;
                                             if tx
                                                 .blocking_send(GenerationEvent::TextDelta(tail))
                                                 .is_err()
@@ -2886,8 +2892,18 @@ impl InferenceService for EngineService {
                                         }
                                     }
                                     match &other {
-                                        ParseEvent::ToolCallStart { .. }
-                                        | ParseEvent::ToolCallComplete(_) => saw_tool_calls = true,
+                                        ParseEvent::ToolCallStart { name, .. } => {
+                                            saw_tool_calls = true;
+                                            if !name.is_empty() {
+                                                emitted_monitor_tick = true;
+                                            }
+                                        }
+                                        ParseEvent::ToolCallArgsDelta { delta, .. } => {
+                                            if !delta.is_empty() {
+                                                emitted_monitor_tick = true;
+                                            }
+                                        }
+                                        ParseEvent::ToolCallComplete(_) => saw_tool_calls = true,
                                         ParseEvent::ToolCallAborted { .. } => {
                                             aborted = true;
                                             return Ok(TokenStepDecision::Stop);
@@ -2906,6 +2922,14 @@ impl InferenceService for EngineService {
                                     }
                                 }
                             }
+                        }
+                        if !aborted && !hit_tool_prefix_stop && !emitted_monitor_tick {
+                            let tool_preview = if parser.in_tool_call() {
+                                piece
+                            } else {
+                                String::new()
+                            };
+                            let _ = tx.try_send(GenerationEvent::DecodeTick { tool_preview });
                         }
                         if aborted {
                             return Ok(TokenStepDecision::Stop);

@@ -300,6 +300,7 @@ struct ActiveRuntime {
     recent_ticks: VecDeque<Instant>,
     output_chunks: u32,
     prefill_tok_s: f64,
+    tool_args: String,
     cancel: Arc<AtomicBool>,
 }
 
@@ -509,6 +510,7 @@ impl ApiMonitor {
                     recent_ticks: VecDeque::with_capacity(64),
                     output_chunks: 0,
                     prefill_tok_s: 0.0,
+                    tool_args: String::new(),
                     cancel,
                 },
             );
@@ -675,6 +677,10 @@ impl ApiMonitor {
         if delta.is_empty() {
             return;
         }
+        self.record_decode_tick(id, delta);
+    }
+
+    pub fn record_decode_tick(&self, id: &str, tool_preview: &str) {
         let now = Instant::now();
         let (win_tok_s, avg_tok_s, agg_tok_s, out_tok) = {
             let mut inner = self.inner.lock().unwrap();
@@ -694,6 +700,9 @@ impl ApiMonitor {
                     } else {
                         break;
                     }
+                }
+                if !tool_preview.is_empty() {
+                    cap_field_bytes(&mut rt.tool_args, tool_preview, MAX_MONITOR_FIELD_BYTES);
                 }
                 let win = rt.recent_ticks.len() as f64;
                 let elapsed = rt
@@ -726,12 +735,17 @@ impl ApiMonitor {
         };
 
         if self.enabled {
+            let kind = if tool_preview.is_empty() {
+                "tick"
+            } else {
+                "tool_args"
+            };
             self.emit(
                 "request_delta",
                 json!({
                     "id": id,
-                    "kind": "tool_args",
-                    "text": delta,
+                    "kind": kind,
+                    "text": tool_preview,
                     "win_tok_s": win_tok_s,
                     "avg_tok_s": avg_tok_s,
                     "aggregate_tok_s": agg_tok_s,
@@ -1075,6 +1089,11 @@ impl ApiMonitor {
                 model: r.model.clone(),
                 output: r.output.clone(),
                 reasoning: r.reasoning.clone(),
+                tool_args: inner
+                    .active_rt
+                    .get(&r.id)
+                    .map(|rt| rt.tool_args.clone())
+                    .unwrap_or_default(),
                 win_tok_s: r.timings.win_tok_s,
                 output_tokens: r.timings.completion_tokens,
                 prefill_done: r.timings.prefill_done,
@@ -1149,6 +1168,7 @@ pub struct ActiveRequestSnippet {
     pub model: String,
     pub output: String,
     pub reasoning: String,
+    pub tool_args: String,
     pub win_tok_s: f64,
     pub output_tokens: u32,
     pub prefill_done: u32,
@@ -1709,5 +1729,45 @@ mod tests {
             }
         }
         assert!((last_agg - 5.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn buffered_tool_decode_tick_updates_tok_s_and_preview() {
+        let mon = ApiMonitor::new(true);
+        let mut rx = mon.subscribe();
+        let tel = TelemetryMetadata::default();
+
+        mon.start_request(
+            "r-tool".to_string(),
+            "POST",
+            "/v1/messages",
+            "mistral-5-nano".to_string(),
+            true,
+            Value::Null,
+            Vec::new(),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        mon.record_decode_tick("r-tool", "");
+        mon.record_decode_tick("r-tool", "read_file");
+        mon.record_decode_tick("r-tool", "{\"path\":\"a.rs\"}");
+
+        let (agg_dec, _, _, _, _, _, _) = mon.record_telemetry_tick(&tel);
+        assert!((agg_dec - 3.0).abs() < 1e-6);
+
+        let rec = mon.get_request("r-tool").unwrap();
+        assert_eq!(rec.timings.completion_tokens, 3);
+        assert!((rec.timings.win_tok_s - 3.0).abs() < 1e-6);
+
+        let mut kinds = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if ev.event == "request_delta"
+                && let Ok(v) = serde_json::from_str::<Value>(&ev.data)
+                && let Some(k) = v.get("kind").and_then(Value::as_str)
+            {
+                kinds.push(k.to_string());
+            }
+        }
+        assert_eq!(kinds, vec!["tick", "tool_args", "tool_args"]);
     }
 }

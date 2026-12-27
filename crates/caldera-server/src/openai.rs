@@ -648,6 +648,9 @@ async fn collect_openai_response(
             GenerationEvent::PrefillProgress { done, total, tok_s } => {
                 monitor.record_prefill_progress(&req_id, done, total, tok_s);
             }
+            GenerationEvent::DecodeTick { tool_preview } => {
+                monitor.record_decode_tick(&req_id, &tool_preview);
+            }
             GenerationEvent::ThinkingDelta(t) => {
                 monitor.record_text_delta(&req_id, "reasoning", &t);
                 reasoning.push_str(&t);
@@ -955,6 +958,9 @@ async fn drive_openai_sse(
             GenerationEvent::PrefillProgress { done, total, tok_s } => {
                 monitor.record_prefill_progress(&req_id, done, total, tok_s);
             }
+            GenerationEvent::DecodeTick { tool_preview } => {
+                monitor.record_decode_tick(&req_id, &tool_preview);
+            }
             GenerationEvent::ThinkingDelta(t) => {
                 if t.is_empty() {
                     continue;
@@ -1230,10 +1236,10 @@ async fn drive_openai_sse(
                 if delta.is_empty() {
                     continue;
                 }
+                monitor.record_tool_delta(&req_id, &delta);
                 let Some(&idx) = streamed_tool_indices.get(&tc_id) else {
                     continue;
                 };
-                monitor.record_tool_delta(&req_id, &delta);
                 streamed_chunks = streamed_chunks.saturating_add(1);
                 let args_chunk = OpenAiChatChunk {
                     id: id.clone(),

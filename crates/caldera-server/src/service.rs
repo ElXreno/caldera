@@ -282,6 +282,9 @@ pub enum GenerationEvent {
         total: u32,
         tok_s: f64,
     },
+    DecodeTick {
+        tool_preview: String,
+    },
     ThinkingDelta(String),
     TextDelta(String),
     ToolCallStart {
