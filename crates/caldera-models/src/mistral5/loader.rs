@@ -34,8 +34,9 @@ use caldera_cuda::{
     CuDevicePtr, CuStream, CudaError, CudaRuntimeRef, DEFAULT_FINE_HOST_CHUNK_BYTES, GpuBuffer,
     HostExpertDiskFallback, HostVmmExpertStore, KernelLibrary, MISTRAL5_HOST_CHUNK_BYTES,
     MXFP4_QUANT3_BLOCK_BYTES, MappedBellBuffer, MxHeadProxyPackParams, NvrtcGemmBackend,
-    OwnedCuEvent, OwnedCuStream, PinnedHostMmap, SideStreamForkJoin, TwoSidedSuperblockArena,
-    VramBroker, WarmGpuSlice, WarmRamBundle, mx_head_proxy_bytes,
+    OwnedCuEvent, OwnedCuStream, PinnedHostMmap, SDSA_KEY_PANEL_BYTES, SDSA_KEY_PANEL_KEYS,
+    SDSA_QUERY_PANEL_ROW_BYTES, SDSA_TOPK_RUNNING_SAMPLED_MAX_TOP_K, SideStreamForkJoin,
+    TwoSidedSuperblockArena, VramBroker, WarmGpuSlice, WarmRamBundle, mx_head_proxy_bytes,
 };
 use caldera_formats::{Abl4File, BasaltFile, DenseLoraFile, ExpertLayoutTable, WeightFormat};
 use caldera_hal::{DType, EvictionTier, HardwareCaps, RamBudgetController, read_mem_snapshot};
@@ -1082,17 +1083,62 @@ impl Mistral5Model {
                 &mut u_cur,
                 base_scratch_chunk * (attn_q_dim + 2 * attn_kv_dim) * 4,
             );
-            let off_sdsa_ln_q = u_res(&mut u_cur, base_scratch_chunk * e * 4);
-            let off_sdsa_idx_q = u_res(&mut u_cur, base_scratch_chunk * idx_h * idx_d * 4);
-            let off_sdsa_idx_kw = u_res(&mut u_cur, base_scratch_chunk * idx_kw_rows * 4);
             let off_sdsa_qf = u_res(&mut u_cur, base_scratch_chunk * idx_h * idx_d * 4);
             let off_sdsa_qw = u_res(&mut u_cur, base_scratch_chunk * idx_h * 4);
-            let off_sdsa_attn_cat = u_res(&mut u_cur, base_scratch_chunk * attn_q_dim * 4);
             let off_sdsa_sel_indices =
                 u_res(&mut u_cur, base_scratch_chunk * m5_config.idx_top_k * 4);
             let off_sdsa_sel_counts = u_res(&mut u_cur, base_scratch_chunk * 4);
             let off_sdsa_topk_scratch = u_res(&mut u_cur, sdsa_topk_scratch_bytes);
-            union_end = union_end.max(u_cur);
+            let sdsa_phase_base = align_up(u_cur, TENSOR_ALIGN);
+
+            u_cur = sdsa_phase_base;
+            let off_sdsa_ln_q = u_res(&mut u_cur, base_scratch_chunk * e * 4);
+            let off_sdsa_idx_q = u_res(&mut u_cur, base_scratch_chunk * idx_h * idx_d * 4);
+            let off_sdsa_idx_kw = u_res(&mut u_cur, base_scratch_chunk * idx_kw_rows * 4);
+            let mut sdsa_phase_end = u_cur;
+
+            let can_base_kslice = rt.info.is_sm120()
+                && idx_h == 4
+                && idx_d == 128
+                && m5_config.idx_top_k <= SDSA_TOPK_RUNNING_SAMPLED_MAX_TOP_K
+                && base_scratch_chunk >= 16;
+            let (
+                base_k_panels_cap_keys,
+                off_sdsa_k_panels,
+                off_sdsa_q_panels,
+                off_sdsa_running_cand,
+                off_sdsa_running_min,
+                off_sdsa_running_cnt,
+            ) = if can_base_kslice {
+                u_cur = sdsa_phase_base;
+                let k_cap = m5_config
+                    .context_length
+                    .min(32_768)
+                    .next_multiple_of(SDSA_KEY_PANEL_KEYS);
+                let kp_bytes = (k_cap / SDSA_KEY_PANEL_KEYS) * SDSA_KEY_PANEL_BYTES;
+                let qp_bytes = base_scratch_chunk.next_multiple_of(32) * SDSA_QUERY_PANEL_ROW_BYTES;
+                let o_kp = u_res(&mut u_cur, kp_bytes);
+                let o_qp = u_res(&mut u_cur, qp_bytes);
+                let o_rc = u_res(&mut u_cur, base_scratch_chunk * m5_config.idx_top_k * 8);
+                let o_rm = u_res(&mut u_cur, base_scratch_chunk * 4);
+                let o_rn = u_res(&mut u_cur, base_scratch_chunk * 4);
+                sdsa_phase_end = sdsa_phase_end.max(u_cur);
+                (
+                    k_cap,
+                    Some(o_kp),
+                    Some(o_qp),
+                    Some(o_rc),
+                    Some(o_rm),
+                    Some(o_rn),
+                )
+            } else {
+                (0, None, None, None, None, None)
+            };
+
+            u_cur = sdsa_phase_base;
+            let off_sdsa_attn_cat = u_res(&mut u_cur, base_scratch_chunk * attn_q_dim * 4);
+            sdsa_phase_end = sdsa_phase_end.max(u_cur);
+            union_end = union_end.max(sdsa_phase_end);
 
             u_cur = union_base;
             let off_shexp_h = u_res(&mut u_cur, base_scratch_chunk * exp_ff * 4);
@@ -1143,6 +1189,12 @@ impl Mistral5Model {
                 sdsa_scores_cap_elems,
                 sdsa_topk_scratch: scratch_slab + off_sdsa_topk_scratch as u64,
                 sdsa_topk_scratch_bytes,
+                sdsa_k_panels: off_sdsa_k_panels.map_or(0, |o| scratch_slab + o as u64),
+                sdsa_k_panels_cap_keys: base_k_panels_cap_keys,
+                sdsa_q_panels: off_sdsa_q_panels.map_or(0, |o| scratch_slab + o as u64),
+                sdsa_running_cand: off_sdsa_running_cand.map_or(0, |o| scratch_slab + o as u64),
+                sdsa_running_min: off_sdsa_running_min.map_or(0, |o| scratch_slab + o as u64),
+                sdsa_running_cnt: off_sdsa_running_cnt.map_or(0, |o| scratch_slab + o as u64),
                 moe_router_logits: scratch_slab + off_moe_router_logits as u64,
                 moe_expert_ids: scratch_slab + off_moe_expert_ids as u64,
                 moe_expert_weights: scratch_slab + off_moe_expert_weights as u64,
@@ -4049,6 +4101,11 @@ impl Mistral5Model {
         self.scratch.sdsa_sel_counts = rebase_s(self.scratch.sdsa_sel_counts);
         self.scratch.sdsa_scores = rebase_s(self.scratch.sdsa_scores);
         self.scratch.sdsa_topk_scratch = rebase_s(self.scratch.sdsa_topk_scratch);
+        self.scratch.sdsa_k_panels = rebase_s(self.scratch.sdsa_k_panels);
+        self.scratch.sdsa_q_panels = rebase_s(self.scratch.sdsa_q_panels);
+        self.scratch.sdsa_running_cand = rebase_s(self.scratch.sdsa_running_cand);
+        self.scratch.sdsa_running_min = rebase_s(self.scratch.sdsa_running_min);
+        self.scratch.sdsa_running_cnt = rebase_s(self.scratch.sdsa_running_cnt);
         self.scratch.moe_router_logits = rebase_s(self.scratch.moe_router_logits);
         self.scratch.moe_expert_ids = rebase_s(self.scratch.moe_expert_ids);
         self.scratch.moe_expert_weights = rebase_s(self.scratch.moe_expert_weights);

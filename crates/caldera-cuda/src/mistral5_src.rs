@@ -10219,6 +10219,1447 @@ extern "C" __global__ __launch_bounds__(128, 4) void sdsa_idx_scores_decode_qmma
     pdl_launch_dependents(pdl);
 }
 
+extern "C" __global__ __launch_bounds__(256) void sdsa_idx_key_panels_slice(
+    const u8* kv_pages,
+    const u32* block_tables,
+    const u32* kv_lens,
+    u32* panels_out,
+    u32 seq_id,
+    u32 k_start,
+    u32 k_count,
+    u32 page_bytes,
+    u32 tokens_per_page,
+    u32 idx_offset_in_page,
+    u32 block_table_stride,
+    u32 pdl
+) {
+    pdl_wait(pdl);
+    u32 tile = blockIdx.x;
+    u32 tile_rel = tile * 128u;
+    if (tile_rel >= k_count) {
+        pdl_launch_dependents(pdl);
+        return;
+    }
+    u32 tid = threadIdx.x;
+    u32 warp = tid >> 5;
+    u32 lane = tid & 31u;
+    u32 kv_len = kv_lens[seq_id];
+    u32 slice_end = k_start + k_count;
+    u32 valid_end = (kv_len < slice_end) ? kv_len : slice_end;
+    u32 base = k_start + tile_rel;
+    const u32* bt = block_tables + (u64)seq_id * block_table_stride;
+    u32* dst = panels_out + (u64)tile * 4224ull;
+
+    bool tpp_pow2 = (tokens_per_page & (tokens_per_page - 1u)) == 0u;
+    u32 tpp_shift = __ffs(tokens_per_page) - 1u;
+    u32 tpp_mask = tokens_per_page - 1u;
+    bool tpp_384 = (tokens_per_page == 384u);
+
+    #pragma unroll 4
+    for (u32 j = warp; j < 128u; j += 8u) {
+        u32 row_t = base + j;
+        u32 word = 0u;
+        u32 sc_bits = 0u;
+        if (row_t < valid_end) {
+            u32 ps, tip;
+            fast_divmod_tpp(row_t, tokens_per_page, tpp_pow2, tpp_shift, tpp_mask, tpp_384, ps, tip);
+            u32 page_id = __ldg(bt + ps);
+            const u8* row = kv_pages + (u64)page_id * page_bytes + idx_offset_in_page + (u64)tip * 132ull;
+            word = (((u64)row & 3ull) == 0ull)
+                ? __ldg(((const u32*)row) + lane)
+                : ((u32)row[lane * 4u] | ((u32)row[lane * 4u + 1u] << 8u)
+                   | ((u32)row[lane * 4u + 2u] << 16u) | ((u32)row[lane * 4u + 3u] << 24u));
+            if (lane == 0u) {
+                sc_bits = (((u64)(row + 128u) & 3ull) == 0ull)
+                    ? __ldg((const u32*)(row + 128u))
+                    : ((u32)row[128u] | ((u32)row[129u] << 8u)
+                       | ((u32)row[130u] << 16u) | ((u32)row[131u] << 24u));
+            }
+        }
+        dst[((lane >> 2) * 128u + j) * 4u + (lane & 3u)] = word;
+        if (lane == 0u) dst[4096u + j] = sc_bits;
+    }
+    pdl_launch_dependents(pdl);
+}
+
+extern "C" __global__ __launch_bounds__(256) void sdsa_idx_query_panels(
+    const float* qf,
+    uint4* q_panels_out,
+    u32 num_queries,
+    u32 pdl
+) {
+    pdl_wait(pdl);
+    u32 w = blockIdx.x * 8u + (threadIdx.x >> 5);
+    u32 lane = threadIdx.x & 31u;
+    u32 g = lane >> 2;
+    u32 t = lane & 3u;
+    u32 rq = w * 4u + (g >> 1);
+    bool in_bounds = (rq < num_queries);
+    const float4* src = (const float4*)qf;
+    #pragma unroll
+    for (u32 step = 0u; step < 4u; ++step) {
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if (in_bounds) {
+            const float4* q = src + ((u64)w * 16ull + (u64)(2u * g)) * 32ull + (u64)(step * 8u + t);
+            float4 q0 = q[0];
+            float4 q1 = q[32];
+            float4 q2 = q[4];
+            float4 q3 = q[36];
+            v = make_uint4(
+                f32x4_to_fp8x4(q0.x, q0.y, q0.z, q0.w),
+                f32x4_to_fp8x4(q1.x, q1.y, q1.z, q1.w),
+                f32x4_to_fp8x4(q2.x, q2.y, q2.z, q2.w),
+                f32x4_to_fp8x4(q3.x, q3.y, q3.z, q3.w)
+            );
+        }
+        q_panels_out[((u64)w * 4ull + step) * 32ull + lane] = v;
+    }
+    pdl_launch_dependents(pdl);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void sdsa_idx_panel_scores(
+    const uint4* q_panels,
+    const float* qw,
+    const u32* kv_lens,
+    const u32* q_positions,
+    const u32* seq_ids,
+    const u32* k_panels,
+    float* scores_out,
+    u32 sub_q,
+    u32 k_start,
+    u32 k_count,
+    u32 scores_stride,
+    u32 top_k,
+    u32 causal,
+    u32 stream_stores,
+    u32 pdl
+) {
+    pdl_wait(pdl);
+    u32 r0 = blockIdx.y * 32u;
+    u32 k_rel0 = blockIdx.x * 128u;
+    if (r0 >= sub_q || k_rel0 >= k_count) {
+        pdl_launch_dependents(pdl);
+        return;
+    }
+    u32 tid = threadIdx.x;
+    u32 warp = tid >> 5;
+    u32 lane = tid & 31u;
+    u32 g = lane >> 2;
+    u32 t = lane & 3u;
+
+    __shared__ __align__(16) u32 key[4096];
+    __shared__ float scale[128];
+    __shared__ u32 s_ve[32];
+    __shared__ u32 s_max_ve;
+
+    if (warp == 0u) {
+        u32 rq = r0 + lane;
+        u32 ve = 0u;
+        if (rq < sub_q) {
+            u32 seq = seq_ids ? seq_ids[rq] : 0u;
+            u32 kv_len = kv_lens[seq];
+            u32 q_pos = q_positions ? q_positions[rq] : (kv_len > 0u ? kv_len - 1u : 0u);
+            ve = kv_len;
+            if (causal && q_pos + 1u < ve) ve = q_pos + 1u;
+        }
+        s_ve[lane] = ve;
+        u32 mve = __reduce_max_sync(0xffffffffu, ve);
+        if (lane == 0u) s_max_ve = mve;
+    }
+    __syncthreads();
+
+    u32 max_ve = s_max_ve;
+    u32 k_abs0 = k_start + k_rel0;
+    if (k_abs0 >= max_ve || max_ve <= top_k) {
+        pdl_launch_dependents(pdl);
+        return;
+    }
+
+    const u32* keys = k_panels + (u64)blockIdx.x * 4224ull;
+    #pragma unroll
+    for (u32 i = 0u; i < 4u; ++i) {
+        u32 j = i * 256u + tid;
+        ((uint4*)key)[j] = ((const uint4*)keys)[j];
+    }
+    if (tid < 128u) scale[tid] = __uint_as_float(keys[4096u + tid]);
+
+    uint4 packed[4];
+    #pragma unroll
+    for (u32 step = 0u; step < 4u; ++step) {
+        packed[step] = q_panels[(((u64)blockIdx.y * 8ull + warp) * 4ull + step) * 32ull + lane];
+    }
+    __syncthreads();
+
+    u32 h = (g & 1u) * 2u;
+    u32 r = r0 + warp * 4u + (g >> 1);
+    u32 ve_r = (r < sub_q) ? s_ve[r - r0] : 0u;
+    u32 lim_rel = (ve_r > k_start) ? ((ve_r - k_start < k_count) ? (ve_r - k_start) : k_count) : 0u;
+    if (lim_rel > scores_stride) lim_rel = scores_stride;
+    float w0 = (r < sub_q) ? qw[(u64)r * 4ull + h] : 0.0f;
+    float w1 = (r < sub_q) ? qw[(u64)r * 4ull + h + 1u] : 0.0f;
+    u32 sf_one = 0x7fu;
+
+    #pragma unroll 1
+    for (u32 half = 0u; half < 2u; ++half) {
+        float acc[8][4];
+        #pragma unroll
+        for (u32 j = 0u; j < 8u; ++j) {
+            acc[j][0] = 0.0f;
+            acc[j][1] = 0.0f;
+            acc[j][2] = 0.0f;
+            acc[j][3] = 0.0f;
+        }
+        #pragma unroll
+        for (u32 step = 0u; step < 4u; ++step) {
+            u32 a0 = packed[step].x;
+            u32 a1 = packed[step].y;
+            u32 a2 = packed[step].z;
+            u32 a3 = packed[step].w;
+            #pragma unroll
+            for (u32 j = 0u; j < 8u; ++j) {
+                u32 jg = half * 8u + j;
+                u32 idx = step * 1024u + jg * 32u + lane;
+                u32 b0 = key[idx];
+                u32 b1 = key[idx + 512u];
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0,0}, %11, {0,0};\n"
+                    : "+f"(acc[j][0]), "+f"(acc[j][1]), "+f"(acc[j][2]), "+f"(acc[j][3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sf_one), "r"(sf_one)
+                );
+            }
+        }
+        #pragma unroll
+        for (u32 j = 0u; j < 8u; j += 2u) {
+            u32 jg = half * 8u + j;
+            u32 kk = jg * 8u + (g & 1u) * 8u + 2u * t;
+            float v0;
+            float v1;
+            {
+                float first = __fadd_rn(__fmul_rn(w0, fmaxf(acc[j][0], 0.0f)),
+                                        __fmul_rn(w1, fmaxf(acc[j][2], 0.0f)));
+                float next = __fadd_rn(__fmul_rn(w0, fmaxf(acc[j + 1u][0], 0.0f)),
+                                       __fmul_rn(w1, fmaxf(acc[j + 1u][2], 0.0f)));
+                float other = __shfl_xor_sync(0xffffffffu, h ? first : next, 4);
+                v0 = __fmul_rn(__fadd_rn(h ? next : first, other), scale[kk]);
+            }
+            {
+                float first = __fadd_rn(__fmul_rn(w0, fmaxf(acc[j][1], 0.0f)),
+                                        __fmul_rn(w1, fmaxf(acc[j][3], 0.0f)));
+                float next = __fadd_rn(__fmul_rn(w0, fmaxf(acc[j + 1u][1], 0.0f)),
+                                       __fmul_rn(w1, fmaxf(acc[j + 1u][3], 0.0f)));
+                float other = __shfl_xor_sync(0xffffffffu, h ? first : next, 4);
+                v1 = __fmul_rn(__fadd_rn(h ? next : first, other), scale[kk + 1u]);
+            }
+            if (r < sub_q && ve_r > top_k && k_rel0 + kk < lim_rel) {
+                float* dest = scores_out + (u64)r * scores_stride + (k_rel0 + kk);
+                if (k_rel0 + kk + 1u < lim_rel) {
+                    if ((((u64)dest) & 7ull) == 0ull) {
+                        if (stream_stores) {
+                            __stcs((float2*)dest, make_float2(v0, v1));
+                        } else {
+                            *(float2*)dest = make_float2(v0, v1);
+                        }
+                    } else if (stream_stores) {
+                        __stcs(dest, v0);
+                        __stcs(dest + 1u, v1);
+                    } else {
+                        dest[0] = v0;
+                        dest[1] = v1;
+                    }
+                } else {
+                    if (stream_stores) {
+                        __stcs(dest, v0);
+                    } else {
+                        *dest = v0;
+                    }
+                }
+            }
+        }
+    }
+    pdl_launch_dependents(pdl);
+}
+
+static constexpr u32 SAMP_THREADS = 512u;
+static constexpr u32 SAMP_MAX_CAND = 5120u;
+static constexpr u32 SAMP_MAX_TAKE = 2048u;
+static constexpr u32 SAMP_MIN_KEYS = 8192u;
+
+struct SampRunShared {
+    u32 hist[2048];
+    i32 wsum[32];
+    u32 thr_bin;
+    u32 need;
+    u32 eq_total;
+    u32 n_gt;
+    u32 n_eq;
+    u32 min_key;
+    u32 pad0;
+    u32 pad1;
+    u32 cand_key[SAMP_MAX_CAND];
+    u32 cand_idx[SAMP_MAX_CAND];
+};
+
+__device__ __forceinline__ u32 samp_order_key(float f) {
+    u32 b = __float_as_uint(f);
+    if ((b & 0x7fffffffu) > 0x7f800000u) return 0u;
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
+__device__ __forceinline__ float samp_inv_order_key(u32 k) {
+    return __uint_as_float((k & 0x80000000u) ? (k & 0x7fffffffu) : ~k);
+}
+
+__device__ __forceinline__ void samp_clear_hist(SampRunShared& sm, u32 bins) {
+    u32 tid = threadIdx.x;
+    if (bins == 2048u) {
+        ((uint4*)sm.hist)[tid] = make_uint4(0u, 0u, 0u, 0u);
+    } else {
+        ((uint2*)sm.hist)[tid] = make_uint2(0u, 0u);
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ void samp_find_thr_2048(SampRunShared& sm, u32 want) {
+    u32 tid = threadIdx.x;
+    u32 lane = tid & 31u;
+    u32 warp = tid >> 5;
+    u32 v0 = sm.hist[tid * 4u];
+    u32 v1 = sm.hist[tid * 4u + 1u];
+    u32 v2 = sm.hist[tid * 4u + 2u];
+    u32 v3 = sm.hist[tid * 4u + 3u];
+    u32 w_above = v0 + v1 + v2 + v3;
+    #pragma unroll
+    for (u32 o = 1u; o < 32u; o <<= 1) {
+        u32 y = __shfl_down_sync(0xffffffffu, w_above, o);
+        if (lane + o < 32u) w_above += y;
+    }
+    if (lane == 0u) sm.wsum[warp] = (i32)w_above;
+    __syncthreads();
+    if (warp == 0u) {
+        u32 wv = (lane < 16u) ? (u32)sm.wsum[lane] : 0u;
+        #pragma unroll
+        for (u32 o = 1u; o < 16u; o <<= 1) {
+            u32 y = __shfl_down_sync(0xffffffffu, wv, o);
+            if (lane + o < 16u) wv += y;
+        }
+        if (lane < 16u) sm.wsum[lane] = (i32)wv;
+    }
+    __syncthreads();
+    u32 hi_warps = (warp < 15u) ? (u32)sm.wsum[warp + 1u] : 0u;
+    u32 above = w_above + hi_warps;
+    u32 s0 = above - v0;
+    if (above >= want && s0 < want) {
+        sm.thr_bin = tid * 4u;
+        sm.need = want - s0;
+        sm.eq_total = v0;
+    }
+    u32 s1 = s0 - v1;
+    if (s0 >= want && s1 < want) {
+        sm.thr_bin = tid * 4u + 1u;
+        sm.need = want - s1;
+        sm.eq_total = v1;
+    }
+    u32 s2 = s1 - v2;
+    if (s1 >= want && s2 < want) {
+        sm.thr_bin = tid * 4u + 2u;
+        sm.need = want - s2;
+        sm.eq_total = v2;
+    }
+    u32 s3 = s2 - v3;
+    if (s2 >= want && s3 < want) {
+        sm.thr_bin = tid * 4u + 3u;
+        sm.need = want - s3;
+        sm.eq_total = v3;
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ void samp_find_thr_1024(SampRunShared& sm, u32 want) {
+    u32 tid = threadIdx.x;
+    u32 lane = tid & 31u;
+    u32 warp = tid >> 5;
+    u32 c0 = sm.hist[tid * 2u];
+    u32 c1 = sm.hist[tid * 2u + 1u];
+    u32 pair_above = c0 + c1;
+    #pragma unroll
+    for (u32 o = 1u; o < 32u; o <<= 1) {
+        u32 y = __shfl_down_sync(0xffffffffu, pair_above, o);
+        if (lane + o < 32u) pair_above += y;
+    }
+    if (lane == 0u) sm.wsum[warp] = (i32)pair_above;
+    __syncthreads();
+    if (warp == 0u) {
+        u32 wv = (lane < 16u) ? (u32)sm.wsum[lane] : 0u;
+        #pragma unroll
+        for (u32 o = 1u; o < 16u; o <<= 1) {
+            u32 y = __shfl_down_sync(0xffffffffu, wv, o);
+            if (lane + o < 16u) wv += y;
+        }
+        if (lane < 16u) sm.wsum[lane] = (i32)wv;
+    }
+    __syncthreads();
+    u32 hi_warps = (warp < 15u) ? (u32)sm.wsum[warp + 1u] : 0u;
+    u32 above_b0 = pair_above + hi_warps;
+    u32 above_b1 = above_b0 - c0;
+    u32 strict_b1 = above_b1 - c1;
+    if (above_b1 >= want && strict_b1 < want) {
+        sm.thr_bin = tid * 2u + 1u;
+        sm.need = want - strict_b1;
+        sm.eq_total = c1;
+    } else if (above_b0 >= want && above_b1 < want) {
+        sm.thr_bin = tid * 2u;
+        sm.need = want - above_b1;
+        sm.eq_total = c0;
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ i32 samp_block_excl_scan(i32* scratch, i32 cnt, i32& total) {
+    u32 tid = threadIdx.x;
+    u32 lane = tid & 31u;
+    u32 warp = tid >> 5;
+    i32 inc = cnt;
+    #pragma unroll
+    for (u32 o = 1u; o < 32u; o <<= 1) {
+        i32 y = __shfl_up_sync(0xffffffffu, inc, o);
+        if (lane >= o) inc += y;
+    }
+    if (lane == 31u) scratch[warp] = inc;
+    __syncthreads();
+    if (warp == 0u) {
+        i32 wv = (lane < 16u) ? scratch[lane] : 0;
+        #pragma unroll
+        for (u32 o = 1u; o < 16u; o <<= 1) {
+            i32 y = __shfl_up_sync(0xffffffffu, wv, o);
+            if (lane >= o) wv += y;
+        }
+        if (lane < 16u) scratch[lane] = wv;
+    }
+    __syncthreads();
+    total = scratch[15];
+    i32 before = (warp > 0u) ? scratch[warp - 1u] : 0;
+    __syncthreads();
+    return before + (inc - cnt);
+}
+
+__device__ __forceinline__ void samp_bitonic_sort(u32* data, u32 n_pad) {
+    u32 tid = threadIdx.x;
+    u32 half = n_pad >> 1;
+    for (u32 k = 2u; k <= n_pad; k <<= 1) {
+        for (u32 j = k >> 1; j > 0u; j >>= 1) {
+            for (u32 t = tid; t < half; t += SAMP_THREADS) {
+                u32 lo_mask = j - 1u;
+                u32 i = ((t & ~lo_mask) << 1) | (t & lo_mask);
+                u32 ixj = i | j;
+                u32 a = data[i];
+                u32 b = data[ixj];
+                bool asc = ((i & k) == 0u);
+                if ((a > b) == asc) {
+                    data[i] = b;
+                    data[ixj] = a;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+__device__ __forceinline__ void samp_sort_indices(
+    SampRunShared& sm,
+    u32* in,
+    u32* tmp,
+    u32 take,
+    u32 max_n,
+    u32* out
+) {
+    u32 tid = threadIdx.x;
+    u32 shift = 0u;
+    u32 hi_idx = (max_n > 0u) ? (max_n - 1u) : 0u;
+    while ((hi_idx >> shift) >= 2048u) ++shift;
+    samp_clear_hist(sm, 2048u);
+    if (tid == 0u) sm.n_gt = 0u;
+    __syncthreads();
+    for (u32 i = tid; i < take; i += SAMP_THREADS) {
+        atomicAdd(&sm.hist[in[i] >> shift], 1u);
+    }
+    __syncthreads();
+    u32 c0 = sm.hist[tid * 4u];
+    u32 c1 = sm.hist[tid * 4u + 1u];
+    u32 c2 = sm.hist[tid * 4u + 2u];
+    u32 c3 = sm.hist[tid * 4u + 3u];
+    u32 sum = c0 + c1 + c2 + c3;
+    i32 big = (c0 > 64u || c1 > 64u || c2 > 64u || c3 > 64u) ? 1 : 0;
+    if (__any_sync(0xffffffffu, big != 0) && (tid & 31u) == 0u) atomicExch(&sm.n_gt, 1u);
+    i32 total = 0;
+    u32 base = (u32)samp_block_excl_scan(sm.wsum, (i32)sum, total);
+    sm.hist[tid * 4u] = base;
+    base += c0;
+    sm.hist[tid * 4u + 1u] = base;
+    base += c1;
+    sm.hist[tid * 4u + 2u] = base;
+    base += c2;
+    sm.hist[tid * 4u + 3u] = base;
+    __syncthreads();
+    if (sm.n_gt != 0u) {
+        u32 n_pad = 1u;
+        while (n_pad < take) n_pad <<= 1;
+        for (u32 i = take + tid; i < n_pad; i += SAMP_THREADS) in[i] = 0xffffffffu;
+        __syncthreads();
+        samp_bitonic_sort(in, n_pad);
+        for (u32 i = tid; i < take; i += SAMP_THREADS) out[i] = in[i];
+        return;
+    }
+    for (u32 i = tid; i < take; i += SAMP_THREADS) {
+        u32 v = in[i];
+        tmp[atomicAdd(&sm.hist[v >> shift], 1u)] = v;
+    }
+    __syncthreads();
+    for (u32 b = tid; b < 2048u; b += SAMP_THREADS) {
+        u32 hi = sm.hist[b];
+        u32 lo = (b == 0u) ? 0u : sm.hist[b - 1u];
+        if (hi - lo > 1u) {
+            for (u32 i = lo + 1u; i < hi; ++i) {
+                u32 x = tmp[i];
+                u32 j = i;
+                while (j > lo && tmp[j - 1u] > x) {
+                    tmp[j] = tmp[j - 1u];
+                    --j;
+                }
+                tmp[j] = x;
+            }
+        }
+    }
+    __syncthreads();
+    for (u32 i = tid; i < take; i += SAMP_THREADS) out[i] = tmp[i];
+}
+
+__device__ __forceinline__ void samp_find_smem_radix_cutoff(
+    SampRunShared& sm,
+    u32 total,
+    u32 take,
+    u32& pre,
+    u32& mask,
+    bool& need_idx_tie,
+    u32& idx_pre,
+    u32& idx_mask
+) {
+    u32 tid = threadIdx.x;
+    pre = 0u;
+    mask = 0u;
+    u32 want = take;
+    samp_clear_hist(sm, 2048u);
+    for (u32 i = tid; i < total; i += SAMP_THREADS) {
+        atomicAdd(&sm.hist[sm.cand_key[i] >> 21], 1u);
+    }
+    __syncthreads();
+    samp_find_thr_2048(sm, take);
+    pre = sm.thr_bin << 21;
+    mask = 0xffe00000u;
+    want = sm.need;
+    if (want < sm.eq_total) {
+        samp_clear_hist(sm, 2048u);
+        for (u32 i = tid; i < total; i += SAMP_THREADS) {
+            u32 k = sm.cand_key[i];
+            if ((k & mask) == pre) atomicAdd(&sm.hist[(k >> 10) & 0x7ffu], 1u);
+        }
+        __syncthreads();
+        samp_find_thr_2048(sm, want);
+        pre |= sm.thr_bin << 10;
+        mask |= 0x001ffc00u;
+        want = sm.need;
+    }
+    if (want < sm.eq_total) {
+        samp_clear_hist(sm, 1024u);
+        for (u32 i = tid; i < total; i += SAMP_THREADS) {
+            u32 k = sm.cand_key[i];
+            if ((k & mask) == pre) atomicAdd(&sm.hist[k & 0x3ffu], 1u);
+        }
+        __syncthreads();
+        samp_find_thr_1024(sm, want);
+        pre |= sm.thr_bin;
+        mask = 0xffffffffu;
+        want = sm.need;
+    }
+
+    idx_pre = 0u;
+    idx_mask = 0u;
+    need_idx_tie = (want < sm.eq_total);
+    if (need_idx_tie) {
+        u32 idx_want = want;
+        samp_clear_hist(sm, 2048u);
+        for (u32 i = tid; i < total; i += SAMP_THREADS) {
+            if ((sm.cand_key[i] & mask) == pre) {
+                atomicAdd(&sm.hist[(~sm.cand_idx[i]) >> 21], 1u);
+            }
+        }
+        __syncthreads();
+        samp_find_thr_2048(sm, idx_want);
+        idx_pre = sm.thr_bin << 21;
+        idx_mask = 0xffe00000u;
+        idx_want = sm.need;
+        if (idx_want < sm.eq_total) {
+            samp_clear_hist(sm, 2048u);
+            for (u32 i = tid; i < total; i += SAMP_THREADS) {
+                if ((sm.cand_key[i] & mask) == pre) {
+                    u32 ik = ~sm.cand_idx[i];
+                    if ((ik & idx_mask) == idx_pre) atomicAdd(&sm.hist[(ik >> 10) & 0x7ffu], 1u);
+                }
+            }
+            __syncthreads();
+            samp_find_thr_2048(sm, idx_want);
+            idx_pre |= sm.thr_bin << 10;
+            idx_mask |= 0x001ffc00u;
+            idx_want = sm.need;
+        }
+        if (idx_want < sm.eq_total) {
+            samp_clear_hist(sm, 1024u);
+            for (u32 i = tid; i < total; i += SAMP_THREADS) {
+                if ((sm.cand_key[i] & mask) == pre) {
+                    u32 ik = ~sm.cand_idx[i];
+                    if ((ik & idx_mask) == idx_pre) atomicAdd(&sm.hist[ik & 0x3ffu], 1u);
+                }
+            }
+            __syncthreads();
+            samp_find_thr_1024(sm, idx_want);
+            idx_pre |= sm.thr_bin;
+            idx_mask = 0xffffffffu;
+        }
+    }
+}
+
+__device__ __forceinline__ void samp_compact_smem_in_place(SampRunShared& sm, u32 total, u32 take) {
+    if (total <= take) return;
+    u32 tid = threadIdx.x;
+    u32 pre = 0u, mask = 0u, idx_pre = 0u, idx_mask = 0u;
+    bool need_idx_tie = false;
+    samp_find_smem_radix_cutoff(sm, total, take, pre, mask, need_idx_tie, idx_pre, idx_mask);
+    if (tid == 0u) sm.n_gt = 0u;
+    __syncthreads();
+    for (u32 i = tid; i < total; i += SAMP_THREADS) {
+        u32 km = sm.cand_key[i] & mask;
+        bool keep = (km > pre) || (km == pre && (!need_idx_tie || (((~sm.cand_idx[i]) & idx_mask) >= idx_pre)));
+        if (keep) {
+            u32 p = atomicAdd(&sm.n_gt, 1u);
+            if (p < take) sm.hist[p] = i;
+        }
+    }
+    __syncthreads();
+    u32 ck0 = 0u, ck1 = 0u, ck2 = 0u, ck3 = 0u;
+    u32 ci0 = 0u, ci1 = 0u, ci2 = 0u, ci3 = 0u;
+    if (tid < take) {
+        u32 s0 = sm.hist[tid];
+        ck0 = sm.cand_key[s0];
+        ci0 = sm.cand_idx[s0];
+    }
+    if (tid + 512u < take) {
+        u32 s1 = sm.hist[tid + 512u];
+        ck1 = sm.cand_key[s1];
+        ci1 = sm.cand_idx[s1];
+    }
+    if (tid + 1024u < take) {
+        u32 s2 = sm.hist[tid + 1024u];
+        ck2 = sm.cand_key[s2];
+        ci2 = sm.cand_idx[s2];
+    }
+    if (tid + 1536u < take) {
+        u32 s3 = sm.hist[tid + 1536u];
+        ck3 = sm.cand_key[s3];
+        ci3 = sm.cand_idx[s3];
+    }
+    __syncthreads();
+    if (tid < take) {
+        sm.cand_key[tid] = ck0;
+        sm.cand_idx[tid] = ci0;
+    }
+    if (tid + 512u < take) {
+        sm.cand_key[tid + 512u] = ck1;
+        sm.cand_idx[tid + 512u] = ci1;
+    }
+    if (tid + 1024u < take) {
+        sm.cand_key[tid + 1024u] = ck2;
+        sm.cand_idx[tid + 1024u] = ci2;
+    }
+    if (tid + 1536u < take) {
+        sm.cand_key[tid + 1536u] = ck3;
+        sm.cand_idx[tid + 1536u] = ci3;
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ void samp_select_smem_to_dst(
+    SampRunShared& sm,
+    u32 total,
+    u32 take,
+    bool to_final,
+    u32 valid_end,
+    u64* run_dst,
+    u32* run_min_out,
+    u32* run_cnt_out,
+    u32* out_indices_row,
+    u32* out_counts,
+    u32 tq
+) {
+    u32 tid = threadIdx.x;
+    u32 lane = tid & 31u;
+    if (total <= take) {
+        u32 cnt = total;
+        if (!to_final) {
+            u32 my_min = 0xffffffffu;
+            for (u32 i = tid; i < cnt; i += SAMP_THREADS) {
+                u32 k = sm.cand_key[i];
+                u32 idx = sm.cand_idx[i];
+                run_dst[i] = ((u64)k << 32) | (u64)idx;
+                if (k < my_min) my_min = k;
+            }
+            if (tid == 0u) sm.min_key = 0xffffffffu;
+            __syncthreads();
+            u32 wmin = __reduce_min_sync(0xffffffffu, my_min);
+            if (lane == 0u) atomicMin(&sm.min_key, wmin);
+            __syncthreads();
+            if (tid == 0u) {
+                run_cnt_out[tq] = cnt;
+                run_min_out[tq] = (cnt > 0u) ? sm.min_key : 0u;
+            }
+        } else {
+            for (u32 i = tid; i < cnt; i += SAMP_THREADS) sm.cand_key[i] = sm.cand_idx[i];
+            __syncthreads();
+            samp_sort_indices(sm, sm.cand_key, sm.cand_idx, cnt, valid_end, out_indices_row);
+            if (tid == 0u) out_counts[tq] = cnt;
+        }
+        return;
+    }
+
+    u32 pre = 0u, mask = 0u, idx_pre = 0u, idx_mask = 0u;
+    bool need_idx_tie = false;
+    samp_find_smem_radix_cutoff(sm, total, take, pre, mask, need_idx_tie, idx_pre, idx_mask);
+    if (tid == 0u) {
+        sm.n_gt = 0u;
+        sm.min_key = 0xffffffffu;
+    }
+    __syncthreads();
+
+    if (!to_final) {
+        u32 my_min = 0xffffffffu;
+        for (u32 i = tid; i < total; i += SAMP_THREADS) {
+            u32 k = sm.cand_key[i];
+            u32 km = k & mask;
+            bool keep = (km > pre) || (km == pre && (!need_idx_tie || (((~sm.cand_idx[i]) & idx_mask) >= idx_pre)));
+            if (keep) {
+                u32 p = atomicAdd(&sm.n_gt, 1u);
+                if (p < take) {
+                    run_dst[p] = ((u64)k << 32) | (u64)sm.cand_idx[i];
+                    if (k < my_min) my_min = k;
+                }
+            }
+        }
+        u32 wmin = __reduce_min_sync(0xffffffffu, my_min);
+        if (lane == 0u) atomicMin(&sm.min_key, wmin);
+        __syncthreads();
+        if (tid == 0u) {
+            run_cnt_out[tq] = take;
+            run_min_out[tq] = sm.min_key;
+        }
+    } else {
+        for (u32 i = tid; i < total; i += SAMP_THREADS) {
+            u32 km = sm.cand_key[i] & mask;
+            bool keep = (km > pre) || (km == pre && (!need_idx_tie || (((~sm.cand_idx[i]) & idx_mask) >= idx_pre)));
+            if (keep) {
+                u32 p = atomicAdd(&sm.n_gt, 1u);
+                if (p < take) sm.hist[p] = sm.cand_idx[i];
+            }
+        }
+        __syncthreads();
+        for (u32 i = tid; i < take; i += SAMP_THREADS) sm.cand_key[i] = sm.hist[i];
+        __syncthreads();
+        samp_sort_indices(sm, sm.cand_key, sm.cand_idx, take, valid_end, out_indices_row);
+        if (tid == 0u) out_counts[tq] = take;
+    }
+}
+
+__device__ __forceinline__ void samp_fallback_radix_to_smem(
+    SampRunShared& sm,
+    const float* s,
+    u32 n,
+    u32 k_start,
+    u32 take
+) {
+    u32 tid = threadIdx.x;
+    bool aligned16 = (((u64)s) & 15ull) == 0ull;
+    const float4* s4 = (const float4*)s;
+    u32 n4 = n >> 2;
+
+    u32 pre = 0u;
+    u32 mask = 0u;
+    u32 want = take;
+    const u32 shifts[3] = {21u, 10u, 0u};
+    const u32 bmasks[3] = {0x7ffu, 0x7ffu, 0x3ffu};
+    const u32 nbins[3] = {2048u, 2048u, 1024u};
+
+    for (u32 pass = 0u; pass < 3u; ++pass) {
+        u32 shift = shifts[pass];
+        u32 bmask = bmasks[pass];
+        samp_clear_hist(sm, nbins[pass]);
+        for (u32 c0 = 0u; c0 < n; c0 += 4u * SAMP_THREADS) {
+            u32 i4 = (c0 >> 2) + tid;
+            u32 bidx = i4 << 2;
+            u32 ks[4] = {0u, 0u, 0u, 0u};
+            u8 vm = 0u;
+            if (aligned16 && i4 < n4) {
+                float4 fv = __ldg(s4 + i4);
+                ks[0] = samp_order_key(fv.x);
+                ks[1] = samp_order_key(fv.y);
+                ks[2] = samp_order_key(fv.z);
+                ks[3] = samp_order_key(fv.w);
+                vm = 0xfu;
+            } else {
+                #pragma unroll
+                for (u32 q = 0u; q < 4u; ++q) {
+                    if (bidx + q < n) {
+                        ks[q] = samp_order_key(__ldg(s + bidx + q));
+                        vm |= (u8)(1u << q);
+                    }
+                }
+            }
+            #pragma unroll
+            for (u32 q = 0u; q < 4u; ++q) {
+                if ((((vm >> q) & 1u) != 0u) && ((ks[q] & mask) == pre)) {
+                    atomicAdd(&sm.hist[(ks[q] >> shift) & bmask], 1u);
+                }
+            }
+        }
+        __syncthreads();
+        if (pass < 2u) {
+            samp_find_thr_2048(sm, want);
+        } else {
+            samp_find_thr_1024(sm, want);
+        }
+        pre |= sm.thr_bin << shift;
+        mask |= bmask << shift;
+        want = sm.need;
+        if (want >= sm.eq_total) break;
+    }
+
+    i32 ties_taken = 0;
+    i32 out_base = 0;
+    for (u32 c0 = 0u; c0 < n; c0 += 4u * SAMP_THREADS) {
+        u32 i4 = (c0 >> 2) + tid;
+        u32 bidx = i4 << 2;
+        u32 ks[4] = {0u, 0u, 0u, 0u};
+        u8 vm = 0u;
+        if (aligned16 && i4 < n4) {
+            float4 fv = __ldg(s4 + i4);
+            ks[0] = samp_order_key(fv.x);
+            ks[1] = samp_order_key(fv.y);
+            ks[2] = samp_order_key(fv.z);
+            ks[3] = samp_order_key(fv.w);
+            vm = 0xfu;
+        } else {
+            #pragma unroll
+            for (u32 q = 0u; q < 4u; ++q) {
+                if (bidx + q < n) {
+                    ks[q] = samp_order_key(__ldg(s + bidx + q));
+                    vm |= (u8)(1u << q);
+                }
+            }
+        }
+        u8 am = 0u;
+        u8 tm = 0u;
+        i32 nt = 0;
+        #pragma unroll
+        for (u32 q = 0u; q < 4u; ++q) {
+            if ((vm >> q) & 1u) {
+                u32 km = ks[q] & mask;
+                if (km > pre) {
+                    am |= (u8)(1u << q);
+                } else if (km == pre) {
+                    tm |= (u8)(1u << q);
+                    ++nt;
+                }
+            }
+        }
+        i32 all_t = 0;
+        i32 toff = samp_block_excl_scan(sm.wsum, nt, all_t);
+        u8 km = am;
+        i32 tc = ties_taken + toff;
+        #pragma unroll
+        for (u32 q = 0u; q < 4u; ++q) {
+            if ((tm >> q) & 1u) {
+                if (tc < (i32)want) km |= (u8)(1u << q);
+                ++tc;
+            }
+        }
+        i32 total_k = 0;
+        i32 ooff = samp_block_excl_scan(sm.wsum, __popc((u32)km), total_k);
+        i32 rc = out_base + ooff;
+        #pragma unroll
+        for (u32 q = 0u; q < 4u; ++q) {
+            if ((km >> q) & 1u) {
+                if ((u32)rc < take) {
+                    sm.cand_key[rc] = ks[q];
+                    sm.cand_idx[rc] = k_start + bidx + q;
+                }
+                ++rc;
+            }
+        }
+        ties_taken += all_t;
+        out_base += total_k;
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ u32 samp_pick_threshold(
+    SampRunShared& sm,
+    const float4* s4,
+    u32 n4,
+    u32 n,
+    u32 take,
+    u32 row_seed
+) {
+    constexpr u32 M = SAMP_THREADS * 4u;
+    u32 stride = n4 / SAMP_THREADS;
+    u32 off = (stride > 1u) ? ((row_seed * 2654435761u + 17u) % stride) : 0u;
+    u32 tid = threadIdx.x;
+    float4 fv = __ldg(s4 + tid * stride + off);
+    u32 rk[4] = {
+        samp_order_key(fv.x),
+        samp_order_key(fv.y),
+        samp_order_key(fv.z),
+        samp_order_key(fv.w)
+    };
+    float p_take = (float)take / (float)n;
+    float sig_r = sqrtf((float)M * p_take * (1.0f - p_take));
+    float min_r = p_take * (float)M;
+    float max_r = (float)SAMP_MAX_CAND * (float)M / (float)n;
+    i32 r_t = (i32)(min_r + fminf(0.38f * (max_r - min_r), fmaxf(24.0f, 5.5f * sig_r)));
+    if (r_t < 1) r_t = 1;
+    if (r_t > (i32)M) r_t = (i32)M;
+
+    samp_clear_hist(sm, 2048u);
+    #pragma unroll
+    for (u32 i = 0u; i < 4u; ++i) {
+        atomicAdd(&sm.hist[rk[i] >> 21], 1u);
+    }
+    __syncthreads();
+    samp_find_thr_2048(sm, (u32)r_t);
+    u32 pre = sm.thr_bin << 21;
+    u32 mask = 0xffe00000u;
+    u32 want = sm.need;
+    if (want < sm.eq_total) {
+        samp_clear_hist(sm, 2048u);
+        #pragma unroll
+        for (u32 i = 0u; i < 4u; ++i) {
+            if ((rk[i] & mask) == pre) atomicAdd(&sm.hist[(rk[i] >> 10) & 0x7ffu], 1u);
+        }
+        __syncthreads();
+        samp_find_thr_2048(sm, want);
+        pre |= sm.thr_bin << 10;
+        mask |= 0x001ffc00u;
+        want = sm.need;
+    }
+    if (want < sm.eq_total) {
+        samp_clear_hist(sm, 1024u);
+        #pragma unroll
+        for (u32 i = 0u; i < 4u; ++i) {
+            if ((rk[i] & mask) == pre) atomicAdd(&sm.hist[rk[i] & 0x3ffu], 1u);
+        }
+        __syncthreads();
+        samp_find_thr_1024(sm, want);
+        pre |= sm.thr_bin;
+    }
+    return pre;
+}
+
+__device__ __forceinline__ u32 samp_select_slice_to_smem(
+    SampRunShared& sm,
+    const float* s,
+    u32 n,
+    u32 k_start,
+    u32 take,
+    u32 max_keep,
+    u32 row_seed
+) {
+    u32 tid = threadIdx.x;
+    u32 lane = tid & 31u;
+    if (n <= SAMP_MAX_CAND) {
+        for (u32 i = tid; i < n; i += SAMP_THREADS) {
+            sm.cand_key[i] = samp_order_key(__ldg(s + i));
+            sm.cand_idx[i] = k_start + i;
+        }
+        __syncthreads();
+        if (n > max_keep) {
+            samp_compact_smem_in_place(sm, n, take);
+            return take;
+        }
+        return n;
+    }
+    if ((((u64)s) & 15ull) != 0ull || n < SAMP_MIN_KEYS) {
+        samp_fallback_radix_to_smem(sm, s, n, k_start, take);
+        return take;
+    }
+
+    const float4* s4 = (const float4*)s;
+    u32 n4 = n >> 2;
+    u32 thr_key = samp_pick_threshold(sm, s4, n4, n, take, row_seed);
+    bool thr_is_nan = (thr_key < 0x007fffffu);
+    float thr_f = thr_is_nan ? 0.0f : samp_inv_order_key(thr_key);
+    bool thr_zero = (!thr_is_nan && thr_f == 0.0f);
+    bool thr_neg_zero = (thr_key == 0x7fffffffu);
+
+    if (tid == 0u) {
+        sm.n_gt = 0u;
+        sm.n_eq = 0u;
+    }
+    __syncthreads();
+
+    u32 eq_cap_hit = 0u;
+    auto classify = [&](float x, u32 bit, u32& gt_m, u32& eq_m) {
+        if (thr_is_nan) {
+            u32 ok = samp_order_key(x);
+            if (ok > thr_key) gt_m |= bit;
+            else if (ok == thr_key) eq_m |= bit;
+        } else if (x >= thr_f) {
+            if ((x > thr_f) || (thr_neg_zero && x == 0.0f && !signbit(x))) {
+                gt_m |= bit;
+            } else if (x == thr_f && (!thr_zero || (signbit(x) != 0) == thr_neg_zero)) {
+                eq_m |= bit;
+            }
+        }
+    };
+    auto flush_eq = [&](u32 eq_m) {
+        if (!eq_cap_hit && __any_sync(0xffffffffu, eq_m != 0u)) {
+            u32 ws = (u32)__popc(eq_m);
+            #pragma unroll
+            for (u32 o = 1u; o < 32u; o <<= 1) {
+                u32 y = __shfl_up_sync(0xffffffffu, ws, o);
+                if (lane >= o) ws += y;
+            }
+            u32 tot = __shfl_sync(0xffffffffu, ws, 31);
+            if (lane == 31u) {
+                u32 prev = atomicAdd(&sm.n_eq, tot);
+                if (prev >= SAMP_MAX_CAND) eq_cap_hit = 1u;
+            }
+            eq_cap_hit = __shfl_sync(0xffffffffu, eq_cap_hit, 31);
+        }
+    };
+    auto push_gt8 = [&](const float4& f0, const float4& f1, u32 b0, u32 b1, u32 gt_m) {
+        u32 ng = (u32)__popc(gt_m);
+        if (__any_sync(0xffffffffu, ng > 0u)) {
+            u32 ws = ng;
+            #pragma unroll
+            for (u32 o = 1u; o < 32u; o <<= 1) {
+                u32 y = __shfl_up_sync(0xffffffffu, ws, o);
+                if (lane >= o) ws += y;
+            }
+            u32 tot = __shfl_sync(0xffffffffu, ws, 31);
+            u32 base = 0u;
+            if (lane == 31u) base = atomicAdd(&sm.n_gt, tot);
+            base = __shfl_sync(0xffffffffu, base, 31) + ws - ng;
+            if (ng > 0u && base < SAMP_MAX_CAND) {
+                if ((gt_m & 1u) && base < SAMP_MAX_CAND) { sm.cand_key[base] = samp_order_key(f0.x); sm.cand_idx[base] = k_start + b0; ++base; }
+                if ((gt_m & 2u) && base < SAMP_MAX_CAND) { sm.cand_key[base] = samp_order_key(f0.y); sm.cand_idx[base] = k_start + b0 + 1u; ++base; }
+                if ((gt_m & 4u) && base < SAMP_MAX_CAND) { sm.cand_key[base] = samp_order_key(f0.z); sm.cand_idx[base] = k_start + b0 + 2u; ++base; }
+                if ((gt_m & 8u) && base < SAMP_MAX_CAND) { sm.cand_key[base] = samp_order_key(f0.w); sm.cand_idx[base] = k_start + b0 + 3u; ++base; }
+                if ((gt_m & 16u) && base < SAMP_MAX_CAND) { sm.cand_key[base] = samp_order_key(f1.x); sm.cand_idx[base] = k_start + b1; ++base; }
+                if ((gt_m & 32u) && base < SAMP_MAX_CAND) { sm.cand_key[base] = samp_order_key(f1.y); sm.cand_idx[base] = k_start + b1 + 1u; ++base; }
+                if ((gt_m & 64u) && base < SAMP_MAX_CAND) { sm.cand_key[base] = samp_order_key(f1.z); sm.cand_idx[base] = k_start + b1 + 2u; ++base; }
+                if ((gt_m & 128u) && base < SAMP_MAX_CAND) { sm.cand_key[base] = samp_order_key(f1.w); sm.cand_idx[base] = k_start + b1 + 3u; ++base; }
+            }
+        }
+    };
+
+    constexpr u32 STEP4 = SAMP_THREADS * 2u;
+    u32 full4 = n4 & ~(STEP4 - 1u);
+    for (u32 t4 = 0u; t4 < full4; t4 += STEP4) {
+        float4 f0 = __ldg(s4 + t4 + tid);
+        float4 f1 = __ldg(s4 + t4 + SAMP_THREADS + tid);
+        u32 gt_m = 0u;
+        u32 eq_m = 0u;
+        classify(f0.x, 1u, gt_m, eq_m);
+        classify(f0.y, 2u, gt_m, eq_m);
+        classify(f0.z, 4u, gt_m, eq_m);
+        classify(f0.w, 8u, gt_m, eq_m);
+        classify(f1.x, 16u, gt_m, eq_m);
+        classify(f1.y, 32u, gt_m, eq_m);
+        classify(f1.z, 64u, gt_m, eq_m);
+        classify(f1.w, 128u, gt_m, eq_m);
+        push_gt8(f0, f1, (t4 + tid) << 2, (t4 + SAMP_THREADS + tid) << 2, gt_m);
+        flush_eq(eq_m);
+    }
+    for (u32 t4 = full4; t4 < n4; t4 += SAMP_THREADS) {
+        u32 i4 = t4 + tid;
+        u32 gt_m = 0u;
+        u32 eq_m = 0u;
+        float4 f0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 f1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (i4 < n4) {
+            f0 = __ldg(s4 + i4);
+            classify(f0.x, 1u, gt_m, eq_m);
+            classify(f0.y, 2u, gt_m, eq_m);
+            classify(f0.z, 4u, gt_m, eq_m);
+            classify(f0.w, 8u, gt_m, eq_m);
+        }
+        push_gt8(f0, f1, i4 << 2, 0u, gt_m);
+        flush_eq(eq_m);
+    }
+    __syncthreads();
+    if ((n & 3u) != 0u && tid == 0u) {
+        for (u32 i = n4 << 2; i < n; ++i) {
+            u32 k = samp_order_key(__ldg(s + i));
+            if (k > thr_key) {
+                u32 p = sm.n_gt++;
+                if (p < SAMP_MAX_CAND) {
+                    sm.cand_key[p] = k;
+                    sm.cand_idx[p] = k_start + i;
+                }
+            } else if (k == thr_key && sm.n_eq <= SAMP_MAX_CAND) {
+                ++sm.n_eq;
+            }
+        }
+    }
+    __syncthreads();
+
+    u32 n_gt = sm.n_gt;
+    u32 n_eq = sm.n_eq;
+    if (n_gt > SAMP_MAX_CAND || (n_gt + n_eq) < take) {
+        samp_fallback_radix_to_smem(sm, s, n, k_start, take);
+        return take;
+    }
+
+    if (n_gt < take) {
+        u32 want_eq = take - n_gt;
+        i32 eq_base = 0;
+        for (u32 c0 = 0u; c0 < n && (u32)eq_base < want_eq; c0 += 4u * SAMP_THREADS) {
+            u32 i4 = (c0 >> 2) + tid;
+            u32 bidx = i4 << 2;
+            u32 ks[4] = {0u, 0u, 0u, 0u};
+            u8 vm = 0u;
+            if (i4 < n4) {
+                float4 fv = __ldg(s4 + i4);
+                ks[0] = samp_order_key(fv.x);
+                ks[1] = samp_order_key(fv.y);
+                ks[2] = samp_order_key(fv.z);
+                ks[3] = samp_order_key(fv.w);
+                vm = 0xfu;
+            } else {
+                #pragma unroll
+                for (u32 q = 0u; q < 4u; ++q) {
+                    if (bidx + q < n) {
+                        ks[q] = samp_order_key(__ldg(s + bidx + q));
+                        vm |= (u8)(1u << q);
+                    }
+                }
+            }
+            u8 em = 0u;
+            i32 ne = 0;
+            #pragma unroll
+            for (u32 q = 0u; q < 4u; ++q) {
+                if (((vm >> q) & 1u) != 0u && ks[q] == thr_key) {
+                    em |= (u8)(1u << q);
+                    ++ne;
+                }
+            }
+            i32 total_e = 0;
+            i32 eoff = samp_block_excl_scan(sm.wsum, ne, total_e);
+            i32 ec = eq_base + eoff;
+            #pragma unroll
+            for (u32 q = 0u; q < 4u; ++q) {
+                if ((em >> q) & 1u) {
+                    if ((u32)ec < want_eq) {
+                        sm.cand_key[n_gt + (u32)ec] = thr_key;
+                        sm.cand_idx[n_gt + (u32)ec] = k_start + bidx + q;
+                    }
+                    ++ec;
+                }
+            }
+            eq_base += total_e;
+        }
+        __syncthreads();
+        return take;
+    }
+
+    if (n_gt > max_keep) {
+        samp_compact_smem_in_place(sm, n_gt, take);
+        return take;
+    }
+    return n_gt;
+}
+
+extern "C" __global__ __launch_bounds__(512, 2) void sdsa_idx_topk_running_sampled(
+    const float* scores,
+    const u32* kv_lens,
+    const u32* q_positions,
+    const u32* seq_ids,
+    u64* running_cand,
+    u32* running_min,
+    u32* running_cnt,
+    u32* out_indices,
+    u32* out_counts,
+    u32 sub_q,
+    u32 k_start,
+    u32 k_count,
+    u32 scores_stride,
+    u32 top_k,
+    u32 causal,
+    u32 is_first_slice,
+    u32 is_last_slice,
+    u32 reverse_slices,
+    u32 pdl
+) {
+    extern __shared__ __align__(16) u8 dyn_smem[];
+    pdl_wait(pdl);
+    u32 tq = blockIdx.x;
+    if (tq >= sub_q || top_k == 0u || top_k > SAMP_MAX_TAKE) {
+        pdl_launch_dependents(pdl);
+        return;
+    }
+    SampRunShared& sm = *reinterpret_cast<SampRunShared*>(dyn_smem);
+    u32 tid = threadIdx.x;
+    u32 lane = tid & 31u;
+
+    u32 seq = seq_ids ? seq_ids[tq] : 0u;
+    u32 kv_len = kv_lens[seq];
+    u32 q_pos = q_positions ? q_positions[tq] : (kv_len > 0u ? kv_len - 1u : 0u);
+    u32 valid_end = kv_len;
+    if (causal && q_pos + 1u < valid_end) valid_end = q_pos + 1u;
+
+    u32* out_row = out_indices + (u64)tq * top_k;
+    if (valid_end <= top_k) {
+        if (is_last_slice) {
+            if (tid == 0u) out_counts[tq] = valid_end;
+            for (u32 i = tid; i < valid_end; i += SAMP_THREADS) {
+                out_row[i] = i;
+            }
+        }
+        pdl_launch_dependents(pdl);
+        return;
+    }
+
+    u32 slice_valid = (valid_end > k_start)
+        ? ((valid_end - k_start < k_count) ? (valid_end - k_start) : k_count)
+        : 0u;
+    if (slice_valid > scores_stride) slice_valid = scores_stride;
+    const float* scores_row = scores + (u64)tq * scores_stride;
+    u64* run_row = running_cand + (u64)tq * top_k;
+
+    if (is_first_slice && is_last_slice) {
+        u32 take = (slice_valid < top_k) ? slice_valid : top_k;
+        u32 cand_cnt = samp_select_slice_to_smem(sm, scores_row, slice_valid, k_start, take, SAMP_MAX_CAND, tq + 1u);
+        samp_select_smem_to_dst(
+            sm, cand_cnt, take, true, valid_end, run_row, running_min, running_cnt, out_row, out_counts, tq
+        );
+        pdl_launch_dependents(pdl);
+        return;
+    }
+
+    if (is_first_slice) {
+        if (slice_valid < top_k) {
+            for (u32 i = tid; i < slice_valid; i += SAMP_THREADS) {
+                u32 k = samp_order_key(__ldg(scores_row + i));
+                run_row[i] = ((u64)k << 32) | (u64)(k_start + i);
+            }
+            if (tid == 0u) {
+                running_cnt[tq] = slice_valid;
+                running_min[tq] = 0u;
+            }
+            pdl_launch_dependents(pdl);
+            return;
+        }
+        u32 cand_cnt = samp_select_slice_to_smem(sm, scores_row, slice_valid, k_start, top_k, SAMP_MAX_CAND, tq + 1u);
+        samp_select_smem_to_dst(
+            sm, cand_cnt, top_k, false, valid_end, run_row, running_min, running_cnt, out_row, out_counts, tq
+        );
+        pdl_launch_dependents(pdl);
+        return;
+    }
+
+    u32 cur_cnt = running_cnt[tq];
+    if (slice_valid == 0u) {
+        if (is_last_slice) {
+            for (u32 i = tid; i < cur_cnt; i += SAMP_THREADS) {
+                sm.cand_key[i] = (u32)(__ldg(run_row + i) & 0xffffffffull);
+            }
+            __syncthreads();
+            samp_sort_indices(sm, sm.cand_key, sm.cand_idx, cur_cnt, valid_end, out_row);
+            if (tid == 0u) out_counts[tq] = cur_cnt;
+        }
+        pdl_launch_dependents(pdl);
+        return;
+    }
+
+    if (cur_cnt < top_k) {
+        u32 take_s = (slice_valid < top_k) ? slice_valid : top_k;
+        u32 max_keep = SAMP_MAX_CAND - cur_cnt;
+        u32 cand_cnt = samp_select_slice_to_smem(sm, scores_row, slice_valid, k_start, take_s, max_keep, tq + 1u + k_start);
+        for (u32 i = tid; i < cur_cnt; i += SAMP_THREADS) {
+            u64 v = __ldg(run_row + i);
+            sm.cand_key[cand_cnt + i] = (u32)(v >> 32);
+            sm.cand_idx[cand_cnt + i] = (u32)(v & 0xffffffffull);
+        }
+        __syncthreads();
+        u32 total = cand_cnt + cur_cnt;
+        u32 take = (total < top_k) ? total : top_k;
+        samp_select_smem_to_dst(
+            sm, total, take, is_last_slice != 0u, valid_end, run_row, running_min, running_cnt, out_row, out_counts, tq
+        );
+        pdl_launch_dependents(pdl);
+        return;
+    }
+
+    u32 rmin_key = running_min[tq];
+    bool rmin_is_nan = (rmin_key < 0x007fffffu);
+    float rmin_f = rmin_is_nan ? 0.0f : samp_inv_order_key(rmin_key);
+    bool rmin_neg_zero = (rmin_key == 0x7fffffffu);
+    bool rmin_pos_zero = (rmin_key == 0x80000000u);
+    bool rev = (reverse_slices != 0u);
+    u32 max_new = SAMP_MAX_CAND - top_k;
+
+    if (tid == 0u) sm.n_gt = 0u;
+    __syncthreads();
+
+    auto beats_rmin = [&](float x) -> bool {
+        if (rev) {
+            if (rmin_is_nan) return samp_order_key(x) >= rmin_key;
+            if (rmin_pos_zero) return (x > 0.0f) || (x == 0.0f && !signbit(x));
+            return x >= rmin_f;
+        }
+        if (rmin_is_nan) return samp_order_key(x) > rmin_key;
+        return (x > rmin_f) || (rmin_neg_zero && x == 0.0f && !signbit(x));
+    };
+
+    bool aligned16 = (((u64)scores_row) & 15ull) == 0ull;
+    if (aligned16) {
+        const float4* s4 = (const float4*)scores_row;
+        u32 n4 = slice_valid >> 2;
+        constexpr u32 STEP4 = SAMP_THREADS * 2u;
+        u32 full4 = n4 & ~(STEP4 - 1u);
+        u32 ovf_hit = 0u;
+        auto push_new8 = [&](const float4& f0, const float4& f1, u32 b0, u32 b1, u32 gt_m) {
+            u32 ng = (u32)__popc(gt_m);
+            if (__any_sync(0xffffffffu, ng > 0u)) {
+                u32 ws = ng;
+                #pragma unroll
+                for (u32 o = 1u; o < 32u; o <<= 1) {
+                    u32 y = __shfl_up_sync(0xffffffffu, ws, o);
+                    if (lane >= o) ws += y;
+                }
+                u32 tot = __shfl_sync(0xffffffffu, ws, 31);
+                u32 base = 0u;
+                if (lane == 31u) base = atomicAdd(&sm.n_gt, tot);
+                base = __shfl_sync(0xffffffffu, base, 31);
+                if (base + tot > max_new) ovf_hit = 1u;
+                u32 dst = base + ws - ng;
+                if (ng > 0u && dst < max_new) {
+                    if ((gt_m & 1u) && dst < max_new) { sm.cand_key[dst] = samp_order_key(f0.x); sm.cand_idx[dst] = k_start + b0; ++dst; }
+                    if ((gt_m & 2u) && dst < max_new) { sm.cand_key[dst] = samp_order_key(f0.y); sm.cand_idx[dst] = k_start + b0 + 1u; ++dst; }
+                    if ((gt_m & 4u) && dst < max_new) { sm.cand_key[dst] = samp_order_key(f0.z); sm.cand_idx[dst] = k_start + b0 + 2u; ++dst; }
+                    if ((gt_m & 8u) && dst < max_new) { sm.cand_key[dst] = samp_order_key(f0.w); sm.cand_idx[dst] = k_start + b0 + 3u; ++dst; }
+                    if ((gt_m & 16u) && dst < max_new) { sm.cand_key[dst] = samp_order_key(f1.x); sm.cand_idx[dst] = k_start + b1; ++dst; }
+                    if ((gt_m & 32u) && dst < max_new) { sm.cand_key[dst] = samp_order_key(f1.y); sm.cand_idx[dst] = k_start + b1 + 1u; ++dst; }
+                    if ((gt_m & 64u) && dst < max_new) { sm.cand_key[dst] = samp_order_key(f1.z); sm.cand_idx[dst] = k_start + b1 + 2u; ++dst; }
+                    if ((gt_m & 128u) && dst < max_new) { sm.cand_key[dst] = samp_order_key(f1.w); sm.cand_idx[dst] = k_start + b1 + 3u; ++dst; }
+                }
+            }
+        };
+        for (u32 t4 = 0u; t4 < full4; t4 += STEP4) {
+            if (ovf_hit) break;
+            float4 f0 = __ldg(s4 + t4 + tid);
+            float4 f1 = __ldg(s4 + t4 + SAMP_THREADS + tid);
+            u32 gt_m = 0u;
+            if (beats_rmin(f0.x)) gt_m |= 1u;
+            if (beats_rmin(f0.y)) gt_m |= 2u;
+            if (beats_rmin(f0.z)) gt_m |= 4u;
+            if (beats_rmin(f0.w)) gt_m |= 8u;
+            if (beats_rmin(f1.x)) gt_m |= 16u;
+            if (beats_rmin(f1.y)) gt_m |= 32u;
+            if (beats_rmin(f1.z)) gt_m |= 64u;
+            if (beats_rmin(f1.w)) gt_m |= 128u;
+            push_new8(f0, f1, (t4 + tid) << 2, (t4 + SAMP_THREADS + tid) << 2, gt_m);
+        }
+        for (u32 t4 = full4; t4 < n4; t4 += SAMP_THREADS) {
+            if (ovf_hit) break;
+            u32 i4 = t4 + tid;
+            u32 gt_m = 0u;
+            float4 f0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 f1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (i4 < n4) {
+                f0 = __ldg(s4 + i4);
+                if (beats_rmin(f0.x)) gt_m |= 1u;
+                if (beats_rmin(f0.y)) gt_m |= 2u;
+                if (beats_rmin(f0.z)) gt_m |= 4u;
+                if (beats_rmin(f0.w)) gt_m |= 8u;
+            }
+            push_new8(f0, f1, i4 << 2, 0u, gt_m);
+        }
+        __syncthreads();
+        if ((slice_valid & 3u) != 0u && tid == 0u && sm.n_gt <= max_new) {
+            for (u32 i = n4 << 2; i < slice_valid; ++i) {
+                float x = __ldg(scores_row + i);
+                if (beats_rmin(x)) {
+                    u32 p = sm.n_gt++;
+                    if (p < max_new) {
+                        sm.cand_key[p] = samp_order_key(x);
+                        sm.cand_idx[p] = k_start + i;
+                    }
+                }
+            }
+        }
+    } else {
+        for (u32 i = tid; i < slice_valid; i += SAMP_THREADS) {
+            float x = __ldg(scores_row + i);
+            if (beats_rmin(x)) {
+                u32 p = atomicAdd(&sm.n_gt, 1u);
+                if (p < max_new) {
+                    sm.cand_key[p] = samp_order_key(x);
+                    sm.cand_idx[p] = k_start + i;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    u32 n_new = sm.n_gt;
+    if (n_new == 0u) {
+        if (is_last_slice) {
+            for (u32 i = tid; i < top_k; i += SAMP_THREADS) {
+                sm.cand_key[i] = (u32)(__ldg(run_row + i) & 0xffffffffull);
+            }
+            __syncthreads();
+            samp_sort_indices(sm, sm.cand_key, sm.cand_idx, top_k, valid_end, out_row);
+            if (tid == 0u) out_counts[tq] = top_k;
+        }
+        pdl_launch_dependents(pdl);
+        return;
+    }
+
+    if (n_new <= max_new) {
+        for (u32 i = tid; i < top_k; i += SAMP_THREADS) {
+            u64 v = __ldg(run_row + i);
+            sm.cand_key[n_new + i] = (u32)(v >> 32);
+            sm.cand_idx[n_new + i] = (u32)(v & 0xffffffffull);
+        }
+        __syncthreads();
+        samp_select_smem_to_dst(
+            sm, n_new + top_k, top_k, is_last_slice != 0u, valid_end, run_row, running_min, running_cnt, out_row, out_counts, tq
+        );
+        pdl_launch_dependents(pdl);
+        return;
+    }
+
+    u32 take_s = (slice_valid < top_k) ? slice_valid : top_k;
+    u32 cand_cnt = samp_select_slice_to_smem(sm, scores_row, slice_valid, k_start, take_s, max_new, tq + 1u + k_start);
+    for (u32 i = tid; i < top_k; i += SAMP_THREADS) {
+        u64 v = __ldg(run_row + i);
+        sm.cand_key[cand_cnt + i] = (u32)(v >> 32);
+        sm.cand_idx[cand_cnt + i] = (u32)(v & 0xffffffffull);
+    }
+    __syncthreads();
+    samp_select_smem_to_dst(
+        sm, cand_cnt + top_k, top_k, is_last_slice != 0u, valid_end, run_row, running_min, running_cnt, out_row, out_counts, tq
+    );
+    pdl_launch_dependents(pdl);
+}
+
 __device__ __forceinline__ u32 sdsa_tc_smem_u32(const void* p) {
     return (u32)__cvta_generic_to_shared(p);
 }

@@ -15,9 +15,11 @@ use caldera_cuda::{
     MxFp4QuantizeXParams, MxFp8DecodeGemvParams, MxFp8DecodeGemvPrequantParams,
     MxFp8DensePlanesParams, MxFp8DenseRelu2Params, MxFp8PrefillGemmParams,
     MxFp8QuantizePlanesParams, MxFp8QuantizeXParams, MxVheadParams, Relu2Q81Params,
-    SdsaAttendParams, SdsaIdxPrepareParams, SdsaIdxScoresParams, SdsaIdxTopkParams,
-    SdsaKvStoreParams, WideResidualStepAbl4Params, WideResidualStepParams, mxfp8_planes_bytes,
-    mxfp8_planes_scale_offset,
+    SDSA_KEY_PANEL_KEYS, SDSA_QUERY_PANEL_ROW_BYTES, SDSA_TOPK_RUNNING_SAMPLED_MAX_TOP_K,
+    SdsaAttendParams, SdsaIdxKeyPanelsSliceParams, SdsaIdxPanelScoresParams, SdsaIdxPrepareParams,
+    SdsaIdxQueryPanelsParams, SdsaIdxScoresParams, SdsaIdxTopkParams,
+    SdsaIdxTopkRunningSampledParams, SdsaKvStoreParams, WideResidualStepAbl4Params,
+    WideResidualStepParams, mxfp8_planes_bytes, mxfp8_planes_scale_offset,
 };
 use caldera_formats::DenseLoraTarget;
 use caldera_hal::DType;
@@ -921,120 +923,290 @@ impl Mistral5Model {
                 .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
 
-        let scores_stride = kv_bucket.max(1);
-        let max_q_per_sub = (self.scratch.sdsa_scores_cap_elems / scores_stride).max(1);
-        let mut q_off = 0usize;
-        while q_off < num_tokens {
-            let sub_q = (num_tokens - q_off).min(max_q_per_sub);
-            let qf_sub = self.scratch.sdsa_qf + (q_off * idx_h * idx_d * 4) as u64;
-            let qw_sub = self.scratch.sdsa_qw + (q_off * idx_h * 4) as u64;
-            let pos_sub = positions_ptr + (q_off * 4) as u64;
-            let seq_sub = if seq_ids_ptr != 0 {
-                seq_ids_ptr + (q_off * 4) as u64
-            } else {
-                0
-            };
-            let sel_idx_sub =
-                self.scratch.sdsa_sel_indices + (q_off * self.m5_config.idx_top_k * 4) as u64;
-            let sel_cnt_sub = self.scratch.sdsa_sel_counts + (q_off * 4) as u64;
+        let k_slice_cap = self.scratch.sdsa_k_panels_cap_keys;
+        let k_slice = if k_slice_cap >= SDSA_KEY_PANEL_KEYS {
+            kv_bucket
+                .min(k_slice_cap)
+                .next_multiple_of(SDSA_KEY_PANEL_KEYS)
+                .min(k_slice_cap)
+        } else {
+            0
+        };
+        let max_q_fit = self
+            .scratch
+            .sdsa_scores_cap_elems
+            .checked_div(k_slice)
+            .unwrap_or(0);
+        let can_kslice_panel = !skip_idx_q
+            && seq_ids_ptr == 0
+            && self.rt.info.is_sm120()
+            && num_tokens >= 16
+            && idx_h == 4
+            && idx_d == 128
+            && self.m5_config.idx_top_k <= SDSA_TOPK_RUNNING_SAMPLED_MAX_TOP_K
+            && k_slice >= SDSA_KEY_PANEL_KEYS
+            && max_q_fit >= 32
+            && self.scratch.sdsa_k_panels != 0
+            && self.scratch.sdsa_q_panels != 0
+            && self.scratch.sdsa_running_cand != 0
+            && self.scratch.sdsa_running_min != 0
+            && self.scratch.sdsa_running_cnt != 0
+            && self.kernels.has_sdsa_kslice_panel();
 
-            if !skip_idx_q {
-                let t_sc = if sync_sub { Some(Instant::now()) } else { None };
-                self.kernels.sdsa_idx_scores(
+        if can_kslice_panel {
+            let l2_target_q = (8_388_608usize / k_slice.max(1)).max(32);
+            let q_sub_cap = ((max_q_fit.min(l2_target_q) / 32) * 32).clamp(32, 256);
+
+            let t_qp = if sync_sub { Some(Instant::now()) } else { None };
+            self.kernels.sdsa_idx_query_panels(
+                stream,
+                SdsaIdxQueryPanelsParams {
+                    qf: self.scratch.sdsa_qf,
+                    q_panels_out: self.scratch.sdsa_q_panels,
+                    num_queries: num_tokens as u32,
+                    enable_pdl,
+                },
+            )?;
+            if let Some(t0) = t_qp {
+                self.rt.blocking_sync_compute()?;
+                self.sub_timers
+                    .sdsa_scores_ns
+                    .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+
+            let mut k_end = kv_bucket;
+            while k_end > 0 {
+                let k_start = k_end.saturating_sub(k_slice);
+                let k_count = k_end - k_start;
+                let scores_stride = k_count.next_multiple_of(4);
+                let is_first_slice = k_end == kv_bucket;
+                let is_last_slice = k_start == 0;
+
+                let t_kp = if sync_sub { Some(Instant::now()) } else { None };
+                self.kernels.sdsa_idx_key_panels_slice(
                     stream,
-                    SdsaIdxScoresParams {
-                        qf: qf_sub,
-                        qw: qw_sub,
+                    SdsaIdxKeyPanelsSliceParams {
                         kv_pages: self.arena.base_ptr,
                         block_tables: block_tables_ptr,
                         kv_lens: kv_lens_ptr,
-                        q_positions: pos_sub,
-                        seq_ids: seq_sub,
-                        scores_out: self.scratch.sdsa_scores,
-                        num_queries: sub_q as u32,
-                        max_kv_len: kv_bucket as u32,
-                        scores_stride: scores_stride as u32,
-                        idx_heads: idx_h as u32,
-                        idx_dim: idx_d as u32,
+                        panels_out: self.scratch.sdsa_k_panels,
+                        seq_id: 0,
+                        k_start: k_start as u32,
+                        k_count: k_count as u32,
                         page_bytes: self.kv_layout.page_bytes as u32,
                         tokens_per_page: self.kv_layout.tokens_per_page as u32,
                         idx_offset_in_page: self.kv_layout.indexer_region_offset as u32,
                         block_table_stride: block_table_stride as u32,
-                        causal: true,
                         enable_pdl,
                     },
                 )?;
-                if let Some(t0) = t_sc {
+                if let Some(t0) = t_kp {
                     self.rt.blocking_sync_compute()?;
                     self.sub_timers
                         .sdsa_scores_ns
                         .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
-            }
 
-            let t_tk = if sync_sub { Some(Instant::now()) } else { None };
-            self.kernels.sdsa_idx_topk(
-                stream,
-                SdsaIdxTopkParams {
-                    scores: self.scratch.sdsa_scores,
-                    kv_lens: kv_lens_ptr,
-                    q_positions: pos_sub,
-                    seq_ids: seq_sub,
-                    out_indices: sel_idx_sub,
-                    out_counts: sel_cnt_sub,
-                    num_queries: sub_q as u32,
-                    scores_stride: scores_stride as u32,
-                    top_k: self.m5_config.idx_top_k as u32,
-                    causal: true,
-                    enable_pdl,
-                    scratch: self.scratch.sdsa_topk_scratch,
-                    scratch_bytes: self.scratch.sdsa_topk_scratch_bytes,
-                },
-            )?;
-            if let Some(t0) = t_tk {
-                self.rt.blocking_sync_compute()?;
-                self.sub_timers
-                    .sdsa_topk_ns
-                    .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            }
+                let mut q_off = 0usize;
+                while q_off < num_tokens {
+                    let sub_q = (num_tokens - q_off).min(q_sub_cap);
+                    let q_panels_sub =
+                        self.scratch.sdsa_q_panels + (q_off * SDSA_QUERY_PANEL_ROW_BYTES) as u64;
+                    let qw_sub = self.scratch.sdsa_qw + (q_off * idx_h * 4) as u64;
+                    let pos_sub = if positions_ptr != 0 {
+                        positions_ptr + (q_off * 4) as u64
+                    } else {
+                        0
+                    };
+                    let run_cand_sub = self.scratch.sdsa_running_cand
+                        + (q_off * self.m5_config.idx_top_k * 8) as u64;
+                    let run_min_sub = self.scratch.sdsa_running_min + (q_off * 4) as u64;
+                    let run_cnt_sub = self.scratch.sdsa_running_cnt + (q_off * 4) as u64;
+                    let sel_idx_sub = self.scratch.sdsa_sel_indices
+                        + (q_off * self.m5_config.idx_top_k * 4) as u64;
+                    let sel_cnt_sub = self.scratch.sdsa_sel_counts + (q_off * 4) as u64;
 
-            let q_sub = self.scratch.sdsa_qkv + (q_off * qkv_stride * 4) as u64;
-            let cat_sub = self.scratch.sdsa_attn_cat + (q_off * q_dim * 4) as u64;
-            let t_at = if sync_sub { Some(Instant::now()) } else { None };
-            self.kernels.sdsa_attend_with_scratch(
-                stream,
-                SdsaAttendParams {
-                    q: q_sub,
-                    kv_pages: self.arena.base_ptr,
-                    block_tables: block_tables_ptr,
-                    sel_indices: sel_idx_sub,
-                    sel_counts: sel_cnt_sub,
-                    seq_ids: seq_sub,
-                    out: cat_sub,
-                    num_queries: sub_q as u32,
-                    q_stride: qkv_stride as u32,
-                    top_k_stride: self.m5_config.idx_top_k as u32,
-                    num_q_heads: n_heads as u32,
-                    head_dim: hd as u32,
-                    page_bytes: self.kv_layout.page_bytes as u32,
-                    tokens_per_page: self.kv_layout.tokens_per_page as u32,
-                    kv_offset_in_page: self.kv_layout.kv_region_offset as u32,
-                    block_table_stride: block_table_stride as u32,
-                    scale: 1.0f32 / (hd as f32).sqrt(),
-                    is_bf16_kv: false,
-                    enable_pdl,
-                },
-                self.scratch.sdsa_topk_scratch,
-                self.scratch.sdsa_topk_scratch_bytes,
-                kv_bucket.min(self.m5_config.idx_top_k) as u32,
-            )?;
-            if let Some(t0) = t_at {
-                self.rt.blocking_sync_compute()?;
-                self.sub_timers
-                    .sdsa_attend_ns
-                    .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    let t_sc = if sync_sub { Some(Instant::now()) } else { None };
+                    self.kernels.sdsa_idx_panel_scores(
+                        stream,
+                        SdsaIdxPanelScoresParams {
+                            q_panels: q_panels_sub,
+                            qw: qw_sub,
+                            kv_lens: kv_lens_ptr,
+                            q_positions: pos_sub,
+                            seq_ids: 0,
+                            k_panels: self.scratch.sdsa_k_panels,
+                            scores_out: self.scratch.sdsa_scores,
+                            sub_q: sub_q as u32,
+                            k_start: k_start as u32,
+                            k_count: k_count as u32,
+                            scores_stride: scores_stride as u32,
+                            top_k: self.m5_config.idx_top_k as u32,
+                            causal: true,
+                            stream_stores: false,
+                            enable_pdl,
+                        },
+                    )?;
+                    if let Some(t0) = t_sc {
+                        self.rt.blocking_sync_compute()?;
+                        self.sub_timers
+                            .sdsa_scores_ns
+                            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+
+                    let t_tk = if sync_sub { Some(Instant::now()) } else { None };
+                    self.kernels.sdsa_idx_topk_running_sampled(
+                        stream,
+                        SdsaIdxTopkRunningSampledParams {
+                            scores: self.scratch.sdsa_scores,
+                            kv_lens: kv_lens_ptr,
+                            q_positions: pos_sub,
+                            seq_ids: 0,
+                            running_cand: run_cand_sub,
+                            running_min: run_min_sub,
+                            running_cnt: run_cnt_sub,
+                            out_indices: sel_idx_sub,
+                            out_counts: sel_cnt_sub,
+                            sub_q: sub_q as u32,
+                            k_start: k_start as u32,
+                            k_count: k_count as u32,
+                            scores_stride: scores_stride as u32,
+                            top_k: self.m5_config.idx_top_k as u32,
+                            causal: true,
+                            is_first_slice,
+                            is_last_slice,
+                            reverse_slices: true,
+                            enable_pdl,
+                        },
+                    )?;
+                    if let Some(t0) = t_tk {
+                        self.rt.blocking_sync_compute()?;
+                        self.sub_timers
+                            .sdsa_topk_ns
+                            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                    q_off += sub_q;
+                }
+                k_end = k_start;
             }
-            q_off += sub_q;
+        } else {
+            let scores_stride = kv_bucket.max(1);
+            let max_q_per_sub = (self.scratch.sdsa_scores_cap_elems / scores_stride).max(1);
+            let mut q_off = 0usize;
+            while q_off < num_tokens {
+                let sub_q = (num_tokens - q_off).min(max_q_per_sub);
+                let qf_sub = self.scratch.sdsa_qf + (q_off * idx_h * idx_d * 4) as u64;
+                let qw_sub = self.scratch.sdsa_qw + (q_off * idx_h * 4) as u64;
+                let pos_sub = if positions_ptr != 0 {
+                    positions_ptr + (q_off * 4) as u64
+                } else {
+                    0
+                };
+                let seq_sub = if seq_ids_ptr != 0 {
+                    seq_ids_ptr + (q_off * 4) as u64
+                } else {
+                    0
+                };
+                let sel_idx_sub =
+                    self.scratch.sdsa_sel_indices + (q_off * self.m5_config.idx_top_k * 4) as u64;
+                let sel_cnt_sub = self.scratch.sdsa_sel_counts + (q_off * 4) as u64;
+
+                if !skip_idx_q {
+                    let t_sc = if sync_sub { Some(Instant::now()) } else { None };
+                    self.kernels.sdsa_idx_scores(
+                        stream,
+                        SdsaIdxScoresParams {
+                            qf: qf_sub,
+                            qw: qw_sub,
+                            kv_pages: self.arena.base_ptr,
+                            block_tables: block_tables_ptr,
+                            kv_lens: kv_lens_ptr,
+                            q_positions: pos_sub,
+                            seq_ids: seq_sub,
+                            scores_out: self.scratch.sdsa_scores,
+                            num_queries: sub_q as u32,
+                            max_kv_len: kv_bucket as u32,
+                            scores_stride: scores_stride as u32,
+                            idx_heads: idx_h as u32,
+                            idx_dim: idx_d as u32,
+                            page_bytes: self.kv_layout.page_bytes as u32,
+                            tokens_per_page: self.kv_layout.tokens_per_page as u32,
+                            idx_offset_in_page: self.kv_layout.indexer_region_offset as u32,
+                            block_table_stride: block_table_stride as u32,
+                            causal: true,
+                            enable_pdl,
+                        },
+                    )?;
+                    if let Some(t0) = t_sc {
+                        self.rt.blocking_sync_compute()?;
+                        self.sub_timers
+                            .sdsa_scores_ns
+                            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                }
+
+                let t_tk = if sync_sub { Some(Instant::now()) } else { None };
+                self.kernels.sdsa_idx_topk(
+                    stream,
+                    SdsaIdxTopkParams {
+                        scores: self.scratch.sdsa_scores,
+                        kv_lens: kv_lens_ptr,
+                        q_positions: pos_sub,
+                        seq_ids: seq_sub,
+                        out_indices: sel_idx_sub,
+                        out_counts: sel_cnt_sub,
+                        num_queries: sub_q as u32,
+                        scores_stride: scores_stride as u32,
+                        top_k: self.m5_config.idx_top_k as u32,
+                        causal: true,
+                        enable_pdl,
+                        scratch: self.scratch.sdsa_topk_scratch,
+                        scratch_bytes: self.scratch.sdsa_topk_scratch_bytes,
+                    },
+                )?;
+                if let Some(t0) = t_tk {
+                    self.rt.blocking_sync_compute()?;
+                    self.sub_timers
+                        .sdsa_topk_ns
+                        .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+                q_off += sub_q;
+            }
+        }
+
+        let t_at = if sync_sub { Some(Instant::now()) } else { None };
+        self.kernels.sdsa_attend_with_scratch(
+            stream,
+            SdsaAttendParams {
+                q: self.scratch.sdsa_qkv,
+                kv_pages: self.arena.base_ptr,
+                block_tables: block_tables_ptr,
+                sel_indices: self.scratch.sdsa_sel_indices,
+                sel_counts: self.scratch.sdsa_sel_counts,
+                seq_ids: seq_ids_ptr,
+                out: self.scratch.sdsa_attn_cat,
+                num_queries: num_tokens as u32,
+                q_stride: qkv_stride as u32,
+                top_k_stride: self.m5_config.idx_top_k as u32,
+                num_q_heads: n_heads as u32,
+                head_dim: hd as u32,
+                page_bytes: self.kv_layout.page_bytes as u32,
+                tokens_per_page: self.kv_layout.tokens_per_page as u32,
+                kv_offset_in_page: self.kv_layout.kv_region_offset as u32,
+                block_table_stride: block_table_stride as u32,
+                scale: 1.0f32 / (hd as f32).sqrt(),
+                is_bf16_kv: false,
+                enable_pdl,
+            },
+            self.scratch.sdsa_topk_scratch,
+            self.scratch.sdsa_topk_scratch_bytes,
+            kv_bucket.min(self.m5_config.idx_top_k) as u32,
+        )?;
+        if let Some(t0) = t_at {
+            self.rt.blocking_sync_compute()?;
+            self.sub_timers
+                .sdsa_attend_ns
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
 
         let t_sl1 = if sync_sub { Some(Instant::now()) } else { None };

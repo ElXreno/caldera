@@ -602,6 +602,78 @@ pub struct SdsaIdxScoresParams {
     pub enable_pdl: bool,
 }
 
+pub const SDSA_KEY_PANEL_KEYS: usize = 128;
+pub const SDSA_KEY_PANEL_BYTES: usize = 4224 * 4;
+pub const SDSA_QUERY_PANEL_ROW_BYTES: usize = 512;
+pub const SDSA_TOPK_RUNNING_SAMPLED_MAX_TOP_K: usize = 2048;
+pub const SDSA_TOPK_RUNNING_SAMPLED_SMEM_BYTES: u32 = 49_312;
+
+#[derive(Debug, Clone, Copy)]
+pub struct SdsaIdxKeyPanelsSliceParams {
+    pub kv_pages: CuDevicePtr,
+    pub block_tables: CuDevicePtr,
+    pub kv_lens: CuDevicePtr,
+    pub panels_out: CuDevicePtr,
+    pub seq_id: u32,
+    pub k_start: u32,
+    pub k_count: u32,
+    pub page_bytes: u32,
+    pub tokens_per_page: u32,
+    pub idx_offset_in_page: u32,
+    pub block_table_stride: u32,
+    pub enable_pdl: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SdsaIdxQueryPanelsParams {
+    pub qf: CuDevicePtr,
+    pub q_panels_out: CuDevicePtr,
+    pub num_queries: u32,
+    pub enable_pdl: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SdsaIdxPanelScoresParams {
+    pub q_panels: CuDevicePtr,
+    pub qw: CuDevicePtr,
+    pub kv_lens: CuDevicePtr,
+    pub q_positions: CuDevicePtr,
+    pub seq_ids: CuDevicePtr,
+    pub k_panels: CuDevicePtr,
+    pub scores_out: CuDevicePtr,
+    pub sub_q: u32,
+    pub k_start: u32,
+    pub k_count: u32,
+    pub scores_stride: u32,
+    pub top_k: u32,
+    pub causal: bool,
+    pub stream_stores: bool,
+    pub enable_pdl: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SdsaIdxTopkRunningSampledParams {
+    pub scores: CuDevicePtr,
+    pub kv_lens: CuDevicePtr,
+    pub q_positions: CuDevicePtr,
+    pub seq_ids: CuDevicePtr,
+    pub running_cand: CuDevicePtr,
+    pub running_min: CuDevicePtr,
+    pub running_cnt: CuDevicePtr,
+    pub out_indices: CuDevicePtr,
+    pub out_counts: CuDevicePtr,
+    pub sub_q: u32,
+    pub k_start: u32,
+    pub k_count: u32,
+    pub scores_stride: u32,
+    pub top_k: u32,
+    pub causal: bool,
+    pub is_first_slice: bool,
+    pub is_last_slice: bool,
+    pub reverse_slices: bool,
+    pub enable_pdl: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct SdsaIdxTopkParams {
     pub scores: CuDevicePtr,
@@ -2117,6 +2189,10 @@ pub struct KernelLibrary {
     mxfp4_moe_prefill_gemm_pq_64x32_fn: Option<CuFunction>,
     sdsa_idx_scores_qmma_fn: Option<CuFunction>,
     sdsa_idx_scores_decode_qmma_fn: Option<CuFunction>,
+    sdsa_idx_key_panels_slice_fn: Option<CuFunction>,
+    sdsa_idx_query_panels_fn: Option<CuFunction>,
+    sdsa_idx_panel_scores_fn: Option<CuFunction>,
+    sdsa_idx_topk_running_sampled_fn: Option<CuFunction>,
     sdsa_attend_flash16_fn: Option<CuFunction>,
     gdp_gram_tf32_fn: Option<CuFunction>,
     gdp_scan_prompt_tf32_fn: Option<CuFunction>,
@@ -2702,6 +2778,10 @@ impl KernelLibrary {
                 mxfp4_moe_prefill_gemm_pq_64x32_fn,
                 sdsa_idx_scores_qmma_fn,
                 sdsa_idx_scores_decode_qmma_fn,
+                sdsa_idx_key_panels_slice_fn,
+                sdsa_idx_query_panels_fn,
+                sdsa_idx_panel_scores_fn,
+                sdsa_idx_topk_running_sampled_fn,
                 sdsa_attend_flash16_fn,
                 gdp_gram_tf32_fn,
                 gdp_scan_prompt_tf32_fn,
@@ -2753,6 +2833,26 @@ impl KernelLibrary {
                     Some(load_module_fn(rt, m, "mxfp4_moe_prefill_gemm_pq_64x32")?),
                     Some(load_module_fn(rt, m, "sdsa_idx_scores_qmma")?),
                     Some(load_module_fn(rt, m, "sdsa_idx_scores_decode_qmma")?),
+                    Some(load_module_fn(rt, m, "sdsa_idx_key_panels_slice")?),
+                    Some(load_module_fn(rt, m, "sdsa_idx_query_panels")?),
+                    Some(load_module_fn(rt, m, "sdsa_idx_panel_scores")?),
+                    {
+                        let f = load_module_fn(rt, m, "sdsa_idx_topk_running_sampled")?;
+                        if rt
+                            .set_func_max_dynamic_smem(
+                                f,
+                                SDSA_TOPK_RUNNING_SAMPLED_SMEM_BYTES as usize,
+                            )
+                            .is_ok()
+                        {
+                            unsafe {
+                                let _ = (rt.api.cu_func_set_attribute)(f, 9, 100);
+                            }
+                            Some(f)
+                        } else {
+                            None
+                        }
+                    },
                     {
                         let f = load_module_fn(rt, m, "sdsa_attend_flash16")?;
                         unsafe {
@@ -2767,7 +2867,7 @@ impl KernelLibrary {
                 (
                     None, None, None, None, None, None, None, None, None, None, None, None, None,
                     None, None, None, None, None, None, None, None, None, None, None, None, None,
-                    None, None,
+                    None, None, None, None, None, None,
                 )
             };
 
@@ -3220,6 +3320,10 @@ impl KernelLibrary {
                 mxfp4_moe_prefill_gemm_pq_64x32_fn,
                 sdsa_idx_scores_qmma_fn,
                 sdsa_idx_scores_decode_qmma_fn,
+                sdsa_idx_key_panels_slice_fn,
+                sdsa_idx_query_panels_fn,
+                sdsa_idx_panel_scores_fn,
+                sdsa_idx_topk_running_sampled_fn,
                 sdsa_attend_flash16_fn,
                 gdp_gram_tf32_fn,
                 gdp_scan_prompt_tf32_fn,
@@ -3415,6 +3519,16 @@ impl KernelLibrary {
             (
                 "sdsa_idx_scores_decode_qmma",
                 self.sdsa_idx_scores_decode_qmma_fn,
+            ),
+            (
+                "sdsa_idx_key_panels_slice",
+                self.sdsa_idx_key_panels_slice_fn,
+            ),
+            ("sdsa_idx_query_panels", self.sdsa_idx_query_panels_fn),
+            ("sdsa_idx_panel_scores", self.sdsa_idx_panel_scores_fn),
+            (
+                "sdsa_idx_topk_running_sampled",
+                self.sdsa_idx_topk_running_sampled_fn,
             ),
             ("sdsa_idx_topk", Some(self.sdsa_idx_topk_fn)),
             (
@@ -6644,6 +6758,177 @@ impl KernelLibrary {
         ];
         let cfg = PdlLaunchConfig::new([p.num_queries, 1, 1], [512, 1, 1], 0, p.enable_pdl);
         unsafe { cfg.launch(&self.rt, self.sdsa_idx_topk_fn, stream, &mut args) }
+    }
+
+    pub fn has_sdsa_kslice_panel(&self) -> bool {
+        self.sdsa_idx_key_panels_slice_fn.is_some()
+            && self.sdsa_idx_query_panels_fn.is_some()
+            && self.sdsa_idx_panel_scores_fn.is_some()
+            && self.sdsa_idx_topk_running_sampled_fn.is_some()
+    }
+
+    pub fn sdsa_idx_key_panels_slice(
+        &self,
+        stream: CuStream,
+        mut p: SdsaIdxKeyPanelsSliceParams,
+    ) -> Result<(), CudaError> {
+        if p.k_count == 0 {
+            return Ok(());
+        }
+        if (p.panels_out & 15) != 0 {
+            return Err(CudaError::InvalidArg(
+                "sdsa_idx_key_panels_slice panels_out must be 16-byte aligned".to_string(),
+            ));
+        }
+        let func = self.sdsa_idx_key_panels_slice_fn.ok_or_else(|| {
+            CudaError::Unsupported("sdsa_idx_key_panels_slice requires SM120".to_string())
+        })?;
+        let mut pdl = u32::from(p.enable_pdl);
+        let mut args: [*mut c_void; 12] = [
+            &mut p.kv_pages as *mut CuDevicePtr as *mut c_void,
+            &mut p.block_tables as *mut CuDevicePtr as *mut c_void,
+            &mut p.kv_lens as *mut CuDevicePtr as *mut c_void,
+            &mut p.panels_out as *mut CuDevicePtr as *mut c_void,
+            &mut p.seq_id as *mut u32 as *mut c_void,
+            &mut p.k_start as *mut u32 as *mut c_void,
+            &mut p.k_count as *mut u32 as *mut c_void,
+            &mut p.page_bytes as *mut u32 as *mut c_void,
+            &mut p.tokens_per_page as *mut u32 as *mut c_void,
+            &mut p.idx_offset_in_page as *mut u32 as *mut c_void,
+            &mut p.block_table_stride as *mut u32 as *mut c_void,
+            &mut pdl as *mut u32 as *mut c_void,
+        ];
+        let grid_x = p.k_count.div_ceil(SDSA_KEY_PANEL_KEYS as u32);
+        let cfg = PdlLaunchConfig::new([grid_x, 1, 1], [256, 1, 1], 0, p.enable_pdl);
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
+    }
+
+    pub fn sdsa_idx_query_panels(
+        &self,
+        stream: CuStream,
+        mut p: SdsaIdxQueryPanelsParams,
+    ) -> Result<(), CudaError> {
+        if p.num_queries == 0 {
+            return Ok(());
+        }
+        if (p.qf & 15) != 0 || (p.q_panels_out & 15) != 0 {
+            return Err(CudaError::InvalidArg(
+                "sdsa_idx_query_panels qf and q_panels_out must be 16-byte aligned".to_string(),
+            ));
+        }
+        let func = self.sdsa_idx_query_panels_fn.ok_or_else(|| {
+            CudaError::Unsupported("sdsa_idx_query_panels requires SM120".to_string())
+        })?;
+        let mut pdl = u32::from(p.enable_pdl);
+        let mut args: [*mut c_void; 4] = [
+            &mut p.qf as *mut CuDevicePtr as *mut c_void,
+            &mut p.q_panels_out as *mut CuDevicePtr as *mut c_void,
+            &mut p.num_queries as *mut u32 as *mut c_void,
+            &mut pdl as *mut u32 as *mut c_void,
+        ];
+        let grid_x = p.num_queries.div_ceil(32);
+        let cfg = PdlLaunchConfig::new([grid_x, 1, 1], [256, 1, 1], 0, p.enable_pdl);
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
+    }
+
+    pub fn sdsa_idx_panel_scores(
+        &self,
+        stream: CuStream,
+        mut p: SdsaIdxPanelScoresParams,
+    ) -> Result<(), CudaError> {
+        if p.sub_q == 0 || p.k_count == 0 {
+            return Ok(());
+        }
+        if (p.q_panels & 15) != 0 || (p.k_panels & 15) != 0 {
+            return Err(CudaError::InvalidArg(
+                "sdsa_idx_panel_scores q_panels and k_panels must be 16-byte aligned".to_string(),
+            ));
+        }
+        if p.scores_stride < p.k_count {
+            return Err(CudaError::InvalidArg(format!(
+                "sdsa_idx_panel_scores scores_stride {} < k_count {}",
+                p.scores_stride, p.k_count
+            )));
+        }
+        let func = self.sdsa_idx_panel_scores_fn.ok_or_else(|| {
+            CudaError::Unsupported("sdsa_idx_panel_scores requires SM120".to_string())
+        })?;
+        let mut causal = u32::from(p.causal);
+        let mut stream_stores = u32::from(p.stream_stores);
+        let mut pdl = u32::from(p.enable_pdl);
+        let mut args: [*mut c_void; 15] = [
+            &mut p.q_panels as *mut CuDevicePtr as *mut c_void,
+            &mut p.qw as *mut CuDevicePtr as *mut c_void,
+            &mut p.kv_lens as *mut CuDevicePtr as *mut c_void,
+            &mut p.q_positions as *mut CuDevicePtr as *mut c_void,
+            &mut p.seq_ids as *mut CuDevicePtr as *mut c_void,
+            &mut p.k_panels as *mut CuDevicePtr as *mut c_void,
+            &mut p.scores_out as *mut CuDevicePtr as *mut c_void,
+            &mut p.sub_q as *mut u32 as *mut c_void,
+            &mut p.k_start as *mut u32 as *mut c_void,
+            &mut p.k_count as *mut u32 as *mut c_void,
+            &mut p.scores_stride as *mut u32 as *mut c_void,
+            &mut p.top_k as *mut u32 as *mut c_void,
+            &mut causal as *mut u32 as *mut c_void,
+            &mut stream_stores as *mut u32 as *mut c_void,
+            &mut pdl as *mut u32 as *mut c_void,
+        ];
+        let grid_x = p.k_count.div_ceil(SDSA_KEY_PANEL_KEYS as u32);
+        let grid_y = p.sub_q.div_ceil(32);
+        let cfg = PdlLaunchConfig::new([grid_x, grid_y, 1], [256, 1, 1], 0, p.enable_pdl);
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
+    }
+
+    pub fn sdsa_idx_topk_running_sampled(
+        &self,
+        stream: CuStream,
+        mut p: SdsaIdxTopkRunningSampledParams,
+    ) -> Result<(), CudaError> {
+        if p.sub_q == 0 || p.top_k == 0 {
+            return Ok(());
+        }
+        if p.top_k as usize > SDSA_TOPK_RUNNING_SAMPLED_MAX_TOP_K {
+            return Err(CudaError::InvalidArg(format!(
+                "sdsa_idx_topk_running_sampled top_k {} > {}",
+                p.top_k, SDSA_TOPK_RUNNING_SAMPLED_MAX_TOP_K
+            )));
+        }
+        let func = self.sdsa_idx_topk_running_sampled_fn.ok_or_else(|| {
+            CudaError::Unsupported("sdsa_idx_topk_running_sampled requires SM120".to_string())
+        })?;
+        let mut causal = u32::from(p.causal);
+        let mut is_first = u32::from(p.is_first_slice);
+        let mut is_last = u32::from(p.is_last_slice);
+        let mut reverse_slices = u32::from(p.reverse_slices);
+        let mut pdl = u32::from(p.enable_pdl);
+        let mut args: [*mut c_void; 19] = [
+            &mut p.scores as *mut CuDevicePtr as *mut c_void,
+            &mut p.kv_lens as *mut CuDevicePtr as *mut c_void,
+            &mut p.q_positions as *mut CuDevicePtr as *mut c_void,
+            &mut p.seq_ids as *mut CuDevicePtr as *mut c_void,
+            &mut p.running_cand as *mut CuDevicePtr as *mut c_void,
+            &mut p.running_min as *mut CuDevicePtr as *mut c_void,
+            &mut p.running_cnt as *mut CuDevicePtr as *mut c_void,
+            &mut p.out_indices as *mut CuDevicePtr as *mut c_void,
+            &mut p.out_counts as *mut CuDevicePtr as *mut c_void,
+            &mut p.sub_q as *mut u32 as *mut c_void,
+            &mut p.k_start as *mut u32 as *mut c_void,
+            &mut p.k_count as *mut u32 as *mut c_void,
+            &mut p.scores_stride as *mut u32 as *mut c_void,
+            &mut p.top_k as *mut u32 as *mut c_void,
+            &mut causal as *mut u32 as *mut c_void,
+            &mut is_first as *mut u32 as *mut c_void,
+            &mut is_last as *mut u32 as *mut c_void,
+            &mut reverse_slices as *mut u32 as *mut c_void,
+            &mut pdl as *mut u32 as *mut c_void,
+        ];
+        let cfg = PdlLaunchConfig::new(
+            [p.sub_q, 1, 1],
+            [512, 1, 1],
+            SDSA_TOPK_RUNNING_SAMPLED_SMEM_BYTES,
+            p.enable_pdl,
+        );
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn sdsa_attend_splitk_scratch_bytes(max_queries: u32, num_q_heads: u32) -> usize {

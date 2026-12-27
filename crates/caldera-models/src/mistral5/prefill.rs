@@ -18,8 +18,9 @@ use caldera_cuda::{
     EagerDebugTap, GpuBuffer, HostExpertDiskFallback, MXFP4_QUANT3_BLOCK_BYTES,
     MxFp4MoePrefillGroupedGemmParams, MxFp4MoePrefillGroupedGemmPrequantParams, MxFp4MoeW4A8Params,
     MxFp4QuantizeXParams, MxFp4W4A8PlanBlocksParams, MxFp8DensePlanesParams, MxFp8DenseRelu2Params,
-    MxFp8QuantizePlanesParams, MxVheadParams, OwnedCuEvent, Relu2Q81Params, TapRequest,
-    WideResidualStepAbl4Params, WideResidualStepParams, mxfp4_w4a8_block_tokens,
+    MxFp8QuantizePlanesParams, MxVheadParams, OwnedCuEvent, Relu2Q81Params, SDSA_KEY_PANEL_BYTES,
+    SDSA_KEY_PANEL_KEYS, SDSA_QUERY_PANEL_ROW_BYTES, SDSA_TOPK_RUNNING_SAMPLED_MAX_TOP_K,
+    TapRequest, WideResidualStepAbl4Params, WideResidualStepParams, mxfp4_w4a8_block_tokens,
     mxfp8_planes_bytes, mxfp8_planes_scale_offset,
 };
 use caldera_formats::DenseLoraTarget;
@@ -2062,18 +2063,63 @@ impl Mistral5Model {
 
         u_cur = union_base;
         let off_sdsa_qkv = u_res(&mut u_cur, chunk_cap * (attn_q_dim + 2 * attn_kv_dim) * 4);
+        let off_sdsa_qf = u_res(&mut u_cur, chunk_cap * idx_h * idx_d * 4);
+        let off_sdsa_qw = u_res(&mut u_cur, chunk_cap * idx_h * 4);
+        let off_sdsa_sel_indices = u_res(&mut u_cur, chunk_cap * self.m5_config.idx_top_k * 4);
+        let off_sdsa_sel_counts = u_res(&mut u_cur, chunk_cap * 4);
+        let off_sdsa_topk_scratch = u_res(&mut u_cur, self.scratch.sdsa_topk_scratch_bytes);
+        let sdsa_phase_base = align_up(u_cur, TENSOR_ALIGN);
+
+        u_cur = sdsa_phase_base;
         let off_sdsa_ln_q = u_res(&mut u_cur, chunk_cap * e * 4);
         let off_sdsa_idx_q = u_res(&mut u_cur, chunk_cap * idx_h * idx_d * 4);
         let off_sdsa_idx_kw = u_res(&mut u_cur, chunk_cap * self.idx_kw_rows * 4);
-        let off_sdsa_qf = u_res(&mut u_cur, chunk_cap * idx_h * idx_d * 4);
-        let off_sdsa_qw = u_res(&mut u_cur, chunk_cap * idx_h * 4);
-        let off_sdsa_attn_cat = u_res(&mut u_cur, chunk_cap * attn_q_dim * 4);
-        let off_sdsa_sel_indices = u_res(&mut u_cur, chunk_cap * self.m5_config.idx_top_k * 4);
-        let off_sdsa_sel_counts = u_res(&mut u_cur, chunk_cap * 4);
+        let mut sdsa_phase_end = u_cur;
+
+        u_cur = sdsa_phase_base;
         let wide_sdsa_scores_elems = (16 * 1_048_576usize).max(self.scratch.sdsa_scores_cap_elems);
         let off_sdsa_scores = u_res(&mut u_cur, wide_sdsa_scores_elems * 4);
-        let off_sdsa_topk_scratch = u_res(&mut u_cur, self.scratch.sdsa_topk_scratch_bytes);
-        union_end = union_end.max(u_cur);
+        let can_wide_kslice = self.rt.info.is_sm120()
+            && idx_h == 4
+            && idx_d == 128
+            && self.m5_config.idx_top_k <= SDSA_TOPK_RUNNING_SAMPLED_MAX_TOP_K;
+        let (
+            wide_k_panels_cap_keys,
+            off_sdsa_k_panels,
+            off_sdsa_q_panels,
+            off_sdsa_running_cand,
+            off_sdsa_running_min,
+            off_sdsa_running_cnt,
+        ) = if can_wide_kslice {
+            let k_cap = self
+                .m5_config
+                .context_length
+                .min(65_536)
+                .next_multiple_of(SDSA_KEY_PANEL_KEYS);
+            let kp_bytes = (k_cap / SDSA_KEY_PANEL_KEYS) * SDSA_KEY_PANEL_BYTES;
+            let qp_bytes = chunk_cap.next_multiple_of(32) * SDSA_QUERY_PANEL_ROW_BYTES;
+            let o_kp = u_res(&mut u_cur, kp_bytes);
+            let o_qp = u_res(&mut u_cur, qp_bytes);
+            let o_rc = u_res(&mut u_cur, chunk_cap * self.m5_config.idx_top_k * 8);
+            let o_rm = u_res(&mut u_cur, chunk_cap * 4);
+            let o_rn = u_res(&mut u_cur, chunk_cap * 4);
+            (
+                k_cap,
+                Some(o_kp),
+                Some(o_qp),
+                Some(o_rc),
+                Some(o_rm),
+                Some(o_rn),
+            )
+        } else {
+            (0, None, None, None, None, None)
+        };
+        sdsa_phase_end = sdsa_phase_end.max(u_cur);
+
+        u_cur = sdsa_phase_base;
+        let off_sdsa_attn_cat = u_res(&mut u_cur, chunk_cap * attn_q_dim * 4);
+        sdsa_phase_end = sdsa_phase_end.max(u_cur);
+        union_end = union_end.max(sdsa_phase_end);
 
         u_cur = union_base;
         let off_shexp_h = u_res(&mut u_cur, chunk_cap * exp_ff * 4);
@@ -2119,6 +2165,12 @@ impl Mistral5Model {
         s.sdsa_scores = loan_base + off_sdsa_scores as u64;
         s.sdsa_scores_cap_elems = wide_sdsa_scores_elems;
         s.sdsa_topk_scratch = loan_base + off_sdsa_topk_scratch as u64;
+        s.sdsa_k_panels = off_sdsa_k_panels.map_or(0, |o| loan_base + o as u64);
+        s.sdsa_k_panels_cap_keys = wide_k_panels_cap_keys;
+        s.sdsa_q_panels = off_sdsa_q_panels.map_or(0, |o| loan_base + o as u64);
+        s.sdsa_running_cand = off_sdsa_running_cand.map_or(0, |o| loan_base + o as u64);
+        s.sdsa_running_min = off_sdsa_running_min.map_or(0, |o| loan_base + o as u64);
+        s.sdsa_running_cnt = off_sdsa_running_cnt.map_or(0, |o| loan_base + o as u64);
         s.moe_router_logits = loan_base + off_moe_router_logits as u64;
         s.moe_expert_ids = loan_base + off_moe_expert_ids as u64;
         s.moe_expert_weights = loan_base + off_moe_expert_weights as u64;
