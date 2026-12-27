@@ -805,6 +805,15 @@ fn no_slots_in_vram(slots: &HashMap<String, Arc<ModelSlot>>) -> bool {
     })
 }
 
+fn sync_aux_vram_suppression(
+    slots: &HashMap<String, Arc<ModelSlot>>,
+    aux: Option<&Arc<AuxModelsHost>>,
+) {
+    if let Some(aux_ref) = aux {
+        let _ = aux_ref.set_vram_cache_suppressed(!no_slots_in_vram(slots));
+    }
+}
+
 fn release_device_if_all_cold(
     slots: &HashMap<String, Arc<ModelSlot>>,
     daemon_slot: &Mutex<Option<Arc<DaemonRuntime>>>,
@@ -1029,6 +1038,7 @@ impl ModelRegistryService {
                                 );
                             }
                         }
+                        sync_aux_vram_suppression(&slots_c, aux_c.as_ref());
                         let aux_still_due = aux_idle_unload_secs > 0
                             && aux_c.as_ref().is_some_and(|a| {
                                 (a.vram_cache_bytes() > 0
@@ -1473,6 +1483,12 @@ impl ModelRegistryService {
         } else {
             estimate_model_min_vram_bytes(&slot.entry)
         };
+        if let Some(ref aux) = self.aux
+            && aux.set_vram_cache_suppressed(true) > 0
+            && let Ok(broker) = daemon.vram_broker()
+        {
+            let _ = broker.release_all_free_slabs();
+        }
         self.ensure_vram_headroom_locked(&daemon, &slot.entry.id, needed_bytes, 0);
 
         let t0 = Instant::now();
@@ -1497,6 +1513,7 @@ impl ModelRegistryService {
         }
 
         let restored_bytes = promote_res.map_err(|e| {
+            sync_aux_vram_suppression(&self.slots, self.aux.as_ref());
             log_warn(
                 "registry",
                 &format!("promote failed model=\"{}\": {e}", slot.entry.id),
@@ -1577,6 +1594,12 @@ impl ModelRegistryService {
             true,
         );
         if !daemon.is_cpu_only() {
+            if let Some(ref aux) = self.aux
+                && aux.set_vram_cache_suppressed(true) > 0
+                && let Ok(broker) = daemon.vram_broker()
+            {
+                let _ = broker.release_all_free_slabs();
+            }
             self.ensure_vram_headroom_locked(
                 &daemon,
                 &entry.id,
@@ -1619,6 +1642,7 @@ impl ModelRegistryService {
         }
 
         let engine = Arc::new(engine_res.map_err(|e| {
+            sync_aux_vram_suppression(&self.slots, self.aux.as_ref());
             log_warn(
                 "registry",
                 &format!("model load failed model=\"{}\": {e}", entry.id),
@@ -1843,6 +1867,7 @@ impl Drop for ModelRegistryService {
         for slot in self.slots.values() {
             let _ = unload_slot_inner(slot, true);
         }
+        sync_aux_vram_suppression(&self.slots, self.aux.as_ref());
         let _ = release_device_if_all_cold(&self.slots, &self.daemon, self.aux.as_ref());
     }
 }
@@ -2050,6 +2075,7 @@ impl InferenceService for ModelRegistryService {
         } else {
             false
         };
+        sync_aux_vram_suppression(&self.slots, self.aux.as_ref());
         let (vram_used_mib, _) = self.current_vram_used_free_mib();
         Ok(IdleReleaseAck {
             released: any_released || dev_released,
@@ -2225,6 +2251,7 @@ impl InferenceService for ModelRegistryService {
                 &format!("unloaded model=\"{}\" on control request", entry.id),
             );
             let _ = release_device_if_all_cold(&self.slots, &self.daemon, self.aux.as_ref());
+            sync_aux_vram_suppression(&self.slots, self.aux.as_ref());
         }
         let (used, _) = self.current_vram_used_free_mib();
         Ok(IdleReleaseAck {
@@ -2239,7 +2266,9 @@ impl InferenceService for ModelRegistryService {
         let entry = self.resolve_entry(model_id)?;
         let slot = self.slot_for(&entry.id)?;
         let _life_guard = self.lifecycle_mu.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = demote_slot_inner(&slot, false)?;
+        let res = demote_slot_inner(&slot, false);
+        sync_aux_vram_suppression(&self.slots, self.aux.as_ref());
+        let _ = res?;
         Ok(slot.runtime_state())
     }
 }
@@ -2841,5 +2870,31 @@ mod tests {
             17 << 30,
             2 << 30,
         ));
+    }
+
+    #[test]
+    fn registry_no_slots_in_vram_tracks_slot_states() {
+        let raw = r#"{
+            "default_model": "m1",
+            "models": [
+                { "id": "m1", "model": "/nonexistent/m1.basalt" },
+                { "id": "m2", "model": "/nonexistent/m2.basalt" }
+            ]
+        }"#;
+        let cfg: ServeConfig = serde_json::from_str(raw).unwrap();
+        let svc = ModelRegistryService::from_config(&cfg, None).unwrap();
+        assert!(no_slots_in_vram(&svc.slots));
+
+        {
+            let mut inner = svc.slots["m1"].inner.lock().unwrap();
+            inner.state = ModelSlotState::CoResidentVram;
+        }
+        assert!(!no_slots_in_vram(&svc.slots));
+
+        {
+            let mut inner = svc.slots["m1"].inner.lock().unwrap();
+            inner.state = ModelSlotState::WarmRam;
+        }
+        assert!(no_slots_in_vram(&svc.slots));
     }
 }

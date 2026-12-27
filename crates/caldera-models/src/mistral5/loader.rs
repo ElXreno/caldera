@@ -3816,6 +3816,7 @@ impl Mistral5Model {
 
         self.dense_buf = GpuBuffer::empty(&self.rt);
         self.head_proxy_buf = GpuBuffer::empty(&self.rt);
+        self.head_proxy = 0;
         self.scratch_buf = GpuBuffer::empty(&self.rt);
         self.step_params_buf = GpuBuffer::empty(&self.rt);
         self.staging_buf = GpuBuffer::empty(&self.rt);
@@ -3841,6 +3842,7 @@ impl Mistral5Model {
                 self.phase_profile.arena_bytes = 0;
                 self.dense_buf = GpuBuffer::empty(&self.rt);
                 self.head_proxy_buf = GpuBuffer::empty(&self.rt);
+                self.head_proxy = 0;
                 self.scratch_buf = GpuBuffer::empty(&self.rt);
                 self.step_params_buf = GpuBuffer::empty(&self.rt);
                 self.staging_buf = GpuBuffer::empty(&self.rt);

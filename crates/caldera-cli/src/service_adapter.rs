@@ -251,6 +251,12 @@ impl AuxEmbedder {
         }
     }
 
+    fn set_vram_cache_suppressed(&self, suppressed: bool) {
+        if let Self::Cuda(m) = self {
+            m.set_vram_cache_suppressed(suppressed);
+        }
+    }
+
     fn vram_cache_bytes(&self) -> usize {
         match self {
             Self::Cuda(m) => m.vram_cache_bytes(),
@@ -283,6 +289,12 @@ impl AuxReranker {
         match self {
             Self::Cuda(m) => m.evict_vram_cache(),
             Self::Cpu(_) => 0,
+        }
+    }
+
+    fn set_vram_cache_suppressed(&self, suppressed: bool) {
+        if let Self::Cuda(m) = self {
+            m.set_vram_cache_suppressed(suppressed);
         }
     }
 
@@ -492,6 +504,7 @@ pub struct AuxModelsHost {
     in_flight: Arc<AtomicUsize>,
     evict_pending: Arc<AtomicBool>,
     evict_from_nvml: Arc<AtomicBool>,
+    vram_cache_suppressed: AtomicBool,
     created: u64,
     device_name: String,
     device_cc: String,
@@ -692,6 +705,7 @@ impl AuxModelsHost {
                 in_flight: Arc::new(AtomicUsize::new(0)),
                 evict_pending: Arc::new(AtomicBool::new(false)),
                 evict_from_nvml: Arc::new(AtomicBool::new(false)),
+                vram_cache_suppressed: AtomicBool::new(false),
                 created,
                 device_name: "CPU".to_string(),
                 device_cc: "cpu".to_string(),
@@ -795,11 +809,31 @@ impl AuxModelsHost {
             in_flight,
             evict_pending,
             evict_from_nvml,
+            vram_cache_suppressed: AtomicBool::new(false),
             created,
             device_name,
             device_cc,
             vram_total_mib,
         })
+    }
+
+    pub fn set_vram_cache_suppressed(&self, suppressed: bool) -> usize {
+        self.vram_cache_suppressed
+            .store(suppressed, Ordering::Release);
+        {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref emb) = st.embedder {
+                emb.set_vram_cache_suppressed(suppressed);
+            }
+            if let Some(ref rr) = st.reranker {
+                rr.set_vram_cache_suppressed(suppressed);
+            }
+        }
+        if suppressed {
+            self.evict_vram_cache()
+        } else {
+            0
+        }
     }
 
     pub fn evict_vram_cache(&self) -> usize {
@@ -928,10 +962,13 @@ impl AuxModelsHost {
         } else {
             None
         };
+        let suppressed = self.vram_cache_suppressed.load(Ordering::Acquire);
         if let Some(emb) = new_embedder {
+            emb.set_vram_cache_suppressed(suppressed);
             st.embedder = Some(emb);
         }
         if let Some(rr) = new_reranker {
+            rr.set_vram_cache_suppressed(suppressed);
             st.reranker = Some(rr);
         }
         st.cuda = Some(AuxCudaState {

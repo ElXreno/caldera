@@ -13,7 +13,8 @@ use caldera_cuda::{
     MxFp4W4A8PlanBlocksParams, MxFp8DecodeGemvParams, MxFp8DecodeGemvPrequantParams,
     MxFp8DensePlanesParams, MxFp8DenseRelu2Params, MxFp8PrefillGemmParams,
     MxFp8PrefillGemmPrequantParams, MxFp8QuantizePlanesParams, MxFp8QuantizeXParams,
-    MxFp8SubsetLmHeadArgmaxParams, MxHeadProxyPackParams, MxScreenTop1Params, MxVheadParams,
+    MxFp8SubsetLmHeadArgmaxParams, MxHeadProxyPackParams, MxHeadProxyPackSubsetParams,
+    MxSampleLogitsTop64Params, MxScreenTop1Params, MxScreenTop1SubsetParams, MxVheadParams,
     PinnedHostMmap, Relu2Q81Params, RmsNormParams, SDSA_KEY_PANEL_BYTES, SDSA_KEY_PANEL_KEYS,
     SDSA_QUERY_PANEL_ROW_BYTES, SdsaAttendParams, SdsaIdxKeyPanelsSliceParams,
     SdsaIdxPanelScoresParams, SdsaIdxPrepareParams, SdsaIdxQueryPanelsParams, SdsaIdxScoresParams,
@@ -2516,7 +2517,12 @@ fn parity_mxfp8_prequant_decode_and_prefill() {
         );
     }
 
-    for &(n_sk, k_sk) in &[(131usize, 1536usize), (512usize, 3072usize)] {
+    for &(n_sk, k_sk) in &[
+        (131usize, 1536usize),
+        (512usize, 3072usize),
+        (2560usize, 1024usize),
+        (4112usize, 1024usize),
+    ] {
         let nc = k_sk / 128;
         let mut ws = vec![0u8; n_sk * nc * 132];
         for row in 0..n_sk {
@@ -6603,4 +6609,818 @@ fn bench_sdsa_kslice_vs_legacy_967k() {
         new_365 * 8.0 / 1000.0,
         legacy_365 / new_365,
     );
+}
+
+fn cpu_splitmix64_f64(seed: u64, step: u64) -> f64 {
+    let mut z = seed
+        .wrapping_add(step.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        .wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+}
+
+fn cpu_ref_sample_next_token_checked(
+    logits: &[f32],
+    temperature: f32,
+    top_p: f32,
+    top_k: usize,
+    min_p: f32,
+    seed: u64,
+    step: u64,
+) -> Option<(u32, f32)> {
+    if logits.is_empty() || logits.iter().any(|v| v.is_nan()) {
+        return None;
+    }
+    let mut best_idx = 0usize;
+    let mut best_val = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > best_val {
+            best_val = v;
+            best_idx = i;
+        }
+    }
+    if !best_val.is_finite() {
+        return None;
+    }
+    if temperature <= 0.0 {
+        let cut = best_val - 20.0;
+        let mut raw_sum = 0.0f32;
+        for &v in logits {
+            if v > cut {
+                raw_sum += (v - best_val).exp();
+            }
+        }
+        let p_max = if raw_sum > 0.0 { 1.0 / raw_sum } else { 1.0 };
+        return Some((best_idx as u32, p_max));
+    }
+    let inv_t = 1.0f64 / (temperature as f64).max(1e-6);
+    let scaled_max = (best_val as f64) * inv_t;
+    let mp = min_p.clamp(0.0, 1.0) as f64;
+    let tp = top_p.clamp(0.0, 1.0) as f64;
+    let min_p_cut = if mp > 0.0 {
+        mp.ln() - 1e-9
+    } else {
+        f64::NEG_INFINITY
+    };
+    let fast_cut = if mp > 0.0 {
+        min_p_cut.max(-30.0)
+    } else {
+        -14.0
+    };
+    let raw_cut_pmax = best_val - 20.5;
+    let raw_cut_prob = (best_val as f64 - 31.0 / inv_t) as f32;
+    let raw_cut_any = raw_cut_pmax.min(raw_cut_prob);
+
+    let mut probs: Vec<(u32, f64)> = Vec::new();
+    let mut raw_sum = 0.0f32;
+    let mut prob_sum = 0.0f64;
+    let mut fast_sum = 0.0f64;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > raw_cut_any && v.is_finite() {
+            let d_raw = v - best_val;
+            if d_raw > -20.0 {
+                raw_sum += d_raw.exp();
+            }
+            let d_t = (v as f64) * inv_t - scaled_max;
+            if d_t > -30.0 {
+                let p = d_t.exp();
+                prob_sum += p;
+                if d_t >= fast_cut {
+                    probs.push((i as u32, p));
+                    fast_sum += p;
+                }
+            }
+        }
+    }
+    let p_max = if raw_sum > 0.0 { 1.0 / raw_sum } else { 1.0 };
+    if prob_sum <= 0.0 {
+        return Some((best_idx as u32, p_max));
+    }
+    let u_unit = cpu_splitmix64_f64(seed, step);
+    let top_k_satisfied = top_k == 0 || probs.len() >= top_k;
+    let fast_sufficient = top_k_satisfied
+        && if mp > 0.0 {
+            fast_cut <= min_p_cut && !probs.is_empty()
+        } else if tp < 1.0 {
+            fast_sum >= (tp + 1e-12) * prob_sum
+        } else {
+            fast_sum >= (u_unit + 1e-12) * prob_sum
+        };
+    if !fast_sufficient {
+        probs.clear();
+        prob_sum = 0.0;
+        for (i, &v) in logits.iter().enumerate() {
+            if v.is_finite() {
+                let p = ((v as f64) * inv_t - scaled_max).exp();
+                if p > 0.0 {
+                    probs.push((i as u32, p));
+                    prob_sum += p;
+                }
+            }
+        }
+        if probs.is_empty() || prob_sum <= 0.0 {
+            return Some((best_idx as u32, p_max));
+        }
+    }
+    let inv_sum = 1.0 / prob_sum;
+    for (_, p) in probs.iter_mut() {
+        *p *= inv_sum;
+    }
+    probs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if top_k > 0 && probs.len() > top_k {
+        probs.truncate(top_k);
+    }
+    let top_prob = probs[0].1;
+    if mp > 0.0 {
+        let thresh = top_prob * mp;
+        let keep = probs
+            .iter()
+            .position(|&(_, p)| p < thresh)
+            .unwrap_or(probs.len())
+            .max(1);
+        probs.truncate(keep);
+    }
+    if tp < 1.0 {
+        let mut cum = 0.0f64;
+        let mut keep = probs.len();
+        for (idx, &(_, p)) in probs.iter().enumerate() {
+            cum += p;
+            if cum >= tp {
+                keep = idx + 1;
+                break;
+            }
+        }
+        probs.truncate(keep.max(1));
+    }
+    let kept_sum = if top_k == 0 && mp <= 0.0 && tp >= 1.0 && fast_sufficient {
+        1.0
+    } else {
+        probs.iter().map(|&(_, p)| p).sum()
+    };
+    let u = u_unit * kept_sum;
+    let mut acc = 0.0f64;
+    for &(tok, p) in probs.iter() {
+        acc += p;
+        if acc >= u {
+            return Some((tok, p_max));
+        }
+    }
+    Some((
+        probs.last().map(|&(t, _)| t).unwrap_or(best_idx as u32),
+        p_max,
+    ))
+}
+
+#[test]
+fn parity_sm120_mx_head_proxy_pack_subset_and_screen_subset() {
+    let rt = CudaRuntime::new(0).expect("live GPU required");
+    if !rt.info.is_sm120() {
+        return;
+    }
+    let lib = KernelLibrary::load(&rt, None).unwrap();
+    let mut rng = 0xa1b2_c3d4_e5f6_7788u64;
+
+    for &k in &[512usize, 384usize] {
+        let full_vocab = 49_152usize;
+        let base_len = 32_768usize;
+        let dyn_cap = 512usize;
+        let sub_rows = base_len + dyn_cap;
+        let nc = k / 128;
+        let mut w = vec![0u8; full_vocab * nc * 132];
+        let mut w_f32 = vec![0.0f32; full_vocab * k];
+        for r in 0..full_vocab {
+            for ch in 0..nc {
+                let base = (r * nc + ch) * 132;
+                for s in 0..4 {
+                    w[base + s] = 124 + (((r + ch * 3 + s) % 5) as u8);
+                }
+                for i in 0..128 {
+                    w[base + 4 + i] = f32_to_fp8_e4m3(lcg_next(&mut rng) * 2.4);
+                }
+            }
+            let row = dequant_mxfp8_row(&w[r * nc * 132..(r + 1) * nc * 132], k);
+            w_f32[r * k..(r + 1) * k].copy_from_slice(&row);
+        }
+
+        let tie_lo = 120usize;
+        let tie_hi = 41_000usize;
+        w.copy_within(
+            tie_lo * nc * 132..(tie_lo + 1) * nc * 132,
+            tie_hi * nc * 132,
+        );
+        w_f32.copy_within(tie_lo * k..(tie_lo + 1) * k, tie_hi * k);
+
+        let mut vocab_ids = vec![u32::MAX; sub_rows];
+        let mut used = vec![false; full_vocab];
+        vocab_ids[10] = tie_hi as u32;
+        vocab_ids[900] = tie_lo as u32;
+        used[tie_hi] = true;
+        used[tie_lo] = true;
+        let mut cur_orig = 7usize;
+        for vid in vocab_ids.iter_mut().take(base_len) {
+            if *vid != u32::MAX {
+                continue;
+            }
+            while used[cur_orig] {
+                cur_orig = (cur_orig + 37) % full_vocab;
+            }
+            *vid = cur_orig as u32;
+            used[cur_orig] = true;
+            cur_orig = (cur_orig + 37) % full_vocab;
+        }
+        let mut unmapped = Vec::new();
+        for (orig, &is_used) in used.iter().enumerate() {
+            if !is_used {
+                unmapped.push(orig as u32);
+            }
+        }
+        assert!(unmapped.len() > 1024);
+        for d in 0..128 {
+            vocab_ids[base_len + d * 2] = unmapped[d];
+        }
+
+        let d_w = DevBuf::from_slice(&rt, &w);
+        let d_vids = DevBuf::from_slice(&rt, &vocab_ids);
+        let proxy_bytes = mx_head_proxy_bytes(sub_rows as u32, k as u32);
+        let d_proxy = DevBuf::alloc(&rt, proxy_bytes);
+        rt.memset_async(d_proxy.ptr, 0, proxy_bytes, rt.compute_stream)
+            .unwrap();
+
+        lib.mx_head_proxy_pack_subset(
+            rt.compute_stream,
+            MxHeadProxyPackSubsetParams {
+                head_mxfp8: d_w.ptr,
+                vocab_ids: d_vids.ptr,
+                proxy_buf: d_proxy.ptr,
+                row_offset: 0,
+                row_count: sub_rows as u32,
+                total_rows: sub_rows as u32,
+                full_vocab: full_vocab as u32,
+                k: k as u32,
+                enable_pdl: false,
+            },
+        )
+        .unwrap();
+
+        let sc_bytes = KernelLibrary::mx_screen_top1_scratch_bytes(4, k as u32);
+        let d_sc = DevBuf::alloc(&rt, sc_bytes);
+        let d_x = DevBuf::alloc(&rt, 4 * k * 4);
+        let d_toks = DevBuf::alloc(&rt, 4 * 4);
+        let d_vals = DevBuf::alloc(&rt, 4 * 4);
+        let d_probs = DevBuf::alloc(&rt, 4 * 4);
+
+        let eval_subset_ref = |vids: &[u32], xq: &[f32]| -> (u32, f32, f32) {
+            let mut best_val = f32::NEG_INFINITY;
+            let mut best_id = u32::MAX;
+            let mut vals = Vec::with_capacity(vids.len());
+            for &orig in vids {
+                if (orig as usize) < full_vocab {
+                    let rw = &w_f32[(orig as usize) * k..(orig as usize + 1) * k];
+                    let mut dot = 0.0f64;
+                    for i in 0..k {
+                        dot += (rw[i] as f64) * (xq[i] as f64);
+                    }
+                    let d = dot as f32;
+                    vals.push(d);
+                    if d > best_val || (d == best_val && orig < best_id) {
+                        best_val = d;
+                        best_id = orig;
+                    }
+                }
+            }
+            let sum_exp: f64 = vals.iter().map(|&v| ((v - best_val) as f64).exp()).sum();
+            (best_id, best_val, (1.0 / sum_exp) as f32)
+        };
+
+        {
+            let mut x_tie = vec![0.0f32; k];
+            for i in 0..k {
+                x_tie[i] = 0.25 * w_f32[tie_lo * k + i];
+            }
+            let (ref_id, ref_val, ref_prob) = eval_subset_ref(&vocab_ids, &x_tie);
+            assert_eq!(ref_id, tie_lo as u32);
+            rt.copy_htod_sync(d_x.ptr, &x_tie).unwrap();
+            lib.mx_screen_top1_subset(
+                rt.compute_stream,
+                MxScreenTop1SubsetParams {
+                    w_mxfp8: d_w.ptr,
+                    proxy_buf: d_proxy.ptr,
+                    vocab_ids: d_vids.ptr,
+                    x: d_x.ptr,
+                    scratch: d_sc.ptr,
+                    scratch_bytes: sc_bytes,
+                    out_token_ids: d_toks.ptr,
+                    out_values: d_vals.ptr,
+                    out_probs: d_probs.ptr,
+                    m: 1,
+                    vocab: sub_rows as u32,
+                    full_vocab: full_vocab as u32,
+                    k: k as u32,
+                    enable_pdl: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(d_toks.to_vec::<u32>(1)[0], tie_lo as u32);
+            assert!((d_vals.to_vec::<f32>(1)[0] - ref_val).abs() < 1e-2);
+            assert!((d_probs.to_vec::<f32>(1)[0] - ref_prob).abs() < 0.08);
+        }
+
+        let mut hits_m4 = 0usize;
+        for batch_q in 0..8usize {
+            let mut xm = vec![0.0f32; 4 * k];
+            let mut refs = [(0u32, 0.0f32, 0.0f32); 4];
+            for c in 0..4 {
+                let active_orig = if c == 3 {
+                    unmapped[(batch_q * 7 + 3) % 128]
+                } else {
+                    vocab_ids[(batch_q * 997 + c * 4099 + 3) % base_len]
+                };
+                let forbidden_orig = unmapped[500 + batch_q * 4 + c];
+                for i in 0..k {
+                    xm[c * k + i] = lcg_next(&mut rng) * 0.35
+                        + 0.18 * w_f32[(active_orig as usize) * k + i]
+                        + 0.30 * w_f32[(forbidden_orig as usize) * k + i];
+                }
+                refs[c] = eval_subset_ref(&vocab_ids, &xm[c * k..(c + 1) * k]);
+            }
+            rt.copy_htod_sync(d_x.ptr, &xm).unwrap();
+            lib.mx_screen_top1_subset(
+                rt.compute_stream,
+                MxScreenTop1SubsetParams {
+                    w_mxfp8: d_w.ptr,
+                    proxy_buf: d_proxy.ptr,
+                    vocab_ids: d_vids.ptr,
+                    x: d_x.ptr,
+                    scratch: d_sc.ptr,
+                    scratch_bytes: sc_bytes,
+                    out_token_ids: d_toks.ptr,
+                    out_values: d_vals.ptr,
+                    out_probs: d_probs.ptr,
+                    m: 4,
+                    vocab: sub_rows as u32,
+                    full_vocab: full_vocab as u32,
+                    k: k as u32,
+                    enable_pdl: true,
+                },
+            )
+            .unwrap();
+            let got_ids = d_toks.to_vec::<u32>(4);
+            let got_vals = d_vals.to_vec::<f32>(4);
+            let got_probs = d_probs.to_vec::<f32>(4);
+            for c in 0..4 {
+                assert!(used[got_ids[c] as usize] || unmapped[..128].contains(&got_ids[c]));
+                assert!(got_probs[c].is_finite() && got_probs[c] > 0.0 && got_probs[c] <= 1.0);
+                if got_ids[c] == refs[c].0 {
+                    hits_m4 += 1;
+                    assert!(
+                        (got_vals[c] - refs[c].1).abs() / refs[c].1.abs().max(1.0) < 1e-4,
+                        "val mismatch got={} ref={}",
+                        got_vals[c],
+                        refs[c].1
+                    );
+                    assert!(
+                        (got_probs[c] - refs[c].2).abs() < 0.08,
+                        "prob mismatch got={} ref={}",
+                        got_probs[c],
+                        refs[c].2
+                    );
+                }
+            }
+        }
+        assert!(hits_m4 >= 31, "subset M=4 hit rate {hits_m4}/32 too low");
+
+        let masked_dyn_orig = vocab_ids[base_len + 4];
+        vocab_ids[base_len + 4] = u32::MAX;
+        rt.copy_htod_sync(d_vids.ptr, &vocab_ids).unwrap();
+        {
+            let mut x_masked = vec![0.0f32; k];
+            for i in 0..k {
+                x_masked[i] = 0.30 * w_f32[(masked_dyn_orig as usize) * k + i];
+            }
+            rt.copy_htod_sync(d_x.ptr, &x_masked).unwrap();
+            lib.mx_screen_top1_subset(
+                rt.compute_stream,
+                MxScreenTop1SubsetParams {
+                    w_mxfp8: d_w.ptr,
+                    proxy_buf: d_proxy.ptr,
+                    vocab_ids: d_vids.ptr,
+                    x: d_x.ptr,
+                    scratch: d_sc.ptr,
+                    scratch_bytes: sc_bytes,
+                    out_token_ids: d_toks.ptr,
+                    out_values: d_vals.ptr,
+                    out_probs: d_probs.ptr,
+                    m: 1,
+                    vocab: sub_rows as u32,
+                    full_vocab: full_vocab as u32,
+                    k: k as u32,
+                    enable_pdl: false,
+                },
+            )
+            .unwrap();
+            assert_ne!(d_toks.to_vec::<u32>(1)[0], masked_dyn_orig);
+        }
+
+        for d in 0..dyn_cap {
+            vocab_ids[base_len + d] = if d % 3 == 0 {
+                unmapped[200 + d]
+            } else {
+                u32::MAX
+            };
+        }
+        let fresh_dyn_orig = unmapped[200 + 243];
+        vocab_ids[base_len + 243] = fresh_dyn_orig;
+        rt.copy_htod_sync(d_vids.ptr, &vocab_ids).unwrap();
+
+        lib.mx_head_proxy_pack_subset(
+            rt.compute_stream,
+            MxHeadProxyPackSubsetParams {
+                head_mxfp8: d_w.ptr,
+                vocab_ids: d_vids.ptr,
+                proxy_buf: d_proxy.ptr,
+                row_offset: base_len as u32,
+                row_count: dyn_cap as u32,
+                total_rows: sub_rows as u32,
+                full_vocab: full_vocab as u32,
+                k: k as u32,
+                enable_pdl: false,
+            },
+        )
+        .unwrap();
+
+        let d_proxy_ref = DevBuf::alloc(&rt, proxy_bytes);
+        rt.memset_async(d_proxy_ref.ptr, 0, proxy_bytes, rt.compute_stream)
+            .unwrap();
+        lib.mx_head_proxy_pack_subset(
+            rt.compute_stream,
+            MxHeadProxyPackSubsetParams {
+                head_mxfp8: d_w.ptr,
+                vocab_ids: d_vids.ptr,
+                proxy_buf: d_proxy_ref.ptr,
+                row_offset: 0,
+                row_count: sub_rows as u32,
+                total_rows: sub_rows as u32,
+                full_vocab: full_vocab as u32,
+                k: k as u32,
+                enable_pdl: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            d_proxy.to_vec::<u8>(proxy_bytes),
+            d_proxy_ref.to_vec::<u8>(proxy_bytes),
+            "incremental dynamic-ring repack mismatch for k={k}"
+        );
+
+        let mut x_dyn = vec![0.0f32; k];
+        for i in 0..k {
+            x_dyn[i] = lcg_next(&mut rng) * 0.25 + 0.24 * w_f32[(fresh_dyn_orig as usize) * k + i];
+        }
+        let (ref_id, ref_val, ref_prob) = eval_subset_ref(&vocab_ids, &x_dyn);
+        assert_eq!(ref_id, fresh_dyn_orig);
+        rt.copy_htod_sync(d_x.ptr, &x_dyn).unwrap();
+        lib.mx_screen_top1_subset(
+            rt.compute_stream,
+            MxScreenTop1SubsetParams {
+                w_mxfp8: d_w.ptr,
+                proxy_buf: d_proxy.ptr,
+                vocab_ids: d_vids.ptr,
+                x: d_x.ptr,
+                scratch: d_sc.ptr,
+                scratch_bytes: sc_bytes,
+                out_token_ids: d_toks.ptr,
+                out_values: d_vals.ptr,
+                out_probs: d_probs.ptr,
+                m: 1,
+                vocab: sub_rows as u32,
+                full_vocab: full_vocab as u32,
+                k: k as u32,
+                enable_pdl: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(d_toks.to_vec::<u32>(1)[0], fresh_dyn_orig);
+        assert!((d_vals.to_vec::<f32>(1)[0] - ref_val).abs() / ref_val.abs().max(1.0) < 1e-4);
+        assert!((d_probs.to_vec::<f32>(1)[0] - ref_prob).abs() < 0.08);
+    }
+}
+
+#[test]
+fn parity_sm120_mx_sample_logits_top64_f32() {
+    let rt = CudaRuntime::new(0).expect("live GPU required");
+    if !rt.info.is_sm120() {
+        return;
+    }
+    let lib = KernelLibrary::load(&rt, None).unwrap();
+    let mut rng = 0x55aa_9911_33cc_77eeu64;
+
+    let vocab = 33_283usize;
+    let m = 4usize;
+    let ld_y = 33_284usize;
+    let mut y_host = vec![f32::NEG_INFINITY; m * ld_y];
+    for c in 0..m {
+        let base = c * ld_y;
+        for i in 0..vocab {
+            y_host[base + i] = lcg_next(&mut rng) * 7.0 - 14.0;
+        }
+        for p in 0..48 {
+            let idx = (c * 701 + p * 613 + 11) % vocab;
+            y_host[base + idx] = 10.0 + (48 - p) as f32 * 0.16 + lcg_next(&mut rng) * 0.05;
+        }
+        y_host[base + 100 + c] = f32::NEG_INFINITY;
+    }
+    y_host[2 * ld_y + 777] = 21.5;
+    y_host[2 * ld_y + 1999] = 21.5;
+
+    let d_y = DevBuf::from_slice(&rt, &y_host);
+    let d_toks = DevBuf::alloc(&rt, 8 * 4);
+    let d_pmax = DevBuf::alloc(&rt, 8 * 4);
+
+    let configs: &[(f32, f32, u32, f32)] = &[
+        (0.0, 1.0, 0, 0.0),
+        (0.6, 0.95, 40, 0.05),
+        (0.8, 0.9, 0, 0.0),
+        (0.7, 1.0, 32, 0.0),
+        (0.5, 1.0, 0, 0.0),
+    ];
+
+    for &(temp, top_p, top_k, min_p) in configs {
+        for step_round in 0..16u64 {
+            let seed = 0x1234_5678_9abc_def0u64 ^ step_round.wrapping_mul(0x9e37_79b9);
+            let base_step = step_round * 7 + 3;
+            lib.mx_sample_logits_top64_f32(
+                rt.compute_stream,
+                MxSampleLogitsTop64Params {
+                    y: d_y.ptr,
+                    vhead_vs_ptr: 0,
+                    out_token_ids: d_toks.ptr,
+                    out_pmax: d_pmax.ptr,
+                    vocab: vocab as u32,
+                    m: m as u32,
+                    ld_y: ld_y as u64,
+                    temperature: temp,
+                    top_p,
+                    top_k,
+                    min_p,
+                    seed,
+                    base_step,
+                    enable_pdl: (step_round & 1) != 0,
+                },
+            )
+            .unwrap();
+            let got_ids = d_toks.to_vec::<u32>(m);
+            let got_pm = d_pmax.to_vec::<f32>(m);
+            for c in 0..m {
+                let slice = &y_host[c * ld_y..c * ld_y + vocab];
+                let (exp_id, exp_pm) = cpu_ref_sample_next_token_checked(
+                    slice,
+                    temp,
+                    top_p,
+                    top_k as usize,
+                    min_p,
+                    seed,
+                    base_step + c as u64,
+                )
+                .unwrap();
+                assert_eq!(
+                    got_ids[c], exp_id,
+                    "cfg=({temp},{top_p},{top_k},{min_p}) round={step_round} col={c}: got={} exp={exp_id}",
+                    got_ids[c]
+                );
+                assert!(
+                    (got_pm[c] - exp_pm).abs() < 1e-5,
+                    "pmax cfg=({temp},{top_p},{top_k},{min_p}) round={step_round} col={c}: got={} exp={exp_pm}",
+                    got_pm[c]
+                );
+            }
+        }
+    }
+
+    {
+        let mut y_unaligned = vec![0.0f32; 3 * vocab];
+        for c in 0..3 {
+            y_unaligned[c * vocab..c * vocab + vocab]
+                .copy_from_slice(&y_host[c * ld_y..c * ld_y + vocab]);
+        }
+        let d_yu = DevBuf::from_slice(&rt, &y_unaligned);
+        lib.mx_sample_logits_top64_f32(
+            rt.compute_stream,
+            MxSampleLogitsTop64Params {
+                y: d_yu.ptr,
+                vhead_vs_ptr: 0,
+                out_token_ids: d_toks.ptr,
+                out_pmax: d_pmax.ptr,
+                vocab: vocab as u32,
+                m: 3,
+                ld_y: 0,
+                temperature: 0.6,
+                top_p: 0.95,
+                top_k: 40,
+                min_p: 0.05,
+                seed: 999,
+                base_step: 42,
+                enable_pdl: false,
+            },
+        )
+        .unwrap();
+        let got_ids = d_toks.to_vec::<u32>(3);
+        let got_pm = d_pmax.to_vec::<f32>(3);
+        for c in 0..3 {
+            let (exp_id, exp_pm) = cpu_ref_sample_next_token_checked(
+                &y_unaligned[c * vocab..(c + 1) * vocab],
+                0.6,
+                0.95,
+                40,
+                0.05,
+                999,
+                42 + c as u64,
+            )
+            .unwrap();
+            assert_eq!(got_ids[c], exp_id);
+            assert!((got_pm[c] - exp_pm).abs() < 1e-5);
+        }
+    }
+
+    {
+        let mut y_special = vec![0.0f32; 4 * ld_y];
+        for slot in y_special.iter_mut().take(vocab) {
+            *slot = 5.0 + lcg_next(&mut rng) * 0.2;
+        }
+        y_special[ld_y..ld_y + vocab].copy_from_slice(&y_host[..vocab]);
+        y_special[ld_y + 1234] = f32::NAN;
+        for i in 0..vocab {
+            y_special[2 * ld_y + i] = f32::NAN;
+            y_special[3 * ld_y + i] = f32::NEG_INFINITY;
+        }
+        let d_ys = DevBuf::from_slice(&rt, &y_special);
+        lib.mx_sample_logits_top64_f32(
+            rt.compute_stream,
+            MxSampleLogitsTop64Params {
+                y: d_ys.ptr,
+                vhead_vs_ptr: 0,
+                out_token_ids: d_toks.ptr,
+                out_pmax: d_pmax.ptr,
+                vocab: vocab as u32,
+                m: 4,
+                ld_y: ld_y as u64,
+                temperature: 0.8,
+                top_p: 0.9,
+                top_k: 0,
+                min_p: 0.0,
+                seed: 77,
+                base_step: 1,
+                enable_pdl: false,
+            },
+        )
+        .unwrap();
+        let got_ids = d_toks.to_vec::<u32>(4);
+        let got_pm = d_pmax.to_vec::<f32>(4);
+        assert_eq!(got_ids[0], u32::MAX, "expected total_cand > 1024 fallback");
+        assert!(got_pm[0].is_finite() && got_pm[0] > 0.0);
+        assert_eq!(got_ids[1], u32::MAX, "expected single-NaN fallback");
+        assert_eq!(got_pm[1], 0.0);
+        assert_eq!(got_ids[2], u32::MAX, "expected all-NaN fallback");
+        assert_eq!(got_pm[2], 0.0);
+        assert_eq!(got_ids[3], u32::MAX, "expected all-neg-inf fallback");
+        assert_eq!(got_pm[3], 0.0);
+    }
+
+    {
+        let vh_vocab = 8192usize;
+        let k = 512usize;
+        let nc = k / 128;
+        let mut w = vec![0u8; vh_vocab * nc * 132];
+        let mut w_f32 = vec![0.0f32; vh_vocab * k];
+        for r in 0..vh_vocab {
+            for ch in 0..nc {
+                let base = (r * nc + ch) * 132;
+                for s in 0..4 {
+                    w[base + s] = 125;
+                }
+                for i in 0..128 {
+                    w[base + 4 + i] = f32_to_fp8_e4m3(lcg_next(&mut rng) * 2.2);
+                }
+            }
+            let row = dequant_mxfp8_row(&w[r * nc * 132..(r + 1) * nc * 132], k);
+            w_f32[r * k..(r + 1) * k].copy_from_slice(&row);
+        }
+        let d_w = DevBuf::from_slice(&rt, &w);
+        let proxy_bytes = mx_head_proxy_bytes(vh_vocab as u32, k as u32);
+        let d_proxy = DevBuf::alloc(&rt, proxy_bytes);
+        lib.mx_head_proxy_pack(
+            rt.compute_stream,
+            MxHeadProxyPackParams {
+                head_mxfp8: d_w.ptr,
+                proxy_buf: d_proxy.ptr,
+                vocab: vh_vocab as u32,
+                k: k as u32,
+                enable_pdl: false,
+            },
+        )
+        .unwrap();
+
+        let mut x2 = vec![0.0f32; 2 * k];
+        for c in 0..2 {
+            let t0 = 100 + c * 777;
+            let t1 = 200 + c * 777;
+            for i in 0..k {
+                x2[c * k + i] =
+                    lcg_next(&mut rng) * 0.2 + 0.22 * w_f32[t0 * k + i] + 0.19 * w_f32[t1 * k + i];
+            }
+        }
+        let d_x2 = DevBuf::from_slice(&rt, &x2);
+        let vh_scratch_bytes = KernelLibrary::mx_vhead_scratch_bytes(2, k as u32);
+        let vs_off = KernelLibrary::mx_vhead_vs_offset(2, k as u32);
+        let d_vh_sc = DevBuf::alloc(&rt, vh_scratch_bytes);
+        let d_vy = DevBuf::alloc(&rt, 2 * vh_vocab * 4);
+        lib.mx_vhead(
+            rt.compute_stream,
+            MxVheadParams {
+                w_mxfp8: d_w.ptr,
+                proxy_buf: d_proxy.ptr,
+                x: d_x2.ptr,
+                y: d_vy.ptr,
+                ld_y: vh_vocab as u64,
+                scratch: d_vh_sc.ptr,
+                scratch_bytes: vh_scratch_bytes,
+                out_token_ids: 0,
+                m: 2,
+                vocab: vh_vocab as u32,
+                k: k as u32,
+                enable_pdl: false,
+            },
+        )
+        .unwrap();
+
+        let vs_ptr = d_vh_sc.ptr + vs_off as u64;
+        lib.mx_sample_logits_top64_f32(
+            rt.compute_stream,
+            MxSampleLogitsTop64Params {
+                y: d_vy.ptr,
+                vhead_vs_ptr: vs_ptr,
+                out_token_ids: d_toks.ptr,
+                out_pmax: d_pmax.ptr,
+                vocab: vh_vocab as u32,
+                m: 2,
+                ld_y: vh_vocab as u64,
+                temperature: 0.6,
+                top_p: 0.95,
+                top_k: 40,
+                min_p: 0.05,
+                seed: 555,
+                base_step: 10,
+                enable_pdl: true,
+            },
+        )
+        .unwrap();
+        let got_vh_ids = d_toks.to_vec::<u32>(2);
+        let got_vh_y = d_vy.to_vec::<f32>(2 * vh_vocab);
+        for c in 0..2 {
+            assert_ne!(got_vh_ids[c], u32::MAX);
+            let (exp_id, _) = cpu_ref_sample_next_token_checked(
+                &got_vh_y[c * vh_vocab..(c + 1) * vh_vocab],
+                0.6,
+                0.95,
+                40,
+                0.05,
+                555,
+                10 + c as u64,
+            )
+            .unwrap();
+            assert_eq!(got_vh_ids[c], exp_id);
+        }
+
+        let high_thr = [9999.0f32, -9999.0f32];
+        rt.copy_htod_sync(vs_ptr + (8 * 1024 * 4) as u64, &high_thr)
+            .unwrap();
+        let zero_um = [0u32];
+        let um_byte_off = (8 * 1024 + 8 + 8 + 8 + 16 + 8 + 8 + 8 + 8 + 8 + 1 + 8) * 4;
+        rt.copy_htod_sync(vs_ptr + um_byte_off as u64, &zero_um)
+            .unwrap();
+        lib.mx_sample_logits_top64_f32(
+            rt.compute_stream,
+            MxSampleLogitsTop64Params {
+                y: d_vy.ptr,
+                vhead_vs_ptr: vs_ptr,
+                out_token_ids: d_toks.ptr,
+                out_pmax: d_pmax.ptr,
+                vocab: vh_vocab as u32,
+                m: 2,
+                ld_y: vh_vocab as u64,
+                temperature: 0.6,
+                top_p: 0.95,
+                top_k: 40,
+                min_p: 0.05,
+                seed: 555,
+                base_step: 10,
+                enable_pdl: false,
+            },
+        )
+        .unwrap();
+        let fb_ids = d_toks.to_vec::<u32>(2);
+        assert_eq!(fb_ids[0], u32::MAX, "col 0 must fallback on high vh_thr");
+        assert_ne!(fb_ids[1], u32::MAX, "col 1 must succeed on low vh_thr");
+    }
 }

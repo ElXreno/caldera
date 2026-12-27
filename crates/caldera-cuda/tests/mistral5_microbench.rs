@@ -2283,3 +2283,106 @@ fn bench_sdsa_192k_decode_splitk() {
         eprintln!("SDSA_SCORES_TOPK_175K_BUCKET192K M={nq}: {us_pipe:.2} us");
     }
 }
+
+#[test]
+#[ignore]
+fn bench_mid_n_mxfp8_decode_gemv_prequant_prng() {
+    let rt = CudaRuntime::new(0).expect("live GPU required");
+    if !rt.info.is_sm120() {
+        return;
+    }
+    let lib = KernelLibrary::load(&rt, None).unwrap();
+    for (name, regs, local, smem) in lib.kernel_resource_stats() {
+        if name.starts_with("mxfp8_decode_gemv_prequant") || name.starts_with("mx_") {
+            eprintln!("RESOURCE {name:40} regs={regs:3} local={local}B smem={smem}B");
+            assert_eq!(local, 0, "{name} spilled {local}B");
+        }
+    }
+
+    let shapes: &[(&str, usize, usize)] = &[
+        ("gdp_in 10240x3072", 10_240, 3_072),
+        ("gdp_out 3072x1536", 3_072, 1_536),
+        ("sdsa_qkv 2560x3072", 2_560, 3_072),
+    ];
+
+    let mut st = 0x9e37_79b9_7f4a_7c15u64;
+    for &(label, n, k) in shapes {
+        let nc = k / 128;
+        let w_bytes = n * nc * 132;
+        let copies = ((160usize << 20) / w_bytes.max(1)).clamp(4, 36);
+        let mut w_host = vec![0u8; copies * w_bytes];
+        for chunk_b in w_host.as_chunks_mut::<132>().0 {
+            st = st
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            chunk_b[0] = 123 + ((st & 7) as u8);
+            chunk_b[1] = 123 + (((st >> 3) & 7) as u8);
+            chunk_b[2] = 123 + (((st >> 6) & 7) as u8);
+            chunk_b[3] = 123 + (((st >> 9) & 7) as u8);
+            for q in 0..16 {
+                st = st
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let mut w64 = st;
+                for j in 0..8 {
+                    let b = (w64 & 0xff) as u8;
+                    w64 >>= 8;
+                    let exp_mant = b & 0x7f;
+                    let safe = if exp_mant >= 0x78 {
+                        exp_mant - 0x10
+                    } else {
+                        exp_mant
+                    };
+                    chunk_b[4 + q * 8 + j] = (b & 0x80) | safe;
+                }
+            }
+        }
+        let d_w = DevBuf::from_slice(&rt, &w_host);
+        let mut x_host = vec![0.0f32; 4 * k];
+        for v in &mut x_host {
+            st = st
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *v = (((st >> 40) as f32) / 16_777_216.0 - 0.5) * 2.4;
+        }
+        let d_x = DevBuf::from_slice(&rt, &x_host);
+        let d_qx = DevBuf::alloc(&rt, 4 * (k / 32) * MXFP8_QUANT2_BLOCK_BYTES);
+        lib.mxfp8_quantize_x_2term(
+            rt.compute_stream,
+            MxFp8QuantizeXParams {
+                x: d_x.ptr,
+                x_dtype: DType::F32,
+                out_q: d_qx.ptr,
+                rows: 4,
+                k: k as u32,
+                enable_pdl: false,
+            },
+        )
+        .unwrap();
+        let d_y = DevBuf::alloc(&rt, 4 * n * 4);
+
+        for &m in &[1usize, 3usize, 4usize] {
+            let mut idx = 0usize;
+            let us_cold = bench_kernel(&rt, 20, 200, || {
+                let w_ptr = d_w.ptr + ((idx % copies) * w_bytes) as u64;
+                idx += 1;
+                lib.mxfp8_decode_gemv_prequant(
+                    rt.compute_stream,
+                    MxFp8DecodeGemvPrequantParams {
+                        qx: d_qx.ptr,
+                        w: w_ptr,
+                        y: d_y.ptr,
+                        m: m as u32,
+                        n: n as u32,
+                        k: k as u32,
+                        enable_pdl: false,
+                    },
+                )
+                .unwrap();
+            });
+            let bytes = (w_bytes + m * (k / 32) * MXFP8_QUANT2_BLOCK_BYTES + m * n * 4) as f64;
+            let gbps = bytes / (us_cold * 1e3);
+            eprintln!("MID_N_PRNG {label:<20} M={m}: {us_cold:6.2} us  ({gbps:6.1} GB/s)");
+        }
+    }
+}

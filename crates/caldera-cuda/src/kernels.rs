@@ -958,6 +958,19 @@ pub struct MxHeadProxyPackParams {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub struct MxHeadProxyPackSubsetParams {
+    pub head_mxfp8: CuDevicePtr,
+    pub vocab_ids: CuDevicePtr,
+    pub proxy_buf: CuDevicePtr,
+    pub row_offset: u32,
+    pub row_count: u32,
+    pub total_rows: u32,
+    pub full_vocab: u32,
+    pub k: u32,
+    pub enable_pdl: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct MxScreenTop1Params {
     pub w_mxfp8: CuDevicePtr,
     pub proxy_buf: CuDevicePtr,
@@ -969,6 +982,24 @@ pub struct MxScreenTop1Params {
     pub out_probs: CuDevicePtr,
     pub m: u32,
     pub vocab: u32,
+    pub k: u32,
+    pub enable_pdl: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MxScreenTop1SubsetParams {
+    pub w_mxfp8: CuDevicePtr,
+    pub proxy_buf: CuDevicePtr,
+    pub vocab_ids: CuDevicePtr,
+    pub x: CuDevicePtr,
+    pub scratch: CuDevicePtr,
+    pub scratch_bytes: usize,
+    pub out_token_ids: CuDevicePtr,
+    pub out_values: CuDevicePtr,
+    pub out_probs: CuDevicePtr,
+    pub m: u32,
+    pub vocab: u32,
+    pub full_vocab: u32,
     pub k: u32,
     pub enable_pdl: bool,
 }
@@ -986,6 +1017,24 @@ pub struct MxVheadParams {
     pub m: u32,
     pub vocab: u32,
     pub k: u32,
+    pub enable_pdl: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MxSampleLogitsTop64Params {
+    pub y: CuDevicePtr,
+    pub vhead_vs_ptr: CuDevicePtr,
+    pub out_token_ids: CuDevicePtr,
+    pub out_pmax: CuDevicePtr,
+    pub vocab: u32,
+    pub m: u32,
+    pub ld_y: u64,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: u32,
+    pub min_p: f32,
+    pub seed: u64,
+    pub base_step: u64,
     pub enable_pdl: bool,
 }
 
@@ -2173,6 +2222,7 @@ pub struct KernelLibrary {
     mxfp8_decode_gemv_fn: Option<CuFunction>,
     mxfp8_decode_gemv_prequant_fn: Option<CuFunction>,
     mxfp8_decode_gemv_prequant_cpasync_r16_fn: Option<CuFunction>,
+    mxfp8_decode_gemv_prequant_cpasync_r16_occ5_fn: Option<CuFunction>,
     mxfp8_decode_gemv_prequant_cpasync_r8_fn: Option<CuFunction>,
     mxfp8_subset_lm_head_block_argmax_fn: Option<CuFunction>,
     mxfp8_subset_argmax_reduce_fn: Option<CuFunction>,
@@ -2215,6 +2265,7 @@ pub struct KernelLibrary {
     mxfp4_w4a8_moe_96_cm_gather_fn: Option<CuFunction>,
     mxfp4_w4a8_moe_96_cm_contig_fn: Option<CuFunction>,
     mx_head_proxy_pack_fn: Option<CuFunction>,
+    mx_head_proxy_pack_subset_fn: Option<CuFunction>,
     mx_quantize_x_q8_1_and_reset_fn: Option<CuFunction>,
     mx_screen_p0_m1_w6_fn: Option<CuFunction>,
     mx_screen_p0_m1_w8_fn: Option<CuFunction>,
@@ -2227,6 +2278,7 @@ pub struct KernelLibrary {
     mx_vhead_rescore_exact_fn: Option<CuFunction>,
     mx_vhead_exact_fallback_fn: Option<CuFunction>,
     mx_vhead_argmax_cols_fn: Option<CuFunction>,
+    mx_sample_logits_top64_f32_fn: Option<CuFunction>,
     nvfp4_blocks_to_planes_fn: Option<CuFunction>,
     nvfp4_quantize_act_decode_fn: Option<CuFunction>,
     nvfp4_decode_gemv_m1_fused_fn: Option<CuFunction>,
@@ -2764,6 +2816,7 @@ impl KernelLibrary {
                 mxfp8_decode_gemv_fn,
                 mxfp8_decode_gemv_prequant_fn,
                 mxfp8_decode_gemv_prequant_cpasync_r16_fn,
+                mxfp8_decode_gemv_prequant_cpasync_r16_occ5_fn,
                 mxfp8_decode_gemv_prequant_cpasync_r8_fn,
                 mxfp8_subset_lm_head_block_argmax_fn,
                 mxfp8_subset_argmax_reduce_fn,
@@ -2805,16 +2858,28 @@ impl KernelLibrary {
                         }
                         Some(f)
                     },
-                    Some(load_module_fn(
-                        rt,
-                        m,
-                        "mxfp8_decode_gemv_prequant_cpasync_r16",
-                    )?),
-                    Some(load_module_fn(
-                        rt,
-                        m,
-                        "mxfp8_decode_gemv_prequant_cpasync_r8",
-                    )?),
+                    {
+                        let f = load_module_fn(rt, m, "mxfp8_decode_gemv_prequant_cpasync_r16")?;
+                        unsafe {
+                            let _ = (rt.api.cu_func_set_attribute)(f, 9, 100);
+                        }
+                        Some(f)
+                    },
+                    {
+                        let f =
+                            load_module_fn(rt, m, "mxfp8_decode_gemv_prequant_cpasync_r16_occ5")?;
+                        unsafe {
+                            let _ = (rt.api.cu_func_set_attribute)(f, 9, 100);
+                        }
+                        Some(f)
+                    },
+                    {
+                        let f = load_module_fn(rt, m, "mxfp8_decode_gemv_prequant_cpasync_r8")?;
+                        unsafe {
+                            let _ = (rt.api.cu_func_set_attribute)(f, 9, 100);
+                        }
+                        Some(f)
+                    },
                     Some(load_module_fn(rt, m, "mxfp8_subset_lm_head_block_argmax")?),
                     Some(load_module_fn(rt, m, "mxfp8_subset_argmax_reduce")?),
                     Some(load_module_fn(rt, m, "mxfp8_prefill_gemm_qmma_64x32")?),
@@ -2881,7 +2946,7 @@ impl KernelLibrary {
                 (
                     None, None, None, None, None, None, None, None, None, None, None, None, None,
                     None, None, None, None, None, None, None, None, None, None, None, None, None,
-                    None, None, None, None, None, None, None, None,
+                    None, None, None, None, None, None, None, None, None,
                 )
             };
 
@@ -2903,6 +2968,7 @@ impl KernelLibrary {
                 mxfp4_w4a8_moe_96_cm_gather_fn,
                 mxfp4_w4a8_moe_96_cm_contig_fn,
                 mx_head_proxy_pack_fn,
+                mx_head_proxy_pack_subset_fn,
                 mx_quantize_x_q8_1_and_reset_fn,
                 mx_screen_p0_m1_w6_fn,
                 mx_screen_p0_m1_w8_fn,
@@ -2915,6 +2981,7 @@ impl KernelLibrary {
                 mx_vhead_rescore_exact_fn,
                 mx_vhead_exact_fallback_fn,
                 mx_vhead_argmax_cols_fn,
+                mx_sample_logits_top64_f32_fn,
             ) = if let Some(m) = sm120_prefill_module {
                 let tma = load_module_fn(rt, m, "mx8_dense_tma")?;
                 let tma_r2 = load_module_fn(rt, m, "mx8_dense_tma_relu2")?;
@@ -2963,6 +3030,7 @@ impl KernelLibrary {
                     Some(moe96_cg),
                     Some(moe96_cc),
                     Some(load_module_fn(rt, m, "mx_head_proxy_pack")?),
+                    Some(load_module_fn(rt, m, "mx_head_proxy_pack_subset")?),
                     Some(load_module_fn(rt, m, "mx_quantize_x_q8_1_and_reset")?),
                     Some(load_module_fn(rt, m, "mx_screen_p0_m1_w6")?),
                     Some(load_module_fn(rt, m, "mx_screen_p0_m1_w8")?),
@@ -2975,12 +3043,13 @@ impl KernelLibrary {
                     Some(load_module_fn(rt, m, "mx_vhead_rescore_exact")?),
                     Some(load_module_fn(rt, m, "mx_vhead_exact_fallback")?),
                     Some(load_module_fn(rt, m, "mx_vhead_argmax_cols")?),
+                    Some(load_module_fn(rt, m, "mx_sample_logits_top64_f32")?),
                 )
             } else {
                 (
                     None, None, None, None, None, None, None, None, None, None, None, None, None,
                     None, None, None, None, None, None, None, None, None, None, None, None, None,
-                    None, None, None,
+                    None, None, None, None, None,
                 )
             };
 
@@ -3318,6 +3387,7 @@ impl KernelLibrary {
                 mxfp8_decode_gemv_fn,
                 mxfp8_decode_gemv_prequant_fn,
                 mxfp8_decode_gemv_prequant_cpasync_r16_fn,
+                mxfp8_decode_gemv_prequant_cpasync_r16_occ5_fn,
                 mxfp8_decode_gemv_prequant_cpasync_r8_fn,
                 mxfp8_subset_lm_head_block_argmax_fn,
                 mxfp8_subset_argmax_reduce_fn,
@@ -3360,6 +3430,7 @@ impl KernelLibrary {
                 mxfp4_w4a8_moe_96_cm_gather_fn,
                 mxfp4_w4a8_moe_96_cm_contig_fn,
                 mx_head_proxy_pack_fn,
+                mx_head_proxy_pack_subset_fn,
                 mx_quantize_x_q8_1_and_reset_fn,
                 mx_screen_p0_m1_w6_fn,
                 mx_screen_p0_m1_w8_fn,
@@ -3372,6 +3443,7 @@ impl KernelLibrary {
                 mx_vhead_rescore_exact_fn,
                 mx_vhead_exact_fallback_fn,
                 mx_vhead_argmax_cols_fn,
+                mx_sample_logits_top64_f32_fn,
                 nvfp4_blocks_to_planes_fn,
                 nvfp4_quantize_act_decode_fn,
                 nvfp4_decode_gemv_m1_fused_fn,
@@ -3594,6 +3666,10 @@ impl KernelLibrary {
                 self.mxfp8_decode_gemv_prequant_cpasync_r16_fn,
             ),
             (
+                "mxfp8_decode_gemv_prequant_cpasync_r16_occ5",
+                self.mxfp8_decode_gemv_prequant_cpasync_r16_occ5_fn,
+            ),
+            (
                 "mxfp8_decode_gemv_prequant_cpasync_r8",
                 self.mxfp8_decode_gemv_prequant_cpasync_r8_fn,
             ),
@@ -3697,6 +3773,10 @@ impl KernelLibrary {
             ),
             ("mx_head_proxy_pack", self.mx_head_proxy_pack_fn),
             (
+                "mx_head_proxy_pack_subset",
+                self.mx_head_proxy_pack_subset_fn,
+            ),
+            (
                 "mx_quantize_x_q8_1_and_reset",
                 self.mx_quantize_x_q8_1_and_reset_fn,
             ),
@@ -3711,6 +3791,10 @@ impl KernelLibrary {
             ("mx_vhead_rescore_exact", self.mx_vhead_rescore_exact_fn),
             ("mx_vhead_exact_fallback", self.mx_vhead_exact_fallback_fn),
             ("mx_vhead_argmax_cols", self.mx_vhead_argmax_cols_fn),
+            (
+                "mx_sample_logits_top64_f32",
+                self.mx_sample_logits_top64_f32_fn,
+            ),
             ("nvfp4_blocks_to_planes", self.nvfp4_blocks_to_planes_fn),
             (
                 "nvfp4_quantize_act_decode",
@@ -4694,21 +4778,26 @@ impl KernelLibrary {
                 let cfg = PdlLaunchConfig::new([p.n / 8, 1, 1], [256, 1, 1], 0, p.enable_pdl);
                 return unsafe { cfg.launch(&self.rt, r8_fn, stream, &mut args) };
             }
-            if p.n >= 65536
-                && p.n.is_multiple_of(16)
-                && let Some(r16_fn) = self.mxfp8_decode_gemv_prequant_cpasync_r16_fn
-            {
-                let mut args: [*mut c_void; 7] = [
-                    &mut p.qx as *mut CuDevicePtr as *mut c_void,
-                    &mut p.w as *mut CuDevicePtr as *mut c_void,
-                    &mut p.y as *mut CuDevicePtr as *mut c_void,
-                    &mut p.m as *mut u32 as *mut c_void,
-                    &mut p.n as *mut u32 as *mut c_void,
-                    &mut p.k as *mut u32 as *mut c_void,
-                    &mut pdl as *mut u32 as *mut c_void,
-                ];
-                let cfg = PdlLaunchConfig::new([p.n / 16, 1, 1], [256, 1, 1], 0, p.enable_pdl);
-                return unsafe { cfg.launch(&self.rt, r16_fn, stream, &mut args) };
+            if p.n > 1024 && p.n.is_multiple_of(16) {
+                let r16_opt = if p.n <= 4096 {
+                    self.mxfp8_decode_gemv_prequant_cpasync_r16_occ5_fn
+                        .or(self.mxfp8_decode_gemv_prequant_cpasync_r16_fn)
+                } else {
+                    self.mxfp8_decode_gemv_prequant_cpasync_r16_fn
+                };
+                if let Some(r16_fn) = r16_opt {
+                    let mut args: [*mut c_void; 7] = [
+                        &mut p.qx as *mut CuDevicePtr as *mut c_void,
+                        &mut p.w as *mut CuDevicePtr as *mut c_void,
+                        &mut p.y as *mut CuDevicePtr as *mut c_void,
+                        &mut p.m as *mut u32 as *mut c_void,
+                        &mut p.n as *mut u32 as *mut c_void,
+                        &mut p.k as *mut u32 as *mut c_void,
+                        &mut pdl as *mut u32 as *mut c_void,
+                    ];
+                    let cfg = PdlLaunchConfig::new([p.n / 16, 1, 1], [256, 1, 1], 0, p.enable_pdl);
+                    return unsafe { cfg.launch(&self.rt, r16_fn, stream, &mut args) };
+                }
             }
         }
         let grid_x = p.n.div_ceil(16);
@@ -5469,6 +5558,57 @@ impl KernelLibrary {
         unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
+    pub fn mx_head_proxy_pack_subset(
+        &self,
+        stream: CuStream,
+        mut p: MxHeadProxyPackSubsetParams,
+    ) -> Result<(), CudaError> {
+        if !p.row_offset.is_multiple_of(16) {
+            return Err(CudaError::InvalidArg(format!(
+                "mx_head_proxy_pack_subset row_offset={} must be multiple of 16",
+                p.row_offset
+            )));
+        }
+        if p.row_count == 0 || p.total_rows == 0 || p.full_vocab == 0 || p.k == 0 {
+            return Ok(());
+        }
+        if !p.k.is_multiple_of(128) {
+            return Err(CudaError::InvalidArg(format!(
+                "mx_head_proxy_pack_subset K={} must be multiple of 128",
+                p.k
+            )));
+        }
+        if p.row_offset >= p.total_rows {
+            return Err(CudaError::InvalidArg(format!(
+                "mx_head_proxy_pack_subset row_offset={} >= total_rows={}",
+                p.row_offset, p.total_rows
+            )));
+        }
+        let func = self.mx_head_proxy_pack_subset_fn.ok_or_else(|| {
+            CudaError::Unsupported("mx_head_proxy_pack_subset requires SM120".to_string())
+        })?;
+        let (wq_off, sc_off, _, _) = mx_head_proxy_offsets(p.total_rows, p.k);
+        let mut wq_ptr = p.proxy_buf + wq_off as u64;
+        let mut sc_ptr = p.proxy_buf + sc_off as u64;
+        let mut n_chunks = p.k / 128;
+        let mut pdl = u32::from(p.enable_pdl);
+        let n_tiles = p.row_count.div_ceil(16);
+        let mut args: [*mut c_void; 10] = [
+            &mut p.head_mxfp8 as *mut CuDevicePtr as *mut c_void,
+            &mut p.vocab_ids as *mut CuDevicePtr as *mut c_void,
+            &mut wq_ptr as *mut CuDevicePtr as *mut c_void,
+            &mut sc_ptr as *mut CuDevicePtr as *mut c_void,
+            &mut p.row_offset as *mut u32 as *mut c_void,
+            &mut p.row_count as *mut u32 as *mut c_void,
+            &mut p.total_rows as *mut u32 as *mut c_void,
+            &mut p.full_vocab as *mut u32 as *mut c_void,
+            &mut n_chunks as *mut u32 as *mut c_void,
+            &mut pdl as *mut u32 as *mut c_void,
+        ];
+        let cfg = PdlLaunchConfig::new([n_chunks, n_tiles, 1], [256, 1, 1], 0, p.enable_pdl);
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
+    }
+
     pub fn mx_screen_top1_scratch_bytes(m: u32, k: u32) -> usize {
         let align256 = |v: usize| -> usize { (v + 255) & !255 };
         let q8_bytes = align256((m as usize) * (k as usize / 32) * 36);
@@ -5483,12 +5623,34 @@ impl KernelLibrary {
         q8_bytes + cand_vals + cand_ids + blk_vals + blk_ids + cta_lse + blk_ex_lse + blk_ap_lse
     }
 
-    pub fn mx_screen_top1(
+    pub fn mx_screen_top1(&self, stream: CuStream, p: MxScreenTop1Params) -> Result<(), CudaError> {
+        self.mx_screen_top1_subset(
+            stream,
+            MxScreenTop1SubsetParams {
+                w_mxfp8: p.w_mxfp8,
+                proxy_buf: p.proxy_buf,
+                vocab_ids: 0,
+                x: p.x,
+                scratch: p.scratch,
+                scratch_bytes: p.scratch_bytes,
+                out_token_ids: p.out_token_ids,
+                out_values: p.out_values,
+                out_probs: p.out_probs,
+                m: p.m,
+                vocab: p.vocab,
+                full_vocab: p.vocab,
+                k: p.k,
+                enable_pdl: p.enable_pdl,
+            },
+        )
+    }
+
+    pub fn mx_screen_top1_subset(
         &self,
         stream: CuStream,
-        mut p: MxScreenTop1Params,
+        mut p: MxScreenTop1SubsetParams,
     ) -> Result<(), CudaError> {
-        if p.m == 0 || p.vocab == 0 || p.k == 0 {
+        if p.m == 0 || p.vocab == 0 || p.full_vocab == 0 || p.k == 0 {
             return Ok(());
         }
         if p.m > 8 || !p.k.is_multiple_of(128) {
@@ -5584,14 +5746,16 @@ impl KernelLibrary {
         let mut sc_ptr = p.proxy_buf + sc_off as u64;
         if p.m == 1 {
             let score_smem = (n_blks * 2 + 2 * warps * 16 + 8) * 4;
-            let mut s_args: [*mut c_void; 9] = [
+            let mut s_args: [*mut c_void; 11] = [
                 &mut wq_ptr as *mut CuDevicePtr as *mut c_void,
                 &mut sc_ptr as *mut CuDevicePtr as *mut c_void,
                 &mut q8_ptr as *mut CuDevicePtr as *mut c_void,
+                &mut p.vocab_ids as *mut CuDevicePtr as *mut c_void,
                 &mut cand_vals_ptr as *mut CuDevicePtr as *mut c_void,
                 &mut cand_ids_ptr as *mut CuDevicePtr as *mut c_void,
                 &mut cta_lse_ptr as *mut CuDevicePtr as *mut c_void,
                 &mut p.vocab as *mut u32 as *mut c_void,
+                &mut p.full_vocab as *mut u32 as *mut c_void,
                 &mut n_chunks as *mut u32 as *mut c_void,
                 &mut pdl as *mut u32 as *mut c_void,
             ];
@@ -5604,14 +5768,16 @@ impl KernelLibrary {
             unsafe { s_cfg.launch(&self.rt, score_fn, stream, &mut s_args)? };
         } else {
             let score_smem = (n_blks * 16 + warps * 144 + 128) * 4;
-            let mut s_args: [*mut c_void; 10] = [
+            let mut s_args: [*mut c_void; 12] = [
                 &mut wq_ptr as *mut CuDevicePtr as *mut c_void,
                 &mut sc_ptr as *mut CuDevicePtr as *mut c_void,
                 &mut q8_ptr as *mut CuDevicePtr as *mut c_void,
+                &mut p.vocab_ids as *mut CuDevicePtr as *mut c_void,
                 &mut cand_vals_ptr as *mut CuDevicePtr as *mut c_void,
                 &mut cand_ids_ptr as *mut CuDevicePtr as *mut c_void,
                 &mut cta_lse_ptr as *mut CuDevicePtr as *mut c_void,
                 &mut p.vocab as *mut u32 as *mut c_void,
+                &mut p.full_vocab as *mut u32 as *mut c_void,
                 &mut n_chunks as *mut u32 as *mut c_void,
                 &mut p.m as *mut u32 as *mut c_void,
                 &mut pdl as *mut u32 as *mut c_void,
@@ -5625,9 +5791,10 @@ impl KernelLibrary {
             unsafe { s_cfg.launch(&self.rt, score_fn, stream, &mut s_args)? };
         }
 
-        let mut e_args: [*mut c_void; 13] = [
+        let mut e_args: [*mut c_void; 15] = [
             &mut p.w_mxfp8 as *mut CuDevicePtr as *mut c_void,
             &mut p.x as *mut CuDevicePtr as *mut c_void,
+            &mut p.vocab_ids as *mut CuDevicePtr as *mut c_void,
             &mut cand_vals_ptr as *mut CuDevicePtr as *mut c_void,
             &mut cand_ids_ptr as *mut CuDevicePtr as *mut c_void,
             &mut blk_vals_ptr as *mut CuDevicePtr as *mut c_void,
@@ -5636,6 +5803,7 @@ impl KernelLibrary {
             &mut blk_ap_lse_ptr as *mut CuDevicePtr as *mut c_void,
             &mut n_cands as *mut u32 as *mut c_void,
             &mut p.vocab as *mut u32 as *mut c_void,
+            &mut p.full_vocab as *mut u32 as *mut c_void,
             &mut n_chunks as *mut u32 as *mut c_void,
             &mut p.k as *mut u32 as *mut c_void,
             &mut pdl as *mut u32 as *mut c_void,
@@ -5662,9 +5830,14 @@ impl KernelLibrary {
         unsafe { r_cfg.launch(&self.rt, red_fn, stream, &mut r_args) }
     }
 
+    pub fn mx_vhead_vs_offset(m: u32, k: u32) -> usize {
+        let align256 = |v: usize| -> usize { (v + 255) & !255 };
+        align256((m as usize) * (k as usize / 32) * 36)
+    }
+
     pub fn mx_vhead_scratch_bytes(m: u32, k: u32) -> usize {
         let align256 = |v: usize| -> usize { (v + 255) & !255 };
-        let q8_bytes = align256((m as usize) * (k as usize / 32) * 36);
+        let q8_bytes = Self::mx_vhead_vs_offset(m, k);
         let vs_bytes = align256(VHEAD_SCRATCH_STRUCT_BYTES);
         q8_bytes + vs_bytes
     }
@@ -5801,6 +5974,45 @@ impl KernelLibrary {
             unsafe { am_cfg.launch(&self.rt, argmax_fn, stream, &mut am_args)? };
         }
         Ok(())
+    }
+
+    pub fn mx_sample_logits_top64_f32(
+        &self,
+        stream: CuStream,
+        mut p: MxSampleLogitsTop64Params,
+    ) -> Result<(), CudaError> {
+        if p.m == 0 || p.vocab == 0 {
+            return Ok(());
+        }
+        if p.m > 8 && p.vhead_vs_ptr != 0 {
+            return Err(CudaError::InvalidArg(format!(
+                "mx_sample_logits_top64_f32 m={} > 8 with vhead_vs_ptr",
+                p.m
+            )));
+        }
+        let func = self.mx_sample_logits_top64_f32_fn.ok_or_else(|| {
+            CudaError::Unsupported("mx_sample_logits_top64_f32 requires SM120".to_string())
+        })?;
+        let mut ld_y = if p.ld_y == 0 { p.vocab as u64 } else { p.ld_y };
+        let mut pdl = u32::from(p.enable_pdl);
+        let mut args: [*mut c_void; 14] = [
+            &mut p.y as *mut CuDevicePtr as *mut c_void,
+            &mut p.vhead_vs_ptr as *mut CuDevicePtr as *mut c_void,
+            &mut p.out_token_ids as *mut CuDevicePtr as *mut c_void,
+            &mut p.out_pmax as *mut CuDevicePtr as *mut c_void,
+            &mut p.vocab as *mut u32 as *mut c_void,
+            &mut p.m as *mut u32 as *mut c_void,
+            &mut ld_y as *mut u64 as *mut c_void,
+            &mut p.temperature as *mut f32 as *mut c_void,
+            &mut p.top_p as *mut f32 as *mut c_void,
+            &mut p.top_k as *mut u32 as *mut c_void,
+            &mut p.min_p as *mut f32 as *mut c_void,
+            &mut p.seed as *mut u64 as *mut c_void,
+            &mut p.base_step as *mut u64 as *mut c_void,
+            &mut pdl as *mut u32 as *mut c_void,
+        ];
+        let cfg = PdlLaunchConfig::new([p.m, 1, 1], [256, 1, 1], 0, p.enable_pdl);
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
     pub fn mxfp4_quantize_x_3term(

@@ -74,15 +74,29 @@ impl DraftChanceCalib {
         draft_step_ms: f64,
         r_rate: f64,
     ) -> bool {
+        self.prefuse_depth(max_k, ver_ms, draft_step_ms, r_rate) >= 2
+    }
+
+    pub fn prefuse_depth(
+        &self,
+        max_k: usize,
+        ver_ms: &[f64],
+        draft_step_ms: f64,
+        r_rate: f64,
+    ) -> usize {
         if max_k < 2 || ver_ms.len() <= 3 || self.mean_n < 6.0 {
-            return false;
+            return 1;
         }
         let nq = self.next_rate();
-        if nq < 0.72 {
-            return false;
+        if nq < 0.70 {
+            return 1;
         }
-        let marginal_ver_ms = (ver_ms[3] - ver_ms[2]).max(0.0);
-        nq * nq > r_rate * (marginal_ver_ms + 0.85 * draft_step_ms)
+        let marginal_2 = (ver_ms[3] - ver_ms[2]).max(0.0);
+        if nq * nq > r_rate * (marginal_2 + 0.85 * draft_step_ms) {
+            2
+        } else {
+            1
+        }
     }
 
     pub fn should_extend(
@@ -447,6 +461,7 @@ pub(crate) struct PendingBatchDecode {
     pub(crate) token: u32,
     pub(crate) priority: RequestPriority,
     pub(crate) want_greedy: bool,
+    pub(crate) sample_spec: Option<caldera_models::GpuSampleSpec>,
     pub(crate) paired_spec_k: usize,
     pub(crate) persistent_banned: Vec<u32>,
 }
@@ -1411,6 +1426,7 @@ mod tests {
                             token: tok,
                             priority: prio,
                             want_greedy: true,
+                            sample_spec: None,
                             paired_spec_k: 0,
                             persistent_banned: Vec::new(),
                         },
@@ -1527,6 +1543,7 @@ mod tests {
                     token: 777,
                     priority: RequestPriority::Background,
                     want_greedy: true,
+                    sample_spec: None,
                     paired_spec_k: 0,
                     persistent_banned: Vec::new(),
                 },
@@ -1582,6 +1599,7 @@ mod tests {
                 token: 42,
                 priority: RequestPriority::Background,
                 want_greedy: true,
+                sample_spec: None,
                 paired_spec_k: 0,
                 persistent_banned: Vec::new(),
             },

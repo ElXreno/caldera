@@ -6730,9 +6730,9 @@ extern "C" __global__ void mxfp8_decode_gemv(
     pdl_launch_dependents(pdl);
 }
 
-__device__ __forceinline__ void cp_async_ca_16(void* smem_ptr, const void* glob_ptr) {
+__device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* glob_ptr) {
     u32 smem_addr = (u32)__cvta_generic_to_shared(smem_ptr);
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(glob_ptr));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(glob_ptr));
 }
 
 __device__ __forceinline__ u32 ld_global_nc_u32(const u32* p) {
@@ -6934,7 +6934,7 @@ __device__ __forceinline__ void mxfp8_decode_gemv_prequant_cpasync_impl(
         return;
     }
 
-    constexpr u32 STRIDE = 140u;
+    constexpr u32 STRIDE = 136u;
     u32 n_chunks = k >> 7;
     u32 n_super = n_chunks >> 2;
     u32 n_sgs = k >> 5;
@@ -6964,9 +6964,9 @@ __device__ __forceinline__ void mxfp8_decode_gemv_prequant_cpasync_impl(
         for (u32 r = warp_id; r < RPB; r += 8u) {
             const u8* src = sup_base + (u64)r * row_stride;
             u8* dst = (u8*)(stage_dst + r * STRIDE);
-            cp_async_ca_16(dst + (u64)lane * 16ull, src + (u64)lane * 16ull);
+            cp_async_cg_16(dst + (u64)lane * 16ull, src + (u64)lane * 16ull);
             if (lane == 0u) {
-                cp_async_ca_16(dst + 512u, src + 512u);
+                cp_async_cg_16(dst + 512u, src + 512u);
             }
         }
     };
@@ -7005,9 +7005,9 @@ __device__ __forceinline__ void mxfp8_decode_gemv_prequant_cpasync_impl(
             u32 sfb = 0x7fu;
             if (valid_g) {
                 const MxFp8QuantBlock2* qb = qx + (u64)mi_g * n_sgs + sg_glob_base + sg;
-                b0 = qb->q[term_g][tid];
-                b1 = qb->q[term_g][4u + tid];
-                sfb = (u32)qb->s[term_g];
+                b0 = __ldg(&qb->q[term_g][tid]);
+                b1 = __ldg(&qb->q[term_g][4u + tid]);
+                sfb = (u32)__ldg(&qb->s[term_g]);
             }
 
             asm volatile(
@@ -7022,9 +7022,9 @@ __device__ __forceinline__ void mxfp8_decode_gemv_prequant_cpasync_impl(
                 u32 sfbb = 0x7fu;
                 if (valid_hi) {
                     const MxFp8QuantBlock2* qbh = qx + (u64)mi_hi * n_sgs + sg_glob_base + sg;
-                    b0b = qbh->q[term_g][tid];
-                    b1b = qbh->q[term_g][4u + tid];
-                    sfbb = (u32)qbh->s[term_g];
+                    b0b = __ldg(&qbh->q[term_g][tid]);
+                    b1b = __ldg(&qbh->q[term_g][4u + tid]);
+                    sfbb = (u32)__ldg(&qbh->s[term_g]);
                 }
                 asm volatile(
                     "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
@@ -7082,7 +7082,19 @@ __device__ __forceinline__ void mxfp8_decode_gemv_prequant_cpasync_impl(
     pdl_launch_dependents(pdl);
 }
 
-extern "C" __global__ __launch_bounds__(256, 2) void mxfp8_decode_gemv_prequant_cpasync_r16(
+extern "C" __global__ __launch_bounds__(256, 4) void mxfp8_decode_gemv_prequant_cpasync_r16(
+    const MxFp8QuantBlock2* qx,
+    const u8* w,
+    float* y,
+    u32 m,
+    u32 n,
+    u32 k,
+    u32 pdl
+) {
+    mxfp8_decode_gemv_prequant_cpasync_impl<16u>(qx, w, y, m, n, k, pdl);
+}
+
+extern "C" __global__ __launch_bounds__(256, 5) void mxfp8_decode_gemv_prequant_cpasync_r16_occ5(
     const MxFp8QuantBlock2* qx,
     const u8* w,
     float* y,

@@ -898,6 +898,16 @@ impl SubPhaseTimers {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub struct GpuSampleSpec {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: u32,
+    pub min_p: f32,
+    pub seed: u64,
+    pub base_step: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct VisionEncodeStats {
     pub plan: ImagePlan,
     pub encode_ms: f64,
@@ -1203,6 +1213,10 @@ impl Mistral5Model {
 
     pub fn observe_draft_vocab_tokens(&mut self, tokens: &[u32]) {
         self.draft_vocab.observe_tokens(tokens);
+    }
+
+    pub fn supports_gpu_sampling(&self) -> bool {
+        self.rt.info.is_sm120() && self.head_proxy != 0
     }
 
     pub fn bell_stats(&self) -> Option<BellStats> {
@@ -1621,7 +1635,7 @@ impl ModelBackend for Mistral5Model {
             decode::FullLogitsMode::None
         };
         let (full_outs, greedy) =
-            self.decode_verify_batch_inner(&refs, &mut no_tap, mode, false)?;
+            self.decode_verify_batch_inner(&refs, &mut no_tap, mode, false, None)?;
         for (slot, target_mtp_len, tok) in mtp_sync_slots {
             self.commit_mtp_k0_gpu(slot, target_mtp_len, tok)?;
         }
@@ -1946,7 +1960,6 @@ impl SpeculativeBackend for Mistral5Model {
             && !self.replay_gdp_only(seq_slot, backup, snap_pos, accepted_chain_len)?
         {
             self.restore_seq_state(seq_slot, backup, snap_pos)?;
-            self.commit_mtp(seq_slot, mtp_before);
             let mut no_tap = EagerDebugTap::disabled();
             let _ = self.prefill_seq_with_mtp(
                 seq_slot,

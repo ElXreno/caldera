@@ -23,9 +23,9 @@ use caldera_hal::{log_info, log_warn};
 use caldera_kv::MISTRAL5_SDSA_TOKENS_PER_PAGE;
 use caldera_models::{
     CapturedTrace, CpuDenseGqaBackend, DenseGqaModel, DenseGqaScratch, DraftProposal,
-    EncodedMediaSpan, ForwardStepOutput, HybridMoeGgufModel, MediaInput, Mistral5Model, Model,
-    ModelBackend, ModelError, MuseGlimmerModel, Qwen4ImageEmbedSpan, Qwen4Model, StepBatchItem,
-    compute_argmax_and_pmax, find_media_spans,
+    EncodedMediaSpan, ForwardStepOutput, GpuSampleSpec, HybridMoeGgufModel, MediaInput,
+    Mistral5Model, Model, ModelBackend, ModelError, MuseGlimmerModel, Qwen4ImageEmbedSpan,
+    Qwen4Model, StepBatchItem, compute_argmax_and_pmax, find_media_spans,
 };
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -543,6 +543,7 @@ fn generic_decode_step_coordinated<B: ModelBackend, H: BackendSlotHost<B>>(
             token,
             priority,
             want_greedy,
+            sample_spec: None,
             paired_spec_k,
             persistent_banned: persistent_banned.to_vec(),
         },
@@ -3076,6 +3077,7 @@ impl CalderaEngine {
         allow_bg_batch_2: bool,
         tap_enabled: bool,
         want_greedy: bool,
+        sample_spec: Option<GpuSampleSpec>,
         paired_spec_k: usize,
         persistent_banned: &[u32],
         cancel: Option<&Arc<AtomicBool>>,
@@ -3089,6 +3091,7 @@ impl CalderaEngine {
                 token,
                 priority,
                 want_greedy,
+                sample_spec,
                 paired_spec_k,
                 persistent_banned: persistent_banned.to_vec(),
             },
@@ -3147,6 +3150,7 @@ impl CalderaEngine {
                         a.seq_slot,
                         a.token,
                         a.want_greedy,
+                        a.sample_spec,
                         &a.persistent_banned,
                     );
                     match res {
@@ -3177,6 +3181,7 @@ impl CalderaEngine {
         seq_slot: usize,
         token: u32,
         want_greedy: bool,
+        sample_spec: Option<GpuSampleSpec>,
         persistent_banned: &[u32],
     ) -> Result<(DecodeStepOut, f64), EngineError> {
         let t0 = Instant::now();
@@ -3202,10 +3207,24 @@ impl CalderaEngine {
                     .transpose()
             })
             .transpose()?;
+            let use_sampled = !use_greedy
+                && !tap.is_enabled()
+                && sample_spec.is_some()
+                && m5.model.supports_gpu_sampling();
             let step_out = if use_greedy {
                 let mut g = m5.model.decode_batch_greedy(&[(seq_slot, token)])?;
                 let (tok, p_max) = g.remove(0);
                 if persistent_banned.contains(&tok) {
+                    DecodeStepOut::Full(m5.model.read_logits_row(0)?)
+                } else {
+                    DecodeStepOut::Greedy(tok, p_max)
+                }
+            } else if use_sampled {
+                let mut g = m5
+                    .model
+                    .decode_batch_sampled(&[(seq_slot, token)], sample_spec.unwrap())?;
+                let (tok, p_max) = g.remove(0);
+                if tok == u32::MAX || persistent_banned.contains(&tok) {
                     DecodeStepOut::Full(m5.model.read_logits_row(0)?)
                 } else {
                     DecodeStepOut::Greedy(tok, p_max)
@@ -3323,21 +3342,6 @@ impl CalderaEngine {
                                     break;
                                 }
                             }
-                            let next_a = {
-                                let (gt, gp) = g_all[0][acc_a];
-                                if banned_a.contains(&gt) {
-                                    DecodeStepOut::Full(m5.model.read_logits_row(acc_a)?)
-                                } else {
-                                    DecodeStepOut::Greedy(gt, gp)
-                                }
-                            };
-                            if acc_a < paired_k
-                                && !m5.model.replay_gdp_only(slot_a, bak_a, snap_a, 1 + acc_a)?
-                            {
-                                m5.model.restore_seq_state(slot_a, bak_a, snap_a)?;
-                                let _ = m5.model.prefill_seq_greedy(slot_a, &ver_a[..1 + acc_a])?;
-                            }
-
                             let mut acc_b = 0usize;
                             let mut extra_b = Vec::with_capacity(paired_k);
                             for (idx, &dt) in drafts[1].iter().enumerate() {
@@ -3350,6 +3354,14 @@ impl CalderaEngine {
                                     break;
                                 }
                             }
+                            let next_a = {
+                                let (gt, gp) = g_all[0][acc_a];
+                                if banned_a.contains(&gt) {
+                                    DecodeStepOut::Full(m5.model.read_logits_row(acc_a)?)
+                                } else {
+                                    DecodeStepOut::Greedy(gt, gp)
+                                }
+                            };
                             let next_b = {
                                 let (gt, gp) = g_all[1][acc_b];
                                 if banned_b.contains(&gt) {
@@ -3360,6 +3372,12 @@ impl CalderaEngine {
                                     DecodeStepOut::Greedy(gt, gp)
                                 }
                             };
+                            if acc_a < paired_k
+                                && !m5.model.replay_gdp_only(slot_a, bak_a, snap_a, 1 + acc_a)?
+                            {
+                                m5.model.restore_seq_state(slot_a, bak_a, snap_a)?;
+                                let _ = m5.model.prefill_seq_greedy(slot_a, &ver_a[..1 + acc_a])?;
+                            }
                             if acc_b < paired_k
                                 && !m5.model.replay_gdp_only(slot_b, bak_b, snap_b, 1 + acc_b)?
                             {
@@ -4513,11 +4531,11 @@ impl CalderaEngine {
             let mut req_utility_gate = CascadeUtilityGate::default();
             let mut req_ema_d1 = 0.0f64;
             const BASE_VER_MS: [f64; 9] =
-                [0.0, 8.10, 9.48, 11.65, 15.20, 19.40, 21.50, 23.60, 25.80];
+                [0.0, 8.10, 9.48, 11.65, 14.80, 18.20, 21.00, 23.60, 25.80];
             let mut ver_ms_est: [f64; 9] = BASE_VER_MS;
             let mut ver_seen: [bool; 9] = [false; 9];
             let mut ver_hi_streak: [u8; 9] = [0; 9];
-            let mut draft_step_ms: f64 = 0.85;
+            let mut draft_step_ms: f64 = 0.80;
             let mut r_ema_tok: f64 = 1.45;
             let mut r_ema_ms: f64 = 10.5;
             let mut chance_calib = {
@@ -4741,6 +4759,26 @@ impl CalderaEngine {
                         && active_sampling.banned_tokens.is_empty()
                         && !capture_trace
                         && !tap_enabled;
+                    let sample_spec = if !want_greedy
+                        && !is_mask_active()
+                        && active_sampling.temperature > 0.0
+                        && active_sampling.top_k <= 1024
+                        && !active_sampling.has_penalties()
+                        && active_sampling.banned_tokens.is_empty()
+                        && !capture_trace
+                        && !tap_enabled
+                    {
+                        Some(GpuSampleSpec {
+                            temperature: active_sampling.temperature,
+                            top_p: active_sampling.top_p,
+                            top_k: active_sampling.top_k as u32,
+                            min_p: active_sampling.min_p,
+                            seed: active_sampling.seed,
+                            base_step: generated.len() as u64,
+                        })
+                    } else {
+                        None
+                    };
                     let paired_spec_k = if want_greedy
                         && allow_paired_spec
                         && use_mtp
@@ -4758,6 +4796,7 @@ impl CalderaEngine {
                         allow_bg_batch_2,
                         tap_enabled,
                         want_greedy,
+                        sample_spec,
                         paired_spec_k,
                         persistent_banned_tokens,
                         cancel,
@@ -4905,6 +4944,7 @@ impl CalderaEngine {
                 let t_dr = Instant::now();
                 let (
                     draft_pairs,
+                    neural_draft_count,
                     mtp_pos_before,
                     used_mtp,
                     sync_mtp,
@@ -4916,10 +4956,13 @@ impl CalderaEngine {
                     let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     let inner = &mut *guard;
                     inner.bind_ctx()?;
-                    inner
-                        .ngram_index
-                        .draft_min_match(&context_tokens, 6, lookup_k, &mut ngram_buf);
-                    let lookup_ready = ngram_buf.len() >= 4;
+                    let match_len = inner.ngram_index.draft_with_match(
+                        &context_tokens,
+                        5,
+                        lookup_k,
+                        &mut ngram_buf,
+                    );
+                    let lookup_ready = match_len >= 6 && ngram_buf.len() >= 4;
                     let (caps_0, mtp_before, lookup_accepted, mtp_outcome) = {
                         let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut() else {
                             return Err(EngineError::Invalid(
@@ -4947,16 +4990,12 @@ impl CalderaEngine {
                             (caps_0, mtp_before, true, None)
                         } else {
                             let res = if use_mtp && max_k >= 1 {
-                                let initial_depth = if chance_calib.should_prefuse_two(
+                                let initial_depth = chance_calib.prefuse_depth(
                                     max_k,
                                     &ver_ms_est,
                                     draft_step_ms,
                                     r_rate,
-                                ) {
-                                    2
-                                } else {
-                                    1
-                                };
+                                );
                                 Some(m5.model.draft_mtp_adaptive_greedy_with_conf(
                                     seq_slot,
                                     tok_0,
@@ -4981,6 +5020,7 @@ impl CalderaEngine {
                     if lookup_accepted {
                         (
                             ngram_buf.iter().map(|&t| (t, 1.0f32)).collect(),
+                            0usize,
                             mtp_before,
                             false,
                             use_mtp,
@@ -4990,8 +5030,51 @@ impl CalderaEngine {
                         )
                     } else {
                         match mtp_outcome {
-                            Some(Ok((pairs, cont_avg))) => {
-                                (pairs, mtp_before, true, true, false, caps_0, cont_avg)
+                            Some(Ok((mut pairs, cont_avg))) => {
+                                let neural_n = pairs.len();
+                                if neural_n >= 3 && neural_n < lookup_k {
+                                    let mut joint = 1.0f64;
+                                    for &(_, c) in &pairs {
+                                        joint *= c as f64;
+                                    }
+                                    if joint >= 0.60 {
+                                        let tail_keep = context_tokens.len().min(64);
+                                        let mut ext_ctx =
+                                            Vec::with_capacity(tail_keep + pairs.len());
+                                        ext_ctx.extend_from_slice(
+                                            &context_tokens[context_tokens.len() - tail_keep..],
+                                        );
+                                        for &(t, _) in &pairs {
+                                            ext_ctx.push(t);
+                                        }
+                                        let ext_room = lookup_k - pairs.len();
+                                        let ext_match = inner.ngram_index.draft_with_match(
+                                            &ext_ctx,
+                                            6,
+                                            ext_room,
+                                            &mut ngram_buf,
+                                        );
+                                        if ext_match >= 6 && !ngram_buf.is_empty() {
+                                            let can_ext = matches!(
+                                                inner.loaded_ref(),
+                                                Some(LoadedModel::Mistral5(m5))
+                                                    if m5.model.can_verify_greedy_in_place(
+                                                        seq_slot,
+                                                        1 + pairs.len() + ngram_buf.len(),
+                                                    )
+                                            );
+                                            if can_ext {
+                                                for &t in &ngram_buf {
+                                                    pairs.push((t, 0.94));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                (
+                                    pairs, neural_n, mtp_before, true, true, false, caps_0,
+                                    cont_avg,
+                                )
                             }
                             Some(Err(_)) | None => {
                                 inner.ngram_index.draft(
@@ -5001,6 +5084,7 @@ impl CalderaEngine {
                                 );
                                 (
                                     ngram_buf.iter().map(|&t| (t, 1.0f32)).collect(),
+                                    0usize,
                                     mtp_before,
                                     false,
                                     false,
@@ -5034,6 +5118,26 @@ impl CalderaEngine {
                         && active_sampling.banned_tokens.is_empty()
                         && !capture_trace
                         && !tap_enabled;
+                    let want_sampled_spec = if !want_greedy
+                        && !is_mask_active()
+                        && active_sampling.temperature > 0.0
+                        && active_sampling.top_k <= 1024
+                        && !active_sampling.has_penalties()
+                        && active_sampling.banned_tokens.is_empty()
+                        && !capture_trace
+                        && !tap_enabled
+                    {
+                        Some(GpuSampleSpec {
+                            temperature: active_sampling.temperature,
+                            top_p: active_sampling.top_p,
+                            top_k: active_sampling.top_k as u32,
+                            min_p: active_sampling.min_p,
+                            seed: active_sampling.seed,
+                            base_step: generated.len() as u64,
+                        })
+                    } else {
+                        None
+                    };
                     let (step_out, did_capture) = {
                         let _lease = self.gate.acquire(priority);
                         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -5048,10 +5152,25 @@ impl CalderaEngine {
                                 "unexpected model variant".to_string(),
                             ));
                         };
+                        let use_sampled = !use_greedy
+                            && !tap.is_enabled()
+                            && want_sampled_spec.is_some()
+                            && m5.model.supports_gpu_sampling();
                         let step_out = if use_greedy {
                             let mut g = m5.model.decode_batch_greedy(&[(seq_slot, tok_0)])?;
                             let (tok, p_max) = g.remove(0);
                             if persistent_banned_tokens.contains(&tok) {
+                                Some(DecodeStepOut::Full(m5.model.read_logits_row(0)?))
+                            } else {
+                                Some(DecodeStepOut::Greedy(tok, p_max))
+                            }
+                        } else if use_sampled {
+                            let mut g = m5.model.decode_batch_sampled(
+                                &[(seq_slot, tok_0)],
+                                want_sampled_spec.unwrap(),
+                            )?;
+                            let (tok, p_max) = g.remove(0);
+                            if tok == u32::MAX || persistent_banned_tokens.contains(&tok) {
                                 Some(DecodeStepOut::Full(m5.model.read_logits_row(0)?))
                             } else {
                                 Some(DecodeStepOut::Greedy(tok, p_max))
@@ -5147,6 +5266,27 @@ impl CalderaEngine {
                     && !capture_trace
                     && !tap_enabled
                     && verify_tokens.len() <= 8;
+                let gpu_sampled_verify_spec = if !can_gpu_greedy_verify
+                    && !is_mask_active()
+                    && active_sampling.temperature > 0.0
+                    && active_sampling.top_k <= 1024
+                    && !active_sampling.has_penalties()
+                    && active_sampling.banned_tokens.is_empty()
+                    && !capture_trace
+                    && !tap_enabled
+                    && verify_tokens.len() <= 8
+                {
+                    Some(GpuSampleSpec {
+                        temperature: active_sampling.temperature,
+                        top_p: active_sampling.top_p,
+                        top_k: active_sampling.top_k as u32,
+                        min_p: active_sampling.min_p,
+                        seed: active_sampling.seed,
+                        base_step: generated.len() as u64,
+                    })
+                } else {
+                    None
+                };
 
                 let t_ver = Instant::now();
                 let (
@@ -5166,14 +5306,25 @@ impl CalderaEngine {
                     };
                     let backup = m5.model.verify_backup_ptr_for(seq_slot);
                     let snap_pos = m5.model.snapshot_seq_state(seq_slot, backup)?;
-                    let use_gpu_greedy = can_gpu_greedy_verify
-                        && m5
-                            .model
-                            .can_verify_greedy_in_place(seq_slot, verify_tokens.len());
+                    let in_place = m5
+                        .model
+                        .can_verify_greedy_in_place(seq_slot, verify_tokens.len());
+                    let use_gpu_greedy = can_gpu_greedy_verify && in_place;
+                    let use_gpu_sampled = !use_gpu_greedy
+                        && in_place
+                        && gpu_sampled_verify_spec.is_some()
+                        && m5.model.supports_gpu_sampling();
                     if use_gpu_greedy {
                         let g = m5
                             .model
                             .verify_seq_tokens_greedy(seq_slot, &verify_tokens)?;
+                        (snap_pos, true, false, Vec::new(), g)
+                    } else if use_gpu_sampled {
+                        let g = m5.model.verify_seq_tokens_sampled(
+                            seq_slot,
+                            &verify_tokens,
+                            gpu_sampled_verify_spec.unwrap(),
+                        )?;
                         (snap_pos, true, false, Vec::new(), g)
                     } else if !tap.is_enabled() {
                         m5.model.verify_seq_tokens_into(
@@ -5203,7 +5354,8 @@ impl CalderaEngine {
                     let (target, p_max) = if use_gpu_greedy_verify {
                         let g_pair = greedy_outputs[idx];
                         let mask_now = is_mask_active();
-                        if !mask_now
+                        if g_pair.0 != u32::MAX
+                            && !mask_now
                             && active_sampling.banned_tokens.is_empty()
                             && !persistent_banned_tokens.contains(&g_pair.0)
                         {
@@ -5354,7 +5506,8 @@ impl CalderaEngine {
                     if accepted_drafts == drafts.len() {
                         if use_gpu_greedy_verify {
                             let g_last = greedy_outputs[accepted_drafts];
-                            if !is_mask_active()
+                            if g_last.0 != u32::MAX
+                                && !is_mask_active()
                                 && active_sampling.banned_tokens.is_empty()
                                 && !persistent_banned_tokens.contains(&g_last.0)
                             {
@@ -5515,8 +5668,13 @@ impl CalderaEngine {
                     };
                     if !did_capture {
                         let t_used = (1 + drafts.len()).min(8);
-                        if used_mtp {
-                            chance_calib.observe(&draft_confs, t_used, accepted_drafts);
+                        if used_mtp && neural_draft_count > 0 {
+                            let n_cal = neural_draft_count.min(draft_confs.len());
+                            chance_calib.observe(
+                                &draft_confs[..n_cal],
+                                (1 + n_cal).min(t_used),
+                                accepted_drafts.min(n_cal),
+                            );
                         }
                         let async_tail_ms = if accepted_drafts < drafts.len() {
                             0.22

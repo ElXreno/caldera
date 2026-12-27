@@ -1892,6 +1892,7 @@ impl Mistral5Model {
                 tap,
                 super::decode::FullLogitsMode::Owned,
                 true,
+                None,
             )?;
             return Ok(outs);
         }
@@ -1919,6 +1920,7 @@ impl Mistral5Model {
                     h_finals: Some(h_finals_out),
                 },
                 true,
+                None,
             )?;
             return Ok(());
         }
@@ -1950,11 +1952,37 @@ impl Mistral5Model {
                 &mut no_tap,
                 super::decode::FullLogitsMode::None,
                 true,
+                None,
             )?;
             return Ok(greedy);
         }
         let (_, greedy) = self.run_seq_tokens(seq_slot, tokens, true, true, false, &mut no_tap)?;
         Ok(greedy)
+    }
+
+    pub fn verify_seq_tokens_sampled(
+        &mut self,
+        seq_slot: usize,
+        tokens: &[u32],
+        sample: super::GpuSampleSpec,
+    ) -> Result<Vec<(u32, f32)>, ModelError> {
+        let mut no_tap = EagerDebugTap::disabled();
+        if tokens.len() <= MAX_GRAPH_TOKENS
+            && self.can_verify_greedy_in_place(seq_slot, tokens.len())
+            && self.supports_gpu_sampling()
+        {
+            let (_, sampled) = self.decode_verify_batch_inner(
+                &[(seq_slot, tokens)],
+                &mut no_tap,
+                super::decode::FullLogitsMode::None,
+                true,
+                Some(sample),
+            )?;
+            return Ok(sampled);
+        }
+        Err(ModelError::InvalidConfig(format!(
+            "verify_seq_tokens_sampled requires in-place SM120 verify <= {MAX_GRAPH_TOKENS} tokens"
+        )))
     }
 
     pub(super) fn build_wide_scratch(
@@ -3067,6 +3095,7 @@ impl Mistral5Model {
                     super::decode::FullLogitsMode::Owned
                 },
                 false,
+                None,
             )?;
             if !self.defer_wide_prefill_refill && self.prefill_loan_needs_refill {
                 self.finish_deferred_prefill_refill()?;

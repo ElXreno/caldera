@@ -16,8 +16,8 @@ use caldera_models::backend::{
     VramShrinkable, WarmRamStandby,
 };
 use caldera_models::{
-    CapturedLayerOutput, CapturedTrace, CpuMistral5Ref, Mistral5Config, Mistral5LoadOptions,
-    Mistral5Model,
+    CapturedLayerOutput, CapturedTrace, CpuMistral5Ref, GpuSampleSpec, Mistral5Config,
+    Mistral5LoadOptions, Mistral5Model,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1441,6 +1441,7 @@ fn real_mistral5_golden_oracle_and_lifecycle_parity() {
     let nvrtc_cache = shared_nvrtc_cache_dir();
     let gpu = GpuCtx::new(Some(&nvrtc_cache));
     let (rt, kernels, gemm) = gpu.refs();
+    let is_sm120 = rt.info.is_sm120();
     let mut model = Mistral5Model::open(
         rt,
         kernels,
@@ -1461,6 +1462,9 @@ fn real_mistral5_golden_oracle_and_lifecycle_parity() {
         prof.expert_slots_l28
     );
     assert_eq!(model.draft_vocab_ids().len(), 33_280);
+    if is_sm120 {
+        assert!(model.supports_gpu_sampling());
+    }
     model.observe_draft_vocab_tokens(&[150_000]);
     assert_eq!(model.draft_vocab_ids()[32_768], 150_000);
 
@@ -1490,6 +1494,112 @@ fn real_mistral5_golden_oracle_and_lifecycle_parity() {
     let mtp_greedy = model.draft_mtp_greedy(0, 1468, 3).unwrap();
     assert_eq!(mtp_greedy.len(), 3);
     model.commit_mtp(0, 0);
+
+    if is_sm120 {
+        let backup = model.verify_backup_ptr_for(0);
+        let snap_pos = model.snapshot_seq_state(0, backup).unwrap();
+        let mut cur_tok = 1468u32;
+        for _ in 0..10 {
+            let g = model.decode_batch_greedy(&[(0, cur_tok)]).unwrap();
+            cur_tok = g[0].0;
+        }
+        let d_toks = model.draft_mtp_greedy(0, cur_tok, 3).unwrap();
+        model.commit_mtp(0, 0);
+        let v_toks = [cur_tok, d_toks[0], d_toks[1], d_toks[2]];
+        let spec = GpuSampleSpec {
+            temperature: 0.6,
+            top_p: 0.95,
+            top_k: 40,
+            min_p: 0.05,
+            seed: 42,
+            base_step: 7,
+        };
+        let sampled = model.verify_seq_tokens_sampled(0, &v_toks, spec).unwrap();
+        assert_eq!(sampled.len(), 4);
+        let mut gpu_hits = 0usize;
+        for (idx, &(got_tok, got_pm)) in sampled.iter().enumerate() {
+            let row = model.try_read_verify_logits_row(idx).unwrap().unwrap();
+            let mut best_v = f32::NEG_INFINITY;
+            for &v in &row {
+                if v > best_v {
+                    best_v = v;
+                }
+            }
+            let raw_sum: f32 = row
+                .iter()
+                .filter(|&&v| v - best_v > -20.0)
+                .map(|&v| (v - best_v).exp())
+                .sum();
+            let exp_pm = if raw_sum > 0.0 { 1.0 / raw_sum } else { 1.0 };
+            let inv_t = 1.0f64 / (spec.temperature as f64);
+            let smax = (best_v as f64) * inv_t;
+            let mut cands: Vec<(u32, f64)> = Vec::new();
+            let mut psum = 0.0f64;
+            for (i, &v) in row.iter().enumerate() {
+                if v.is_finite() {
+                    let dt = (v as f64) * inv_t - smax;
+                    if dt > -30.0 {
+                        let p = dt.exp();
+                        psum += p;
+                        cands.push((i as u32, p));
+                    }
+                }
+            }
+            for (_, p) in &mut cands {
+                *p /= psum;
+            }
+            cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            cands.truncate(spec.top_k as usize);
+            let mp_thr = cands[0].1 * (spec.min_p as f64);
+            let k_mp = cands
+                .iter()
+                .position(|&(_, p)| p < mp_thr)
+                .unwrap_or(cands.len())
+                .max(1);
+            cands.truncate(k_mp);
+            let mut cum = 0.0f64;
+            let mut k_tp = cands.len();
+            for (i, &(_, p)) in cands.iter().enumerate() {
+                cum += p;
+                if cum >= spec.top_p as f64 {
+                    k_tp = (i + 1).max(1);
+                    break;
+                }
+            }
+            cands.truncate(k_tp);
+            let kept_sum: f64 = cands.iter().map(|&(_, p)| p).sum();
+            let mut z = spec
+                .seed
+                .wrapping_add((spec.base_step + idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                .wrapping_add(0x9e37_79b9_7f4a_7c15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            let u = ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64)) * kept_sum;
+            let mut acc = 0.0f64;
+            let mut exp_tok = cands.last().unwrap().0;
+            for &(id, p) in &cands {
+                acc += p;
+                if acc >= u {
+                    exp_tok = id;
+                    break;
+                }
+            }
+            if got_tok != u32::MAX {
+                gpu_hits += 1;
+                assert_eq!(got_tok, exp_tok, "real verify_seq_tokens_sampled row {idx}");
+                assert!(
+                    (got_pm - exp_pm).abs() < 5e-3,
+                    "real verify_seq_tokens_sampled pmax row {idx}: got={got_pm} exp={exp_pm}"
+                );
+            }
+        }
+        assert!(
+            gpu_hits >= 2,
+            "expected GPU stochastic sampler fast-path hits on real Mistral-5, got {gpu_hits}/4"
+        );
+        model.restore_seq_state(0, backup, snap_pos).unwrap();
+    }
 
     let b1_warm_gpu = model.decode_batch(&[(0, 1504)], &mut tap).unwrap();
     assert_logits_parity(&b1_warm_ref.logits, &b1_warm_gpu[0].logits, "real_b1_warm");

@@ -412,6 +412,10 @@ impl RerankerModel {
         self.embedder.evict_vram_cache()
     }
 
+    pub fn set_vram_cache_suppressed(&self, suppressed: bool) {
+        self.embedder.set_vram_cache_suppressed(suppressed);
+    }
+
     pub fn is_vram_cached(&self) -> bool {
         self.embedder.is_vram_cached()
     }

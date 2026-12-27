@@ -42,7 +42,8 @@ pub use hybrid_moe::{
     write_synthetic_qwen4exp_sharded_gguf,
 };
 pub use mistral5::{
-    MemAuditSnapshot, Mistral5LoadOptions, Mistral5Model, Mistral5PhaseProfile, capture_mem_audit,
+    GpuSampleSpec, MemAuditSnapshot, Mistral5LoadOptions, Mistral5Model, Mistral5PhaseProfile,
+    capture_mem_audit,
 };
 pub use mistral5_cpu_ref::{
     BasaltModelConfig, CpuMistral5Ref, Mistral5BlockKind, Mistral5BlockSpec, Mistral5Config,

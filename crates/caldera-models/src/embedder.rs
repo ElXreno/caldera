@@ -2020,6 +2020,7 @@ pub(crate) struct AuxQwen3HostWeights {
     pub(crate) pinned_host_bytes: usize,
     pub(crate) exec_state: Mutex<AuxExecState>,
     pub(crate) vram_cache: Mutex<Option<AuxVramWeightCache>>,
+    pub(crate) vram_cache_suppressed: std::sync::atomic::AtomicBool,
     pub(crate) layer_h2d_copies: AtomicU64,
 }
 
@@ -2324,6 +2325,7 @@ impl AuxQwen3HostWeights {
                 comp_done_ev,
             }),
             vram_cache: Mutex::new(None),
+            vram_cache_suppressed: std::sync::atomic::AtomicBool::new(false),
             layer_h2d_copies: AtomicU64::new(0),
         };
         Ok((weights, gguf))
@@ -2345,6 +2347,11 @@ impl AuxQwen3HostWeights {
         } else {
             0
         }
+    }
+
+    pub(crate) fn set_vram_cache_suppressed(&self, suppressed: bool) {
+        self.vram_cache_suppressed
+            .store(suppressed, Ordering::Release);
     }
 
     pub(crate) fn is_vram_cached(&self) -> bool {
@@ -2371,7 +2378,7 @@ impl AuxQwen3HostWeights {
         broker: &VramBroker,
         cache_slot: &mut Option<AuxVramWeightCache>,
     ) {
-        if cache_slot.is_some() {
+        if cache_slot.is_some() || self.vram_cache_suppressed.load(Ordering::Acquire) {
             return;
         }
         let needed_bytes = self.resident_blob_bytes;
@@ -3409,6 +3416,10 @@ impl EmbedderModel {
 
     pub fn evict_vram_cache(&self) -> usize {
         self.backbone.evict_vram_cache()
+    }
+
+    pub fn set_vram_cache_suppressed(&self, suppressed: bool) {
+        self.backbone.set_vram_cache_suppressed(suppressed);
     }
 
     pub fn is_vram_cached(&self) -> bool {

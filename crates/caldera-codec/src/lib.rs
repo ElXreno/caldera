@@ -85,17 +85,20 @@ pub enum LoopAction {
     Terminate,
 }
 
+const NGRAM4_WAYS: usize = 4;
+const NGRAM4_MAX_MATCH: usize = 64;
+
 pub struct Ngram4Index {
-    table: Vec<u32>,
+    table: Vec<[u32; NGRAM4_WAYS]>,
     mask: usize,
     tokens: Vec<u32>,
 }
 
 impl Ngram4Index {
     pub fn new(table_pow2: usize, cap_tokens: usize) -> Self {
-        let len = 1usize << table_pow2;
+        let len = 1usize << table_pow2.saturating_sub(2);
         Self {
-            table: vec![u32::MAX; len],
+            table: vec![[u32::MAX; NGRAM4_WAYS]; len],
             mask: len - 1,
             tokens: Vec::with_capacity(cap_tokens),
         }
@@ -123,7 +126,11 @@ impl Ngram4Index {
                 self.tokens[pos - 1],
                 tok,
             ) & self.mask;
-            self.table[h] = pos as u32;
+            let slot = &mut self.table[h];
+            for w in (1..NGRAM4_WAYS).rev() {
+                slot[w] = slot[w - 1];
+            }
+            slot[0] = pos as u32;
         }
     }
 
@@ -132,25 +139,51 @@ impl Ngram4Index {
     }
 
     pub fn draft_min_match(&self, ctx: &[u32], min_match: usize, k: usize, out: &mut Vec<u32>) {
+        let _ = self.draft_with_match(ctx, min_match, k, out);
+    }
+
+    pub fn draft_with_match(
+        &self,
+        ctx: &[u32],
+        min_match: usize,
+        k: usize,
+        out: &mut Vec<u32>,
+    ) -> usize {
         out.clear();
         let m = min_match.max(4);
         if ctx.len() < m || k == 0 {
-            return;
+            return 0;
         }
         let n = ctx.len();
         let h = Self::hash4(ctx[n - 4], ctx[n - 3], ctx[n - 2], ctx[n - 1]) & self.mask;
-        let hit = self.table[h];
-        if hit == u32::MAX {
-            return;
+        let slot = self.table[h];
+        let mut best_pos = usize::MAX;
+        let mut best_len = 0usize;
+        let max_len = n.min(NGRAM4_MAX_MATCH);
+        for &hit in &slot {
+            if hit == u32::MAX {
+                break;
+            }
+            let pos = hit as usize;
+            if pos + 1 < m || pos + 1 >= self.tokens.len() {
+                continue;
+            }
+            let limit = max_len.min(pos + 1);
+            let mut matched = 0usize;
+            while matched < limit && self.tokens[pos - matched] == ctx[n - 1 - matched] {
+                matched += 1;
+            }
+            if matched >= m && matched > best_len {
+                best_len = matched;
+                best_pos = pos;
+            }
         }
-        let pos = hit as usize;
-        if pos + 1 < m || pos + 1 >= self.tokens.len() {
-            return;
+        if best_pos != usize::MAX {
+            let avail = (self.tokens.len() - best_pos - 1).min(k);
+            out.extend_from_slice(&self.tokens[best_pos + 1..best_pos + 1 + avail]);
+            return best_len;
         }
-        if self.tokens[pos + 1 - m..=pos] == ctx[n - m..n] {
-            let avail = (self.tokens.len() - pos - 1).min(k);
-            out.extend_from_slice(&self.tokens[pos + 1..pos + 1 + avail]);
-        }
+        0
     }
 }
 
@@ -693,7 +726,15 @@ mod tests {
         let mut out = Vec::new();
         idx.draft_min_match(&[99, 98, 14, 15, 16, 17], 6, 7, &mut out);
         assert!(out.is_empty());
-        idx.draft_min_match(&[12, 13, 14, 15, 16, 17], 6, 7, &mut out);
+        let m = idx.draft_with_match(&[12, 13, 14, 15, 16, 17], 6, 7, &mut out);
+        assert_eq!(m, 6);
+        assert_eq!(out, vec![18, 19, 20, 21, 22, 23, 24]);
+
+        for &t in &[500, 501, 14, 15, 16, 17, 777, 778] {
+            idx.push(t);
+        }
+        let m2 = idx.draft_with_match(&[12, 13, 14, 15, 16, 17], 6, 7, &mut out);
+        assert_eq!(m2, 6);
         assert_eq!(out, vec![18, 19, 20, 21, 22, 23, 24]);
     }
 

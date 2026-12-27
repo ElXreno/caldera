@@ -1,6 +1,7 @@
 use super::{
-    BlockWeightPtrs, ForwardOutputs, GraphKey, MAX_BATCH, MAX_DRAFT_CHAIN_DEPTH, MAX_GRAPH_TOKENS,
-    MAX_LOGITS_BATCH, MAX_PROMPT_CHUNK, MAX_VERIFY_REPLAY, Mistral5Model, SegmentKind,
+    BlockWeightPtrs, ForwardOutputs, GpuSampleSpec, GraphKey, MAX_BATCH, MAX_DRAFT_CHAIN_DEPTH,
+    MAX_GRAPH_TOKENS, MAX_LOGITS_BATCH, MAX_PROMPT_CHUNK, MAX_VERIFY_REPLAY, Mistral5Model,
+    SegmentKind,
 };
 use crate::common::align_up;
 use crate::common::spec::PendingVerifyRouting;
@@ -8,7 +9,7 @@ use crate::{CapturedLayerOutput, Mistral5ForwardOutput, ModelError};
 use caldera_cpu::MAX_BELL_TASKS;
 use caldera_cuda::{
     CU_STREAM_WAIT_VALUE_EQ, CuDevicePtr, EagerDebugTap, GdpConvPrepParams, GdpScanParams,
-    MoeRingParams, SegmentedCudaGraph, TapRequest,
+    KernelLibrary, MoeRingParams, MxSampleLogitsTop64Params, SegmentedCudaGraph, TapRequest,
 };
 use caldera_hal::DType;
 use caldera_kv::{CachePhase, ExpertCacheBank};
@@ -123,7 +124,8 @@ impl Mistral5Model {
     ) -> Result<Vec<Mistral5ForwardOutput>, ModelError> {
         let slices: Vec<(usize, [u32; 1])> = items.iter().map(|&(s, t)| (s, [t])).collect();
         let refs: Vec<(usize, &[u32])> = slices.iter().map(|(s, t)| (*s, t.as_slice())).collect();
-        let (outs, _) = self.decode_verify_batch_inner(&refs, tap, FullLogitsMode::Owned, false)?;
+        let (outs, _) =
+            self.decode_verify_batch_inner(&refs, tap, FullLogitsMode::Owned, false, None)?;
         Ok(outs)
     }
 
@@ -143,6 +145,7 @@ impl Mistral5Model {
                 h_finals: None,
             },
             false,
+            None,
         )?;
         Ok(())
     }
@@ -155,8 +158,26 @@ impl Mistral5Model {
         let slices: Vec<(usize, [u32; 1])> = items.iter().map(|&(s, t)| (s, [t])).collect();
         let refs: Vec<(usize, &[u32])> = slices.iter().map(|(s, t)| (*s, t.as_slice())).collect();
         let (_, greedy) =
-            self.decode_verify_batch_inner(&refs, &mut no_tap, FullLogitsMode::None, false)?;
+            self.decode_verify_batch_inner(&refs, &mut no_tap, FullLogitsMode::None, false, None)?;
         Ok(greedy)
+    }
+
+    pub fn decode_batch_sampled(
+        &mut self,
+        items: &[(usize, u32)],
+        sample: GpuSampleSpec,
+    ) -> Result<Vec<(u32, f32)>, ModelError> {
+        let mut no_tap = EagerDebugTap::disabled();
+        let slices: Vec<(usize, [u32; 1])> = items.iter().map(|&(s, t)| (s, [t])).collect();
+        let refs: Vec<(usize, &[u32])> = slices.iter().map(|(s, t)| (*s, t.as_slice())).collect();
+        let (_, sampled) = self.decode_verify_batch_inner(
+            &refs,
+            &mut no_tap,
+            FullLogitsMode::None,
+            false,
+            Some(sample),
+        )?;
+        Ok(sampled)
     }
 
     pub fn verify_batch_greedy(
@@ -173,7 +194,7 @@ impl Mistral5Model {
         let tokens_per_seq = items[0].1.len();
         let mut no_tap = EagerDebugTap::disabled();
         let (_, greedy) =
-            self.decode_verify_batch_inner(items, &mut no_tap, FullLogitsMode::None, true)?;
+            self.decode_verify_batch_inner(items, &mut no_tap, FullLogitsMode::None, true, None)?;
         let mut out = Vec::with_capacity(items.len());
         for bi in 0..items.len() {
             out.push(greedy[bi * tokens_per_seq..(bi + 1) * tokens_per_seq].to_vec());
@@ -187,6 +208,7 @@ impl Mistral5Model {
         tap: &mut EagerDebugTap,
         full_mode: FullLogitsMode<'_>,
         record_gdp_replay: bool,
+        sample_spec: Option<GpuSampleSpec>,
     ) -> Result<ForwardOutputs, ModelError> {
         self.ensure_not_demoted()?;
         if items.is_empty() || items.len() > MAX_BATCH {
@@ -570,7 +592,33 @@ impl Mistral5Model {
         }
 
         let t_dtoh = Instant::now();
-        if ran_eager {
+        if let Some(spec) = sample_spec {
+            let vs_ptr = if !self.verify_logits_exact {
+                self.scratch.head_proxy_scratch
+                    + KernelLibrary::mx_vhead_vs_offset(total_t as u32, h as u32) as u64
+            } else {
+                0
+            };
+            self.kernels.mx_sample_logits_top64_f32(
+                self.rt.compute_stream,
+                MxSampleLogitsTop64Params {
+                    y: self.scratch.logits_f32,
+                    vhead_vs_ptr: vs_ptr,
+                    out_token_ids: self.scratch.argmax_idx,
+                    out_pmax: self.scratch.argmax_val,
+                    vocab: vocab as u32,
+                    m: total_t as u32,
+                    ld_y: vocab as u64,
+                    temperature: spec.temperature,
+                    top_p: spec.top_p,
+                    top_k: spec.top_k,
+                    min_p: spec.min_p,
+                    seed: spec.seed,
+                    base_step: spec.base_step,
+                    enable_pdl,
+                },
+            )?;
+        } else if ran_eager {
             self.aux.argmax_pmax_f32(
                 self.rt.compute_stream,
                 self.scratch.logits_f32,
@@ -703,7 +751,9 @@ impl Mistral5Model {
             }
         }
         for &(tok, _) in &greedy_out {
-            self.draft_vocab.observe_token(tok);
+            if (tok as usize) < vocab {
+                self.draft_vocab.observe_token(tok);
+            }
         }
 
         let mut outputs = Vec::new();
