@@ -743,7 +743,7 @@ impl Default for Mistral5LoadOptions {
             lora: None,
             moe_worker_cores: None,
             io_core: None,
-            kv_dtype: DType::Fp8E4m3,
+            kv_dtype: DType::MxFp8,
             vram_broker: None,
             shared_bell: None,
             shared_uring: None,

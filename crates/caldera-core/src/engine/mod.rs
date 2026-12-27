@@ -1088,6 +1088,29 @@ fn finish_dense_gqa_load(
     ))
 }
 
+pub fn resolved_kv_dtype_for_policy(policy: &PolicyConfig) -> DType {
+    if is_qwen4_basalt(&policy.model_path) {
+        return DType::Q8_0;
+    }
+    if is_basalt_path(&policy.model_path) {
+        let is_glimmer = BasaltFile::open(&policy.model_path)
+            .ok()
+            .and_then(|b| b.meta)
+            .is_some_and(|m| m.arch == "museglimmer");
+        if is_glimmer {
+            return match policy.kv_dtype {
+                DType::F16 | DType::Bf16 => policy.kv_dtype,
+                _ => DType::NvFp4,
+            };
+        }
+        return DType::MxFp8;
+    }
+    match policy.kv_dtype {
+        DType::MxFp8 => DType::Fp8E4m3,
+        other => other,
+    }
+}
+
 fn load_gpu_context(
     daemon: &Arc<DaemonRuntime>,
     policy: &PolicyConfig,
@@ -1100,7 +1123,7 @@ fn load_gpu_context(
     let is_qwen4 = is_qwen4_basalt(&policy.model_path);
     let kv_dtype = match policy.kv_dtype {
         _ if is_qwen4 => DType::Q8_0,
-        DType::Fp8E4m3 => DType::Fp8E4m3,
+        DType::Fp8E4m3 | DType::MxFp8 => DType::Fp8E4m3,
         _ => DType::Bf16,
     };
     let is_basalt = is_basalt_path(&policy.model_path);
@@ -1307,7 +1330,7 @@ fn load_gpu_context(
                 lora: lora_file,
                 moe_worker_cores: None,
                 io_core: Some(caps.cpu.host_core()),
-                kv_dtype,
+                kv_dtype: DType::MxFp8,
                 vram_broker: Some(daemon.vram_broker()?),
                 shared_bell: Some(Arc::clone(&daemon.shared_bell)),
                 shared_uring: Some(Arc::clone(&daemon.shared_uring)),
@@ -3601,7 +3624,7 @@ mod tests {
             }
             y1.store(true, Ordering::Release);
             drop(lease);
-            c1.wait_while_interactive();
+            c1.wait_while_interactive(None);
             let resumed = c1.acquire_slot(RequestPriority::Background, true);
             assert!(resumed.slot <= 1);
             drop(resumed);

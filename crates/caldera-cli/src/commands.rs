@@ -79,7 +79,7 @@ Options:
   --port <PORT>                Bind port (default: 8100)
   --served-model-name <NAME>   Public model identifier advertised on API endpoints
   --ctx-size <TOKENS>          Context window size (default: 1048576 for .basalt, 32768 otherwise)
-  --kv-dtype <fp8|nvfp4|int8|bf16|fp16> KV cache element dtype (default: model native for .basalt, bf16 otherwise)
+  --kv-dtype <fp8|mxfp8|nvfp4|int8|bf16|fp16> KV cache element dtype (default: model native for .basalt, bf16 otherwise)
   --abl-proj <PATH>            Runtime refusal projection sidecar (.abl4)
   --lora <PATH>                Dense LoRA adapter merged at load time (.lora)
   --loop-breaker <MODE>        Loop breaker mode: off|observe|nudge|full (default: nudge for .basalt, observe otherwise)
@@ -183,10 +183,11 @@ pub fn parse_kv_dtype(s: &str) -> Result<DType, String> {
         "bf16" => Ok(DType::Bf16),
         "f16" | "fp16" => Ok(DType::F16),
         "fp8" | "fp8_e4m3" | "e4m3" => Ok(DType::Fp8E4m3),
+        "mxfp8" => Ok(DType::MxFp8),
         "nvfp4" | "fp4" => Ok(DType::NvFp4),
         "int8" | "q8_0" => Ok(DType::Q8_0),
         other => Err(format!(
-            "unsupported --kv-dtype '{other}' (use bf16, fp16, fp8, nvfp4, or int8)"
+            "unsupported --kv-dtype '{other}' (use bf16, fp16, fp8, mxfp8, nvfp4, or int8)"
         )),
     }
 }
@@ -1067,6 +1068,7 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
                 };
                 let kv_label = match info.kv_dtype {
                     DType::NvFp4 => "nvfp4",
+                    DType::MxFp8 => "mxfp8",
                     DType::Q8_0 => "int8",
                     DType::F16 => "fp16",
                     DType::Fp8E4m3 => "fp8",

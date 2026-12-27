@@ -109,11 +109,22 @@ struct NvmlMemory {
     used: u64,
 }
 
+#[repr(C)]
+struct NvmlMemoryV2 {
+    version: u32,
+    total: u64,
+    reserved: u64,
+    free: u64,
+    used: u64,
+}
+
 pub struct NvmlMemoryReader {
     lib: *mut libc::c_void,
     device: *mut libc::c_void,
     nvml_shutdown: unsafe extern "C" fn() -> libc::c_int,
     nvml_get_memory_info: unsafe extern "C" fn(*mut libc::c_void, *mut NvmlMemory) -> libc::c_int,
+    nvml_get_memory_info_v2:
+        Option<unsafe extern "C" fn(*mut libc::c_void, *mut NvmlMemoryV2) -> libc::c_int>,
 }
 
 unsafe impl Send for NvmlMemoryReader {}
@@ -186,6 +197,10 @@ impl NvmlMemoryReader {
             }
         };
 
+        let nvml_get_memory_info_v2: Option<
+            unsafe extern "C" fn(*mut libc::c_void, *mut NvmlMemoryV2) -> libc::c_int,
+        > = unsafe { load_sym(lib, "nvmlDeviceGetMemoryInfo_v2") }.ok();
+
         let rc = unsafe { nvml_init() };
         if rc != 0 {
             unsafe { libc::dlclose(lib) };
@@ -208,10 +223,32 @@ impl NvmlMemoryReader {
             device,
             nvml_shutdown,
             nvml_get_memory_info,
+            nvml_get_memory_info_v2,
         })
     }
 
     pub fn memory_info(&self) -> Result<VramSnapshot, HalError> {
+        if let Some(get_v2) = self.nvml_get_memory_info_v2 {
+            let mut mem = NvmlMemoryV2 {
+                version: (std::mem::size_of::<NvmlMemoryV2>() as u32) | (2u32 << 24),
+                total: 0,
+                reserved: 0,
+                free: 0,
+                used: 0,
+            };
+            let rc = unsafe { get_v2(self.device, &mut mem) };
+            if rc == 0 && mem.total > 0 {
+                let usable_total = mem
+                    .total
+                    .saturating_sub(mem.reserved)
+                    .max(mem.used.saturating_add(mem.free));
+                return Ok(VramSnapshot {
+                    total_bytes: usable_total,
+                    used_bytes: mem.used,
+                    free_bytes: mem.free,
+                });
+            }
+        }
         let mut mem = NvmlMemory {
             total: 0,
             free: 0,
@@ -500,6 +537,7 @@ impl NvmlVramWatcher {
                     sig_t.ack_cv.notify_all();
                 }
                 let mut was_paused = false;
+                let mut has_polled = false;
                 struct WatcherExitGuard<'a>(&'a WatcherSignal);
                 impl Drop for WatcherExitGuard<'_> {
                     fn drop(&mut self) {
@@ -521,12 +559,19 @@ impl NvmlVramWatcher {
 
                     if paused_t.load(Ordering::Acquire) {
                         if !was_paused {
+                            if has_polled {
+                                if let Some(snap) = sampler() {
+                                    *latest_t.lock().unwrap_or_else(|e| e.into_inner()) = snap;
+                                }
+                                has_polled = false;
+                            }
                             on_pause();
                             controller.reset_hysteresis();
                             was_paused = true;
                         }
                     } else {
                         was_paused = false;
+                        has_polled = true;
                         if let Some(snap) = sampler() {
                             *latest_t.lock().unwrap_or_else(|e| e.into_inner()) = snap;
                             let shrunk = shrunk_t.load(Ordering::Acquire);

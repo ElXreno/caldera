@@ -159,6 +159,7 @@ fn aux_model_matches(requested: &str, model_id: &str, path: &Path) -> bool {
 fn kv_dtype_name(dt: DType) -> &'static str {
     match dt {
         DType::NvFp4 => "nvfp4",
+        DType::MxFp8 => "mxfp8",
         DType::Q8_0 => "int8",
         DType::F16 => "fp16",
         DType::Fp8E4m3 => "fp8",

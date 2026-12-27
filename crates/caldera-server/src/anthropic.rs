@@ -646,7 +646,12 @@ async fn collect_anthropic_response(
                 monitor.record_text_delta(&req_id, "output", &t);
                 text.push_str(&t);
             }
-            GenerationEvent::ToolCallStart { .. } | GenerationEvent::ToolCallArgsDelta { .. } => {}
+            GenerationEvent::ToolCallStart { name, .. } => {
+                monitor.record_tool_delta(&req_id, &name);
+            }
+            GenerationEvent::ToolCallArgsDelta { delta, .. } => {
+                monitor.record_tool_delta(&req_id, &delta);
+            }
             GenerationEvent::ToolCallComplete(tc) => {
                 monitor.record_tool_call(&req_id, &tc);
                 tool_blocks.push(AnthropicContentBlock::ToolUse {
@@ -1320,6 +1325,7 @@ async fn drive_anthropic_sse(
             GenerationEvent::ToolCallStart {
                 id: tc_id, name, ..
             } => {
+                monitor.record_tool_delta(&req_id, &name);
                 streamed_chunks = streamed_chunks.saturating_add(1);
                 if !sent_message_start {
                     if send_message_start(&tx, &id, &model, prompt_tokens)
@@ -1429,6 +1435,7 @@ async fn drive_anthropic_sse(
                 let Some((idx, OpenBlockKind::ToolUse)) = open_block else {
                     continue;
                 };
+                monitor.record_tool_delta(&req_id, &delta);
                 streamed_chunks = streamed_chunks.saturating_add(1);
                 if send_block_delta(
                     &tx,

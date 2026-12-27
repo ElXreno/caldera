@@ -6,10 +6,17 @@
     filter: "all",
     search: "",
     activeTab: "output",
-    liveCache: new Map(),
   };
 
   const els = {};
+
+  function appendCappedText(cur, delta) {
+    const next = cur + delta;
+    const cap = 163840;
+    if (next.length <= cap) return next;
+    const cut = next.indexOf("\n", next.length - 131072);
+    return cut >= 0 && cut < next.length - 1 ? next.slice(cut + 1) : next.slice(-131072);
+  }
 
   function esc(str) {
     return String(str == null ? "" : str)
@@ -137,7 +144,6 @@
       const resp = await fetch("/api/ui/requests/" + encodeURIComponent(id));
       if (!resp.ok) return;
       state.selectedRecord = await resp.json();
-      state.liveCache.set(id, state.selectedRecord);
       renderDetail();
     } catch (_) {}
   }
@@ -321,9 +327,9 @@
       }
       if (state.selectedRecord && state.selectedRecord.id === payload.id) {
         if (payload.kind === "output" && payload.text) {
-          state.selectedRecord.output = (state.selectedRecord.output || "") + payload.text;
+          state.selectedRecord.output = appendCappedText(state.selectedRecord.output || "", payload.text);
         } else if (payload.kind === "reasoning" && payload.text) {
-          state.selectedRecord.reasoning = (state.selectedRecord.reasoning || "") + payload.text;
+          state.selectedRecord.reasoning = appendCappedText(state.selectedRecord.reasoning || "", payload.text);
         } else if (payload.kind === "tool_call" && payload.tool_call) {
           if (!Array.isArray(state.selectedRecord.tool_calls)) state.selectedRecord.tool_calls = [];
           const idx = state.selectedRecord.tool_calls.findIndex((c) => c.id === payload.tool_call.id);

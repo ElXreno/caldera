@@ -298,8 +298,9 @@ impl Mistral5Model {
         }
 
         let m5_config = Mistral5Config::from_basalt(&basalt)?;
+        let effective_kv_dtype = DType::MxFp8;
         let model_config =
-            ModelConfig::from_mistral5(m5_config.name.clone(), &m5_config, opts.kv_dtype);
+            ModelConfig::from_mistral5(m5_config.name.clone(), &m5_config, effective_kv_dtype);
         let aux = AuxKernelLib::load(&rt, opts.nvrtc_cache_dir.as_deref())?;
 
         let layout = basalt
@@ -1764,7 +1765,7 @@ impl Mistral5Model {
 
             let topology = build_mistral5_topology(
                 &m5_config,
-                opts.kv_dtype,
+                effective_kv_dtype,
                 &kv_layout,
                 mtp_weights.is_some(),
                 ckpt_bytes,

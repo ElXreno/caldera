@@ -565,7 +565,7 @@ impl ApiMonitor {
     }
 
     pub fn record_prefill_progress(&self, id: &str, done: u32, total: u32, tok_s: f64) {
-        {
+        let agg_tok_s = {
             let mut inner = self.inner.lock().unwrap();
             if let Some(rt) = inner.active_rt.get_mut(id)
                 && rt.first_token_at.is_none()
@@ -582,7 +582,8 @@ impl ApiMonitor {
                 req.timings.prefill_total = total;
                 req.timings.prefill_tok_s = tok_s;
             }
-        }
+            inner.current_prefill_tok_s()
+        };
         self.emit(
             "prefill_progress",
             json!({
@@ -590,6 +591,7 @@ impl ApiMonitor {
                 "done": done,
                 "total": total,
                 "tok_s": tok_s,
+                "aggregate_tok_s": agg_tok_s,
             }),
         );
     }
@@ -599,7 +601,7 @@ impl ApiMonitor {
             return;
         }
         let now = Instant::now();
-        let (win_tok_s, avg_tok_s, out_tok) = {
+        let (win_tok_s, avg_tok_s, agg_tok_s, out_tok) = {
             let mut inner = self.inner.lock().unwrap();
             let mut ttft_ms = None;
             let (win, avg, cnt) = if let Some(rt) = inner.active_rt.get_mut(id) {
@@ -649,7 +651,8 @@ impl ApiMonitor {
                     cap_field_bytes(&mut req.output, delta, MAX_MONITOR_FIELD_BYTES);
                 }
             }
-            (win, avg, cnt)
+            let agg = inner.current_decode_tok_s();
+            (win, avg, agg, cnt)
         };
 
         if self.enabled {
@@ -661,6 +664,77 @@ impl ApiMonitor {
                     "text": delta,
                     "win_tok_s": win_tok_s,
                     "avg_tok_s": avg_tok_s,
+                    "aggregate_tok_s": agg_tok_s,
+                    "output_tokens": out_tok,
+                }),
+            );
+        }
+    }
+
+    pub fn record_tool_delta(&self, id: &str, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let (win_tok_s, avg_tok_s, agg_tok_s, out_tok) = {
+            let mut inner = self.inner.lock().unwrap();
+            let mut ttft_ms = None;
+            let (win, avg, cnt) = if let Some(rt) = inner.active_rt.get_mut(id) {
+                if rt.first_token_at.is_none() {
+                    rt.first_token_at = Some(now);
+                    rt.prefill_tok_s = 0.0;
+                    ttft_ms =
+                        Some(now.saturating_duration_since(rt.started_at).as_secs_f64() * 1e3);
+                }
+                rt.output_chunks = rt.output_chunks.saturating_add(1);
+                rt.recent_ticks.push_back(now);
+                while let Some(&front) = rt.recent_ticks.front() {
+                    if now.saturating_duration_since(front) > Duration::from_secs(1) {
+                        rt.recent_ticks.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                let win = rt.recent_ticks.len() as f64;
+                let elapsed = rt
+                    .first_token_at
+                    .map(|t0| now.saturating_duration_since(t0).as_secs_f64())
+                    .unwrap_or(0.0);
+                let avg = if elapsed > 0.001 {
+                    rt.output_chunks as f64 / elapsed
+                } else {
+                    win
+                };
+                (win, avg, rt.output_chunks)
+            } else {
+                (0.0, 0.0, 0)
+            };
+
+            if self.enabled
+                && let Some(req) = inner.find_mut(id)
+            {
+                if let Some(ttft) = ttft_ms {
+                    req.timings.ttft_ms = ttft;
+                }
+                req.timings.win_tok_s = win;
+                req.timings.avg_tok_s = avg;
+                req.timings.decode_tok_s = avg;
+                req.timings.completion_tokens = cnt;
+            }
+            let agg = inner.current_decode_tok_s();
+            (win, avg, agg, cnt)
+        };
+
+        if self.enabled {
+            self.emit(
+                "request_delta",
+                json!({
+                    "id": id,
+                    "kind": "tool_args",
+                    "text": delta,
+                    "win_tok_s": win_tok_s,
+                    "avg_tok_s": avg_tok_s,
+                    "aggregate_tok_s": agg_tok_s,
                     "output_tokens": out_tok,
                 }),
             );
@@ -680,23 +754,46 @@ impl ApiMonitor {
             name: tc.name.clone(),
             arguments: args,
         };
-        let (win_tok_s, avg_tok_s, out_tok) = {
+        let now = Instant::now();
+        let (win_tok_s, avg_tok_s, agg_tok_s, out_tok) = {
             let mut inner = self.inner.lock().unwrap();
-            let (win, avg, cnt) = inner
-                .active_rt
-                .get(id)
-                .map(|rt| (rt.recent_ticks.len() as f64, 0.0, rt.output_chunks))
-                .unwrap_or((0.0, 0.0, 0));
+            let (win, avg, cnt) = if let Some(rt) = inner.active_rt.get_mut(id) {
+                while let Some(&front) = rt.recent_ticks.front() {
+                    if now.saturating_duration_since(front) > Duration::from_secs(1) {
+                        rt.recent_ticks.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                let win = rt.recent_ticks.len() as f64;
+                let elapsed = rt
+                    .first_token_at
+                    .map(|t0| now.saturating_duration_since(t0).as_secs_f64())
+                    .unwrap_or(0.0);
+                let avg = if elapsed > 0.001 {
+                    rt.output_chunks as f64 / elapsed
+                } else {
+                    win
+                };
+                (win, avg, rt.output_chunks)
+            } else {
+                (0.0, 0.0, 0)
+            };
             if self.enabled
                 && let Some(req) = inner.find_mut(id)
             {
+                req.timings.win_tok_s = win;
+                req.timings.avg_tok_s = avg;
+                req.timings.decode_tok_s = avg;
+                req.timings.completion_tokens = cnt;
                 if let Some(existing) = req.tool_calls.iter_mut().find(|c| c.id == item.id) {
                     *existing = item.clone();
                 } else {
                     req.tool_calls.push(item.clone());
                 }
             }
-            (win, avg, cnt)
+            let agg = inner.current_decode_tok_s();
+            (win, avg, agg, cnt)
         };
         if self.enabled {
             self.emit(
@@ -707,6 +804,7 @@ impl ApiMonitor {
                     "tool_call": item,
                     "win_tok_s": win_tok_s,
                     "avg_tok_s": avg_tok_s,
+                    "aggregate_tok_s": agg_tok_s,
                     "output_tokens": out_tok,
                 }),
             );
@@ -1019,6 +1117,14 @@ impl ApiMonitor {
         }
     }
 
+    pub fn active_request_ids(&self) -> Vec<String> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        let inner = self.inner.lock().unwrap();
+        inner.active_rt.keys().cloned().collect()
+    }
+
     pub fn broadcast_models_changed(&self, models: &[ModelRuntimeState]) {
         self.emit("models_changed", json!({ "models": models }));
     }
@@ -1180,7 +1286,16 @@ pub async fn get_ui_events<S: InferenceService>(
                                 return;
                             }
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            if tx
+                                .send(Ok(Event::default().event("resync").data("{}")))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            continue;
+                        }
                         Err(broadcast::error::RecvError::Closed) => return,
                     }
                 }
@@ -1191,6 +1306,7 @@ pub async fn get_ui_events<S: InferenceService>(
                     };
                     let (dec, pdone, ptot, pcached, pre, last_pre, stats) =
                         monitor.record_telemetry_tick(&snap.telemetry);
+                    let active_request_ids = monitor.active_request_ids();
                     let payload = json!({
                         "uptime_s": monitor.uptime_secs(),
                         "telemetry": snap.telemetry,
@@ -1208,6 +1324,7 @@ pub async fn get_ui_events<S: InferenceService>(
                         "prefill_done": pdone,
                         "prefill_total": ptot,
                         "prefill_cached": pcached,
+                        "active_request_ids": active_request_ids,
                     });
                     if let Ok(data) = serde_json::to_string(&payload)
                         && tx
@@ -1551,5 +1668,46 @@ mod tests {
         assert_eq!(pdone, 0);
         assert_eq!(ptot, 0);
         assert_eq!(pcached, 360_212);
+    }
+
+    #[test]
+    fn aggregate_decode_sums_concurrent_requests_and_tool_deltas() {
+        let mon = ApiMonitor::new(true);
+        let mut rx = mon.subscribe();
+        let tel = TelemetryMetadata::default();
+
+        for id in ["r-1", "r-2"] {
+            mon.start_request(
+                id.to_string(),
+                "POST",
+                "/v1/messages",
+                "mistral-5-nano".to_string(),
+                true,
+                Value::Null,
+                Vec::new(),
+                Arc::new(AtomicBool::new(false)),
+            );
+        }
+
+        for _ in 0..3 {
+            mon.record_text_delta("r-1", "output", "a");
+        }
+        for _ in 0..2 {
+            mon.record_tool_delta("r-2", "{\"k\":1}");
+        }
+
+        let (agg_dec, _, _, _, _, _, _) = mon.record_telemetry_tick(&tel);
+        assert!((agg_dec - 5.0).abs() < 1e-6);
+
+        let mut last_agg = 0.0;
+        while let Ok(ev) = rx.try_recv() {
+            if ev.event == "request_delta"
+                && let Ok(v) = serde_json::from_str::<Value>(&ev.data)
+                && let Some(a) = v.get("aggregate_tok_s").and_then(Value::as_f64)
+            {
+                last_agg = a;
+            }
+        }
+        assert!((last_agg - 5.0).abs() < 1e-6);
     }
 }

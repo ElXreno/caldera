@@ -196,6 +196,22 @@
       "loop breaker " + (tel.loop_breaker_events || 0);
 
     appState.lastTelActiveReqs = Number(tel.active_requests || 0);
+    if (Array.isArray(data.active_request_ids)) {
+      const serverIds = new Set(data.active_request_ids);
+      let changed = false;
+      appState.activeReqs.forEach((_, id) => {
+        if (!serverIds.has(id)) {
+          appState.activeReqs.delete(id);
+          changed = true;
+        }
+      });
+      if (changed) renderActiveRequests();
+      let missing = false;
+      serverIds.forEach((id) => {
+        if (!appState.activeReqs.has(id)) missing = true;
+      });
+      if (missing) fetchState();
+    }
     syncActiveReqCount();
     const vTotal = (data.hardware && data.hardware.vram_total_mib) || 0;
     document.getElementById("hero-vram-used").textContent =
@@ -312,6 +328,138 @@
     });
   }
 
+  function appendCappedPreview(cur, delta) {
+    const next = (cur || "") + delta;
+    if (next.length <= 163840) return next;
+    const cut = next.indexOf("\n", next.length - 131072);
+    return cut >= 0 && cut < next.length - 1 ? next.slice(cut + 1) : next.slice(-131072);
+  }
+
+  function formatActiveReqPreview(r) {
+    const parts = [];
+    if (r.reasoning) parts.push("[thinking] " + r.reasoning);
+    if (r.output) parts.push(r.output);
+    if (r.tool_args) parts.push("[tool] " + r.tool_args);
+    const text = parts.join("\n");
+    if (text) return text;
+    return r.prefill_total > 0 ? "Prefilling prompt..." : "Waiting for first token...";
+  }
+
+  function formatActiveReqRate(r) {
+    if (r.prefill_total > 0 && (r.output_tokens || 0) === 0) {
+      return (
+        "prefill " +
+        fmtInt(r.prefill_done || 0) +
+        " / " +
+        fmtInt(r.prefill_total) +
+        " (" +
+        fmt(r.prefill_tok_s || 0, 0) +
+        " tok/s)"
+      );
+    }
+    return fmt(r.win_tok_s || 0, 1) + " tok/s / " + fmtInt(r.output_tokens || 0) + " tok";
+  }
+
+  function sumActiveDecodeTokS() {
+    let total = 0;
+    appState.activeReqs.forEach((r) => {
+      total += Number(r.win_tok_s || 0);
+    });
+    return total;
+  }
+
+  function sumActivePrefillTokS() {
+    let total = 0;
+    appState.activeReqs.forEach((r) => {
+      if ((r.output_tokens || 0) === 0 && Number(r.prefill_tok_s || 0) > 0) {
+        total += Number(r.prefill_tok_s || 0);
+      }
+    });
+    return total;
+  }
+
+  function buildActiveReqCard(r) {
+    const card = document.createElement("div");
+    card.className = "active-req-card";
+    card.setAttribute("data-req-id", r.id);
+    card.innerHTML =
+      '<div class="active-req-head">' +
+      '<div class="active-req-meta">' +
+      '<code class="req-id-code">' + esc(r.id) + "</code>" +
+      '<span class="meta-inline">' + esc(r.model || "--") + "</span>" +
+      '<span class="meta-inline">' + esc(r.path || "") + "</span>" +
+      "</div>" +
+      '<div class="active-req-meta">' +
+      '<span class="meta-inline" data-req-rate>' + esc(formatActiveReqRate(r)) + "</span>" +
+      '<button class="btn btn-sm" data-open-req="' + esc(r.id) + '">Inspect</button>' +
+      '<button class="btn btn-sm btn-danger" data-cancel-req="' + esc(r.id) + '">Cancel</button>' +
+      "</div>" +
+      "</div>" +
+      '<pre class="active-req-preview"></pre>';
+    const reqId = r.id;
+    const pre = card.querySelector(".active-req-preview");
+    if (pre) {
+      if (r._stickBottom == null) r._stickBottom = true;
+      pre.textContent = formatActiveReqPreview(r);
+      pre.addEventListener("scroll", () => {
+        if (pre.clientHeight > 0) {
+          const cur = appState.activeReqs.get(reqId);
+          if (cur) {
+            cur._stickBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 20;
+          }
+        }
+      });
+    }
+    const openBtn = card.querySelector("[data-open-req]");
+    if (openBtn) {
+      openBtn.addEventListener("click", () => {
+        window.CalderaMonitor.openRequest(r.id);
+      });
+    }
+    const cancelBtn = card.querySelector("[data-cancel-req]");
+    if (cancelBtn) {
+      cancelBtn.addEventListener("click", () => {
+        window.CalderaMonitor.cancelRequest(r.id);
+      });
+    }
+    return card;
+  }
+
+  function updateActiveRequestCard(id) {
+    const r = appState.activeReqs.get(id);
+    const host = document.getElementById("active-requests-list");
+    if (!r || !host) return;
+    let card = null;
+    for (let i = 0; i < host.children.length; i++) {
+      if (host.children[i].getAttribute("data-req-id") === id) {
+        card = host.children[i];
+        break;
+      }
+    }
+    if (!card) {
+      renderActiveRequests();
+      return;
+    }
+    const rateEl = card.querySelector("[data-req-rate]");
+    if (rateEl) rateEl.textContent = formatActiveReqRate(r);
+    const pre = card.querySelector(".active-req-preview");
+    if (pre) {
+      const visible = pre.clientHeight > 0;
+      if (visible) {
+        r._stickBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 20;
+      } else if (r._stickBottom == null) {
+        r._stickBottom = true;
+      }
+      const nextText = formatActiveReqPreview(r);
+      if (pre.textContent !== nextText) {
+        pre.textContent = nextText;
+        if (visible && r._stickBottom) {
+          pre.scrollTop = pre.scrollHeight;
+        }
+      }
+    }
+  }
+
   function renderActiveRequests() {
     syncActiveReqCount();
     const host = document.getElementById("active-requests-list");
@@ -320,48 +468,28 @@
       host.innerHTML = '<div class="empty-state">No active requests</div>';
       return;
     }
-    const items = Array.from(appState.activeReqs.values());
-    host.innerHTML = items
-      .map((r) => {
-        const preview = (r.reasoning ? "[thinking] " + r.reasoning + "\n" : "") + (r.output || "");
-        const rateStr =
-          r.prefill_total > 0 && (r.output_tokens || 0) === 0
-            ? "prefill " + fmtInt(r.prefill_done || 0) + " / " + fmtInt(r.prefill_total) + " (" + fmt(r.prefill_tok_s || 0, 0) + " tok/s)"
-            : fmt(r.win_tok_s || 0, 1) + " tok/s / " + fmtInt(r.output_tokens || 0) + " tok";
-        return (
-          '<div class="active-req-card">' +
-          '<div class="active-req-head">' +
-          '<div class="active-req-meta">' +
-          '<code class="req-id-code">' + esc(r.id) + "</code>" +
-          '<span class="meta-inline">' + esc(r.model || "--") + "</span>" +
-          '<span class="meta-inline">' + esc(r.path || "") + "</span>" +
-          "</div>" +
-          '<div class="active-req-meta">' +
-          '<span class="meta-inline">' + esc(rateStr) + "</span>" +
-          '<button class="btn btn-sm" data-open-req="' + esc(r.id) + '">Inspect</button>' +
-          '<button class="btn btn-sm btn-danger" data-cancel-req="' + esc(r.id) + '">Cancel</button>' +
-          "</div>" +
-          "</div>" +
-          '<pre class="active-req-preview">' +
-          esc(preview.slice(-600) || (r.prefill_total > 0 ? "Prefilling prompt..." : "Waiting for first token...")) +
-          "</pre>" +
-          "</div>"
-        );
-      })
-      .join("");
+    const empty = host.querySelector(".empty-state");
+    if (empty) empty.remove();
 
-    host.querySelectorAll("[data-cancel-req]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const id = btn.getAttribute("data-cancel-req");
-        if (id) window.CalderaMonitor.cancelRequest(id);
-      });
+    const existing = new Map();
+    Array.from(host.children).forEach((el) => {
+      const id = el.getAttribute("data-req-id");
+      if (id && appState.activeReqs.has(id)) {
+        existing.set(id, el);
+      } else {
+        el.remove();
+      }
     });
 
-    host.querySelectorAll("[data-open-req]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const id = btn.getAttribute("data-open-req");
-        if (id) window.CalderaMonitor.openRequest(id);
-      });
+    appState.activeReqs.forEach((r, id) => {
+      if (existing.has(id)) {
+        updateActiveRequestCard(id);
+      } else {
+        const card = buildActiveReqCard(r);
+        host.appendChild(card);
+        const pre = card.querySelector(".active-req-preview");
+        if (pre) pre.scrollTop = pre.scrollHeight;
+      }
     });
   }
 
@@ -719,6 +847,8 @@
         model: data.model,
         output: "",
         reasoning: "",
+        tool_args: "",
+        _stickBottom: true,
         win_tok_s: 0,
         output_tokens: 0,
         prefill_done: 0,
@@ -732,16 +862,24 @@
     bind("request_delta", (data) => {
       const cur = appState.activeReqs.get(data.id);
       if (cur) {
-        if (data.kind === "output" && data.text) cur.output += data.text;
-        if (data.kind === "reasoning" && data.text) cur.reasoning += data.text;
-        cur.win_tok_s = data.win_tok_s || cur.win_tok_s;
-        cur.output_tokens = data.output_tokens || cur.output_tokens;
-        renderActiveRequests();
+        if (data.kind === "output" && data.text) cur.output = appendCappedPreview(cur.output, data.text);
+        if (data.kind === "reasoning" && data.text) cur.reasoning = appendCappedPreview(cur.reasoning, data.text);
+        if (data.kind === "tool_args" && data.text) cur.tool_args = appendCappedPreview(cur.tool_args, data.text);
+        if (data.win_tok_s != null) cur.win_tok_s = Number(data.win_tok_s);
+        if (data.output_tokens != null) cur.output_tokens = Number(data.output_tokens);
+        updateActiveRequestCard(data.id);
       }
-      if (data.win_tok_s > 0) {
-        document.getElementById("decode-val").textContent = fmt(data.win_tok_s, 1);
+      const aggDec =
+        data.aggregate_tok_s != null ? Number(data.aggregate_tok_s) : sumActiveDecodeTokS();
+      if (aggDec > 0) {
+        document.getElementById("decode-val").textContent = fmt(aggDec, 1);
       }
       window.CalderaMonitor.handleSseEvent("request_delta", data);
+    });
+
+    bind("resync", () => {
+      fetchState();
+      window.CalderaMonitor.refreshList();
     });
 
     bind("prefill_progress", (data) => {
@@ -753,17 +891,15 @@
         cur.prefill_done = done;
         cur.prefill_total = total;
         cur.prefill_tok_s = tokS;
-        renderActiveRequests();
+        updateActiveRequestCard(data.id);
       }
-      document.getElementById("prefill-val").textContent = fmt(tokS, 1);
+      const aggPre =
+        data.aggregate_tok_s != null ? Number(data.aggregate_tok_s) : sumActivePrefillTokS() || tokS;
+      document.getElementById("prefill-val").textContent = fmt(aggPre, 1);
       document.getElementById("prefill-progress-label").textContent =
         fmtInt(done) + " / " + fmtInt(total) + " new";
       const pct = total > 0 ? Math.min(100, (done / total) * 100) : 0;
       document.getElementById("prefill-progress-bar").style.width = pct.toFixed(1) + "%";
-      if (tokS > 0) {
-        pushSeries(appState.prefillSeries, tokS);
-        renderSparkline("spark-prefill", appState.prefillSeries, "#e56b38", 50);
-      }
       window.CalderaMonitor.handleSseEvent("prefill_progress", data);
     });
 
@@ -782,6 +918,19 @@
     });
   }
 
+  function restoreActivePreviewScroll() {
+    const host = document.getElementById("active-requests-list");
+    if (!host) return;
+    host.querySelectorAll(".active-req-card").forEach((card) => {
+      const id = card.getAttribute("data-req-id");
+      const r = id ? appState.activeReqs.get(id) : null;
+      const pre = card.querySelector(".active-req-preview");
+      if (pre && pre.clientHeight > 0 && (!r || r._stickBottom !== false)) {
+        pre.scrollTop = pre.scrollHeight;
+      }
+    });
+  }
+
   function wireUi() {
     document.querySelectorAll(".nav-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -796,6 +945,8 @@
         if (target) target.classList.add("active");
         if (view === "requests") {
           window.CalderaMonitor.refreshList();
+        } else if (view === "console") {
+          restoreActivePreviewScroll();
         }
       });
     });
@@ -808,6 +959,9 @@
         document.querySelectorAll(".ctab-pane").forEach((p) => p.classList.remove("active"));
         const target = document.getElementById("ctab-" + tab);
         if (target) target.classList.add("active");
+        if (tab === "active") {
+          restoreActivePreviewScroll();
+        }
       });
     });
 
@@ -847,8 +1001,9 @@
   document.addEventListener("DOMContentLoaded", () => {
     wireUi();
     window.CalderaMonitor.init();
-    fetchState();
+    fetchState().finally(() => {
+      connectSse();
+    });
     window.CalderaMonitor.refreshList();
-    connectSse();
   });
 })();

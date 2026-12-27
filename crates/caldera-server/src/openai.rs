@@ -652,7 +652,12 @@ async fn collect_openai_response(
                 monitor.record_text_delta(&req_id, "reasoning", &t);
                 reasoning.push_str(&t);
             }
-            GenerationEvent::ToolCallStart { .. } | GenerationEvent::ToolCallArgsDelta { .. } => {}
+            GenerationEvent::ToolCallStart { name, .. } => {
+                monitor.record_tool_delta(&req_id, &name);
+            }
+            GenerationEvent::ToolCallArgsDelta { delta, .. } => {
+                monitor.record_tool_delta(&req_id, &delta);
+            }
             GenerationEvent::TextDelta(t) => {
                 monitor.record_text_delta(&req_id, "output", &t);
                 text.push_str(&t);
@@ -1125,6 +1130,7 @@ async fn drive_openai_sse(
             GenerationEvent::ToolCallStart {
                 id: tc_id, name, ..
             } => {
+                monitor.record_tool_delta(&req_id, &name);
                 streamed_chunks = streamed_chunks.saturating_add(1);
                 if !sent_any_chunk {
                     let role_chunk = OpenAiChatChunk {
@@ -1227,6 +1233,7 @@ async fn drive_openai_sse(
                 let Some(&idx) = streamed_tool_indices.get(&tc_id) else {
                     continue;
                 };
+                monitor.record_tool_delta(&req_id, &delta);
                 streamed_chunks = streamed_chunks.saturating_add(1);
                 let args_chunk = OpenAiChatChunk {
                     id: id.clone(),

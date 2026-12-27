@@ -196,6 +196,7 @@ struct SlotInner {
 
 struct ModelSlot {
     entry: ResolvedModelEntry,
+    cold_kv_dtype: DType,
     is_default: bool,
     inner: Mutex<SlotInner>,
     state_cv: Condvar,
@@ -204,8 +205,10 @@ struct ModelSlot {
 
 impl ModelSlot {
     fn new(entry: ResolvedModelEntry, is_default: bool) -> Arc<Self> {
+        let cold_kv_dtype = caldera_core::resolved_kv_dtype_for_policy(&entry.policy);
         Arc::new(Self {
             entry,
+            cold_kv_dtype,
             is_default,
             inner: Mutex::new(SlotInner {
                 state: ModelSlotState::Cold,
@@ -279,7 +282,7 @@ impl ModelSlot {
                     0,
                     0,
                     Some(self.entry.policy.ctx_size),
-                    Some(kv_dtype_label(self.entry.policy.kv_dtype).to_string()),
+                    Some(kv_dtype_label(self.cold_kv_dtype).to_string()),
                     0,
                     state.to_residency(),
                 )
@@ -351,6 +354,7 @@ fn elapsed_ms(epoch: Instant) -> u64 {
 fn kv_dtype_label(dt: DType) -> &'static str {
     match dt {
         DType::NvFp4 => "nvfp4",
+        DType::MxFp8 => "mxfp8",
         DType::Q8_0 => "int8",
         DType::F16 => "fp16",
         DType::Fp8E4m3 => "fp8",

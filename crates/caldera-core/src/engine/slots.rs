@@ -163,11 +163,22 @@ impl DraftChanceCalib {
     }
 }
 
+struct GateState {
+    busy: bool,
+    prefill_holder: bool,
+    prefill_pending: usize,
+    interactive_prefill_pending: usize,
+    interactive_prefill_waiters: usize,
+}
+
 pub struct PriorityGate {
-    busy: Mutex<bool>,
+    state: Mutex<GateState>,
     cv: Condvar,
     pub(crate) interactive_waiting: AtomicUsize,
     pub(crate) active_requests: AtomicUsize,
+    prefill_pending_fast: AtomicUsize,
+    interactive_prefill_pending_fast: AtomicUsize,
+    interactive_prefill_fast: AtomicUsize,
 }
 
 impl Default for PriorityGate {
@@ -176,13 +187,81 @@ impl Default for PriorityGate {
     }
 }
 
+pub struct PrefillTurnGuard<'a> {
+    gate: &'a PriorityGate,
+    is_interactive: bool,
+}
+
+impl Drop for PrefillTurnGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.prefill_holder = false;
+        st.prefill_pending = st.prefill_pending.saturating_sub(1);
+        self.gate
+            .prefill_pending_fast
+            .fetch_sub(1, Ordering::AcqRel);
+        if self.is_interactive {
+            st.interactive_prefill_pending = st.interactive_prefill_pending.saturating_sub(1);
+            self.gate
+                .interactive_prefill_pending_fast
+                .fetch_sub(1, Ordering::AcqRel);
+        }
+        self.gate.cv.notify_all();
+    }
+}
+
+struct PrefillWaiterGuard<'a> {
+    gate: &'a PriorityGate,
+    is_interactive: bool,
+    active: bool,
+}
+
+impl Drop for PrefillWaiterGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut st = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.prefill_pending = st.prefill_pending.saturating_sub(1);
+        self.gate
+            .prefill_pending_fast
+            .fetch_sub(1, Ordering::AcqRel);
+        if self.is_interactive {
+            st.interactive_prefill_pending = st.interactive_prefill_pending.saturating_sub(1);
+            self.gate
+                .interactive_prefill_pending_fast
+                .fetch_sub(1, Ordering::AcqRel);
+            st.interactive_prefill_waiters = st.interactive_prefill_waiters.saturating_sub(1);
+            self.gate
+                .interactive_prefill_fast
+                .fetch_sub(1, Ordering::AcqRel);
+        }
+        self.gate.cv.notify_all();
+    }
+}
+
+pub enum PrefillTurnOutcome<'a> {
+    Acquired(PrefillTurnGuard<'a>),
+    Cancelled,
+    YieldForInteractive,
+}
+
 impl PriorityGate {
     pub fn new() -> Self {
         Self {
-            busy: Mutex::new(false),
+            state: Mutex::new(GateState {
+                busy: false,
+                prefill_holder: false,
+                prefill_pending: 0,
+                interactive_prefill_pending: 0,
+                interactive_prefill_waiters: 0,
+            }),
             cv: Condvar::new(),
             interactive_waiting: AtomicUsize::new(0),
             active_requests: AtomicUsize::new(0),
+            prefill_pending_fast: AtomicUsize::new(0),
+            interactive_prefill_pending_fast: AtomicUsize::new(0),
+            interactive_prefill_fast: AtomicUsize::new(0),
         }
     }
 
@@ -190,18 +269,122 @@ impl PriorityGate {
         if priority == RequestPriority::Interactive {
             self.interactive_waiting.fetch_add(1, Ordering::AcqRel);
         }
-        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
-        while *busy
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while st.busy
             || (priority == RequestPriority::Background
                 && self.interactive_waiting.load(Ordering::Acquire) > 0)
         {
-            busy = self.cv.wait(busy).unwrap_or_else(|e| e.into_inner());
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
-        *busy = true;
+        st.busy = true;
         if priority == RequestPriority::Interactive {
             self.interactive_waiting.fetch_sub(1, Ordering::AcqRel);
         }
         PriorityLease { gate: self }
+    }
+
+    pub fn prefill_active_for(&self, priority: RequestPriority) -> bool {
+        match priority {
+            RequestPriority::Interactive => {
+                self.interactive_prefill_pending_fast
+                    .load(Ordering::Acquire)
+                    > 0
+            }
+            RequestPriority::Background => self.prefill_pending_fast.load(Ordering::Acquire) > 0,
+        }
+    }
+
+    pub fn should_yield_prefill(&self, priority: RequestPriority) -> bool {
+        priority == RequestPriority::Background
+            && (self.interactive_prefill_fast.load(Ordering::Acquire) > 0
+                || self.interactive_waiting.load(Ordering::Acquire) > 0)
+    }
+
+    pub fn acquire_prefill_turn(
+        &self,
+        priority: RequestPriority,
+        cancel: Option<&AtomicBool>,
+        should_yield_bg: impl Fn() -> bool,
+    ) -> PrefillTurnOutcome<'_> {
+        let is_interactive = priority == RequestPriority::Interactive;
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.prefill_pending += 1;
+            self.prefill_pending_fast.fetch_add(1, Ordering::AcqRel);
+            if is_interactive {
+                st.interactive_prefill_pending += 1;
+                self.interactive_prefill_pending_fast
+                    .fetch_add(1, Ordering::AcqRel);
+                st.interactive_prefill_waiters += 1;
+                self.interactive_prefill_fast.fetch_add(1, Ordering::AcqRel);
+            }
+            self.cv.notify_all();
+        }
+        let mut waiter = PrefillWaiterGuard {
+            gate: self,
+            is_interactive,
+            active: true,
+        };
+        loop {
+            let yield_bg = !is_interactive && should_yield_bg();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let can_acquire = !st.prefill_holder
+                && (is_interactive || (st.interactive_prefill_waiters == 0 && !yield_bg));
+            if can_acquire {
+                st.prefill_holder = true;
+                if is_interactive {
+                    st.interactive_prefill_waiters -= 1;
+                    self.interactive_prefill_fast.fetch_sub(1, Ordering::AcqRel);
+                }
+                waiter.active = false;
+                return PrefillTurnOutcome::Acquired(PrefillTurnGuard {
+                    gate: self,
+                    is_interactive,
+                });
+            }
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                drop(st);
+                drop(waiter);
+                return PrefillTurnOutcome::Cancelled;
+            }
+            if yield_bg {
+                drop(st);
+                drop(waiter);
+                return PrefillTurnOutcome::YieldForInteractive;
+            }
+            let _ = self
+                .cv
+                .wait_timeout(st, CANCEL_POLL_INTERVAL)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    pub fn wait_while_prefill_active(
+        &self,
+        priority: RequestPriority,
+        cancel: Option<&AtomicBool>,
+        should_wake: impl Fn() -> bool,
+    ) {
+        if !self.prefill_active_for(priority) {
+            return;
+        }
+        loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) || should_wake() {
+                break;
+            }
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let still_active = match priority {
+                RequestPriority::Interactive => st.interactive_prefill_pending > 0,
+                RequestPriority::Background => st.prefill_pending > 0,
+            };
+            if !still_active {
+                break;
+            }
+            let _ = self
+                .cv
+                .wait_timeout(st, CANCEL_POLL_INTERVAL)
+                .unwrap_or_else(|e| e.into_inner());
+        }
     }
 
     pub fn should_yield(&self, priority: RequestPriority) -> bool {
@@ -209,13 +392,23 @@ impl PriorityGate {
             && self.interactive_waiting.load(Ordering::Acquire) > 0
     }
 
-    pub fn wait_until_no_interactive(&self) {
+    pub fn wait_until_no_interactive(&self, cancel: Option<&AtomicBool>) {
         if self.interactive_waiting.load(Ordering::Acquire) == 0 {
             return;
         }
-        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
-        while *busy || self.interactive_waiting.load(Ordering::Acquire) > 0 {
-            busy = self.cv.wait(busy).unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while st.busy || self.interactive_waiting.load(Ordering::Acquire) > 0 {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                break;
+            }
+            st = if cancel.is_some() {
+                self.cv
+                    .wait_timeout(st, CANCEL_POLL_INTERVAL)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+            } else {
+                self.cv.wait(st).unwrap_or_else(|e| e.into_inner())
+            };
         }
     }
 }
@@ -226,8 +419,8 @@ pub struct PriorityLease<'a> {
 
 impl Drop for PriorityLease<'_> {
     fn drop(&mut self) {
-        let mut busy = self.gate.busy.lock().unwrap_or_else(|e| e.into_inner());
-        *busy = false;
+        let mut st = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.busy = false;
         self.gate.cv.notify_all();
     }
 }
@@ -608,11 +801,29 @@ impl BatchCoordinator {
         free_slots < st.interactive_waiting
     }
 
-    pub fn wait_while_interactive(&self) {
+    pub fn wait_while_interactive(&self, cancel: Option<&AtomicBool>) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while st.interactive_waiting > 0 {
-            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                break;
+            }
+            st = if cancel.is_some() {
+                self.cv
+                    .wait_timeout(st, CANCEL_POLL_INTERVAL)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+            } else {
+                self.cv.wait(st).unwrap_or_else(|e| e.into_inner())
+            };
         }
+    }
+
+    pub fn has_other_interactive_slot(&self, my_slot: usize) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.slot_owners
+            .iter()
+            .enumerate()
+            .any(|(i, &o)| i != my_slot && o == Some(RequestPriority::Interactive))
     }
 
     pub fn any_other_slot_busy(&self, my_slot: usize) -> bool {
@@ -1439,5 +1650,91 @@ mod tests {
         assert!(high.should_prefuse_two(4, &ver_ms, draft_step_ms, 0.19));
         assert!(high.should_extend(&[(10, 0.94)], 4, &ver_ms, draft_step_ms, 0.19));
         assert!(high.should_extend(&[(10, 0.94), (11, 0.93)], 4, &ver_ms, draft_step_ms, 0.19));
+    }
+
+    #[test]
+    fn priority_gate_prefill_first_serializes_pauses_decode_and_cancels() {
+        let gate = Arc::new(PriorityGate::new());
+        assert!(!gate.prefill_active_for(RequestPriority::Interactive));
+        assert!(!gate.prefill_active_for(RequestPriority::Background));
+
+        let turn1 = match gate.acquire_prefill_turn(RequestPriority::Interactive, None, || false) {
+            PrefillTurnOutcome::Acquired(g) => g,
+            _ => panic!("first prefill must acquire immediately"),
+        };
+        assert!(gate.prefill_active_for(RequestPriority::Interactive));
+        assert!(gate.prefill_active_for(RequestPriority::Background));
+
+        let cancel_waiter = Arc::new(AtomicBool::new(false));
+        let gate_c = Arc::clone(&gate);
+        let cancel_c = Arc::clone(&cancel_waiter);
+        let waiter_cancelled = thread::spawn(move || {
+            matches!(
+                gate_c.acquire_prefill_turn(RequestPriority::Interactive, Some(&cancel_c), || {
+                    false
+                }),
+                PrefillTurnOutcome::Cancelled
+            )
+        });
+        thread::sleep(Duration::from_millis(15));
+        assert!(gate.should_yield_prefill(RequestPriority::Background));
+        cancel_waiter.store(true, Ordering::Release);
+        assert!(waiter_cancelled.join().unwrap());
+        assert!(!gate.should_yield_prefill(RequestPriority::Background));
+
+        let gate_d = Arc::clone(&gate);
+        let decode_resumed = Arc::new(AtomicBool::new(false));
+        let decode_resumed_c = Arc::clone(&decode_resumed);
+        let decoder = thread::spawn(move || {
+            gate_d.wait_while_prefill_active(RequestPriority::Interactive, None, || false);
+            decode_resumed_c.store(true, Ordering::Release);
+        });
+
+        let gate_p2 = Arc::clone(&gate);
+        let p2_acquired = Arc::new(AtomicBool::new(false));
+        let p2_acquired_c = Arc::clone(&p2_acquired);
+        let prefill2 = thread::spawn(move || {
+            let _g =
+                match gate_p2.acquire_prefill_turn(RequestPriority::Interactive, None, || false) {
+                    PrefillTurnOutcome::Acquired(g) => g,
+                    _ => panic!("second prefill must acquire after first drops"),
+                };
+            p2_acquired_c.store(true, Ordering::Release);
+            thread::sleep(Duration::from_millis(25));
+        });
+
+        thread::sleep(Duration::from_millis(15));
+        assert!(!decode_resumed.load(Ordering::Acquire));
+        assert!(!p2_acquired.load(Ordering::Acquire));
+
+        drop(turn1);
+        prefill2.join().unwrap();
+        decoder.join().unwrap();
+        assert!(p2_acquired.load(Ordering::Acquire));
+        assert!(decode_resumed.load(Ordering::Acquire));
+        assert!(!gate.prefill_active_for(RequestPriority::Interactive));
+        assert!(!gate.prefill_active_for(RequestPriority::Background));
+
+        let turn_bg = match gate.acquire_prefill_turn(RequestPriority::Background, None, || false) {
+            PrefillTurnOutcome::Acquired(g) => g,
+            _ => panic!("bg prefill acquires when idle"),
+        };
+        assert!(!gate.prefill_active_for(RequestPriority::Interactive));
+        assert!(gate.prefill_active_for(RequestPriority::Background));
+        let bg_yielded = gate.acquire_prefill_turn(RequestPriority::Background, None, || true);
+        assert!(matches!(
+            bg_yielded,
+            PrefillTurnOutcome::YieldForInteractive
+        ));
+        drop(turn_bg);
+        assert!(!gate.prefill_active_for(RequestPriority::Background));
+
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = gate.acquire_prefill_turn(RequestPriority::Background, None, || {
+                panic!("simulated yield predicate panic");
+            });
+        }));
+        assert!(panic_res.is_err());
+        assert!(!gate.prefill_active_for(RequestPriority::Background));
     }
 }

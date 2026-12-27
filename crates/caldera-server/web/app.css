@@ -660,12 +660,15 @@ body {
 .active-req-preview {
   font-family: var(--mono);
   font-size: 12px;
+  line-height: 1.45;
   color: var(--text-dim);
   background: var(--surface);
   border-top: 1px solid var(--border);
   padding: 8px 10px;
-  max-height: 110px;
-  overflow: auto;
+  height: 112px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overflow-anchor: none;
   white-space: pre-wrap;
   word-break: break-word;
   margin: 0;
