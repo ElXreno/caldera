@@ -776,6 +776,7 @@ mod tests {
         let svc = Arc::new(MockService::new(|_, tx| {
             tokio::spawn(async move {
                 let mut cfg = ToolParserConfig::new(ChatDialect::Qwen);
+                cfg.stream_tools = false;
                 cfg.tools = vec![caldera_codec::ToolDefinition {
                     name: "get_weather".to_string(),
                     description: None,
@@ -838,6 +839,7 @@ mod tests {
         let partial_svc = Arc::new(MockService::new(|_, tx| {
             tokio::spawn(async move {
                 let mut cfg = ToolParserConfig::new(ChatDialect::Qwen);
+                cfg.stream_tools = false;
                 cfg.tools = vec![caldera_codec::ToolDefinition {
                     name: "get_weather".to_string(),
                     description: None,

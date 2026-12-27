@@ -2573,6 +2573,7 @@ impl InferenceService for EngineService {
                 };
                 let mut parser_cfg = ToolParserConfig::new(codec.dialect());
                 parser_cfg.tools = active_tools.clone();
+                parser_cfg.stream_tools = req.stream;
                 parser_cfg.loop_breaker_mode = loop_mode;
                 parser_cfg.json_answer = req.json_schema.is_some();
                 parser_cfg.enable_thinking = req.enable_thinking && !disable_mistral_think;

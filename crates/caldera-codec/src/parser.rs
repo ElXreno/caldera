@@ -100,6 +100,30 @@ enum MistralToolMode {
 }
 
 #[derive(Debug, Clone)]
+struct ActiveStreamedTool {
+    index: usize,
+    id: String,
+    args_sent: usize,
+}
+
+#[derive(Debug, Clone)]
+struct XmlStringParamState {
+    strip_leading_nl: bool,
+    pending_nl: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveXmlToolStream {
+    index: usize,
+    id: String,
+    name: String,
+    cursor: usize,
+    emitted_any_param: bool,
+    open_string_param: Option<XmlStringParamState>,
+    closed_json: bool,
+}
+
+#[derive(Debug, Clone)]
 enum ParserState {
     Normal,
     Thinking {
@@ -107,11 +131,14 @@ enum ParserState {
     },
     BufferingTaggedTool {
         buf: String,
+        streamed: Option<ActiveStreamedTool>,
+        xml_stream: Option<ActiveXmlToolStream>,
     },
     BufferingMistralTool {
         buf: String,
         mode: MistralToolMode,
         array_emitted_any: bool,
+        streamed: Option<ActiveStreamedTool>,
     },
 }
 
@@ -282,7 +309,7 @@ impl StreamingToolParser {
 
         if self.in_tool_call() {
             let has_buffered_bytes = match &self.state {
-                ParserState::BufferingTaggedTool { buf } => !buf.is_empty(),
+                ParserState::BufferingTaggedTool { buf, .. } => !buf.is_empty(),
                 ParserState::BufferingMistralTool { buf, .. } => !buf.is_empty(),
                 _ => false,
             };
@@ -372,8 +399,14 @@ impl StreamingToolParser {
                 }
                 self.state = ParserState::Normal;
             }
-            ParserState::BufferingTaggedTool { buf } => {
+            ParserState::BufferingTaggedTool {
+                buf,
+                streamed,
+                xml_stream,
+            } => {
                 buf.clear();
+                *streamed = None;
+                *xml_stream = None;
                 self.tool_tokens_buffered = 0;
                 self.state = ParserState::Normal;
                 events.push(ParseEvent::ToolCallAborted {
@@ -384,11 +417,15 @@ impl StreamingToolParser {
                 buf,
                 mode,
                 array_emitted_any,
+                streamed,
             } => {
                 let trimmed = buf.trim();
-                let clean_array_end =
-                    *mode == MistralToolMode::JsonArray && *array_emitted_any && trimmed == "]";
+                let clean_array_end = *mode == MistralToolMode::JsonArray
+                    && *array_emitted_any
+                    && streamed.is_none()
+                    && trimmed == "]";
                 buf.clear();
+                *streamed = None;
                 self.tool_tokens_buffered = 0;
                 self.state = ParserState::Normal;
                 if !clean_array_end {
@@ -401,23 +438,47 @@ impl StreamingToolParser {
         events
     }
 
+    fn active_tool_already_streamed(&self) -> bool {
+        match &self.state {
+            ParserState::BufferingTaggedTool {
+                streamed,
+                xml_stream,
+                ..
+            } => streamed.is_some() || xml_stream.is_some(),
+            ParserState::BufferingMistralTool { streamed, .. } => streamed.is_some(),
+            _ => false,
+        }
+    }
+
     fn escalate_tool_failure(&mut self, events: &mut Vec<ParseEvent>) -> RecoveryAction {
-        if self.tool_retries_used < self.config.max_tool_retries {
+        if !self.active_tool_already_streamed()
+            && self.tool_retries_used < self.config.max_tool_retries
+        {
             let rollback_tokens = self.tool_tokens_buffered;
             self.tool_retries_used += 1;
             self.tool_nudges_used = 0;
             self.tool_tokens_buffered = 0;
             self.loop_breaker.reset();
             match &mut self.state {
-                ParserState::BufferingTaggedTool { buf } => buf.clear(),
+                ParserState::BufferingTaggedTool {
+                    buf,
+                    streamed,
+                    xml_stream,
+                } => {
+                    buf.clear();
+                    *streamed = None;
+                    *xml_stream = None;
+                }
                 ParserState::BufferingMistralTool {
                     buf,
                     mode,
                     array_emitted_any,
+                    streamed,
                 } => {
                     buf.clear();
                     *mode = MistralToolMode::Detecting;
                     *array_emitted_any = false;
+                    *streamed = None;
                 }
                 _ => {}
             }
@@ -444,7 +505,7 @@ impl StreamingToolParser {
                 ParserState::Normal | ParserState::Thinking { .. } => {
                     self.pending.push_str(text);
                 }
-                ParserState::BufferingTaggedTool { buf } => {
+                ParserState::BufferingTaggedTool { buf, .. } => {
                     buf.push_str(text);
                 }
                 ParserState::BufferingMistralTool { buf, .. } => {
@@ -510,12 +571,17 @@ impl StreamingToolParser {
                                 self.tool_nudges_used = 0;
                                 self.tool_retries_used = 0;
                                 if tags.tool_call_close.is_some() {
-                                    self.state = ParserState::BufferingTaggedTool { buf: rest };
+                                    self.state = ParserState::BufferingTaggedTool {
+                                        buf: rest,
+                                        streamed: None,
+                                        xml_stream: None,
+                                    };
                                 } else {
                                     self.state = ParserState::BufferingMistralTool {
                                         buf: rest,
                                         mode: MistralToolMode::Detecting,
                                         array_emitted_any: false,
+                                        streamed: None,
                                     };
                                 }
                             }
@@ -575,24 +641,36 @@ impl StreamingToolParser {
                         .tool_call_close
                         .unwrap_or("</tool_call>");
                     let found = match &self.state {
-                        ParserState::BufferingTaggedTool { buf } => {
+                        ParserState::BufferingTaggedTool { buf, .. } => {
                             find_tag_outside_json_string(buf, close_tag)
                         }
                         _ => None,
                     };
+                    if self.config.stream_tools {
+                        self.stream_tagged_tool_progress(found, events);
+                    }
                     let Some(pos) = found else {
                         return RecoveryAction::None;
                     };
-                    let (payload, rest) = match &mut self.state {
-                        ParserState::BufferingTaggedTool { buf } => {
+                    let (payload, rest, reserved) = match &mut self.state {
+                        ParserState::BufferingTaggedTool {
+                            buf,
+                            streamed,
+                            xml_stream,
+                        } => {
                             let p = buf[..pos].trim().to_string();
                             let r = buf[pos + close_tag.len()..].to_string();
-                            (p, r)
+                            let res = streamed
+                                .take()
+                                .map(|s| (s.index, s.id))
+                                .or_else(|| xml_stream.take().map(|x| (x.index, x.id)));
+                            (p, r, res)
                         }
                         _ => unreachable!(),
                     };
 
-                    match self.parse_and_validate_json_tool(&payload) {
+                    let was_streamed = reserved.is_some();
+                    match self.parse_and_validate_json_tool_with_reserved(&payload, reserved) {
                         Ok(call) => {
                             self.had_prior_output = true;
                             self.saw_turn_content = true;
@@ -605,6 +683,17 @@ impl StreamingToolParser {
                             continue;
                         }
                         Err(_) => {
+                            if was_streamed {
+                                self.tool_tokens_buffered = 0;
+                                self.tool_nudges_used = 0;
+                                self.state = ParserState::Normal;
+                                events.push(ParseEvent::ToolCallAborted {
+                                    had_prior_output: self.had_prior_output,
+                                });
+                                return RecoveryAction::AbortToolCall {
+                                    had_prior_output: self.had_prior_output,
+                                };
+                            }
                             return self.escalate_tool_failure(events);
                         }
                     }
@@ -618,6 +707,316 @@ impl StreamingToolParser {
                     }
                 }
             }
+        }
+    }
+
+    fn is_allowed_tool_name(&self, name: &str) -> bool {
+        if name.is_empty() {
+            return false;
+        }
+        self.config.tools.is_empty() || self.config.tools.iter().any(|t| t.name == name)
+    }
+
+    fn reserve_streamed_tool(
+        &mut self,
+        name: &str,
+        explicit_id: Option<String>,
+        events: &mut Vec<ParseEvent>,
+    ) -> ActiveStreamedTool {
+        let index = self.next_tool_index;
+        self.next_tool_index += 1;
+        let id = explicit_id.unwrap_or_else(|| format!("{}{}", self.config.tool_id_prefix, index));
+        self.had_prior_output = true;
+        self.saw_turn_content = true;
+        events.push(ParseEvent::ToolCallStart {
+            index,
+            id: id.clone(),
+            name: name.to_string(),
+        });
+        ActiveStreamedTool {
+            index,
+            id,
+            args_sent: 0,
+        }
+    }
+
+    fn emit_streamed_json_args_delta(
+        &mut self,
+        name: &str,
+        explicit_id: Option<String>,
+        args_slice: &str,
+        events: &mut Vec<ParseEvent>,
+        slot: &mut Option<ActiveStreamedTool>,
+    ) {
+        if !self.config.stream_tools || !args_slice.starts_with('{') {
+            return;
+        }
+        if slot.is_none() {
+            if !self.is_allowed_tool_name(name) {
+                return;
+            }
+            *slot = Some(self.reserve_streamed_tool(name, explicit_id, events));
+        }
+        let Some(active) = slot.as_mut() else {
+            return;
+        };
+        let end = find_balanced_json_object_end(args_slice).unwrap_or(args_slice.len());
+        if end > active.args_sent && args_slice.is_char_boundary(active.args_sent) {
+            let delta = args_slice[active.args_sent..end].to_string();
+            active.args_sent = end;
+            if !delta.is_empty() {
+                events.push(ParseEvent::ToolCallArgsDelta {
+                    index: active.index,
+                    id: active.id.clone(),
+                    delta,
+                });
+            }
+        }
+    }
+
+    fn stream_tagged_tool_progress(
+        &mut self,
+        close_pos: Option<usize>,
+        events: &mut Vec<ParseEvent>,
+    ) {
+        let (buf_slice, has_streamed, has_xml) = match &self.state {
+            ParserState::BufferingTaggedTool {
+                buf,
+                streamed,
+                xml_stream,
+            } => {
+                let end = close_pos.unwrap_or(buf.len());
+                (
+                    buf[..end].to_string(),
+                    streamed.is_some(),
+                    xml_stream.is_some(),
+                )
+            }
+            _ => return,
+        };
+        let trimmed = buf_slice.trim_start();
+        let leading = buf_slice.len() - trimmed.len();
+        if has_xml || (!has_streamed && trimmed.starts_with("<function=")) {
+            self.stream_xml_tool_progress(&buf_slice, leading, close_pos.is_some(), events);
+            return;
+        }
+        if trimmed.starts_with('{')
+            && let Some((name, explicit_id, args_rel)) = find_json_tool_args_prefix(trimmed)
+        {
+            let args_slice = &trimmed[args_rel..];
+            let mut slot = match &mut self.state {
+                ParserState::BufferingTaggedTool { streamed, .. } => streamed.take(),
+                _ => None,
+            };
+            self.emit_streamed_json_args_delta(&name, explicit_id, args_slice, events, &mut slot);
+            if let ParserState::BufferingTaggedTool { streamed, .. } = &mut self.state {
+                *streamed = slot;
+            }
+        }
+    }
+
+    fn stream_xml_tool_progress(
+        &mut self,
+        buf_slice: &str,
+        leading: usize,
+        closing: bool,
+        events: &mut Vec<ParseEvent>,
+    ) {
+        let mut xml = match &mut self.state {
+            ParserState::BufferingTaggedTool { xml_stream, .. } => xml_stream.take(),
+            _ => None,
+        };
+        if xml.is_none() {
+            let trimmed = &buf_slice[leading..];
+            let Some(rest_fn) = trimmed.strip_prefix("<function=") else {
+                return;
+            };
+            let Some(gt) = rest_fn.find('>') else {
+                return;
+            };
+            let name = rest_fn[..gt].trim();
+            if !self.is_allowed_tool_name(name) {
+                return;
+            }
+            let active = self.reserve_streamed_tool(name, None, events);
+            events.push(ParseEvent::ToolCallArgsDelta {
+                index: active.index,
+                id: active.id.clone(),
+                delta: "{".to_string(),
+            });
+            let cursor = leading + "<function=".len() + gt + 1;
+            xml = Some(ActiveXmlToolStream {
+                index: active.index,
+                id: active.id,
+                name: name.to_string(),
+                cursor,
+                emitted_any_param: false,
+                open_string_param: None,
+                closed_json: false,
+            });
+        }
+        let Some(ref mut x) = xml else {
+            return;
+        };
+        while !x.closed_json {
+            if let Some(ref mut sp) = x.open_string_param {
+                let tail = &buf_slice[x.cursor..];
+                if sp.strip_leading_nl {
+                    if tail.is_empty() {
+                        break;
+                    }
+                    if tail.starts_with('\n') {
+                        x.cursor += 1;
+                        sp.strip_leading_nl = false;
+                        continue;
+                    }
+                    sp.strip_leading_nl = false;
+                }
+                if let Some(end_pos) = tail.find("</parameter>") {
+                    let chunk = &tail[..end_pos];
+                    let mut raw = String::new();
+                    if let Some(stripped) = chunk.strip_suffix('\n') {
+                        if sp.pending_nl {
+                            raw.push('\n');
+                        }
+                        raw.push_str(stripped);
+                    } else if !chunk.is_empty() {
+                        if sp.pending_nl {
+                            raw.push('\n');
+                        }
+                        raw.push_str(chunk);
+                    }
+                    let mut delta = json_escape_string_inner(&raw);
+                    delta.push('"');
+                    events.push(ParseEvent::ToolCallArgsDelta {
+                        index: x.index,
+                        id: x.id.clone(),
+                        delta,
+                    });
+                    x.cursor += end_pos + "</parameter>".len();
+                    x.open_string_param = None;
+                    continue;
+                }
+                let hold = partial_suffix_match(tail, &["</parameter>"]);
+                let safe_len = tail.len() - hold;
+                if safe_len == 0 {
+                    break;
+                }
+                let chunk = &tail[..safe_len];
+                let mut raw = String::new();
+                if let Some(stripped) = chunk.strip_suffix('\n') {
+                    if sp.pending_nl {
+                        raw.push('\n');
+                    }
+                    raw.push_str(stripped);
+                    sp.pending_nl = true;
+                } else {
+                    if sp.pending_nl {
+                        raw.push('\n');
+                    }
+                    raw.push_str(chunk);
+                    sp.pending_nl = false;
+                }
+                x.cursor += safe_len;
+                if !raw.is_empty() {
+                    events.push(ParseEvent::ToolCallArgsDelta {
+                        index: x.index,
+                        id: x.id.clone(),
+                        delta: json_escape_string_inner(&raw),
+                    });
+                }
+                break;
+            }
+
+            let tail = &buf_slice[x.cursor..];
+            let trimmed = tail.trim_start();
+            x.cursor += tail.len() - trimmed.len();
+            if trimmed.is_empty() {
+                if closing {
+                    events.push(ParseEvent::ToolCallArgsDelta {
+                        index: x.index,
+                        id: x.id.clone(),
+                        delta: "}".to_string(),
+                    });
+                    x.closed_json = true;
+                }
+                break;
+            }
+            if trimmed.starts_with("</function>") {
+                events.push(ParseEvent::ToolCallArgsDelta {
+                    index: x.index,
+                    id: x.id.clone(),
+                    delta: "}".to_string(),
+                });
+                x.cursor += "</function>".len();
+                x.closed_json = true;
+                break;
+            }
+            let Some(after_open) = trimmed.strip_prefix("<parameter=") else {
+                break;
+            };
+            let Some(gt) = after_open.find('>') else {
+                break;
+            };
+            let key = after_open[..gt].trim();
+            let expected_type = self
+                .config
+                .tools
+                .iter()
+                .find(|t| t.name == x.name)
+                .and_then(|t| t.parameters.get("properties"))
+                .and_then(|p| p.get(key))
+                .and_then(|s| s.get("type"))
+                .and_then(Value::as_str);
+            let key_json = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_string());
+            if expected_type == Some("string") {
+                let prefix = if x.emitted_any_param {
+                    format!(",{key_json}:\"")
+                } else {
+                    format!("{key_json}:\"")
+                };
+                events.push(ParseEvent::ToolCallArgsDelta {
+                    index: x.index,
+                    id: x.id.clone(),
+                    delta: prefix,
+                });
+                x.emitted_any_param = true;
+                x.cursor += "<parameter=".len() + gt + 1;
+                x.open_string_param = Some(XmlStringParamState {
+                    strip_leading_nl: true,
+                    pending_nl: false,
+                });
+                continue;
+            }
+            let after_gt = &after_open[gt + 1..];
+            let Some(end_pos) = after_gt.find("</parameter>") else {
+                break;
+            };
+            let raw_val = &after_gt[..end_pos];
+            let val_trimmed = raw_val
+                .strip_prefix('\n')
+                .unwrap_or(raw_val)
+                .strip_suffix('\n')
+                .unwrap_or_else(|| raw_val.strip_prefix('\n').unwrap_or(raw_val));
+            let parsed_val = serde_json::from_str::<Value>(val_trimmed.trim())
+                .unwrap_or_else(|_| Value::String(val_trimmed.to_string()));
+            let val_json =
+                serde_json::to_string(&parsed_val).unwrap_or_else(|_| "null".to_string());
+            let delta = if x.emitted_any_param {
+                format!(",{key_json}:{val_json}")
+            } else {
+                format!("{key_json}:{val_json}")
+            };
+            events.push(ParseEvent::ToolCallArgsDelta {
+                index: x.index,
+                id: x.id.clone(),
+                delta,
+            });
+            x.emitted_any_param = true;
+            x.cursor += "<parameter=".len() + gt + 1 + end_pos + "</parameter>".len();
+        }
+        if let ParserState::BufferingTaggedTool { xml_stream, .. } = &mut self.state {
+            *xml_stream = xml;
         }
     }
 
@@ -679,11 +1078,36 @@ impl StreamingToolParser {
                     return MistralStep::Recovery(self.escalate_tool_failure(events));
                 }
                 let slice = &buf_snapshot[skip..];
+                if self.config.stream_tools
+                    && let Some((name, explicit_id, args_rel)) = find_json_tool_args_prefix(slice)
+                {
+                    let mut slot = match &mut self.state {
+                        ParserState::BufferingMistralTool { streamed, .. } => streamed.take(),
+                        _ => None,
+                    };
+                    self.emit_streamed_json_args_delta(
+                        &name,
+                        explicit_id,
+                        &slice[args_rel..],
+                        events,
+                        &mut slot,
+                    );
+                    if let ParserState::BufferingMistralTool { streamed, .. } = &mut self.state {
+                        *streamed = slot;
+                    }
+                }
                 let Some(obj_end) = find_balanced_json_object_end(slice) else {
                     return MistralStep::NeedMore;
                 };
                 let obj_str = &slice[..obj_end];
-                match self.parse_and_validate_json_tool(obj_str) {
+                let reserved = match &mut self.state {
+                    ParserState::BufferingMistralTool { streamed, .. } => {
+                        streamed.take().map(|s| (s.index, s.id))
+                    }
+                    _ => None,
+                };
+                let was_streamed = reserved.is_some();
+                match self.parse_and_validate_json_tool_with_reserved(obj_str, reserved) {
                     Ok(call) => {
                         self.had_prior_output = true;
                         self.saw_turn_content = true;
@@ -694,24 +1118,65 @@ impl StreamingToolParser {
                         if let ParserState::BufferingMistralTool {
                             buf,
                             array_emitted_any,
+                            streamed,
                             ..
                         } = &mut self.state
                         {
                             buf.drain(..skip + obj_end);
                             *array_emitted_any = true;
+                            *streamed = None;
                         }
                         MistralStep::Continue
                     }
-                    Err(_) => MistralStep::Recovery(self.escalate_tool_failure(events)),
+                    Err(_) => {
+                        if was_streamed {
+                            self.tool_tokens_buffered = 0;
+                            self.tool_nudges_used = 0;
+                            self.state = ParserState::Normal;
+                            events.push(ParseEvent::ToolCallAborted {
+                                had_prior_output: self.had_prior_output,
+                            });
+                            return MistralStep::Recovery(RecoveryAction::AbortToolCall {
+                                had_prior_output: self.had_prior_output,
+                            });
+                        }
+                        MistralStep::Recovery(self.escalate_tool_failure(events))
+                    }
                 }
             }
             MistralToolMode::JsonObject => {
+                if self.config.stream_tools
+                    && let Some((name, explicit_id, args_rel)) =
+                        find_json_tool_args_prefix(trimmed_start)
+                {
+                    let mut slot = match &mut self.state {
+                        ParserState::BufferingMistralTool { streamed, .. } => streamed.take(),
+                        _ => None,
+                    };
+                    self.emit_streamed_json_args_delta(
+                        &name,
+                        explicit_id,
+                        &trimmed_start[args_rel..],
+                        events,
+                        &mut slot,
+                    );
+                    if let ParserState::BufferingMistralTool { streamed, .. } = &mut self.state {
+                        *streamed = slot;
+                    }
+                }
                 let Some(obj_end) = find_balanced_json_object_end(trimmed_start) else {
                     return MistralStep::NeedMore;
                 };
                 let obj_str = &trimmed_start[..obj_end];
                 let rest = trimmed_start[obj_end..].to_string();
-                match self.parse_and_validate_json_tool(obj_str) {
+                let reserved = match &mut self.state {
+                    ParserState::BufferingMistralTool { streamed, .. } => {
+                        streamed.take().map(|s| (s.index, s.id))
+                    }
+                    _ => None,
+                };
+                let was_streamed = reserved.is_some();
+                match self.parse_and_validate_json_tool_with_reserved(obj_str, reserved) {
                     Ok(call) => {
                         self.had_prior_output = true;
                         self.saw_turn_content = true;
@@ -723,7 +1188,20 @@ impl StreamingToolParser {
                         self.pending = rest;
                         MistralStep::Continue
                     }
-                    Err(_) => MistralStep::Recovery(self.escalate_tool_failure(events)),
+                    Err(_) => {
+                        if was_streamed {
+                            self.tool_tokens_buffered = 0;
+                            self.tool_nudges_used = 0;
+                            self.state = ParserState::Normal;
+                            events.push(ParseEvent::ToolCallAborted {
+                                had_prior_output: self.had_prior_output,
+                            });
+                            return MistralStep::Recovery(RecoveryAction::AbortToolCall {
+                                had_prior_output: self.had_prior_output,
+                            });
+                        }
+                        MistralStep::Recovery(self.escalate_tool_failure(events))
+                    }
                 }
             }
             MistralToolMode::ArgsSyntax => {
@@ -744,12 +1222,29 @@ impl StreamingToolParser {
                 if !after.starts_with('{') {
                     return MistralStep::Recovery(self.escalate_tool_failure(events));
                 }
+                if self.config.stream_tools {
+                    let mut slot = match &mut self.state {
+                        ParserState::BufferingMistralTool { streamed, .. } => streamed.take(),
+                        _ => None,
+                    };
+                    self.emit_streamed_json_args_delta(&name, None, after, events, &mut slot);
+                    if let ParserState::BufferingMistralTool { streamed, .. } = &mut self.state {
+                        *streamed = slot;
+                    }
+                }
                 let Some(obj_end) = find_balanced_json_object_end(after) else {
                     return MistralStep::NeedMore;
                 };
                 let args_str = &after[..obj_end];
                 let rest = after[obj_end..].to_string();
-                match self.validate_named_tool(&name, args_str) {
+                let reserved = match &mut self.state {
+                    ParserState::BufferingMistralTool { streamed, .. } => {
+                        streamed.take().map(|s| (s.index, s.id))
+                    }
+                    _ => None,
+                };
+                let was_streamed = reserved.is_some();
+                match self.validate_named_tool_with_reserved(&name, args_str, reserved) {
                     Ok(call) => {
                         self.had_prior_output = true;
                         self.saw_turn_content = true;
@@ -761,16 +1256,33 @@ impl StreamingToolParser {
                         self.pending = rest;
                         MistralStep::Continue
                     }
-                    Err(_) => MistralStep::Recovery(self.escalate_tool_failure(events)),
+                    Err(_) => {
+                        if was_streamed {
+                            self.tool_tokens_buffered = 0;
+                            self.tool_nudges_used = 0;
+                            self.state = ParserState::Normal;
+                            events.push(ParseEvent::ToolCallAborted {
+                                had_prior_output: self.had_prior_output,
+                            });
+                            return MistralStep::Recovery(RecoveryAction::AbortToolCall {
+                                had_prior_output: self.had_prior_output,
+                            });
+                        }
+                        MistralStep::Recovery(self.escalate_tool_failure(events))
+                    }
                 }
             }
         }
     }
 
-    fn parse_and_validate_json_tool(&mut self, payload: &str) -> Result<ParsedToolCall, String> {
+    fn parse_and_validate_json_tool_with_reserved(
+        &mut self,
+        payload: &str,
+        reserved: Option<(usize, String)>,
+    ) -> Result<ParsedToolCall, String> {
         let trimmed = payload.trim();
         if let Some(rest_fn) = trimmed.strip_prefix("<function=") {
-            return self.parse_and_validate_xml_function_tool(rest_fn);
+            return self.parse_and_validate_xml_function_tool(rest_fn, reserved);
         }
         let value: Value =
             serde_json::from_str(trimmed).map_err(|_| "invalid tool call json".to_string())?;
@@ -791,12 +1303,13 @@ impl StreamingToolParser {
             other => other,
         };
         let explicit_id = obj.get("id").and_then(Value::as_str).map(ToOwned::to_owned);
-        self.finalize_tool_call(name, arguments, explicit_id)
+        self.finalize_tool_call(name, arguments, explicit_id, reserved)
     }
 
     fn parse_and_validate_xml_function_tool(
         &mut self,
         rest_fn: &str,
+        reserved: Option<(usize, String)>,
     ) -> Result<ParsedToolCall, String> {
         let Some((raw_name, after_name)) = rest_fn.split_once('>') else {
             return Err("unclosed <function=...> tag".to_string());
@@ -843,17 +1356,18 @@ impl StreamingToolParser {
             map.insert(key, parsed_val);
             cursor = after_close.trim();
         }
-        self.finalize_tool_call(&name, Value::Object(map), None)
+        self.finalize_tool_call(&name, Value::Object(map), None, reserved)
     }
 
-    fn validate_named_tool(
+    fn validate_named_tool_with_reserved(
         &mut self,
         name: &str,
         args_json: &str,
+        reserved: Option<(usize, String)>,
     ) -> Result<ParsedToolCall, String> {
         let arguments: Value = serde_json::from_str(args_json)
             .map_err(|_| "invalid tool arguments json".to_string())?;
-        self.finalize_tool_call(name, arguments, None)
+        self.finalize_tool_call(name, arguments, None, reserved)
     }
 
     fn finalize_tool_call(
@@ -861,6 +1375,7 @@ impl StreamingToolParser {
         name: &str,
         arguments: Value,
         explicit_id: Option<String>,
+        reserved: Option<(usize, String)>,
     ) -> Result<ParsedToolCall, String> {
         if name.is_empty() {
             return Err("empty tool name".to_string());
@@ -874,9 +1389,15 @@ impl StreamingToolParser {
                 .ok_or_else(|| "unknown tool name".to_string())?;
             validate_json_schema(&arguments, &def.parameters).map_err(|e| e.to_string())?;
         }
-        let index = self.next_tool_index;
-        self.next_tool_index += 1;
-        let id = explicit_id.unwrap_or_else(|| format!("{}{}", self.config.tool_id_prefix, index));
+        let (index, id) = if let Some((r_idx, r_id)) = reserved {
+            (r_idx, r_id)
+        } else {
+            let index = self.next_tool_index;
+            self.next_tool_index += 1;
+            let id =
+                explicit_id.unwrap_or_else(|| format!("{}{}", self.config.tool_id_prefix, index));
+            (index, id)
+        };
         Ok(ParsedToolCall {
             index,
             id,
@@ -1060,6 +1581,145 @@ fn find_balanced_json_object_end(s: &str) -> Option<usize> {
                 }
             }
             _ => {}
+        }
+    }
+    None
+}
+
+fn json_escape_string_inner(s: &str) -> String {
+    let encoded = serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string());
+    encoded[1..encoded.len() - 1].to_string()
+}
+
+fn skip_ascii_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn parse_json_string_literal(s: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut escape = false;
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escape {
+            escape = false;
+        } else if b == b'\\' {
+            escape = true;
+        } else if b == b'"' {
+            let val = serde_json::from_str::<String>(&s[start..=i]).ok()?;
+            return Some((val, i + 1));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn skip_complete_json_value(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let b = *bytes.get(start)?;
+    match b {
+        b'"' => parse_json_string_literal(s, start).map(|(_, next)| next),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut in_string = false;
+            let mut escape = false;
+            for (rel, &ch) in bytes[start..].iter().enumerate() {
+                if in_string {
+                    if escape {
+                        escape = false;
+                    } else if ch == b'\\' {
+                        escape = true;
+                    } else if ch == b'"' {
+                        in_string = false;
+                    }
+                    continue;
+                }
+                match ch {
+                    b'"' => in_string = true,
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            return Some(start + rel + 1);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        _ => {
+            let mut i = start;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && bytes[i] != b','
+                && bytes[i] != b'}'
+                && bytes[i] != b']'
+            {
+                i += 1;
+            }
+            if i == bytes.len() || i == start {
+                None
+            } else {
+                Some(i)
+            }
+        }
+    }
+}
+
+fn find_json_tool_args_prefix(s: &str) -> Option<(String, Option<String>, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'{') {
+        return None;
+    }
+    let mut i = skip_ascii_ws(bytes, 1);
+    let mut name: Option<String> = None;
+    let mut explicit_id: Option<String> = None;
+    while i < bytes.len() {
+        if bytes[i] == b'}' {
+            return None;
+        }
+        let (key, after_key) = parse_json_string_literal(s, i)?;
+        let colon = skip_ascii_ws(bytes, after_key);
+        if bytes.get(colon) != Some(&b':') {
+            return None;
+        }
+        let val_pos = skip_ascii_ws(bytes, colon + 1);
+        if val_pos >= bytes.len() {
+            return None;
+        }
+        match key.as_str() {
+            "name" => {
+                let (val, next) = parse_json_string_literal(s, val_pos)?;
+                name = Some(val);
+                i = next;
+            }
+            "id" => {
+                let (val, next) = parse_json_string_literal(s, val_pos)?;
+                explicit_id = Some(val);
+                i = next;
+            }
+            "arguments" => {
+                if bytes[val_pos] == b'{' {
+                    return name.map(|n| (n, explicit_id, val_pos));
+                }
+                return None;
+            }
+            _ => {
+                i = skip_complete_json_value(s, val_pos)?;
+            }
+        }
+        i = skip_ascii_ws(bytes, i);
+        if bytes.get(i) == Some(&b',') {
+            i = skip_ascii_ws(bytes, i + 1);
+        } else {
+            return None;
         }
     }
     None

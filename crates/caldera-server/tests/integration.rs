@@ -817,6 +817,8 @@ async fn mistral_tekken_openai_drops_thinking_and_anthropic_streams_thinking_plu
     let oai_frames = parse_sse(&oai_raw);
     assert_eq!(oai_frames.last().unwrap().1, "[DONE]");
     let mut oai_reasoning_acc = String::new();
+    let mut oai_tool_arg_deltas = 0usize;
+    let mut oai_tool_args_acc = String::new();
     for (_, data) in &oai_frames[..oai_frames.len() - 1] {
         let val: Value = serde_json::from_str(data).unwrap();
         for ch in val["choices"].as_array().unwrap() {
@@ -827,9 +829,22 @@ async fn mistral_tekken_openai_drops_thinking_and_anthropic_streams_thinking_plu
             if let Some(rc) = ch["delta"]["reasoning_content"].as_str() {
                 oai_reasoning_acc.push_str(rc);
             }
+            if let Some(tcs) = ch["delta"]["tool_calls"].as_array() {
+                for tc in tcs {
+                    if let Some(a) = tc["function"]["arguments"].as_str()
+                        && !a.is_empty()
+                    {
+                        oai_tool_arg_deltas += 1;
+                        oai_tool_args_acc.push_str(a);
+                    }
+                }
+            }
         }
     }
     assert_eq!(oai_reasoning_acc, "secret reasoning");
+    assert!(oai_tool_arg_deltas >= 2);
+    let oai_args: Value = serde_json::from_str(&oai_tool_args_acc).unwrap();
+    assert_eq!(oai_args["city"], "Paris");
 
     let anth_resp = app
         .oneshot(
@@ -877,6 +892,7 @@ async fn mistral_tekken_openai_drops_thinking_and_anthropic_streams_thinking_plu
     let mut text_acc = String::new();
     let mut saw_tool_name = false;
     let mut tool_args_acc = String::new();
+    let mut tool_args_deltas = 0usize;
     for (ev, data) in &anth_frames {
         let v: Value = serde_json::from_str(data).unwrap();
         match ev.as_deref() {
@@ -900,6 +916,7 @@ async fn mistral_tekken_openai_drops_thinking_and_anthropic_streams_thinking_plu
                 }
                 Some("input_json_delta") => {
                     if let Some(p) = v["delta"]["partial_json"].as_str() {
+                        tool_args_deltas += 1;
                         tool_args_acc.push_str(p);
                     }
                 }
@@ -911,6 +928,7 @@ async fn mistral_tekken_openai_drops_thinking_and_anthropic_streams_thinking_plu
     assert_eq!(thinking_acc, "secret reasoning");
     assert_eq!(text_acc, "Calling tool.");
     assert!(saw_tool_name);
+    assert!(tool_args_deltas >= 2);
     let args_val: Value = serde_json::from_str(&tool_args_acc).unwrap();
     assert_eq!(args_val["city"], "Paris");
 }

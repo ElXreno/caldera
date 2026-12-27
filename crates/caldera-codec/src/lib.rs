@@ -960,6 +960,7 @@ mod tests {
 
         let mut trunc_cfg = ToolParserConfig::new(ChatDialect::Qwen);
         trunc_cfg.tools = vec![weather_tool()];
+        trunc_cfg.stream_tools = false;
         let mut trunc_parser = StreamingToolParser::new(trunc_cfg);
         let r1 = trunc_parser
             .push_text("<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Par");
@@ -978,6 +979,7 @@ mod tests {
     fn streaming_parser_mistral_multi_tool_emits_immediately_per_object() {
         let mut cfg = ToolParserConfig::new(ChatDialect::MistralTekken);
         cfg.tools = vec![weather_tool()];
+        cfg.stream_tools = false;
         let mut parser = StreamingToolParser::new(cfg);
 
         let first = parser.push_text(
@@ -1008,6 +1010,7 @@ mod tests {
     fn streaming_parser_supports_loop_breaker_nudge_and_one_shot_buffered_rollback_retry() {
         let mut cfg = ToolParserConfig::new(ChatDialect::Qwen);
         cfg.tools = vec![weather_tool()];
+        cfg.stream_tools = false;
         cfg.loop_breaker_mode = LoopBreakerMode::Full;
         cfg.max_tool_retries = 1;
         cfg.retry_temperature = 0.3;
@@ -1058,9 +1061,146 @@ mod tests {
     }
 
     #[test]
+    fn streaming_parser_streams_tool_args_deltas_for_mistral_and_qwen() {
+        let write_tool = ToolDefinition {
+            name: "write_file".to_string(),
+            description: Some("Write file".to_string()),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "content": { "type": "string" },
+                    "line": { "type": "integer" }
+                },
+                "required": ["path", "content"]
+            }),
+        };
+
+        let run_stream = |dialect: ChatDialect, tools: Vec<ToolDefinition>, raw: &str| {
+            let mut cfg = ToolParserConfig::new(dialect);
+            cfg.tools = tools;
+            cfg.stream_tools = true;
+            let mut parser = StreamingToolParser::new(cfg);
+            let mut events = Vec::new();
+            let chars: Vec<char> = raw.chars().collect();
+            for ch in chars.chunks(3) {
+                let s: String = ch.iter().collect();
+                events.extend(parser.push_text(&s).events);
+            }
+            events.extend(parser.finish());
+            events
+        };
+
+        let m_args = run_stream(
+            ChatDialect::MistralTekken,
+            vec![weather_tool()],
+            "[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\",\"unit\":\"c\"}",
+        );
+        let m_starts: Vec<_> = m_args
+            .iter()
+            .filter(
+                |e| matches!(e, ParseEvent::ToolCallStart { name, .. } if name == "get_weather"),
+            )
+            .collect();
+        let m_deltas: Vec<&str> = m_args
+            .iter()
+            .filter_map(|e| match e {
+                ParseEvent::ToolCallArgsDelta { delta, .. } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        let m_complete: Vec<&ParsedToolCall> = m_args
+            .iter()
+            .filter_map(|e| match e {
+                ParseEvent::ToolCallComplete(tc) => Some(tc),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(m_starts.len(), 1);
+        assert!(m_deltas.len() >= 3);
+        assert_eq!(m_complete.len(), 1);
+        let m_joined: Value = serde_json::from_str(&m_deltas.concat()).unwrap();
+        assert_eq!(m_joined, m_complete[0].arguments);
+
+        let m_arr = run_stream(
+            ChatDialect::MistralTekken,
+            vec![weather_tool()],
+            "[TOOL_CALLS][{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}},{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Berlin\"}}]",
+        );
+        let mut by_id: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut arr_done = Vec::new();
+        for ev in &m_arr {
+            match ev {
+                ParseEvent::ToolCallArgsDelta { id, delta, .. } => {
+                    by_id.entry(id.clone()).or_default().push_str(delta);
+                }
+                ParseEvent::ToolCallComplete(tc) => arr_done.push(tc),
+                _ => {}
+            }
+        }
+        assert_eq!(arr_done.len(), 2);
+        for tc in &arr_done {
+            let parsed: Value = serde_json::from_str(&by_id[&tc.id]).unwrap();
+            assert_eq!(parsed, tc.arguments);
+        }
+
+        let q_json = run_stream(
+            ChatDialect::Qwen,
+            vec![weather_tool()],
+            "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Lyon\",\"unit\":\"c\"}}</tool_call>",
+        );
+        let q_deltas: String = q_json
+            .iter()
+            .filter_map(|e| match e {
+                ParseEvent::ToolCallArgsDelta { delta, .. } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        let q_done: Vec<&ParsedToolCall> = q_json
+            .iter()
+            .filter_map(|e| match e {
+                ParseEvent::ToolCallComplete(tc) => Some(tc),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(q_done.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&q_deltas).unwrap(),
+            q_done[0].arguments
+        );
+
+        let q_xml = run_stream(
+            ChatDialect::Qwen,
+            vec![write_tool],
+            "<tool_call>\n<function=write_file>\n<parameter=path>\nsrc/main.rs\n</parameter>\n<parameter=content>\nline1\n\"quoted\"\n\n</parameter>\n<parameter=line>\n42\n</parameter>\n</function>\n</tool_call>",
+        );
+        let xml_deltas: Vec<&str> = q_xml
+            .iter()
+            .filter_map(|e| match e {
+                ParseEvent::ToolCallArgsDelta { delta, .. } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        let xml_done: Vec<&ParsedToolCall> = q_xml
+            .iter()
+            .filter_map(|e| match e {
+                ParseEvent::ToolCallComplete(tc) => Some(tc),
+                _ => None,
+            })
+            .collect();
+        assert!(xml_deltas.len() >= 5);
+        assert_eq!(xml_done.len(), 1);
+        let xml_parsed: Value = serde_json::from_str(&xml_deltas.concat()).unwrap();
+        assert_eq!(xml_parsed, xml_done[0].arguments);
+        assert_eq!(xml_parsed["content"], "line1\n\"quoted\"\n");
+        assert_eq!(xml_parsed["line"], 42);
+    }
+
+    #[test]
     fn streaming_parser_schema_violation_triggers_one_shot_retry_then_abort() {
         let mut cfg = ToolParserConfig::new(ChatDialect::Qwen);
         cfg.tools = vec![weather_tool()];
+        cfg.stream_tools = false;
         cfg.max_tool_retries = 1;
         let mut parser = StreamingToolParser::new(cfg);
 
@@ -1146,6 +1286,7 @@ mod tests {
 
         let mut cfg = ToolParserConfig::new(ChatDialect::MistralTekken);
         cfg.tools = vec![weather_tool()];
+        cfg.stream_tools = false;
         let mut parser = StreamingToolParser::new(cfg);
         let out = parser.push_text(
             "[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Milan\",\"unit\":\"c\"}[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Rome\",\"unit\":\"f\"}",
@@ -1605,17 +1746,21 @@ mod tests {
         pcfg.tools = tools;
         let mut parser = StreamingToolParser::new(pcfg);
         let out = parser.push_text(&format!("[TOOL_CALLS]{payload}"));
-        assert_eq!(out.events.len(), 1);
-        match &out.events[0] {
-            ParseEvent::ToolCallComplete(tc) => {
-                assert_eq!(tc.name, "workspace_note");
-                assert_eq!(tc.arguments["op"], "area");
-                assert_eq!(tc.arguments["id"], "repo_overview");
-                assert_eq!(tc.arguments["name"], "Repo Overview");
-                assert_eq!(tc.arguments["status"], "in_progress");
-            }
-            other => panic!("expected ToolCallComplete, got {other:?}"),
-        }
+        let completed: Vec<&ParsedToolCall> = out
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                ParseEvent::ToolCallComplete(tc) => Some(tc),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(completed.len(), 1);
+        let tc = completed[0];
+        assert_eq!(tc.name, "workspace_note");
+        assert_eq!(tc.arguments["op"], "area");
+        assert_eq!(tc.arguments["id"], "repo_overview");
+        assert_eq!(tc.arguments["name"], "Repo Overview");
+        assert_eq!(tc.arguments["status"], "in_progress");
 
         if let Ok(raw_path) = std::env::var("CALDERA_TEST_MISTRAL5_MODEL") {
             let basalt_path = Path::new(&raw_path);
@@ -2157,16 +2302,19 @@ mod tests {
         let mut p_tool = StreamingToolParser::new(cfg_tool);
         let payload = "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"hello </tool_call> \\\"</tool_call>\\\" world\"}}</tool_call>";
         let out_tool = p_tool.push_text(payload);
-        assert_eq!(out_tool.events.len(), 1);
-        match &out_tool.events[0] {
-            ParseEvent::ToolCallComplete(tc) => {
-                assert_eq!(
-                    tc.arguments["city"],
-                    "hello </tool_call> \"</tool_call>\" world"
-                );
-            }
-            other => panic!("expected ToolCallComplete, got {other:?}"),
-        }
+        let completed: Vec<&ParsedToolCall> = out_tool
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                ParseEvent::ToolCallComplete(tc) => Some(tc),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(
+            completed[0].arguments["city"],
+            "hello </tool_call> \"</tool_call>\" world"
+        );
     }
 
     #[test]
