@@ -1,5 +1,5 @@
 {
-  description = "caldera - Rust LLM inference engine for SM120";
+  description = "caldera - Single-process pure-Rust LLM inference engine for SM120, SM89, and CPU";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/39b5f66b5e5b20ccd09f8bb68dfb44126068fe94";
@@ -63,7 +63,7 @@
             --set-default CALDERA_CUDA_LIB_DIR "/run/opengl-driver/lib"
         '';
         meta = {
-          description = "Single-process Rust LLM inference engine for SM120";
+          description = "Single-process pure-Rust LLM inference engine for NVIDIA SM120/SM89 and AVX-512 CPU";
           license = {
             fullName = "MIT + No Capture License (MITNC-1.1)";
             spdxId = "LicenseRef-MITNC-1.1";
@@ -108,6 +108,10 @@
         fi
         if rg -Pn '[\x{2014}\x{2013}\x{2026}\x{2018}\x{2019}\x{201c}\x{201d}\x{00a0}]' "$src/crates" "$src/scripts" "$src/AGENTS.md" "$src/README.md" "$src/flake.nix" $(test -d "$src/docs" && echo "$src/docs"); then
           echo "disallowed unicode typography detected" >&2
+          exit 1
+        fi
+        if rg -n 'https?://' "$src/crates/caldera-server/web"; then
+          echo "external url detected in web assets" >&2
           exit 1
         fi
         touch "$out"

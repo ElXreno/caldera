@@ -42,6 +42,7 @@
   - `common/vision.rs`: shared `Qwen3VlVisionEncoder` with `VisionMediaCache` and `VisionEmbeddingCache`.
 - **Kernel pack isolation (`KernelPackId`)**: `KernelPackRegistry` separates all 9 packs (`CoreDense`, `Mistral5`, `Qwen4`, `MuseGlimmer`, `Vision`, `Aux`, `Sm89`, `Sm89Moe`, `DeepSeekV4`). Ada (`sm_89`) dense and hybrid MoE kernels live exclusively in `Sm89` (`sm89_src.rs`) and `Sm89Moe` (`sm89_moe_src.rs`) with zero `#ifdef SM89` directives in SM120 sources.
 - **N-slot continuous batching**: `CalderaEngine` and `ModelBackend` implementations (`DenseGqaModel`, `HybridMoeGgufModel`, `CpuDenseGqaBackend`, and native SM120 models) support configurable `--max-running 1..=8` with strict per-slot isolation (`seq_slot`-indexed KV pages, block tables, recurrent states, `pending_pos3`, and verify snapshots).
+- **Deferred wide-prefill refill and 8-token verify window**: long prefill chunks defer H2D expert cache refill (`defer_wide_prefill_refill`) until the final chunk or `DeferredPrefillRefillGuard::drop` (acquiring `sleep_gate`, `gpu_scheduler`, `gate`, and `inner` in canonical order) to eliminate per-chunk H2D thrashing. During decode, 6-gram suffix lookup (`Ngram4Index::draft_min_match`, up to 7 draft tokens in an 8-token window) runs ahead of MTP with synchronized `MAX_VERIFY_REPLAY = 8` and `m <= 4` SMEM guards on `mxfp8_decode_gemv`.
 
 ## 3. CPU Affinity, `CpuComputePool`, and `MoeBell`
 
@@ -57,6 +58,8 @@
 - Prefix parking writes atomic temporary files (`<name>.{pid}.{seq}.tmp`), calls `sync_all()` on the file, renames atomically into place, and fsyncs the parent directory.
 - Every `.kvp` page and state checkpoint validates exact byte length, coordinate/bounds invariants (for example non-negative `pending_pos3`), and BLAKE3 integrity on load; corrupted entries are evicted immediately rather than causing infinite retry loops.
 - RAM page LRU eviction MUST bump or pin the current sequence's page hashes before inserting new pages, and disk checkpoints are only committed once all referenced page files exist with matching refcounts.
+- **Pre-`<think>` v3 checkpoint parking**: in addition to the post-decode tip, `park_extra_ckpt_v3` parks the aligned pre-`<think>` checkpoint sharing already-exported KV pages so follow-up turns after thought stripping still hit the prefix cache.
+- **Headroom-driven quota and clean cancellation**: `enforce_vram_quota` evaluates live `vram_headroom_mib` rather than a hardcoded VRAM percentage. Clean request cancellation and preemption track slot ownership explicitly via `owned_slot = slot_lease.as_ref().map(|l| l.slot)` and disarm `DecodePhaseGuard` before dropping `slot_lease`, preserving live prefix slots and never clobbering a peer's slot after preemption.
 - `park_dir = None` disables disk parking completely; there is no hidden default filesystem path.
 
 ## 5. Adaptive RAM, NVML VRAM, and System Sleep
@@ -71,7 +74,9 @@
   - Reads `/proc/meminfo` (`MemAvailable`, `SwapFree`), cgroup v2 `memory.max`, `memory.current`, and `memory.stat` `inactive_file`, ZFS `/proc/spl/kstat/zfs/arcstats` (`size`, `data_size`), and kernel PSI `/proc/pressure/memory` (`some` `total` microseconds via `psi_some_total_us` with a `50 ms` minimum derivative window, falling back to `avg10` when `total` is unavailable).
   - `MemSnapshot::effective_cgroup_used_bytes()` subtracts reclaimable `inactive_file` from `memory.current`, and `zfs_arc_reclaimable_metadata_bytes()` adds reclaimable ZFS ARC metadata above a `2 GiB` baseline into `effective_available_bytes()` so filesystem cache scans and ZFS metadata do not cause false evictions.
   - Burst and PSI triggers are gated by `!burst_suppressed` (suppressing transient drops during own pool regrowth or a model load burst window).
+  - Default host RAM pressure thresholds are `6 GiB` soft free, `11 GiB` regrow free, and `3 GiB` emergency free (`HostMemoryBrokerConfig`), keeping normal workstation headroom out of false eviction loops.
   - Real memory pressure triggers staged eviction across tiers (prefix RAM cache -> standby shadows -> cold 32 MiB LFU expert chunks).
+  - **Aux VRAM idle lifecycle**: when any LLM is VRAM-resident, `AuxModelsHost` keeps weights in pinned host RAM and borrows a single transient `256 MiB` `VramBroker` slab per call; when no LLM is VRAM-resident (`no_slots_in_vram`), Aux caches GPU weights and evicts its VRAM cache after `idle_demote_secs` (120 s), tearing down GPU handles once `all_slots_cold`. Lock-free `AuxCachedMetrics` atomics report per-model VRAM/RAM/in-flight counters and feed `aux.vram_cache_bytes()` into `vram_weights_mib`.
   - **Proactive heavy-model peer unload**: before loading a heavy model whose estimated host RAM or minimum VRAM exceeds the heavy threshold, the model registry (`evict_peer_warm_ram_if_tight_with_avail`) proactively unloads LRU idle warm-RAM peers to cold when available RAM is below the safe headroom target.
 - **Sleep Lifecycle**: `SleepMonitor` acquires a systemd-logind `delay` inhibitor (`Inhibit("sleep", ...)`), drains active GPU streams and parks state upon `PrepareForSleep(true)`, blocks new GPU work behind a suspend barrier, releases the inhibitor, and probes CUDA context health on `PrepareForSleep(false)`.
 
@@ -79,9 +84,11 @@
 
 - Every generation request carries an `Arc<AtomicBool>` cancel token checked at every prefill chunk and decode step, wired to SSE client disconnect (`tokio::select! { _ = tx.closed() }`), `POST /api/ui/requests/{id}/cancel`, and process `SIGTERM`.
 - Blocking inference and model swap operations run inside `tokio::task::spawn_blocking` so Axum I/O and control endpoints stay responsive.
+- **Loop breaker and abort accounting**: `LoopBreaker` predicts and bans the next cycle token, detects exact short periods (`p = 1..=64`), exits thinking via dialect-aware `StreamingToolParser::active_think_close_tag()`, and resets on every `RollbackAndInject`. Mid-stream and non-streaming `Abort` paths flush final `GenerationEvent::Metrics` so `cached_tokens` and telemetry counters stay exact.
 - **Privacy and zero-overhead contract**:
   - `/v1/control/telemetry` and process logs are strictly metadata-only (request counts, timings, token counts, VRAM/RAM metrics, never prompt/thinking/output text).
-  - Control and Web UI telemetry expose `host_vmm_mapped_mib`, `host_vmm_total_mib`, `disk_fallback_reads`, `disk_fallback_ms`, and `host_memory_broker.last_ram_event` (`kind`, `reason`, `tier`, `bytes`, `avail_mib`, `timestamp_ms`) alongside VRAM broker and GPU scheduler snapshots.
-  - The embedded Web UI (`crates/caldera-server/web/{index.html,app.css,app.js,monitor.js}`, embedded with `include_str!` and optional `--web-dir` override) serves live console metrics and an in-memory API request ring buffer (100 entries, 128 KiB per field cap) strictly under `/api/ui/*`.
+  - UI and SSE telemetry snapshots (`get_ui_state`, `get_ui_events`) execute via `spawn_blocking` over non-blocking `CachedEngineUi` and `AuxCachedMetrics` snapshots with `biased;` SSE select and 900 ms sparkline deduplication across clients, so active prefill/decode never freezes the Web UI.
+  - Control and Web UI telemetry expose `host_vmm_mapped_mib`, `host_vmm_total_mib`, `disk_fallback_reads`, `disk_fallback_ms`, `vram_broker.slab_mib`, and `host_memory_broker.last_ram_event` (`kind`, `reason`, `tier`, `bytes`, `avail_mib`, `timestamp_ms`) alongside VRAM broker and GPU scheduler snapshots.
+  - The embedded Web UI (`crates/caldera-server/web/{index.html,app.css,app.js,monitor.js}`, embedded with `include_str!` and optional `--web-dir` override, zero external `http://`/`https://` URLs) serves live console metrics and an in-memory API request ring buffer (100 entries, 128 KiB per field cap) strictly under `/api/ui/*`.
   - Base64 image payloads are replaced by compact `[image: WxH fmt, size, blake3]` markers before entering the ring buffer.
   - Decode hot-path telemetry pushes use non-blocking `try_send` so UI lag never stalls inference.
