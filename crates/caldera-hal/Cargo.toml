@@ -8,3 +8,7 @@ license-file.workspace = true
 libc.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(all(target_os = "linux", not(target_env = "msvc")))'.dependencies]
+tikv-jemalloc-sys.workspace = true
+tikv-jemallocator.workspace = true

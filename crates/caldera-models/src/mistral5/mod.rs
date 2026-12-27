@@ -2099,20 +2099,20 @@ impl PrefixParkable for Mistral5Model {
             let arc = self.capture_seq_gdp_ckpt(seq_slot, pos)?;
             return Ok(ParkedRunningStateBlob {
                 token_count: pos,
-                running_state_bytes: (*arc).clone(),
+                running_state_bytes: Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()),
             });
         }
         if let Some(ckpt_pos) = self.best_rewind_ckpt_pos(seq_slot, pos) {
             let arc = self.capture_seq_gdp_ckpt(seq_slot, ckpt_pos)?;
             return Ok(ParkedRunningStateBlob {
                 token_count: ckpt_pos,
-                running_state_bytes: (*arc).clone(),
+                running_state_bytes: Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()),
             });
         }
         let arc = self.capture_seq_gdp_ckpt(seq_slot, pos)?;
         Ok(ParkedRunningStateBlob {
             token_count: pos,
-            running_state_bytes: (*arc).clone(),
+            running_state_bytes: Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()),
         })
     }
 

@@ -205,6 +205,132 @@ impl Drop for HostMmapBuffer {
     }
 }
 
+pub struct MmapBlob {
+    ptr: *mut u8,
+    logical_len: usize,
+    map_len: usize,
+}
+
+unsafe impl Send for MmapBlob {}
+unsafe impl Sync for MmapBlob {}
+
+impl MmapBlob {
+    pub fn alloc_zeroed(len: usize) -> Result<Self, IoError> {
+        if len == 0 {
+            return Ok(Self {
+                ptr: std::ptr::null_mut(),
+                logical_len: 0,
+                map_len: 0,
+            });
+        }
+        let page = caldera_hal::system_page_size().max(4096) as usize;
+        let map_len = len
+            .div_ceil(page)
+            .checked_mul(page)
+            .ok_or_else(|| IoError::InvalidArg("MmapBlob len overflow".to_string()))?;
+        let raw_ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if raw_ptr == libc::MAP_FAILED {
+            return Err(IoError::Os(std::io::Error::last_os_error()));
+        }
+        unsafe {
+            libc::madvise(raw_ptr, map_len, libc::MADV_DONTDUMP);
+            libc::madvise(raw_ptr, map_len, libc::MADV_DONTFORK);
+            libc::madvise(raw_ptr, map_len, libc::MADV_NOHUGEPAGE);
+        }
+        Ok(Self {
+            ptr: raw_ptr.cast::<u8>(),
+            logical_len: len,
+            map_len,
+        })
+    }
+
+    pub fn from_slice(src: &[u8]) -> Result<Self, IoError> {
+        let mut blob = Self::alloc_zeroed(src.len())?;
+        if !src.is_empty() {
+            blob.as_mut_slice().copy_from_slice(src);
+        }
+        Ok(blob)
+    }
+
+    pub fn len(&self) -> usize {
+        self.logical_len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.logical_len == 0
+    }
+
+    pub fn mapped_len(&self) -> usize {
+        self.map_len
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        if self.ptr.is_null() || self.logical_len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.logical_len) }
+        }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        if self.ptr.is_null() || self.logical_len == 0 {
+            &mut []
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.logical_len) }
+        }
+    }
+}
+
+impl std::ops::Deref for MmapBlob {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for MmapBlob {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl PartialEq for MmapBlob {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for MmapBlob {}
+
+impl std::fmt::Debug for MmapBlob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MmapBlob")
+            .field("logical_len", &self.logical_len)
+            .field("map_len", &self.map_len)
+            .finish()
+    }
+}
+
+impl Drop for MmapBlob {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.map_len > 0 {
+            unsafe {
+                libc::munmap(self.ptr as *mut c_void, self.map_len);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,5 +424,43 @@ mod tests {
         );
         drop(exp_df);
         let _ = fs::remove_file(&exp_path);
+    }
+
+    #[test]
+    fn mmap_blob_roundtrip_and_releases_rss_on_drop() {
+        let empty = MmapBlob::from_slice(&[]).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(empty.mapped_len(), 0);
+        assert_eq!(empty.as_slice(), &[]);
+
+        let sample: Vec<u8> = (0..5003usize)
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        let blob = MmapBlob::from_slice(&sample).unwrap();
+        assert_eq!(blob.len(), sample.len());
+        assert!(blob.mapped_len() >= sample.len());
+        assert_eq!(blob.as_slice(), sample.as_slice());
+        drop(blob);
+
+        let rss_base = caldera_hal::read_process_rss_bytes();
+        let mut blobs = Vec::with_capacity(32);
+        for i in 0..32u8 {
+            let mut b = MmapBlob::alloc_zeroed(2 << 20).unwrap();
+            for chunk in b.as_mut_slice().chunks_mut(4096) {
+                chunk[0] = i.wrapping_add(1);
+            }
+            blobs.push(b);
+        }
+        let rss_peak = caldera_hal::read_process_rss_bytes();
+        assert!(
+            rss_peak >= rss_base + (48 << 20),
+            "expected rss growth >= 48 MiB, base={rss_base} peak={rss_peak}"
+        );
+        drop(blobs);
+        let rss_after = caldera_hal::read_process_rss_bytes();
+        assert!(
+            rss_peak.saturating_sub(rss_after) >= (48 << 20),
+            "expected immediate munmap rss release >= 48 MiB, peak={rss_peak} after={rss_after}"
+        );
     }
 }

@@ -28,6 +28,8 @@ proptest = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"
+tikv-jemalloc-sys = { version = "0.8", features = ["stats"] }
+tikv-jemallocator = { version = "0.8", features = ["stats"] }
 
 caldera-hal = { path = "crates/caldera-hal" }
 caldera-io = { path = "crates/caldera-io" }

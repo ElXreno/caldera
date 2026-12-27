@@ -3,7 +3,7 @@ use crate::engine::slots::SeqSlotTracker;
 use caldera_cuda::TwoSidedSuperblockArena;
 use caldera_hal::{BrokerClientId, EvictionTier, HostEvictionCallback, HostMemoryBroker, log_warn};
 use caldera_io::{
-    DirectUringReader, MISTRAL5_GDP_CHECKPOINT_BYTES, PrefixParkReader, park_bundle_path,
+    DirectUringReader, MISTRAL5_GDP_CHECKPOINT_BYTES, MmapBlob, PrefixParkReader, park_bundle_path,
 };
 use caldera_kv::{
     BlockHash, KvPageHandle, MISTRAL5_SDSA_TOKENS_PER_PAGE, PagedKvAllocator, PrefixDag,
@@ -217,8 +217,10 @@ pub fn decode_v3_page_bytes(
     Some(data[V3_PAGE_HEADER_BYTES..payload_end].to_vec())
 }
 
-pub fn write_file_atomic_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
+fn write_atomic_synced_with<F>(path: &Path, write_fn: F) -> std::io::Result<()>
+where
+    F: FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+{
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory")
     })?;
@@ -228,7 +230,7 @@ pub fn write_file_atomic_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()
     let tmp = parent.join(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
     let write_res = (|| -> std::io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
+        write_fn(&mut f)?;
         f.sync_all()?;
         caldera_hal::advise_file_dontneed(&f);
         Ok(())
@@ -247,16 +249,289 @@ pub fn write_file_atomic_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()
     Ok(())
 }
 
-fn read_park_file_dontneed(path: &Path) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
-    let mut f = std::fs::File::open(path)?;
-    let mut buf = Vec::new();
-    if let Ok(meta) = f.metadata() {
-        buf.reserve(meta.len() as usize);
+pub fn write_file_atomic_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    write_atomic_synced_with(path, |f| f.write_all(bytes))
+}
+
+fn write_v3_page_atomic_synced(
+    path: &Path,
+    schema_hash: &[u8; 32],
+    page_hash: &BlockHash,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let payload_len = u32::try_from(payload.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "v3 page payload exceeds u32 length",
+        )
+    })?;
+    let mut hdr = [0u8; V3_PAGE_HEADER_BYTES];
+    hdr[0..8].copy_from_slice(V3_PAGE_MAGIC);
+    hdr[8..40].copy_from_slice(schema_hash);
+    hdr[40..72].copy_from_slice(&page_hash.0);
+    hdr[72..76].copy_from_slice(&payload_len.to_le_bytes());
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&hdr);
+    hasher.update(payload);
+    let checksum = hasher.finalize();
+    write_atomic_synced_with(path, |f| {
+        f.write_all(&hdr)?;
+        f.write_all(payload)?;
+        f.write_all(checksum.as_bytes())
+    })
+}
+
+fn write_v3_ckpt_atomic_synced(
+    path: &Path,
+    schema_hash: &[u8; 32],
+    model_id_hash: &[u8; 32],
+    page_tokens: u32,
+    token_count: u32,
+    page_hashes: &[BlockHash],
+    running_state_payload: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let num_pages = u32::try_from(page_hashes.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "v3 ckpt page count exceeds u32",
+        )
+    })?;
+    let rs_len = u32::try_from(running_state_payload.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "v3 ckpt running state exceeds u32",
+        )
+    })?;
+    let mut hdr = Vec::with_capacity(V3_CKPT_HEADER_BYTES + page_hashes.len() * 32);
+    hdr.extend_from_slice(V3_CKPT_MAGIC);
+    hdr.extend_from_slice(schema_hash);
+    hdr.extend_from_slice(model_id_hash);
+    hdr.extend_from_slice(&page_tokens.to_le_bytes());
+    hdr.extend_from_slice(&token_count.to_le_bytes());
+    hdr.extend_from_slice(&num_pages.to_le_bytes());
+    hdr.extend_from_slice(&rs_len.to_le_bytes());
+    for h in page_hashes {
+        hdr.extend_from_slice(&h.0);
     }
-    f.read_to_end(&mut buf)?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&hdr);
+    hasher.update(running_state_payload);
+    let checksum = hasher.finalize();
+    write_atomic_synced_with(path, |f| {
+        f.write_all(&hdr)?;
+        f.write_all(running_state_payload)?;
+        f.write_all(checksum.as_bytes())
+    })
+}
+
+fn stream_hash_exact(
+    f: &mut std::fs::File,
+    mut remaining: usize,
+    hasher: &mut blake3::Hasher,
+) -> std::io::Result<()> {
+    use std::io::Read;
+    let mut scratch = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = remaining.min(scratch.len());
+        f.read_exact(&mut scratch[..want])?;
+        hasher.update(&scratch[..want]);
+        remaining -= want;
+    }
+    Ok(())
+}
+
+fn read_v3_page_file(
+    path: &Path,
+    expected_schema_hash: &[u8; 32],
+    expected_page_hash: &BlockHash,
+    load_payload: bool,
+) -> Option<Option<MmapBlob>> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let file_len = usize::try_from(f.metadata().ok()?.len()).ok()?;
+    if file_len < V3_PAGE_HEADER_BYTES + V3_CHECKSUM_BYTES {
+        caldera_hal::advise_file_dontneed(&f);
+        return None;
+    }
+    let mut hdr = [0u8; V3_PAGE_HEADER_BYTES];
+    if f.read_exact(&mut hdr).is_err() {
+        caldera_hal::advise_file_dontneed(&f);
+        return None;
+    }
+    if &hdr[0..8] != V3_PAGE_MAGIC
+        || &hdr[8..40] != expected_schema_hash
+        || &hdr[40..72] != expected_page_hash.0.as_slice()
+    {
+        caldera_hal::advise_file_dontneed(&f);
+        return None;
+    }
+    let payload_len = u32::from_le_bytes(hdr[72..76].try_into().ok()?) as usize;
+    let expected_total = V3_PAGE_HEADER_BYTES
+        .checked_add(payload_len)?
+        .checked_add(V3_CHECKSUM_BYTES)?;
+    if file_len != expected_total {
+        caldera_hal::advise_file_dontneed(&f);
+        return None;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&hdr);
+    let blob = if load_payload {
+        let mut b = MmapBlob::alloc_zeroed(payload_len).ok()?;
+        if f.read_exact(b.as_mut_slice()).is_err() {
+            caldera_hal::advise_file_dontneed(&f);
+            return None;
+        }
+        hasher.update(b.as_slice());
+        Some(b)
+    } else {
+        if stream_hash_exact(&mut f, payload_len, &mut hasher).is_err() {
+            caldera_hal::advise_file_dontneed(&f);
+            return None;
+        }
+        None
+    };
+    let mut trailing = [0u8; V3_CHECKSUM_BYTES];
+    if f.read_exact(&mut trailing).is_err() {
+        caldera_hal::advise_file_dontneed(&f);
+        return None;
+    }
+    let mut extra = [0u8; 1];
+    let at_eof = matches!(f.read(&mut extra), Ok(0));
     caldera_hal::advise_file_dontneed(&f);
-    Ok(buf)
+    if !at_eof || hasher.finalize().as_bytes() != &trailing {
+        return None;
+    }
+    Some(blob)
+}
+
+fn verify_v3_page_file(
+    path: &Path,
+    expected_schema_hash: &[u8; 32],
+    expected_page_hash: &BlockHash,
+) -> bool {
+    read_v3_page_file(path, expected_schema_hash, expected_page_hash, false).is_some()
+}
+
+fn read_v3_page_file_to_blob(
+    path: &Path,
+    expected_schema_hash: &[u8; 32],
+    expected_page_hash: &BlockHash,
+) -> Option<MmapBlob> {
+    read_v3_page_file(path, expected_schema_hash, expected_page_hash, true).flatten()
+}
+
+fn read_v3_ckpt_file(
+    path: &Path,
+    expected_schema_hash: Option<&[u8; 32]>,
+    expected_model_id_hash: Option<&[u8; 32]>,
+    expected_page_tokens: Option<usize>,
+    load_payload: bool,
+) -> Option<(V3CheckpointHeader, Option<MmapBlob>)> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let file_len = usize::try_from(f.metadata().ok()?.len()).ok()?;
+    if file_len < V3_CKPT_HEADER_BYTES + V3_CHECKSUM_BYTES {
+        caldera_hal::advise_file_dontneed(&f);
+        return None;
+    }
+    let mut hdr = [0u8; V3_CKPT_HEADER_BYTES];
+    if f.read_exact(&mut hdr).is_err() {
+        caldera_hal::advise_file_dontneed(&f);
+        return None;
+    }
+    if &hdr[0..8] != V3_CKPT_MAGIC {
+        caldera_hal::advise_file_dontneed(&f);
+        return None;
+    }
+    let schema_hash: [u8; 32] = hdr[8..40].try_into().ok()?;
+    let model_id_hash: [u8; 32] = hdr[40..72].try_into().ok()?;
+    if let Some(exp_s) = expected_schema_hash
+        && &schema_hash != exp_s
+    {
+        caldera_hal::advise_file_dontneed(&f);
+        return None;
+    }
+    if let Some(exp_m) = expected_model_id_hash
+        && &model_id_hash != exp_m
+    {
+        caldera_hal::advise_file_dontneed(&f);
+        return None;
+    }
+    let page_tokens = u32::from_le_bytes(hdr[72..76].try_into().ok()?) as usize;
+    let token_count = u32::from_le_bytes(hdr[76..80].try_into().ok()?) as usize;
+    let num_pages = u32::from_le_bytes(hdr[80..84].try_into().ok()?) as usize;
+    let running_state_bytes = u32::from_le_bytes(hdr[84..88].try_into().ok()?) as usize;
+    if page_tokens == 0 || num_pages == 0 || token_count != num_pages.checked_mul(page_tokens)? {
+        caldera_hal::advise_file_dontneed(&f);
+        return None;
+    }
+    if let Some(exp_pt) = expected_page_tokens
+        && page_tokens != exp_pt
+    {
+        caldera_hal::advise_file_dontneed(&f);
+        return None;
+    }
+    let hashes_bytes = num_pages.checked_mul(32)?;
+    let expected_total = V3_CKPT_HEADER_BYTES
+        .checked_add(hashes_bytes)?
+        .checked_add(running_state_bytes)?
+        .checked_add(V3_CHECKSUM_BYTES)?;
+    if file_len != expected_total {
+        caldera_hal::advise_file_dontneed(&f);
+        return None;
+    }
+    let mut hashes_raw = vec![0u8; hashes_bytes];
+    if f.read_exact(&mut hashes_raw).is_err() {
+        caldera_hal::advise_file_dontneed(&f);
+        return None;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&hdr);
+    hasher.update(&hashes_raw);
+    let blob = if load_payload {
+        let mut b = MmapBlob::alloc_zeroed(running_state_bytes).ok()?;
+        if f.read_exact(b.as_mut_slice()).is_err() {
+            caldera_hal::advise_file_dontneed(&f);
+            return None;
+        }
+        hasher.update(b.as_slice());
+        Some(b)
+    } else {
+        if stream_hash_exact(&mut f, running_state_bytes, &mut hasher).is_err() {
+            caldera_hal::advise_file_dontneed(&f);
+            return None;
+        }
+        None
+    };
+    let mut trailing = [0u8; V3_CHECKSUM_BYTES];
+    if f.read_exact(&mut trailing).is_err() {
+        caldera_hal::advise_file_dontneed(&f);
+        return None;
+    }
+    let mut extra = [0u8; 1];
+    let at_eof = matches!(f.read(&mut extra), Ok(0));
+    caldera_hal::advise_file_dontneed(&f);
+    if !at_eof || hasher.finalize().as_bytes() != &trailing {
+        return None;
+    }
+    let mut page_hashes = Vec::with_capacity(num_pages);
+    for &arr in hashes_raw.as_chunks::<32>().0 {
+        page_hashes.push(BlockHash(arr));
+    }
+    Some((
+        V3CheckpointHeader {
+            schema_hash,
+            model_id_hash,
+            page_tokens,
+            token_count,
+            page_hashes,
+            running_state_bytes,
+        },
+        blob,
+    ))
 }
 
 pub enum V3ParkWriteOp {
@@ -264,7 +539,7 @@ pub enum V3ParkWriteOp {
         path: PathBuf,
         schema_hash: [u8; 32],
         hash: BlockHash,
-        bytes: Arc<Vec<u8>>,
+        bytes: Arc<MmapBlob>,
     },
     WriteCkpt {
         path: PathBuf,
@@ -273,7 +548,7 @@ pub enum V3ParkWriteOp {
         page_tokens: u32,
         token_count: u32,
         page_hashes: Vec<BlockHash>,
-        running_state: Arc<Vec<u8>>,
+        running_state: Arc<MmapBlob>,
     },
     RemoveFile(PathBuf),
     Flush(mpsc::SyncSender<()>),
@@ -298,15 +573,15 @@ impl V3ParkWriter {
                             hash,
                             bytes,
                         } => {
-                            if path.is_file()
-                                && let Ok(existing) = read_park_file_dontneed(&path)
-                                && decode_v3_page_bytes(&existing, &schema_hash, &hash).is_some()
-                            {
+                            if path.is_file() && verify_v3_page_file(&path, &schema_hash, &hash) {
                                 continue;
                             }
-                            let encoded =
-                                encode_v3_page_bytes(&schema_hash, &hash, bytes.as_slice());
-                            if let Err(e) = write_file_atomic_synced(&path, &encoded) {
+                            if let Err(e) = write_v3_page_atomic_synced(
+                                &path,
+                                &schema_hash,
+                                &hash,
+                                bytes.as_slice(),
+                            ) {
                                 log_warn(
                                     "park",
                                     &format!("v3 page write failed {}: {e}", path.display()),
@@ -322,15 +597,15 @@ impl V3ParkWriter {
                             page_hashes,
                             running_state,
                         } => {
-                            let encoded = encode_v3_ckpt_bytes(
+                            if let Err(e) = write_v3_ckpt_atomic_synced(
+                                &path,
                                 &schema_hash,
                                 &model_id_hash,
                                 page_tokens,
                                 token_count,
                                 &page_hashes,
                                 running_state.as_slice(),
-                            );
-                            if let Err(e) = write_file_atomic_synced(&path, &encoded) {
+                            ) {
                                 log_warn(
                                     "park",
                                     &format!("v3 ckpt write failed {}: {e}", path.display()),
@@ -386,14 +661,14 @@ impl Drop for V3ParkWriter {
 }
 
 struct V3RamPage {
-    bytes: Arc<Vec<u8>>,
+    bytes: Arc<MmapBlob>,
     last_used: u64,
 }
 
 struct V3RamCkpt {
     token_count: usize,
     page_hashes: Vec<BlockHash>,
-    running_state: Arc<Vec<u8>>,
+    running_state: Arc<MmapBlob>,
     last_used: u64,
 }
 
@@ -509,7 +784,7 @@ impl V3StoreInner {
     fn insert_ram_page_protected(
         &mut self,
         hash: BlockHash,
-        bytes: Arc<Vec<u8>>,
+        bytes: Arc<MmapBlob>,
         clock: u64,
         protected: Option<&HashSet<BlockHash>>,
     ) {
@@ -557,7 +832,7 @@ impl V3StoreInner {
         tip_hash: BlockHash,
         token_count: usize,
         page_hashes: Vec<BlockHash>,
-        running_state: Arc<Vec<u8>>,
+        running_state: Arc<MmapBlob>,
         clock: u64,
     ) {
         if let Some(existing) = self.ram_ckpts.get_mut(&tip_hash) {
@@ -818,14 +1093,13 @@ impl V3PagedPrefixStore {
                     let _ = std::fs::remove_file(&path);
                     continue;
                 }
-                let Some((hdr, _)) = read_park_file_dontneed(&path).ok().and_then(|raw| {
-                    decode_v3_ckpt_bytes(
-                        &raw,
-                        Some(schema_hash),
-                        Some(model_id_hash),
-                        Some(page_tokens),
-                    )
-                }) else {
+                let Some((hdr, _)) = read_v3_ckpt_file(
+                    &path,
+                    Some(schema_hash),
+                    Some(model_id_hash),
+                    Some(page_tokens),
+                    false,
+                ) else {
                     let _ = std::fs::remove_file(&path);
                     continue;
                 };
@@ -847,10 +1121,7 @@ impl V3PagedPrefixStore {
                         break;
                     }
                     let ppath = v3_page_path(park_dir, model_id, schema_hash, &ph);
-                    let page_ok = read_park_file_dontneed(&ppath)
-                        .ok()
-                        .and_then(|raw| decode_v3_page_bytes(&raw, schema_hash, &ph))
-                        .is_some();
+                    let page_ok = verify_v3_page_file(&ppath, schema_hash, &ph);
                     if page_ok {
                         verified_pages.insert(ph);
                     } else {
@@ -1161,7 +1432,7 @@ impl V3PagedPrefixStore {
                     continue;
                 };
                 let slice_hashes = page_hashes[..p].to_vec();
-                let mut missing_pages: Vec<(BlockHash, Arc<Vec<u8>>)> = Vec::new();
+                let mut missing_pages: Vec<(BlockHash, Arc<MmapBlob>)> = Vec::new();
                 let mut all_ready = true;
                 for &ph in &slice_hashes {
                     if !guard.disk_page_refs.contains_key(&ph) {
@@ -1399,12 +1670,14 @@ pub fn park_prefix_v3(
         hashes: page_hashes.clone(),
     };
 
-    let mut captured_pages: Vec<(usize, Arc<Vec<u8>>)> = Vec::with_capacity(missing_indices.len());
+    let mut captured_pages: Vec<(usize, Arc<MmapBlob>)> = Vec::with_capacity(missing_indices.len());
     for idx in missing_indices {
         let bytes = parkable.export_kv_page(seq_slot, idx)?;
-        captured_pages.push((idx, Arc::new(bytes)));
+        let blob = MmapBlob::from_slice(&bytes)?;
+        captured_pages.push((idx, Arc::new(blob)));
     }
-    let rs_arc = Arc::new(running.running_state_bytes);
+    let rs_arc = Arc::new(MmapBlob::from_slice(&running.running_state_bytes)?);
+    drop(running);
 
     let mut write_ops: Vec<V3ParkWriteOp> = Vec::new();
     {
@@ -1417,7 +1690,7 @@ pub fn park_prefix_v3(
                 p.last_used = clock;
             }
         }
-        let mut newly_captured: HashMap<BlockHash, Arc<Vec<u8>>> =
+        let mut newly_captured: HashMap<BlockHash, Arc<MmapBlob>> =
             HashMap::with_capacity(captured_pages.len());
         for (idx, arc) in captured_pages {
             let ph = page_hashes[idx];
@@ -1442,7 +1715,7 @@ pub fn park_prefix_v3(
             && let Some(ref park_dir) = store.park_dir
             && store.writer.is_some()
         {
-            let mut pages_to_write: Vec<(BlockHash, Arc<Vec<u8>>)> = Vec::new();
+            let mut pages_to_write: Vec<(BlockHash, Arc<MmapBlob>)> = Vec::new();
             let mut all_pages_ready = true;
             for &ph in &page_hashes {
                 if !guard.disk_page_refs.contains_key(&ph) {
@@ -1532,6 +1805,7 @@ pub fn park_extra_ckpt_v3(
         &tracker.abl4_hash,
     );
     let tip_hash = *page_hashes.last()?;
+    let rs_arc = Arc::new(MmapBlob::from_slice(running_state.as_slice()).ok()?);
     let mut write_ops: Vec<V3ParkWriteOp> = Vec::new();
     {
         let mut guard = store.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1548,7 +1822,7 @@ pub fn park_extra_ckpt_v3(
                 tip_hash,
                 aligned_len,
                 page_hashes.clone(),
-                Arc::clone(&running_state),
+                Arc::clone(&rs_arc),
                 clock,
             );
         }
@@ -1557,7 +1831,7 @@ pub fn park_extra_ckpt_v3(
             && let Some(ref park_dir) = store.park_dir
             && store.writer.is_some()
         {
-            let mut pages_to_write: Vec<(BlockHash, Arc<Vec<u8>>)> = Vec::new();
+            let mut pages_to_write: Vec<(BlockHash, Arc<MmapBlob>)> = Vec::new();
             let mut all_ready = true;
             for &ph in &page_hashes {
                 if !guard.disk_page_refs.contains_key(&ph) {
@@ -1590,7 +1864,7 @@ pub fn park_extra_ckpt_v3(
                     page_tokens: page_tokens as u32,
                     token_count: aligned_len as u32,
                     page_hashes: page_hashes.clone(),
-                    running_state,
+                    running_state: rs_arc,
                 });
                 guard.disk_ckpts.insert(
                     tip_hash,
@@ -1727,14 +2001,13 @@ pub fn restore_prefix_v3(
     } else if let Some(path) = disk_ckpt_path {
         store.flush();
         disk_flushed = true;
-        let Some((hdr, rs_bytes)) = read_park_file_dontneed(&path).ok().and_then(|raw| {
-            decode_v3_ckpt_bytes(
-                &raw,
-                Some(&store.schema_hash),
-                Some(&store.model_id_hash),
-                Some(page_tokens),
-            )
-        }) else {
+        let Some((hdr, Some(rs_blob))) = read_v3_ckpt_file(
+            &path,
+            Some(&store.schema_hash),
+            Some(&store.model_id_hash),
+            Some(page_tokens),
+            true,
+        ) else {
             store.remove_corrupt_ckpt(&hit.tip_hash);
             return None;
         };
@@ -1742,15 +2015,15 @@ pub fn restore_prefix_v3(
             store.remove_corrupt_ckpt(&hit.tip_hash);
             return None;
         }
-        Arc::new(rs_bytes)
+        Arc::new(rs_blob)
     } else {
         store.remove_corrupt_ckpt(&hit.tip_hash);
         return None;
     };
 
-    let mut loaded_pages: Vec<Arc<Vec<u8>>> =
+    let mut loaded_pages: Vec<Arc<MmapBlob>> =
         Vec::with_capacity(hit.page_hashes.len() - keep_pages);
-    let mut newly_read_disk_pages: Vec<(BlockHash, Arc<Vec<u8>>)> = Vec::new();
+    let mut newly_read_disk_pages: Vec<(BlockHash, Arc<MmapBlob>)> = Vec::new();
 
     for &ph in &hit.page_hashes[keep_pages..] {
         if let Some(arc) = cached_ram_pages.get(&ph) {
@@ -1766,10 +2039,7 @@ pub fn restore_prefix_v3(
             disk_flushed = true;
         }
         let ppath = v3_page_path(dir, &store.model_id, &store.schema_hash, &ph);
-        let Some(decoded) = read_park_file_dontneed(&ppath)
-            .ok()
-            .and_then(|raw| decode_v3_page_bytes(&raw, &store.schema_hash, &ph))
-        else {
+        let Some(decoded) = read_v3_page_file_to_blob(&ppath, &store.schema_hash, &ph) else {
             store.remove_corrupt_ckpt(&hit.tip_hash);
             return None;
         };
@@ -1781,7 +2051,7 @@ pub fn restore_prefix_v3(
     let slice_refs: Vec<&[u8]> = loaded_pages.iter().map(|b| b.as_slice()).collect();
     let state_blob = ParkedRunningStateBlob {
         token_count: hit.token_count,
-        running_state_bytes: (*rs_arc).clone(),
+        running_state_bytes: rs_arc.as_slice().to_vec(),
     };
     let Ok(restored) =
         parkable.restore_kv_pages_and_state(seq_slot, keep_pages, &slice_refs, &state_blob)
@@ -2723,5 +2993,140 @@ mod tests {
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v3_streaming_disk_format_matches_encoded_bytes_and_verifies() {
+        let dir = std::env::temp_dir().join(format!(
+            "caldera-v3-stream-fmt-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let schema = [0x33u8; 32];
+        let model_id_hash = BlockHash::hash_bytes(b"stream-test");
+        let page_hash = BlockHash([0x77u8; 32]);
+        let page_payload: Vec<u8> = (0..131_072usize)
+            .map(|i| ((i.wrapping_mul(17) ^ (i >> 3)) & 0xff) as u8)
+            .collect();
+        let ckpt_payload: Vec<u8> = (0..262_144usize)
+            .map(|i| ((i.wrapping_mul(29) + 11) & 0xff) as u8)
+            .collect();
+
+        let page_path = dir.join("p.kvp");
+        write_v3_page_atomic_synced(&page_path, &schema, &page_hash, &page_payload).unwrap();
+        let disk_page = std::fs::read(&page_path).unwrap();
+        assert_eq!(
+            disk_page,
+            encode_v3_page_bytes(&schema, &page_hash, &page_payload)
+        );
+        assert!(verify_v3_page_file(&page_path, &schema, &page_hash));
+        let blob_page = read_v3_page_file_to_blob(&page_path, &schema, &page_hash).unwrap();
+        assert_eq!(blob_page.as_slice(), page_payload.as_slice());
+
+        let ckpt_path = dir.join("c.ckpt");
+        let page_hashes = vec![page_hash, BlockHash([0x88u8; 32])];
+        write_v3_ckpt_atomic_synced(
+            &ckpt_path,
+            &schema,
+            &model_id_hash,
+            384,
+            768,
+            &page_hashes,
+            &ckpt_payload,
+        )
+        .unwrap();
+        let disk_ckpt = std::fs::read(&ckpt_path).unwrap();
+        assert_eq!(
+            disk_ckpt,
+            encode_v3_ckpt_bytes(
+                &schema,
+                &model_id_hash,
+                384,
+                768,
+                &page_hashes,
+                &ckpt_payload,
+            )
+        );
+        let (hdr_only, none_blob) = read_v3_ckpt_file(
+            &ckpt_path,
+            Some(&schema),
+            Some(&model_id_hash),
+            Some(384),
+            false,
+        )
+        .unwrap();
+        assert!(none_blob.is_none());
+        assert_eq!(hdr_only.token_count, 768);
+        assert_eq!(hdr_only.page_hashes, page_hashes);
+
+        let (hdr_full, some_blob) = read_v3_ckpt_file(
+            &ckpt_path,
+            Some(&schema),
+            Some(&model_id_hash),
+            Some(384),
+            true,
+        )
+        .unwrap();
+        assert_eq!(hdr_full, hdr_only);
+        assert_eq!(some_blob.unwrap().as_slice(), ckpt_payload.as_slice());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v3_prefix_ram_eviction_releases_process_rss_immediately() {
+        let broker = HostMemoryBroker::new(HostMemoryBrokerConfig::manual());
+        let schema = [0x91u8; 32];
+        let page_tokens = 16usize;
+        let page_bytes = 2 << 20;
+        let state_bytes = 4 << 20;
+        let store = V3PagedPrefixStore::with_limits(
+            "rss-evict-test",
+            schema,
+            page_tokens,
+            None,
+            Some(Arc::clone(&broker)),
+            128 << 20,
+            8,
+            8,
+        );
+
+        let rss_base = caldera_hal::read_process_rss_bytes();
+        let n_pages = 32usize;
+        let tokens: Vec<u32> = (0..(n_pages * page_tokens) as u32).collect();
+        let mut mock = MockParkableModel::new(schema, page_tokens, page_bytes, state_bytes);
+        mock.load_synthetic_sequence(&tokens);
+        let tracker = SeqSlotTracker {
+            tokens,
+            ..Default::default()
+        };
+        let parked = park_prefix_v3(&mut mock, &store, 0, &tracker, false).unwrap();
+        assert!(parked.is_some());
+        drop(mock);
+
+        assert_eq!(
+            store.current_ram_bytes(),
+            n_pages * page_bytes + state_bytes
+        );
+        let rss_peak = caldera_hal::read_process_rss_bytes();
+        assert!(
+            rss_peak >= rss_base + (48 << 20),
+            "expected PrefixRam rss growth >= 48 MiB, base={rss_base} peak={rss_peak}"
+        );
+
+        let freed = broker.evict_for_pressure(n_pages * page_bytes + state_bytes);
+        assert_eq!(freed, n_pages * page_bytes + state_bytes);
+        assert_eq!(store.current_ram_bytes(), 0);
+        let rss_after = caldera_hal::read_process_rss_bytes();
+        assert!(
+            rss_peak.saturating_sub(rss_after) >= (48 << 20),
+            "expected PrefixRam eviction to drop process RSS >= 48 MiB, peak={rss_peak} after={rss_after}"
+        );
     }
 }

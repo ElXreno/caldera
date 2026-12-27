@@ -1,8 +1,13 @@
+pub mod allocator;
 pub mod broker;
 pub mod logging;
 pub mod sleep;
 pub mod vram_watch;
 
+pub use allocator::{
+    HOST_ALLOCATOR_CONF, HostAllocator, HostAllocatorOptions, HostAllocatorStats,
+    host_allocator_options, host_allocator_stats, purge_host_allocator, read_process_rss_bytes,
+};
 pub use broker::{
     BrokerClientId, EvictionTier, HostEvictionCallback, HostMemoryBroker, HostMemoryBrokerConfig,
     HostMemoryBrokerSnapshot, HostMemoryEvent,

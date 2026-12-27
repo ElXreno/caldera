@@ -9,7 +9,8 @@ use caldera_core::{
 use caldera_cuda::{VRAM_BROKER_SLAB_BYTES, VramBrokerConfig};
 use caldera_formats::{BasaltFile, GgufFile};
 use caldera_hal::{
-    DType, EvictionTier, HostMemoryBrokerConfig, MemSnapshot, log_info, log_warn, read_mem_snapshot,
+    DType, EvictionTier, HostMemoryBrokerConfig, MemSnapshot, log_info, log_warn,
+    purge_host_allocator, read_mem_snapshot,
 };
 use caldera_models::HybridMoeGgufModel;
 use caldera_server::{
@@ -720,6 +721,7 @@ fn demote_slot_inner(
                     host_ram_mib
                 ),
             );
+            let _ = purge_host_allocator();
             Ok(true)
         }
         Err(err) => {
@@ -736,6 +738,7 @@ fn demote_slot_inner(
                     old_svc.mark_retired();
                     let _ = old_svc.engine().idle_release();
                     drop(old_svc);
+                    let _ = purge_host_allocator();
                 }
                 log_info(
                     "registry",
@@ -786,6 +789,7 @@ fn unload_slot_inner(slot: &Arc<ModelSlot>, wait_for_in_flight: bool) -> (bool, 
         }
         let _ = svc.engine().idle_release();
         drop(svc);
+        let _ = purge_host_allocator();
         return (true, 0);
     }
     (false, 0)

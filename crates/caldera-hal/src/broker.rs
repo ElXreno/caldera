@@ -233,9 +233,24 @@ impl BrokerInner {
         let mut tier_byte_deltas = [0u64; 4];
         let mut last_tier = 0u8;
 
+        let mut purged_before_vmm = false;
         for tier in EvictionTier::EVICTABLE_ORDER {
             if evicted_total >= target_bytes {
                 break;
+            }
+            if tier == EvictionTier::HostExpertVmm && !purged_before_vmm {
+                purged_before_vmm = true;
+                let purged = crate::purge_host_allocator();
+                if purged >= (4 << 20) && target_bytes >= (4 << 20) {
+                    log_info(
+                        "ram",
+                        &format!("allocator_purge freed_mib={}", purged / (1 << 20)),
+                    );
+                    evicted_total = evicted_total.saturating_add(purged);
+                    if evicted_total >= target_bytes {
+                        break;
+                    }
+                }
             }
             let tier_idx = tier.as_index();
             for client in clients.iter().filter(|c| c.tier == tier) {
@@ -251,6 +266,9 @@ impl BrokerInner {
                         tier_byte_deltas[tier_idx].saturating_add(freed as u64);
                     last_tier = tier_idx as u8;
                 }
+            }
+            if tier != EvictionTier::HostExpertVmm && tier_byte_deltas[tier_idx] > 0 {
+                let _ = crate::purge_host_allocator();
             }
         }
 
@@ -303,6 +321,9 @@ impl BrokerInner {
             }
         }
         if evicted_total > 0 {
+            if tier != EvictionTier::HostExpertVmm {
+                let _ = crate::purge_host_allocator();
+            }
             let idx = tier.as_index();
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.evictions_by_tier[idx] = guard.evictions_by_tier[idx].saturating_add(events);

@@ -7,6 +7,9 @@ use caldera_cli::{
 use std::env;
 use std::process::ExitCode;
 
+#[global_allocator]
+static GLOBAL_ALLOCATOR: caldera_hal::HostAllocator = caldera_hal::HostAllocator;
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
