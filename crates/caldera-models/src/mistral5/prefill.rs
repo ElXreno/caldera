@@ -1883,7 +1883,7 @@ impl Mistral5Model {
     ) -> Result<Vec<Mistral5ForwardOutput>, ModelError> {
         if !tap.is_enabled()
             && !self.profile_gpu_phases
-            && tokens.len() <= 4
+            && tokens.len() <= MAX_GRAPH_TOKENS
             && self.can_verify_greedy_in_place(seq_slot, tokens.len())
         {
             let (outs, _) = self.decode_verify_batch_inner(
@@ -1907,7 +1907,7 @@ impl Mistral5Model {
     ) -> Result<(), ModelError> {
         let mut no_tap = EagerDebugTap::disabled();
         if !self.profile_gpu_phases
-            && tokens.len() <= 4
+            && tokens.len() <= MAX_GRAPH_TOKENS
             && self.can_verify_greedy_in_place(seq_slot, tokens.len())
         {
             let _ = self.decode_verify_batch_inner(
@@ -1941,7 +1941,9 @@ impl Mistral5Model {
         tokens: &[u32],
     ) -> Result<Vec<(u32, f32)>, ModelError> {
         let mut no_tap = EagerDebugTap::disabled();
-        if tokens.len() <= 4 && self.can_verify_greedy_in_place(seq_slot, tokens.len()) {
+        if tokens.len() <= MAX_GRAPH_TOKENS
+            && self.can_verify_greedy_in_place(seq_slot, tokens.len())
+        {
             let (_, greedy) = self.decode_verify_batch_inner(
                 &[(seq_slot, tokens)],
                 &mut no_tap,
@@ -2133,6 +2135,37 @@ impl Mistral5Model {
         (s, total_bytes)
     }
 
+    pub fn set_defer_wide_prefill_refill(&mut self, defer: bool) {
+        self.defer_wide_prefill_refill = defer;
+    }
+
+    pub fn finish_deferred_prefill_refill(&mut self) -> Result<(), ModelError> {
+        self.defer_wide_prefill_refill = false;
+        if !self.prefill_loan_needs_refill {
+            return Ok(());
+        }
+        self.prefill_loan_needs_refill = false;
+        if self.all_on_card
+            || !self.allow_dynamic_lending
+            || self.is_demoted.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        self.rt.bind_current_thread()?;
+        let added = self.maybe_lend_free_sbs_to_experts()?;
+        let refilled = self.refill_empty_expert_slots(usize::MAX)?;
+        if added > 0 || refilled > 0 {
+            if refilled == 0 {
+                self.refresh_all_on_card();
+                self.refresh_expert_slot_profile();
+                self.upload_vram_table_async(self.rt.compute_stream)?;
+                self.mtp_tab_dirty = true;
+            }
+            self.rt.blocking_sync_compute()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn acquire_wide_prefill_loan(
         &mut self,
         seq_slot: usize,
@@ -2292,9 +2325,13 @@ impl Mistral5Model {
         } else {
             false
         };
+        if shrunk_experts {
+            self.prefill_loan_needs_refill = true;
+        }
         let mapped_free_after = mapped_hi.saturating_sub(self.arena.expert_hi);
         if mapped_free_after < loan_sbs {
             if shrunk_experts {
+                self.prefill_loan_needs_refill = false;
                 let _ = self.maybe_lend_free_sbs_to_experts()?;
                 let _ = self.refill_empty_expert_slots(usize::MAX)?;
                 self.rt.blocking_sync_compute()?;
@@ -2369,7 +2406,10 @@ impl Mistral5Model {
             self.staging_slots = loan.saved_staging_slots;
         }
         self.arena.expert_hi = loan.loan_start_hi;
-        if loan.shrunk_experts {
+        if (loan.shrunk_experts || self.prefill_loan_needs_refill)
+            && !self.defer_wide_prefill_refill
+        {
+            self.prefill_loan_needs_refill = false;
             let _ = self.maybe_lend_free_sbs_to_experts()?;
             let refilled = self.refill_empty_expert_slots(usize::MAX)?;
             if refilled == 0 {
@@ -2966,7 +3006,7 @@ impl Mistral5Model {
             && vision_splice.is_none()
             && !(populate_mtp && self.mtp_weights.is_some() && self.seq_states[seq_slot].pos > 0)
         {
-            return self.decode_verify_batch_inner(
+            let out = self.decode_verify_batch_inner(
                 &[(seq_slot, &tokens[..1])],
                 tap,
                 if greedy_only {
@@ -2975,7 +3015,11 @@ impl Mistral5Model {
                     super::decode::FullLogitsMode::Owned
                 },
                 false,
-            );
+            )?;
+            if !self.defer_wide_prefill_refill && self.prefill_loan_needs_refill {
+                self.finish_deferred_prefill_refill()?;
+            }
+            return Ok(out);
         }
         if tap.is_enabled() {
             tap.clear();
@@ -4647,6 +4691,11 @@ impl Mistral5Model {
             if body_res.is_ok() {
                 rel_res?;
             }
+        } else if body_res.is_ok()
+            && !self.defer_wide_prefill_refill
+            && self.prefill_loan_needs_refill
+        {
+            self.finish_deferred_prefill_refill()?;
         }
         if used_host_bell && body_res.is_err() {
             let _ = self.wait_host_pinned_idle();
@@ -4671,7 +4720,9 @@ impl Mistral5Model {
         if self.n_moe > 0 {
             if let Some(out_eids) = defer_promo_out.as_mut() {
                 **out_eids = std::mem::take(&mut chunk_layer_experts);
-            } else if has_wide_loan || deferred_promo_in.is_some() {
+            } else if !self.defer_wide_prefill_refill
+                && (has_wide_loan || deferred_promo_in.is_some())
+            {
                 let t_promo = Instant::now();
                 if let Some((def_toks, def_layers)) = deferred_promo_in {
                     for (dst, src) in chunk_layer_experts.iter_mut().zip(def_layers.iter()) {

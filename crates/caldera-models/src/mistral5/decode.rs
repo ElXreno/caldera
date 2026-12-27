@@ -202,15 +202,16 @@ impl Mistral5Model {
         }
         let batch = items.len();
         let tokens_per_seq = items[0].1.len();
+        let total_t = batch * tokens_per_seq;
         if tokens_per_seq == 0
-            || tokens_per_seq > 4
+            || tokens_per_seq > MAX_VERIFY_REPLAY
+            || total_t > MAX_GRAPH_TOKENS
             || items.iter().any(|(_, t)| t.len() != tokens_per_seq)
         {
             return Err(ModelError::InvalidConfig(format!(
-                "decode_verify_batch requires uniform 1..=4 tokens per seq, got {tokens_per_seq}"
+                "decode_verify_batch requires uniform tokens with total_t <= {MAX_GRAPH_TOKENS}, got batch={batch} tokens_per_seq={tokens_per_seq}"
             )));
         }
-        let total_t = batch * tokens_per_seq;
         self.rt.bind_current_thread()?;
         self.verify_gdp_replay_lens = [0; MAX_BATCH];
         self.phase_profile.decode_calls += 1;
@@ -1230,7 +1231,8 @@ impl Mistral5Model {
         let Some((bi, replay_len)) = self.verify_replay_bi(seq_slot) else {
             return Ok(false);
         };
-        if accepted_count == 0 || accepted_count > replay_len || accepted_count > 4 {
+        if accepted_count == 0 || accepted_count > replay_len || accepted_count > MAX_VERIFY_REPLAY
+        {
             return Ok(false);
         }
         self.rt.bind_current_thread()?;

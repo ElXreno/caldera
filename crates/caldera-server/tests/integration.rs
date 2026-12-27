@@ -2760,6 +2760,7 @@ impl MultiModelControlMock {
                     last_used_ms: 1000,
                     aliases: vec!["alpha".to_string()],
                     is_default: true,
+                    role: Some("llm".to_string()),
                 },
                 caldera_server::ModelRuntimeState {
                     id: "model-beta".to_string(),
@@ -2774,6 +2775,7 @@ impl MultiModelControlMock {
                     last_used_ms: 0,
                     aliases: vec!["beta".to_string()],
                     is_default: false,
+                    role: Some("llm".to_string()),
                 },
             ]),
             taps: Mutex::new(std::collections::HashMap::new()),
@@ -2859,6 +2861,7 @@ impl InferenceService for MultiModelControlMock {
             vram_broker: Some(caldera_server::VramBrokerTelemetry {
                 budget_mib: 22_528,
                 headroom_mib: 1_331,
+                slab_mib: 256,
                 total_physical_slabs: 32,
                 free_physical_slabs: 6,
                 transient_slabs: 2,

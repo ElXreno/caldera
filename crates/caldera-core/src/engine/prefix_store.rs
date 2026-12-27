@@ -1504,6 +1504,115 @@ pub fn park_prefix_v3(
     Ok(Some((tip_hash, aligned_len)))
 }
 
+pub fn park_extra_ckpt_v3(
+    store: &V3PagedPrefixStore,
+    tracker: &SeqSlotTracker,
+    aligned_len: usize,
+    running_state: Arc<Vec<u8>>,
+    force_disk: bool,
+) -> Option<(BlockHash, usize)> {
+    let page_tokens = store.page_tokens();
+    if page_tokens == 0
+        || aligned_len < page_tokens
+        || aligned_len > tracker.tokens.len()
+        || !aligned_len.is_multiple_of(page_tokens)
+        || tracker
+            .image_hashes
+            .iter()
+            .any(|&(s, e, _)| s < aligned_len && aligned_len < e)
+    {
+        return None;
+    }
+    let page_hashes = BlockHash::compute_page_chain(
+        &tracker.tokens[..aligned_len],
+        page_tokens,
+        &tracker.image_hashes,
+        store.model_id(),
+        &tracker.adapter_hash,
+        &tracker.abl4_hash,
+    );
+    let tip_hash = *page_hashes.last()?;
+    let mut write_ops: Vec<V3ParkWriteOp> = Vec::new();
+    {
+        let mut guard = store.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let all_avail = page_hashes
+            .iter()
+            .all(|ph| store.has_page_available_locked(&guard, ph));
+        if !all_avail {
+            return None;
+        }
+        guard.lru_clock += 1;
+        let clock = guard.lru_clock;
+        if !guard.ram_ckpts.contains_key(&tip_hash) {
+            guard.insert_ram_ckpt(
+                tip_hash,
+                aligned_len,
+                page_hashes.clone(),
+                Arc::clone(&running_state),
+                clock,
+            );
+        }
+        if force_disk
+            && !guard.disk_ckpts.contains_key(&tip_hash)
+            && let Some(ref park_dir) = store.park_dir
+            && store.writer.is_some()
+        {
+            let mut pages_to_write: Vec<(BlockHash, Arc<Vec<u8>>)> = Vec::new();
+            let mut all_ready = true;
+            for &ph in &page_hashes {
+                if !guard.disk_page_refs.contains_key(&ph) {
+                    if let Some(rp) = guard.ram_pages.get(&ph) {
+                        pages_to_write.push((ph, Arc::clone(&rp.bytes)));
+                    } else {
+                        all_ready = false;
+                        break;
+                    }
+                }
+            }
+            if all_ready {
+                for (ph, page_arc) in pages_to_write {
+                    write_ops.push(V3ParkWriteOp::WritePage {
+                        path: v3_page_path(park_dir, &store.model_id, &store.schema_hash, &ph),
+                        schema_hash: store.schema_hash,
+                        hash: ph,
+                        bytes: page_arc,
+                    });
+                }
+                for &ph in &page_hashes {
+                    *guard.disk_page_refs.entry(ph).or_insert(0) += 1;
+                }
+                let ckpt_path =
+                    v3_ckpt_path(park_dir, &store.model_id, &store.schema_hash, &tip_hash);
+                write_ops.push(V3ParkWriteOp::WriteCkpt {
+                    path: ckpt_path.clone(),
+                    schema_hash: store.schema_hash,
+                    model_id_hash: store.model_id_hash,
+                    page_tokens: page_tokens as u32,
+                    token_count: aligned_len as u32,
+                    page_hashes: page_hashes.clone(),
+                    running_state,
+                });
+                guard.disk_ckpts.insert(
+                    tip_hash,
+                    V3DiskCkpt {
+                        path: ckpt_path,
+                        token_count: aligned_len,
+                        page_hashes,
+                        last_used: clock,
+                    },
+                );
+                store.collect_disk_evictions_locked(&mut guard, tip_hash, park_dir, &mut write_ops);
+            }
+        }
+    }
+    if let Some(ref writer) = store.writer {
+        for op in write_ops {
+            writer.enqueue(op);
+        }
+    }
+    Some((tip_hash, aligned_len))
+}
+
 pub fn find_best_parked_v3(
     store: &V3PagedPrefixStore,
     tokens: &[u32],

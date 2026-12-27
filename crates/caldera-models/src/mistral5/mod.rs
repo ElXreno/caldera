@@ -62,7 +62,7 @@ pub(super) const BELL_PREFILL_BANK_TASKS: usize = 3072;
 pub(super) const MAX_BATCH: usize = 2;
 pub(super) const MAX_LOGITS_BATCH: usize = 8;
 pub(super) const MAX_GRAPH_TOKENS: usize = 8;
-pub(super) const MAX_VERIFY_REPLAY: usize = 5;
+pub(super) const MAX_VERIFY_REPLAY: usize = 8;
 pub(super) const MAX_DRAFT_CHAIN_DEPTH: usize = 8;
 
 pub(super) const MISTRAL5_CUSTOM_SLOT_WEIGHTS: [u32; 29] = [
@@ -1050,6 +1050,8 @@ pub struct Mistral5Model {
     pub(super) ckpt_bytes: usize,
     pub(super) all_on_card: bool,
     pub(super) mtp_all_on_card: bool,
+    pub(super) defer_wide_prefill_refill: bool,
+    pub(super) prefill_loan_needs_refill: bool,
     pub(super) cold_weights_bytes: u64,
     pub(super) warm_dense_bundle: Arc<WarmRamBundle>,
     pub(super) is_demoted: Arc<AtomicBool>,

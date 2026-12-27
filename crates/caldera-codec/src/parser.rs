@@ -82,6 +82,7 @@ pub enum RecoveryAction {
     AbortToolCall {
         had_prior_output: bool,
     },
+    TerminateLoop,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -181,6 +182,16 @@ impl StreamingToolParser {
         self.state = ParserState::Thinking { close_tag };
     }
 
+    pub fn force_exit_thinking(&mut self) {
+        if let Some(ref mut g) = self.glimmer {
+            g.start_in_content();
+        } else if matches!(self.state, ParserState::Thinking { .. }) {
+            self.state = ParserState::Normal;
+            self.pending.clear();
+        }
+        self.loop_breaker.reset();
+    }
+
     pub fn loop_breaker_mut(&mut self) -> &mut ConservativeLoopBreaker {
         &mut self.loop_breaker
     }
@@ -190,6 +201,20 @@ impl StreamingToolParser {
             return g.in_thinking();
         }
         matches!(self.state, ParserState::Thinking { .. })
+    }
+
+    pub fn active_think_close_tag(&self) -> Option<&'static str> {
+        if let Some(ref g) = self.glimmer {
+            return if g.in_thinking() {
+                Some("<|eom|><|start|>assistant to=user<|message|>")
+            } else {
+                None
+            };
+        }
+        match self.state {
+            ParserState::Thinking { close_tag } => Some(close_tag),
+            _ => None,
+        }
     }
 
     pub fn in_tool_call(&self) -> bool {
@@ -244,9 +269,10 @@ impl StreamingToolParser {
                     if g.in_thinking() {
                         RecoveryAction::ForceCloseThinkAndRollback { rollback_tokens }
                     } else {
-                        RecoveryAction::NudgeBanToken(token)
+                        RecoveryAction::TerminateLoop
                     }
                 }
+                LoopAction::Terminate => RecoveryAction::TerminateLoop,
             };
             return StepOutcome { events, recovery };
         }
@@ -296,7 +322,14 @@ impl StreamingToolParser {
                 } else if self.in_thinking() {
                     RecoveryAction::ForceCloseThinkAndRollback { rollback_tokens }
                 } else {
-                    RecoveryAction::NudgeBanToken(token)
+                    RecoveryAction::TerminateLoop
+                }
+            }
+            LoopAction::Terminate => {
+                if self.in_tool_call() {
+                    self.escalate_tool_failure(&mut events)
+                } else {
+                    RecoveryAction::TerminateLoop
                 }
             }
         };

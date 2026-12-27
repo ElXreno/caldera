@@ -179,6 +179,7 @@ pub(crate) fn daemon_snapshot_to_telemetry(
     let vb = VramBrokerTelemetry {
         budget_mib: (snap.vram_broker.budget_bytes as u64) / mib,
         headroom_mib: (snap.vram_broker.headroom_bytes as u64) / mib,
+        slab_mib: (snap.vram_broker.slab_bytes as u64) / mib,
         total_physical_slabs: snap.vram_broker.total_physical_slabs,
         free_physical_slabs: snap.vram_broker.free_physical_slabs,
         transient_slabs: snap.vram_broker.transient_slabs,
@@ -313,9 +314,63 @@ struct AuxLoadedState {
     tracked_host_bytes: usize,
 }
 
+struct AuxCachedMetrics {
+    embed_vram_bytes: AtomicUsize,
+    rerank_vram_bytes: AtomicUsize,
+    embed_host_bytes: AtomicUsize,
+    rerank_host_bytes: AtomicUsize,
+    embed_in_flight: AtomicUsize,
+    rerank_in_flight: AtomicUsize,
+    has_gpu_handles: AtomicBool,
+}
+
+impl AuxCachedMetrics {
+    fn new(embed_host: usize, rerank_host: usize, has_gpu: bool) -> Self {
+        Self {
+            embed_vram_bytes: AtomicUsize::new(0),
+            rerank_vram_bytes: AtomicUsize::new(0),
+            embed_host_bytes: AtomicUsize::new(embed_host),
+            rerank_host_bytes: AtomicUsize::new(rerank_host),
+            embed_in_flight: AtomicUsize::new(0),
+            rerank_in_flight: AtomicUsize::new(0),
+            has_gpu_handles: AtomicBool::new(has_gpu),
+        }
+    }
+
+    fn sync_from_state(&self, st: &AuxLoadedState) {
+        self.embed_vram_bytes.store(
+            st.embedder
+                .as_ref()
+                .map_or(0, AuxEmbedder::vram_cache_bytes),
+            Ordering::Release,
+        );
+        self.rerank_vram_bytes.store(
+            st.reranker
+                .as_ref()
+                .map_or(0, AuxReranker::vram_cache_bytes),
+            Ordering::Release,
+        );
+        self.embed_host_bytes.store(
+            st.embedder.as_ref().map_or(0, AuxEmbedder::host_bytes),
+            Ordering::Release,
+        );
+        self.rerank_host_bytes.store(
+            st.reranker.as_ref().map_or(0, AuxReranker::host_bytes),
+            Ordering::Release,
+        );
+        self.has_gpu_handles.store(
+            st.cuda.is_some()
+                || matches!(st.embedder, Some(AuxEmbedder::Cuda(_)))
+                || matches!(st.reranker, Some(AuxReranker::Cuda(_))),
+            Ordering::Release,
+        );
+    }
+}
+
 struct AuxDaemonHookImpl {
     daemon: Arc<DaemonRuntime>,
     state: Arc<Mutex<AuxLoadedState>>,
+    metrics: Arc<AuxCachedMetrics>,
     run_mu: Arc<Mutex<()>>,
     in_flight: Arc<AtomicUsize>,
     evict_pending: Arc<AtomicBool>,
@@ -366,6 +421,7 @@ impl AuxDaemonHookImpl {
                     .as_ref()
                     .map_or(0, AuxReranker::evict_vram_cache),
             );
+        self.metrics.sync_from_state(&st);
         if freed > 0
             && reclaim_driver
             && let Ok(broker) = self.daemon.vram_broker()
@@ -396,6 +452,7 @@ impl DaemonRuntimeHook for AuxDaemonHookImpl {
                         .as_ref()
                         .map_or(0, AuxReranker::evict_vram_cache),
                 );
+            self.metrics.sync_from_state(&st);
             if freed > 0
                 && let Ok(broker) = self.daemon.vram_broker()
             {
@@ -424,6 +481,7 @@ pub struct AuxModelsHost {
     embed_meta: Option<AuxModelMeta>,
     rerank_meta: Option<AuxModelMeta>,
     state: Arc<Mutex<AuxLoadedState>>,
+    metrics: Arc<AuxCachedMetrics>,
     daemon: Option<Arc<DaemonRuntime>>,
     daemon_hook_id: Option<u64>,
     _daemon_hook: Option<Arc<AuxDaemonHookImpl>>,
@@ -439,25 +497,44 @@ pub struct AuxModelsHost {
     vram_total_mib: u64,
 }
 
-struct AuxActivityGuard<'a>(&'a AuxModelsHost);
+struct AuxActivityGuard<'a> {
+    host: &'a AuxModelsHost,
+    is_rerank: bool,
+}
 
 impl<'a> AuxActivityGuard<'a> {
-    fn new(host: &'a AuxModelsHost) -> Self {
+    fn new(host: &'a AuxModelsHost, is_rerank: bool) -> Self {
         host.in_flight.fetch_add(1, Ordering::AcqRel);
+        if is_rerank {
+            host.metrics.rerank_in_flight.fetch_add(1, Ordering::AcqRel);
+        } else {
+            host.metrics.embed_in_flight.fetch_add(1, Ordering::AcqRel);
+        }
         host.touch_activity();
-        Self(host)
+        Self { host, is_rerank }
     }
 }
 
 impl Drop for AuxActivityGuard<'_> {
     fn drop(&mut self) {
-        self.0.touch_activity();
-        let prev = self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
-        if prev == 1 && self.0.evict_pending.swap(false, Ordering::AcqRel) {
-            let from_nvml = self.0.evict_from_nvml.swap(false, Ordering::AcqRel);
-            let freed = self.0.evict_vram_cache();
+        self.host.touch_activity();
+        if self.is_rerank {
+            self.host
+                .metrics
+                .rerank_in_flight
+                .fetch_sub(1, Ordering::AcqRel);
+        } else {
+            self.host
+                .metrics
+                .embed_in_flight
+                .fetch_sub(1, Ordering::AcqRel);
+        }
+        let prev = self.host.in_flight.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 && self.host.evict_pending.swap(false, Ordering::AcqRel) {
+            let from_nvml = self.host.evict_from_nvml.swap(false, Ordering::AcqRel);
+            let freed = self.host.evict_vram_cache();
             if freed > 0
-                && let Some(ref daemon) = self.0.daemon
+                && let Some(ref daemon) = self.host.daemon
             {
                 if let Ok(broker) = daemon.vram_broker() {
                     let slab = broker.slab_bytes().max(1);
@@ -586,15 +663,15 @@ impl AuxModelsHost {
                 hidden_size: m.config().hidden_size,
                 max_context_len: m.config().max_context_len,
             });
-            let host_bytes = embedder
-                .as_ref()
-                .map_or(0, AuxEmbedder::host_bytes)
-                .saturating_add(reranker.as_ref().map_or(0, AuxReranker::host_bytes));
+            let emb_host = embedder.as_ref().map_or(0, AuxEmbedder::host_bytes);
+            let rr_host = reranker.as_ref().map_or(0, AuxReranker::host_bytes);
+            let host_bytes = emb_host.saturating_add(rr_host);
             if host_bytes > 0 {
                 daemon
                     .host_memory_broker()
                     .record_accounted_bytes(EvictionTier::AccountedPinned, host_bytes as isize);
             }
+            let metrics = Arc::new(AuxCachedMetrics::new(emb_host, rr_host, false));
             return Ok(Self {
                 embed_meta,
                 rerank_meta,
@@ -604,6 +681,7 @@ impl AuxModelsHost {
                     cuda: None,
                     tracked_host_bytes: host_bytes,
                 })),
+                metrics,
                 daemon: Some(daemon),
                 daemon_hook_id: None,
                 _daemon_hook: None,
@@ -666,10 +744,9 @@ impl AuxModelsHost {
             max_context_len: m.config().max_context_len,
         });
 
-        let pinned = embedder
-            .as_ref()
-            .map_or(0, AuxEmbedder::host_bytes)
-            .saturating_add(reranker.as_ref().map_or(0, AuxReranker::host_bytes));
+        let emb_host = embedder.as_ref().map_or(0, AuxEmbedder::host_bytes);
+        let rr_host = reranker.as_ref().map_or(0, AuxReranker::host_bytes);
+        let pinned = emb_host.saturating_add(rr_host);
         if pinned > 0 {
             daemon
                 .host_memory_broker()
@@ -686,6 +763,7 @@ impl AuxModelsHost {
             }),
             tracked_host_bytes: pinned,
         }));
+        let metrics = Arc::new(AuxCachedMetrics::new(emb_host, rr_host, true));
         let run_mu = Arc::new(Mutex::new(()));
         let in_flight = Arc::new(AtomicUsize::new(0));
         let evict_pending = Arc::new(AtomicBool::new(false));
@@ -693,6 +771,7 @@ impl AuxModelsHost {
         let hook = Arc::new(AuxDaemonHookImpl {
             daemon: Arc::clone(&daemon),
             state: Arc::clone(&state),
+            metrics: Arc::clone(&metrics),
             run_mu: Arc::clone(&run_mu),
             in_flight: Arc::clone(&in_flight),
             evict_pending: Arc::clone(&evict_pending),
@@ -705,6 +784,7 @@ impl AuxModelsHost {
             embed_meta,
             rerank_meta,
             state,
+            metrics,
             daemon: Some(daemon),
             daemon_hook_id: Some(daemon_hook_id),
             _daemon_hook: Some(hook),
@@ -726,33 +806,28 @@ impl AuxModelsHost {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.evict_pending.store(false, Ordering::Release);
         self.evict_from_nvml.store(false, Ordering::Release);
-        st.embedder
+        let freed = st
+            .embedder
             .as_ref()
             .map_or(0, AuxEmbedder::evict_vram_cache)
             .saturating_add(
                 st.reranker
                     .as_ref()
                     .map_or(0, AuxReranker::evict_vram_cache),
-            )
+            );
+        self.metrics.sync_from_state(&st);
+        freed
     }
 
     pub fn vram_cache_bytes(&self) -> usize {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.embedder
-            .as_ref()
-            .map_or(0, AuxEmbedder::vram_cache_bytes)
-            .saturating_add(
-                st.reranker
-                    .as_ref()
-                    .map_or(0, AuxReranker::vram_cache_bytes),
-            )
+        self.metrics
+            .embed_vram_bytes
+            .load(Ordering::Acquire)
+            .saturating_add(self.metrics.rerank_vram_bytes.load(Ordering::Acquire))
     }
 
     pub fn has_gpu_handles(&self) -> bool {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.cuda.is_some()
-            || matches!(st.embedder, Some(AuxEmbedder::Cuda(_)))
-            || matches!(st.reranker, Some(AuxReranker::Cuda(_)))
+        self.metrics.has_gpu_handles.load(Ordering::Acquire)
     }
 
     pub fn idle_ms(&self) -> u64 {
@@ -817,6 +892,7 @@ impl AuxModelsHost {
                 .host_memory_broker()
                 .record_accounted_bytes(EvictionTier::AccountedPinned, -(prev as isize));
         }
+        self.metrics.sync_from_state(&st);
         true
     }
 
@@ -874,6 +950,7 @@ impl AuxModelsHost {
                 .record_accounted_bytes(EvictionTier::AccountedPinned, delta);
             st.tracked_host_bytes = new_pinned;
         }
+        self.metrics.sync_from_state(st);
         Ok(())
     }
 
@@ -902,22 +979,21 @@ impl AuxModelsHost {
     }
 
     pub fn pinned_host_bytes(&self) -> usize {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let e = st
-            .embedder
-            .as_ref()
-            .map(AuxEmbedder::host_bytes)
-            .unwrap_or(0);
-        let r = st
-            .reranker
-            .as_ref()
-            .map(AuxReranker::host_bytes)
-            .unwrap_or(0);
-        e + r
+        self.metrics
+            .embed_host_bytes
+            .load(Ordering::Acquire)
+            .saturating_add(self.metrics.rerank_host_bytes.load(Ordering::Acquire))
     }
 
     pub fn vram_used_free_mib(&self) -> (u64, u64) {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref daemon) = self.daemon
+            && let Some(vs) = daemon.latest_vram_snapshot()
+        {
+            return (vs.used_bytes / (1 << 20), vs.free_bytes / (1 << 20));
+        }
+        let Ok(st) = self.state.try_lock() else {
+            return (0, 0);
+        };
         let Some(ref cuda) = st.cuda else {
             return (0, 0);
         };
@@ -945,6 +1021,67 @@ impl AuxModelsHost {
                 id: rr.model_id.clone(),
                 created: self.created,
                 owned_by: "caldera".to_string(),
+            });
+        }
+        out
+    }
+
+    pub fn model_runtime_states(&self) -> Vec<ModelRuntimeState> {
+        let mut out = Vec::new();
+        if let Some(ref emb) = self.embed_meta {
+            let host_ram_mib =
+                (self.metrics.embed_host_bytes.load(Ordering::Acquire) as u64) / (1 << 20);
+            let vram_mib =
+                (self.metrics.embed_vram_bytes.load(Ordering::Acquire) as u64) / (1 << 20);
+            let residency = if vram_mib > 0 {
+                ModelResidency::CoResidentVram
+            } else if host_ram_mib > 0 {
+                ModelResidency::WarmRam
+            } else {
+                ModelResidency::Cold
+            };
+            out.push(ModelRuntimeState {
+                id: emb.model_id.clone(),
+                residency,
+                active: vram_mib > 0,
+                vram_mib,
+                ram_mib: host_ram_mib,
+                host_ram_mib,
+                ctx_size: Some(emb.max_context_len),
+                kv_dtype: None,
+                active_requests: self.metrics.embed_in_flight.load(Ordering::Acquire),
+                last_used_ms: 0,
+                aliases: Vec::new(),
+                is_default: false,
+                role: Some("embed".to_string()),
+            });
+        }
+        if let Some(ref rr) = self.rerank_meta {
+            let host_ram_mib =
+                (self.metrics.rerank_host_bytes.load(Ordering::Acquire) as u64) / (1 << 20);
+            let vram_mib =
+                (self.metrics.rerank_vram_bytes.load(Ordering::Acquire) as u64) / (1 << 20);
+            let residency = if vram_mib > 0 {
+                ModelResidency::CoResidentVram
+            } else if host_ram_mib > 0 {
+                ModelResidency::WarmRam
+            } else {
+                ModelResidency::Cold
+            };
+            out.push(ModelRuntimeState {
+                id: rr.model_id.clone(),
+                residency,
+                active: vram_mib > 0,
+                vram_mib,
+                ram_mib: host_ram_mib,
+                host_ram_mib,
+                ctx_size: Some(rr.max_context_len),
+                kv_dtype: None,
+                active_requests: self.metrics.rerank_in_flight.load(Ordering::Acquire),
+                last_used_ms: 0,
+                aliases: Vec::new(),
+                is_default: false,
+                role: Some("rerank".to_string()),
             });
         }
         out
@@ -1007,7 +1144,7 @@ impl AuxModelsHost {
             None
         };
         let is_cpu = self.daemon.as_ref().is_some_and(|d| d.is_cpu_only());
-        let _activity = AuxActivityGuard::new(self);
+        let _activity = AuxActivityGuard::new(self, false);
         let res = if is_cpu {
             let _run = self.run_mu.lock().unwrap_or_else(|e| e.into_inner());
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1044,7 +1181,9 @@ impl AuxModelsHost {
                             gpu_emb.tokenize_texts(&refs)?
                         }
                     };
-                    gpu_emb.embed_token_batches_with_broker(broker, &seqs, true)
+                    let out = gpu_emb.embed_token_batches_with_broker(broker, &seqs, true);
+                    self.metrics.sync_from_state(&st);
+                    out
                 })
                 .map_err(map_aux_engine_error)?
         } else if let Some(eng) = engine {
@@ -1063,7 +1202,9 @@ impl AuxModelsHost {
                         gpu_emb.tokenize_texts(&refs)?
                     }
                 };
-                gpu_emb.embed_token_batches_with_broker(broker, &seqs, true)
+                let out = gpu_emb.embed_token_batches_with_broker(broker, &seqs, true);
+                self.metrics.sync_from_state(&st);
+                out
             })
             .map_err(map_aux_engine_error)?
         } else {
@@ -1084,9 +1225,11 @@ impl AuxModelsHost {
                     gpu_emb.tokenize_texts(&refs).map_err(map_aux_model_error)?
                 }
             };
-            gpu_emb
+            let out = gpu_emb
                 .embed_token_batches_with_broker(&cuda.vram_broker, &seqs, true)
-                .map_err(map_aux_model_error)?
+                .map_err(map_aux_model_error);
+            self.metrics.sync_from_state(&st);
+            out?
         };
         let data = res
             .embeddings
@@ -1156,7 +1299,7 @@ impl AuxModelsHost {
             });
         }
         let t0 = Instant::now();
-        let _activity = AuxActivityGuard::new(self);
+        let _activity = AuxActivityGuard::new(self, true);
         let refs: Vec<&str> = req.documents.iter().map(String::as_str).collect();
         let is_cpu = self.daemon.as_ref().is_some_and(|d| d.is_cpu_only());
         let (scores, borrow_ms, compute_ms, total_tokens) = if is_cpu {
@@ -1194,8 +1337,9 @@ impl AuxModelsHost {
                     };
                     let seqs = gpu_rr.tokenize_pairs(&req.query, &refs)?;
                     let total_tokens: usize = seqs.iter().map(Vec::len).sum();
-                    let (scores, b_ms, c_ms, _) =
-                        gpu_rr.score_token_batches_with_broker(broker, &seqs)?;
+                    let res = gpu_rr.score_token_batches_with_broker(broker, &seqs);
+                    self.metrics.sync_from_state(&st);
+                    let (scores, b_ms, c_ms, _) = res?;
                     Ok((scores, b_ms, c_ms, total_tokens))
                 })
                 .map_err(map_aux_engine_error)?
@@ -1210,8 +1354,9 @@ impl AuxModelsHost {
                 };
                 let seqs = gpu_rr.tokenize_pairs(&req.query, &refs)?;
                 let total_tokens: usize = seqs.iter().map(Vec::len).sum();
-                let (scores, b_ms, c_ms, _) =
-                    gpu_rr.score_token_batches_with_broker(broker, &seqs)?;
+                let res = gpu_rr.score_token_batches_with_broker(broker, &seqs);
+                self.metrics.sync_from_state(&st);
+                let (scores, b_ms, c_ms, _) = res?;
                 Ok((scores, b_ms, c_ms, total_tokens))
             })
             .map_err(map_aux_engine_error)?
@@ -1230,9 +1375,11 @@ impl AuxModelsHost {
                 .tokenize_pairs(&req.query, &refs)
                 .map_err(map_aux_model_error)?;
             let total_tokens: usize = seqs.iter().map(Vec::len).sum();
-            let (scores, b_ms, c_ms, _) = gpu_rr
+            let res = gpu_rr
                 .score_token_batches_with_broker(&cuda.vram_broker, &seqs)
-                .map_err(map_aux_model_error)?;
+                .map_err(map_aux_model_error);
+            self.metrics.sync_from_state(&st);
+            let (scores, b_ms, c_ms, _) = res?;
             (scores, b_ms, c_ms, total_tokens)
         };
         let mut indexed: Vec<RerankResultItem> = scores
@@ -1334,6 +1481,10 @@ impl InferenceService for AuxOnlyService {
         self.aux.list_models()
     }
 
+    fn models_state(&self) -> Vec<ModelRuntimeState> {
+        self.aux.model_runtime_states()
+    }
+
     fn telemetry(&self) -> TelemetryMetadata {
         let (used_mib, free_mib) = self.aux.vram_used_free_mib();
         let active_model = self
@@ -1397,10 +1548,12 @@ impl InferenceService for AuxOnlyService {
                 (Some(vb), Some(hb), Some(gs))
             })
             .unwrap_or((None, None, None));
+        let aux_vram_mib = (self.aux.vram_cache_bytes() as u64) / (1 << 20);
         let hardware = HardwareMemoryState {
             vram_total_mib: self.aux.vram_total_mib(),
             vram_used_mib: telemetry.vram_used_mib,
             vram_free_mib: telemetry.vram_free_mib,
+            vram_weights_mib: aux_vram_mib,
             ram_total_mib: mem.mem_total_bytes / (1 << 20),
             ram_available_mib: mem.effective_available_bytes() / (1 << 20),
             ram_pool_mib: telemetry.ram_pool_mib,
@@ -2553,22 +2706,69 @@ impl InferenceService for EngineService {
                                 pending_banned_tokens.borrow_mut().push(ban);
                             }
                             RecoveryAction::ForceCloseThinkAndRollback { rollback_tokens } => {
-                                if let Some(ref mut ctrl) = *grammar_ctrl.borrow_mut() {
-                                    let _ = ctrl.rollback(rollback_tokens);
+                                let thinking_streamed =
+                                    req.enable_thinking && !disable_mistral_think;
+                                let effective_rb = if thinking_streamed { 0 } else { rollback_tokens };
+                                if effective_rb == 0 {
+                                    for ev in step_out.events {
+                                        if let ParseEvent::ThinkingDelta(t) = ev {
+                                            if thinking_streamed {
+                                                emitted_any_client_event = true;
+                                            }
+                                            if tx
+                                                .blocking_send(GenerationEvent::ThinkingDelta(t))
+                                                .is_err()
+                                            {
+                                                cancel_flag.store(true, Ordering::Release);
+                                                return Ok(TokenStepDecision::Stop);
+                                            }
+                                        }
+                                    }
+                                }
+                                if effective_rb > 0
+                                    && let Some(ref mut ctrl) = *grammar_ctrl.borrow_mut()
+                                {
+                                    let _ = ctrl.rollback(effective_rb);
                                 }
                                 decode_stream = CodecStreamDecoder::new(Arc::clone(&codec));
-                                let close_str = start_think_close.unwrap_or(tags.think_close);
-                                let inject_tokens = codec.encode(close_str).unwrap_or_default();
+                                let close_str = parser
+                                    .active_think_close_tag()
+                                    .or(start_think_close)
+                                    .unwrap_or(tags.think_close);
+                                let close_injected =
+                                    if thinking_streamed && codec.dialect() != ChatDialect::MuseGlimmer
+                                    {
+                                        format!("{close_str}\n")
+                                    } else {
+                                        close_str.to_string()
+                                    };
+                                let inject_tokens = codec.encode(&close_injected).unwrap_or_default();
                                 if let Some(ref mut ctrl) = *grammar_ctrl.borrow_mut() {
                                     for &itok in &inject_tokens {
                                         let ipiece = codec.decode_raw(&[itok]).unwrap_or_default();
                                         let _ = ctrl.commit_token(itok, &ipiece);
                                     }
                                 }
+                                parser.force_exit_thinking();
+                                log_warn(
+                                    "loop",
+                                    &format!(
+                                        "force-closing thinking block after dead cycle rollback={effective_rb} completion_tokens={completion_tokens}"
+                                    ),
+                                );
                                 return Ok(TokenStepDecision::RollbackAndInject {
-                                    rollback_tokens,
+                                    rollback_tokens: effective_rb,
                                     inject_tokens,
                                 });
+                            }
+                            RecoveryAction::TerminateLoop => {
+                                log_warn(
+                                    "loop",
+                                    &format!(
+                                        "terminating generation after sustained dead cycle completion_tokens={completion_tokens}"
+                                    ),
+                                );
+                                return Ok(TokenStepDecision::Stop);
                             }
                             RecoveryAction::RollbackAndRetryTool {
                                 rollback_tokens,
@@ -2650,7 +2850,10 @@ impl InferenceService for EngineService {
                                     match &other {
                                         ParseEvent::ToolCallStart { .. }
                                         | ParseEvent::ToolCallComplete(_) => saw_tool_calls = true,
-                                        ParseEvent::ToolCallAborted { .. } => aborted = true,
+                                        ParseEvent::ToolCallAborted { .. } => {
+                                            aborted = true;
+                                            return Ok(TokenStepDecision::Stop);
+                                        }
                                         _ => {}
                                     }
                                     emitted_any_client_event = true;
@@ -2661,9 +2864,6 @@ impl InferenceService for EngineService {
                                         .is_err()
                                     {
                                         cancel_flag.store(true, Ordering::Release);
-                                        return Ok(TokenStepDecision::Stop);
-                                    }
-                                    if aborted {
                                         return Ok(TokenStepDecision::Stop);
                                     }
                                 }
@@ -2705,6 +2905,9 @@ impl InferenceService for EngineService {
             };
             match res {
                 Ok(run) => {
+                    if cancel_flag.load(Ordering::Acquire) {
+                        return;
+                    }
                     if !aborted && hit_stop_seq.is_none() {
                         let tail = stop_filter.flush_remaining();
                         if !tail.is_empty() {
@@ -2718,11 +2921,33 @@ impl InferenceService for EngineService {
                             }
                             if matches!(ev, ParseEvent::ToolCallAborted { .. }) {
                                 aborted = true;
+                                continue;
                             }
                             let _ = tx.blocking_send(GenerationEvent::from_parse_event(ev, usage));
                         }
                     }
-                    if !aborted {
+                    let ttft_ms = (run.ttft_ns as f64) / 1e6;
+                    let dec_tok_s = if run.decode_ns > 0 && completion_tokens > 0 {
+                        (completion_tokens as f64) / ((run.decode_ns as f64) / 1e9)
+                    } else {
+                        0.0
+                    };
+                    let metrics = GenerationMetrics {
+                        cached_tokens: run.cached_tokens as u32,
+                        ttft_ms,
+                        dec_tok_s,
+                        expert_hit_pct: run.expert_hit_pct,
+                        mtp_accepted: run.mtp_accepted,
+                        mtp_drafts: run.mtp_drafts,
+                        batch_size: run.batch_size,
+                    };
+                    if aborted {
+                        let _ = tx.blocking_send(GenerationEvent::Metrics(metrics));
+                        let _ = tx.blocking_send(GenerationEvent::Abort {
+                            reason: AbortReason::RetryableToolFailure,
+                            usage,
+                        });
+                    } else {
                         let stop = resolve_generation_stop(
                             saw_tool_calls,
                             hit_eos,
@@ -2731,21 +2956,6 @@ impl InferenceService for EngineService {
                             completion_tokens,
                             max_new_tokens,
                         );
-                        let ttft_ms = (run.ttft_ns as f64) / 1e6;
-                        let dec_tok_s = if run.decode_ns > 0 && completion_tokens > 0 {
-                            (completion_tokens as f64) / ((run.decode_ns as f64) / 1e9)
-                        } else {
-                            0.0
-                        };
-                        let metrics = GenerationMetrics {
-                            cached_tokens: run.cached_tokens as u32,
-                            ttft_ms,
-                            dec_tok_s,
-                            expert_hit_pct: run.expert_hit_pct,
-                            mtp_accepted: run.mtp_accepted,
-                            mtp_drafts: run.mtp_drafts,
-                            batch_size: run.batch_size,
-                        };
                         let _ = tx.blocking_send(GenerationEvent::Done(GenerationSummary {
                             stop,
                             stop_sequence: hit_stop_seq,
@@ -2755,6 +2965,9 @@ impl InferenceService for EngineService {
                     }
                 }
                 Err(e) => {
+                    if cancel_flag.load(Ordering::Acquire) {
+                        return;
+                    }
                     log_warn("engine", &format!("generation failed: {e}"));
                     let _ = tx.blocking_send(GenerationEvent::Abort {
                         reason: AbortReason::InternalError,
@@ -2795,10 +3008,8 @@ impl InferenceService for EngineService {
     }
 
     fn models_state(&self) -> Vec<ModelRuntimeState> {
-        let snap = self.engine.ui_snapshot();
-        let demoted = self.engine.is_demoted();
-        let gpu_active = self.engine.is_gpu_resident();
-        let cpu_active = self.engine.is_cpu_resident();
+        let (snap, vram_b, host_ram_b, demoted, gpu_active, cpu_active) =
+            self.engine.ui_model_metrics_nonblocking();
         let active = gpu_active || cpu_active;
         let residency = if gpu_active {
             ModelResidency::CoResidentVram
@@ -2807,10 +3018,10 @@ impl InferenceService for EngineService {
         } else {
             ModelResidency::Cold
         };
-        let host_ram_mib = (self.engine.host_ram_used_bytes() as u64) / (1 << 20);
+        let host_ram_mib = (host_ram_b as u64) / (1 << 20);
         let ram_mib = host_ram_mib.max(snap.telemetry.ram_pool_mib);
         let vram_mib = if gpu_active {
-            let model_vram = (self.engine.vram_used_bytes() as u64) / (1 << 20);
+            let model_vram = (vram_b as u64) / (1 << 20);
             if model_vram > 0 {
                 model_vram
             } else {
@@ -2837,30 +3048,21 @@ impl InferenceService for EngineService {
             last_used_ms,
             aliases: Vec::new(),
             is_default: true,
+            role: Some("llm".to_string()),
         }];
         if let Some(ref aux) = self.aux {
-            let aux_ram = (aux.pinned_host_bytes() as u64) / (1 << 20);
-            for m in aux.list_models() {
-                out.push(ModelRuntimeState {
-                    id: m.id,
-                    residency: ModelResidency::WarmRam,
-                    active: true,
-                    vram_mib: 0,
-                    ram_mib: aux_ram,
-                    host_ram_mib: aux_ram,
-                    ctx_size: None,
-                    kv_dtype: None,
-                    active_requests: 0,
-                    last_used_ms: 0,
-                    aliases: Vec::new(),
-                    is_default: false,
-                });
-            }
+            out.extend(aux.model_runtime_states());
         }
         out
     }
 
     fn ui_state(&self) -> ServiceUiSnapshot {
+        self.ui_state_with_aux(true)
+    }
+}
+
+impl EngineService {
+    pub(crate) fn ui_state_with_aux(&self, include_aux: bool) -> ServiceUiSnapshot {
         let snap = self.engine.ui_snapshot();
         let model_id = self.effective_model_id();
         let mut telemetry = TelemetryMetadata {
@@ -2901,11 +3103,18 @@ impl InferenceService for EngineService {
                 ctx_size: Some(s.ctx_size),
             })
             .collect();
+        let aux_vram_mib = if include_aux {
+            self.aux
+                .as_ref()
+                .map_or(0, |a| (a.vram_cache_bytes() as u64) / (1 << 20))
+        } else {
+            0
+        };
         let hardware = HardwareMemoryState {
             vram_total_mib: snap.vram_total_mib,
             vram_used_mib: snap.telemetry.vram_used_mib,
             vram_free_mib: snap.telemetry.vram_free_mib,
-            vram_weights_mib: snap.vram_weights_mib,
+            vram_weights_mib: snap.vram_weights_mib.saturating_add(aux_vram_mib),
             vram_experts_mib: snap.vram_experts_mib,
             vram_kv_mib: snap.vram_kv_mib,
             ram_total_mib: snap.ram_total_mib,
@@ -2914,15 +3123,27 @@ impl InferenceService for EngineService {
             cgroup_limit_mib: snap.cgroup_limit_mib,
             zfs_arc_mib: snap.zfs_arc_mib,
         };
-        let (vb, hb, gs) = daemon_snapshot_to_telemetry(&self.engine.daemon().snapshot());
-        ServiceUiSnapshot {
-            telemetry,
-            models: self.models_state(),
-            slots,
-            hardware,
-            vram_broker: Some(vb),
-            host_memory_broker: Some(hb),
-            gpu_scheduler: Some(gs),
+        if include_aux {
+            let (vb, hb, gs) = daemon_snapshot_to_telemetry(&self.engine.daemon().snapshot());
+            ServiceUiSnapshot {
+                telemetry,
+                models: self.models_state(),
+                slots,
+                hardware,
+                vram_broker: Some(vb),
+                host_memory_broker: Some(hb),
+                gpu_scheduler: Some(gs),
+            }
+        } else {
+            ServiceUiSnapshot {
+                telemetry,
+                models: Vec::new(),
+                slots,
+                hardware,
+                vram_broker: None,
+                host_memory_broker: None,
+                gpu_scheduler: None,
+            }
         }
     }
 }

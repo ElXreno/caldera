@@ -38,6 +38,7 @@ impl Default for VramBrokerConfig {
 pub struct VramBrokerSnapshot {
     pub budget_bytes: usize,
     pub headroom_bytes: usize,
+    pub slab_bytes: usize,
     pub total_physical_slabs: usize,
     pub free_physical_slabs: usize,
     pub leased_by_owner: Vec<(ArenaOwnerId, usize)>,
@@ -538,6 +539,7 @@ impl VramBroker {
         VramBrokerSnapshot {
             budget_bytes: self.inner.budget_bytes,
             headroom_bytes: self.inner.headroom_bytes,
+            slab_bytes: self.inner.slab_bytes,
             total_physical_slabs: guard.total_physical_slabs,
             free_physical_slabs: guard.free_slabs.len(),
             leased_by_owner,

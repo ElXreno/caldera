@@ -579,6 +579,7 @@ async fn collect_anthropic_response(
     let mut metrics = GenerationMetrics::default();
     let mut completed = false;
     let mut saw_done = false;
+    let mut saw_metrics = false;
 
     if shutdown_flag.load(Ordering::Acquire) {
         cancel.store(true, Ordering::Release);
@@ -653,6 +654,10 @@ async fn collect_anthropic_response(
                     name: tc.name,
                     input: tc.arguments,
                 });
+            }
+            GenerationEvent::Metrics(m) => {
+                metrics = m;
+                saw_metrics = true;
             }
             GenerationEvent::Done(summary) => {
                 usage = summary.usage;
@@ -796,7 +801,7 @@ async fn collect_anthropic_response(
         content,
         stop_reason,
         stop_sequence,
-        usage: if saw_done {
+        usage: if saw_done || saw_metrics {
             AnthropicUsage::from_usage_and_metrics(usage, metrics)
         } else {
             AnthropicUsage::from(usage)
@@ -860,6 +865,7 @@ async fn drive_anthropic_sse(
     let mut next_block_index = 0usize;
     let mut emitted_any_tool = false;
     let mut streamed_tool_ids: HashSet<String> = HashSet::new();
+    let mut last_metrics = GenerationMetrics::default();
 
     if shutdown_flag.load(Ordering::Acquire) {
         cancel.store(true, Ordering::Release);
@@ -1644,6 +1650,9 @@ async fn drive_anthropic_sse(
                     return;
                 }
             }
+            GenerationEvent::Metrics(m) => {
+                last_metrics = m;
+            }
             GenerationEvent::Done(summary) => {
                 let cached = summary
                     .metrics
@@ -1884,6 +1893,8 @@ async fn drive_anthropic_sse(
                     );
                     return;
                 }
+                let cached = last_metrics.cached_tokens.min(usage.prompt_tokens);
+                let uncached = usage.prompt_tokens.saturating_sub(cached);
                 let delta_payload = AnthropicMessageDeltaPayload {
                     kind: "message_delta",
                     delta: AnthropicMessageDeltaBody {
@@ -1891,10 +1902,10 @@ async fn drive_anthropic_sse(
                         stop_sequence: None,
                     },
                     usage: AnthropicDeltaUsage {
-                        input_tokens: Some(usage.prompt_tokens),
+                        input_tokens: Some(uncached),
                         output_tokens: usage.completion_tokens,
                         cache_creation_input_tokens: Some(0),
-                        cache_read_input_tokens: Some(0),
+                        cache_read_input_tokens: Some(cached),
                     },
                 };
                 let _ = send_named_event(&tx, "message_delta", &delta_payload).await;
@@ -1913,7 +1924,7 @@ async fn drive_anthropic_sse(
                     "/v1/messages",
                     200,
                     usage,
-                    GenerationMetrics::default(),
+                    last_metrics,
                     "max_tokens",
                 );
                 monitor.finish_request(
@@ -1921,7 +1932,7 @@ async fn drive_anthropic_sse(
                     "done",
                     200,
                     usage,
-                    GenerationMetrics::default(),
+                    last_metrics,
                     Some("max_tokens"),
                     None,
                     None,

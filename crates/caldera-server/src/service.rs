@@ -58,6 +58,8 @@ pub struct ModelRuntimeState {
     pub aliases: Vec<String>,
     #[serde(default)]
     pub is_default: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +99,8 @@ impl ModelSlotTelemetry {
 pub struct VramBrokerTelemetry {
     pub budget_mib: u64,
     pub headroom_mib: u64,
+    #[serde(default)]
+    pub slab_mib: u64,
     pub total_physical_slabs: usize,
     pub free_physical_slabs: usize,
     pub transient_slabs: usize,
@@ -291,6 +295,7 @@ pub enum GenerationEvent {
         delta: String,
     },
     ToolCallComplete(CompletedToolCall),
+    Metrics(GenerationMetrics),
     Done(GenerationSummary),
     Abort {
         reason: AbortReason,
@@ -515,6 +520,7 @@ pub trait InferenceService: Send + Sync + 'static {
                     last_used_ms: 0,
                     aliases: Vec::new(),
                     is_default: idx == 0,
+                    role: None,
                 }
             })
             .collect()

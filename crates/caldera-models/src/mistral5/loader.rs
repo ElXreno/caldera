@@ -1917,6 +1917,8 @@ impl Mistral5Model {
                 ckpt_bytes,
                 all_on_card,
                 mtp_all_on_card,
+                defer_wide_prefill_refill: false,
+                prefill_loan_needs_refill: false,
                 cold_weights_bytes,
                 warm_dense_bundle,
                 is_demoted,
@@ -2633,6 +2635,14 @@ impl Mistral5Model {
         {
             seq.pinned_prefill_ckpt = Some((p, Arc::clone(buf)));
         }
+    }
+
+    pub fn pinned_prefill_ckpt(&self, seq_slot: usize) -> Option<(usize, Arc<Vec<u8>>)> {
+        self.seq_states.get(seq_slot).and_then(|s| {
+            s.pinned_prefill_ckpt
+                .as_ref()
+                .map(|(p, b)| (*p, Arc::clone(b)))
+        })
     }
 
     pub fn ckpt_positions_le(&self, seq_slot: usize, max_pos: usize) -> Vec<usize> {
@@ -4315,6 +4325,8 @@ impl Mistral5Model {
             || self
                 .expert_cache
                 .is_layer_all_resident(self.m5_config.expert_layer_count);
+        self.defer_wide_prefill_refill = false;
+        self.prefill_loan_needs_refill = false;
         self.refresh_expert_slot_profile();
         self.invalidate_captured_graphs();
         self.last_seq_ids_shape = Some((2, 1));

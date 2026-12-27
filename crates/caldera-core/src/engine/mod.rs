@@ -8,8 +8,9 @@ pub use driver::{BackendRuntimeView, BackendSlotHost, run_generation_generic};
 pub use prefix_store::{
     ParkedLegacyEntry, ParkedV3Hit, V3_CKPT_MAGIC, V3_PAGE_MAGIC, V3CheckpointHeader, V3DiskCkpt,
     V3PagedPrefixStore, V3ParkWriteOp, V3ParkWriter, decode_v3_ckpt_bytes, decode_v3_page_bytes,
-    encode_v3_ckpt_bytes, encode_v3_page_bytes, find_best_parked_v3, park_prefix_v3,
-    restore_prefix_v3, sanitize_model_id, v3_ckpt_path, v3_model_root, v3_page_path,
+    encode_v3_ckpt_bytes, encode_v3_page_bytes, find_best_parked_v3, park_extra_ckpt_v3,
+    park_prefix_v3, restore_prefix_v3, sanitize_model_id, v3_ckpt_path, v3_model_root,
+    v3_page_path,
 };
 pub use slots::{
     BatchCoordinator, DecodeStepOut, DraftChanceCalib, PriorityGate, PriorityLease, SeqSlotLease,
@@ -381,11 +382,19 @@ impl LoadedModel {
 
     fn park_slot_to_v3(&mut self, slot: usize, force_disk: bool) {
         let align_rewind = !matches!(self, Self::Mistral5(_));
+        let pinned_pre = match self {
+            Self::Mistral5(m5) => m5.model.pinned_prefill_ckpt(slot),
+            _ => None,
+        };
         let (backend, slots) = self.backend_and_slots_mut();
         if let (Some(store), Some(tracker)) =
             (slots.v3_store.as_ref(), slots.seq_trackers.get_mut(slot))
+            && let Ok(Some((_, tip_len))) =
+                park_backend_slot_v3(backend, tracker, store, slot, force_disk, align_rewind)
+            && let Some((ckpt_pos, ckpt_buf)) = pinned_pre
+            && ckpt_pos < tip_len
         {
-            let _ = park_backend_slot_v3(backend, tracker, store, slot, force_disk, align_rewind);
+            let _ = park_extra_ckpt_v3(store, tracker, ckpt_pos, ckpt_buf, force_disk);
         }
     }
 
@@ -691,8 +700,16 @@ impl EngineInner {
         &mut self,
         protected_slots: &[bool],
     ) -> Result<(), EngineError> {
-        let exceeds = self.gpu_ref().is_some_and(|g| vram_exceeds_quota(g.rt()));
-        if !exceeds {
+        let headroom_bytes = self.policy.vram_headroom_mib.saturating_mul(1 << 20);
+        if headroom_bytes == 0 {
+            return Ok(());
+        }
+        let below_headroom = self.gpu_ref().is_some_and(|g| {
+            g.rt()
+                .free_vram()
+                .is_ok_and(|(free, total)| total > 0 && free < headroom_bytes)
+        });
+        if !below_headroom {
             return Ok(());
         }
         if let Some(gpu) = self.gpu_mut() {
@@ -1664,6 +1681,16 @@ impl DaemonEngineHook for EngineDaemonHookImpl {
     }
 }
 
+struct CachedEngineUi {
+    snapshot: EngineUiSnapshot,
+    startup_info: EngineStartupInfo,
+    vram_used_bytes: usize,
+    host_ram_used_bytes: usize,
+    is_demoted: bool,
+    is_gpu_resident: bool,
+    is_cpu_resident: bool,
+}
+
 pub struct CalderaEngine {
     pub(crate) daemon: Arc<DaemonRuntime>,
     daemon_hook_id: u64,
@@ -1672,6 +1699,7 @@ pub struct CalderaEngine {
     pub(crate) gate: Arc<PriorityGate>,
     pub(crate) batch_coord: BatchCoordinator,
     pub(crate) inner: Arc<Mutex<EngineInner>>,
+    cached_ui: Mutex<CachedEngineUi>,
     pub(crate) pending_vram: Arc<Mutex<Option<(u64, VramAction, VramSnapshot)>>>,
     epoch: Instant,
     last_activity_ms: Arc<AtomicU64>,
@@ -1878,7 +1906,44 @@ impl CalderaEngine {
 
         let is_muse_glimmer = !is_cpu_only && config.arch == ModelArch::MuseGlimmerHybrid;
         let is_m5_only = !is_cpu_only && is_basalt && !is_muse_glimmer && !is_qwen4;
-        Ok(Self {
+        let init_startup = inner_arc
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .startup_info
+            .clone();
+        let init_ui = EngineUiSnapshot {
+            telemetry: EngineTelemetry {
+                active_model: config.model_id.clone(),
+                device: device_name.clone(),
+                cc: device_cc.clone(),
+                vram_used_mib: init_startup
+                    .vram_total_mib
+                    .saturating_sub(init_startup.vram_free_mib),
+                vram_free_mib: init_startup.vram_free_mib,
+                vram_peak_mib,
+                ram_pool_mib: 0,
+                host_vmm_mapped_mib: 0,
+                host_vmm_total_mib: 0,
+                disk_fallback_reads: 0,
+                disk_fallback_ms: 0.0,
+                last_ram_event: None,
+                expert_hit_pct: 100.0,
+                active_requests: 0,
+                loop_breaker_events: 0,
+            },
+            vram_total_mib: init_startup.vram_total_mib,
+            vram_weights_mib: init_startup.vram_weights_mib,
+            vram_experts_mib: init_startup.vram_experts_mib,
+            vram_kv_mib: init_startup.vram_kv_mib,
+            ram_total_mib: 0,
+            ram_available_mib: 0,
+            cgroup_limit_mib: None,
+            zfs_arc_mib: None,
+            ctx_size: init_startup.ctx_size,
+            kv_dtype: init_startup.kv_dtype,
+            slots: Vec::new(),
+        };
+        let eng = Self {
             daemon,
             daemon_hook_id,
             _daemon_hook: hook_impl,
@@ -1886,6 +1951,15 @@ impl CalderaEngine {
             gate,
             batch_coord: BatchCoordinator::with_max_slots(effective_max_slots),
             inner: inner_arc,
+            cached_ui: Mutex::new(CachedEngineUi {
+                snapshot: init_ui,
+                startup_info: init_startup,
+                vram_used_bytes: 0,
+                host_ram_used_bytes: 0,
+                is_demoted: false,
+                is_gpu_resident: !is_cpu_only,
+                is_cpu_resident: is_cpu_only,
+            }),
             pending_vram,
             epoch,
             last_activity_ms,
@@ -1898,7 +1972,9 @@ impl CalderaEngine {
             is_muse_glimmer,
             is_qwen4: !is_cpu_only && is_qwen4,
             is_hybrid_moe,
-        })
+        };
+        let _ = eng.ui_snapshot();
+        Ok(eng)
     }
 
     pub fn daemon(&self) -> &Arc<DaemonRuntime> {
@@ -2045,15 +2121,7 @@ impl CalderaEngine {
     }
 
     pub fn host_ram_used_bytes(&self) -> usize {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(loaded) = guard.loaded_ref() else {
-            return 0;
-        };
-        let model_ram = loaded.as_backend().host_ram_used_bytes();
-        let prefix_ram = loaded
-            .v3_store()
-            .map_or(0, V3PagedPrefixStore::current_ram_bytes);
-        model_ram.saturating_add(prefix_ram)
+        self.ui_model_metrics_nonblocking().2
     }
 
     pub fn model_topology(&self) -> Option<ModelTopology> {
@@ -2095,7 +2163,14 @@ impl CalderaEngine {
     }
 
     pub fn startup_info(&self) -> EngineStartupInfo {
-        self.inner
+        if let Ok(guard) = self.inner.try_lock() {
+            let info = guard.startup_info.clone();
+            if let Ok(mut cached) = self.cached_ui.lock() {
+                cached.startup_info = info.clone();
+            }
+            return info;
+        }
+        self.cached_ui
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .startup_info
@@ -2112,7 +2187,8 @@ impl CalderaEngine {
     }
 
     pub fn is_loaded(&self) -> bool {
-        self.is_gpu_resident() || self.is_cpu_resident()
+        let (_, _, _, _, gpu_res, cpu_res) = self.ui_model_metrics_nonblocking();
+        gpu_res || cpu_res
     }
 
     pub fn is_gpu_resident(&self) -> bool {
@@ -2783,9 +2859,7 @@ impl CalderaEngine {
             .clone()
     }
 
-    pub fn telemetry(&self) -> EngineTelemetry {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let inner = &mut *guard;
+    fn telemetry_from_inner(&self, inner: &mut EngineInner) -> EngineTelemetry {
         let last_ram_event = self.daemon.host_memory_broker.snapshot().last_event;
         let (host_vmm_mapped_mib, host_vmm_total_mib, bell_stats) = match inner.loaded_ref() {
             Some(LoadedModel::Mistral5(m5)) => (
@@ -2926,15 +3000,17 @@ impl CalderaEngine {
         }
     }
 
-    pub fn ui_snapshot(&self) -> EngineUiSnapshot {
-        let telemetry = self.telemetry();
+    fn capture_cached_ui_from_inner(
+        &self,
+        inner: &mut EngineInner,
+    ) -> (EngineUiSnapshot, usize, usize, bool, bool, bool) {
+        let telemetry = self.telemetry_from_inner(inner);
         let mem = read_mem_snapshot();
         let (slot_owners, in_decode) = self.batch_coord.snapshot_flags();
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let info = &guard.startup_info;
-        let ctx_size = guard.policy.ctx_size;
-        let kv_dtype = info.kv_dtype;
-        let slots = guard
+        let startup_info = inner.startup_info.clone();
+        let ctx_size = inner.policy.ctx_size;
+        let kv_dtype = startup_info.kv_dtype;
+        let slots = inner
             .loaded_ref()
             .map(|m| {
                 m.slot_state()
@@ -2951,12 +3027,40 @@ impl CalderaEngine {
                     .collect()
             })
             .unwrap_or_default();
-        EngineUiSnapshot {
+        let is_cpu_resident = matches!(inner.active, Some(ActiveModelContext::Cpu(_)));
+        let is_demoted = inner
+            .loaded_mut()
+            .and_then(|m| m.as_backend_mut().as_warm_ram_standby())
+            .is_some_and(|s| s.is_demoted());
+        let is_gpu_resident = inner.gpu_ref().is_some() && !is_demoted;
+        let vram_used_bytes = inner
+            .loaded_ref()
+            .map_or(0, |m| m.as_backend().vram_used_bytes());
+        let host_ram_used_bytes = inner.loaded_ref().map_or(0, |m| {
+            let model_ram = m.as_backend().host_ram_used_bytes();
+            let prefix_ram = m
+                .v3_store()
+                .map_or(0, V3PagedPrefixStore::current_ram_bytes);
+            model_ram.saturating_add(prefix_ram)
+        });
+        let snapshot = EngineUiSnapshot {
             telemetry,
-            vram_total_mib: info.vram_total_mib,
-            vram_weights_mib: info.vram_weights_mib,
-            vram_experts_mib: info.vram_experts_mib,
-            vram_kv_mib: info.vram_kv_mib,
+            vram_total_mib: startup_info.vram_total_mib,
+            vram_weights_mib: if is_gpu_resident {
+                startup_info.vram_weights_mib
+            } else {
+                0
+            },
+            vram_experts_mib: if is_gpu_resident {
+                startup_info.vram_experts_mib
+            } else {
+                0
+            },
+            vram_kv_mib: if is_gpu_resident {
+                startup_info.vram_kv_mib
+            } else {
+                0
+            },
             ram_total_mib: mem.mem_total_bytes / (1 << 20),
             ram_available_mib: mem.effective_available_bytes() / (1 << 20),
             cgroup_limit_mib: mem.cgroup_memory_max.map(|v| v / (1 << 20)),
@@ -2964,7 +3068,77 @@ impl CalderaEngine {
             ctx_size,
             kv_dtype,
             slots,
+        };
+        if let Ok(mut cached) = self.cached_ui.lock() {
+            cached.snapshot = snapshot.clone();
+            cached.startup_info = startup_info;
+            cached.vram_used_bytes = vram_used_bytes;
+            cached.host_ram_used_bytes = host_ram_used_bytes;
+            cached.is_demoted = is_demoted;
+            cached.is_gpu_resident = is_gpu_resident;
+            cached.is_cpu_resident = is_cpu_resident;
         }
+        (
+            snapshot,
+            vram_used_bytes,
+            host_ram_used_bytes,
+            is_demoted,
+            is_gpu_resident,
+            is_cpu_resident,
+        )
+    }
+
+    fn overlay_live_nonblocking(&self, snap: &mut EngineUiSnapshot) {
+        let mem = read_mem_snapshot();
+        let (slot_owners, in_decode) = self.batch_coord.snapshot_flags();
+        snap.ram_total_mib = mem.mem_total_bytes / (1 << 20);
+        snap.ram_available_mib = mem.effective_available_bytes() / (1 << 20);
+        snap.cgroup_limit_mib = mem.cgroup_memory_max.map(|v| v / (1 << 20));
+        snap.zfs_arc_mib = mem.zfs_arc_size_bytes.map(|v| v / (1 << 20));
+        snap.telemetry.active_requests = self.gate.active_requests.load(Ordering::Acquire);
+        snap.telemetry.last_ram_event = self.daemon.host_memory_broker.snapshot().last_event;
+        if let Some(vs) = self.daemon.latest_vram_snapshot() {
+            snap.telemetry.vram_used_mib = vs.used_bytes / (1 << 20);
+            snap.telemetry.vram_free_mib = vs.free_bytes / (1 << 20);
+            if vs.total_bytes > 0 {
+                snap.vram_total_mib = vs.total_bytes / (1 << 20);
+            }
+        }
+        let bell_stats = self.daemon.shared_bell.stats();
+        if bell_stats.disk_fallbacks >= snap.telemetry.disk_fallback_reads {
+            snap.telemetry.disk_fallback_reads = bell_stats.disk_fallbacks;
+            snap.telemetry.disk_fallback_ms = (bell_stats.disk_fallback_ns as f64) / 1e6;
+        }
+        for s in &mut snap.slots {
+            s.busy = slot_owners.get(s.id).is_some_and(Option::is_some);
+            s.in_decode = in_decode.get(s.id).copied().unwrap_or(false);
+        }
+    }
+
+    pub fn ui_model_metrics_nonblocking(
+        &self,
+    ) -> (EngineUiSnapshot, usize, usize, bool, bool, bool) {
+        if let Ok(mut guard) = self.inner.try_lock() {
+            return self.capture_cached_ui_from_inner(&mut guard);
+        }
+        let cached = self.cached_ui.lock().unwrap_or_else(|e| e.into_inner());
+        let mut snap = cached.snapshot.clone();
+        let vram = cached.vram_used_bytes;
+        let host_ram = cached.host_ram_used_bytes;
+        let demoted = cached.is_demoted;
+        let gpu_res = cached.is_gpu_resident;
+        let cpu_res = cached.is_cpu_resident;
+        drop(cached);
+        self.overlay_live_nonblocking(&mut snap);
+        (snap, vram, host_ram, demoted, gpu_res, cpu_res)
+    }
+
+    pub fn telemetry(&self) -> EngineTelemetry {
+        self.ui_model_metrics_nonblocking().0.telemetry
+    }
+
+    pub fn ui_snapshot(&self) -> EngineUiSnapshot {
+        self.ui_model_metrics_nonblocking().0
     }
 
     pub fn run_aux_coordinated<T, F>(&self, f: F) -> Result<T, EngineError>

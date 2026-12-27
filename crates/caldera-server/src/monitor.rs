@@ -299,6 +299,7 @@ struct ActiveRuntime {
     first_token_at: Option<Instant>,
     recent_ticks: VecDeque<Instant>,
     output_chunks: u32,
+    prefill_tok_s: f64,
     cancel: Arc<AtomicBool>,
 }
 
@@ -307,6 +308,7 @@ struct MonitorInner {
     active_rt: HashMap<String, ActiveRuntime>,
     logs: VecDeque<LogEntry>,
     spark_history: VecDeque<SparkPoint>,
+    last_spark_at: Option<Instant>,
     total_requests: u64,
     error_requests: u64,
     cancelled_requests: u64,
@@ -321,6 +323,7 @@ struct MonitorInner {
     pre_samples: u64,
     last_prefill_done: u32,
     last_prefill_total: u32,
+    last_prefill_cached: u32,
     last_prefill_tok_s: f64,
 }
 
@@ -331,6 +334,7 @@ impl MonitorInner {
             active_rt: HashMap::new(),
             logs: VecDeque::with_capacity(MAX_MONITOR_LOGS),
             spark_history: VecDeque::with_capacity(MAX_SPARK_POINTS),
+            last_spark_at: None,
             total_requests: 0,
             error_requests: 0,
             cancelled_requests: 0,
@@ -345,6 +349,7 @@ impl MonitorInner {
             pre_samples: 0,
             last_prefill_done: 0,
             last_prefill_total: 0,
+            last_prefill_cached: 0,
             last_prefill_tok_s: 0.0,
         }
     }
@@ -374,6 +379,16 @@ impl MonitorInner {
                 .count();
             if count > 0 {
                 total += count as f64;
+            }
+        }
+        total
+    }
+
+    fn current_prefill_tok_s(&self) -> f64 {
+        let mut total = 0.0f64;
+        for rt in self.active_rt.values() {
+            if rt.first_token_at.is_none() && rt.prefill_tok_s > 0.0 {
+                total += rt.prefill_tok_s;
             }
         }
         total
@@ -493,6 +508,7 @@ impl ApiMonitor {
                     first_token_at: None,
                     recent_ticks: VecDeque::with_capacity(64),
                     output_chunks: 0,
+                    prefill_tok_s: 0.0,
                     cancel,
                 },
             );
@@ -551,12 +567,15 @@ impl ApiMonitor {
     pub fn record_prefill_progress(&self, id: &str, done: u32, total: u32, tok_s: f64) {
         {
             let mut inner = self.inner.lock().unwrap();
+            if let Some(rt) = inner.active_rt.get_mut(id)
+                && rt.first_token_at.is_none()
+            {
+                rt.prefill_tok_s = tok_s;
+            }
             inner.last_prefill_done = done;
             inner.last_prefill_total = total;
-            inner.last_prefill_tok_s = tok_s;
             if tok_s > 0.0 {
-                inner.pre_sum += tok_s;
-                inner.pre_samples = inner.pre_samples.saturating_add(1);
+                inner.last_prefill_tok_s = tok_s;
             }
             if let Some(req) = inner.find_mut(id) {
                 req.timings.prefill_done = done;
@@ -586,6 +605,7 @@ impl ApiMonitor {
             let (win, avg, cnt) = if let Some(rt) = inner.active_rt.get_mut(id) {
                 if rt.first_token_at.is_none() {
                     rt.first_token_at = Some(now);
+                    rt.prefill_tok_s = 0.0;
                     ttft_ms =
                         Some(now.saturating_duration_since(rt.started_at).as_secs_f64() * 1e3);
                 }
@@ -761,23 +781,43 @@ impl ApiMonitor {
                 inner.dec_sum += decode_tok_s;
                 inner.dec_samples = inner.dec_samples.saturating_add(1);
             }
-            let prefill_tok_s = if ttft_ms > 0.0 && usage.prompt_tokens > 0 {
-                usage.prompt_tokens as f64 / (ttft_ms / 1e3)
+            let uncached_prompt_tokens = usage.prompt_tokens.saturating_sub(metrics.cached_tokens);
+            let prev_prefill = inner
+                .find_mut(id)
+                .map(|r| {
+                    (
+                        r.timings.prefill_done,
+                        r.timings.prefill_total,
+                        r.timings.prefill_tok_s,
+                    )
+                })
+                .unwrap_or((0, 0, 0.0));
+            let prefill_tok_s = if uncached_prompt_tokens == 0 {
+                0.0
+            } else if prev_prefill.2 > 0.0 && prev_prefill.1 == uncached_prompt_tokens {
+                prev_prefill.2
+            } else if ttft_ms > 0.0 {
+                uncached_prompt_tokens as f64 / (ttft_ms / 1e3)
             } else {
                 0.0
             };
             if prefill_tok_s > 0.0 {
                 inner.last_prefill_tok_s = prefill_tok_s;
-                inner.last_prefill_done = usage.prompt_tokens;
-                inner.last_prefill_total = usage.prompt_tokens;
+                inner.last_prefill_done = uncached_prompt_tokens;
+                inner.last_prefill_total = uncached_prompt_tokens;
+                inner.last_prefill_cached = metrics.cached_tokens;
                 inner.pre_sum += prefill_tok_s;
                 inner.pre_samples = inner.pre_samples.saturating_add(1);
+            } else if usage.prompt_tokens > 0 && metrics.cached_tokens > 0 {
+                inner.last_prefill_done = 0;
+                inner.last_prefill_total = 0;
+                inner.last_prefill_cached = metrics.cached_tokens;
             }
 
             let timings = RequestTimings {
                 ttft_ms,
-                prefill_done: usage.prompt_tokens,
-                prefill_total: usage.prompt_tokens,
+                prefill_done: uncached_prompt_tokens,
+                prefill_total: uncached_prompt_tokens,
                 prefill_tok_s,
                 decode_tok_s,
                 win_tok_s: decode_tok_s,
@@ -892,12 +932,14 @@ impl ApiMonitor {
     pub fn record_telemetry_tick(
         &self,
         tel: &TelemetryMetadata,
-    ) -> (f64, u32, u32, f64, MonitorStats) {
+    ) -> (f64, u32, u32, u32, f64, f64, MonitorStats) {
         let mut inner = self.inner.lock().unwrap();
         let dec = inner.current_decode_tok_s();
-        let pre = inner.last_prefill_tok_s;
+        let pre = inner.current_prefill_tok_s();
+        let last_pre = inner.last_prefill_tok_s;
         let pdone = inner.last_prefill_done;
         let ptot = inner.last_prefill_total;
+        let pcached = inner.last_prefill_cached;
         let pt = SparkPoint {
             ts_ms: now_epoch_ms(),
             decode_tok_s: dec,
@@ -905,17 +947,25 @@ impl ApiMonitor {
             expert_hit_pct: tel.expert_hit_pct,
             vram_used_mib: tel.vram_used_mib,
         };
-        if inner.spark_history.len() >= MAX_SPARK_POINTS {
-            inner.spark_history.pop_front();
+        let now = Instant::now();
+        let should_push = inner
+            .last_spark_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_millis(900));
+        if should_push {
+            inner.last_spark_at = Some(now);
+            if inner.spark_history.len() >= MAX_SPARK_POINTS {
+                inner.spark_history.pop_front();
+            }
+            inner.spark_history.push_back(pt);
         }
-        inner.spark_history.push_back(pt);
-        (dec, pdone, ptot, pre, inner.stats())
+        (dec, pdone, ptot, pcached, pre, last_pre, inner.stats())
     }
 
     pub fn build_ui_state_payload<S: InferenceService>(&self, service: &S) -> UiStateResponse {
         let snap = service.ui_state();
         let mut inner = self.inner.lock().unwrap();
         let dec = inner.current_decode_tok_s();
+        let pre = inner.current_prefill_tok_s();
         let stats = inner.stats();
         let active_requests: Vec<ActiveRequestSnippet> = inner
             .requests
@@ -929,15 +979,17 @@ impl ApiMonitor {
                 reasoning: r.reasoning.clone(),
                 win_tok_s: r.timings.win_tok_s,
                 output_tokens: r.timings.completion_tokens,
+                prefill_done: r.timings.prefill_done,
+                prefill_total: r.timings.prefill_total,
+                prefill_tok_s: r.timings.prefill_tok_s,
             })
             .collect();
         let recent_logs: Vec<LogEntry> = inner.logs.iter().cloned().collect();
         if inner.spark_history.is_empty() {
-            let prefill_tok_s = inner.last_prefill_tok_s;
             inner.spark_history.push_back(SparkPoint {
                 ts_ms: now_epoch_ms(),
                 decode_tok_s: dec,
-                prefill_tok_s,
+                prefill_tok_s: pre,
                 expert_hit_pct: snap.telemetry.expert_hit_pct,
                 vram_used_mib: snap.telemetry.vram_used_mib,
             });
@@ -956,9 +1008,11 @@ impl ApiMonitor {
             stats: stats.clone(),
             decode_tok_s: dec,
             avg_decode_tok_s: stats.avg_decode_tok_s,
-            prefill_tok_s: inner.last_prefill_tok_s,
+            prefill_tok_s: pre,
+            last_prefill_tok_s: inner.last_prefill_tok_s,
             prefill_done: inner.last_prefill_done,
             prefill_total: inner.last_prefill_total,
+            prefill_cached: inner.last_prefill_cached,
             active_requests,
             recent_logs,
             sparkline_history,
@@ -991,6 +1045,9 @@ pub struct ActiveRequestSnippet {
     pub reasoning: String,
     pub win_tok_s: f64,
     pub output_tokens: u32,
+    pub prefill_done: u32,
+    pub prefill_total: u32,
+    pub prefill_tok_s: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1008,8 +1065,10 @@ pub struct UiStateResponse {
     pub decode_tok_s: f64,
     pub avg_decode_tok_s: f64,
     pub prefill_tok_s: f64,
+    pub last_prefill_tok_s: f64,
     pub prefill_done: u32,
     pub prefill_total: u32,
+    pub prefill_cached: u32,
     pub active_requests: Vec<ActiveRequestSnippet>,
     pub recent_logs: Vec<LogEntry>,
     pub sparkline_history: Vec<SparkPoint>,
@@ -1069,7 +1128,20 @@ pub async fn get_ui_state<S: InferenceService>(
     headers: HeaderMap,
 ) -> Response {
     let req_id = resolve_request_id(&headers);
-    let payload = state.monitor.build_ui_state_payload(state.service.as_ref());
+    let monitor = Arc::clone(&state.monitor);
+    let service = Arc::clone(&state.service);
+    let payload =
+        match tokio::task::spawn_blocking(move || monitor.build_ui_state_payload(service.as_ref()))
+            .await
+        {
+            Ok(p) => p,
+            Err(_) => {
+                return with_request_id(
+                    (StatusCode::INTERNAL_SERVER_ERROR, "ui state task failed").into_response(),
+                    &req_id,
+                );
+            }
+        };
     with_request_id((StatusCode::OK, Json(payload)).into_response(), &req_id)
 }
 
@@ -1097,9 +1169,27 @@ pub async fn get_ui_events<S: InferenceService>(
                 biased;
                 _ = tx.closed() => return,
                 _ = shutdown.notified() => return,
+                ev = b_rx.recv() => {
+                    match ev {
+                        Ok(msg) => {
+                            if tx
+                                .send(Ok(Event::default().event(msg.event).data(msg.data)))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => return,
+                    }
+                }
                 _ = tick.tick() => {
-                    let snap = service.ui_state();
-                    let (dec, pdone, ptot, pre, stats) =
+                    let svc = Arc::clone(&service);
+                    let Ok(snap) = tokio::task::spawn_blocking(move || svc.ui_state()).await else {
+                        continue;
+                    };
+                    let (dec, pdone, ptot, pcached, pre, last_pre, stats) =
                         monitor.record_telemetry_tick(&snap.telemetry);
                     let payload = json!({
                         "uptime_s": monitor.uptime_secs(),
@@ -1114,8 +1204,10 @@ pub async fn get_ui_events<S: InferenceService>(
                         "decode_tok_s": dec,
                         "avg_decode_tok_s": stats.avg_decode_tok_s,
                         "prefill_tok_s": pre,
+                        "last_prefill_tok_s": last_pre,
                         "prefill_done": pdone,
                         "prefill_total": ptot,
+                        "prefill_cached": pcached,
                     });
                     if let Ok(data) = serde_json::to_string(&payload)
                         && tx
@@ -1124,21 +1216,6 @@ pub async fn get_ui_events<S: InferenceService>(
                             .is_err()
                     {
                         return;
-                    }
-                }
-                ev = b_rx.recv() => {
-                    match ev {
-                        Ok(msg) => {
-                            if tx
-                                .send(Ok(Event::default().event(msg.event).data(msg.data)))
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(broadcast::error::RecvError::Closed) => return,
                     }
                 }
             }
@@ -1384,4 +1461,95 @@ pub async fn demote_ui_model<S: InferenceService>(
         }
     };
     with_request_id(resp, &req_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefill_tok_s_uses_uncached_tokens_and_idles_to_zero() {
+        let mon = ApiMonitor::new(true);
+        let tel = TelemetryMetadata::default();
+
+        mon.start_request(
+            "r-partial".to_string(),
+            "POST",
+            "/v1/messages",
+            "mistral-5-nano".to_string(),
+            true,
+            Value::Null,
+            Vec::new(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        mon.record_prefill_progress("r-partial", 160, 160, 4000.0);
+        let (_, _, _, _, live_pre, _, _) = mon.record_telemetry_tick(&tel);
+        assert!((live_pre - 4000.0).abs() < 1e-6);
+
+        mon.record_text_delta("r-partial", "output", "hi");
+        let (_, _, _, _, after_tok_pre, _, _) = mon.record_telemetry_tick(&tel);
+        assert_eq!(after_tok_pre, 0.0);
+
+        mon.finish_request(
+            "r-partial",
+            "done",
+            200,
+            TokenUsage {
+                prompt_tokens: 15_660,
+                completion_tokens: 10,
+            },
+            GenerationMetrics {
+                ttft_ms: 40.0,
+                dec_tok_s: 110.0,
+                cached_tokens: 15_500,
+                ..GenerationMetrics::default()
+            },
+            Some("end_turn"),
+            None,
+            None,
+        );
+        let rec = mon.get_request("r-partial").unwrap();
+        assert_eq!(rec.timings.prefill_total, 160);
+        assert!((rec.timings.prefill_tok_s - 4000.0).abs() < 1e-6);
+
+        mon.start_request(
+            "r-full-cache".to_string(),
+            "POST",
+            "/v1/messages",
+            "mistral-5-nano".to_string(),
+            true,
+            Value::Null,
+            Vec::new(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        mon.finish_request(
+            "r-full-cache",
+            "done",
+            200,
+            TokenUsage {
+                prompt_tokens: 360_212,
+                completion_tokens: 12,
+            },
+            GenerationMetrics {
+                ttft_ms: 30.0,
+                dec_tok_s: 120.0,
+                cached_tokens: 360_212,
+                ..GenerationMetrics::default()
+            },
+            Some("end_turn"),
+            None,
+            None,
+        );
+        let rec2 = mon.get_request("r-full-cache").unwrap();
+        assert_eq!(rec2.timings.prefill_total, 0);
+        assert_eq!(rec2.timings.prefill_tok_s, 0.0);
+
+        let (_, pdone, ptot, pcached, idle_pre, last_pre, stats) = mon.record_telemetry_tick(&tel);
+        assert_eq!(idle_pre, 0.0);
+        assert!((last_pre - 4000.0).abs() < 1e-6);
+        assert!((stats.avg_prefill_tok_s - 4000.0).abs() < 1e-6);
+        assert_eq!(pdone, 0);
+        assert_eq!(ptot, 0);
+        assert_eq!(pcached, 360_212);
+    }
 }

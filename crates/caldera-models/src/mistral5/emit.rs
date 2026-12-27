@@ -48,48 +48,50 @@ impl Mistral5Model {
         reuse_qx: bool,
         enable_pdl: bool,
     ) -> Result<(), ModelError> {
-        if m <= 8 && self.rt.info.is_sm120() {
-            let q_bytes = m * (w.cols / 32) * MXFP8_QUANT2_BLOCK_BYTES;
-            if w.cols.is_multiple_of(128) && self.scratch.mxfp8_scratch_bytes >= q_bytes {
-                if !reuse_qx {
-                    self.kernels.mxfp8_quantize_x_2term(
-                        stream,
-                        MxFp8QuantizeXParams {
-                            x,
-                            x_dtype: DType::F32,
-                            out_q: self.scratch.mxfp8_scratch,
-                            rows: m as u32,
-                            k: w.cols as u32,
-                            enable_pdl,
-                        },
-                    )?;
-                }
-                self.kernels.mxfp8_decode_gemv_prequant(
+        let q_bytes = m * (w.cols / 32) * MXFP8_QUANT2_BLOCK_BYTES;
+        if m <= 8
+            && self.rt.info.is_sm120()
+            && w.cols.is_multiple_of(128)
+            && self.scratch.mxfp8_scratch_bytes >= q_bytes
+        {
+            if !reuse_qx {
+                self.kernels.mxfp8_quantize_x_2term(
                     stream,
-                    MxFp8DecodeGemvPrequantParams {
-                        qx: self.scratch.mxfp8_scratch,
-                        w: w.ptr,
-                        y,
-                        m: m as u32,
-                        n: w.rows as u32,
-                        k: w.cols as u32,
-                        enable_pdl,
-                    },
-                )?;
-            } else {
-                self.kernels.mxfp8_decode_gemv(
-                    stream,
-                    MxFp8DecodeGemvParams {
+                    MxFp8QuantizeXParams {
                         x,
-                        w: w.ptr,
-                        y,
-                        m: m as u32,
-                        n: w.rows as u32,
+                        x_dtype: DType::F32,
+                        out_q: self.scratch.mxfp8_scratch,
+                        rows: m as u32,
                         k: w.cols as u32,
                         enable_pdl,
                     },
                 )?;
             }
+            self.kernels.mxfp8_decode_gemv_prequant(
+                stream,
+                MxFp8DecodeGemvPrequantParams {
+                    qx: self.scratch.mxfp8_scratch,
+                    w: w.ptr,
+                    y,
+                    m: m as u32,
+                    n: w.rows as u32,
+                    k: w.cols as u32,
+                    enable_pdl,
+                },
+            )?;
+        } else if m <= 4 && self.rt.info.is_sm120() && w.cols.is_multiple_of(128) {
+            self.kernels.mxfp8_decode_gemv(
+                stream,
+                MxFp8DecodeGemvParams {
+                    x,
+                    w: w.ptr,
+                    y,
+                    m: m as u32,
+                    n: w.rows as u32,
+                    k: w.cols as u32,
+                    enable_pdl,
+                },
+            )?;
         } else {
             let can_planes = self.rt.info.is_sm120()
                 && w.cols.is_multiple_of(128)

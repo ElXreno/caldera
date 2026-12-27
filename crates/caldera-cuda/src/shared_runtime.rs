@@ -701,6 +701,7 @@ impl SharedDeviceRuntime {
             crate::vram_broker::VramBrokerSnapshot {
                 budget_bytes: self.vram_config.budget_bytes.unwrap_or(0),
                 headroom_bytes: self.vram_config.headroom_bytes,
+                slab_bytes: self.vram_config.slab_bytes,
                 total_physical_slabs: 0,
                 free_physical_slabs: 0,
                 leased_by_owner: Vec::new(),

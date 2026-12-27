@@ -79,6 +79,35 @@ impl Mistral5Model {
         Ok(())
     }
 
+    pub fn commit_mtp_tok0_from_last_h(
+        &mut self,
+        seq_slot: usize,
+        target_mtp_len: usize,
+        token: u32,
+    ) -> Result<bool, ModelError> {
+        self.ensure_not_demoted()?;
+        let t_c = Instant::now();
+        self.phase_profile.mtp_commit_calls += 1;
+        if seq_slot >= MAX_BATCH {
+            return Err(ModelError::InvalidConfig("invalid seq_slot".into()));
+        }
+        self.rt.bind_current_thread()?;
+        self.flush_pending_verify_routing()?;
+        let cur_mtp_pos = self.seq_states[seq_slot].mtp_pos;
+        if target_mtp_len <= cur_mtp_pos {
+            self.commit_mtp(seq_slot, target_mtp_len);
+            self.phase_profile.mtp_commit_ns += t_c.elapsed().as_nanos() as u64;
+            return Ok(true);
+        }
+        if target_mtp_len != cur_mtp_pos + 1 || !self.seq_states[seq_slot].has_last_h {
+            return Ok(false);
+        }
+        let h_dev = self.seq_states[seq_slot].last_h_final;
+        self.write_mtp_cache_batch_gpu(seq_slot, &[token], h_dev)?;
+        self.phase_profile.mtp_commit_ns += t_c.elapsed().as_nanos() as u64;
+        Ok(true)
+    }
+
     pub fn draft_mtp(
         &mut self,
         seq_slot: usize,

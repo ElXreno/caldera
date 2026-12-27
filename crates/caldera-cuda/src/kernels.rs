@@ -4494,7 +4494,7 @@ impl KernelLibrary {
         if p.m == 0 || p.n == 0 || p.k == 0 {
             return Ok(());
         }
-        if p.m > 8 || !p.k.is_multiple_of(128) {
+        if p.m > 4 || !p.k.is_multiple_of(128) {
             return Err(CudaError::InvalidArg(format!(
                 "invalid mxfp8_decode_gemv args m={} k={}",
                 p.m, p.k

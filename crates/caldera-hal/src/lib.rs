@@ -943,7 +943,7 @@ pub enum RamAction {
     Regrow { target_add_bytes: u64 },
 }
 
-const DEFAULT_REGROW_FREE_BYTES: u64 = 20 * (1 << 30);
+const DEFAULT_REGROW_FREE_BYTES: u64 = 11 * (1 << 30);
 
 pub struct RamBudgetController {
     pub soft_free_bytes: u64,
@@ -977,10 +977,10 @@ pub struct RamBudgetController {
 impl RamBudgetController {
     pub fn new(max_ram_override: Option<u64>) -> Self {
         Self {
-            soft_free_bytes: 12 * (1 << 30),
+            soft_free_bytes: 6 * (1 << 30),
             regrow_free_bytes: DEFAULT_REGROW_FREE_BYTES,
             high_free_bytes: DEFAULT_REGROW_FREE_BYTES,
-            emergency_free_bytes: 4 * (1 << 30),
+            emergency_free_bytes: 3 * (1 << 30),
             chunk_bytes: 128 * (1 << 20),
             shrink_step_bytes: 512 * (1 << 20),
             sustained_pressure_duration: Duration::from_secs(2),
@@ -1641,8 +1641,8 @@ mod tests {
     #[test]
     fn ram_budget_shrink_and_regrow_hysteresis() {
         let mut ctrl = RamBudgetController::new(None);
-        assert_eq!(ctrl.soft_free_bytes, 12 << 30);
-        assert_eq!(ctrl.regrow_free_bytes, 20 << 30);
+        assert_eq!(ctrl.soft_free_bytes, 6 << 30);
+        assert_eq!(ctrl.regrow_free_bytes, 11 << 30);
 
         let mut snap = MemSnapshot {
             mem_total_bytes: 93 << 30,
@@ -1652,30 +1652,40 @@ mod tests {
         let init = ctrl.initial_budget_bytes(&snap, 46 << 30);
         assert_eq!(init, 46 << 30);
 
-        snap.mem_available_bytes = 8 << 30;
+        snap.mem_available_bytes = 12 << 30;
         let t0 = Instant::now();
         assert_eq!(
             ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0),
             RamAction::Hold
         );
         assert_eq!(
-            ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0 + Duration::from_secs(1)),
+            ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0 + Duration::from_secs(3)),
+            RamAction::Hold
+        );
+
+        snap.mem_available_bytes = 5 << 30;
+        assert_eq!(
+            ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0 + Duration::from_secs(4)),
             RamAction::Hold
         );
         assert_eq!(
-            ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0 + Duration::from_secs(2)),
+            ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0 + Duration::from_secs(5)),
+            RamAction::Hold
+        );
+        assert_eq!(
+            ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0 + Duration::from_secs(6)),
             RamAction::Shrink {
                 target_release_bytes: 512 << 20
             }
         );
 
-        snap.mem_available_bytes = 24 << 30;
+        snap.mem_available_bytes = 15 << 30;
         assert_eq!(
-            ctrl.evaluate(&snap, 32 << 30, 46 << 30, t0 + Duration::from_secs(3)),
+            ctrl.evaluate(&snap, 32 << 30, 46 << 30, t0 + Duration::from_secs(7)),
             RamAction::Hold
         );
         assert_eq!(
-            ctrl.evaluate(&snap, 32 << 30, 46 << 30, t0 + Duration::from_secs(15)),
+            ctrl.evaluate(&snap, 32 << 30, 46 << 30, t0 + Duration::from_secs(19)),
             RamAction::Regrow {
                 target_add_bytes: 512 << 20
             }
@@ -1686,7 +1696,7 @@ mod tests {
                 &snap,
                 (32 << 30) + (512 << 20),
                 46 << 30,
-                t0 + Duration::from_millis(15_100)
+                t0 + Duration::from_millis(19_100)
             ),
             RamAction::Hold
         );
@@ -1699,7 +1709,7 @@ mod tests {
         let t0 = Instant::now();
         let mut snap = MemSnapshot {
             mem_total_bytes: 93 << 30,
-            mem_available_bytes: 19 << 30,
+            mem_available_bytes: 13 << 30,
             ..Default::default()
         };
         assert_eq!(
@@ -1707,14 +1717,14 @@ mod tests {
             RamAction::Hold
         );
 
-        snap.mem_available_bytes = 16 << 30;
+        snap.mem_available_bytes = 10 << 30;
         assert_eq!(
             ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0 + Duration::from_millis(500)),
             RamAction::Hold
         );
         assert!(ctrl.mem_avail_rate_bps() < -(3.0 * (1u64 << 30) as f64));
 
-        snap.mem_available_bytes = 13 << 30;
+        snap.mem_available_bytes = 7 << 30;
         assert_eq!(
             ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0 + Duration::from_millis(2500)),
             RamAction::Shrink {
@@ -1723,17 +1733,17 @@ mod tests {
         );
 
         let mut own_growth_ctrl = RamBudgetController::new(None);
-        snap.mem_available_bytes = 19 << 30;
+        snap.mem_available_bytes = 13 << 30;
         assert_eq!(
             own_growth_ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0),
             RamAction::Hold
         );
-        snap.mem_available_bytes = 16 << 30;
+        snap.mem_available_bytes = 10 << 30;
         assert_eq!(
             own_growth_ctrl.evaluate(&snap, 42 << 30, 46 << 30, t0 + Duration::from_millis(500)),
             RamAction::Hold
         );
-        snap.mem_available_bytes = 13 << 30;
+        snap.mem_available_bytes = 7 << 30;
         assert_eq!(
             own_growth_ctrl.evaluate(&snap, 44 << 30, 46 << 30, t0 + Duration::from_millis(2500)),
             RamAction::Hold
@@ -1741,24 +1751,24 @@ mod tests {
 
         let mut suppressed_ctrl = RamBudgetController::new(None);
         suppressed_ctrl.suppress_burst_for(Duration::from_secs(5), t0);
-        snap.mem_available_bytes = 19 << 30;
+        snap.mem_available_bytes = 13 << 30;
         assert_eq!(
             suppressed_ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0),
             RamAction::Hold
         );
-        snap.mem_available_bytes = 13 << 30;
+        snap.mem_available_bytes = 7 << 30;
         assert_eq!(
             suppressed_ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0 + Duration::from_secs(3)),
             RamAction::Hold
         );
 
         let mut transient_ctrl = RamBudgetController::new(None);
-        snap.mem_available_bytes = 19 << 30;
+        snap.mem_available_bytes = 13 << 30;
         assert_eq!(
             transient_ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0),
             RamAction::Hold
         );
-        snap.mem_available_bytes = 13 << 30;
+        snap.mem_available_bytes = 7 << 30;
         assert_eq!(
             transient_ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0 + Duration::from_millis(300)),
             RamAction::Hold
@@ -1769,12 +1779,12 @@ mod tests {
         );
 
         let mut slow_ctrl = RamBudgetController::new(None);
-        snap.mem_available_bytes = 19 << 30;
+        snap.mem_available_bytes = 13 << 30;
         assert_eq!(
             slow_ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0),
             RamAction::Hold
         );
-        snap.mem_available_bytes = 13 << 30;
+        snap.mem_available_bytes = 7 << 30;
         assert_eq!(
             slow_ctrl.evaluate(&snap, 40 << 30, 46 << 30, t0 + Duration::from_secs(60)),
             RamAction::Hold
@@ -1857,7 +1867,7 @@ mod tests {
         let mut psi_ctrl = RamBudgetController::new(None);
         let psi_snap = MemSnapshot {
             mem_total_bytes: 93 << 30,
-            mem_available_bytes: 18 << 30,
+            mem_available_bytes: 9 << 30,
             psi_some_avg10: Some(3.5),
             ..Default::default()
         };
@@ -2074,7 +2084,7 @@ Node 1, zone   Normal      0      0      0      0      0      0      0      0   
         for sec in 0..=10u64 {
             let snap = MemSnapshot {
                 mem_total_bytes: 93 << 30,
-                mem_available_bytes: 16 << 30,
+                mem_available_bytes: 9 << 30,
                 psi_some_avg10: Some(10.66),
                 psi_some_total_us: Some(500_000),
                 ..Default::default()
@@ -2091,7 +2101,7 @@ Node 1, zone   Normal      0      0      0      0      0      0      0      0   
         for sec in 0..=5u64 {
             let snap = MemSnapshot {
                 mem_total_bytes: 93 << 30,
-                mem_available_bytes: 25 << 30,
+                mem_available_bytes: 16 << 30,
                 psi_some_avg10: Some(25.0),
                 psi_some_total_us: Some(total_us),
                 ..Default::default()
@@ -2107,7 +2117,7 @@ Node 1, zone   Normal      0      0      0      0      0      0      0      0   
         burst_ctrl.suppress_burst_for(Duration::from_secs(10), t0);
         let b0 = MemSnapshot {
             mem_total_bytes: 93 << 30,
-            mem_available_bytes: 16 << 30,
+            mem_available_bytes: 9 << 30,
             psi_some_avg10: Some(25.0),
             psi_some_total_us: Some(100_000),
             ..Default::default()
@@ -2128,7 +2138,7 @@ Node 1, zone   Normal      0      0      0      0      0      0      0      0   
         let mut real_ctrl = RamBudgetController::new(None);
         let r0 = MemSnapshot {
             mem_total_bytes: 93 << 30,
-            mem_available_bytes: 16 << 30,
+            mem_available_bytes: 9 << 30,
             psi_some_avg10: Some(0.0),
             psi_some_total_us: Some(1_000_000),
             ..Default::default()

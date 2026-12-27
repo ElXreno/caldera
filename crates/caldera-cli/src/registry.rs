@@ -250,17 +250,17 @@ impl ModelSlot {
         let (vram_mib, host_ram_mib, ctx_size, kv_dtype, in_flight, residency) =
             if let Some(ref svc) = svc_opt {
                 let eng = svc.engine();
+                let (snap, vram_b, host_ram_b, _, _, _) = eng.ui_model_metrics_nonblocking();
                 let vram = if state == ModelSlotState::CoResidentVram {
-                    (eng.vram_used_bytes() as u64) / (1 << 20)
+                    (vram_b as u64) / (1 << 20)
                 } else {
                     0
                 };
                 let host_ram = if state != ModelSlotState::Cold {
-                    (eng.host_ram_used_bytes() as u64) / (1 << 20)
+                    (host_ram_b as u64) / (1 << 20)
                 } else {
                     0
                 };
-                let startup = eng.startup_info();
                 let res = if state == ModelSlotState::CoResidentVram && eng.is_cpu_only() {
                     ModelResidency::WarmRam
                 } else {
@@ -269,8 +269,8 @@ impl ModelSlot {
                 (
                     vram,
                     host_ram,
-                    Some(startup.ctx_size),
-                    Some(kv_dtype_label(startup.kv_dtype).to_string()),
+                    Some(snap.ctx_size),
+                    Some(kv_dtype_label(snap.kv_dtype).to_string()),
                     svc.in_flight(),
                     res,
                 )
@@ -297,6 +297,7 @@ impl ModelSlot {
             last_used_ms,
             aliases: self.entry.aliases.clone(),
             is_default: self.is_default,
+            role: Some("llm".to_string()),
         }
     }
 }
@@ -793,6 +794,13 @@ fn all_slots_cold(slots: &HashMap<String, Arc<ModelSlot>>) -> bool {
     })
 }
 
+fn no_slots_in_vram(slots: &HashMap<String, Arc<ModelSlot>>) -> bool {
+    slots.values().all(|slot| {
+        let inner = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.state != ModelSlotState::CoResidentVram
+    })
+}
+
 fn release_device_if_all_cold(
     slots: &HashMap<String, Arc<ModelSlot>>,
     daemon_slot: &Mutex<Option<Arc<DaemonRuntime>>>,
@@ -895,14 +903,25 @@ impl ModelRegistryService {
         let lifecycle_mu = Arc::new(Mutex::new(()));
         let idle_stop = Arc::new((Mutex::new(false), Condvar::new()));
 
-        let aux_idle_unload_secs = cfg.idle_unload_secs.unwrap_or_else(|| {
-            entries
-                .iter()
-                .filter(|e| e.idle_unload_secs > 0)
-                .map(|e| e.idle_unload_secs)
-                .min()
-                .unwrap_or(0)
-        });
+        let aux_idle_unload_secs = cfg
+            .idle_demote_secs
+            .filter(|&s| s > 0)
+            .or_else(|| {
+                entries
+                    .iter()
+                    .filter(|e| e.idle_demote_secs > 0)
+                    .map(|e| e.idle_demote_secs)
+                    .min()
+            })
+            .or_else(|| cfg.idle_unload_secs.filter(|&s| s > 0))
+            .unwrap_or_else(|| {
+                entries
+                    .iter()
+                    .filter(|e| e.idle_unload_secs > 0)
+                    .map(|e| e.idle_unload_secs)
+                    .min()
+                    .unwrap_or(0)
+            });
         let any_idle = entries
             .iter()
             .any(|e| e.idle_unload_secs > 0 || e.idle_demote_secs > 0)
@@ -955,10 +974,11 @@ impl ModelRegistryService {
 
                     let aux_idle_due = aux_idle_unload_secs > 0
                         && aux_c.as_ref().is_some_and(|a| {
-                            a.has_gpu_handles()
+                            (a.vram_cache_bytes() > 0
+                                || (a.has_gpu_handles() && all_slots_cold(&slots_c)))
                                 && a.idle_ms() >= aux_idle_unload_secs.saturating_mul(1000)
                         })
-                        && all_slots_cold(&slots_c);
+                        && no_slots_in_vram(&slots_c);
 
                     if (!to_unload.is_empty() || !to_demote.is_empty() || aux_idle_due)
                         && let Ok(_life_guard) = lifecycle_c.try_lock()
@@ -1007,13 +1027,27 @@ impl ModelRegistryService {
                         }
                         let aux_still_due = aux_idle_unload_secs > 0
                             && aux_c.as_ref().is_some_and(|a| {
-                                a.has_gpu_handles()
+                                (a.vram_cache_bytes() > 0
+                                    || (a.has_gpu_handles() && all_slots_cold(&slots_c)))
                                     && a.idle_ms() >= aux_idle_unload_secs.saturating_mul(1000)
                             })
-                            && all_slots_cold(&slots_c);
+                            && no_slots_in_vram(&slots_c);
                         if any_unloaded || aux_still_due {
-                            let release_aux = if aux_still_due { aux_c.as_ref() } else { None };
-                            let _ = release_device_if_all_cold(&slots_c, &daemon_c, release_aux);
+                            if all_slots_cold(&slots_c) {
+                                let release_aux = if aux_still_due { aux_c.as_ref() } else { None };
+                                let _ =
+                                    release_device_if_all_cold(&slots_c, &daemon_c, release_aux);
+                            } else if aux_still_due && let Some(aux_ref) = aux_c.as_ref() {
+                                let freed = aux_ref.evict_vram_cache();
+                                if freed > 0
+                                    && let Some(daemon) =
+                                        daemon_c.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                                    && let Ok(broker) = daemon.vram_broker()
+                                {
+                                    let slab = broker.slab_bytes().max(1);
+                                    let _ = broker.reclaim_free_slabs(freed.div_ceil(slab));
+                                }
+                            }
                         }
                     }
 
@@ -2072,23 +2106,7 @@ impl InferenceService for ModelRegistryService {
             .map(|slot| slot.runtime_state())
             .collect();
         if let Some(ref aux) = self.aux {
-            let aux_ram = (aux.pinned_host_bytes() as u64) / (1 << 20);
-            for m in aux.list_models() {
-                out.push(ModelRuntimeState {
-                    id: m.id,
-                    residency: ModelResidency::WarmRam,
-                    active: true,
-                    vram_mib: 0,
-                    ram_mib: aux_ram,
-                    host_ram_mib: aux_ram,
-                    ctx_size: None,
-                    kv_dtype: None,
-                    active_requests: 0,
-                    last_used_ms: 0,
-                    aliases: Vec::new(),
-                    is_default: false,
-                });
-            }
+            out.extend(aux.model_runtime_states());
         }
         out
     }
@@ -2115,7 +2133,7 @@ impl InferenceService for ModelRegistryService {
                 continue;
             }
             if let Some(svc) = svc_opt {
-                let ui = svc.ui_state();
+                let ui = svc.ui_state_with_aux(false);
                 if vram_total_mib == 0 {
                     vram_total_mib = ui.hardware.vram_total_mib;
                 }
@@ -2124,6 +2142,11 @@ impl InferenceService for ModelRegistryService {
                 vram_kv_mib = vram_kv_mib.saturating_add(ui.hardware.vram_kv_mib);
                 all_slots.extend(ui.slots);
             }
+        }
+
+        if let Some(ref aux) = self.aux {
+            let aux_vram_mib = (aux.vram_cache_bytes() as u64) / (1 << 20);
+            vram_weights_mib = vram_weights_mib.saturating_add(aux_vram_mib);
         }
 
         if vram_total_mib == 0 {

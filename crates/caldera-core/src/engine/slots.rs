@@ -897,27 +897,35 @@ impl Drop for VerifySessionGuard<'_> {
 
 pub(crate) struct DecodePhaseGuard<'a> {
     coord: &'a BatchCoordinator,
-    slot: usize,
+    slot: Option<usize>,
 }
 
 impl<'a> DecodePhaseGuard<'a> {
     pub(crate) fn enter(coord: &'a BatchCoordinator, slot: usize) -> Self {
         coord.set_in_decode(slot, true);
-        Self { coord, slot }
+        Self {
+            coord,
+            slot: Some(slot),
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.slot = None;
     }
 
     pub(crate) fn ensure_active(&mut self, new_slot: usize) {
         let mut st = self.coord.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut changed = false;
-        if self.slot != new_slot {
-            if st.in_decode[self.slot] {
-                st.in_decode[self.slot] = false;
-                changed = true;
-            }
-            self.slot = new_slot;
+        if let Some(old_slot) = self.slot
+            && old_slot != new_slot
+            && st.in_decode[old_slot]
+        {
+            st.in_decode[old_slot] = false;
+            changed = true;
         }
-        if !st.in_decode[self.slot] {
-            st.in_decode[self.slot] = true;
+        self.slot = Some(new_slot);
+        if !st.in_decode[new_slot] {
+            st.in_decode[new_slot] = true;
             changed = true;
         }
         if changed {
@@ -928,7 +936,9 @@ impl<'a> DecodePhaseGuard<'a> {
 
 impl Drop for DecodePhaseGuard<'_> {
     fn drop(&mut self) {
-        self.coord.set_in_decode(self.slot, false);
+        if let Some(slot) = self.slot {
+            self.coord.set_in_decode(slot, false);
+        }
     }
 }
 

@@ -591,6 +591,7 @@ async fn collect_openai_response(
     let mut metrics = GenerationMetrics::default();
     let mut completed = false;
     let mut saw_done = false;
+    let mut saw_metrics = false;
 
     if shutdown_flag.load(Ordering::Acquire) {
         cancel.store(true, Ordering::Release);
@@ -668,6 +669,10 @@ async fn collect_openai_response(
                         arguments: args,
                     },
                 });
+            }
+            GenerationEvent::Metrics(m) => {
+                metrics = m;
+                saw_metrics = true;
             }
             GenerationEvent::Done(summary) => {
                 usage = summary.usage;
@@ -814,7 +819,7 @@ async fn collect_openai_response(
             },
             finish_reason: final_stop,
         }],
-        usage: if saw_done {
+        usage: if saw_done || saw_metrics {
             OpenAiUsage::from_usage_and_metrics(usage, metrics)
         } else {
             OpenAiUsage::from(usage)
@@ -856,6 +861,7 @@ async fn drive_openai_sse(
     let mut streamed_chunks = 0u32;
     let mut finished = false;
     let mut last_usage = TokenUsage::default();
+    let mut last_metrics = GenerationMetrics::default();
 
     if shutdown_flag.load(Ordering::Acquire) {
         cancel.store(true, Ordering::Release);
@@ -1418,6 +1424,9 @@ async fn drive_openai_sse(
                     return;
                 }
             }
+            GenerationEvent::Metrics(m) => {
+                last_metrics = m;
+            }
             GenerationEvent::Done(summary) => {
                 last_usage = summary.usage;
                 if !sent_any_chunk {
@@ -1654,7 +1663,7 @@ async fn drive_openai_sse(
                         created,
                         model: model.clone(),
                         choices: Vec::new(),
-                        usage: Some(OpenAiUsage::from(usage)),
+                        usage: Some(OpenAiUsage::from_usage_and_metrics(usage, last_metrics)),
                     };
                     let _ = send_json_event(&tx, &usage_chunk).await;
                 }
@@ -1666,7 +1675,7 @@ async fn drive_openai_sse(
                     "/v1/chat/completions",
                     200,
                     usage,
-                    GenerationMetrics::default(),
+                    last_metrics,
                     "length",
                 );
                 monitor.finish_request(
@@ -1674,7 +1683,7 @@ async fn drive_openai_sse(
                     "done",
                     200,
                     usage,
-                    GenerationMetrics::default(),
+                    last_metrics,
                     Some("length"),
                     None,
                     None,

@@ -82,6 +82,7 @@ pub enum LoopAction {
     Observed,
     NudgeBanToken(u32),
     ForceCloseAndRollback { rollback_tokens: usize },
+    Terminate,
 }
 
 pub struct Ngram4Index {
@@ -127,8 +128,13 @@ impl Ngram4Index {
     }
 
     pub fn draft(&self, ctx: &[u32], k: usize, out: &mut Vec<u32>) {
+        self.draft_min_match(ctx, 4, k, out);
+    }
+
+    pub fn draft_min_match(&self, ctx: &[u32], min_match: usize, k: usize, out: &mut Vec<u32>) {
         out.clear();
-        if ctx.len() < 4 {
+        let m = min_match.max(4);
+        if ctx.len() < m || k == 0 {
             return;
         }
         let n = ctx.len();
@@ -138,14 +144,10 @@ impl Ngram4Index {
             return;
         }
         let pos = hit as usize;
-        if pos < 3 || pos + 1 >= self.tokens.len() {
+        if pos + 1 < m || pos + 1 >= self.tokens.len() {
             return;
         }
-        if self.tokens[pos - 3] == ctx[n - 4]
-            && self.tokens[pos - 2] == ctx[n - 3]
-            && self.tokens[pos - 1] == ctx[n - 2]
-            && self.tokens[pos] == ctx[n - 1]
-        {
+        if self.tokens[pos + 1 - m..=pos] == ctx[n - m..n] {
             let avail = (self.tokens.len() - pos - 1).min(k);
             out.extend_from_slice(&self.tokens[pos + 1..pos + 1 + avail]);
         }
@@ -158,11 +160,13 @@ pub struct ConservativeLoopBreaker {
     pub max_novel_tokens: usize,
     pub min_self_overlap: f32,
     pub min_median_pmax: f32,
+    pub max_nudges_before_terminate: u32,
     tail_tokens: Vec<u32>,
     tail_pmax: Vec<f32>,
     nudges_fired: u32,
     tokens_since_nudge: usize,
     tokens_since_second_nudge: usize,
+    clean_streak: usize,
     scratch_prev_set: HashSet<u32>,
     scratch_novel: Vec<u32>,
     scratch_prev_4g: HashSet<[u32; 4]>,
@@ -176,11 +180,13 @@ impl ConservativeLoopBreaker {
             max_novel_tokens: 3,
             min_self_overlap: 0.85,
             min_median_pmax: 0.75,
+            max_nudges_before_terminate: 6,
             tail_tokens: Vec::with_capacity(1024),
             tail_pmax: Vec::with_capacity(1024),
             nudges_fired: 0,
             tokens_since_nudge: 0,
             tokens_since_second_nudge: 0,
+            clean_streak: 0,
             scratch_prev_set: HashSet::with_capacity(256),
             scratch_novel: Vec::with_capacity(8),
             scratch_prev_4g: HashSet::with_capacity(256),
@@ -193,60 +199,73 @@ impl ConservativeLoopBreaker {
         self.nudges_fired = 0;
         self.tokens_since_nudge = 0;
         self.tokens_since_second_nudge = 0;
+        self.clean_streak = 0;
     }
 
-    pub fn observe_generated(
-        &mut self,
-        token: u32,
-        p_max: f32,
-        in_buffered_think: bool,
-    ) -> LoopAction {
-        if self.mode == LoopBreakerMode::Off {
-            return LoopAction::None;
-        }
-        self.tail_tokens.push(token);
-        self.tail_pmax.push(p_max);
-        self.tokens_since_nudge += 1;
-        if self.nudges_fired >= 2 {
-            self.tokens_since_second_nudge += 1;
-        }
-
-        let min_len = self.window.saturating_mul(2);
-        if self.tail_tokens.len() > min_len.saturating_mul(2) && min_len > 0 {
-            let drop_n = self.tail_tokens.len() - min_len;
-            self.tail_tokens.drain(..drop_n);
-            self.tail_pmax.drain(..drop_n);
-        }
-
+    pub fn predict_next_cycle_token(&self, fallback: u32) -> u32 {
         let n = self.tail_tokens.len();
-        if n < min_len || self.window == 0 {
-            return LoopAction::None;
+        for p in 1..=64usize {
+            if n >= p * 2 && self.tail_tokens[n - p..n] == self.tail_tokens[n - p * 2..n - p] {
+                return self.tail_tokens[n - p];
+            }
         }
+        for k in [8usize, 4usize] {
+            if n <= k {
+                continue;
+            }
+            let needle = &self.tail_tokens[n - k..n];
+            let mut i = n - 1;
+            while i >= k {
+                if self.tail_tokens[i - k..i] == *needle {
+                    return self.tail_tokens[i];
+                }
+                i -= 1;
+            }
+        }
+        fallback
+    }
 
-        let can_act = match self.mode {
-            LoopBreakerMode::Off => false,
-            LoopBreakerMode::Observe => true,
-            LoopBreakerMode::Nudge => self.tokens_since_nudge >= 32,
-            LoopBreakerMode::Full => {
-                if self.nudges_fired < 2 {
-                    self.tokens_since_nudge >= 32
-                } else {
-                    (in_buffered_think && self.tokens_since_second_nudge >= self.window)
-                        || self.tokens_since_nudge >= 32
+    fn has_exact_period_loop(&self) -> bool {
+        let n = self.tail_tokens.len();
+        if self.window == 0 {
+            return false;
+        }
+        let min_span = (self.window / 2).clamp(16, 128);
+        if n < min_span {
+            return false;
+        }
+        for p in 1..=64usize {
+            let span = (p * 6).max(min_span);
+            if n < span {
+                continue;
+            }
+            if self.tail_tokens[n - span + p..n] == self.tail_tokens[n - span..n - p] {
+                let slice_pmax = &self.tail_pmax[n - span..n];
+                let low_count = slice_pmax
+                    .iter()
+                    .filter(|&&pm| pm.total_cmp(&self.min_median_pmax).is_lt())
+                    .count();
+                if low_count <= slice_pmax.len() / 2 {
+                    return true;
                 }
             }
-        };
-        if !can_act {
-            return LoopAction::None;
         }
+        false
+    }
 
+    fn has_window_overlap_loop(&mut self) -> bool {
+        let n = self.tail_tokens.len();
+        let min_len = self.window.saturating_mul(2);
+        if n < min_len || self.window == 0 {
+            return false;
+        }
         let curr_pmax = &self.tail_pmax[n - self.window..n];
         let low_count = curr_pmax
             .iter()
             .filter(|&&p| p.total_cmp(&self.min_median_pmax).is_lt())
             .count();
         if low_count > curr_pmax.len() / 2 {
-            return LoopAction::None;
+            return false;
         }
 
         let prev = &self.tail_tokens[n - 2 * self.window..n - self.window];
@@ -259,7 +278,7 @@ impl ConservativeLoopBreaker {
             if !self.scratch_prev_set.contains(&t) && !self.scratch_novel.contains(&t) {
                 self.scratch_novel.push(t);
                 if self.scratch_novel.len() > self.max_novel_tokens {
-                    return LoopAction::None;
+                    return false;
                 }
             }
         }
@@ -280,20 +299,91 @@ impl ConservativeLoopBreaker {
         } else {
             0.0
         };
-        if overlap < self.min_self_overlap {
+        overlap >= self.min_self_overlap
+    }
+
+    pub fn observe_generated(
+        &mut self,
+        token: u32,
+        p_max: f32,
+        in_buffered_think: bool,
+    ) -> LoopAction {
+        if self.mode == LoopBreakerMode::Off {
             return LoopAction::None;
         }
+        self.tail_tokens.push(token);
+        self.tail_pmax.push(p_max);
+        self.tokens_since_nudge += 1;
+        if self.nudges_fired >= 2 {
+            self.tokens_since_second_nudge += 1;
+        }
+
+        let min_len = self.window.saturating_mul(2);
+        let retain_cap = min_len.max(256);
+        if self.tail_tokens.len() > retain_cap.saturating_mul(2) && retain_cap > 0 {
+            let drop_n = self.tail_tokens.len() - retain_cap;
+            self.tail_tokens.drain(..drop_n);
+            self.tail_pmax.drain(..drop_n);
+        }
+
+        if self.window == 0 {
+            return LoopAction::None;
+        }
+
+        let can_act = match self.mode {
+            LoopBreakerMode::Off => false,
+            LoopBreakerMode::Observe => true,
+            LoopBreakerMode::Nudge => self.tokens_since_nudge >= 32,
+            LoopBreakerMode::Full => {
+                if self.nudges_fired < 2 {
+                    self.tokens_since_nudge >= 32
+                } else {
+                    (in_buffered_think && self.tokens_since_second_nudge >= self.window)
+                        || self.tokens_since_nudge >= 32
+                }
+            }
+        };
+        if !can_act {
+            return LoopAction::None;
+        }
+
+        let is_loop = self.has_exact_period_loop() || self.has_window_overlap_loop();
+        if !is_loop {
+            self.clean_streak = self.clean_streak.saturating_add(1);
+            if self.clean_streak >= 64 {
+                self.nudges_fired = 0;
+                self.tokens_since_second_nudge = 0;
+            }
+            return LoopAction::None;
+        }
+        self.clean_streak = 0;
+        let ban_token = self.predict_next_cycle_token(token);
 
         match self.mode {
             LoopBreakerMode::Off => LoopAction::None,
             LoopBreakerMode::Observe => LoopAction::Observed,
             LoopBreakerMode::Nudge => {
-                if self.tokens_since_nudge >= 32 {
+                if self.tokens_since_nudge < 32 {
+                    return LoopAction::None;
+                }
+                if self.nudges_fired < self.max_nudges_before_terminate {
                     self.nudges_fired += 1;
                     self.tokens_since_nudge = 0;
-                    LoopAction::NudgeBanToken(token)
+                    if self.nudges_fired == 2 {
+                        self.tokens_since_second_nudge = 0;
+                    }
+                    LoopAction::NudgeBanToken(ban_token)
                 } else {
-                    LoopAction::None
+                    self.tokens_since_nudge = 0;
+                    if in_buffered_think {
+                        self.nudges_fired = 0;
+                        self.tokens_since_second_nudge = 0;
+                        LoopAction::ForceCloseAndRollback {
+                            rollback_tokens: self.window * 2,
+                        }
+                    } else {
+                        LoopAction::Terminate
+                    }
                 }
             }
             LoopBreakerMode::Full => {
@@ -304,7 +394,7 @@ impl ConservativeLoopBreaker {
                         if self.nudges_fired == 2 {
                             self.tokens_since_second_nudge = 0;
                         }
-                        return LoopAction::NudgeBanToken(token);
+                        return LoopAction::NudgeBanToken(ban_token);
                     }
                     return LoopAction::None;
                 }
@@ -315,9 +405,13 @@ impl ConservativeLoopBreaker {
                         rollback_tokens: self.window * 2,
                     }
                 } else if self.tokens_since_nudge >= 32 {
+                    if !in_buffered_think && self.nudges_fired >= self.max_nudges_before_terminate {
+                        self.tokens_since_nudge = 0;
+                        return LoopAction::Terminate;
+                    }
                     self.nudges_fired += 1;
                     self.tokens_since_nudge = 0;
-                    LoopAction::NudgeBanToken(token)
+                    LoopAction::NudgeBanToken(ban_token)
                 } else {
                     LoopAction::None
                 }
@@ -543,6 +637,64 @@ mod tests {
         }
         assert!(saw_nudge);
         assert!(saw_rollback);
+    }
+
+    #[test]
+    fn loop_breaker_predicts_next_cycle_token_and_terminates_hex_loop() {
+        let pattern: [u32; 20] = [
+            100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116,
+            117, 118, 119,
+        ];
+        let mut lb_out = ConservativeLoopBreaker::new(LoopBreakerMode::Nudge);
+        let mut nudges = Vec::new();
+        let mut terminated_at = None;
+        for step in 0..500 {
+            let tok = pattern[step % pattern.len()];
+            let expected_next = pattern[(step + 1) % pattern.len()];
+            match lb_out.observe_generated(tok, 0.98, false) {
+                LoopAction::NudgeBanToken(ban) => {
+                    assert_eq!(ban, expected_next);
+                    assert_ne!(ban, tok);
+                    nudges.push(step);
+                }
+                LoopAction::Terminate => {
+                    terminated_at = Some(step);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(nudges.len(), 6);
+        assert!(nudges[0] < 160);
+        assert!(terminated_at.is_some_and(|s| s < 380));
+
+        let mut lb_think = ConservativeLoopBreaker::new(LoopBreakerMode::Nudge);
+        let mut saw_force_close = false;
+        for step in 0..500 {
+            let tok = pattern[step % pattern.len()];
+            if matches!(
+                lb_think.observe_generated(tok, 0.98, true),
+                LoopAction::ForceCloseAndRollback { .. }
+            ) {
+                saw_force_close = true;
+                break;
+            }
+        }
+        assert!(saw_force_close);
+    }
+
+    #[test]
+    fn ngram4_draft_min_match_requires_full_suffix_and_returns_continuation() {
+        let mut idx = Ngram4Index::new(16, 1024);
+        let seq: Vec<u32> = (10..30).collect();
+        for &t in &seq {
+            idx.push(t);
+        }
+        let mut out = Vec::new();
+        idx.draft_min_match(&[99, 98, 14, 15, 16, 17], 6, 7, &mut out);
+        assert!(out.is_empty());
+        idx.draft_min_match(&[12, 13, 14, 15, 16, 17], 6, 7, &mut out);
+        assert_eq!(out, vec![18, 19, 20, 21, 22, 23, 24]);
     }
 
     #[test]

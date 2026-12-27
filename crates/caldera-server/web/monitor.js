@@ -24,6 +24,10 @@
     return Number(v).toFixed(digits);
   }
 
+  function fmtInt(v) {
+    return Math.round(Number(v) || 0).toLocaleString("en-US");
+  }
+
   function init() {
     els.search = document.getElementById("req-search");
     els.listMeta = document.getElementById("req-list-meta");
@@ -165,40 +169,22 @@
         const sel = r.id === state.selectedId ? " selected" : "";
         const tokRate = r.status === "active" ? r.win_tok_s || r.decode_tok_s : r.decode_tok_s;
         return (
-          '<div class="req-row' +
-          sel +
-          '" data-rid="' +
-          esc(r.id) +
-          '">' +
+          '<div class="req-row' + sel + '" data-rid="' + esc(r.id) + '">' +
           '<div class="req-row-top">' +
-          '<span class="req-row-id">' +
-          esc(r.id) +
-          "</span>" +
-          '<span class="status-pill ' +
-          esc(r.status) +
-          '">' +
-          esc(r.status) +
-          "</span>" +
+          '<span class="req-row-id">' + esc(r.id) + "</span>" +
+          '<span class="status-tag ' + esc(r.status) + '">' + esc(r.status) + "</span>" +
+          "</div>" +
+          '<div class="req-row-bot">' +
+          '<span class="req-row-sub">' + esc(r.method + " " + r.path) + "</span>" +
+          '<span class="req-row-sub">' + esc(r.model || "--") + "</span>" +
           "</div>" +
           '<div class="req-row-bot">' +
           '<span class="req-row-sub">' +
-          esc(r.method + " " + r.path) +
+          fmtNum(tokRate, 1) + " tok/s / " +
+          fmtInt(r.prompt_tokens || 0) + " in / " +
+          fmtInt(r.completion_tokens || 0) + " out" +
           "</span>" +
-          '<span class="req-row-sub">' +
-          esc(r.model || "--") +
-          "</span>" +
-          "</div>" +
-          '<div class="req-row-bot">' +
-          '<span class="req-row-sub">' +
-          fmtNum(tokRate, 1) +
-          " tok/s | " +
-          (r.prompt_tokens || 0) +
-          "->" +
-          (r.completion_tokens || 0) +
-          "</span>" +
-          '<span class="req-row-sub">' +
-          fmtNum(r.duration_ms, 0) +
-          " ms</span>" +
+          '<span class="req-row-sub">' + fmtInt(r.duration_ms || 0) + " ms</span>" +
           "</div>" +
           "</div>"
         );
@@ -253,7 +239,7 @@
     if (!rec) {
       if (els.detStatus) {
         els.detStatus.textContent = "--";
-        els.detStatus.className = "status-pill";
+        els.detStatus.className = "status-tag";
       }
       if (els.detId) els.detId.textContent = "Select a request";
       if (els.detModel) els.detModel.textContent = "--";
@@ -266,7 +252,7 @@
 
     if (els.detStatus) {
       els.detStatus.textContent = rec.status;
-      els.detStatus.className = "status-pill " + rec.status;
+      els.detStatus.className = "status-tag " + rec.status;
     }
     if (els.detId) els.detId.textContent = rec.id;
     if (els.detModel) els.detModel.textContent = rec.model || "--";
@@ -274,16 +260,22 @@
     if (els.detCancel) els.detCancel.hidden = rec.status !== "active";
 
     const t = rec.timings || {};
+    const prefillLabel =
+      t.prefill_tok_s > 0
+        ? fmtNum(t.prefill_tok_s, 1) + " tok/s"
+        : t.cached_tok > 0
+          ? "cached"
+          : "--";
     const rows = [
       ["ttft_ms", fmtNum(t.ttft_ms, 1)],
-      ["prefill_tok_s", fmtNum(t.prefill_tok_s, 1)],
+      ["prefill", prefillLabel],
+      ["prefill_new", fmtInt(t.prefill_total || 0)],
+      ["cached_tok", fmtInt(t.cached_tok || 0)],
+      ["prompt_tok", fmtInt(t.prompt_tokens || 0)],
+      ["output_tok", fmtInt(t.completion_tokens || 0)],
       ["decode_tok_s", fmtNum(t.decode_tok_s, 1)],
       ["win_tok_s", fmtNum(t.win_tok_s, 1)],
-      ["avg_tok_s", fmtNum(t.avg_tok_s, 1)],
-      ["prompt_tokens", String(t.prompt_tokens || 0)],
-      ["cached_tok", String(t.cached_tok || 0)],
-      ["output_tokens", String(t.completion_tokens || 0)],
-      ["expert_hit_pct", fmtNum(t.expert_hit_pct, 1) + "%"],
+      ["expert_hit", fmtNum(t.expert_hit_pct, 1) + "%"],
       ["mtp_acc", fmtNum(t.mtp_acc, 2)],
       ["batch", String(t.batch || 1)],
       ["duration_ms", fmtNum(rec.duration_ms, 1)],

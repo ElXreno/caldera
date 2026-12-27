@@ -82,8 +82,8 @@ pub struct HostMemoryBrokerConfig {
 impl Default for HostMemoryBrokerConfig {
     fn default() -> Self {
         Self {
-            soft_free_bytes: 12 * (1 << 30),
-            regrow_free_bytes: 20 * (1 << 30),
+            soft_free_bytes: 6 * (1 << 30),
+            regrow_free_bytes: 11 * (1 << 30),
             chunk_bytes: 128 * (1 << 20),
             shrink_step_bytes: 512 * (1 << 20),
             sustained_pressure_duration: Duration::from_secs(2),
@@ -876,7 +876,7 @@ mod tests {
         );
 
         let psi_snap = MemSnapshot {
-            cgroup_memory_current: Some(14 << 30),
+            cgroup_memory_current: Some(23 << 30),
             psi_some_avg10: Some(5.5),
             ..calm_snap
         };
@@ -980,7 +980,7 @@ mod tests {
         let t0 = Instant::now() + Duration::from_secs(6);
         let tight = MemSnapshot {
             mem_total_bytes: 93 << 30,
-            mem_available_bytes: 8 << 30,
+            mem_available_bytes: 5 << 30,
             cgroup_memory_max: Some(88 << 30),
             cgroup_memory_current: Some(72 << 30),
             cgroup_inactive_file_bytes: Some(10 << 30),
