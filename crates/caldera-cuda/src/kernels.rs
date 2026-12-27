@@ -1047,7 +1047,7 @@ const MX8_TMA_SMEM_BYTES: u32 = 86_048;
 const MX8_CPASYNC_SMEM_BYTES: u32 = 70_656;
 const W4A8_BT64_SMEM_BYTES: u32 = 37_376;
 const W4A8_BT96_SMEM_BYTES: u32 = 45_824;
-const VHEAD_SCRATCH_STRUCT_BYTES: usize = 33_024;
+const VHEAD_SCRATCH_STRUCT_BYTES: usize = 33_280;
 const NVFP4_TMA_SMEM_BYTES: u32 = 85_120;
 const NVFP4_DECODE_ATTN_SMEM_BYTES: u32 = 13_312;
 const QWEN4_I8_TMA_SMEM_BYTES: u32 = 68_608;
@@ -2172,6 +2172,8 @@ pub struct KernelLibrary {
     mxfp8_quantize_x_2term_sfatom_fn: Option<CuFunction>,
     mxfp8_decode_gemv_fn: Option<CuFunction>,
     mxfp8_decode_gemv_prequant_fn: Option<CuFunction>,
+    mxfp8_decode_gemv_prequant_cpasync_r16_fn: Option<CuFunction>,
+    mxfp8_decode_gemv_prequant_cpasync_r8_fn: Option<CuFunction>,
     mxfp8_subset_lm_head_block_argmax_fn: Option<CuFunction>,
     mxfp8_subset_argmax_reduce_fn: Option<CuFunction>,
     mxfp8_prefill_gemm_qmma_64x32_fn: Option<CuFunction>,
@@ -2761,6 +2763,8 @@ impl KernelLibrary {
                 mxfp8_quantize_x_2term_sfatom_fn,
                 mxfp8_decode_gemv_fn,
                 mxfp8_decode_gemv_prequant_fn,
+                mxfp8_decode_gemv_prequant_cpasync_r16_fn,
+                mxfp8_decode_gemv_prequant_cpasync_r8_fn,
                 mxfp8_subset_lm_head_block_argmax_fn,
                 mxfp8_subset_argmax_reduce_fn,
                 mxfp8_prefill_gemm_qmma_64x32_fn,
@@ -2801,6 +2805,16 @@ impl KernelLibrary {
                         }
                         Some(f)
                     },
+                    Some(load_module_fn(
+                        rt,
+                        m,
+                        "mxfp8_decode_gemv_prequant_cpasync_r16",
+                    )?),
+                    Some(load_module_fn(
+                        rt,
+                        m,
+                        "mxfp8_decode_gemv_prequant_cpasync_r8",
+                    )?),
                     Some(load_module_fn(rt, m, "mxfp8_subset_lm_head_block_argmax")?),
                     Some(load_module_fn(rt, m, "mxfp8_subset_argmax_reduce")?),
                     Some(load_module_fn(rt, m, "mxfp8_prefill_gemm_qmma_64x32")?),
@@ -2867,7 +2881,7 @@ impl KernelLibrary {
                 (
                     None, None, None, None, None, None, None, None, None, None, None, None, None,
                     None, None, None, None, None, None, None, None, None, None, None, None, None,
-                    None, None, None, None, None, None,
+                    None, None, None, None, None, None, None, None,
                 )
             };
 
@@ -3303,6 +3317,8 @@ impl KernelLibrary {
                 mxfp8_quantize_x_2term_sfatom_fn,
                 mxfp8_decode_gemv_fn,
                 mxfp8_decode_gemv_prequant_fn,
+                mxfp8_decode_gemv_prequant_cpasync_r16_fn,
+                mxfp8_decode_gemv_prequant_cpasync_r8_fn,
                 mxfp8_subset_lm_head_block_argmax_fn,
                 mxfp8_subset_argmax_reduce_fn,
                 mxfp8_prefill_gemm_qmma_64x32_fn,
@@ -3572,6 +3588,14 @@ impl KernelLibrary {
             (
                 "mxfp8_decode_gemv_prequant",
                 self.mxfp8_decode_gemv_prequant_fn,
+            ),
+            (
+                "mxfp8_decode_gemv_prequant_cpasync_r16",
+                self.mxfp8_decode_gemv_prequant_cpasync_r16_fn,
+            ),
+            (
+                "mxfp8_decode_gemv_prequant_cpasync_r8",
+                self.mxfp8_decode_gemv_prequant_cpasync_r8_fn,
             ),
             (
                 "mxfp8_subset_lm_head_block_argmax",
@@ -4652,6 +4676,41 @@ impl KernelLibrary {
             CudaError::Unsupported("MXFP8 QMMA.SF.16832.F32 requires SM120".to_string())
         })?;
         let mut pdl = u32::from(p.enable_pdl);
+        if p.k.is_multiple_of(512) && (p.w & 15) == 0 {
+            if p.n >= 256
+                && p.n <= 1024
+                && p.n.is_multiple_of(8)
+                && let Some(r8_fn) = self.mxfp8_decode_gemv_prequant_cpasync_r8_fn
+            {
+                let mut args: [*mut c_void; 7] = [
+                    &mut p.qx as *mut CuDevicePtr as *mut c_void,
+                    &mut p.w as *mut CuDevicePtr as *mut c_void,
+                    &mut p.y as *mut CuDevicePtr as *mut c_void,
+                    &mut p.m as *mut u32 as *mut c_void,
+                    &mut p.n as *mut u32 as *mut c_void,
+                    &mut p.k as *mut u32 as *mut c_void,
+                    &mut pdl as *mut u32 as *mut c_void,
+                ];
+                let cfg = PdlLaunchConfig::new([p.n / 8, 1, 1], [256, 1, 1], 0, p.enable_pdl);
+                return unsafe { cfg.launch(&self.rt, r8_fn, stream, &mut args) };
+            }
+            if p.n >= 65536
+                && p.n.is_multiple_of(16)
+                && let Some(r16_fn) = self.mxfp8_decode_gemv_prequant_cpasync_r16_fn
+            {
+                let mut args: [*mut c_void; 7] = [
+                    &mut p.qx as *mut CuDevicePtr as *mut c_void,
+                    &mut p.w as *mut CuDevicePtr as *mut c_void,
+                    &mut p.y as *mut CuDevicePtr as *mut c_void,
+                    &mut p.m as *mut u32 as *mut c_void,
+                    &mut p.n as *mut u32 as *mut c_void,
+                    &mut p.k as *mut u32 as *mut c_void,
+                    &mut pdl as *mut u32 as *mut c_void,
+                ];
+                let cfg = PdlLaunchConfig::new([p.n / 16, 1, 1], [256, 1, 1], 0, p.enable_pdl);
+                return unsafe { cfg.launch(&self.rt, r16_fn, stream, &mut args) };
+            }
+        }
         let grid_x = p.n.div_ceil(16);
         let n_chunks = p.k / 128;
         let split_k: u32 = if p.n <= 1024 && n_chunks >= 8 {

@@ -6730,9 +6730,14 @@ extern "C" __global__ void mxfp8_decode_gemv(
     pdl_launch_dependents(pdl);
 }
 
-__device__ __forceinline__ u32 ld_global_cs_u32(const u32* p) {
+__device__ __forceinline__ void cp_async_ca_16(void* smem_ptr, const void* glob_ptr) {
+    u32 smem_addr = (u32)__cvta_generic_to_shared(smem_ptr);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(glob_ptr));
+}
+
+__device__ __forceinline__ u32 ld_global_nc_u32(const u32* p) {
     u32 v;
-    asm volatile("ld.global.cs.u32 %0, [%1];\n" : "=r"(v) : "l"(p));
+    asm volatile("ld.global.nc.u32 %0, [%1];\n" : "=r"(v) : "l"(p));
     return v;
 }
 
@@ -6787,8 +6792,8 @@ extern "C" __global__ void mxfp8_decode_gemv_prequant(
             #pragma unroll
             for (u32 r = 0u; r < 16u; ++r) {
                 const u32* src = (const u32*)(row_ptr + (u64)r * row_stride);
-                my_w[r * 36u + lane] = ld_global_cs_u32(src + lane);
-                if (lane == 0u) my_w[r * 36u + 32u] = ld_global_cs_u32(src + 32u);
+                my_w[r * 36u + lane] = ld_global_nc_u32(src + lane);
+                if (lane == 0u) my_w[r * 36u + 32u] = ld_global_nc_u32(src + 32u);
             }
         } else {
             for (u32 r = 0u; r < 16u; ++r) {
@@ -6797,8 +6802,8 @@ extern "C" __global__ void mxfp8_decode_gemv_prequant(
                     const u8* src_b = w + ((u64)rg * n_chunks + ch) * 132ull;
                     if (w_aligned) {
                         const u32* src = (const u32*)src_b;
-                        my_w[r * 36u + lane] = ld_global_cs_u32(src + lane);
-                        if (lane == 0u) my_w[r * 36u + 32u] = ld_global_cs_u32(src + 32u);
+                        my_w[r * 36u + lane] = ld_global_nc_u32(src + lane);
+                        if (lane == 0u) my_w[r * 36u + 32u] = ld_global_nc_u32(src + 32u);
                     } else {
                         u8* dst_b = (u8*)(my_w + r * 36u);
                         for (u32 b = lane; b < 132u; b += 32u) {
@@ -6906,6 +6911,199 @@ extern "C" __global__ void mxfp8_decode_gemv_prequant(
         }
     }
     pdl_launch_dependents(pdl);
+}
+
+template <u32 RPB>
+__device__ __forceinline__ void mxfp8_decode_gemv_prequant_cpasync_impl(
+    const MxFp8QuantBlock2* qx,
+    const u8* w,
+    float* y,
+    u32 m,
+    u32 n,
+    u32 k,
+    u32 pdl
+) {
+    pdl_wait(pdl);
+    u32 warp_id = threadIdx.x >> 5;
+    u32 lane = threadIdx.x & 31u;
+    u32 group = lane >> 2;
+    u32 tid = lane & 3u;
+    u32 n_base = blockIdx.x * RPB;
+    if (m == 0u || m > 8u || n_base + RPB > n) {
+        pdl_launch_dependents(pdl);
+        return;
+    }
+
+    constexpr u32 STRIDE = 140u;
+    u32 n_chunks = k >> 7;
+    u32 n_super = n_chunks >> 2;
+    u32 n_sgs = k >> 5;
+    u64 row_stride = (u64)n_chunks * 132ull;
+
+    __shared__ __align__(16) u32 smem_w[2u * RPB * STRIDE];
+
+    u32 ch_in_sup = warp_id >> 1;
+    u32 sg_base = (warp_id & 1u) << 1;
+    u32 sfa_loc = (RPB == 16u && tid == 1u) ? (group + 8u) : group;
+    u32 mi_g = group >> 1;
+    u32 term_g = group & 1u;
+    bool valid_g = (mi_g < m);
+    bool has_hi = (m > 4u);
+    u32 mi_hi = 4u + mi_g;
+    bool valid_hi = (mi_hi < m);
+
+    float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+    float c0b = 0.0f, c1b = 0.0f, c2b = 0.0f, c3b = 0.0f;
+
+    const u8* tile_base = w + (u64)n_base * row_stride;
+
+    auto issue_super = [&](u32 sup, u32 stage) {
+        const u8* sup_base = tile_base + (u64)sup * 528ull;
+        u32* stage_dst = smem_w + stage * (RPB * STRIDE);
+        #pragma unroll
+        for (u32 r = warp_id; r < RPB; r += 8u) {
+            const u8* src = sup_base + (u64)r * row_stride;
+            u8* dst = (u8*)(stage_dst + r * STRIDE);
+            cp_async_ca_16(dst + (u64)lane * 16ull, src + (u64)lane * 16ull);
+            if (lane == 0u) {
+                cp_async_ca_16(dst + 512u, src + 512u);
+            }
+        }
+    };
+
+    if (n_super > 0u) {
+        issue_super(0u, 0u);
+        cp_async_commit();
+    }
+
+    for (u32 sup = 0u; sup < n_super; ++sup) {
+        if (sup + 1u < n_super) {
+            issue_super(sup + 1u, (sup + 1u) & 1u);
+            cp_async_commit();
+            cp_async_wait_1();
+        } else {
+            cp_async_wait_0();
+        }
+        __syncthreads();
+
+        const u32* s_stage = smem_w + (sup & 1u) * (RPB * STRIDE);
+        u32 ch_off = ch_in_sup * 33u;
+        u32 sfa_word = s_stage[sfa_loc * STRIDE + ch_off];
+        u32 sg_glob_base = (sup * 4u + ch_in_sup) * 4u;
+
+        #pragma unroll
+        for (u32 sg_i = 0u; sg_i < 2u; ++sg_i) {
+            u32 sg = sg_base + sg_i;
+            u32 off = ch_off + 1u + sg * 8u;
+            u32 a0 = s_stage[group * STRIDE + off + tid];
+            u32 a1 = (RPB == 16u) ? s_stage[(group + 8u) * STRIDE + off + tid] : 0u;
+            u32 a2 = s_stage[group * STRIDE + off + 4u + tid];
+            u32 a3 = (RPB == 16u) ? s_stage[(group + 8u) * STRIDE + off + 4u + tid] : 0u;
+            u32 sfa = (sfa_word >> (sg * 8u)) & 0xffu;
+
+            u32 b0 = 0u, b1 = 0u;
+            u32 sfb = 0x7fu;
+            if (valid_g) {
+                const MxFp8QuantBlock2* qb = qx + (u64)mi_g * n_sgs + sg_glob_base + sg;
+                b0 = qb->q[term_g][tid];
+                b1 = qb->q[term_g][4u + tid];
+                sfb = (u32)qb->s[term_g];
+            }
+
+            asm volatile(
+                "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0,0}, %11, {0,0};\n"
+                : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb)
+            );
+
+            if (has_hi) {
+                u32 b0b = 0u, b1b = 0u;
+                u32 sfbb = 0x7fu;
+                if (valid_hi) {
+                    const MxFp8QuantBlock2* qbh = qx + (u64)mi_hi * n_sgs + sg_glob_base + sg;
+                    b0b = qbh->q[term_g][tid];
+                    b1b = qbh->q[term_g][4u + tid];
+                    sfbb = (u32)qbh->s[term_g];
+                }
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0,0}, %11, {0,0};\n"
+                    : "+f"(c0b), "+f"(c1b), "+f"(c2b), "+f"(c3b)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0b), "r"(b1b), "r"(sfa), "r"(sfbb)
+                );
+            }
+        }
+        if (sup + 1u < n_super) {
+            __syncthreads();
+        }
+    }
+
+    __syncthreads();
+    float* smem_c = (float*)smem_w;
+    smem_c[(warp_id * RPB + group) * 4u + tid] = c0 + c1;
+    if constexpr (RPB == 16u) {
+        smem_c[(warp_id * RPB + group + 8u) * 4u + tid] = c2 + c3;
+    }
+    __syncthreads();
+
+    u32 m_lo = (m < 4u) ? m : 4u;
+    u32 total_lo = RPB * m_lo;
+    if (threadIdx.x < total_lo) {
+        u32 r = threadIdx.x & (RPB - 1u);
+        u32 mi = (RPB == 16u) ? (threadIdx.x >> 4) : (threadIdx.x >> 3);
+        float sum = 0.0f;
+        #pragma unroll
+        for (u32 w_idx = 0u; w_idx < 8u; ++w_idx) {
+            sum += smem_c[(w_idx * RPB + r) * 4u + mi];
+        }
+        y[(u64)mi * n + n_base + r] = sum;
+    }
+    if (has_hi) {
+        __syncthreads();
+        smem_c[(warp_id * RPB + group) * 4u + tid] = c0b + c1b;
+        if constexpr (RPB == 16u) {
+            smem_c[(warp_id * RPB + group + 8u) * 4u + tid] = c2b + c3b;
+        }
+        __syncthreads();
+
+        u32 total_hi = RPB * (m - 4u);
+        if (threadIdx.x < total_hi) {
+            u32 r = threadIdx.x & (RPB - 1u);
+            u32 mi = (RPB == 16u) ? (threadIdx.x >> 4) : (threadIdx.x >> 3);
+            float sum = 0.0f;
+            #pragma unroll
+            for (u32 w_idx = 0u; w_idx < 8u; ++w_idx) {
+                sum += smem_c[(w_idx * RPB + r) * 4u + mi];
+            }
+            y[(u64)(4u + mi) * n + n_base + r] = sum;
+        }
+    }
+    pdl_launch_dependents(pdl);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void mxfp8_decode_gemv_prequant_cpasync_r16(
+    const MxFp8QuantBlock2* qx,
+    const u8* w,
+    float* y,
+    u32 m,
+    u32 n,
+    u32 k,
+    u32 pdl
+) {
+    mxfp8_decode_gemv_prequant_cpasync_impl<16u>(qx, w, y, m, n, k, pdl);
+}
+
+extern "C" __global__ __launch_bounds__(256, 4) void mxfp8_decode_gemv_prequant_cpasync_r8(
+    const MxFp8QuantBlock2* qx,
+    const u8* w,
+    float* y,
+    u32 m,
+    u32 n,
+    u32 k,
+    u32 pdl
+) {
+    mxfp8_decode_gemv_prequant_cpasync_impl<8u>(qx, w, y, m, n, k, pdl);
 }
 
 extern "C" __global__ void mxfp8_prefill_gemm_qmma_64x32(
@@ -8465,20 +8663,35 @@ extern "C" __global__ void mxfp4_moe_small_grouped_gemv_warp_prequant(
                 bool has1 = (blk1 < n_blocks);
 
                 if (use_smem && ((blk0 & 7u) == 0u)) {
-                    uint2* dst2 = (uint2*)my_w;
                     const u8* w_base = w + (u64)warp_n_base * row_bytes + (u64)blk0 * 17ull;
                     #pragma unroll
-                    for (u32 vi = lane; vi < 272u; vi += 32u) {
-                        u32 r = (vi * 3856u) >> 16;
-                        u32 c = vi - r * 17u;
-                        const uint2* src2 = (const uint2*)(w_base + (u64)r * row_bytes + (u64)c * 8ull);
+                    for (u32 iter = 0u; iter < 4u; ++iter) {
+                        u32 r = iter * 4u + (lane >> 3);
+                        u32 c = lane & 7u;
+                        const u8* rp = w_base + (u64)r * row_bytes;
+                        u32 lead = (u32)((u64)rp & 15ull);
+                        uint4 v;
+                        asm volatile(
+                            "ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+                            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                            : "l"(rp + lead + (u64)c * 16ull)
+                        );
+                        u32 dst_off = r * 136u + lead + c * 16u;
+                        *(uint2*)(my_w + dst_off) = make_uint2(v.x, v.y);
+                        *(uint2*)(my_w + dst_off + 8u) = make_uint2(v.z, v.w);
+                    }
+                    if (lane < 16u) {
+                        u32 r = lane;
+                        const u8* rp = w_base + (u64)r * row_bytes;
+                        u32 lead = (u32)((u64)rp & 15ull);
+                        u32 tail_off = (lead == 0u) ? 128u : 0u;
                         uint2 v;
                         asm volatile(
-                            "ld.global.cs.v2.u32 {%0, %1}, [%2];\n"
+                            "ld.global.nc.v2.u32 {%0,%1}, [%2];\n"
                             : "=r"(v.x), "=r"(v.y)
-                            : "l"(src2)
+                            : "l"(rp + tail_off)
                         );
-                        dst2[vi] = v;
+                        *(uint2*)(my_w + r * 136u + tail_off) = v;
                     }
                     if (lane == 0u) {
                         ((uint4*)my_w)[136u] = make_uint4(0u, 0u, 0u, 0u);
