@@ -1978,6 +1978,715 @@ impl CpuMistral5Ref {
     }
 }
 
+pub fn write_synthetic_mistral5_basalt(
+    path: &Path,
+    context_length: usize,
+) -> Result<(), ModelError> {
+    use caldera_formats::{
+        BASALT_FILE_HEADER_BYTES, BASALT_MAGIC, BASALT_SECTION_ALIGN, BASALT_SECTION_ENTRY_BYTES,
+        BASALT_TENSOR_ALIGN, sha256,
+    };
+
+    const E2M1: [f32; 16] = [
+        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+    ];
+    let align_up_val = |v: usize, align: usize| v.div_ceil(align) * align;
+    let encode_f32 = |vals: &[f32]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+    let encode_bf16 = |vals: &[f32]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 2);
+        for &v in vals {
+            out.extend_from_slice(&caldera_cpu::f32_to_bf16(v).to_le_bytes());
+        }
+        out
+    };
+    let encode_mxfp8 = |vals: &[f32]| -> Vec<u8> {
+        let mut out = Vec::with_capacity((vals.len() / 128) * 132);
+        for blk in vals.as_chunks::<128>().0 {
+            let mut scales = [127u8; 4];
+            let mut codes = [0u8; 128];
+            for g in 0..4 {
+                let sub = &blk[g * 32..(g + 1) * 32];
+                let amax = sub.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                let exp: u8 = if amax == 0.0 {
+                    127
+                } else {
+                    let s = (amax / 448.0).log2().ceil() as i32;
+                    (s + 127).clamp(1, 254) as u8
+                };
+                scales[g] = exp;
+                let scale = e8m0_to_f32(exp);
+                for j in 0..32 {
+                    codes[g * 32 + j] = f32_to_fp8_e4m3(sub[j] / scale);
+                }
+            }
+            out.extend_from_slice(&scales);
+            out.extend_from_slice(&codes);
+        }
+        out
+    };
+    let encode_mxfp4 = |vals: &[f32]| -> Vec<u8> {
+        let mut out = Vec::with_capacity((vals.len() / 32) * 17);
+        for blk in vals.as_chunks::<32>().0 {
+            let amax = blk.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let exp: u8 = if amax == 0.0 {
+                127
+            } else {
+                let s = (amax / 6.0).log2().ceil() as i32;
+                (s + 127).clamp(1, 254) as u8
+            };
+            let scale = e8m0_to_f32(exp);
+            out.push(exp);
+            let mut nibs = [0u8; 32];
+            for (i, &v) in blk.iter().enumerate() {
+                let target = v / scale;
+                let mut best_idx = 0usize;
+                let mut best_err = f32::MAX;
+                for (ni, &cand) in E2M1.iter().enumerate() {
+                    let err = (cand - target).abs();
+                    if err < best_err {
+                        best_err = err;
+                        best_idx = ni;
+                    }
+                }
+                nibs[i] = best_idx as u8;
+            }
+            for i in 0..16 {
+                out.push((nibs[i] & 0x0f) | ((nibs[i + 16] & 0x0f) << 4));
+            }
+        }
+        out
+    };
+
+    let e = 128usize;
+    let ff = 128usize;
+    let vocab = 128usize;
+    let n_exp = 4usize;
+    let exp_used = 2usize;
+    let exp_ff = 128usize;
+    let exp_lat = 128usize;
+    let gdp_h = 2usize;
+    let gdp_k = 64usize;
+    let gdp_v = 64usize;
+    let gdp_hh = 3usize;
+    let gdp_conv_k = 4usize;
+    let gdp_in_out = gdp_h * (gdp_k + gdp_hh * gdp_k + gdp_hh * gdp_v + gdp_v);
+    let gdp_conv_cols = gdp_h * (gdp_k + gdp_hh * gdp_k + gdp_hh * gdp_v);
+    let gdp_z = gdp_h * gdp_v;
+    let attn_h = 1usize;
+    let attn_kv = 1usize;
+    let attn_d = 256usize;
+    let idx_h = 2usize;
+    let idx_d = 128usize;
+
+    let mut gguf_payload: Vec<u8> = Vec::new();
+    let mut tensor_entries: Vec<String> = Vec::new();
+
+    let mut add_tensor = |name: &str,
+                          type_id: u32,
+                          type_name: &str,
+                          shape: Vec<usize>,
+                          bytes: Vec<u8>| {
+        let aligned_off = align_up_val(gguf_payload.len(), BASALT_TENSOR_ALIGN as usize);
+        gguf_payload.resize(aligned_off, 0);
+        let byte_len = bytes.len() as u64;
+        gguf_payload.extend_from_slice(&bytes);
+        let shape_str = shape
+            .iter()
+            .map(|d| d.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        tensor_entries.push(format!(
+                "\"{name}\":{{\"type\":\"{type_name}\",\"type_id\":{type_id},\"shape\":[{shape_str}],\"bytes\":{byte_len},\"offset\":{aligned_off}}}"
+            ));
+    };
+
+    let mut emb_vals = vec![0.0f32; vocab * e];
+    for r in 0..vocab {
+        for c in 0..e {
+            emb_vals[r * e + c] = (((r * 7 + c * 3) % 11) as f32 - 5.0) * 0.05;
+        }
+    }
+    add_tensor(
+        "token_embd",
+        30,
+        "BF16",
+        vec![e, vocab],
+        encode_bf16(&emb_vals),
+    );
+
+    let mut out_raw = Vec::new();
+    for r in 0..vocab {
+        let mut row = vec![0.0f32; e];
+        row[r % e] = 1.0;
+        row[(r + 1) % e] = -0.25;
+        out_raw.extend_from_slice(&encode_mxfp8(&row));
+    }
+    add_tensor("output", 46, "MXFP8", vec![e, vocab], out_raw);
+    add_tensor(
+        "output_norm",
+        0,
+        "F32",
+        vec![e],
+        encode_f32(&vec![1.0f32; e]),
+    );
+    add_tensor("readout", 0, "F32", vec![3], encode_f32(&[0.5, 0.25, 0.25]));
+
+    let make_mxfp8_mat = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+        let mut raw = Vec::new();
+        for r in 0..rows {
+            let mut row = vec![0.0f32; cols];
+            row[(r + seed) % cols] = 0.25;
+            row[(r * 3 + seed + 1) % cols] += -0.125;
+            raw.extend_from_slice(&encode_mxfp8(&row));
+        }
+        raw
+    };
+    let make_bf16_mat = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+        let mut vals = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            vals[r * cols + (r + seed) % cols] = 0.25;
+        }
+        encode_bf16(&vals)
+    };
+
+    add_tensor(
+        "blk.0.attn_read",
+        0,
+        "F32",
+        vec![3],
+        encode_f32(&[0.2, 0.3, 0.5]),
+    );
+    add_tensor(
+        "blk.0.attn_norm",
+        0,
+        "F32",
+        vec![e],
+        encode_f32(&vec![1.0; e]),
+    );
+    add_tensor(
+        "blk.0.attn_write",
+        0,
+        "F32",
+        vec![3],
+        encode_f32(&[0.1, 0.2, 0.3]),
+    );
+    add_tensor(
+        "blk.0.attn_retain",
+        0,
+        "F32",
+        vec![3],
+        encode_f32(&[1.0, 1.0, 1.0]),
+    );
+    add_tensor(
+        "blk.0.gdp_in",
+        46,
+        "MXFP8",
+        vec![e, gdp_in_out],
+        make_mxfp8_mat(gdp_in_out, e, 1),
+    );
+    add_tensor(
+        "blk.0.gdp_ab",
+        30,
+        "BF16",
+        vec![e, gdp_h * (1 + gdp_hh)],
+        make_bf16_mat(gdp_h * (1 + gdp_hh), e, 2),
+    );
+    add_tensor(
+        "blk.0.gdp_conv",
+        0,
+        "F32",
+        vec![gdp_conv_k, gdp_conv_cols],
+        encode_f32(&vec![0.25; gdp_conv_cols * gdp_conv_k]),
+    );
+    add_tensor(
+        "blk.0.gdp_a_log",
+        0,
+        "F32",
+        vec![gdp_h],
+        encode_f32(&vec![-1.0; gdp_h]),
+    );
+    add_tensor(
+        "blk.0.gdp_dt_bias",
+        0,
+        "F32",
+        vec![gdp_h],
+        encode_f32(&vec![0.0; gdp_h]),
+    );
+    add_tensor(
+        "blk.0.gdp_norm",
+        0,
+        "F32",
+        vec![gdp_z],
+        encode_f32(&vec![1.0; gdp_z]),
+    );
+    add_tensor(
+        "blk.0.gdp_out",
+        46,
+        "MXFP8",
+        vec![gdp_z, e],
+        make_mxfp8_mat(e, gdp_z, 3),
+    );
+
+    add_tensor(
+        "blk.1.attn_read",
+        0,
+        "F32",
+        vec![3],
+        encode_f32(&[0.5, 0.0, 0.0]),
+    );
+    add_tensor(
+        "blk.1.attn_norm",
+        0,
+        "F32",
+        vec![e],
+        encode_f32(&vec![1.0; e]),
+    );
+    add_tensor(
+        "blk.1.attn_write",
+        0,
+        "F32",
+        vec![3],
+        encode_f32(&[0.0, 0.5, 0.0]),
+    );
+    add_tensor(
+        "blk.1.attn_retain",
+        0,
+        "F32",
+        vec![3],
+        encode_f32(&[0.5, 0.5, 0.5]),
+    );
+    add_tensor(
+        "blk.1.attn_qkv",
+        46,
+        "MXFP8",
+        vec![e, attn_h * attn_d + 2 * attn_kv * attn_d],
+        make_mxfp8_mat(attn_h * attn_d + 2 * attn_kv * attn_d, e, 4),
+    );
+    add_tensor(
+        "blk.1.attn_out",
+        46,
+        "MXFP8",
+        vec![attn_h * attn_d, e],
+        make_mxfp8_mat(e, attn_h * attn_d, 5),
+    );
+    add_tensor(
+        "blk.1.idx_q",
+        46,
+        "MXFP8",
+        vec![e, idx_h * idx_d],
+        make_mxfp8_mat(idx_h * idx_d, e, 6),
+    );
+    add_tensor(
+        "blk.1.idx_kw",
+        30,
+        "BF16",
+        vec![e, idx_d + 16],
+        make_bf16_mat(idx_d + 16, e, 7),
+    );
+    add_tensor(
+        "blk.1.idx_q_norm",
+        0,
+        "F32",
+        vec![e],
+        encode_f32(&vec![1.0; e]),
+    );
+    add_tensor(
+        "blk.1.idx_q_norm_b",
+        0,
+        "F32",
+        vec![e],
+        encode_f32(&vec![0.0; e]),
+    );
+    add_tensor(
+        "blk.1.idx_k_norm",
+        0,
+        "F32",
+        vec![idx_d],
+        encode_f32(&vec![1.0; idx_d]),
+    );
+    add_tensor(
+        "blk.1.idx_k_norm_b",
+        0,
+        "F32",
+        vec![idx_d],
+        encode_f32(&vec![0.0; idx_d]),
+    );
+    add_tensor(
+        "blk.1.moe_read",
+        0,
+        "F32",
+        vec![3],
+        encode_f32(&[0.1, 0.2, 0.3]),
+    );
+    add_tensor(
+        "blk.1.moe_norm",
+        0,
+        "F32",
+        vec![e],
+        encode_f32(&vec![1.0; e]),
+    );
+    add_tensor(
+        "blk.1.moe_router",
+        30,
+        "BF16",
+        vec![e, n_exp],
+        make_bf16_mat(n_exp, e, 8),
+    );
+    add_tensor(
+        "blk.1.moe_router_bias",
+        0,
+        "F32",
+        vec![n_exp],
+        encode_f32(&[0.1, -0.1, 0.2, 0.0]),
+    );
+    add_tensor(
+        "blk.1.moe_lat_down",
+        30,
+        "BF16",
+        vec![e, exp_lat],
+        make_bf16_mat(exp_lat, e, 9),
+    );
+    add_tensor(
+        "blk.1.moe_lat_norm",
+        0,
+        "F32",
+        vec![exp_lat],
+        encode_f32(&vec![1.0; exp_lat]),
+    );
+    add_tensor(
+        "blk.1.moe_lat_up",
+        30,
+        "BF16",
+        vec![exp_lat, e],
+        make_bf16_mat(e, exp_lat, 10),
+    );
+    add_tensor(
+        "blk.1.ffn_read",
+        0,
+        "F32",
+        vec![3],
+        encode_f32(&[0.0, 0.0, 0.5]),
+    );
+    add_tensor(
+        "blk.1.ffn_norm",
+        0,
+        "F32",
+        vec![e],
+        encode_f32(&vec![1.0; e]),
+    );
+    add_tensor(
+        "blk.1.ffn_write",
+        0,
+        "F32",
+        vec![3],
+        encode_f32(&[0.2, 0.2, 0.2]),
+    );
+    add_tensor(
+        "blk.1.ffn_retain",
+        0,
+        "F32",
+        vec![3],
+        encode_f32(&[0.5, 0.5, 0.5]),
+    );
+    add_tensor(
+        "blk.1.shexp_up",
+        46,
+        "MXFP8",
+        vec![e, exp_ff],
+        make_mxfp8_mat(exp_ff, e, 11),
+    );
+    add_tensor(
+        "blk.1.shexp_down",
+        46,
+        "MXFP8",
+        vec![exp_ff, e],
+        make_mxfp8_mat(e, exp_ff, 12),
+    );
+
+    add_tensor(
+        "blk.3.ffn_read",
+        0,
+        "F32",
+        vec![3],
+        encode_f32(&[0.3, 0.3, 0.3]),
+    );
+    add_tensor(
+        "blk.3.ffn_norm",
+        0,
+        "F32",
+        vec![e],
+        encode_f32(&vec![1.0; e]),
+    );
+    add_tensor(
+        "blk.3.ffn_write",
+        0,
+        "F32",
+        vec![3],
+        encode_f32(&[0.1, 0.1, 0.1]),
+    );
+    add_tensor(
+        "blk.3.ffn_retain",
+        0,
+        "F32",
+        vec![3],
+        encode_f32(&[1.0, 1.0, 1.0]),
+    );
+    add_tensor(
+        "blk.3.ffn_up",
+        46,
+        "MXFP8",
+        vec![e, ff],
+        make_mxfp8_mat(ff, e, 13),
+    );
+    add_tensor(
+        "blk.3.ffn_down",
+        46,
+        "MXFP8",
+        vec![ff, e],
+        make_mxfp8_mat(e, ff, 14),
+    );
+
+    add_tensor("mtp.enorm", 0, "F32", vec![e], encode_f32(&vec![1.0; e]));
+    add_tensor("mtp.hnorm", 0, "F32", vec![e], encode_f32(&vec![1.0; e]));
+    add_tensor(
+        "mtp.eh_proj",
+        46,
+        "MXFP8",
+        vec![2 * e, e],
+        make_mxfp8_mat(e, 2 * e, 15),
+    );
+    add_tensor(
+        "mtp.attn_norm",
+        0,
+        "F32",
+        vec![e],
+        encode_f32(&vec![1.0; e]),
+    );
+    add_tensor(
+        "mtp.attn_qkv",
+        46,
+        "MXFP8",
+        vec![e, attn_h * attn_d + 2 * attn_kv * attn_d],
+        make_mxfp8_mat(attn_h * attn_d + 2 * attn_kv * attn_d, e, 16),
+    );
+    add_tensor(
+        "mtp.attn_out",
+        46,
+        "MXFP8",
+        vec![attn_h * attn_d, e],
+        make_mxfp8_mat(e, attn_h * attn_d, 17),
+    );
+    add_tensor(
+        "mtp.idx_q",
+        46,
+        "MXFP8",
+        vec![e, idx_h * idx_d],
+        make_mxfp8_mat(idx_h * idx_d, e, 18),
+    );
+    add_tensor(
+        "mtp.idx_kw",
+        30,
+        "BF16",
+        vec![e, idx_d + 16],
+        make_bf16_mat(idx_d + 16, e, 19),
+    );
+    add_tensor(
+        "mtp.idx_q_norm",
+        0,
+        "F32",
+        vec![e],
+        encode_f32(&vec![1.0; e]),
+    );
+    add_tensor(
+        "mtp.idx_q_norm_b",
+        0,
+        "F32",
+        vec![e],
+        encode_f32(&vec![0.0; e]),
+    );
+    add_tensor(
+        "mtp.idx_k_norm",
+        0,
+        "F32",
+        vec![idx_d],
+        encode_f32(&vec![1.0; idx_d]),
+    );
+    add_tensor(
+        "mtp.idx_k_norm_b",
+        0,
+        "F32",
+        vec![idx_d],
+        encode_f32(&vec![0.0; idx_d]),
+    );
+    add_tensor("mtp.ffn_norm", 0, "F32", vec![e], encode_f32(&vec![1.0; e]));
+    add_tensor("mtp.moe_norm", 0, "F32", vec![e], encode_f32(&vec![1.0; e]));
+    add_tensor(
+        "mtp.moe_router",
+        30,
+        "BF16",
+        vec![e, n_exp],
+        make_bf16_mat(n_exp, e, 20),
+    );
+    add_tensor(
+        "mtp.moe_router_bias",
+        0,
+        "F32",
+        vec![n_exp],
+        encode_f32(&[0.0, 0.2, 0.1, -0.1]),
+    );
+    add_tensor(
+        "mtp.moe_lat_down",
+        30,
+        "BF16",
+        vec![e, exp_lat],
+        make_bf16_mat(exp_lat, e, 21),
+    );
+    add_tensor(
+        "mtp.moe_lat_norm",
+        0,
+        "F32",
+        vec![exp_lat],
+        encode_f32(&vec![1.0; exp_lat]),
+    );
+    add_tensor(
+        "mtp.moe_lat_up",
+        30,
+        "BF16",
+        vec![exp_lat, e],
+        make_bf16_mat(e, exp_lat, 22),
+    );
+    add_tensor(
+        "mtp.shexp_up",
+        46,
+        "MXFP8",
+        vec![e, exp_ff],
+        make_mxfp8_mat(exp_ff, e, 23),
+    );
+    add_tensor(
+        "mtp.shexp_down",
+        46,
+        "MXFP8",
+        vec![exp_ff, e],
+        make_mxfp8_mat(e, exp_ff, 24),
+    );
+    add_tensor("mtp.norm", 0, "F32", vec![e], encode_f32(&vec![1.0; e]));
+
+    let up_bytes = exp_ff * (exp_lat / 32) * 17;
+    let down_bytes = exp_lat * (exp_ff / 32) * 17;
+    let blob_bytes = up_bytes + down_bytes;
+    let mut experts_payload = Vec::new();
+    for layer in 0..2usize {
+        for eid in 0..n_exp {
+            let mut up_data = Vec::with_capacity(up_bytes);
+            for r in 0..exp_ff {
+                let mut row = vec![0.0f32; exp_lat];
+                row[(r + eid + layer) % exp_lat] = 0.5;
+                up_data.extend_from_slice(&encode_mxfp4(&row));
+            }
+            let mut down_data = Vec::with_capacity(down_bytes);
+            for r in 0..exp_lat {
+                let mut row = vec![0.0f32; exp_ff];
+                row[(r + eid + layer * 2) % exp_ff] = 0.25;
+                down_data.extend_from_slice(&encode_mxfp4(&row));
+            }
+            experts_payload.extend_from_slice(&up_data);
+            experts_payload.extend_from_slice(&down_data);
+        }
+    }
+    let layer_bytes = n_exp * blob_bytes;
+    let layout_text = format!(
+        "# experts v6: layer gu_type d_type offset blob_bytes (n_expert {n_exp}, total {})\n\
+         0 39 39 0 {blob_bytes}\n\
+         1 39 39 {layer_bytes} {blob_bytes}\n",
+        2 * layer_bytes
+    );
+
+    let meta_str = format!(
+        "{{\
+            \"format\":\"basalt\",\
+            \"version\":2,\
+            \"name\":\"Synthetic-Mistral5-Tiny\",\
+            \"arch\":\"mistral5\",\
+            \"gguf_kv\":{{\
+                \"general.architecture\":\"mistral5\",\
+                \"mistral5.block_count\":4,\
+                \"mistral5.layer_pattern\":\"M*E-\",\
+                \"mistral5.context_length\":{context_length},\
+                \"mistral5.embedding_length\":{e},\
+                \"mistral5.feed_forward_length\":{ff},\
+                \"mistral5.vocab_size\":{vocab},\
+                \"mistral5.attention.layer_norm_rms_epsilon\":1e-5,\
+                \"mistral5.attention.head_count\":{attn_h},\
+                \"mistral5.attention.head_count_kv\":{attn_kv},\
+                \"mistral5.attention.key_length\":{attn_d},\
+                \"mistral5.attention.indexer.head_count\":{idx_h},\
+                \"mistral5.attention.indexer.key_length\":{idx_d},\
+                \"mistral5.attention.indexer.top_k\":4,\
+                \"mistral5.attention.indexer.layer_norm_epsilon\":1e-6,\
+                \"mistral5.gdp.head_count\":{gdp_h},\
+                \"mistral5.gdp.key_length\":{gdp_k},\
+                \"mistral5.gdp.value_length\":{gdp_v},\
+                \"mistral5.gdp.householder_count\":{gdp_hh},\
+                \"mistral5.gdp.conv_kernel\":{gdp_conv_k},\
+                \"mistral5.residual.stream_count\":3,\
+                \"mistral5.residual.max_forget\":0.1,\
+                \"mistral5.expert_count\":{n_exp},\
+                \"mistral5.expert_used_count\":{exp_used},\
+                \"mistral5.expert_shared_count\":1,\
+                \"mistral5.expert_feed_forward_length\":{exp_ff},\
+                \"mistral5.expert_latent_length\":{exp_lat},\
+                \"mistral5.expert_weights_scale\":3.16,\
+                \"mistral5.expert_layer_count\":1,\
+                \"mistral5.activation_clamp\":16.0,\
+                \"mistral5.nextn_predict_layers\":1,\
+                \"mistral5.nextn_depth\":2\
+            }},\
+            \"tensors\":{{{}}}\
+        }}",
+        tensor_entries.join(",")
+    );
+    let meta_bytes = meta_str.into_bytes();
+    let layout_bytes = layout_text.into_bytes();
+
+    let off0 = BASALT_SECTION_ALIGN as usize;
+    let off1 = align_up_val(off0 + experts_payload.len(), BASALT_SECTION_ALIGN as usize);
+    let off2 = align_up_val(off1 + layout_bytes.len(), BASALT_SECTION_ALIGN as usize);
+    let off3 = align_up_val(off2 + gguf_payload.len(), BASALT_SECTION_ALIGN as usize);
+    let total_len = off3 + meta_bytes.len();
+
+    let sections = [
+        ("experts", off0 as u64, experts_payload.as_slice()),
+        ("experts.layout", off1 as u64, layout_bytes.as_slice()),
+        ("gguf", off2 as u64, gguf_payload.as_slice()),
+        ("meta", off3 as u64, meta_bytes.as_slice()),
+    ];
+
+    let mut file_buf = vec![0u8; total_len];
+    file_buf[0..8].copy_from_slice(&BASALT_MAGIC);
+    file_buf[8..12].copy_from_slice(&2u32.to_le_bytes());
+    file_buf[12..16].copy_from_slice(&(sections.len() as u32).to_le_bytes());
+    file_buf[16..24].copy_from_slice(&(total_len as u64).to_le_bytes());
+
+    for (i, &(name, offset, data)) in sections.iter().enumerate() {
+        let entry_off = BASALT_FILE_HEADER_BYTES + i * BASALT_SECTION_ENTRY_BYTES;
+        file_buf[entry_off..entry_off + name.len()].copy_from_slice(name.as_bytes());
+        file_buf[entry_off + 64..entry_off + 72].copy_from_slice(&offset.to_le_bytes());
+        file_buf[entry_off + 72..entry_off + 80]
+            .copy_from_slice(&(data.len() as u64).to_le_bytes());
+        file_buf[entry_off + 80..entry_off + 112].copy_from_slice(&sha256(data));
+        file_buf[offset as usize..offset as usize + data.len()].copy_from_slice(data);
+    }
+
+    std::fs::write(path, &file_buf)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

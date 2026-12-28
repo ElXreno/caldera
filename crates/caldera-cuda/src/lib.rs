@@ -1105,6 +1105,7 @@ impl CudaRuntime {
     }
 
     pub fn free_vram(&self) -> Result<(usize, usize), CudaError> {
+        self.bind_current_thread()?;
         let mut free = 0usize;
         let mut total = 0usize;
         unsafe { cu_ok((self.api.cu_mem_get_info)(&mut free, &mut total))? };

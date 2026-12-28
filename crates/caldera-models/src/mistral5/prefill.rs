@@ -15,16 +15,16 @@ use caldera_cpu::{
 };
 use caldera_cuda::{
     Abl4FullRxrRowsParams, CU_STREAM_WAIT_VALUE_EQ, CuDevicePtr, CuEvent, CuStream, CudaError,
-    EagerDebugTap, GpuBuffer, HostExpertDiskFallback, MXFP4_QUANT3_BLOCK_BYTES,
+    EagerDebugTap, HostExpertDiskFallback, MXFP4_QUANT3_BLOCK_BYTES,
     MxFp4MoePrefillGroupedGemmParams, MxFp4MoePrefillGroupedGemmPrequantParams, MxFp4MoeW4A8Params,
     MxFp4QuantizeXParams, MxFp4W4A8PlanBlocksParams, MxFp8DensePlanesParams, MxFp8DenseRelu2Params,
-    MxFp8QuantizePlanesParams, MxVheadParams, OwnedCuEvent, Relu2Q81Params, SDSA_KEY_PANEL_BYTES,
+    MxFp8QuantizePlanesParams, MxVheadParams, Relu2Q81Params, SDSA_KEY_PANEL_BYTES,
     SDSA_KEY_PANEL_KEYS, SDSA_QUERY_PANEL_ROW_BYTES, SDSA_TOPK_RUNNING_SAMPLED_MAX_TOP_K,
     TapRequest, WideResidualStepAbl4Params, WideResidualStepParams, mxfp4_w4a8_block_tokens,
     mxfp8_planes_bytes, mxfp8_planes_scale_offset,
 };
 use caldera_formats::DenseLoraTarget;
-use caldera_hal::DType;
+use caldera_hal::{DType, log_warn};
 use caldera_kv::{CachePhase, ExpertCacheBank};
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -1510,19 +1510,23 @@ impl Mistral5Model {
         mapped_hi.saturating_sub(self.arena.expert_hi)
     }
 
-    pub(super) fn prefill_chunk_with_media_spans(
+    pub fn prefill_chunk_with_media_spans(
         &mut self,
         seq_slot: usize,
         tokens: &[u32],
         media: &[EncodedMediaSpan],
-    ) -> Result<Mistral5ForwardOutput, ModelError> {
+        greedy_only: bool,
+        populate_mtp: bool,
+        tap: &mut EagerDebugTap,
+    ) -> Result<ForwardOutputs, ModelError> {
         self.ensure_not_demoted()?;
-        let populate_mtp = self.mtp_weights.is_some();
-        let mut no_tap = EagerDebugTap::disabled();
+        if seq_slot >= MAX_BATCH {
+            return Err(ModelError::InvalidConfig(format!(
+                "seq_slot {seq_slot} >= {MAX_BATCH}"
+            )));
+        }
         if media.is_empty() {
-            let (mut outs, _) =
-                self.run_seq_tokens(seq_slot, tokens, false, false, populate_mtp, &mut no_tap)?;
-            return Ok(outs.pop().unwrap());
+            return self.run_seq_tokens(seq_slot, tokens, false, greedy_only, populate_mtp, tap);
         }
         let v_cfg = *self
             .vision
@@ -1580,38 +1584,154 @@ impl Mistral5Model {
         for span in media {
             flat_f32.extend_from_slice(&span.media.embeddings_f32);
         }
+
         self.rt.bind_current_thread()?;
-        let media_buf = GpuBuffer::alloc(&self.rt, (flat_f32.len() * 4).max(TENSOR_ALIGN))?;
-        if !flat_f32.is_empty() {
-            self.rt.copy_htod_sync(media_buf.dev_ptr(), &flat_f32)?;
+        self.poll_and_sync_promotions(true)?;
+        let _ = self.expert_cache.drain_pending_promotions();
+        self.rt.blocking_sync_compute()?;
+
+        let start_pos = self.seq_states[seq_slot].pos;
+        self.ensure_seq_pages(seq_slot, start_pos + tokens.len())?;
+        if populate_mtp && self.mtp_weights.is_some() {
+            let mtp_start = self.seq_states[seq_slot].mtp_pos;
+            self.ensure_mtp_pages(seq_slot, mtp_start + tokens.len())?;
         }
-        let media_ev = OwnedCuEvent::new_blocking(&self.rt)?;
-        media_ev.record(self.rt.compute_stream)?;
-        let splice = VisionSplicePlan {
-            out_dev_ptr: media_buf.dev_ptr(),
-            done_ev: media_ev.raw(),
-            pairs: &pairs,
+
+        let media_bytes = align_up((flat_f32.len() * 4).max(TENSOR_ALIGN), TENSOR_ALIGN);
+        if self.is_shared_vram_broker
+            && let Ok(lease) = borrow_vision_transient_workspace(&self.vram_broker, media_bytes)
+        {
+            let out_base = lease.dev_ptr();
+            let done_ev = self.vision.as_ref().unwrap().encoder.done_event();
+            let copy_res: Result<(), ModelError> = (|| {
+                if !flat_f32.is_empty() {
+                    self.rt.copy_htod_sync(out_base, &flat_f32)?;
+                }
+                self.rt.record_event(done_ev, self.rt.compute_stream)?;
+                Ok(())
+            })();
+            let run_res = match copy_res {
+                Ok(()) => {
+                    let splice = VisionSplicePlan {
+                        out_dev_ptr: out_base,
+                        done_ev,
+                        pairs: &pairs,
+                    };
+                    self.run_seq_tokens_with_vision(
+                        seq_slot,
+                        tokens,
+                        false,
+                        greedy_only,
+                        populate_mtp,
+                        tap,
+                        Some(splice),
+                    )
+                }
+                Err(e) => Err(e),
+            };
+            if let Some(ref mut vst) = self.vision
+                && vst.splice_in_use
+            {
+                if let Err(e) = vst.splice_ev.synchronize() {
+                    log_warn("vision", &format!("splice event sync failed: {e}"));
+                }
+                vst.splice_in_use = false;
+            }
+            if let Err(e) = self.rt.blocking_sync_compute() {
+                log_warn(
+                    "vision",
+                    &format!("compute sync after media prefill failed: {e}"),
+                );
+            }
+            drop(lease);
+            return run_res;
+        }
+
+        let need_sbs = media_bytes.div_ceil(SUPERBLOCK_BYTES).max(1);
+        let mapped_free = self.mapped_free_expert_sbs();
+        let shrink_n = need_sbs.saturating_sub(mapped_free);
+        let shrunk_n = if shrink_n > 0 {
+            self.migrate_and_shrink_expert_sbs(shrink_n)?
+        } else {
+            0
         };
-        let run_res = self.run_seq_tokens_with_vision(
-            seq_slot,
-            tokens,
-            false,
-            false,
-            populate_mtp,
-            &mut no_tap,
-            Some(splice),
-        );
+        let mapped_free_after = self.mapped_free_expert_sbs();
+        if mapped_free_after < need_sbs {
+            if let Err(e) = self.restore_vision_shrunk_sbs(shrunk_n) {
+                log_warn(
+                    "vision",
+                    &format!("restore shrunk sbs after media alloc OOM failed: {e}"),
+                );
+            }
+            return Err(ModelError::InvalidConfig(format!(
+                "insufficient mapped VRAM arena for media prefill: need {need_sbs} SBs, free {mapped_free_after}"
+            )));
+        }
+
+        let out_start_hi = self.arena.expert_hi;
+        let mut out_base = 0u64;
+        for i in 0..need_sbs {
+            let (_, ptr) = self.arena.alloc_expert_block()?;
+            if i == 0 {
+                out_base = ptr;
+            }
+        }
+
+        let done_ev = self.vision.as_ref().unwrap().encoder.done_event();
+        let copy_res: Result<(), ModelError> = (|| {
+            if !flat_f32.is_empty() {
+                self.rt.copy_htod_sync(out_base, &flat_f32)?;
+            }
+            self.rt.record_event(done_ev, self.rt.compute_stream)?;
+            Ok(())
+        })();
+        let saved_defer = self.defer_wide_prefill_refill;
+        self.defer_wide_prefill_refill = true;
+        let run_res = match copy_res {
+            Ok(()) => {
+                let splice = VisionSplicePlan {
+                    out_dev_ptr: out_base,
+                    done_ev,
+                    pairs: &pairs,
+                };
+                self.run_seq_tokens_with_vision(
+                    seq_slot,
+                    tokens,
+                    false,
+                    greedy_only,
+                    populate_mtp,
+                    tap,
+                    Some(splice),
+                )
+            }
+            Err(e) => Err(e),
+        };
         if let Some(ref mut vst) = self.vision
             && vst.splice_in_use
         {
-            let _ = vst.splice_ev.synchronize();
+            if let Err(e) = vst.splice_ev.synchronize() {
+                log_warn("vision", &format!("splice event sync failed: {e}"));
+            }
             vst.splice_in_use = false;
         }
-        let _ = self.rt.blocking_sync_compute();
-        drop(media_ev);
-        drop(media_buf);
-        let (mut outs, _) = run_res?;
-        Ok(outs.pop().unwrap())
+        if let Err(e) = self.rt.blocking_sync_compute() {
+            log_warn(
+                "vision",
+                &format!("compute sync after media prefill failed: {e}"),
+            );
+        }
+        self.arena.expert_hi = out_start_hi;
+        let restore_res = self.restore_vision_shrunk_sbs(shrunk_n);
+        self.defer_wide_prefill_refill = saved_defer;
+        let refill_res = if !saved_defer && self.prefill_loan_needs_refill {
+            self.finish_deferred_prefill_refill()
+        } else {
+            Ok(())
+        };
+        let outs = run_res?;
+        restore_res?;
+        refill_res?;
+        Ok(outs)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1842,6 +1962,8 @@ impl Mistral5Model {
 
         self.arena.expert_hi = work_start_hi;
 
+        let saved_defer = self.defer_wide_prefill_refill;
+        self.defer_wide_prefill_refill = true;
         let run_res = match encode_res {
             Ok(done_ev) => {
                 let splice = VisionSplicePlan {
@@ -1865,14 +1987,28 @@ impl Mistral5Model {
         if let Some(ref mut vst) = self.vision
             && vst.splice_in_use
         {
-            let _ = vst.splice_ev.synchronize();
+            if let Err(e) = vst.splice_ev.synchronize() {
+                log_warn("vision", &format!("splice event sync failed: {e}"));
+            }
             vst.splice_in_use = false;
         }
-        let _ = self.rt.blocking_sync_compute();
+        if let Err(e) = self.rt.blocking_sync_compute() {
+            log_warn(
+                "vision",
+                &format!("compute sync after multimodal prefill failed: {e}"),
+            );
+        }
         self.arena.expert_hi = out_start_hi;
         let restore_res = self.restore_vision_shrunk_sbs(shrunk_n);
+        self.defer_wide_prefill_refill = saved_defer;
+        let refill_res = if !saved_defer && self.prefill_loan_needs_refill {
+            self.finish_deferred_prefill_refill()
+        } else {
+            Ok(())
+        };
         let (mut outs, mut greedy) = run_res?;
         restore_res?;
+        refill_res?;
         Ok((outs.pop(), greedy.pop()))
     }
 

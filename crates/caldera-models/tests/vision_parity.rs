@@ -5,7 +5,9 @@ use caldera_formats::{
     BASALT_FILE_HEADER_BYTES, BASALT_MAGIC, BASALT_SECTION_ALIGN, BASALT_SECTION_ENTRY_BYTES,
     BASALT_TENSOR_ALIGN, BasaltFile, sha256,
 };
-use caldera_models::backend::{EncodedMediaSpan, MediaInput, ModelBackend};
+use caldera_models::backend::{
+    EncodedMediaSpan, MediaInput, ModelBackend, find_delimited_media_spans,
+};
 use caldera_models::common::vision::{
     CpuVisionRef, DecodedImage, VisionEncoder, VisionEncoderConfig, VisionMediaCache,
     decode_image_bytes, plan_image, preprocess_mistral5,
@@ -1575,18 +1577,26 @@ fn synthetic_mistral5_vision_backend_trait_and_broker_transient() {
         media_type: "image/png".to_string(),
     };
 
-    let (planned, encoded) = {
+    let (planned, encoded, break_id, end_id) = {
         let vb = model.as_vision().expect("VisionBackend must be available");
         assert_eq!(vb.placeholder_token_id(), 10);
+        assert_eq!(vb.media_break_token_id(), Some(12));
+        assert_eq!(vb.media_end_token_id(), Some(13));
         let planned = vb.plan_media(&media_input).unwrap();
         assert_eq!(planned.token_count, 4);
         assert_eq!(
             planned.expanded_placeholder_tokens,
             vec![10, 10, 12, 10, 10, 13]
         );
+        assert_eq!(vb.hash_media_input(&media_input), planned.content_hash);
         let encoded = vb.encode_media(&media_input).unwrap();
         assert_eq!(encoded.token_count, 4);
-        (planned, encoded)
+        (
+            planned,
+            encoded,
+            vb.media_break_token_id(),
+            vb.media_end_token_id(),
+        )
     };
     assert_eq!(broker.snapshot().transient_slabs, 0);
 
@@ -1595,6 +1605,10 @@ fn synthetic_mistral5_vision_backend_trait_and_broker_transient() {
     prompt.extend_from_slice(&planned.expanded_placeholder_tokens);
     let span_end = prompt.len();
     prompt.extend_from_slice(&[20, 21, 4]);
+    assert_eq!(
+        find_delimited_media_spans(&prompt, 10, break_id, end_id),
+        vec![(span_start, span_end)]
+    );
 
     let mut tap = EagerDebugTap::disabled();
     model.reset_seq(0).unwrap();

@@ -8,24 +8,23 @@ use crate::engine::slots::{
     INTERACTIVE_PAIR_WINDOW, InFlightBatchGuard, PendingBatchDecode, PrefillTurnOutcome,
     PriorityLease, SeqSlotLease, SeqSlotTracker, cancel_atomic_ref, clamp_prefix_outside_images,
     extend_chunk_past_images, image_hashes_match_live_prefix, image_hashes_match_prefix,
-    is_cancelled, longest_common_token_prefix, mtp_k0_sync_target, observe_loop_breaker_step,
-    sample_logits_checked,
+    is_cancelled, longest_common_token_prefix, observe_loop_breaker_step, sample_logits_checked,
 };
 use crate::engine::{
-    CalderaEngine, DebugTapSettings, LoadedModel, Mistral5Runtime, MtpBenchStats, RunResult,
-    StepTokenInfo, TokenStepDecision, park_backend_slot_v3,
+    CalderaEngine, DebugTapSettings, LoadedModel, MtpBenchStats, RunResult, StepTokenInfo,
+    TokenStepDecision, park_backend_slot_v3,
 };
 use crate::sampler::SamplingParams;
 use crate::{CascadeUtilityGate, EngineError, PolicyConfig, RequestPriority};
-use caldera_codec::{ConservativeLoopBreaker, ImageAttachment, LoopAction};
+use caldera_codec::{ConservativeLoopBreaker, ImageAttachment, LoopAction, Ngram4Index};
 use caldera_cuda::{EagerDebugTap, GpuBuffer};
 use caldera_hal::{log_info, log_warn};
-use caldera_kv::MISTRAL5_SDSA_TOKENS_PER_PAGE;
 use caldera_models::{
-    CapturedTrace, CpuDenseGqaBackend, DenseGqaModel, DenseGqaScratch, DraftProposal,
+    CapturedTrace, CpuDenseGqaBackend, DenseGqaModel, DenseGqaScratch, DraftProposal, EncodedMedia,
     EncodedMediaSpan, ForwardStepOutput, GpuSampleSpec, HybridMoeGgufModel, MediaInput,
-    Mistral5Model, Model, ModelBackend, ModelError, MuseGlimmerModel, Qwen4ImageEmbedSpan,
-    Qwen4Model, StepBatchItem, compute_argmax_and_pmax, find_media_spans,
+    Mistral5Model, Model, ModelBackend, ModelError, MuseGlimmerModel, PosEncodingKind,
+    PrefillChunkOptions, Qwen4ImageEmbedSpan, Qwen4Model, SpeculativeBackend, SplitVerifyEval,
+    SplitVerifyMode, StepBatchItem, compute_argmax_and_pmax, find_delimited_media_spans,
 };
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -42,6 +41,9 @@ pub struct BackendRuntimeView<'a, B: ModelBackend> {
     pub mtp_stats: &'a mut MtpBenchStats,
     pub b2_batches_executed: &'a mut u64,
     pub ema_decode1_ms: &'a mut f64,
+    pub paired_ema_p: &'a mut f64,
+    pub chance_calib: &'a mut DraftChanceCalib,
+    pub ngram_index: &'a mut Ngram4Index,
     pub abl4_hash: [u8; 32],
     pub adapter_hash: [u8; 32],
     pub tap_enabled: bool,
@@ -90,6 +92,22 @@ pub trait BackendSlotHost<B: ModelBackend> {
 
     fn prefill_max_solo_chunk_tokens(&self) -> usize {
         2048
+    }
+
+    fn prefill_solo_chunk_tokens(&self, _has_cancel: bool) -> usize {
+        self.prefill_max_solo_chunk_tokens()
+    }
+
+    fn allow_lookup_spec_without_mtp(&self) -> bool {
+        false
+    }
+
+    fn park_force_disk_on_evict(&self) -> bool {
+        false
+    }
+
+    fn post_decode_park_min_tokens(&self, page_tokens: usize) -> usize {
+        page_tokens
     }
 
     fn min_utility_ratio(&self) -> f64 {
@@ -150,6 +168,84 @@ pub trait BackendSlotHost<B: ModelBackend> {
     }
 }
 
+struct LazyMediaBuffer {
+    placeholder_id: Option<u32>,
+    pending: Vec<(usize, usize, usize, Option<MediaInput>)>,
+    encoded: Vec<EncodedMediaSpan>,
+}
+
+impl LazyMediaBuffer {
+    fn empty() -> Self {
+        Self {
+            placeholder_id: None,
+            pending: Vec::new(),
+            encoded: Vec::new(),
+        }
+    }
+
+    fn has_pending_after(&self, start_pos: usize) -> bool {
+        self.pending
+            .iter()
+            .any(|(_, end, _, opt)| opt.is_some() && *end > start_pos)
+    }
+}
+
+struct DeferredPrefillRefillGuard<'a, B: ModelBackend, H: BackendSlotHost<B>> {
+    host: &'a H,
+    armed: bool,
+    _marker: std::marker::PhantomData<fn() -> B>,
+}
+
+impl<'a, B: ModelBackend, H: BackendSlotHost<B>> DeferredPrefillRefillGuard<'a, B, H> {
+    fn new(host: &'a H) -> Self {
+        Self {
+            host,
+            armed: false,
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    fn flush(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        self.host.daemon().sleep_gate.wait_while_sleeping();
+        let refill_cls = SchedulerClass::Interactive {
+            model_id: self.host.model_id().to_string(),
+        };
+        let _quantum = match self
+            .host
+            .daemon()
+            .gpu_scheduler
+            .acquire_quantum(refill_cls, None)
+        {
+            Ok(q) => q,
+            Err(e) => {
+                log_warn(
+                    "prefill",
+                    &format!("deferred refill flush could not acquire quantum: {e}"),
+                );
+                return;
+            }
+        };
+        let _gate = self.host.acquire_gate(RequestPriority::Interactive);
+        if let Err(e) = self.host.with_runtime(|view| {
+            view.backend.bind_current_thread()?;
+            view.backend.finish_deferred_prefill_refill()?;
+            Ok(())
+        }) {
+            log_warn("prefill", &format!("deferred refill flush failed: {e}"));
+        }
+    }
+}
+
+impl<B: ModelBackend, H: BackendSlotHost<B>> Drop for DeferredPrefillRefillGuard<'_, B, H> {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 fn scheduler_class_for(model_id: &str, priority: RequestPriority) -> SchedulerClass {
     match priority {
         RequestPriority::Interactive => SchedulerClass::Interactive {
@@ -178,18 +274,173 @@ fn build_tap_from_settings(settings: &DebugTapSettings, force_all_layers: bool) 
 
 fn slice_media_for_chunk(
     all_media: &[EncodedMediaSpan],
+    full_tokens: &[u32],
+    placeholder_id: Option<u32>,
     chunk_start: usize,
     chunk_end: usize,
 ) -> Vec<EncodedMediaSpan> {
-    all_media
-        .iter()
-        .filter(|m| m.token_start >= chunk_start && m.token_end <= chunk_end)
-        .map(|m| EncodedMediaSpan {
-            token_start: m.token_start - chunk_start,
-            token_end: m.token_end - chunk_start,
-            media: Arc::clone(&m.media),
-        })
-        .collect()
+    let mut out = Vec::new();
+    for m in all_media {
+        if m.token_end <= chunk_start || m.token_start >= chunk_end {
+            continue;
+        }
+        if m.token_start >= chunk_start && m.token_end <= chunk_end {
+            out.push(EncodedMediaSpan {
+                token_start: m.token_start - chunk_start,
+                token_end: m.token_end - chunk_start,
+                media: Arc::clone(&m.media),
+            });
+            continue;
+        }
+        let ov_start = m.token_start.max(chunk_start);
+        let ov_end = m.token_end.min(chunk_end);
+        let (skip_rows, take_rows) = if let Some(pid) = placeholder_id {
+            let skip = full_tokens[m.token_start..ov_start]
+                .iter()
+                .filter(|&&t| t == pid)
+                .count();
+            let take = full_tokens[ov_start..ov_end]
+                .iter()
+                .filter(|&&t| t == pid)
+                .count();
+            (skip, take)
+        } else {
+            (ov_start - m.token_start, ov_end - ov_start)
+        };
+        if take_rows == 0 {
+            continue;
+        }
+        let h = m.media.hidden_size;
+        let start_el = skip_rows.saturating_mul(h);
+        let end_el = skip_rows.saturating_add(take_rows).saturating_mul(h);
+        if end_el > m.media.embeddings_f32.len() {
+            continue;
+        }
+        let mrope_positions = m.media.mrope_positions.as_ref().and_then(|pos| {
+            let end_row = skip_rows.saturating_add(take_rows);
+            (end_row <= pos.len()).then(|| pos[skip_rows..end_row].to_vec())
+        });
+        out.push(EncodedMediaSpan {
+            token_start: ov_start - chunk_start,
+            token_end: ov_end - chunk_start,
+            media: Arc::new(EncodedMedia {
+                embeddings_f32: m.media.embeddings_f32[start_el..end_el].to_vec(),
+                token_count: take_rows,
+                hidden_size: h,
+                mrope_positions,
+                content_hash: m.media.content_hash,
+            }),
+        });
+    }
+    out
+}
+
+fn ensure_media_encoded_from<B: ModelBackend, H: BackendSlotHost<B>>(
+    host: &H,
+    sched_cls: &SchedulerClass,
+    priority: RequestPriority,
+    cancel: Option<&Arc<AtomicBool>>,
+    start_pos: usize,
+    media_buf: &mut LazyMediaBuffer,
+) -> Result<(), EngineError> {
+    if !media_buf.has_pending_after(start_pos) {
+        return Ok(());
+    }
+    host.daemon().sleep_gate.wait_while_sleeping();
+    let _quantum = host
+        .daemon()
+        .gpu_scheduler
+        .acquire_quantum(sched_cls.clone(), cancel_atomic_ref(cancel))?;
+    let _gate = host.acquire_gate(priority);
+    host.with_runtime(|view| {
+        view.backend.bind_current_thread()?;
+        let vis = view.backend.as_vision().ok_or_else(|| {
+            EngineError::Invalid("active model does not have a vision encoder".to_string())
+        })?;
+        for (start, end, expected_count, opt_input) in &mut media_buf.pending {
+            if *end > start_pos
+                && let Some(input) = opt_input.take()
+            {
+                let encoded = vis.encode_media(&input)?;
+                if encoded.token_count != *expected_count {
+                    return Err(EngineError::Invalid(format!(
+                        "media placeholder span [{}..{}) of {} placeholder tokens does not match {} encoded media tokens",
+                        start, end, expected_count, encoded.token_count
+                    )));
+                }
+                media_buf.encoded.push(EncodedMediaSpan {
+                    token_start: *start,
+                    token_end: *end,
+                    media: encoded,
+                });
+            }
+        }
+        media_buf.encoded.sort_unstable_by_key(|s| s.token_start);
+        Ok(())
+    })
+}
+
+fn slot_rewind_candidates<B: ModelBackend>(
+    backend: &B,
+    tracker: &SeqSlotTracker,
+    slot: usize,
+    clamped_max: usize,
+    page_tokens: usize,
+    req_imgs: &[(usize, usize, [u8; 32])],
+    allow_exact_live: bool,
+) -> Vec<usize> {
+    if clamped_max == 0 {
+        return Vec::new();
+    }
+    let allow_partial_media = backend.topology().pos_encoding == PosEncodingKind::Linear1D;
+    if let Some(raw_cands) = backend.rewind_candidates_le(slot, clamped_max) {
+        let live_len = backend.seq_len(slot);
+        let mut out = Vec::with_capacity(raw_cands.len() + 1);
+        let mut push_valid = |p: usize| {
+            let media_ok = if allow_partial_media {
+                image_hashes_match_live_prefix(&tracker.image_hashes, req_imgs, p)
+            } else {
+                !req_imgs.iter().any(|&(s, e, _)| s < p && p < e)
+                    && image_hashes_match_prefix(&tracker.image_hashes, req_imgs, p)
+            };
+            if p > 0 && p <= clamped_max && !out.contains(&p) && media_ok {
+                out.push(p);
+            }
+        };
+        if allow_exact_live && clamped_max == live_len && live_len > 0 {
+            push_valid(clamped_max);
+        }
+        for p in raw_cands {
+            push_valid(p);
+        }
+        out.sort_unstable_by(|a, b| b.cmp(a));
+        out
+    } else if allow_partial_media {
+        let mut out = Vec::new();
+        let mut push_valid = |p: usize| {
+            if p > 0
+                && p <= clamped_max
+                && !out.contains(&p)
+                && image_hashes_match_live_prefix(&tracker.image_hashes, req_imgs, p)
+            {
+                out.push(p);
+            }
+        };
+        push_valid(clamped_max);
+        for &cp in tracker.ckpt_positions.iter().rev() {
+            push_valid(cp);
+        }
+        if page_tokens > 0 && clamped_max >= page_tokens {
+            let max_pages = clamped_max / page_tokens;
+            for k in (1..=max_pages).rev() {
+                push_valid(k * page_tokens);
+            }
+        }
+        out.sort_unstable_by(|a, b| b.cmp(a));
+        out
+    } else {
+        tracker.candidate_rewind_positions(clamped_max, page_tokens, req_imgs)
+    }
 }
 
 fn initial_ver_ms_curve(max_draft_depth: usize) -> Vec<f64> {
@@ -209,16 +460,87 @@ fn update_ver_ms_curve(ver_ms: &mut [f64], t_used: usize, obs_ms: f64) {
     }
 }
 
+fn cancelled_run_result(prompt_tokens: usize, cached_tokens: usize, ttft_ns: u64) -> RunResult {
+    RunResult {
+        prompt_tokens,
+        cached_tokens,
+        generated_tokens: Vec::new(),
+        trace: None,
+        ttft_ns,
+        decode_ns: 0,
+        hit_max_tokens: false,
+        expert_hit_pct: 100.0,
+        mtp_accepted: 0,
+        mtp_drafts: 0,
+        batch_size: 1,
+    }
+}
+
+fn maybe_gpu_sample_spec(
+    want_greedy: bool,
+    mask_active: bool,
+    sampling: &SamplingParams,
+    capture_trace: bool,
+    tap_enabled: bool,
+    base_step: u64,
+) -> Option<GpuSampleSpec> {
+    if !want_greedy
+        && !mask_active
+        && sampling.temperature > 0.0
+        && sampling.top_k <= 1024
+        && !sampling.has_penalties()
+        && sampling.banned_tokens.is_empty()
+        && !capture_trace
+        && !tap_enabled
+    {
+        Some(GpuSampleSpec {
+            temperature: sampling.temperature,
+            top_p: sampling.top_p,
+            top_k: sampling.top_k as u32,
+            min_p: sampling.min_p,
+            seed: sampling.seed,
+            base_step,
+        })
+    } else {
+        None
+    }
+}
+
+fn park_slot_once_on_evict<B: ModelBackend>(
+    backend: &mut B,
+    trackers: &mut [SeqSlotTracker],
+    v3_store: Option<&V3PagedPrefixStore>,
+    seq_slot: usize,
+    force_disk: bool,
+    evicted_parked: &mut bool,
+) {
+    if !*evicted_parked && backend.seq_len(seq_slot) > 0 {
+        *evicted_parked = true;
+        if let Some(store) = v3_store
+            && let Err(e) = park_backend_slot_v3(
+                backend,
+                &mut trackers[seq_slot],
+                store,
+                seq_slot,
+                force_disk,
+            )
+        {
+            log_warn("park", &format!("slot={seq_slot} park failed: {e}"));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn generic_preempt_bg_slot<'a, B: ModelBackend, H: BackendSlotHost<B>>(
     host: &'a H,
     priority: RequestPriority,
     capture_trace: bool,
     allow_bg_batch_2: bool,
+    populate_drafter: bool,
     slot_lease: &mut Option<SeqSlotLease<'a>>,
     decode_phase: Option<&mut DecodePhaseGuard<'a>>,
     synced_tokens: &[u32],
-    encoded_media: &[EncodedMediaSpan],
+    media_buf: &mut LazyMediaBuffer,
     req_image_hashes: &[(usize, usize, [u8; 32])],
     cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<(), EngineError> {
@@ -243,16 +565,18 @@ fn generic_preempt_bg_slot<'a, B: ModelBackend, H: BackendSlotHost<B>>(
         let _gate = host.acquire_gate(RequestPriority::Interactive);
         host.with_runtime(|view| {
             view.backend.bind_current_thread()?;
-            if view.backend.seq_len(old_slot) > 0 {
-                if let Some(store) = view.v3_store {
-                    let _ = park_backend_slot_v3(
+            if view.backend.slot_has_state(old_slot) {
+                if view.backend.seq_len(old_slot) > 0
+                    && let Some(store) = view.v3_store
+                    && let Err(e) = park_backend_slot_v3(
                         view.backend,
                         &mut view.trackers[old_slot],
                         store,
                         old_slot,
                         true,
-                        true,
-                    );
+                    )
+                {
+                    log_warn("park", &format!("preempt slot={old_slot} park failed: {e}"));
                 }
                 view.backend.reset_seq(old_slot)?;
                 view.trackers[old_slot] = SeqSlotTracker::default();
@@ -283,10 +607,15 @@ fn generic_preempt_bg_slot<'a, B: ModelBackend, H: BackendSlotHost<B>>(
 
     let need_resync = host.with_runtime(|view| {
         let tr = &view.trackers[new_slot];
+        let imgs_ok = if view.backend.topology().pos_encoding == PosEncodingKind::Linear1D {
+            image_hashes_match_live_prefix(&tr.image_hashes, req_image_hashes, synced_tokens.len())
+        } else {
+            image_hashes_match_prefix(&tr.image_hashes, req_image_hashes, synced_tokens.len())
+        };
         Ok(tr.abl4_hash != view.abl4_hash
             || tr.adapter_hash != view.adapter_hash
             || tr.tokens != synced_tokens
-            || !image_hashes_match_prefix(&tr.image_hashes, req_image_hashes, synced_tokens.len()))
+            || !imgs_ok)
     })?;
 
     if need_resync {
@@ -340,11 +669,21 @@ fn generic_preempt_bg_slot<'a, B: ModelBackend, H: BackendSlotHost<B>>(
             })?
         };
 
+        if pos < synced_tokens.len() {
+            ensure_media_encoded_from(host, &sched_cls, priority, cancel, pos, media_buf)?;
+        }
+
         while pos < synced_tokens.len() {
             let raw_end = (pos + host.prefill_quantum_tokens()).min(synced_tokens.len());
             let end = extend_chunk_past_images(raw_end, req_image_hashes).min(synced_tokens.len());
             let slice = &synced_tokens[pos..end];
-            let chunk_media = slice_media_for_chunk(encoded_media, pos, end);
+            let chunk_media = slice_media_for_chunk(
+                &media_buf.encoded,
+                synced_tokens,
+                media_buf.placeholder_id,
+                pos,
+                end,
+            );
             let _quantum = host
                 .daemon()
                 .gpu_scheduler
@@ -352,7 +691,15 @@ fn generic_preempt_bg_slot<'a, B: ModelBackend, H: BackendSlotHost<B>>(
             let _gate = host.acquire_gate(priority);
             host.with_runtime(|view| {
                 view.backend.bind_current_thread()?;
-                if let Err(e) = view.backend.prefill_chunk(new_slot, slice, &chunk_media) {
+                let opts = PrefillChunkOptions {
+                    want_logits: false,
+                    want_greedy: false,
+                    populate_drafter,
+                };
+                if let Err(e) =
+                    view.backend
+                        .prefill_chunk_with_opts(new_slot, slice, &chunk_media, opts, &[])
+                {
                     let _ = view.backend.reset_seq(new_slot);
                     view.trackers[new_slot] = SeqSlotTracker::default();
                     return Err(e.into());
@@ -404,6 +751,32 @@ fn generic_exec_decode_batch<B: ModelBackend, H: BackendSlotHost<B>>(
             return Ok(vec![oa, ob]);
         }
 
+        if batch_len == 1
+            && !all_greedy
+            && !view.tap_enabled
+            && let Some(spec) = items[0].sample_spec
+            && view.backend.supports_gpu_sampling()
+        {
+            let item = &items[0];
+            let step = view.backend.decode_one_sampled(
+                item.seq_slot,
+                item.token,
+                spec,
+                &item.persistent_banned,
+            )?;
+            let tr = &mut view.trackers[item.seq_slot];
+            tr.tokens.push(item.token);
+            tr.abl4_hash = view.abl4_hash;
+            tr.adapter_hash = view.adapter_hash;
+            view.ngram_index.push(item.token);
+            let out = if let Some(logits) = step.logits_f32 {
+                DecodeStepOut::Full(logits)
+            } else {
+                DecodeStepOut::Greedy(step.argmax_token, step.p_max)
+            };
+            return Ok(vec![out]);
+        }
+
         let step_items: Vec<StepBatchItem<'_>> = items
             .iter()
             .map(|it| StepBatchItem {
@@ -426,6 +799,7 @@ fn generic_exec_decode_batch<B: ModelBackend, H: BackendSlotHost<B>>(
             tr.tokens.push(item.token);
             tr.abl4_hash = view.abl4_hash;
             tr.adapter_hash = view.adapter_hash;
+            view.ngram_index.push(item.token);
             decoded.push(if all_greedy {
                 DecodeStepOut::Greedy(step.argmax_token, step.p_max)
             } else {
@@ -530,6 +904,7 @@ fn generic_decode_step_coordinated<B: ModelBackend, H: BackendSlotHost<B>>(
     allow_bg_batch_2: bool,
     tap_enabled: bool,
     want_greedy: bool,
+    sample_spec: Option<GpuSampleSpec>,
     paired_spec_k: usize,
     persistent_banned: &[u32],
     cancel: Option<&Arc<AtomicBool>>,
@@ -543,7 +918,7 @@ fn generic_decode_step_coordinated<B: ModelBackend, H: BackendSlotHost<B>>(
             token,
             priority,
             want_greedy,
-            sample_spec: None,
+            sample_spec,
             paired_spec_k,
             persistent_banned: persistent_banned.to_vec(),
         },
@@ -595,9 +970,10 @@ fn generic_resync_after_rollback<B: ModelBackend, H: BackendSlotHost<B>>(
     host: &H,
     seq_slot: usize,
     priority: RequestPriority,
+    populate_drafter: bool,
     keep_target: usize,
     context_tokens: &[u32],
-    encoded_media: &[EncodedMediaSpan],
+    media_buf: &mut LazyMediaBuffer,
     req_image_hashes: &[(usize, usize, [u8; 32])],
     cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<Vec<f32>, EngineError> {
@@ -611,10 +987,20 @@ fn generic_resync_after_rollback<B: ModelBackend, H: BackendSlotHost<B>>(
         host.with_runtime(|view| {
             view.backend.bind_current_thread()?;
             let page_toks = view.v3_store.map_or(0, V3PagedPrefixStore::page_tokens);
-            let candidates = view.trackers[seq_slot].candidate_rewind_positions(
-                keep_target.min(view.backend.seq_len(seq_slot)),
+            let raw_max = keep_target.min(view.backend.seq_len(seq_slot));
+            let max_cand = if view.backend.topology().pos_encoding == PosEncodingKind::Linear1D {
+                raw_max
+            } else {
+                clamp_prefix_outside_images(raw_max, req_image_hashes)
+            };
+            let candidates = slot_rewind_candidates(
+                view.backend,
+                &view.trackers[seq_slot],
+                seq_slot,
+                max_cand,
                 page_toks,
                 req_image_hashes,
+                true,
             );
             for cand in candidates {
                 if cand < context_tokens.len()
@@ -630,12 +1016,22 @@ fn generic_resync_after_rollback<B: ModelBackend, H: BackendSlotHost<B>>(
         })?
     };
 
+    if cursor < context_tokens.len() {
+        ensure_media_encoded_from(host, &sched_cls, priority, cancel, cursor, media_buf)?;
+    }
+
     let mut out_logits = Vec::new();
     while cursor < context_tokens.len() {
         let raw_end = (cursor + host.prefill_quantum_tokens()).min(context_tokens.len());
         let end = extend_chunk_past_images(raw_end, req_image_hashes).min(context_tokens.len());
         let slice = &context_tokens[cursor..end];
-        let chunk_media = slice_media_for_chunk(encoded_media, cursor, end);
+        let chunk_media = slice_media_for_chunk(
+            &media_buf.encoded,
+            context_tokens,
+            media_buf.placeholder_id,
+            cursor,
+            end,
+        );
         let is_last = end == context_tokens.len();
         let _quantum = host
             .daemon()
@@ -644,7 +1040,14 @@ fn generic_resync_after_rollback<B: ModelBackend, H: BackendSlotHost<B>>(
         let _gate = host.acquire_gate(priority);
         host.with_runtime(|view| {
             view.backend.bind_current_thread()?;
-            let step = view.backend.prefill_chunk(seq_slot, slice, &chunk_media)?;
+            let opts = PrefillChunkOptions {
+                want_logits: is_last,
+                want_greedy: false,
+                populate_drafter,
+            };
+            let step =
+                view.backend
+                    .prefill_chunk_with_opts(seq_slot, slice, &chunk_media, opts, &[])?;
             view.trackers[seq_slot].tokens.extend_from_slice(slice);
             view.trackers[seq_slot].abl4_hash = view.abl4_hash;
             view.trackers[seq_slot].adapter_hash = view.adapter_hash;
@@ -654,6 +1057,9 @@ fn generic_resync_after_rollback<B: ModelBackend, H: BackendSlotHost<B>>(
                 .filter(|&(s, _, _)| s < end)
                 .collect();
             view.trackers[seq_slot].record_ckpt_pos(end);
+            for &tok in slice {
+                view.ngram_index.push(tok);
+            }
             if is_last {
                 out_logits = step.logits_f32.unwrap_or_default();
             }
@@ -707,26 +1113,67 @@ where
         start_b2,
         start_exp_hits,
         start_exp_misses,
+        start_dec_exp,
         prefill_abl4_hash,
         prefill_adapter_hash,
         max_draft_depth,
         page_tokens,
+        vocab_size,
+        supports_inline_park,
+        supports_split_verify,
+        chance_calib_init,
+        mut media_buf,
+        req_image_hashes,
     ) = host.with_runtime(|view| {
-        if !images.is_empty() && view.backend.as_vision().is_none() {
-            return Err(EngineError::Invalid(
-                "active model does not have a vision encoder".to_string(),
-            ));
+        let mut lazy_media = LazyMediaBuffer::empty();
+        let mut out_hashes = Vec::new();
+        if !images.is_empty() {
+            let vis = view.backend.as_vision().ok_or_else(|| {
+                EngineError::Invalid("active model does not have a vision encoder".to_string())
+            })?;
+            let placeholder_id = vis.placeholder_token_id();
+            lazy_media.placeholder_id = Some(placeholder_id);
+            let break_id = vis.media_break_token_id();
+            let end_id = vis.media_end_token_id();
+            let spans = find_delimited_media_spans(prompt_tokens, placeholder_id, break_id, end_id);
+            if spans.len() != images.len() {
+                return Err(EngineError::Invalid(format!(
+                    "prompt has {} media placeholder spans but {} images",
+                    spans.len(),
+                    images.len()
+                )));
+            }
+            lazy_media.pending.reserve(images.len());
+            out_hashes.reserve(images.len());
+            for (img, (start, end)) in images.iter().zip(spans) {
+                let placeholder_count = prompt_tokens[start..end]
+                    .iter()
+                    .filter(|&&t| t == placeholder_id)
+                    .count();
+                let input = MediaInput::Image {
+                    bytes: img.bytes.clone(),
+                    media_type: img.media_type.clone(),
+                };
+                let hash = vis.hash_media_input(&input);
+                out_hashes.push((start, end, hash));
+                lazy_media
+                    .pending
+                    .push((start, end, placeholder_count, Some(input)));
+            }
         }
-        let max_df = view
-            .backend
-            .as_speculative()
-            .map_or(0, |s| s.max_draft_depth());
-        let eff_spec = if policy.use_mtp && policy.spec_depth > 0 && max_df > 0 {
+        let (max_df, split_ver) = view.backend.as_speculative().map_or((0, false), |s| {
+            (s.max_draft_depth(), s.supports_split_verify())
+        });
+        let eff_spec = if (policy.use_mtp || host.allow_lookup_spec_without_mtp())
+            && policy.spec_depth > 0
+            && max_df > 0
+        {
             host.effective_spec_depth(policy.spec_depth, max_df)
         } else {
             0
         };
         let (eh, em) = view.backend.expert_cache_stats();
+        let dec_exp = view.backend.expert_cache_decode_stats();
         let pt = view
             .v3_store
             .map(V3PagedPrefixStore::page_tokens)
@@ -738,6 +1185,11 @@ where
                     .map(|s| s.page_tokens)
             })
             .unwrap_or(0);
+        let vs = view.backend.topology().vocab_size;
+        let inline_park = view
+            .backend
+            .as_prefix_parkable()
+            .is_some_and(|p| p.supports_inline_prefill_park());
         Ok((
             eff_spec,
             policy.use_mtp,
@@ -747,102 +1199,31 @@ where
             *view.b2_batches_executed,
             eh,
             em,
+            dec_exp,
             view.abl4_hash,
             view.adapter_hash,
             max_df,
             pt,
+            vs,
+            inline_park,
+            split_ver,
+            view.chance_calib.clone(),
+            lazy_media,
+            out_hashes,
         ))
     })?;
+
+    let populate_drafter_base = use_mtp && spec_depth > 0 && !capture_trace;
 
     let Some(initial_lease) = host.batch_coord().acquire_slot_cancellable(
         priority,
         allow_bg_batch_2,
         cancel_atomic_ref(cancel),
     ) else {
-        return Ok(RunResult {
-            prompt_tokens: prompt_tokens.len(),
-            cached_tokens: 0,
-            generated_tokens: Vec::new(),
-            trace: None,
-            ttft_ns: 0,
-            decode_ns: 0,
-            hit_max_tokens: false,
-            expert_hit_pct: 100.0,
-            mtp_accepted: 0,
-            mtp_drafts: 0,
-            batch_size: 1,
-        });
+        return Ok(cancelled_run_result(prompt_tokens.len(), 0, 0));
     };
     let mut slot_lease = Some(initial_lease);
     let mut seq_slot = slot_lease.as_ref().unwrap().slot;
-
-    let (encoded_media, req_image_hashes) = if images.is_empty() {
-        (Vec::new(), Vec::new())
-    } else {
-        let _quantum = match host
-            .daemon()
-            .gpu_scheduler
-            .acquire_quantum(sched_cls.clone(), cancel_atomic_ref(cancel))
-        {
-            Ok(q) => q,
-            Err(_) if is_cancelled(cancel) => {
-                return Ok(RunResult {
-                    prompt_tokens: prompt_tokens.len(),
-                    cached_tokens: 0,
-                    generated_tokens: Vec::new(),
-                    trace: None,
-                    ttft_ns: 0,
-                    decode_ns: 0,
-                    hit_max_tokens: false,
-                    expert_hit_pct: 100.0,
-                    mtp_accepted: 0,
-                    mtp_drafts: 0,
-                    batch_size: 1,
-                });
-            }
-            Err(e) => return Err(e),
-        };
-        let _gate = host.acquire_gate(priority);
-        host.with_runtime(|view| {
-            view.backend.bind_current_thread()?;
-            let vis = view.backend.as_vision().ok_or_else(|| {
-                EngineError::Invalid("active model does not have a vision encoder".to_string())
-            })?;
-            let placeholder_id = vis.placeholder_token_id();
-            let spans = find_media_spans(prompt_tokens, placeholder_id);
-            if spans.len() != images.len() {
-                return Err(EngineError::Invalid(format!(
-                    "prompt has {} media placeholder spans but {} images",
-                    spans.len(),
-                    images.len()
-                )));
-            }
-            let mut out_media = Vec::with_capacity(images.len());
-            let mut out_hashes = Vec::with_capacity(images.len());
-            for (img, (start, end)) in images.iter().zip(spans) {
-                let encoded = vis.encode_media(&MediaInput::Image {
-                    bytes: img.bytes.clone(),
-                    media_type: img.media_type.clone(),
-                })?;
-                if encoded.token_count != end - start {
-                    return Err(EngineError::Invalid(format!(
-                        "media placeholder span [{}..{}) of {} tokens does not match {} encoded media tokens",
-                        start,
-                        end,
-                        end - start,
-                        encoded.token_count
-                    )));
-                }
-                out_hashes.push((start, end, encoded.content_hash));
-                out_media.push(EncodedMediaSpan {
-                    token_start: start,
-                    token_end: end,
-                    media: encoded,
-                });
-            }
-            Ok((out_media, out_hashes))
-        })?
-    };
 
     let t_prefill_start = Instant::now();
     let matched_len = {
@@ -853,20 +1234,12 @@ where
             .acquire_quantum(sched_cls.clone(), cancel_atomic_ref(cancel))
         {
             Ok(q) => q,
-            Err(_) if is_cancelled(cancel) => {
-                return Ok(RunResult {
-                    prompt_tokens: prompt_tokens.len(),
-                    cached_tokens: 0,
-                    generated_tokens: Vec::new(),
-                    trace: None,
-                    ttft_ns: t_prefill_start.elapsed().as_nanos() as u64,
-                    decode_ns: 0,
-                    hit_max_tokens: false,
-                    expert_hit_pct: 100.0,
-                    mtp_accepted: 0,
-                    mtp_drafts: 0,
-                    batch_size: 1,
-                });
+            Err(_e) if is_cancelled(cancel) => {
+                return Ok(cancelled_run_result(
+                    prompt_tokens.len(),
+                    0,
+                    t_prefill_start.elapsed().as_nanos() as u64,
+                ));
             }
             Err(e) => return Err(e),
         };
@@ -883,6 +1256,9 @@ where
                 return Ok(0usize);
             }
 
+            let can_busy_clone = view.backend.can_clone_from_busy_slot();
+            let allow_partial_media =
+                view.backend.topology().pos_encoding == PosEncodingKind::Linear1D;
             let self_cands = if view.trackers[seq_slot].abl4_hash == abl4_h
                 && view.trackers[seq_slot].adapter_hash == adapter_h
             {
@@ -892,11 +1268,19 @@ where
                     prompt_tokens,
                     max_reuse.min(live_len),
                 );
-                let clamped = clamp_prefix_outside_images(raw_lcp, &req_image_hashes);
-                view.trackers[seq_slot].candidate_rewind_positions(
+                let clamped = if allow_partial_media {
+                    raw_lcp
+                } else {
+                    clamp_prefix_outside_images(raw_lcp, &req_image_hashes)
+                };
+                slot_rewind_candidates(
+                    view.backend,
+                    &view.trackers[seq_slot],
+                    seq_slot,
                     clamped,
                     page_tokens,
                     &req_image_hashes,
+                    true,
                 )
             } else {
                 Vec::new()
@@ -904,7 +1288,9 @@ where
 
             let mut best_other: Option<(usize, Vec<usize>)> = None;
             for other_slot in 0..view.trackers.len() {
-                if other_slot == seq_slot || busy_slots.get(other_slot).copied().unwrap_or(false) {
+                if other_slot == seq_slot
+                    || (!can_busy_clone && busy_slots.get(other_slot).copied().unwrap_or(false))
+                {
                     continue;
                 }
                 if view.trackers[other_slot].abl4_hash != abl4_h
@@ -918,11 +1304,19 @@ where
                     prompt_tokens,
                     max_reuse.min(live_other),
                 );
-                let clamped = clamp_prefix_outside_images(raw_lcp, &req_image_hashes);
-                let cands = view.trackers[other_slot].candidate_rewind_positions(
+                let clamped = if allow_partial_media {
+                    raw_lcp
+                } else {
+                    clamp_prefix_outside_images(raw_lcp, &req_image_hashes)
+                };
+                let cands = slot_rewind_candidates(
+                    view.backend,
+                    &view.trackers[other_slot],
+                    other_slot,
                     clamped,
                     page_tokens,
                     &req_image_hashes,
+                    false,
                 );
                 let top = cands.first().copied().unwrap_or(0);
                 if top
@@ -952,44 +1346,43 @@ where
                 )
             });
 
+            let mut evicted_parked = false;
+            let force_evict_disk = host.park_force_disk_on_evict();
+
             if best_v3.is_none() {
                 let top_self = self_cands.first().copied().unwrap_or(0);
 
                 if let Some((other_slot, ref other_cands)) = best_other
                     && best_other_top > top_self
                 {
-                    for cand in other_cands {
-                        if *cand <= top_self {
+                    park_slot_once_on_evict(
+                        view.backend,
+                        view.trackers,
+                        view.v3_store,
+                        seq_slot,
+                        force_evict_disk,
+                        &mut evicted_parked,
+                    );
+                    for &cand in other_cands {
+                        if cand <= top_self {
                             break;
-                        }
-                        if view.backend.seq_len(seq_slot) > 0
-                            && let (Some(store), Some(parkable)) =
-                                (view.v3_store, view.backend.as_prefix_parkable())
-                        {
-                            let _ = park_prefix_v3(
-                                parkable,
-                                store,
-                                seq_slot,
-                                &view.trackers[seq_slot],
-                                false,
-                            );
                         }
                         if view
                             .backend
-                            .clone_seq_prefix(other_slot, seq_slot, *cand)
+                            .clone_seq_prefix(other_slot, seq_slot, cand)
                             .unwrap_or(false)
                         {
-                            view.trackers[seq_slot].tokens = prompt_tokens[..*cand].to_vec();
+                            view.trackers[seq_slot].tokens = prompt_tokens[..cand].to_vec();
                             view.trackers[seq_slot].abl4_hash = abl4_h;
                             view.trackers[seq_slot].adapter_hash = adapter_h;
                             view.trackers[seq_slot].image_hashes = req_image_hashes
                                 .iter()
                                 .copied()
-                                .filter(|&(s, _, _)| s < *cand)
+                                .filter(|&(s, _, _)| s < cand)
                                 .collect();
                             view.trackers[seq_slot].ckpt_positions.clear();
-                            view.trackers[seq_slot].record_ckpt_pos(*cand);
-                            return Ok(*cand);
+                            view.trackers[seq_slot].record_ckpt_pos(cand);
+                            return Ok(cand);
                         }
                     }
                 }
@@ -1002,7 +1395,17 @@ where
                     }
                 }
 
-                if let Some((other_slot, ref other_cands)) = best_other {
+                if let Some((other_slot, ref other_cands)) = best_other
+                    && !other_cands.is_empty()
+                {
+                    park_slot_once_on_evict(
+                        view.backend,
+                        view.trackers,
+                        view.v3_store,
+                        seq_slot,
+                        force_evict_disk,
+                        &mut evicted_parked,
+                    );
                     for &cand in other_cands {
                         if view
                             .backend
@@ -1025,6 +1428,15 @@ where
                 }
             }
 
+            park_slot_once_on_evict(
+                view.backend,
+                view.trackers,
+                view.v3_store,
+                seq_slot,
+                force_evict_disk,
+                &mut evicted_parked,
+            );
+
             let fallback_v3 = best_v3.or_else(|| {
                 view.v3_store.and_then(|store| {
                     find_best_parked_v3(
@@ -1038,29 +1450,22 @@ where
                 })
             });
 
-            if let (Some(hit), Some(store)) = (fallback_v3, view.v3_store) {
-                if view.backend.seq_len(seq_slot) > 0
-                    && let Some(parkable) = view.backend.as_prefix_parkable()
-                {
-                    let _ =
-                        park_prefix_v3(parkable, store, seq_slot, &view.trackers[seq_slot], false);
-                }
-                if let Some(parkable) = view.backend.as_prefix_parkable()
-                    && let Some(tc) =
-                        restore_prefix_v3(parkable, store, seq_slot, &view.trackers[seq_slot], &hit)
-                {
-                    view.trackers[seq_slot].tokens = prompt_tokens[..tc].to_vec();
-                    view.trackers[seq_slot].abl4_hash = abl4_h;
-                    view.trackers[seq_slot].adapter_hash = adapter_h;
-                    view.trackers[seq_slot].image_hashes = req_image_hashes
-                        .iter()
-                        .copied()
-                        .filter(|&(s, _, _)| s < tc)
-                        .collect();
-                    view.trackers[seq_slot].ckpt_positions.clear();
-                    view.trackers[seq_slot].record_ckpt_pos(tc);
-                    return Ok(tc);
-                }
+            if let (Some(hit), Some(store)) = (fallback_v3, view.v3_store)
+                && let Some(parkable) = view.backend.as_prefix_parkable()
+                && let Some(tc) =
+                    restore_prefix_v3(parkable, store, seq_slot, &view.trackers[seq_slot], &hit)
+            {
+                view.trackers[seq_slot].tokens = prompt_tokens[..tc].to_vec();
+                view.trackers[seq_slot].abl4_hash = abl4_h;
+                view.trackers[seq_slot].adapter_hash = adapter_h;
+                view.trackers[seq_slot].image_hashes = req_image_hashes
+                    .iter()
+                    .copied()
+                    .filter(|&(s, _, _)| s < tc)
+                    .collect();
+                view.trackers[seq_slot].ckpt_positions.clear();
+                view.trackers[seq_slot].record_ckpt_pos(tc);
+                return Ok(tc);
             }
 
             view.backend.reset_seq(seq_slot)?;
@@ -1074,24 +1479,45 @@ where
     let mut pre_sampled: Option<(u32, f32)> = None;
     let mut active_sampling = sampling;
 
-    let final_park_boundary =
-        if !capture_trace && page_tokens > 0 && prompt_tokens.len() > page_tokens {
-            let cand = ((prompt_tokens.len() - 1) / page_tokens) * page_tokens;
-            if cand > matched_len
-                && !req_image_hashes
-                    .iter()
-                    .any(|&(s, e, _)| s < cand && cand < e)
-            {
-                Some(cand)
-            } else {
-                None
-            }
+    let final_park_boundary = if supports_inline_park
+        && !capture_trace
+        && page_tokens > 0
+        && prompt_tokens.len() > page_tokens
+    {
+        let cand = ((prompt_tokens.len() - 1) / page_tokens) * page_tokens;
+        if cand > matched_len
+            && !req_image_hashes
+                .iter()
+                .any(|&(s, e, _)| s < cand && cand < e)
+        {
+            Some(cand)
         } else {
             None
-        };
+        }
+    } else {
+        None
+    };
 
     let need_trace_call = host.with_runtime(|view| Ok(capture_trace || view.tap_enabled))?;
     if need_trace_call {
+        match ensure_media_encoded_from(
+            host,
+            &sched_cls,
+            priority,
+            cancel,
+            matched_len,
+            &mut media_buf,
+        ) {
+            Ok(()) => {}
+            Err(_e) if is_cancelled(cancel) => {
+                return Ok(cancelled_run_result(
+                    prompt_tokens.len(),
+                    matched_len,
+                    t_prefill_start.elapsed().as_nanos() as u64,
+                ));
+            }
+            Err(e) => return Err(e),
+        }
         host.daemon().sleep_gate.wait_while_sleeping();
         let _quantum = match host
             .daemon()
@@ -1099,27 +1525,26 @@ where
             .acquire_quantum(sched_cls.clone(), cancel_atomic_ref(cancel))
         {
             Ok(q) => q,
-            Err(_) if is_cancelled(cancel) => {
-                return Ok(RunResult {
-                    prompt_tokens: prompt_tokens.len(),
-                    cached_tokens: matched_len,
-                    generated_tokens: Vec::new(),
-                    trace: None,
-                    ttft_ns: t_prefill_start.elapsed().as_nanos() as u64,
-                    decode_ns: 0,
-                    hit_max_tokens: false,
-                    expert_hit_pct: 100.0,
-                    mtp_accepted: 0,
-                    mtp_drafts: 0,
-                    batch_size: 1,
-                });
+            Err(_e) if is_cancelled(cancel) => {
+                return Ok(cancelled_run_result(
+                    prompt_tokens.len(),
+                    matched_len,
+                    t_prefill_start.elapsed().as_nanos() as u64,
+                ));
             }
             Err(e) => return Err(e),
         };
         let _gate = host.acquire_gate(priority);
-        let chunk_media = slice_media_for_chunk(&encoded_media, matched_len, prompt_tokens.len());
+        let chunk_media = slice_media_for_chunk(
+            &media_buf.encoded,
+            prompt_tokens,
+            media_buf.placeholder_id,
+            matched_len,
+            prompt_tokens.len(),
+        );
         let (step, trace_opt) = host.with_runtime(|mut view| {
             view.backend.bind_current_thread()?;
+            let suffix = &prompt_tokens[matched_len..];
             if let Some(res) = host.prefill_trace_override(
                 &mut view,
                 seq_slot,
@@ -1134,50 +1559,66 @@ where
                 view.trackers[seq_slot].adapter_hash = view.adapter_hash;
                 view.trackers[seq_slot].image_hashes = req_image_hashes.clone();
                 view.trackers[seq_slot].record_ckpt_pos(prompt_tokens.len());
+                for &tok in suffix {
+                    view.ngram_index.push(tok);
+                }
                 return Ok((st, tr));
             }
-            let st = view.backend.prefill_chunk(
-                seq_slot,
-                &prompt_tokens[matched_len..],
-                &chunk_media,
-            )?;
+            let st = view.backend.prefill_chunk(seq_slot, suffix, &chunk_media)?;
             view.trackers[seq_slot].tokens = prompt_tokens.to_vec();
             view.trackers[seq_slot].abl4_hash = view.abl4_hash;
             view.trackers[seq_slot].adapter_hash = view.adapter_hash;
             view.trackers[seq_slot].image_hashes = req_image_hashes.clone();
             view.trackers[seq_slot].record_ckpt_pos(prompt_tokens.len());
+            for &tok in suffix {
+                view.ngram_index.push(tok);
+            }
             Ok((st, None))
         })?;
         captured_trace = trace_opt;
         last_logits = step.logits_f32.unwrap_or_default();
     } else if matched_len < prompt_tokens.len() {
+        match ensure_media_encoded_from(
+            host,
+            &sched_cls,
+            priority,
+            cancel,
+            matched_len,
+            &mut media_buf,
+        ) {
+            Ok(()) => {}
+            Err(_e) if is_cancelled(cancel) => {
+                return Ok(cancelled_run_result(
+                    prompt_tokens.len(),
+                    matched_len,
+                    t_prefill_start.elapsed().as_nanos() as u64,
+                ));
+            }
+            Err(e) => return Err(e),
+        }
         let mut cursor = matched_len;
         let mut last_prefill_log = Instant::now();
         let mut prefill_turn = None;
         let mut t_prefill_compute: Option<Instant> = None;
+        let mut deferred_refill_guard: DeferredPrefillRefillGuard<'_, B, H> =
+            DeferredPrefillRefillGuard::new(host);
         while cursor < prompt_tokens.len() {
             host.daemon().sleep_gate.wait_while_sleeping();
             if is_cancelled(cancel) {
+                drop(deferred_refill_guard);
                 drop(prefill_turn);
-                return Ok(RunResult {
-                    prompt_tokens: prompt_tokens.len(),
-                    cached_tokens: matched_len,
-                    generated_tokens: Vec::new(),
-                    trace: None,
-                    ttft_ns: t_prefill_start.elapsed().as_nanos() as u64,
-                    decode_ns: 0,
-                    hit_max_tokens: false,
-                    expert_hit_pct: 100.0,
-                    mtp_accepted: 0,
-                    mtp_drafts: 0,
-                    batch_size: 1,
-                });
+                return Ok(cancelled_run_result(
+                    prompt_tokens.len(),
+                    matched_len,
+                    t_prefill_start.elapsed().as_nanos() as u64,
+                ));
             }
             if prefill_turn.is_some()
                 && priority == RequestPriority::Background
                 && (host.batch_coord().should_yield_for_interactive(seq_slot)
                     || host.should_yield_prefill(priority))
             {
+                deferred_refill_guard.flush();
                 prefill_turn = None;
             }
             if prefill_turn.is_none() {
@@ -1186,28 +1627,22 @@ where
                     priority,
                     capture_trace,
                     allow_bg_batch_2,
+                    populate_drafter_base,
                     &mut slot_lease,
                     None,
                     &prompt_tokens[..cursor],
-                    &encoded_media,
+                    &mut media_buf,
                     &req_image_hashes,
                     cancel,
                 ) {
                     Ok(()) => {}
-                    Err(_) if is_cancelled(cancel) => {
-                        return Ok(RunResult {
-                            prompt_tokens: prompt_tokens.len(),
-                            cached_tokens: matched_len,
-                            generated_tokens: Vec::new(),
-                            trace: None,
-                            ttft_ns: t_prefill_start.elapsed().as_nanos() as u64,
-                            decode_ns: 0,
-                            hit_max_tokens: false,
-                            expert_hit_pct: 100.0,
-                            mtp_accepted: 0,
-                            mtp_drafts: 0,
-                            batch_size: 1,
-                        });
+                    Err(_e) if is_cancelled(cancel) => {
+                        drop(deferred_refill_guard);
+                        return Ok(cancelled_run_result(
+                            prompt_tokens.len(),
+                            matched_len,
+                            t_prefill_start.elapsed().as_nanos() as u64,
+                        ));
                     }
                     Err(e) => return Err(e),
                 }
@@ -1221,19 +1656,12 @@ where
                         }
                     }
                     PrefillTurnOutcome::Cancelled => {
-                        return Ok(RunResult {
-                            prompt_tokens: prompt_tokens.len(),
-                            cached_tokens: matched_len,
-                            generated_tokens: Vec::new(),
-                            trace: None,
-                            ttft_ns: t_prefill_start.elapsed().as_nanos() as u64,
-                            decode_ns: 0,
-                            hit_max_tokens: false,
-                            expert_hit_pct: 100.0,
-                            mtp_accepted: 0,
-                            mtp_drafts: 0,
-                            batch_size: 1,
-                        });
+                        drop(deferred_refill_guard);
+                        return Ok(cancelled_run_result(
+                            prompt_tokens.len(),
+                            matched_len,
+                            t_prefill_start.elapsed().as_nanos() as u64,
+                        ));
                     }
                     PrefillTurnOutcome::YieldForInteractive => continue,
                 }
@@ -1250,9 +1678,9 @@ where
             let step_chunk = if co_resident_active {
                 host.prefill_quantum_tokens()
             } else {
-                host.prefill_max_solo_chunk_tokens()
+                host.prefill_solo_chunk_tokens(cancel.is_some())
             };
-            let mut raw_end = (cursor + step_chunk).min(prompt_tokens.len());
+            let mut raw_end = cursor.saturating_add(step_chunk).min(prompt_tokens.len());
             if let Some(park_pos) = final_park_boundary
                 && cursor < park_pos
                 && raw_end > park_pos
@@ -1262,13 +1690,18 @@ where
             let end = extend_chunk_past_images(raw_end, &req_image_hashes).min(prompt_tokens.len());
             let is_last = end == prompt_tokens.len();
             let slice = &prompt_tokens[cursor..end];
-            let chunk_media = slice_media_for_chunk(&encoded_media, cursor, end);
+            let chunk_media = slice_media_for_chunk(
+                &media_buf.encoded,
+                prompt_tokens,
+                media_buf.placeholder_id,
+                cursor,
+                end,
+            );
             let can_fast_greedy_last = is_last
                 && !is_mask_active()
                 && active_sampling.temperature <= 0.0
                 && !active_sampling.has_penalties()
-                && active_sampling.banned_tokens.is_empty()
-                && persistent_banned_tokens.is_empty();
+                && active_sampling.banned_tokens.is_empty();
 
             {
                 let _quantum = match host
@@ -1277,26 +1710,24 @@ where
                     .acquire_quantum(sched_cls.clone(), cancel_atomic_ref(cancel))
                 {
                     Ok(q) => q,
-                    Err(_) if is_cancelled(cancel) => {
-                        return Ok(RunResult {
-                            prompt_tokens: prompt_tokens.len(),
-                            cached_tokens: matched_len,
-                            generated_tokens: Vec::new(),
-                            trace: None,
-                            ttft_ns: t_prefill_start.elapsed().as_nanos() as u64,
-                            decode_ns: 0,
-                            hit_max_tokens: false,
-                            expert_hit_pct: 100.0,
-                            mtp_accepted: 0,
-                            mtp_drafts: 0,
-                            batch_size: 1,
-                        });
+                    Err(_e) if is_cancelled(cancel) => {
+                        drop(deferred_refill_guard);
+                        return Ok(cancelled_run_result(
+                            prompt_tokens.len(),
+                            matched_len,
+                            t_prefill_start.elapsed().as_nanos() as u64,
+                        ));
                     }
                     Err(e) => return Err(e),
                 };
                 let _gate = host.acquire_gate(priority);
                 host.with_runtime(|view| {
                     view.backend.bind_current_thread()?;
+                    let populate_drafter = populate_drafter_base && !view.tap_enabled;
+                    if !is_last {
+                        deferred_refill_guard.armed = true;
+                    }
+                    view.backend.set_defer_prefill_refill(!is_last);
                     let chunk_res: Result<(), EngineError> = (|| {
                         if !is_last
                             && let Some(fast_res) = host.prefill_intermediate_fast(
@@ -1308,9 +1739,23 @@ where
                         {
                             fast_res?;
                         } else {
-                            let step = view.backend.prefill_chunk(seq_slot, slice, &chunk_media)?;
+                            let opts = PrefillChunkOptions {
+                                want_logits: is_last && !can_fast_greedy_last,
+                                want_greedy: is_last && can_fast_greedy_last,
+                                populate_drafter,
+                            };
+                            let step = view.backend.prefill_chunk_with_opts(
+                                seq_slot,
+                                slice,
+                                &chunk_media,
+                                opts,
+                                persistent_banned_tokens,
+                            )?;
                             if is_last {
-                                if can_fast_greedy_last && step.p_max > 0.0 {
+                                if can_fast_greedy_last
+                                    && step.p_max > 0.0
+                                    && !persistent_banned_tokens.contains(&step.argmax_token)
+                                {
                                     pre_sampled = Some((step.argmax_token, step.p_max));
                                 } else if let Some(logits) = step.logits_f32 {
                                     last_logits = logits;
@@ -1322,9 +1767,22 @@ where
                         Ok(())
                     })();
                     if let Err(e) = chunk_res {
-                        let _ = view.backend.reset_seq(seq_slot);
+                        if let Err(re) = view.backend.finish_deferred_prefill_refill() {
+                            log_warn("prefill", &format!("deferred refill cleanup failed: {re}"));
+                        }
+                        if let Err(re) = view.backend.reset_seq(seq_slot) {
+                            log_warn(
+                                "prefill",
+                                &format!("slot={seq_slot} reset after prefill error failed: {re}"),
+                            );
+                        }
                         view.trackers[seq_slot] = SeqSlotTracker::default();
+                        deferred_refill_guard.armed = false;
                         return Err(e);
+                    }
+                    if is_last {
+                        deferred_refill_guard.armed = false;
+                        view.backend.finish_deferred_prefill_refill()?;
                     }
                     view.trackers[seq_slot].tokens.extend_from_slice(slice);
                     view.trackers[seq_slot].abl4_hash = view.abl4_hash;
@@ -1335,21 +1793,38 @@ where
                         .filter(|&(s, _, _)| s < end)
                         .collect();
                     view.trackers[seq_slot].record_ckpt_pos(end);
+                    for &tok in slice {
+                        view.ngram_index.push(tok);
+                    }
 
-                    if page_tokens > 0
+                    if supports_inline_park
+                        && page_tokens > 0
                         && end >= page_tokens
                         && end.is_multiple_of(page_tokens)
                         && (Some(end) == final_park_boundary || is_last)
                         && let (Some(store), Some(parkable)) =
                             (view.v3_store, view.backend.as_prefix_parkable())
-                    {
-                        let _ = park_prefix_v3(
+                        && let Err(e) = park_prefix_v3(
                             parkable,
                             store,
                             seq_slot,
                             &view.trackers[seq_slot],
                             false,
+                        )
+                    {
+                        log_warn(
+                            "park",
+                            &format!("inline prefill slot={seq_slot} park failed: {e}"),
                         );
+                    } else if is_last
+                        && !supports_inline_park
+                        && !capture_trace
+                        && !view.tap_enabled
+                        && page_tokens > 0
+                        && prompt_tokens.len() >= page_tokens
+                        && let Some(parkable) = view.backend.as_prefix_parkable()
+                    {
+                        parkable.pin_prefill_checkpoint(seq_slot);
                     }
                     Ok(())
                 })?;
@@ -1382,6 +1857,7 @@ where
                 }
             }
         }
+        drop(deferred_refill_guard);
         drop(prefill_turn);
     }
 
@@ -1411,6 +1887,18 @@ where
             .with_runtime(|view| Ok(*view.ema_decode1_ms))
             .unwrap_or(0.0);
 
+        let mut ngram_buf: Vec<u32> = Vec::with_capacity(8);
+        let mut verify_logits_buf: Vec<f32> = Vec::new();
+        let mut verify_h_buf: Vec<f32> = Vec::new();
+        const BASE_VER_MS: [f64; 9] = [0.0, 8.10, 9.48, 11.65, 14.80, 18.20, 21.00, 23.60, 25.80];
+        let mut ver_ms_est: [f64; 9] = BASE_VER_MS;
+        let mut ver_seen: [bool; 9] = [false; 9];
+        let mut ver_hi_streak: [u8; 9] = [0; 9];
+        let mut draft_step_ms: f64 = 0.80;
+        let mut r_ema_tok: f64 = 1.45;
+        let mut r_ema_ms: f64 = 10.5;
+        let mut chance_calib = chance_calib_init;
+
         if !host.batch_coord().any_other_slot_busy(seq_slot) {
             let _ = host.with_runtime(|view| {
                 *view.utility_gate = req_utility_gate;
@@ -1439,15 +1927,16 @@ where
                 priority,
                 capture_trace,
                 allow_bg_batch_2,
+                populate_drafter_base,
                 &mut slot_lease,
                 Some(&mut decode_phase),
                 &context_tokens,
-                &encoded_media,
+                &mut media_buf,
                 &req_image_hashes,
                 cancel,
             ) {
                 Ok(()) => {}
-                Err(_) if is_cancelled(cancel) => break,
+                Err(_e) if is_cancelled(cancel) => break,
                 Err(e) => return Err(e),
             }
             seq_slot = slot_lease.as_ref().unwrap().slot;
@@ -1533,14 +2022,15 @@ where
                         host,
                         seq_slot,
                         priority,
+                        populate_drafter_base,
                         keep_target,
                         &context_tokens,
-                        &encoded_media,
+                        &mut media_buf,
                         &req_image_hashes,
                         cancel,
                     ) {
                         Ok(l) => l,
-                        Err(_) if is_cancelled(cancel) => break,
+                        Err(_e) if is_cancelled(cancel) => break,
                         Err(e) => return Err(e),
                     };
                     loop_breaker.reset();
@@ -1572,15 +2062,16 @@ where
                         priority,
                         capture_trace,
                         allow_bg_batch_2,
+                        populate_drafter_base,
                         &mut slot_lease,
                         Some(&mut decode_phase),
                         &context_tokens[..synced_len],
-                        &encoded_media,
+                        &mut media_buf,
                         &req_image_hashes,
                         cancel,
                     ) {
                         Ok(()) => {}
-                        Err(_) if is_cancelled(cancel) => {
+                        Err(_e) if is_cancelled(cancel) => {
                             cancel_in_prefill_pause = true;
                             break;
                         }
@@ -1605,17 +2096,25 @@ where
             let (tap_enabled, burst_stop) =
                 host.with_runtime(|view| Ok((view.tap_enabled, view.burst_stop_tokens.clone())))?;
 
-            let can_spec = use_mtp
-                && spec_depth > 0
-                && max_draft_depth > 0
-                && remaining > 0
-                && !mask_now
-                && !active_sampling.has_penalties()
-                && active_sampling.top_k == 0
-                && active_sampling.min_p <= 0.0
-                && !capture_trace
-                && !tap_enabled
-                && !host.batch_coord().any_other_slot_in_decode(seq_slot);
+            let can_spec = if supports_split_verify {
+                spec_depth > 0
+                    && remaining > 0
+                    && !capture_trace
+                    && !tap_enabled
+                    && !host.batch_coord().any_other_slot_busy(seq_slot)
+            } else {
+                use_mtp
+                    && spec_depth > 0
+                    && max_draft_depth > 0
+                    && remaining > 0
+                    && !mask_now
+                    && !active_sampling.has_penalties()
+                    && active_sampling.top_k == 0
+                    && active_sampling.min_p <= 0.0
+                    && !capture_trace
+                    && !tap_enabled
+                    && !host.batch_coord().any_other_slot_in_decode(seq_slot)
+            };
             let want_draft = can_spec && req_utility_gate.should_draft();
 
             if !want_draft {
@@ -1626,6 +2125,14 @@ where
                     && active_sampling.banned_tokens.is_empty()
                     && !capture_trace
                     && !tap_enabled;
+                let sample_spec = maybe_gpu_sample_spec(
+                    want_greedy,
+                    mask_now,
+                    &active_sampling,
+                    capture_trace,
+                    tap_enabled,
+                    generated.len() as u64,
+                );
                 let paired_spec_k = if want_greedy
                     && allow_paired_spec
                     && use_mtp
@@ -1644,12 +2151,13 @@ where
                     allow_bg_batch_2,
                     tap_enabled,
                     want_greedy,
+                    sample_spec,
                     paired_spec_k,
                     persistent_banned_tokens,
                     cancel,
                 ) {
                     Ok(out) => out,
-                    Err(_) if is_cancelled(cancel) => break,
+                    Err(_e) if is_cancelled(cancel) => break,
                     Err(e) => return Err(e),
                 };
                 max_batch_seen = max_batch_seen.max(step_batch);
@@ -1704,14 +2212,15 @@ where
                                         host,
                                         seq_slot,
                                         priority,
+                                        populate_drafter_base,
                                         keep_target,
                                         &context_tokens,
-                                        &encoded_media,
+                                        &mut media_buf,
                                         &req_image_hashes,
                                         cancel,
                                     ) {
                                         Ok(l) => l,
-                                        Err(_) if is_cancelled(cancel) => {
+                                        Err(_e) if is_cancelled(cancel) => {
                                             burst_stopped = true;
                                             break;
                                         }
@@ -1771,6 +2280,654 @@ where
                 continue;
             }
 
+            if supports_split_verify {
+                let spec_t0 = Instant::now();
+                let max_k = spec_depth.min(remaining).min(4);
+                let lookup_k = remaining.min(7);
+                let r_rate = (r_ema_tok / r_ema_ms.max(0.1))
+                    .max(1.0 / (ver_ms_est[1] + 0.5 * draft_step_ms));
+                let _verify_guard = host.batch_coord().acquire_verify(seq_slot);
+                let _quantum_spec = match host
+                    .daemon()
+                    .gpu_scheduler
+                    .acquire_quantum(sched_cls.clone(), cancel_atomic_ref(cancel))
+                {
+                    Ok(q) => q,
+                    Err(_e) if is_cancelled(cancel) => break,
+                    Err(e) => return Err(e),
+                };
+                let t_dr = Instant::now();
+                let (
+                    draft_pairs,
+                    neural_draft_count,
+                    used_mtp,
+                    sync_drafter,
+                    used_lookup,
+                    caps_before,
+                    cont_step_ms,
+                ) = {
+                    let _gate = host.acquire_gate(priority);
+                    host.with_runtime(|view| {
+                        view.backend.bind_current_thread()?;
+                        let caps_0 = view.backend.graph_capture_count();
+                        let match_len = view.ngram_index.draft_with_match(
+                            &context_tokens,
+                            5,
+                            lookup_k,
+                            &mut ngram_buf,
+                        );
+                        let lookup_ready = match_len >= 6 && ngram_buf.len() >= 4;
+                        let spec = view.backend.as_speculative().ok_or_else(|| {
+                            EngineError::Invalid("model lost speculative backend".to_string())
+                        })?;
+                        let can_lookup =
+                            lookup_ready && spec.can_verify_in_place(seq_slot, 1 + ngram_buf.len());
+                        let lookup_ok = if can_lookup {
+                            match spec.prepare_lookup_verify(seq_slot, tok_0, use_mtp) {
+                                Ok(ok) => ok,
+                                Err(e) => {
+                                    log_warn(
+                                        "spec",
+                                        &format!(
+                                            "prepare_lookup_verify failed on slot={seq_slot}: {e}"
+                                        ),
+                                    );
+                                    false
+                                }
+                            }
+                        } else {
+                            false
+                        };
+                        if lookup_ok {
+                            return Ok((
+                                ngram_buf.iter().map(|&t| (t, 1.0f32)).collect::<Vec<_>>(),
+                                0usize,
+                                false,
+                                use_mtp,
+                                true,
+                                caps_0,
+                                None,
+                            ));
+                        }
+                        if use_mtp && max_k >= 1 && spec.has_neural_drafter() {
+                            let initial_depth = chance_calib.prefuse_depth(
+                                max_k,
+                                &ver_ms_est,
+                                draft_step_ms,
+                                r_rate,
+                            );
+                            let mut extend_cb = |pairs: &[(u32, f32)]| {
+                                chance_calib.should_extend(
+                                    pairs,
+                                    max_k,
+                                    &ver_ms_est,
+                                    draft_step_ms,
+                                    r_rate,
+                                )
+                            };
+                            match spec.draft_adaptive_chain(
+                                seq_slot,
+                                tok_0,
+                                initial_depth,
+                                max_k,
+                                &mut extend_cb,
+                            ) {
+                                Ok((mut pairs, cont_avg)) => {
+                                    let neural_n = pairs.len();
+                                    if neural_n >= 3 && neural_n < lookup_k {
+                                        let mut joint = 1.0f64;
+                                        for &(_, c) in &pairs {
+                                            joint *= c as f64;
+                                        }
+                                        if joint >= 0.60 {
+                                            let tail_keep = context_tokens.len().min(64);
+                                            let mut ext_ctx =
+                                                Vec::with_capacity(tail_keep + pairs.len());
+                                            ext_ctx.extend_from_slice(
+                                                &context_tokens[context_tokens.len() - tail_keep..],
+                                            );
+                                            for &(t, _) in &pairs {
+                                                ext_ctx.push(t);
+                                            }
+                                            let ext_room = lookup_k - pairs.len();
+                                            let ext_match = view.ngram_index.draft_with_match(
+                                                &ext_ctx,
+                                                6,
+                                                ext_room,
+                                                &mut ngram_buf,
+                                            );
+                                            if ext_match >= 6
+                                                && !ngram_buf.is_empty()
+                                                && spec.can_verify_in_place(
+                                                    seq_slot,
+                                                    1 + pairs.len() + ngram_buf.len(),
+                                                )
+                                            {
+                                                for &t in &ngram_buf {
+                                                    pairs.push((t, 0.94));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    return Ok((
+                                        pairs, neural_n, true, true, false, caps_0, cont_avg,
+                                    ));
+                                }
+                                Err(e) => {
+                                    log_warn(
+                                        "spec",
+                                        &format!(
+                                            "draft_adaptive_chain failed on slot={seq_slot}: {e}"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        view.ngram_index
+                            .draft(&context_tokens, max_k.max(1), &mut ngram_buf);
+                        Ok((
+                            ngram_buf.iter().map(|&t| (t, 1.0f32)).collect::<Vec<_>>(),
+                            0usize,
+                            false,
+                            false,
+                            false,
+                            caps_0,
+                            None,
+                        ))
+                    })?
+                };
+                let draft_ns = t_dr.elapsed().as_nanos() as u64;
+                if let Some(c_ms) = cont_step_ms
+                    && c_ms > 0.05
+                    && c_ms < 5.0
+                {
+                    draft_step_ms = 0.80 * draft_step_ms + 0.20 * c_ms;
+                }
+
+                let chosen_t = if used_mtp {
+                    chance_calib.choose_window(&draft_pairs, &ver_ms_est, r_rate)
+                } else {
+                    1 + draft_pairs.len()
+                };
+
+                if chosen_t <= 1 {
+                    let t_ver = Instant::now();
+                    let mask_step = is_mask_active();
+                    let want_greedy = !mask_step
+                        && active_sampling.temperature <= 0.0
+                        && !active_sampling.has_penalties()
+                        && active_sampling.banned_tokens.is_empty()
+                        && !capture_trace
+                        && !tap_enabled;
+                    let want_sampled_spec = maybe_gpu_sample_spec(
+                        want_greedy,
+                        mask_step,
+                        &active_sampling,
+                        capture_trace,
+                        tap_enabled,
+                        generated.len() as u64,
+                    );
+                    let (step_out, did_capture) = {
+                        let _gate = host.acquire_gate(priority);
+                        host.with_runtime(|view| {
+                            view.backend.bind_current_thread()?;
+                            if used_mtp && let Some(spec) = view.backend.as_speculative() {
+                                spec.commit_k0_after_draft(seq_slot);
+                            }
+                            let step_out = if want_greedy {
+                                let item = StepBatchItem {
+                                    seq_slot,
+                                    token: tok_0,
+                                    banned_tokens: persistent_banned_tokens,
+                                };
+                                let mut outs = view
+                                    .backend
+                                    .decode_batch(std::slice::from_ref(&item), false)?;
+                                let step = outs.remove(0);
+                                DecodeStepOut::Greedy(step.argmax_token, step.p_max)
+                            } else if let Some(s_spec) = want_sampled_spec
+                                && view.backend.supports_gpu_sampling()
+                            {
+                                let step = view.backend.decode_one_sampled(
+                                    seq_slot,
+                                    tok_0,
+                                    s_spec,
+                                    persistent_banned_tokens,
+                                )?;
+                                if let Some(logits) = step.logits_f32 {
+                                    DecodeStepOut::Full(logits)
+                                } else {
+                                    DecodeStepOut::Greedy(step.argmax_token, step.p_max)
+                                }
+                            } else {
+                                let step = view.backend.decode_one(seq_slot, tok_0, true)?;
+                                DecodeStepOut::Full(step.logits_f32.unwrap_or_default())
+                            };
+                            view.trackers[seq_slot].tokens.push(tok_0);
+                            view.trackers[seq_slot].abl4_hash = view.abl4_hash;
+                            view.trackers[seq_slot].adapter_hash = view.adapter_hash;
+                            view.ngram_index.push(tok_0);
+                            let ver_ns = t_ver.elapsed().as_nanos() as u64;
+                            view.mtp_stats.spec_steps += 1;
+                            view.mtp_stats.draft_ns += draft_ns;
+                            view.mtp_stats.verify_ns += ver_ns;
+                            let did_cap = view.backend.graph_capture_count() != caps_before;
+                            Ok((step_out, did_cap))
+                        })?
+                    };
+                    drop(_quantum_spec);
+                    drop(_verify_guard);
+                    match step_out {
+                        DecodeStepOut::Greedy(tok, pm) => {
+                            pre_sampled = Some((tok, pm));
+                            last_logits.clear();
+                        }
+                        DecodeStepOut::Full(logits) => {
+                            last_logits = logits;
+                        }
+                        DecodeStepOut::GreedyBurst { .. } => {}
+                    }
+                    let v1_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
+                    let tot_ms = spec_t0.elapsed().as_secs_f64() * 1000.0;
+                    if !did_capture {
+                        req_ema_d1 = if req_ema_d1 <= 0.0 {
+                            v1_ms
+                        } else {
+                            0.85 * req_ema_d1 + 0.15 * v1_ms
+                        };
+                        let is_spike = v1_ms > ver_ms_est[1] * 1.45;
+                        let accept_ms = if is_spike {
+                            ver_hi_streak[1] = ver_hi_streak[1].saturating_add(1);
+                            ver_hi_streak[1] >= 2
+                        } else {
+                            ver_hi_streak[1] = 0;
+                            true
+                        };
+                        if accept_ms {
+                            if !ver_seen[1] {
+                                ver_ms_est[1] = v1_ms;
+                                ver_seen[1] = true;
+                            } else {
+                                ver_ms_est[1] = 0.75 * ver_ms_est[1] + 0.25 * v1_ms;
+                            }
+                            for j in 2..=8 {
+                                let implied =
+                                    (ver_ms_est[1] + (BASE_VER_MS[j] - BASE_VER_MS[1])).max(1.0);
+                                if !ver_seen[j] {
+                                    ver_ms_est[j] = implied;
+                                } else {
+                                    ver_ms_est[j] = 0.90 * ver_ms_est[j] + 0.10 * implied;
+                                }
+                            }
+                        }
+                        r_ema_tok = 0.90 * r_ema_tok + 0.10 * 1.0;
+                        r_ema_ms = 0.90 * r_ema_ms + 0.10 * tot_ms;
+                    }
+                    continue;
+                }
+
+                let verify_k = (chosen_t - 1).min(draft_pairs.len());
+                let drafts: Vec<u32> = draft_pairs.iter().take(verify_k).map(|&(t, _)| t).collect();
+                let draft_confs: Vec<f32> =
+                    draft_pairs.iter().take(verify_k).map(|&(_, c)| c).collect();
+
+                let mut verify_tokens = Vec::with_capacity(1 + drafts.len());
+                verify_tokens.push(tok_0);
+                verify_tokens.extend_from_slice(&drafts);
+
+                let mask_verify = is_mask_active();
+                let can_gpu_greedy_verify = !mask_verify
+                    && active_sampling.temperature <= 0.0
+                    && !active_sampling.has_penalties()
+                    && active_sampling.banned_tokens.is_empty()
+                    && !capture_trace
+                    && !tap_enabled
+                    && verify_tokens.len() <= 8;
+                let gpu_sampled_verify_spec = (verify_tokens.len() <= 8)
+                    .then(|| {
+                        maybe_gpu_sample_spec(
+                            can_gpu_greedy_verify,
+                            mask_verify,
+                            &active_sampling,
+                            capture_trace,
+                            tap_enabled,
+                            generated.len() as u64,
+                        )
+                    })
+                    .flatten();
+                let eval_mode = if can_gpu_greedy_verify {
+                    SplitVerifyMode::GpuGreedy
+                } else if let Some(s_spec) = gpu_sampled_verify_spec {
+                    SplitVerifyMode::GpuSampled(s_spec)
+                } else {
+                    SplitVerifyMode::FullLogits
+                };
+
+                let t_ver = Instant::now();
+                let eval_out = {
+                    let _gate = host.acquire_gate(priority);
+                    host.with_runtime(|view| {
+                        view.backend.bind_current_thread()?;
+                        let spec = view.backend.as_speculative().ok_or_else(|| {
+                            EngineError::Invalid("model lost speculative backend".to_string())
+                        })?;
+                        Ok(spec.split_verify_eval(
+                            seq_slot,
+                            &verify_tokens,
+                            eval_mode,
+                            &mut verify_logits_buf,
+                            &mut verify_h_buf,
+                        )?)
+                    })?
+                };
+                let verify_ns = t_ver.elapsed().as_nanos() as u64;
+                drop(_quantum_spec);
+
+                let gpu_tokens_opt = match eval_out {
+                    SplitVerifyEval::GpuTokens(g) => Some(g),
+                    SplitVerifyEval::LogitsInBuf => None,
+                };
+                let gpu_fast_path = gpu_tokens_opt.is_some();
+
+                let mut accepted_drafts = 0usize;
+                let mut stopped = false;
+                let mut need_replay_logits = false;
+                let mut pending_rollback: Option<(usize, Vec<u32>)> = None;
+
+                let t_samp = Instant::now();
+                for (idx, &draft_tok) in drafts.iter().enumerate() {
+                    let (target, p_max) = if let Some(ref g_outs) = gpu_tokens_opt {
+                        let g_pair = g_outs[idx];
+                        let mask_step = is_mask_active();
+                        if g_pair.0 != u32::MAX
+                            && !mask_step
+                            && active_sampling.banned_tokens.is_empty()
+                            && !persistent_banned_tokens.contains(&g_pair.0)
+                        {
+                            g_pair
+                        } else {
+                            let row_opt = {
+                                let _gate = host.acquire_gate(priority);
+                                host.with_runtime(|view| {
+                                    view.backend.bind_current_thread()?;
+                                    let spec = view.backend.as_speculative().ok_or_else(|| {
+                                        EngineError::Invalid(
+                                            "model lost speculative backend".to_string(),
+                                        )
+                                    })?;
+                                    Ok(spec.split_verify_read_logits_row(idx)?)
+                                })?
+                            };
+                            let Some(mut row_logits) = row_opt else {
+                                need_replay_logits = true;
+                                break;
+                            };
+                            for &bt in persistent_banned_tokens {
+                                if let Some(slot) = row_logits.get_mut(bt as usize) {
+                                    *slot = f32::NEG_INFINITY;
+                                }
+                            }
+                            if mask_step {
+                                mask_logits(&mut row_logits)?;
+                            }
+                            let pair = sample_logits_checked(
+                                &mut row_logits,
+                                &context_tokens,
+                                &active_sampling,
+                                generated.len() as u64,
+                            )?;
+                            active_sampling.banned_tokens.clear();
+                            pair
+                        }
+                    } else {
+                        let row = &mut verify_logits_buf[idx * vocab_size..(idx + 1) * vocab_size];
+                        for &bt in persistent_banned_tokens {
+                            if let Some(slot) = row.get_mut(bt as usize) {
+                                *slot = f32::NEG_INFINITY;
+                            }
+                        }
+                        if is_mask_active() {
+                            mask_logits(row)?;
+                        }
+                        let pair = sample_logits_checked(
+                            row,
+                            &context_tokens,
+                            &active_sampling,
+                            generated.len() as u64,
+                        )?;
+                        active_sampling.banned_tokens.clear();
+                        pair
+                    };
+
+                    if target == draft_tok {
+                        accepted_drafts += 1;
+                        let la = host.with_runtime(|view| {
+                            Ok(observe_loop_breaker_step(
+                                &mut loop_breaker,
+                                draft_tok,
+                                p_max,
+                                &mut active_sampling,
+                                view.loop_breaker_events,
+                            ))
+                        })?;
+                        generated.push(draft_tok);
+                        context_tokens.push(draft_tok);
+                        match on_token(StepTokenInfo {
+                            step: generated.len() - 1,
+                            token_id: draft_tok,
+                            p_max,
+                            loop_action: la,
+                        })? {
+                            TokenStepDecision::Stop => {
+                                stopped = true;
+                                break;
+                            }
+                            TokenStepDecision::RollbackAndInject {
+                                rollback_tokens,
+                                inject_tokens,
+                            } => {
+                                pending_rollback = Some((rollback_tokens, inject_tokens));
+                                break;
+                            }
+                            TokenStepDecision::Continue => {}
+                        }
+                        if la == LoopAction::Terminate {
+                            stopped = true;
+                            break;
+                        }
+                        if generated.len() >= max_new_tokens {
+                            hit_max_tokens = true;
+                            stopped = true;
+                            break;
+                        }
+                    } else {
+                        pre_sampled = Some((target, p_max));
+                        break;
+                    }
+                }
+                let sample_ns = t_samp.elapsed().as_nanos() as u64;
+
+                {
+                    let _quantum_commit = host
+                        .daemon()
+                        .gpu_scheduler
+                        .acquire_quantum(sched_cls.clone(), None)?;
+                    let _gate = host.acquire_gate(priority);
+                    let mask_bonus = is_mask_active();
+                    host.with_runtime(|view| {
+                        view.backend.bind_current_thread()?;
+                        let abl4_h = view.abl4_hash;
+                        let adapter_h = view.adapter_hash;
+                        let accepted_slice = &verify_tokens[..=accepted_drafts];
+                        let spec = view.backend.as_speculative().ok_or_else(|| {
+                            EngineError::Invalid("model lost speculative backend".to_string())
+                        })?;
+
+                        if accepted_drafts == drafts.len() {
+                            if let Some(ref g_outs) = gpu_tokens_opt {
+                                let g_last = g_outs[accepted_drafts];
+                                if g_last.0 != u32::MAX
+                                    && !mask_bonus
+                                    && active_sampling.banned_tokens.is_empty()
+                                    && !persistent_banned_tokens.contains(&g_last.0)
+                                {
+                                    pre_sampled = Some(g_last);
+                                    last_logits.clear();
+                                } else if let Some(row) =
+                                    spec.split_verify_read_logits_row(accepted_drafts)?
+                                {
+                                    last_logits = row;
+                                } else {
+                                    need_replay_logits = true;
+                                }
+                            } else {
+                                last_logits.clear();
+                                last_logits.extend_from_slice(
+                                    &verify_logits_buf[accepted_drafts * vocab_size
+                                        ..(accepted_drafts + 1) * vocab_size],
+                                );
+                            }
+                        }
+
+                        let commit_out = spec.split_verify_commit(
+                            seq_slot,
+                            &verify_tokens,
+                            accepted_drafts,
+                            sync_drafter,
+                            need_replay_logits,
+                            gpu_fast_path,
+                            &verify_h_buf,
+                        )?;
+                        if let Some(rep_logits) = commit_out.replay_logits {
+                            last_logits = rep_logits;
+                        } else if accepted_drafts < drafts.len() {
+                            last_logits.clear();
+                        }
+
+                        view.trackers[seq_slot]
+                            .tokens
+                            .extend_from_slice(accepted_slice);
+                        view.trackers[seq_slot].abl4_hash = abl4_h;
+                        view.trackers[seq_slot].adapter_hash = adapter_h;
+                        for &tok in accepted_slice {
+                            view.ngram_index.push(tok);
+                        }
+
+                        view.mtp_stats.spec_steps += 1;
+                        view.mtp_stats.total_drafts += drafts.len() as u64;
+                        view.mtp_stats.total_accepted += accepted_drafts as u64;
+                        if accepted_drafts == drafts.len() {
+                            view.mtp_stats.full_accepts += 1;
+                        } else {
+                            view.mtp_stats.partial_replays += 1;
+                        }
+                        view.mtp_stats.draft_ns += draft_ns;
+                        view.mtp_stats.verify_ns += verify_ns;
+                        view.mtp_stats.replay_ns += commit_out.replay_ns;
+                        view.mtp_stats.commit_ns += commit_out.commit_ns;
+                        view.mtp_stats.sample_ns += sample_ns;
+
+                        let total_step_ms = spec_t0.elapsed().as_secs_f64() * 1000.0;
+                        let did_capture = view.backend.graph_capture_count() != caps_before;
+                        if !did_capture {
+                            let t_used = (1 + drafts.len()).min(8);
+                            if used_mtp && neural_draft_count > 0 {
+                                let n_cal = neural_draft_count.min(draft_confs.len());
+                                chance_calib.observe(
+                                    &draft_confs[..n_cal],
+                                    (1 + n_cal).min(t_used),
+                                    accepted_drafts.min(n_cal),
+                                );
+                            }
+                            let async_tail_ms = if accepted_drafts < drafts.len() {
+                                0.22
+                            } else if accepted_drafts > 0 {
+                                0.14
+                            } else {
+                                0.0
+                            };
+                            let ver_obs_ms =
+                                ((verify_ns + commit_out.replay_ns) as f64) * 1e-6 + async_tail_ms;
+                            let is_spike = ver_obs_ms > ver_ms_est[t_used] * 1.45;
+                            let accept_ms = if is_spike {
+                                ver_hi_streak[t_used] = ver_hi_streak[t_used].saturating_add(1);
+                                ver_hi_streak[t_used] >= 2
+                            } else {
+                                ver_hi_streak[t_used] = 0;
+                                true
+                            };
+                            if accept_ms {
+                                if !ver_seen[t_used] {
+                                    ver_ms_est[t_used] = ver_obs_ms;
+                                    ver_seen[t_used] = true;
+                                } else {
+                                    ver_ms_est[t_used] =
+                                        0.75 * ver_ms_est[t_used] + 0.25 * ver_obs_ms;
+                                }
+                                for j in 1..=8 {
+                                    if j != t_used {
+                                        let implied = (ver_ms_est[t_used]
+                                            + (BASE_VER_MS[j] - BASE_VER_MS[t_used]))
+                                            .max(1.0);
+                                        if !ver_seen[j] {
+                                            ver_ms_est[j] = implied;
+                                        } else {
+                                            ver_ms_est[j] = 0.90 * ver_ms_est[j] + 0.10 * implied;
+                                        }
+                                    }
+                                }
+                            }
+                            r_ema_tok = 0.90 * r_ema_tok + 0.10 * ((1 + accepted_drafts) as f64);
+                            r_ema_ms = 0.90 * r_ema_ms + 0.10 * total_step_ms;
+                            if !used_mtp && !used_lookup {
+                                req_utility_gate.record(
+                                    (1 + accepted_drafts) as f64,
+                                    total_step_ms,
+                                    req_ema_d1,
+                                );
+                            }
+                            *view.utility_gate = req_utility_gate;
+                            *view.chance_calib = chance_calib.clone();
+                        }
+                        Ok(())
+                    })?;
+                }
+
+                drop(_verify_guard);
+
+                if let Some((rollback_tokens, inject_tokens)) = pending_rollback {
+                    let rb = rollback_tokens.min(generated.len());
+                    generated.truncate(generated.len() - rb);
+                    context_tokens.truncate(context_tokens.len() - rb);
+                    let keep_target = context_tokens.len();
+                    context_tokens.extend_from_slice(&inject_tokens);
+                    generated.extend_from_slice(&inject_tokens);
+                    pre_sampled = None;
+                    last_logits = match generic_resync_after_rollback(
+                        host,
+                        seq_slot,
+                        priority,
+                        populate_drafter_base,
+                        keep_target,
+                        &context_tokens,
+                        &mut media_buf,
+                        &req_image_hashes,
+                        cancel,
+                    ) {
+                        Ok(l) => l,
+                        Err(_e) if is_cancelled(cancel) => break,
+                        Err(e) => return Err(e),
+                    };
+                    loop_breaker.reset();
+                    continue;
+                }
+
+                if stopped {
+                    break;
+                }
+                continue;
+            }
+
             let spec_t0 = Instant::now();
             let max_k = spec_depth.min(remaining);
             let mut combined_banned = persistent_banned_tokens.to_vec();
@@ -1788,7 +2945,7 @@ where
                     .acquire_quantum(sched_cls.clone(), cancel_atomic_ref(cancel))
                 {
                     Ok(q) => q,
-                    Err(_) if is_cancelled(cancel) => break,
+                    Err(_e) if is_cancelled(cancel) => break,
                     Err(e) => return Err(e),
                 };
                 let _gate = host.acquire_gate(priority);
@@ -1827,6 +2984,7 @@ where
                         view.trackers[seq_slot].tokens.push(tok_0);
                         view.trackers[seq_slot].abl4_hash = abl4_h;
                         view.trackers[seq_slot].adapter_hash = adapter_h;
+                        view.ngram_index.push(tok_0);
                         view.mtp_stats.k0_steps += 1;
                         view.mtp_stats.single_decode_ns += verify_ns;
                         return Ok((0usize, outcome, draft_ns, verify_ns));
@@ -1847,6 +3005,10 @@ where
                         .extend_from_slice(&outcome.accepted_tokens);
                     view.trackers[seq_slot].abl4_hash = abl4_h;
                     view.trackers[seq_slot].adapter_hash = adapter_h;
+                    view.ngram_index.push(tok_0);
+                    for &tok in &outcome.accepted_tokens {
+                        view.ngram_index.push(tok);
+                    }
 
                     view.mtp_stats.spec_steps += 1;
                     view.mtp_stats.total_drafts += drafted_count as u64;
@@ -1961,14 +3123,15 @@ where
                     host,
                     seq_slot,
                     priority,
+                    populate_drafter_base,
                     keep_target,
                     &context_tokens,
-                    &encoded_media,
+                    &mut media_buf,
                     &req_image_hashes,
                     cancel,
                 ) {
                     Ok(l) => l,
-                    Err(_) if is_cancelled(cancel) => break,
+                    Err(_e) if is_cancelled(cancel) => break,
                     Err(e) => return Err(e),
                 };
                 loop_breaker.reset();
@@ -2002,7 +3165,7 @@ where
                         .acquire_quantum(sched_cls.clone(), cancel_atomic_ref(cancel))
                     {
                         Ok(q) => q,
-                        Err(_) if is_cancelled(cancel) => break,
+                        Err(_e) if is_cancelled(cancel) => break,
                         Err(e) => return Err(e),
                     };
                     let _gate = host.acquire_gate(priority);
@@ -2031,14 +3194,15 @@ where
                         host,
                         seq_slot,
                         priority,
+                        populate_drafter_base,
                         target_ctx.saturating_sub(1),
                         &context_tokens,
-                        &encoded_media,
+                        &mut media_buf,
                         &req_image_hashes,
                         cancel,
                     ) {
                         Ok(l) => l,
-                        Err(_) if is_cancelled(cancel) => break,
+                        Err(_e) if is_cancelled(cancel) => break,
                         Err(e) => return Err(e),
                     };
                     pre_sampled = None;
@@ -2087,28 +3251,60 @@ where
                     true,
                 );
                 let cur_len = view.backend.seq_len(s);
+                let min_park_toks = host
+                    .post_decode_park_min_tokens(page_tokens)
+                    .max(page_tokens);
                 if hashes_unchanged
                     && !capture_trace
                     && !view.tap_enabled
                     && !host.batch_coord().any_other_slot_busy(s)
                     && page_tokens > 0
-                    && view.trackers[s].tokens.len() >= page_tokens
-                    && cur_len >= page_tokens
-                    && cur_len.is_multiple_of(page_tokens)
-                    && let (Some(store), Some(parkable)) =
-                        (view.v3_store, view.backend.as_prefix_parkable())
+                    && view.trackers[s].tokens.len() >= min_park_toks
+                    && cur_len >= min_park_toks
+                    && let Some(store) = view.v3_store
                 {
-                    let _ = park_prefix_v3(parkable, store, s, &view.trackers[s], false);
+                    let park_check = view.backend.as_prefix_parkable().map(|p| {
+                        (
+                            p.align_rewind_on_park(),
+                            p.parkable_len_le(s, cur_len.min(view.trackers[s].tokens.len())),
+                        )
+                    });
+                    if let Some((align_rewind, Some(p_pos))) = park_check
+                        && (!align_rewind || cur_len.is_multiple_of(page_tokens))
+                        && p_pos >= min_park_toks
+                        && !view.trackers[s]
+                            .image_hashes
+                            .iter()
+                            .any(|&(st, en, _)| st < p_pos && p_pos < en)
+                        && let Err(e) = park_backend_slot_v3(
+                            view.backend,
+                            &mut view.trackers[s],
+                            store,
+                            s,
+                            false,
+                        )
+                    {
+                        log_warn("park", &format!("post-decode slot={s} park failed: {e}"));
+                    }
                 }
             }
 
-            let (eh1, em1) = view.backend.expert_cache_stats();
-            let dh = eh1.saturating_sub(start_exp_hits);
-            let dm = em1.saturating_sub(start_exp_misses);
-            let hit_pct = if dh + dm > 0 {
+            let hit_pct = if let (Some((dh0, dm0)), Some((dh1, dm1))) =
+                (start_dec_exp, view.backend.expert_cache_decode_stats())
+                && (dh1.saturating_sub(dh0) + dm1.saturating_sub(dm0)) > 0
+            {
+                let dh = dh1.saturating_sub(dh0);
+                let dm = dm1.saturating_sub(dm0);
                 (dh as f64 / (dh + dm) as f64 * 100.0) as f32
             } else {
-                100.0
+                let (eh1, em1) = view.backend.expert_cache_stats();
+                let dh = eh1.saturating_sub(start_exp_hits);
+                let dm = em1.saturating_sub(start_exp_misses);
+                if dh + dm > 0 {
+                    (dh as f64 / (dh + dm) as f64 * 100.0) as f32
+                } else {
+                    100.0
+                }
             };
             let ma = view.mtp_stats.total_accepted.saturating_sub(start_mtp_acc);
             let md = view.mtp_stats.total_drafts.saturating_sub(start_mtp_drafts);
@@ -2227,9 +3423,14 @@ macro_rules! impl_engine_host_common {
                 eff[finished_slot] = false;
             }
             let mut guard = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(e) = guard.bind_ctx() {
+                log_warn("vram", &format!("finish_vram_quota bind_ctx failed: {e}"));
+            }
             guard.update_vram_peak();
             guard.apply_pending_vram_pressure(&eff, &self.0.pending_vram, &self.0.daemon);
-            let _ = guard.enforce_vram_quota(&eff);
+            if let Err(e) = guard.enforce_vram_quota(&eff) {
+                log_warn("vram", &format!("finish_vram_quota enforce failed: {e}"));
+            }
         }
     };
     (@vram keep) => {
@@ -2239,9 +3440,14 @@ macro_rules! impl_engine_host_common {
         }
         fn finish_vram_quota(&self, _finished_slot: usize, protected_slots: &[bool]) {
             let mut guard = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(e) = guard.bind_ctx() {
+                log_warn("vram", &format!("finish_vram_quota bind_ctx failed: {e}"));
+            }
             guard.update_vram_peak();
             guard.apply_pending_vram_pressure(protected_slots, &self.0.pending_vram, &self.0.daemon);
-            let _ = guard.enforce_vram_quota(protected_slots);
+            if let Err(e) = guard.enforce_vram_quota(protected_slots) {
+                log_warn("vram", &format!("finish_vram_quota enforce failed: {e}"));
+            }
         }
     };
 }
@@ -2272,6 +3478,9 @@ macro_rules! impl_gpu_with_runtime {
                 mtp_stats: &mut rt.slots.mtp_stats,
                 b2_batches_executed: &mut rt.slots.b2_batches_executed,
                 ema_decode1_ms: &mut rt.slots.ema_decode1_ms,
+                paired_ema_p: &mut rt.slots.paired_ema_p,
+                chance_calib: &mut rt.slots.chance_calib,
+                ngram_index: &mut inner.ngram_index,
                 abl4_hash,
                 adapter_hash,
                 tap_enabled,
@@ -2325,6 +3534,9 @@ impl BackendSlotHost<CpuDenseGqaBackend> for CpuDenseGqaHost<'_> {
             mtp_stats: &mut cpu.slots.mtp_stats,
             b2_batches_executed: &mut cpu.slots.b2_batches_executed,
             ema_decode1_ms: &mut cpu.slots.ema_decode1_ms,
+            paired_ema_p: &mut cpu.slots.paired_ema_p,
+            chance_calib: &mut cpu.slots.chance_calib,
+            ngram_index: &mut inner.ngram_index,
             abl4_hash,
             adapter_hash,
             tap_enabled,
@@ -2663,6 +3875,15 @@ impl BackendSlotHost<Qwen4Model> for Qwen4Host<'_> {
             view.trackers[1].abl4_hash = view.abl4_hash;
             view.trackers[1].adapter_hash = view.adapter_hash;
 
+            view.ngram_index.push(tok0);
+            for &t in &step0.emitted_tokens[..n0 - 1] {
+                view.ngram_index.push(t);
+            }
+            view.ngram_index.push(tok1);
+            for &t in &step1.emitted_tokens[..n1 - 1] {
+                view.ngram_index.push(t);
+            }
+
             for st in [&step0, &step1] {
                 view.mtp_stats.spec_steps += 1;
                 view.mtp_stats.total_drafts += st.drafted_count as u64;
@@ -2899,6 +4120,13 @@ impl BackendSlotHost<MuseGlimmerModel> for MuseGlimmerHost<'_> {
             view.trackers[slot_b].abl4_hash = view.abl4_hash;
             view.trackers[slot_b].adapter_hash = view.adapter_hash;
 
+            for &t in &ver_a[..1 + acc_a] {
+                view.ngram_index.push(t);
+            }
+            for &t in &ver_b[..1 + acc_b] {
+                view.ngram_index.push(t);
+            }
+
             *view.b2_batches_executed += 1;
             view.mtp_stats.spec_steps += 1;
             view.mtp_stats.total_drafts += (drafts_a.len() + drafts_b.len()) as u64;
@@ -2926,2950 +4154,319 @@ impl BackendSlotHost<MuseGlimmerModel> for MuseGlimmerHost<'_> {
     }
 }
 
-fn compute_mistral5_image_hashes(
-    model: &Mistral5Model,
-    prompt_tokens: &[u32],
-    images: &[ImageAttachment],
-) -> Vec<(usize, usize, [u8; 32])> {
-    if images.is_empty() {
-        return Vec::new();
+pub(crate) struct Mistral5Host<'a>(pub(crate) &'a CalderaEngine);
+
+impl BackendSlotHost<Mistral5Model> for Mistral5Host<'_> {
+    impl_engine_host_common!(keep);
+    impl_gpu_with_runtime!(Mistral5Model, Mistral5);
+
+    fn prefill_quantum_tokens(&self) -> usize {
+        MISTRAL5_CHUNK_TOKENS
     }
-    let Some(v_cfg) = model.vision_config() else {
-        return Vec::new();
-    };
-    let blocks = caldera_models::mistral5::find_mistral_image_blocks(
-        prompt_tokens,
-        v_cfg.image_token_id,
-        v_cfg.image_break_token_id,
-        v_cfg.image_end_token_id,
-    );
-    blocks
-        .iter()
-        .zip(images.iter())
-        .filter_map(|(pos, img)| {
-            let start = *pos.first()?;
-            let end = pos.last().copied()? + 1;
-            Some((
-                start,
-                end,
-                caldera_models::mistral5::VisionMediaCache::hash_bytes(&img.bytes),
+
+    fn prefill_solo_chunk_tokens(&self, has_cancel: bool) -> usize {
+        if has_cancel {
+            MISTRAL5_PREFILL_CHUNK_TOKENS
+        } else {
+            usize::MAX
+        }
+    }
+
+    fn allow_lookup_spec_without_mtp(&self) -> bool {
+        true
+    }
+
+    fn park_force_disk_on_evict(&self) -> bool {
+        true
+    }
+
+    fn post_decode_park_min_tokens(&self, _page_tokens: usize) -> usize {
+        V3_DISK_CKPT_GAP_TOKENS
+    }
+
+    fn prefill_trace_override(
+        &self,
+        view: &mut BackendRuntimeView<'_, Mistral5Model>,
+        seq_slot: usize,
+        prompt_tokens: &[u32],
+        matched_len: usize,
+        media: &[EncodedMediaSpan],
+        capture_trace: bool,
+    ) -> Option<Result<(ForwardStepOutput, Option<CapturedTrace>), EngineError>> {
+        let model_id = self.model_id().to_string();
+        let mut tap = build_tap_from_settings(&view.debug_taps, capture_trace);
+        let run = (|| -> Result<(ForwardStepOutput, Option<CapturedTrace>), EngineError> {
+            let suffix = &prompt_tokens[matched_len..];
+            let (mut outs, _) = view
+                .backend
+                .prefill_chunk_with_media_spans(seq_slot, suffix, media, false, false, &mut tap)?;
+            let fwd = outs.pop().ok_or_else(|| {
+                EngineError::Invalid("Mistral5 traced prefill produced no output".to_string())
+            })?;
+            let cfg = view.backend.mistral5_config();
+            let trace = CapturedTrace {
+                model_id,
+                prompt_tokens: prompt_tokens.to_vec(),
+                hidden_size: (cfg.hidden_size * cfg.residual_stream_count) as u32,
+                vocab_size: cfg.vocab_size as u32,
+                layers: fwd.layers,
+                final_logits: fwd.logits.clone(),
+            };
+            let (argmax_token, p_max) = compute_argmax_and_pmax(&fwd.logits, &[]);
+            Ok((
+                ForwardStepOutput {
+                    logits_f32: Some(fwd.logits),
+                    argmax_token,
+                    p_max,
+                    expert_hits: 0,
+                    expert_misses: 0,
+                },
+                Some(trace),
             ))
-        })
-        .collect()
-}
-
-pub(crate) fn park_mistral5_slot_v3(
-    m5: &mut Mistral5Runtime,
-    seq_slot: usize,
-    force_disk: bool,
-) -> Result<(), EngineError> {
-    if let Some(store) = m5.slots.v3_store.as_ref() {
-        let pinned_pre = m5.model.pinned_prefill_ckpt(seq_slot);
-        if let Some((_, tip_len)) = park_backend_slot_v3(
-            &mut m5.model,
-            &mut m5.slots.seq_trackers[seq_slot],
-            store,
-            seq_slot,
-            force_disk,
-            false,
-        )? && let Some((ckpt_pos, ckpt_buf)) = pinned_pre
-            && ckpt_pos < tip_len
-        {
-            let _ = crate::engine::park_extra_ckpt_v3(
-                store,
-                &m5.slots.seq_trackers[seq_slot],
-                ckpt_pos,
-                ckpt_buf,
-                force_disk,
-            );
-        }
-    }
-    Ok(())
-}
-
-impl CalderaEngine {
-    #[allow(clippy::too_many_arguments)]
-    fn resync_mistral5_rollback(
-        &self,
-        seq_slot: usize,
-        priority: RequestPriority,
-        sched_cls: &SchedulerClass,
-        keep_target: usize,
-        context_tokens: &[u32],
-        image_slices: &[&[u8]],
-        req_image_hashes: &[(usize, usize, [u8; 32])],
-        cancel: Option<&Arc<AtomicBool>>,
-    ) -> Result<Vec<f32>, EngineError> {
-        let _quantum = self
-            .daemon
-            .gpu_scheduler
-            .acquire_quantum(sched_cls.clone(), cancel_atomic_ref(cancel))?;
-        let _lease = self.gate.acquire(priority);
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let inner = &mut *guard;
-        inner.bind_ctx()?;
-        let abl4_h = inner.abl4_hash;
-        let adapter_h = inner.adapter_hash;
-        let mut tap = EagerDebugTap::disabled();
-        let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut() else {
-            return Err(EngineError::Invalid("unexpected model variant".to_string()));
-        };
-        let rewound = m5
-            .model
-            .ckpt_positions_le(seq_slot, keep_target)
-            .into_iter()
-            .find(|&p| {
-                !req_image_hashes.iter().any(|&(s, e, _)| s < p && e > p)
-                    && m5.model.rewind_seq_to_ckpt(seq_slot, p).unwrap_or(false)
-            })
-            .unwrap_or(0);
-        if rewound == 0 {
-            m5.model.reset_seq(seq_slot)?;
-        }
-        let mut p_cur = rewound;
-        let mut rb_logits = Vec::new();
-        while p_cur < context_tokens.len() {
-            let mut p_end = (p_cur + MISTRAL5_CHUNK_TOKENS).min(context_tokens.len());
-            if p_end < context_tokens.len()
-                && let Some(&(_, ie, _)) = req_image_hashes
-                    .iter()
-                    .find(|&&(s, e, _)| s < p_end && e > p_end)
-            {
-                p_end = ie.min(context_tokens.len());
-            }
-            let fwd = if image_slices.is_empty() {
-                m5.model
-                    .prefill_seq(seq_slot, &context_tokens[p_cur..p_end], &mut tap)?
-            } else {
-                let (f_opt, _) = m5.model.prefill_seq_multimodal_window(
-                    seq_slot,
-                    context_tokens,
-                    p_cur,
-                    p_end,
-                    image_slices,
-                    false,
-                    false,
-                    &mut tap,
-                )?;
-                f_opt.unwrap()
-            };
-            if p_end == context_tokens.len() {
-                rb_logits = fwd.logits;
-            }
-            p_cur = p_end;
-        }
-        m5.slots.seq_trackers[seq_slot] = SeqSlotTracker {
-            tokens: context_tokens.to_vec(),
-            abl4_hash: abl4_h,
-            adapter_hash: adapter_h,
-            image_hashes: req_image_hashes.to_vec(),
-            ckpt_positions: Vec::new(),
-        };
-        Ok(rb_logits)
+        })();
+        Some(run)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn decode_step_mistral5(
+    fn exec_paired_spec_b2(
         &self,
-        seq_slot: usize,
-        token: u32,
-        priority: RequestPriority,
-        allow_bg_batch_2: bool,
-        tap_enabled: bool,
-        want_greedy: bool,
-        sample_spec: Option<GpuSampleSpec>,
-        paired_spec_k: usize,
-        persistent_banned: &[u32],
-        cancel: Option<&Arc<AtomicBool>>,
-    ) -> Result<(DecodeStepOut, usize, f64), EngineError> {
-        coordinate_decode_batch(
-            &self.batch_coord,
-            &self.daemon,
-            &self.model_config.model_id,
-            PendingBatchDecode {
-                seq_slot,
-                token,
-                priority,
-                want_greedy,
-                sample_spec,
-                paired_spec_k,
-                persistent_banned: persistent_banned.to_vec(),
-            },
-            allow_bg_batch_2,
-            tap_enabled,
-            INTERACTIVE_PAIR_WINDOW,
-            cancel,
-            |c| {
-                self.gate.wait_until_no_interactive(c);
-                self.daemon
-                    .gpu_scheduler
-                    .wait_until_no_interactive_or_aux(c);
-            },
-            |p| self.gate.should_yield(p),
-            |cls, batch_prio, items, guard| {
-                let _verify_guard = (items.len() == 2
-                    && !tap_enabled
-                    && items[0].want_greedy
-                    && items[1].want_greedy
-                    && items[0].paired_spec_k > 0
-                    && items[1].paired_spec_k > 0)
-                    .then(|| self.batch_coord.acquire_verify(items[0].seq_slot));
-                let _q = match self
-                    .daemon
-                    .gpu_scheduler
-                    .acquire_quantum(cls, cancel_atomic_ref(cancel))
-                {
-                    Ok(q) => q,
-                    Err(e) => {
-                        if items.len() > 1 {
-                            guard.requeue_peers(items.into_iter().skip(1));
-                        }
-                        return Err(e);
-                    }
-                };
-                let _l = self.gate.acquire(batch_prio);
-                if items.len() == 2 {
-                    let a = &items[0];
-                    let b = &items[1];
-                    self.exec_paired_decode_m5(
-                        a.seq_slot,
-                        a.token,
-                        a.want_greedy,
-                        a.paired_spec_k,
-                        &a.persistent_banned,
-                        b.seq_slot,
-                        b.token,
-                        b.want_greedy,
-                        b.paired_spec_k,
-                        &b.persistent_banned,
-                        guard,
-                    )
-                } else {
-                    let a = &items[0];
-                    let res = self.exec_single_decode_m5(
-                        a.seq_slot,
-                        a.token,
-                        a.want_greedy,
-                        a.sample_spec,
-                        &a.persistent_banned,
-                    );
-                    match res {
-                        Ok((out, ms)) => {
-                            guard.finish_ok(Vec::new(), 1);
-                            Ok((out, 1, ms))
-                        }
-                        Err(e) => {
-                            guard.finish_err(e.to_string());
-                            Err(e)
-                        }
-                    }
-                }
-            },
-            || {
-                let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(LoadedModel::Mistral5(m5)) = guard.loaded_ref() {
-                    m5.slots.ema_decode1_ms.max(0.1)
-                } else {
-                    1.0
-                }
-            },
-        )
-    }
-
-    fn exec_single_decode_m5(
-        &self,
-        seq_slot: usize,
-        token: u32,
-        want_greedy: bool,
-        sample_spec: Option<GpuSampleSpec>,
-        persistent_banned: &[u32],
-    ) -> Result<(DecodeStepOut, f64), EngineError> {
-        let t0 = Instant::now();
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let inner = &mut *guard;
-        inner.bind_ctx()?;
-        let mut tap = inner.build_tap(false);
-        let abl4_h = inner.abl4_hash;
-        let adapter_h = inner.adapter_hash;
-        let use_greedy = want_greedy && !tap.is_enabled();
-        let out = {
-            let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut() else {
-                return Err(EngineError::Invalid("unexpected model variant".to_string()));
-            };
-            let prev_mtp = mtp_k0_sync_target(
-                m5.model.mistral5_config().nextn_depth > 0,
-                m5.model.mtp_pos(seq_slot),
-            )
-            .and_then(|target_len| {
-                m5.model
-                    .save_seq_last_h_for_k0(seq_slot)
-                    .map(|ok| ok.then_some(target_len))
-                    .transpose()
-            })
-            .transpose()?;
-            let use_sampled = !use_greedy
-                && !tap.is_enabled()
-                && sample_spec.is_some()
-                && m5.model.supports_gpu_sampling();
-            let step_out = if use_greedy {
-                let mut g = m5.model.decode_batch_greedy(&[(seq_slot, token)])?;
-                let (tok, p_max) = g.remove(0);
-                if persistent_banned.contains(&tok) {
-                    DecodeStepOut::Full(m5.model.read_logits_row(0)?)
-                } else {
-                    DecodeStepOut::Greedy(tok, p_max)
-                }
-            } else if use_sampled {
-                let mut g = m5
-                    .model
-                    .decode_batch_sampled(&[(seq_slot, token)], sample_spec.unwrap())?;
-                let (tok, p_max) = g.remove(0);
-                if tok == u32::MAX || persistent_banned.contains(&tok) {
-                    DecodeStepOut::Full(m5.model.read_logits_row(0)?)
-                } else {
-                    DecodeStepOut::Greedy(tok, p_max)
-                }
-            } else {
-                let mut outs = m5.model.decode_batch(&[(seq_slot, token)], &mut tap)?;
-                DecodeStepOut::Full(outs.remove(0).logits)
-            };
-            m5.slots.seq_trackers[seq_slot].tokens.push(token);
-            m5.slots.seq_trackers[seq_slot].abl4_hash = abl4_h;
-            m5.slots.seq_trackers[seq_slot].adapter_hash = adapter_h;
-            if let Some(target_len) = prev_mtp {
-                m5.model.commit_mtp_k0_gpu(seq_slot, target_len, token)?;
-            }
-            step_out
-        };
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        if let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut() {
-            if m5.slots.ema_decode1_ms <= 0.0 {
-                m5.slots.ema_decode1_ms = elapsed_ms;
-            } else {
-                m5.slots.ema_decode1_ms = 0.85 * m5.slots.ema_decode1_ms + 0.15 * elapsed_ms;
-            }
-        }
-        inner.ngram_index.push(token);
-        inner.update_vram_peak();
-        Ok((out, elapsed_ms))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn exec_paired_decode_m5(
-        &self,
+        view: &mut BackendRuntimeView<'_, Mistral5Model>,
         slot_a: usize,
         tok_a: u32,
-        greedy_a: bool,
-        spec_k_a: usize,
+        k_a: usize,
         banned_a: &[u32],
         slot_b: usize,
         tok_b: u32,
-        greedy_b: bool,
-        spec_k_b: usize,
+        k_b: usize,
         banned_b: &[u32],
-        batch_guard: InFlightBatchGuard<'_>,
-    ) -> Result<(DecodeStepOut, usize, f64), EngineError> {
-        let t0 = Instant::now();
-        let res = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let inner = &mut *guard;
-            match inner.bind_ctx() {
-                Err(e) => Err(e),
-                Ok(()) => {
-                    let mut tap = inner.build_tap(false);
-                    let abl4_h = inner.abl4_hash;
-                    let adapter_h = inner.adapter_hash;
-                    let burst_stop = inner.paired_burst_stop_tokens.clone();
-                    let use_greedy = greedy_a && greedy_b && !tap.is_enabled();
-                    let call_res: Result<(DecodeStepOut, DecodeStepOut), EngineError> = (|| {
-                        let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut() else {
-                            return Err(EngineError::Invalid(
-                                "unexpected model variant".to_string(),
-                            ));
-                        };
-                        let has_mtp = m5.model.mistral5_config().nextn_depth > 0;
-                        let adaptive_cap = if m5.paired_ema_p >= 0.88 {
-                            3
-                        } else if m5.paired_ema_p >= 0.78 {
-                            2
-                        } else {
-                            1
-                        };
-                        let mut paired_k = spec_k_a.min(spec_k_b).min(adaptive_cap);
-                        while paired_k > 0
-                            && (!m5.model.can_verify_greedy_in_place(slot_a, 1 + paired_k)
-                                || !m5.model.can_verify_greedy_in_place(slot_b, 1 + paired_k))
-                        {
-                            paired_k -= 1;
-                        }
-                        if use_greedy && paired_k > 0 && has_mtp {
-                            let mtp_before_a = m5.model.mtp_pos(slot_a);
-                            let mtp_before_b = m5.model.mtp_pos(slot_b);
-                            let t_dr = Instant::now();
-                            let drafts = m5.model.draft_mtp_batch_greedy(
-                                &[(slot_a, tok_a), (slot_b, tok_b)],
-                                paired_k,
-                            )?;
-                            let draft_ns = t_dr.elapsed().as_nanos() as u64;
-                            let mut ver_a = Vec::with_capacity(1 + paired_k);
-                            ver_a.push(tok_a);
-                            ver_a.extend_from_slice(&drafts[0]);
-                            let mut ver_b = Vec::with_capacity(1 + paired_k);
-                            ver_b.push(tok_b);
-                            ver_b.extend_from_slice(&drafts[1]);
+    ) -> Option<Result<(DecodeStepOut, DecodeStepOut), EngineError>> {
+        if !SpeculativeBackend::has_neural_drafter(view.backend)
+            || !view.backend.has_seq_last_h(slot_a)
+            || !view.backend.has_seq_last_h(slot_b)
+        {
+            return None;
+        }
+        let adaptive_cap = if *view.paired_ema_p >= 0.88 {
+            3
+        } else if *view.paired_ema_p >= 0.78 {
+            2
+        } else {
+            1
+        };
+        let mut paired_k = k_a.min(k_b).min(adaptive_cap);
+        while paired_k > 0
+            && (!view
+                .backend
+                .can_verify_greedy_in_place(slot_a, 1 + paired_k)
+                || !view
+                    .backend
+                    .can_verify_greedy_in_place(slot_b, 1 + paired_k))
+        {
+            paired_k -= 1;
+        }
+        if paired_k == 0 {
+            return None;
+        }
+        let run = (|| -> Result<(DecodeStepOut, DecodeStepOut), EngineError> {
+            let mtp_before_a = view.backend.mtp_pos(slot_a);
+            let mtp_before_b = view.backend.mtp_pos(slot_b);
+            let t_dr = Instant::now();
+            let drafts = view
+                .backend
+                .draft_mtp_batch_greedy(&[(slot_a, tok_a), (slot_b, tok_b)], paired_k)?;
+            let draft_ns = t_dr.elapsed().as_nanos() as u64;
+            let mut ver_a = Vec::with_capacity(1 + paired_k);
+            ver_a.push(tok_a);
+            ver_a.extend_from_slice(&drafts[0]);
+            let mut ver_b = Vec::with_capacity(1 + paired_k);
+            ver_b.push(tok_b);
+            ver_b.extend_from_slice(&drafts[1]);
 
-                            let t_ver = Instant::now();
-                            let bak_a = m5.model.verify_backup_ptr_for(slot_a);
-                            let snap_a = m5.model.snapshot_seq_state(slot_a, bak_a)?;
-                            let bak_b = m5.model.verify_backup_ptr_for(slot_b);
-                            let snap_b = m5.model.snapshot_seq_state(slot_b, bak_b)?;
-                            let g_all = m5.model.verify_batch_greedy(&[
-                                (slot_a, ver_a.as_slice()),
-                                (slot_b, ver_b.as_slice()),
-                            ])?;
-                            let verify_ns = t_ver.elapsed().as_nanos() as u64;
+            let t_ver = Instant::now();
+            let bak_a = view.backend.verify_backup_ptr_for(slot_a);
+            let snap_a = view.backend.snapshot_seq_state(slot_a, bak_a)?;
+            let bak_b = view.backend.verify_backup_ptr_for(slot_b);
+            let snap_b = view.backend.snapshot_seq_state(slot_b, bak_b)?;
+            let g_all = view
+                .backend
+                .verify_batch_greedy(&[(slot_a, ver_a.as_slice()), (slot_b, ver_b.as_slice())])?;
+            let verify_ns = t_ver.elapsed().as_nanos() as u64;
 
-                            let t_rep = Instant::now();
-                            let mut acc_a = 0usize;
-                            let mut extra_a = Vec::with_capacity(paired_k);
-                            for (idx, &dt) in drafts[0].iter().enumerate() {
-                                let (gt, gp) = g_all[0][idx];
-                                if gt == dt && !banned_a.contains(&gt) && !burst_stop.contains(&gt)
-                                {
-                                    extra_a.push((gt, gp));
-                                    acc_a += 1;
-                                } else {
-                                    break;
-                                }
-                            }
-                            let mut acc_b = 0usize;
-                            let mut extra_b = Vec::with_capacity(paired_k);
-                            for (idx, &dt) in drafts[1].iter().enumerate() {
-                                let (gt, gp) = g_all[1][idx];
-                                if gt == dt && !banned_b.contains(&gt) && !burst_stop.contains(&gt)
-                                {
-                                    extra_b.push((gt, gp));
-                                    acc_b += 1;
-                                } else {
-                                    break;
-                                }
-                            }
-                            let next_a = {
-                                let (gt, gp) = g_all[0][acc_a];
-                                if banned_a.contains(&gt) {
-                                    DecodeStepOut::Full(m5.model.read_logits_row(acc_a)?)
-                                } else {
-                                    DecodeStepOut::Greedy(gt, gp)
-                                }
-                            };
-                            let next_b = {
-                                let (gt, gp) = g_all[1][acc_b];
-                                if banned_b.contains(&gt) {
-                                    DecodeStepOut::Full(
-                                        m5.model.read_logits_row(1 + paired_k + acc_b)?,
-                                    )
-                                } else {
-                                    DecodeStepOut::Greedy(gt, gp)
-                                }
-                            };
-                            if acc_a < paired_k
-                                && !m5.model.replay_gdp_only(slot_a, bak_a, snap_a, 1 + acc_a)?
-                            {
-                                m5.model.restore_seq_state(slot_a, bak_a, snap_a)?;
-                                let _ = m5.model.prefill_seq_greedy(slot_a, &ver_a[..1 + acc_a])?;
-                            }
-                            if acc_b < paired_k
-                                && !m5.model.replay_gdp_only(slot_b, bak_b, snap_b, 1 + acc_b)?
-                            {
-                                m5.model.restore_seq_state(slot_b, bak_b, snap_b)?;
-                                let _ = m5.model.prefill_seq_greedy(slot_b, &ver_b[..1 + acc_b])?;
-                            }
-                            let replay_ns = t_rep.elapsed().as_nanos() as u64;
-
-                            let t_cm = Instant::now();
-                            let target_mtp_a = mtp_before_a + 1 + acc_a;
-                            if !m5.model.commit_mtp_from_verify_gpu(
-                                slot_a,
-                                target_mtp_a,
-                                mtp_before_a,
-                                &ver_a,
-                            )? {
-                                let cur = m5.model.mtp_pos(slot_a);
-                                m5.model.commit_mtp(slot_a, cur.min(target_mtp_a));
-                            }
-                            let target_mtp_b = mtp_before_b + 1 + acc_b;
-                            if !m5.model.commit_mtp_from_verify_gpu(
-                                slot_b,
-                                target_mtp_b,
-                                mtp_before_b,
-                                &ver_b,
-                            )? {
-                                let cur = m5.model.mtp_pos(slot_b);
-                                m5.model.commit_mtp(slot_b, cur.min(target_mtp_b));
-                            }
-                            let commit_ns = t_cm.elapsed().as_nanos() as u64;
-
-                            m5.slots.seq_trackers[slot_a]
-                                .tokens
-                                .extend_from_slice(&ver_a[..1 + acc_a]);
-                            m5.slots.seq_trackers[slot_a].abl4_hash = abl4_h;
-                            m5.slots.seq_trackers[slot_a].adapter_hash = adapter_h;
-                            m5.slots.seq_trackers[slot_b]
-                                .tokens
-                                .extend_from_slice(&ver_b[..1 + acc_b]);
-                            m5.slots.seq_trackers[slot_b].abl4_hash = abl4_h;
-                            m5.slots.seq_trackers[slot_b].adapter_hash = adapter_h;
-
-                            m5.slots.b2_batches_executed += 1;
-                            let trials = ((acc_a + 1).min(paired_k) + (acc_b + 1).min(paired_k))
-                                .max(1) as f64;
-                            let step_p = ((acc_a + acc_b) as f64) / trials;
-                            m5.paired_ema_p = 0.75 * m5.paired_ema_p + 0.25 * step_p;
-                            m5.slots.mtp_stats.spec_steps += 1;
-                            m5.slots.mtp_stats.total_drafts += (2 * paired_k) as u64;
-                            m5.slots.mtp_stats.total_accepted += (acc_a + acc_b) as u64;
-                            m5.slots.mtp_stats.draft_ns += draft_ns;
-                            m5.slots.mtp_stats.verify_ns += verify_ns;
-                            m5.slots.mtp_stats.replay_ns += replay_ns;
-                            m5.slots.mtp_stats.commit_ns += commit_ns;
-
-                            return Ok((
-                                DecodeStepOut::GreedyBurst {
-                                    extra_tokens: extra_a,
-                                    next: Box::new(next_a),
-                                },
-                                DecodeStepOut::GreedyBurst {
-                                    extra_tokens: extra_b,
-                                    next: Box::new(next_b),
-                                },
-                            ));
-                        }
-
-                        let prev_mtp_a = mtp_k0_sync_target(has_mtp, m5.model.mtp_pos(slot_a))
-                            .and_then(|target_len| {
-                                m5.model
-                                    .save_seq_last_h_for_k0(slot_a)
-                                    .map(|ok| ok.then_some(target_len))
-                                    .transpose()
-                            })
-                            .transpose()?;
-                        let prev_mtp_b = mtp_k0_sync_target(has_mtp, m5.model.mtp_pos(slot_b))
-                            .and_then(|target_len| {
-                                m5.model
-                                    .save_seq_last_h_for_k0(slot_b)
-                                    .map(|ok| ok.then_some(target_len))
-                                    .transpose()
-                            })
-                            .transpose()?;
-                        let (out_a, out_b) = if use_greedy {
-                            let mut g = m5
-                                .model
-                                .decode_batch_greedy(&[(slot_a, tok_a), (slot_b, tok_b)])?;
-                            let (tb, pb) = g.remove(1);
-                            let (ta, pa) = g.remove(0);
-                            let oa = if banned_a.contains(&ta) {
-                                DecodeStepOut::Full(m5.model.read_logits_row(0)?)
-                            } else {
-                                DecodeStepOut::Greedy(ta, pa)
-                            };
-                            let ob = if banned_b.contains(&tb) {
-                                DecodeStepOut::Full(m5.model.read_logits_row(1)?)
-                            } else {
-                                DecodeStepOut::Greedy(tb, pb)
-                            };
-                            (oa, ob)
-                        } else {
-                            let mut outs = m5
-                                .model
-                                .decode_batch(&[(slot_a, tok_a), (slot_b, tok_b)], &mut tap)?;
-                            let ob = DecodeStepOut::Full(outs.remove(1).logits);
-                            let oa = DecodeStepOut::Full(outs.remove(0).logits);
-                            (oa, ob)
-                        };
-                        m5.slots.seq_trackers[slot_a].tokens.push(tok_a);
-                        m5.slots.seq_trackers[slot_a].abl4_hash = abl4_h;
-                        m5.slots.seq_trackers[slot_a].adapter_hash = adapter_h;
-                        m5.slots.seq_trackers[slot_b].tokens.push(tok_b);
-                        m5.slots.seq_trackers[slot_b].abl4_hash = abl4_h;
-                        m5.slots.seq_trackers[slot_b].adapter_hash = adapter_h;
-                        if let Some(target_len) = prev_mtp_a {
-                            m5.model.commit_mtp_k0_gpu(slot_a, target_len, tok_a)?;
-                        }
-                        if let Some(target_len) = prev_mtp_b {
-                            m5.model.commit_mtp_k0_gpu(slot_b, target_len, tok_b)?;
-                        }
-                        m5.slots.b2_batches_executed += 1;
-                        Ok((out_a, out_b))
-                    })(
-                    );
-                    if call_res.is_ok() {
-                        inner.ngram_index.push(tok_a);
-                        inner.ngram_index.push(tok_b);
-                        inner.update_vram_peak();
-                    }
-                    call_res
+            let t_rep = Instant::now();
+            let mut acc_a = 0usize;
+            let mut extra_a = Vec::with_capacity(paired_k);
+            for (idx, &dt) in drafts[0].iter().enumerate() {
+                let (gt, gp) = g_all[0][idx];
+                if gt == dt && !banned_a.contains(&gt) && !view.burst_stop_tokens.contains(&gt) {
+                    extra_a.push((gt, gp));
+                    acc_a += 1;
+                } else {
+                    break;
                 }
             }
-        };
-
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        match res {
-            Ok((out_a, out_b)) => {
-                batch_guard.finish_ok([(slot_b, out_b)], 2);
-                Ok((out_a, 2, elapsed_ms))
+            let mut acc_b = 0usize;
+            let mut extra_b = Vec::with_capacity(paired_k);
+            for (idx, &dt) in drafts[1].iter().enumerate() {
+                let (gt, gp) = g_all[1][idx];
+                if gt == dt && !banned_b.contains(&gt) && !view.burst_stop_tokens.contains(&gt) {
+                    extra_b.push((gt, gp));
+                    acc_b += 1;
+                } else {
+                    break;
+                }
             }
-            Err(e) => {
-                batch_guard.finish_err(e.to_string());
-                Err(e)
+            let next_a = {
+                let (gt, gp) = g_all[0][acc_a];
+                if banned_a.contains(&gt) {
+                    DecodeStepOut::Full(view.backend.read_logits_row(acc_a)?)
+                } else {
+                    DecodeStepOut::Greedy(gt, gp)
+                }
+            };
+            let next_b = {
+                let (gt, gp) = g_all[1][acc_b];
+                if banned_b.contains(&gt) {
+                    DecodeStepOut::Full(view.backend.read_logits_row(1 + paired_k + acc_b)?)
+                } else {
+                    DecodeStepOut::Greedy(gt, gp)
+                }
+            };
+            if acc_a < paired_k
+                && !view
+                    .backend
+                    .replay_gdp_only(slot_a, bak_a, snap_a, 1 + acc_a)?
+            {
+                view.backend.restore_seq_state(slot_a, bak_a, snap_a)?;
+                let _ = view
+                    .backend
+                    .prefill_seq_greedy(slot_a, &ver_a[..1 + acc_a])?;
             }
-        }
-    }
+            if acc_b < paired_k
+                && !view
+                    .backend
+                    .replay_gdp_only(slot_b, bak_b, snap_b, 1 + acc_b)?
+            {
+                view.backend.restore_seq_state(slot_b, bak_b, snap_b)?;
+                let _ = view
+                    .backend
+                    .prefill_seq_greedy(slot_b, &ver_b[..1 + acc_b])?;
+            }
+            let replay_ns = t_rep.elapsed().as_nanos() as u64;
 
-    #[allow(clippy::too_many_arguments)]
-    fn maybe_preempt_bg_slot_m5<'a>(
-        &'a self,
-        priority: RequestPriority,
-        capture_trace: bool,
-        allow_bg_batch_2: bool,
-        slot_lease: &mut Option<SeqSlotLease<'a>>,
-        decode_phase: Option<&mut DecodePhaseGuard<'a>>,
-        synced_tokens: &[u32],
-        image_slices: &[&[u8]],
-        req_image_hashes: &[(usize, usize, [u8; 32])],
-        cancel: Option<&Arc<AtomicBool>>,
-    ) -> Result<(), EngineError> {
-        if priority != RequestPriority::Background || capture_trace {
-            return Ok(());
-        }
-        let old_slot = slot_lease
-            .as_ref()
-            .ok_or_else(|| EngineError::Invalid("missing seq slot lease".to_string()))?
-            .slot;
-        if !self.gate.should_yield(priority)
-            && !self.batch_coord.should_yield_for_interactive(old_slot)
-            && !self.daemon.gpu_scheduler.should_yield_background()
-        {
-            return Ok(());
-        }
-        {
-            let _quantum = self.daemon.gpu_scheduler.acquire_quantum(
-                SchedulerClass::Interactive {
-                    model_id: self.model_config.model_id.clone(),
+            let t_cm = Instant::now();
+            let target_mtp_a = mtp_before_a + 1 + acc_a;
+            if !view.backend.commit_mtp_from_verify_gpu(
+                slot_a,
+                target_mtp_a,
+                mtp_before_a,
+                &ver_a,
+            )? {
+                let cur = view.backend.mtp_pos(slot_a);
+                view.backend.commit_mtp(slot_a, cur.min(target_mtp_a));
+            }
+            let target_mtp_b = mtp_before_b + 1 + acc_b;
+            if !view.backend.commit_mtp_from_verify_gpu(
+                slot_b,
+                target_mtp_b,
+                mtp_before_b,
+                &ver_b,
+            )? {
+                let cur = view.backend.mtp_pos(slot_b);
+                view.backend.commit_mtp(slot_b, cur.min(target_mtp_b));
+            }
+            let commit_ns = t_cm.elapsed().as_nanos() as u64;
+
+            view.trackers[slot_a]
+                .tokens
+                .extend_from_slice(&ver_a[..1 + acc_a]);
+            view.trackers[slot_a].abl4_hash = view.abl4_hash;
+            view.trackers[slot_a].adapter_hash = view.adapter_hash;
+            view.trackers[slot_b]
+                .tokens
+                .extend_from_slice(&ver_b[..1 + acc_b]);
+            view.trackers[slot_b].abl4_hash = view.abl4_hash;
+            view.trackers[slot_b].adapter_hash = view.adapter_hash;
+
+            for &t in &ver_a[..1 + acc_a] {
+                view.ngram_index.push(t);
+            }
+            for &t in &ver_b[..1 + acc_b] {
+                view.ngram_index.push(t);
+            }
+
+            *view.b2_batches_executed += 1;
+            let trials = ((acc_a + 1).min(paired_k) + (acc_b + 1).min(paired_k)).max(1) as f64;
+            let step_p = ((acc_a + acc_b) as f64) / trials;
+            *view.paired_ema_p = 0.75 * (*view.paired_ema_p) + 0.25 * step_p;
+            view.mtp_stats.spec_steps += 1;
+            view.mtp_stats.total_drafts += (2 * paired_k) as u64;
+            view.mtp_stats.total_accepted += (acc_a + acc_b) as u64;
+            view.mtp_stats.draft_ns += draft_ns;
+            view.mtp_stats.verify_ns += verify_ns;
+            view.mtp_stats.replay_ns += replay_ns;
+            view.mtp_stats.commit_ns += commit_ns;
+
+            Ok((
+                DecodeStepOut::GreedyBurst {
+                    extra_tokens: extra_a,
+                    next: Box::new(next_a),
                 },
-                cancel_atomic_ref(cancel),
-            )?;
-            let _lease = self.gate.acquire(RequestPriority::Interactive);
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let inner = &mut *guard;
-            inner.bind_ctx()?;
-            if let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut()
-                && m5.model.seq_len(old_slot) > 0
-            {
-                let _ = park_mistral5_slot_v3(m5, old_slot, true);
-                m5.model.reset_seq(old_slot)?;
-                m5.slots.seq_trackers[old_slot] = SeqSlotTracker::default();
-            }
-        }
-        if let Some(dp) = decode_phase {
-            dp.disarm();
-        }
-        *slot_lease = None;
-        self.gate
-            .wait_until_no_interactive(cancel_atomic_ref(cancel));
-        self.daemon
-            .gpu_scheduler
-            .wait_until_no_interactive_or_aux(cancel_atomic_ref(cancel));
-        self.batch_coord
-            .wait_while_interactive(cancel_atomic_ref(cancel));
-
-        let Some(new_lease) = self.batch_coord.acquire_slot_cancellable(
-            priority,
-            allow_bg_batch_2,
-            cancel_atomic_ref(cancel),
-        ) else {
-            return Err(EngineError::Invalid(
-                "request cancelled waiting for slot".to_string(),
-            ));
-        };
-        let new_slot = new_lease.slot;
-        *slot_lease = Some(new_lease);
-
-        let need_resync = {
-            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(LoadedModel::Mistral5(m5)) = guard.loaded_ref() {
-                m5.slots.seq_trackers[new_slot].abl4_hash != guard.abl4_hash
-                    || m5.slots.seq_trackers[new_slot].adapter_hash != guard.adapter_hash
-                    || m5.slots.seq_trackers[new_slot].tokens != synced_tokens
-                    || !image_hashes_match_prefix(
-                        &m5.slots.seq_trackers[new_slot].image_hashes,
-                        req_image_hashes,
-                        synced_tokens.len(),
-                    )
-            } else {
-                false
-            }
-        };
-        if need_resync {
-            let sched_cls = scheduler_class_for(&self.model_config.model_id, priority);
-            let mut pos = {
-                let _quantum = self
-                    .daemon
-                    .gpu_scheduler
-                    .acquire_quantum(sched_cls.clone(), cancel_atomic_ref(cancel))?;
-                let _lease = self.gate.acquire(priority);
-                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                let inner = &mut *guard;
-                inner.bind_ctx()?;
-                let abl4_h = inner.abl4_hash;
-                let adapter_h = inner.adapter_hash;
-                let mut restored = 0usize;
-                if let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut() {
-                    if !synced_tokens.is_empty()
-                        && let Some(store) = m5.slots.v3_store.as_ref()
-                    {
-                        let mut probe = synced_tokens.to_vec();
-                        probe.push(0);
-                        if let Some(hit) = find_best_parked_v3(
-                            store,
-                            &probe,
-                            req_image_hashes,
-                            &adapter_h,
-                            &abl4_h,
-                            0,
-                        ) && hit.token_count <= synced_tokens.len()
-                            && let Some(tc) = restore_prefix_v3(
-                                &mut m5.model,
-                                store,
-                                new_slot,
-                                &m5.slots.seq_trackers[new_slot],
-                                &hit,
-                            )
-                        {
-                            m5.slots.seq_trackers[new_slot].tokens = synced_tokens[..tc].to_vec();
-                            m5.slots.seq_trackers[new_slot].abl4_hash = abl4_h;
-                            m5.slots.seq_trackers[new_slot].adapter_hash = adapter_h;
-                            m5.slots.seq_trackers[new_slot].image_hashes = req_image_hashes
-                                .iter()
-                                .copied()
-                                .filter(|&(s, _, _)| s < tc)
-                                .collect();
-                            restored = tc;
-                        }
-                    }
-                    if restored == 0 {
-                        m5.model.reset_seq(new_slot)?;
-                        m5.slots.seq_trackers[new_slot].reset_with_hashes(abl4_h, adapter_h);
-                    }
-                }
-                restored
-            };
-            let synced_imgs: Vec<&[u8]> = req_image_hashes
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, &(_, e, _))| {
-                    if e <= synced_tokens.len() {
-                        image_slices.get(idx).copied()
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            while pos < synced_tokens.len() {
-                let mut end = (pos + MISTRAL5_CHUNK_TOKENS).min(synced_tokens.len());
-                if end < synced_tokens.len()
-                    && let Some(&(_, img_end, _)) = req_image_hashes
-                        .iter()
-                        .find(|&&(s, e, _)| s < end && e > end)
-                {
-                    end = img_end.min(synced_tokens.len());
-                }
-                let slice = &synced_tokens[pos..end];
-                let _quantum = self
-                    .daemon
-                    .gpu_scheduler
-                    .acquire_quantum(sched_cls.clone(), cancel_atomic_ref(cancel))?;
-                let _lease = self.gate.acquire(priority);
-                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                let inner = &mut *guard;
-                inner.bind_ctx()?;
-                let abl4_h = inner.abl4_hash;
-                let adapter_h = inner.adapter_hash;
-                let mut tap = EagerDebugTap::disabled();
-                if let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut() {
-                    let res = if synced_imgs.is_empty() {
-                        m5.model.prefill_seq(new_slot, slice, &mut tap).map(|_| ())
-                    } else {
-                        m5.model
-                            .prefill_seq_multimodal_window(
-                                new_slot,
-                                synced_tokens,
-                                pos,
-                                end,
-                                &synced_imgs,
-                                true,
-                                false,
-                                &mut tap,
-                            )
-                            .map(|_| ())
-                    };
-                    if let Err(e) = res {
-                        let _ = m5.model.reset_seq(new_slot);
-                        m5.slots.seq_trackers[new_slot] = SeqSlotTracker::default();
-                        return Err(e.into());
-                    }
-                    m5.slots.seq_trackers[new_slot]
-                        .tokens
-                        .extend_from_slice(slice);
-                    m5.slots.seq_trackers[new_slot].abl4_hash = abl4_h;
-                    m5.slots.seq_trackers[new_slot].adapter_hash = adapter_h;
-                    m5.slots.seq_trackers[new_slot].image_hashes = req_image_hashes
-                        .iter()
-                        .copied()
-                        .filter(|&(s, _, _)| s < end)
-                        .collect();
-                }
-                pos = end;
-            }
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn run_generation_mistral5<A, M, F>(
-        &self,
-        prompt_tokens: &[u32],
-        images: &[ImageAttachment],
-        max_new_tokens: usize,
-        sampling: SamplingParams,
-        priority: RequestPriority,
-        capture_trace: bool,
-        persistent_banned_tokens: &[u32],
-        allow_paired_spec: bool,
-        cancel: Option<&Arc<AtomicBool>>,
-        mut on_prefill_progress: Option<&mut dyn FnMut(u32, u32, f64)>,
-        mut is_mask_active: A,
-        mut mask_logits: M,
-        mut on_token: F,
-    ) -> Result<RunResult, EngineError>
-    where
-        A: FnMut() -> bool,
-        M: FnMut(&mut [f32]) -> Result<(), EngineError>,
-        F: FnMut(StepTokenInfo) -> Result<TokenStepDecision, EngineError>,
-    {
-        let sched_cls = scheduler_class_for(&self.model_config.model_id, priority);
-        let image_slices: Vec<&[u8]> = images.iter().map(|img| img.bytes.as_slice()).collect();
-        let (
-            loop_mode,
-            spec_depth,
-            use_mtp,
-            allow_bg_batch_2,
-            start_expert_stats,
-            start_mtp_acc,
-            start_mtp_drafts,
-            start_b2,
-        ) = {
-            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.policy.ctx_size > 0 && prompt_tokens.len() > guard.policy.ctx_size {
-                return Err(EngineError::Invalid(format!(
-                    "prompt length {} exceeds configured ctx_size {}",
-                    prompt_tokens.len(),
-                    guard.policy.ctx_size
-                )));
-            }
-            let (exp_s, ma, md, b2) = if let Some(LoadedModel::Mistral5(m5)) = guard.loaded_ref() {
-                if !images.is_empty() && !m5.model.has_vision() {
-                    return Err(EngineError::Invalid(
-                        "active model does not have a vision encoder".to_string(),
-                    ));
-                }
-                (
-                    m5.model.expert_cache_telemetry(),
-                    m5.slots.mtp_stats.total_accepted,
-                    m5.slots.mtp_stats.total_drafts,
-                    m5.slots.b2_batches_executed,
-                )
-            } else {
-                (Default::default(), 0, 0, 0)
-            };
-            (
-                guard.policy.loop_breaker,
-                guard.policy.spec_depth.min(4),
-                guard.policy.use_mtp,
-                guard.policy.allow_bg_batch_2,
-                exp_s,
-                ma,
-                md,
-                b2,
-            )
-        };
-        let Some(initial_lease) = self.batch_coord.acquire_slot_cancellable(
-            priority,
-            allow_bg_batch_2,
-            cancel_atomic_ref(cancel),
-        ) else {
-            return Ok(RunResult {
-                prompt_tokens: prompt_tokens.len(),
-                cached_tokens: 0,
-                generated_tokens: Vec::new(),
-                trace: None,
-                ttft_ns: 0,
-                decode_ns: 0,
-                hit_max_tokens: false,
-                expert_hit_pct: 100.0,
-                mtp_accepted: 0,
-                mtp_drafts: 0,
-                batch_size: 1,
-            });
-        };
-        let mut slot_lease = Some(initial_lease);
-        let mut seq_slot = slot_lease.as_ref().unwrap().slot;
-
-        let mut generated = Vec::with_capacity(max_new_tokens);
-        let mut context_tokens = prompt_tokens.to_vec();
-        let mut loop_breaker = ConservativeLoopBreaker::new(loop_mode);
-        loop_breaker.max_nudges_before_terminate = 16;
-        let mut active_sampling = sampling;
-        let mut hit_max_tokens = false;
-        let mut captured_trace: Option<CapturedTrace> = None;
-        let mut pre_sampled: Option<(u32, f32)> = None;
-
-        let t_prefill_start = Instant::now();
-        let mut last_logits: Vec<f32> = Vec::new();
-        let (mut matched_len, req_image_hashes) = {
-            self.daemon.sleep_gate.wait_while_sleeping();
-            let _quantum = match self
-                .daemon
-                .gpu_scheduler
-                .acquire_quantum(sched_cls.clone(), cancel_atomic_ref(cancel))
-            {
-                Ok(q) => q,
-                Err(_) if is_cancelled(cancel) => {
-                    return Ok(RunResult {
-                        prompt_tokens: prompt_tokens.len(),
-                        cached_tokens: 0,
-                        generated_tokens: Vec::new(),
-                        trace: None,
-                        ttft_ns: t_prefill_start.elapsed().as_nanos() as u64,
-                        decode_ns: 0,
-                        hit_max_tokens: false,
-                        expert_hit_pct: 100.0,
-                        mtp_accepted: 0,
-                        mtp_drafts: 0,
-                        batch_size: 1,
-                    });
-                }
-                Err(e) => return Err(e),
-            };
-            let _lease = self.gate.acquire(priority);
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let inner = &mut *guard;
-            inner.bind_ctx()?;
-            let abl4_h = inner.abl4_hash;
-            let adapter_h = inner.adapter_hash;
-            let tap_enabled = inner.debug_taps.enabled;
-            let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut() else {
-                return Err(EngineError::Invalid("unexpected model variant".to_string()));
-            };
-            let req_imgs = compute_mistral5_image_hashes(&m5.model, prompt_tokens, images);
-
-            let prev_len = m5.slots.seq_trackers[seq_slot].tokens.len();
-            let candidate_len = if prev_len == prompt_tokens.len() {
-                prev_len.saturating_sub(1)
-            } else {
-                prev_len
-            };
-            let can_reuse = !capture_trace
-                && !tap_enabled
-                && m5.slots.seq_trackers[seq_slot].abl4_hash == abl4_h
-                && m5.slots.seq_trackers[seq_slot].adapter_hash == adapter_h
-                && candidate_len > 0
-                && prompt_tokens.starts_with(&m5.slots.seq_trackers[seq_slot].tokens)
-                && image_hashes_match_prefix(
-                    &m5.slots.seq_trackers[seq_slot].image_hashes,
-                    &req_imgs,
-                    candidate_len,
-                );
-
-            let matched = if can_reuse {
-                candidate_len
-            } else {
-                let mut miss_lcp = 0usize;
-                let live_rewind_target = if !capture_trace
-                    && !tap_enabled
-                    && m5.slots.seq_trackers[seq_slot].abl4_hash == abl4_h
-                    && m5.slots.seq_trackers[seq_slot].adapter_hash == adapter_h
-                    && prev_len >= MISTRAL5_SDSA_TOKENS_PER_PAGE
-                    && prompt_tokens.len() > MISTRAL5_SDSA_TOKENS_PER_PAGE
-                {
-                    let prev_toks = &m5.slots.seq_trackers[seq_slot].tokens;
-                    let max_cmp = prev_toks.len().min(prompt_tokens.len() - 1);
-                    let mut lcp = 0usize;
-                    while lcp < max_cmp && prev_toks[lcp] == prompt_tokens[lcp] {
-                        lcp += 1;
-                    }
-                    miss_lcp = lcp;
-                    m5.model
-                        .ckpt_positions_le(seq_slot, lcp)
-                        .into_iter()
-                        .find(|&p| {
-                            image_hashes_match_live_prefix(
-                                &m5.slots.seq_trackers[seq_slot].image_hashes,
-                                &req_imgs,
-                                p,
-                            )
-                        })
-                } else {
-                    None
-                };
-
-                let other_slot = if m5.slots.seq_trackers.len() >= 2 && seq_slot < 2 {
-                    Some(1 - seq_slot)
-                } else {
-                    None
-                };
-                let sibling_clone_target = if let Some(os) = other_slot
-                    && !capture_trace
-                    && !tap_enabled
-                    && m5.slots.seq_trackers[os].abl4_hash == abl4_h
-                    && m5.slots.seq_trackers[os].adapter_hash == adapter_h
-                    && m5.slots.seq_trackers[os].tokens.len() >= MISTRAL5_SDSA_TOKENS_PER_PAGE
-                    && prompt_tokens.len() > MISTRAL5_SDSA_TOKENS_PER_PAGE
-                {
-                    let other_toks = &m5.slots.seq_trackers[os].tokens;
-                    let max_cmp = other_toks.len().min(prompt_tokens.len() - 1);
-                    let mut lcp = 0usize;
-                    while lcp < max_cmp && other_toks[lcp] == prompt_tokens[lcp] {
-                        lcp += 1;
-                    }
-                    m5.model.ckpt_positions_le(os, lcp).into_iter().find(|&p| {
-                        p > live_rewind_target.unwrap_or(0)
-                            && image_hashes_match_live_prefix(
-                                &m5.slots.seq_trackers[os].image_hashes,
-                                &req_imgs,
-                                p,
-                            )
-                    })
-                } else {
-                    None
-                };
-
-                let best_live_len = live_rewind_target
-                    .unwrap_or(0)
-                    .max(sibling_clone_target.unwrap_or(0));
-                let best_parked = if !capture_trace && !tap_enabled {
-                    m5.slots.v3_store.as_ref().and_then(|store| {
-                        find_best_parked_v3(
-                            store,
-                            prompt_tokens,
-                            &req_imgs,
-                            &adapter_h,
-                            &abl4_h,
-                            best_live_len,
-                        )
-                    })
-                } else {
-                    None
-                };
-
-                let mut restored_len = 0usize;
-                if best_parked.is_none()
-                    && let (Some(os), Some(target_pos)) = (other_slot, sibling_clone_target)
-                {
-                    if m5.model.seq_len(seq_slot) > 0
-                        && let Err(e) = park_mistral5_slot_v3(m5, seq_slot, true)
-                    {
-                        log_warn("park", &format!("slot={seq_slot} park failed: {e}"));
-                    }
-                    if m5
-                        .model
-                        .clone_seq_prefix_from_slot(seq_slot, os, target_pos)?
-                    {
-                        m5.slots.seq_trackers[seq_slot].tokens =
-                            prompt_tokens[..target_pos].to_vec();
-                        m5.slots.seq_trackers[seq_slot].abl4_hash = abl4_h;
-                        m5.slots.seq_trackers[seq_slot].adapter_hash = adapter_h;
-                        m5.slots.seq_trackers[seq_slot].image_hashes = req_imgs
-                            .iter()
-                            .copied()
-                            .filter(|&(s, _, _)| s < target_pos)
-                            .collect();
-                        restored_len = target_pos;
-                        log_info(
-                            "cache",
-                            &format!(
-                                "slot={seq_slot} cloned_from={os} matched={target_pos} in_tok={}",
-                                prompt_tokens.len(),
-                            ),
-                        );
-                    }
-                }
-                if restored_len == 0
-                    && best_parked.is_none()
-                    && let Some(target_pos) = live_rewind_target
-                    && m5.model.rewind_seq_to_ckpt(seq_slot, target_pos)?
-                {
-                    m5.slots.seq_trackers[seq_slot].truncate(target_pos);
-                    restored_len = target_pos;
-                }
-                if restored_len == 0 {
-                    let fallback_parked = best_parked.or_else(|| {
-                        if !capture_trace && !tap_enabled {
-                            m5.slots.v3_store.as_ref().and_then(|store| {
-                                find_best_parked_v3(
-                                    store,
-                                    prompt_tokens,
-                                    &req_imgs,
-                                    &adapter_h,
-                                    &abl4_h,
-                                    0,
-                                )
-                            })
-                        } else {
-                            None
-                        }
-                    });
-                    if m5.model.seq_len(seq_slot) > 0
-                        && let Err(e) = park_mistral5_slot_v3(m5, seq_slot, true)
-                    {
-                        log_warn("park", &format!("slot={seq_slot} park failed: {e}"));
-                    }
-                    if let (Some(hit), Some(store)) =
-                        (fallback_parked.as_ref(), m5.slots.v3_store.as_ref())
-                        && let Some(token_count) = restore_prefix_v3(
-                            &mut m5.model,
-                            store,
-                            seq_slot,
-                            &m5.slots.seq_trackers[seq_slot],
-                            hit,
-                        )
-                    {
-                        m5.slots.seq_trackers[seq_slot].tokens =
-                            prompt_tokens[..token_count].to_vec();
-                        m5.slots.seq_trackers[seq_slot].abl4_hash = abl4_h;
-                        m5.slots.seq_trackers[seq_slot].adapter_hash = adapter_h;
-                        m5.slots.seq_trackers[seq_slot].image_hashes = req_imgs
-                            .iter()
-                            .copied()
-                            .filter(|&(s, _, _)| s < token_count)
-                            .collect();
-                        restored_len = token_count;
-                    }
-                    if restored_len == 0 {
-                        m5.model.reset_seq(seq_slot)?;
-                        m5.slots.seq_trackers[seq_slot].reset_with_hashes(abl4_h, adapter_h);
-                    }
-                }
-                if prompt_tokens.len().saturating_sub(restored_len) >= 4096 {
-                    log_info(
-                        "cache",
-                        &format!(
-                            "slot={seq_slot} in_tok={} prev_len={prev_len} lcp={miss_lcp} matched={restored_len} live_rewind={live_rewind_target:?} sibling={sibling_clone_target:?} imgs={}",
-                            prompt_tokens.len(),
-                            req_imgs.len(),
-                        ),
-                    );
-                }
-                restored_len
-            };
-            (matched, req_imgs)
-        };
-
-        if matched_len < prompt_tokens.len() {
-            let mut cursor = matched_len;
-            if cursor > 0 {
-                let _quantum = match self
-                    .daemon
-                    .gpu_scheduler
-                    .acquire_quantum(sched_cls.clone(), cancel_atomic_ref(cancel))
-                {
-                    Ok(q) => q,
-                    Err(_) if is_cancelled(cancel) => {
-                        return Ok(RunResult {
-                            prompt_tokens: prompt_tokens.len(),
-                            cached_tokens: matched_len,
-                            generated_tokens: Vec::new(),
-                            trace: None,
-                            ttft_ns: t_prefill_start.elapsed().as_nanos() as u64,
-                            decode_ns: 0,
-                            hit_max_tokens: false,
-                            expert_hit_pct: 100.0,
-                            mtp_accepted: 0,
-                            mtp_drafts: 0,
-                            batch_size: 1,
-                        });
-                    }
-                    Err(e) => return Err(e),
-                };
-                let _lease = self.gate.acquire(priority);
-                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                let inner = &mut *guard;
-                inner.bind_ctx()?;
-                if let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut()
-                    && m5.model.seq_len(seq_slot) > cursor
-                {
-                    let backup = m5.model.verify_backup_ptr_for(seq_slot);
-                    let cur_pos = m5.model.snapshot_seq_state(seq_slot, backup)?;
-                    if cur_pos > cursor {
-                        m5.model.reset_seq(seq_slot)?;
-                        m5.slots.seq_trackers[seq_slot].tokens.clear();
-                        m5.slots.seq_trackers[seq_slot].image_hashes.clear();
-                        cursor = 0;
-                        matched_len = 0;
-                    }
-                }
-            }
-
-            struct DeferredPrefillRefillGuard<'a> {
-                engine: &'a CalderaEngine,
-                armed: bool,
-            }
-            impl DeferredPrefillRefillGuard<'_> {
-                fn flush(&mut self) {
-                    if !self.armed {
-                        return;
-                    }
-                    self.armed = false;
-                    self.engine.daemon.sleep_gate.wait_while_sleeping();
-                    let refill_cls = SchedulerClass::Interactive {
-                        model_id: self.engine.model_config.model_id.clone(),
-                    };
-                    let Ok(_quantum) = self
-                        .engine
-                        .daemon
-                        .gpu_scheduler
-                        .acquire_quantum(refill_cls, None)
-                    else {
-                        return;
-                    };
-                    let _lease = self.engine.gate.acquire(RequestPriority::Interactive);
-                    let mut guard = self.engine.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(LoadedModel::Mistral5(m5)) = guard.loaded_mut() {
-                        let _ = m5.model.finish_deferred_prefill_refill();
-                    }
-                }
-            }
-            impl Drop for DeferredPrefillRefillGuard<'_> {
-                fn drop(&mut self) {
-                    self.flush();
-                }
-            }
-            let mut last_outer_prefill_log = Instant::now();
-            let mut prefill_turn = None;
-            let mut t_prefill_compute: Option<Instant> = None;
-            let mut deferred_refill_guard = DeferredPrefillRefillGuard {
-                engine: self,
-                armed: false,
-            };
-            while cursor < prompt_tokens.len() {
-                self.daemon.sleep_gate.wait_while_sleeping();
-                if is_cancelled(cancel) {
-                    drop(deferred_refill_guard);
-                    drop(prefill_turn);
-                    return Ok(RunResult {
-                        prompt_tokens: prompt_tokens.len(),
-                        cached_tokens: matched_len,
-                        generated_tokens: Vec::new(),
-                        trace: None,
-                        ttft_ns: t_prefill_start.elapsed().as_nanos() as u64,
-                        decode_ns: 0,
-                        hit_max_tokens: false,
-                        expert_hit_pct: 100.0,
-                        mtp_accepted: 0,
-                        mtp_drafts: 0,
-                        batch_size: 1,
-                    });
-                }
-                if prefill_turn.is_some()
-                    && priority == RequestPriority::Background
-                    && (self.batch_coord.should_yield_for_interactive(seq_slot)
-                        || self.gate.should_yield_prefill(priority))
-                {
-                    deferred_refill_guard.flush();
-                    prefill_turn = None;
-                }
-                if prefill_turn.is_none() {
-                    match self.maybe_preempt_bg_slot_m5(
-                        priority,
-                        capture_trace,
-                        allow_bg_batch_2,
-                        &mut slot_lease,
-                        None,
-                        &prompt_tokens[..cursor],
-                        &image_slices,
-                        &req_image_hashes,
-                        cancel,
-                    ) {
-                        Ok(()) => {}
-                        Err(_) if is_cancelled(cancel) => {
-                            drop(deferred_refill_guard);
-                            return Ok(RunResult {
-                                prompt_tokens: prompt_tokens.len(),
-                                cached_tokens: matched_len,
-                                generated_tokens: Vec::new(),
-                                trace: None,
-                                ttft_ns: t_prefill_start.elapsed().as_nanos() as u64,
-                                decode_ns: 0,
-                                hit_max_tokens: false,
-                                expert_hit_pct: 100.0,
-                                mtp_accepted: 0,
-                                mtp_drafts: 0,
-                                batch_size: 1,
-                            });
-                        }
-                        Err(e) => return Err(e),
-                    }
-                    seq_slot = slot_lease.as_ref().unwrap().slot;
-                    match self.gate.acquire_prefill_turn(
-                        priority,
-                        cancel_atomic_ref(cancel),
-                        || self.batch_coord.should_yield_for_interactive(seq_slot),
-                    ) {
-                        PrefillTurnOutcome::Acquired(g) => {
-                            prefill_turn = Some(g);
-                            if t_prefill_compute.is_none() {
-                                t_prefill_compute = Some(Instant::now());
-                            }
-                        }
-                        PrefillTurnOutcome::Cancelled => {
-                            drop(deferred_refill_guard);
-                            return Ok(RunResult {
-                                prompt_tokens: prompt_tokens.len(),
-                                cached_tokens: matched_len,
-                                generated_tokens: Vec::new(),
-                                trace: None,
-                                ttft_ns: t_prefill_start.elapsed().as_nanos() as u64,
-                                decode_ns: 0,
-                                hit_max_tokens: false,
-                                expert_hit_pct: 100.0,
-                                mtp_accepted: 0,
-                                mtp_drafts: 0,
-                                batch_size: 1,
-                            });
-                        }
-                        PrefillTurnOutcome::YieldForInteractive => continue,
-                    }
-                }
-                let mut protected = self.batch_coord.slot_busy_flags();
-                if seq_slot < protected.len() {
-                    protected[seq_slot] = true;
-                }
-                self.poll_pending_vram_if_needed(&protected, priority);
-
-                let co_resident = self.daemon.active_vram_engine_count() > 1
-                    || (priority == RequestPriority::Background
-                        && self.batch_coord.has_other_interactive_slot(seq_slot));
-                let step_chunk = if co_resident && !capture_trace {
-                    MISTRAL5_CHUNK_TOKENS
-                } else if cancel.is_some() && !capture_trace {
-                    MISTRAL5_PREFILL_CHUNK_TOKENS
-                } else {
-                    prompt_tokens.len() - cursor
-                };
-                let mut end = (cursor + step_chunk).min(prompt_tokens.len());
-                if end < prompt_tokens.len()
-                    && let Some(&(_, img_end, _)) = req_image_hashes
-                        .iter()
-                        .find(|&&(s, e, _)| s < end && e > end)
-                {
-                    end = img_end.min(prompt_tokens.len());
-                }
-                let is_last = end == prompt_tokens.len();
-                let slice = &prompt_tokens[cursor..end];
-
-                {
-                    let _quantum = match self
-                        .daemon
-                        .gpu_scheduler
-                        .acquire_quantum(sched_cls.clone(), cancel_atomic_ref(cancel))
-                    {
-                        Ok(q) => q,
-                        Err(_) if is_cancelled(cancel) => {
-                            drop(deferred_refill_guard);
-                            return Ok(RunResult {
-                                prompt_tokens: prompt_tokens.len(),
-                                cached_tokens: matched_len,
-                                generated_tokens: Vec::new(),
-                                trace: None,
-                                ttft_ns: t_prefill_start.elapsed().as_nanos() as u64,
-                                decode_ns: 0,
-                                hit_max_tokens: false,
-                                expert_hit_pct: 100.0,
-                                mtp_accepted: 0,
-                                mtp_drafts: 0,
-                                batch_size: 1,
-                            });
-                        }
-                        Err(e) => return Err(e),
-                    };
-                    let _lease = self.gate.acquire(priority);
-                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    let inner = &mut *guard;
-                    inner.bind_ctx()?;
-                    let tap_enabled = inner.debug_taps.enabled;
-                    let mut tap = if is_last {
-                        inner.build_tap(capture_trace)
-                    } else {
-                        EagerDebugTap::disabled()
-                    };
-                    let abl4_h = inner.abl4_hash;
-                    let adapter_h = inner.adapter_hash;
-                    let prefill_gpu_greedy = !is_mask_active()
-                        && active_sampling.temperature <= 0.0
-                        && !active_sampling.has_penalties()
-                        && active_sampling.banned_tokens.is_empty()
-                        && !capture_trace
-                        && !tap_enabled;
-                    let populate_mtp = use_mtp && spec_depth > 0 && !capture_trace && !tap_enabled;
-                    if !is_last {
-                        deferred_refill_guard.armed = true;
-                    }
-                    if prefill_gpu_greedy {
-                        let (greedy_res, fallback_logits) = {
-                            let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut() else {
-                                return Err(EngineError::Invalid(
-                                    "unexpected model variant".to_string(),
-                                ));
-                            };
-                            m5.model.set_defer_wide_prefill_refill(!is_last);
-                            let res = if image_slices.is_empty() {
-                                if populate_mtp {
-                                    m5.model.prefill_seq_greedy_with_mtp(seq_slot, slice)
-                                } else {
-                                    m5.model.prefill_seq_greedy(seq_slot, slice)
-                                }
-                            } else {
-                                m5.model
-                                    .prefill_seq_multimodal_window(
-                                        seq_slot,
-                                        prompt_tokens,
-                                        cursor,
-                                        end,
-                                        &image_slices,
-                                        true,
-                                        populate_mtp,
-                                        &mut tap,
-                                    )
-                                    .map(|(_, g_opt)| g_opt.unwrap())
-                            };
-                            let g = match res {
-                                Ok(g) => g,
-                                Err(e) => {
-                                    let _ = m5.model.finish_deferred_prefill_refill();
-                                    let _ = m5.model.reset_seq(seq_slot);
-                                    m5.slots.seq_trackers[seq_slot] = SeqSlotTracker::default();
-                                    deferred_refill_guard.armed = false;
-                                    return Err(e.into());
-                                }
-                            };
-                            if is_last {
-                                deferred_refill_guard.armed = false;
-                                m5.model.finish_deferred_prefill_refill()?;
-                            }
-                            m5.slots.seq_trackers[seq_slot]
-                                .tokens
-                                .extend_from_slice(slice);
-                            m5.slots.seq_trackers[seq_slot].abl4_hash = abl4_h;
-                            m5.slots.seq_trackers[seq_slot].adapter_hash = adapter_h;
-                            m5.slots.seq_trackers[seq_slot].image_hashes = req_image_hashes
-                                .iter()
-                                .copied()
-                                .filter(|&(s, _, _)| s < end)
-                                .collect();
-                            let fb = if is_last && persistent_banned_tokens.contains(&g.0) {
-                                Some(m5.model.read_logits_row(0)?)
-                            } else {
-                                None
-                            };
-                            (g, fb)
-                        };
-                        for &tok in slice {
-                            inner.ngram_index.push(tok);
-                        }
-                        if is_last {
-                            if let Some(fb) = fallback_logits {
-                                last_logits = fb;
-                            } else {
-                                pre_sampled = Some(greedy_res);
-                            }
-                        }
-                    } else {
-                        let fwd = {
-                            let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut() else {
-                                return Err(EngineError::Invalid(
-                                    "unexpected model variant".to_string(),
-                                ));
-                            };
-                            m5.model.set_defer_wide_prefill_refill(!is_last);
-                            let res = if image_slices.is_empty() {
-                                if populate_mtp {
-                                    m5.model.prefill_seq_with_mtp(seq_slot, slice, &mut tap)
-                                } else {
-                                    m5.model.prefill_seq(seq_slot, slice, &mut tap)
-                                }
-                            } else {
-                                m5.model
-                                    .prefill_seq_multimodal_window(
-                                        seq_slot,
-                                        prompt_tokens,
-                                        cursor,
-                                        end,
-                                        &image_slices,
-                                        false,
-                                        populate_mtp,
-                                        &mut tap,
-                                    )
-                                    .map(|(f_opt, _)| f_opt.unwrap())
-                            };
-                            let fwd = match res {
-                                Ok(fwd) => fwd,
-                                Err(e) => {
-                                    let _ = m5.model.finish_deferred_prefill_refill();
-                                    let _ = m5.model.reset_seq(seq_slot);
-                                    m5.slots.seq_trackers[seq_slot] = SeqSlotTracker::default();
-                                    deferred_refill_guard.armed = false;
-                                    return Err(e.into());
-                                }
-                            };
-                            if is_last {
-                                deferred_refill_guard.armed = false;
-                                m5.model.finish_deferred_prefill_refill()?;
-                            }
-                            m5.slots.seq_trackers[seq_slot]
-                                .tokens
-                                .extend_from_slice(slice);
-                            m5.slots.seq_trackers[seq_slot].abl4_hash = abl4_h;
-                            m5.slots.seq_trackers[seq_slot].adapter_hash = adapter_h;
-                            m5.slots.seq_trackers[seq_slot].image_hashes = req_image_hashes
-                                .iter()
-                                .copied()
-                                .filter(|&(s, _, _)| s < end)
-                                .collect();
-                            fwd
-                        };
-                        for &tok in slice {
-                            inner.ngram_index.push(tok);
-                        }
-                        if is_last {
-                            if capture_trace || tap_enabled {
-                                captured_trace = Some(CapturedTrace {
-                                    model_id: self.model_config.model_id.clone(),
-                                    prompt_tokens: prompt_tokens.to_vec(),
-                                    hidden_size: (self.model_config.hidden_size * 3) as u32,
-                                    vocab_size: self.model_config.vocab_size as u32,
-                                    layers: fwd.layers,
-                                    final_logits: fwd.logits.clone(),
-                                });
-                            }
-                            last_logits = fwd.logits;
-                        }
-                    }
-                    inner.update_vram_peak();
-                }
-
-                cursor = end;
-                let done_new = cursor.saturating_sub(matched_len);
-                let total_new = prompt_tokens.len().saturating_sub(matched_len);
-                if total_new > 0 {
-                    let secs = t_prefill_compute
-                        .unwrap_or(t_prefill_start)
-                        .elapsed()
-                        .as_secs_f64()
-                        .max(1e-6);
-                    let tok_s = done_new as f64 / secs;
-                    if let Some(cb) = on_prefill_progress.as_deref_mut() {
-                        cb(done_new as u32, total_new as u32, tok_s);
-                    }
-                    if cursor < prompt_tokens.len()
-                        && last_outer_prefill_log.elapsed() >= Duration::from_millis(1500)
-                    {
-                        log_info(
-                            "prefill",
-                            &format!(
-                                "done={done_new}/{total_new} tok_s={tok_s:.1} elapsed_s={secs:.2} chunk={step_chunk}"
-                            ),
-                        );
-                        last_outer_prefill_log = Instant::now();
-                    }
-                }
-            }
-            drop(deferred_refill_guard);
-            drop(prefill_turn);
-            if !capture_trace
-                && prompt_tokens.len() >= MISTRAL5_SDSA_TOKENS_PER_PAGE
-                && !is_cancelled(cancel)
-                && let Ok(_quantum) = self
-                    .daemon
-                    .gpu_scheduler
-                    .acquire_quantum(sched_cls.clone(), cancel_atomic_ref(cancel))
-            {
-                let _lease = self.gate.acquire(priority);
-                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                let inner = &mut *guard;
-                if !inner.debug_taps.enabled
-                    && let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut()
-                {
-                    m5.model.pin_prefill_aligned_ckpt(seq_slot);
-                }
-            }
-        }
-        let ttft_ns = t_prefill_start.elapsed().as_nanos() as u64;
-
-        let t_decode_start = Instant::now();
-        let mut last_decode_log = t_decode_start;
-        let mut last_decode_log_tok = 0usize;
-        let decode_res: Result<(), EngineError> = (|| {
-            if max_new_tokens == 0 {
-                return Ok(());
-            }
-
-            let mut decode_phase = DecodePhaseGuard::enter(&self.batch_coord, seq_slot);
-            let mut ngram_buf = Vec::with_capacity(8);
-            let mut verify_logits_buf: Vec<f32> = Vec::new();
-            let mut verify_h_buf: Vec<f32> = Vec::new();
-            let vocab_size = self.model_config.vocab_size;
-            let hidden_size = self.model_config.hidden_size;
-            let mut req_utility_gate = CascadeUtilityGate::default();
-            let mut req_ema_d1 = 0.0f64;
-            const BASE_VER_MS: [f64; 9] =
-                [0.0, 8.10, 9.48, 11.65, 14.80, 18.20, 21.00, 23.60, 25.80];
-            let mut ver_ms_est: [f64; 9] = BASE_VER_MS;
-            let mut ver_seen: [bool; 9] = [false; 9];
-            let mut ver_hi_streak: [u8; 9] = [0; 9];
-            let mut draft_step_ms: f64 = 0.80;
-            let mut r_ema_tok: f64 = 1.45;
-            let mut r_ema_ms: f64 = 10.5;
-            let mut chance_calib = {
-                let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(LoadedModel::Mistral5(m5)) = guard.loaded_ref() {
-                    m5.chance_calib.clone()
-                } else {
-                    DraftChanceCalib::default()
-                }
-            };
-            if !self.batch_coord.other_slot_busy(seq_slot) {
-                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                guard.utility_gate.reset();
-            }
-
-            loop {
-                self.daemon.sleep_gate.wait_while_sleeping();
-                if is_cancelled(cancel) {
-                    break;
-                }
-                let mut protected = self.batch_coord.slot_busy_flags();
-                if seq_slot < protected.len() {
-                    protected[seq_slot] = true;
-                }
-                self.poll_pending_vram_if_needed(&protected, priority);
-
-                if generated.len() >= max_new_tokens {
-                    hit_max_tokens = true;
-                    break;
-                }
-                match self.maybe_preempt_bg_slot_m5(
-                    priority,
-                    capture_trace,
-                    allow_bg_batch_2,
-                    &mut slot_lease,
-                    Some(&mut decode_phase),
-                    &context_tokens,
-                    &image_slices,
-                    &req_image_hashes,
-                    cancel,
-                ) {
-                    Ok(()) => {}
-                    Err(_) if is_cancelled(cancel) => break,
-                    Err(e) => return Err(e),
-                }
-                seq_slot = slot_lease.as_ref().unwrap().slot;
-                decode_phase.ensure_active(seq_slot);
-
-                let (tok_0, p_max_0) = if let Some((t, p)) = pre_sampled.take() {
-                    (t, p)
-                } else {
-                    for &bt in persistent_banned_tokens {
-                        let idx = bt as usize;
-                        if idx < last_logits.len() {
-                            last_logits[idx] = f32::NEG_INFINITY;
-                        }
-                    }
-                    if is_mask_active() {
-                        mask_logits(&mut last_logits)?;
-                    }
-                    let (t, p) = sample_logits_checked(
-                        &mut last_logits,
-                        &context_tokens,
-                        &active_sampling,
-                        generated.len() as u64,
-                    )?;
-                    active_sampling.banned_tokens.clear();
-                    (t, p)
-                };
-
-                let loop_action = {
-                    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    observe_loop_breaker_step(
-                        &mut loop_breaker,
-                        tok_0,
-                        p_max_0,
-                        &mut active_sampling,
-                        &mut inner.loop_breaker_events,
-                    )
-                };
-
-                generated.push(tok_0);
-                context_tokens.push(tok_0);
-                if generated.len() >= 32 && last_decode_log.elapsed() >= Duration::from_secs(2) {
-                    let now_log = Instant::now();
-                    let secs = t_decode_start.elapsed().as_secs_f64().max(1e-6);
-                    let win_secs = now_log
-                        .saturating_duration_since(last_decode_log)
-                        .as_secs_f64()
-                        .max(1e-6);
-                    let win_toks = generated.len().saturating_sub(last_decode_log_tok);
-                    log_info(
-                        "decode",
-                        &format!(
-                            "out_tok={} win_tok_s={:.1} avg_tok_s={:.1} elapsed_s={secs:.2} batch={}",
-                            generated.len(),
-                            win_toks as f64 / win_secs,
-                            generated.len() as f64 / secs,
-                            if self.batch_coord.other_slot_busy(seq_slot) {
-                                2
-                            } else {
-                                1
-                            },
-                        ),
-                    );
-                    last_decode_log = now_log;
-                    last_decode_log_tok = generated.len();
-                }
-
-                match on_token(StepTokenInfo {
-                    step: generated.len() - 1,
-                    token_id: tok_0,
-                    p_max: p_max_0,
-                    loop_action,
-                })? {
-                    TokenStepDecision::Stop => break,
-                    TokenStepDecision::RollbackAndInject {
-                        rollback_tokens,
-                        inject_tokens,
-                    } => {
-                        let rb = rollback_tokens.min(generated.len());
-                        generated.truncate(generated.len() - rb);
-                        context_tokens.truncate(context_tokens.len() - rb);
-                        let keep_target = context_tokens.len();
-                        context_tokens.extend_from_slice(&inject_tokens);
-                        generated.extend_from_slice(&inject_tokens);
-                        pre_sampled = None;
-                        last_logits = match self.resync_mistral5_rollback(
-                            seq_slot,
-                            priority,
-                            &sched_cls,
-                            keep_target,
-                            &context_tokens,
-                            &image_slices,
-                            &req_image_hashes,
-                            cancel,
-                        ) {
-                            Ok(l) => l,
-                            Err(_) if is_cancelled(cancel) => break,
-                            Err(e) => return Err(e),
-                        };
-                        loop_breaker.reset();
-                        continue;
-                    }
-                    TokenStepDecision::Continue => {}
-                }
-                if loop_action == LoopAction::Terminate {
-                    break;
-                }
-                if generated.len() >= max_new_tokens {
-                    hit_max_tokens = true;
-                    break;
-                }
-
-                let mut cancel_in_prefill_pause = false;
-                while self.gate.prefill_active_for(priority) {
-                    if is_cancelled(cancel) {
-                        cancel_in_prefill_pause = true;
-                        break;
-                    }
-                    if priority == RequestPriority::Background
-                        && self.batch_coord.should_yield_for_interactive(seq_slot)
-                    {
-                        let synced_len = context_tokens.len().saturating_sub(1);
-                        match self.maybe_preempt_bg_slot_m5(
-                            priority,
-                            capture_trace,
-                            allow_bg_batch_2,
-                            &mut slot_lease,
-                            Some(&mut decode_phase),
-                            &context_tokens[..synced_len],
-                            &image_slices,
-                            &req_image_hashes,
-                            cancel,
-                        ) {
-                            Ok(()) => {}
-                            Err(_) if is_cancelled(cancel) => {
-                                cancel_in_prefill_pause = true;
-                                break;
-                            }
-                            Err(e) => return Err(e),
-                        }
-                        seq_slot = slot_lease.as_ref().unwrap().slot;
-                        decode_phase.ensure_active(seq_slot);
-                        continue;
-                    }
-                    self.gate.wait_while_prefill_active(
-                        priority,
-                        cancel_atomic_ref(cancel),
-                        || {
-                            priority == RequestPriority::Background
-                                && self.batch_coord.should_yield_for_interactive(seq_slot)
-                        },
-                    );
-                }
-                if cancel_in_prefill_pause || is_cancelled(cancel) {
-                    break;
-                }
-
-                let remaining = max_new_tokens - generated.len();
-                let (tap_enabled, can_spec, want_draft) = {
-                    let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    let tap_en = guard.debug_taps.enabled;
-                    let can_spec = spec_depth > 0
-                        && remaining > 0
-                        && !capture_trace
-                        && !tap_en
-                        && !self.batch_coord.other_slot_busy(seq_slot);
-                    (
-                        tap_en,
-                        can_spec,
-                        can_spec && req_utility_gate.should_draft(),
-                    )
-                };
-
-                if !want_draft {
-                    let t_sd = Instant::now();
-                    let want_greedy = !is_mask_active()
-                        && active_sampling.temperature <= 0.0
-                        && !active_sampling.has_penalties()
-                        && active_sampling.banned_tokens.is_empty()
-                        && !capture_trace
-                        && !tap_enabled;
-                    let sample_spec = if !want_greedy
-                        && !is_mask_active()
-                        && active_sampling.temperature > 0.0
-                        && active_sampling.top_k <= 1024
-                        && !active_sampling.has_penalties()
-                        && active_sampling.banned_tokens.is_empty()
-                        && !capture_trace
-                        && !tap_enabled
-                    {
-                        Some(GpuSampleSpec {
-                            temperature: active_sampling.temperature,
-                            top_p: active_sampling.top_p,
-                            top_k: active_sampling.top_k as u32,
-                            min_p: active_sampling.min_p,
-                            seed: active_sampling.seed,
-                            base_step: generated.len() as u64,
-                        })
-                    } else {
-                        None
-                    };
-                    let paired_spec_k = if want_greedy
-                        && allow_paired_spec
-                        && use_mtp
-                        && spec_depth > 0
-                        && remaining >= 2
-                    {
-                        spec_depth.min(remaining.saturating_sub(1)).min(4)
-                    } else {
-                        0
-                    };
-                    let (step_out, _step_batch, d1_ms) = match self.decode_step_mistral5(
-                        seq_slot,
-                        tok_0,
-                        priority,
-                        allow_bg_batch_2,
-                        tap_enabled,
-                        want_greedy,
-                        sample_spec,
-                        paired_spec_k,
-                        persistent_banned_tokens,
-                        cancel,
-                    ) {
-                        Ok(out) => out,
-                        Err(_) if is_cancelled(cancel) => break,
-                        Err(e) => return Err(e),
-                    };
-                    let sd_ns = t_sd.elapsed().as_nanos() as u64;
-                    let mut burst_stopped = false;
-                    let mut did_burst = false;
-                    let mut did_rollback = false;
-                    match step_out {
-                        DecodeStepOut::Greedy(tok, p_max) => {
-                            pre_sampled = Some((tok, p_max));
-                        }
-                        DecodeStepOut::Full(logits) => {
-                            last_logits = logits;
-                        }
-                        DecodeStepOut::GreedyBurst { extra_tokens, next } => {
-                            did_burst = true;
-                            for (dtok, dpmax) in extra_tokens {
-                                let d_action = {
-                                    let mut inner =
-                                        self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                                    observe_loop_breaker_step(
-                                        &mut loop_breaker,
-                                        dtok,
-                                        dpmax,
-                                        &mut active_sampling,
-                                        &mut inner.loop_breaker_events,
-                                    )
-                                };
-                                generated.push(dtok);
-                                context_tokens.push(dtok);
-                                match on_token(StepTokenInfo {
-                                    step: generated.len() - 1,
-                                    token_id: dtok,
-                                    p_max: dpmax,
-                                    loop_action: d_action,
-                                })? {
-                                    TokenStepDecision::Stop => {
-                                        burst_stopped = true;
-                                        break;
-                                    }
-                                    TokenStepDecision::RollbackAndInject {
-                                        rollback_tokens,
-                                        inject_tokens,
-                                    } => {
-                                        let rb = rollback_tokens.min(generated.len());
-                                        generated.truncate(generated.len() - rb);
-                                        context_tokens.truncate(context_tokens.len() - rb);
-                                        let keep_target = context_tokens.len();
-                                        context_tokens.extend_from_slice(&inject_tokens);
-                                        generated.extend_from_slice(&inject_tokens);
-                                        pre_sampled = None;
-                                        last_logits = match self.resync_mistral5_rollback(
-                                            seq_slot,
-                                            priority,
-                                            &sched_cls,
-                                            keep_target,
-                                            &context_tokens,
-                                            &image_slices,
-                                            &req_image_hashes,
-                                            cancel,
-                                        ) {
-                                            Ok(l) => l,
-                                            Err(_) if is_cancelled(cancel) => {
-                                                burst_stopped = true;
-                                                break;
-                                            }
-                                            Err(e) => return Err(e),
-                                        };
-                                        loop_breaker.reset();
-                                        did_rollback = true;
-                                        break;
-                                    }
-                                    TokenStepDecision::Continue => {}
-                                }
-                                if d_action == LoopAction::Terminate {
-                                    burst_stopped = true;
-                                    break;
-                                }
-                                if generated.len() >= max_new_tokens {
-                                    hit_max_tokens = true;
-                                    burst_stopped = true;
-                                    break;
-                                }
-                            }
-                            if !burst_stopped && !did_rollback {
-                                match *next {
-                                    DecodeStepOut::Greedy(tok, p_max) => {
-                                        pre_sampled = Some((tok, p_max));
-                                    }
-                                    DecodeStepOut::Full(logits) => {
-                                        last_logits = logits;
-                                    }
-                                    DecodeStepOut::GreedyBurst { .. } => {}
-                                }
-                            }
-                        }
-                    }
-                    if !did_burst {
-                        if d1_ms > 0.0 {
-                            req_ema_d1 = if req_ema_d1 <= 0.0 {
-                                d1_ms
-                            } else {
-                                0.85 * req_ema_d1 + 0.15 * d1_ms
-                            };
-                        }
-                        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        if can_spec {
-                            req_utility_gate.record_k0_step();
-                            guard.utility_gate = req_utility_gate;
-                        }
-                        if let Some(LoadedModel::Mistral5(m5)) = guard.loaded_mut() {
-                            m5.slots.mtp_stats.k0_steps += 1;
-                            m5.slots.mtp_stats.single_decode_ns += sd_ns;
-                        }
-                    }
-                    if burst_stopped {
-                        break;
-                    }
-                    if did_rollback {
-                        continue;
-                    }
-                    continue;
-                }
-
-                let spec_t0 = Instant::now();
-                let max_k = spec_depth.min(remaining).min(4);
-                let lookup_k = remaining.min(7);
-                let r_rate = (r_ema_tok / r_ema_ms.max(0.1))
-                    .max(1.0 / (ver_ms_est[1] + 0.5 * draft_step_ms));
-                let _verify_guard = self.batch_coord.acquire_verify(seq_slot);
-                let _quantum_spec = match self
-                    .daemon
-                    .gpu_scheduler
-                    .acquire_quantum(sched_cls.clone(), cancel_atomic_ref(cancel))
-                {
-                    Ok(q) => q,
-                    Err(_) if is_cancelled(cancel) => break,
-                    Err(e) => return Err(e),
-                };
-                let t_dr = Instant::now();
-                let (
-                    draft_pairs,
-                    neural_draft_count,
-                    mtp_pos_before,
-                    used_mtp,
-                    sync_mtp,
-                    used_lookup,
-                    caps_before,
-                    cont_step_ms,
-                ) = {
-                    let _lease = self.gate.acquire(priority);
-                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    let inner = &mut *guard;
-                    inner.bind_ctx()?;
-                    let match_len = inner.ngram_index.draft_with_match(
-                        &context_tokens,
-                        5,
-                        lookup_k,
-                        &mut ngram_buf,
-                    );
-                    let lookup_ready = match_len >= 6 && ngram_buf.len() >= 4;
-                    let (caps_0, mtp_before, lookup_accepted, mtp_outcome) = {
-                        let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut() else {
-                            return Err(EngineError::Invalid(
-                                "unexpected model variant".to_string(),
-                            ));
-                        };
-                        let caps_0 = m5.model.graph_capture_count();
-                        let mtp_before = m5.model.mtp_pos(seq_slot);
-                        let can_lookup = lookup_ready
-                            && m5
-                                .model
-                                .can_verify_greedy_in_place(seq_slot, 1 + ngram_buf.len());
-                        let lookup_ok = if can_lookup {
-                            if use_mtp {
-                                m5.model
-                                    .commit_mtp_tok0_from_last_h(seq_slot, mtp_before + 1, tok_0)
-                                    .unwrap_or(false)
-                            } else {
-                                true
-                            }
-                        } else {
-                            false
-                        };
-                        if lookup_ok {
-                            (caps_0, mtp_before, true, None)
-                        } else {
-                            let res = if use_mtp && max_k >= 1 {
-                                let initial_depth = chance_calib.prefuse_depth(
-                                    max_k,
-                                    &ver_ms_est,
-                                    draft_step_ms,
-                                    r_rate,
-                                );
-                                Some(m5.model.draft_mtp_adaptive_greedy_with_conf(
-                                    seq_slot,
-                                    tok_0,
-                                    initial_depth,
-                                    max_k,
-                                    |pairs| {
-                                        chance_calib.should_extend(
-                                            pairs,
-                                            max_k,
-                                            &ver_ms_est,
-                                            draft_step_ms,
-                                            r_rate,
-                                        )
-                                    },
-                                ))
-                            } else {
-                                None
-                            };
-                            (caps_0, mtp_before, false, res)
-                        }
-                    };
-                    if lookup_accepted {
-                        (
-                            ngram_buf.iter().map(|&t| (t, 1.0f32)).collect(),
-                            0usize,
-                            mtp_before,
-                            false,
-                            use_mtp,
-                            true,
-                            caps_0,
-                            None,
-                        )
-                    } else {
-                        match mtp_outcome {
-                            Some(Ok((mut pairs, cont_avg))) => {
-                                let neural_n = pairs.len();
-                                if neural_n >= 3 && neural_n < lookup_k {
-                                    let mut joint = 1.0f64;
-                                    for &(_, c) in &pairs {
-                                        joint *= c as f64;
-                                    }
-                                    if joint >= 0.60 {
-                                        let tail_keep = context_tokens.len().min(64);
-                                        let mut ext_ctx =
-                                            Vec::with_capacity(tail_keep + pairs.len());
-                                        ext_ctx.extend_from_slice(
-                                            &context_tokens[context_tokens.len() - tail_keep..],
-                                        );
-                                        for &(t, _) in &pairs {
-                                            ext_ctx.push(t);
-                                        }
-                                        let ext_room = lookup_k - pairs.len();
-                                        let ext_match = inner.ngram_index.draft_with_match(
-                                            &ext_ctx,
-                                            6,
-                                            ext_room,
-                                            &mut ngram_buf,
-                                        );
-                                        if ext_match >= 6 && !ngram_buf.is_empty() {
-                                            let can_ext = matches!(
-                                                inner.loaded_ref(),
-                                                Some(LoadedModel::Mistral5(m5))
-                                                    if m5.model.can_verify_greedy_in_place(
-                                                        seq_slot,
-                                                        1 + pairs.len() + ngram_buf.len(),
-                                                    )
-                                            );
-                                            if can_ext {
-                                                for &t in &ngram_buf {
-                                                    pairs.push((t, 0.94));
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                (
-                                    pairs, neural_n, mtp_before, true, true, false, caps_0,
-                                    cont_avg,
-                                )
-                            }
-                            Some(Err(_)) | None => {
-                                inner.ngram_index.draft(
-                                    &context_tokens,
-                                    max_k.max(1),
-                                    &mut ngram_buf,
-                                );
-                                (
-                                    ngram_buf.iter().map(|&t| (t, 1.0f32)).collect(),
-                                    0usize,
-                                    mtp_before,
-                                    false,
-                                    false,
-                                    false,
-                                    caps_0,
-                                    None,
-                                )
-                            }
-                        }
-                    }
-                };
-                let draft_ns = t_dr.elapsed().as_nanos() as u64;
-                if let Some(c_ms) = cont_step_ms
-                    && c_ms > 0.05
-                    && c_ms < 5.0
-                {
-                    draft_step_ms = 0.80 * draft_step_ms + 0.20 * c_ms;
-                }
-
-                let chosen_t = if used_mtp {
-                    chance_calib.choose_window(&draft_pairs, &ver_ms_est, r_rate)
-                } else {
-                    1 + draft_pairs.len()
-                };
-
-                if chosen_t <= 1 {
-                    let t_ver = Instant::now();
-                    let want_greedy = !is_mask_active()
-                        && active_sampling.temperature <= 0.0
-                        && !active_sampling.has_penalties()
-                        && active_sampling.banned_tokens.is_empty()
-                        && !capture_trace
-                        && !tap_enabled;
-                    let want_sampled_spec = if !want_greedy
-                        && !is_mask_active()
-                        && active_sampling.temperature > 0.0
-                        && active_sampling.top_k <= 1024
-                        && !active_sampling.has_penalties()
-                        && active_sampling.banned_tokens.is_empty()
-                        && !capture_trace
-                        && !tap_enabled
-                    {
-                        Some(GpuSampleSpec {
-                            temperature: active_sampling.temperature,
-                            top_p: active_sampling.top_p,
-                            top_k: active_sampling.top_k as u32,
-                            min_p: active_sampling.min_p,
-                            seed: active_sampling.seed,
-                            base_step: generated.len() as u64,
-                        })
-                    } else {
-                        None
-                    };
-                    let (step_out, did_capture) = {
-                        let _lease = self.gate.acquire(priority);
-                        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        let inner = &mut *guard;
-                        inner.bind_ctx()?;
-                        let mut tap = inner.build_tap(false);
-                        let abl4_h = inner.abl4_hash;
-                        let adapter_h = inner.adapter_hash;
-                        let use_greedy = want_greedy && !tap.is_enabled();
-                        let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut() else {
-                            return Err(EngineError::Invalid(
-                                "unexpected model variant".to_string(),
-                            ));
-                        };
-                        let use_sampled = !use_greedy
-                            && !tap.is_enabled()
-                            && want_sampled_spec.is_some()
-                            && m5.model.supports_gpu_sampling();
-                        let step_out = if use_greedy {
-                            let mut g = m5.model.decode_batch_greedy(&[(seq_slot, tok_0)])?;
-                            let (tok, p_max) = g.remove(0);
-                            if persistent_banned_tokens.contains(&tok) {
-                                Some(DecodeStepOut::Full(m5.model.read_logits_row(0)?))
-                            } else {
-                                Some(DecodeStepOut::Greedy(tok, p_max))
-                            }
-                        } else if use_sampled {
-                            let mut g = m5.model.decode_batch_sampled(
-                                &[(seq_slot, tok_0)],
-                                want_sampled_spec.unwrap(),
-                            )?;
-                            let (tok, p_max) = g.remove(0);
-                            if tok == u32::MAX || persistent_banned_tokens.contains(&tok) {
-                                Some(DecodeStepOut::Full(m5.model.read_logits_row(0)?))
-                            } else {
-                                Some(DecodeStepOut::Greedy(tok, p_max))
-                            }
-                        } else if !tap.is_enabled() {
-                            m5.model
-                                .decode_single_into(seq_slot, tok_0, &mut last_logits)?;
-                            None
-                        } else {
-                            let mut outs = m5.model.decode_batch(&[(seq_slot, tok_0)], &mut tap)?;
-                            Some(DecodeStepOut::Full(outs.remove(0).logits))
-                        };
-                        m5.slots.seq_trackers[seq_slot].tokens.push(tok_0);
-                        m5.slots.seq_trackers[seq_slot].abl4_hash = abl4_h;
-                        m5.slots.seq_trackers[seq_slot].adapter_hash = adapter_h;
-                        if used_mtp {
-                            m5.model.commit_mtp(seq_slot, mtp_pos_before + 1);
-                        }
-                        let ver_ns = t_ver.elapsed().as_nanos() as u64;
-                        m5.slots.mtp_stats.spec_steps += 1;
-                        m5.slots.mtp_stats.draft_ns += draft_ns;
-                        m5.slots.mtp_stats.verify_ns += ver_ns;
-                        let did_cap = m5.model.graph_capture_count() != caps_before;
-                        inner.ngram_index.push(tok_0);
-                        inner.update_vram_peak();
-                        (step_out, did_cap)
-                    };
-                    drop(_quantum_spec);
-                    drop(_verify_guard);
-                    match step_out {
-                        None => {}
-                        Some(DecodeStepOut::Greedy(tok, p_max)) => {
-                            pre_sampled = Some((tok, p_max));
-                            last_logits.clear();
-                        }
-                        Some(DecodeStepOut::Full(logits)) => {
-                            last_logits = logits;
-                        }
-                        Some(DecodeStepOut::GreedyBurst { .. }) => {}
-                    }
-                    let v1_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
-                    let tot_ms = spec_t0.elapsed().as_secs_f64() * 1000.0;
-                    if !did_capture {
-                        req_ema_d1 = if req_ema_d1 <= 0.0 {
-                            v1_ms
-                        } else {
-                            0.85 * req_ema_d1 + 0.15 * v1_ms
-                        };
-                        let is_spike = v1_ms > ver_ms_est[1] * 1.45;
-                        let accept_ms = if is_spike {
-                            ver_hi_streak[1] = ver_hi_streak[1].saturating_add(1);
-                            ver_hi_streak[1] >= 2
-                        } else {
-                            ver_hi_streak[1] = 0;
-                            true
-                        };
-                        if accept_ms {
-                            if !ver_seen[1] {
-                                ver_ms_est[1] = v1_ms;
-                                ver_seen[1] = true;
-                            } else {
-                                ver_ms_est[1] = 0.75 * ver_ms_est[1] + 0.25 * v1_ms;
-                            }
-                            for j in 2..=8 {
-                                let implied =
-                                    (ver_ms_est[1] + (BASE_VER_MS[j] - BASE_VER_MS[1])).max(1.0);
-                                if !ver_seen[j] {
-                                    ver_ms_est[j] = implied;
-                                } else {
-                                    ver_ms_est[j] = 0.90 * ver_ms_est[j] + 0.10 * implied;
-                                }
-                            }
-                        }
-                        r_ema_tok = 0.90 * r_ema_tok + 0.10 * 1.0;
-                        r_ema_ms = 0.90 * r_ema_ms + 0.10 * tot_ms;
-                    }
-                    continue;
-                }
-
-                let verify_k = (chosen_t - 1).min(draft_pairs.len());
-                let drafts: Vec<u32> = draft_pairs.iter().take(verify_k).map(|&(t, _)| t).collect();
-                let draft_confs: Vec<f32> =
-                    draft_pairs.iter().take(verify_k).map(|&(_, c)| c).collect();
-
-                let mut verify_tokens = Vec::with_capacity(1 + drafts.len());
-                verify_tokens.push(tok_0);
-                verify_tokens.extend_from_slice(&drafts);
-
-                let can_gpu_greedy_verify = !is_mask_active()
-                    && active_sampling.temperature <= 0.0
-                    && !active_sampling.has_penalties()
-                    && active_sampling.banned_tokens.is_empty()
-                    && !capture_trace
-                    && !tap_enabled
-                    && verify_tokens.len() <= 8;
-                let gpu_sampled_verify_spec = if !can_gpu_greedy_verify
-                    && !is_mask_active()
-                    && active_sampling.temperature > 0.0
-                    && active_sampling.top_k <= 1024
-                    && !active_sampling.has_penalties()
-                    && active_sampling.banned_tokens.is_empty()
-                    && !capture_trace
-                    && !tap_enabled
-                    && verify_tokens.len() <= 8
-                {
-                    Some(GpuSampleSpec {
-                        temperature: active_sampling.temperature,
-                        top_p: active_sampling.top_p,
-                        top_k: active_sampling.top_k as u32,
-                        min_p: active_sampling.min_p,
-                        seed: active_sampling.seed,
-                        base_step: generated.len() as u64,
-                    })
-                } else {
-                    None
-                };
-
-                let t_ver = Instant::now();
-                let (
-                    snap_pos,
-                    use_gpu_greedy_verify,
-                    use_pinned_bufs,
-                    full_outputs,
-                    greedy_outputs,
-                ) = {
-                    let _lease = self.gate.acquire(priority);
-                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    let inner = &mut *guard;
-                    inner.bind_ctx()?;
-                    let mut tap = inner.build_tap(false);
-                    let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut() else {
-                        return Err(EngineError::Invalid("unexpected model variant".to_string()));
-                    };
-                    let backup = m5.model.verify_backup_ptr_for(seq_slot);
-                    let snap_pos = m5.model.snapshot_seq_state(seq_slot, backup)?;
-                    let in_place = m5
-                        .model
-                        .can_verify_greedy_in_place(seq_slot, verify_tokens.len());
-                    let use_gpu_greedy = can_gpu_greedy_verify && in_place;
-                    let use_gpu_sampled = !use_gpu_greedy
-                        && in_place
-                        && gpu_sampled_verify_spec.is_some()
-                        && m5.model.supports_gpu_sampling();
-                    if use_gpu_greedy {
-                        let g = m5
-                            .model
-                            .verify_seq_tokens_greedy(seq_slot, &verify_tokens)?;
-                        (snap_pos, true, false, Vec::new(), g)
-                    } else if use_gpu_sampled {
-                        let g = m5.model.verify_seq_tokens_sampled(
-                            seq_slot,
-                            &verify_tokens,
-                            gpu_sampled_verify_spec.unwrap(),
-                        )?;
-                        (snap_pos, true, false, Vec::new(), g)
-                    } else if !tap.is_enabled() {
-                        m5.model.verify_seq_tokens_into(
-                            seq_slot,
-                            &verify_tokens,
-                            &mut verify_logits_buf,
-                            &mut verify_h_buf,
-                        )?;
-                        (snap_pos, false, true, Vec::new(), Vec::new())
-                    } else {
-                        let outputs =
-                            m5.model
-                                .verify_seq_tokens(seq_slot, &verify_tokens, &mut tap)?;
-                        (snap_pos, false, false, outputs, Vec::new())
-                    }
-                };
-                let verify_ns = t_ver.elapsed().as_nanos() as u64;
-                drop(_quantum_spec);
-
-                let mut accepted_drafts = 0usize;
-                let mut stopped = false;
-                let mut need_replay_logits = false;
-                let mut pending_rollback: Option<(usize, Vec<u32>)> = None;
-
-                let t_samp = Instant::now();
-                for (idx, &draft_tok) in drafts.iter().enumerate() {
-                    let (target, p_max) = if use_gpu_greedy_verify {
-                        let g_pair = greedy_outputs[idx];
-                        let mask_now = is_mask_active();
-                        if g_pair.0 != u32::MAX
-                            && !mask_now
-                            && active_sampling.banned_tokens.is_empty()
-                            && !persistent_banned_tokens.contains(&g_pair.0)
-                        {
-                            g_pair
-                        } else {
-                            let row_opt = {
-                                let _lease = self.gate.acquire(priority);
-                                let mut guard =
-                                    self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                                let inner = &mut *guard;
-                                inner.bind_ctx()?;
-                                let Some(LoadedModel::Mistral5(m5)) = inner.loaded_ref() else {
-                                    return Err(EngineError::Invalid(
-                                        "unexpected model variant".to_string(),
-                                    ));
-                                };
-                                m5.model.try_read_verify_logits_row(idx)?
-                            };
-                            let Some(mut row_logits) = row_opt else {
-                                need_replay_logits = true;
-                                break;
-                            };
-                            for &bt in persistent_banned_tokens {
-                                let bi = bt as usize;
-                                if bi < row_logits.len() {
-                                    row_logits[bi] = f32::NEG_INFINITY;
-                                }
-                            }
-                            if mask_now {
-                                mask_logits(&mut row_logits)?;
-                            }
-                            let pair = sample_logits_checked(
-                                &mut row_logits,
-                                &context_tokens,
-                                &active_sampling,
-                                generated.len() as u64,
-                            )?;
-                            active_sampling.banned_tokens.clear();
-                            pair
-                        }
-                    } else if use_pinned_bufs {
-                        let row = &mut verify_logits_buf[idx * vocab_size..(idx + 1) * vocab_size];
-                        for &bt in persistent_banned_tokens {
-                            let bi = bt as usize;
-                            if bi < row.len() {
-                                row[bi] = f32::NEG_INFINITY;
-                            }
-                        }
-                        if is_mask_active() {
-                            mask_logits(row)?;
-                        }
-                        let pair = sample_logits_checked(
-                            row,
-                            &context_tokens,
-                            &active_sampling,
-                            generated.len() as u64,
-                        )?;
-                        active_sampling.banned_tokens.clear();
-                        pair
-                    } else {
-                        let mut logits_i = full_outputs[idx].logits.clone();
-                        for &bt in persistent_banned_tokens {
-                            let bi = bt as usize;
-                            if bi < logits_i.len() {
-                                logits_i[bi] = f32::NEG_INFINITY;
-                            }
-                        }
-                        if is_mask_active() {
-                            mask_logits(&mut logits_i)?;
-                        }
-                        let pair = sample_logits_checked(
-                            &mut logits_i,
-                            &context_tokens,
-                            &active_sampling,
-                            generated.len() as u64,
-                        )?;
-                        active_sampling.banned_tokens.clear();
-                        pair
-                    };
-
-                    if target == draft_tok {
-                        accepted_drafts += 1;
-                        let la = {
-                            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                            observe_loop_breaker_step(
-                                &mut loop_breaker,
-                                draft_tok,
-                                p_max,
-                                &mut active_sampling,
-                                &mut inner.loop_breaker_events,
-                            )
-                        };
-                        generated.push(draft_tok);
-                        context_tokens.push(draft_tok);
-                        match on_token(StepTokenInfo {
-                            step: generated.len() - 1,
-                            token_id: draft_tok,
-                            p_max,
-                            loop_action: la,
-                        })? {
-                            TokenStepDecision::Stop => {
-                                stopped = true;
-                                break;
-                            }
-                            TokenStepDecision::RollbackAndInject {
-                                rollback_tokens,
-                                inject_tokens,
-                            } => {
-                                pending_rollback = Some((rollback_tokens, inject_tokens));
-                                break;
-                            }
-                            TokenStepDecision::Continue => {}
-                        }
-                        if la == LoopAction::Terminate {
-                            stopped = true;
-                            break;
-                        }
-                        if generated.len() >= max_new_tokens {
-                            hit_max_tokens = true;
-                            stopped = true;
-                            break;
-                        }
-                    } else {
-                        pre_sampled = Some((target, p_max));
-                        break;
-                    }
-                }
-                let sample_ns = t_samp.elapsed().as_nanos() as u64;
-
-                let mut replay_ns = 0u64;
-                {
-                    let _quantum_commit = self
-                        .daemon
-                        .gpu_scheduler
-                        .acquire_quantum(sched_cls.clone(), None)?;
-                    let _lease = self.gate.acquire(priority);
-                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    let inner = &mut *guard;
-                    inner.bind_ctx()?;
-                    let abl4_h = inner.abl4_hash;
-                    let adapter_h = inner.adapter_hash;
-                    let mut tap = inner.build_tap(false);
-                    let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut() else {
-                        return Err(EngineError::Invalid("unexpected model variant".to_string()));
-                    };
-                    let accepted_slice = &verify_tokens[..=accepted_drafts];
-                    let mut mtp_replayed = false;
-                    if accepted_drafts == drafts.len() {
-                        if use_gpu_greedy_verify {
-                            let g_last = greedy_outputs[accepted_drafts];
-                            if g_last.0 != u32::MAX
-                                && !is_mask_active()
-                                && active_sampling.banned_tokens.is_empty()
-                                && !persistent_banned_tokens.contains(&g_last.0)
-                            {
-                                pre_sampled = Some(g_last);
-                                last_logits.clear();
-                            } else if let Some(row) =
-                                m5.model.try_read_verify_logits_row(accepted_drafts)?
-                            {
-                                last_logits = row;
-                            } else {
-                                let backup = m5.model.verify_backup_ptr_for(seq_slot);
-                                m5.model.restore_seq_state(seq_slot, backup, snap_pos)?;
-                                let replay_out = if sync_mtp {
-                                    mtp_replayed = true;
-                                    m5.model.prefill_seq_with_mtp(
-                                        seq_slot,
-                                        accepted_slice,
-                                        &mut tap,
-                                    )?
-                                } else {
-                                    m5.model.prefill_seq(seq_slot, accepted_slice, &mut tap)?
-                                };
-                                last_logits = replay_out.logits;
-                            }
-                        } else if use_pinned_bufs {
-                            last_logits.clear();
-                            last_logits.extend_from_slice(
-                                &verify_logits_buf[accepted_drafts * vocab_size
-                                    ..(accepted_drafts + 1) * vocab_size],
-                            );
-                        } else {
-                            last_logits.clear();
-                            last_logits.extend_from_slice(&full_outputs[accepted_drafts].logits);
-                        }
-                    } else {
-                        let t_rep = Instant::now();
-                        let backup = m5.model.verify_backup_ptr_for(seq_slot);
-                        let fast_ok = if need_replay_logits {
-                            false
-                        } else {
-                            m5.model.replay_gdp_only(
-                                seq_slot,
-                                backup,
-                                snap_pos,
-                                accepted_slice.len(),
-                            )?
-                        };
-                        if fast_ok {
-                            last_logits.clear();
-                        } else {
-                            m5.model.restore_seq_state(seq_slot, backup, snap_pos)?;
-                            if use_gpu_greedy_verify && !need_replay_logits {
-                                if sync_mtp {
-                                    mtp_replayed = true;
-                                    let _ = m5
-                                        .model
-                                        .prefill_seq_greedy_with_mtp(seq_slot, accepted_slice)?;
-                                } else {
-                                    let _ =
-                                        m5.model.prefill_seq_greedy(seq_slot, accepted_slice)?;
-                                }
-                                last_logits.clear();
-                            } else {
-                                let replay_out = if sync_mtp {
-                                    mtp_replayed = true;
-                                    m5.model.prefill_seq_with_mtp(
-                                        seq_slot,
-                                        accepted_slice,
-                                        &mut tap,
-                                    )?
-                                } else {
-                                    m5.model.prefill_seq(seq_slot, accepted_slice, &mut tap)?
-                                };
-                                last_logits = replay_out.logits;
-                            }
-                        }
-                        replay_ns = t_rep.elapsed().as_nanos() as u64;
-                    }
-                    m5.slots.seq_trackers[seq_slot]
-                        .tokens
-                        .extend_from_slice(accepted_slice);
-                    m5.slots.seq_trackers[seq_slot].abl4_hash = abl4_h;
-                    m5.slots.seq_trackers[seq_slot].adapter_hash = adapter_h;
-
-                    let t_cm = Instant::now();
-                    if sync_mtp && !mtp_replayed {
-                        let target_mtp_len = mtp_pos_before + 1 + accepted_drafts;
-                        let gpu_committed = m5.model.commit_mtp_from_verify_gpu(
-                            seq_slot,
-                            target_mtp_len,
-                            mtp_pos_before,
-                            &verify_tokens,
-                        )?;
-                        if !gpu_committed {
-                            let cur_mtp_pos = m5.model.mtp_pos(seq_slot);
-                            let have_h = (use_pinned_bufs && !verify_h_buf.is_empty())
-                                || !full_outputs.is_empty();
-                            if target_mtp_len > cur_mtp_pos && have_h {
-                                let mut tail_pairs: Vec<(u32, &[f32])> =
-                                    Vec::with_capacity(target_mtp_len - cur_mtp_pos);
-                                for p in cur_mtp_pos..target_mtp_len {
-                                    let rel = p.saturating_sub(mtp_pos_before);
-                                    if rel > 0 && rel < verify_tokens.len() {
-                                        let h_slice = if use_pinned_bufs {
-                                            &verify_h_buf
-                                                [(rel - 1) * hidden_size..rel * hidden_size]
-                                        } else {
-                                            full_outputs[rel - 1].h_final.as_slice()
-                                        };
-                                        tail_pairs.push((verify_tokens[rel], h_slice));
-                                    }
-                                }
-                                if tail_pairs.len() == target_mtp_len - cur_mtp_pos {
-                                    m5.model.commit_mtp_synced(
-                                        seq_slot,
-                                        target_mtp_len,
-                                        &tail_pairs,
-                                    )?;
-                                } else {
-                                    m5.model.commit_mtp(seq_slot, cur_mtp_pos);
-                                }
-                            } else {
-                                m5.model
-                                    .commit_mtp(seq_slot, cur_mtp_pos.min(target_mtp_len));
-                            }
-                        }
-                    }
-                    let commit_ns = t_cm.elapsed().as_nanos() as u64;
-
-                    m5.slots.mtp_stats.spec_steps += 1;
-                    m5.slots.mtp_stats.total_drafts += drafts.len() as u64;
-                    m5.slots.mtp_stats.total_accepted += accepted_drafts as u64;
-                    if accepted_drafts == drafts.len() {
-                        m5.slots.mtp_stats.full_accepts += 1;
-                    } else {
-                        m5.slots.mtp_stats.partial_replays += 1;
-                    }
-                    m5.slots.mtp_stats.draft_ns += draft_ns;
-                    m5.slots.mtp_stats.verify_ns += verify_ns;
-                    m5.slots.mtp_stats.replay_ns += replay_ns;
-                    m5.slots.mtp_stats.commit_ns += commit_ns;
-                    m5.slots.mtp_stats.sample_ns += sample_ns;
-
-                    for &tok in accepted_slice {
-                        inner.ngram_index.push(tok);
-                    }
-                    inner.update_vram_peak();
-                }
-
-                drop(_verify_guard);
-                let total_step_ms = spec_t0.elapsed().as_secs_f64() * 1000.0;
-                {
-                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    let did_capture = if let Some(LoadedModel::Mistral5(m5)) = guard.loaded_ref() {
-                        m5.model.graph_capture_count() != caps_before
-                    } else {
-                        false
-                    };
-                    if !did_capture {
-                        let t_used = (1 + drafts.len()).min(8);
-                        if used_mtp && neural_draft_count > 0 {
-                            let n_cal = neural_draft_count.min(draft_confs.len());
-                            chance_calib.observe(
-                                &draft_confs[..n_cal],
-                                (1 + n_cal).min(t_used),
-                                accepted_drafts.min(n_cal),
-                            );
-                        }
-                        let async_tail_ms = if accepted_drafts < drafts.len() {
-                            0.22
-                        } else if accepted_drafts > 0 {
-                            0.14
-                        } else {
-                            0.0
-                        };
-                        let ver_obs_ms = ((verify_ns + replay_ns) as f64) * 1e-6 + async_tail_ms;
-                        let is_spike = ver_obs_ms > ver_ms_est[t_used] * 1.45;
-                        let accept_ms = if is_spike {
-                            ver_hi_streak[t_used] = ver_hi_streak[t_used].saturating_add(1);
-                            ver_hi_streak[t_used] >= 2
-                        } else {
-                            ver_hi_streak[t_used] = 0;
-                            true
-                        };
-                        if accept_ms {
-                            if !ver_seen[t_used] {
-                                ver_ms_est[t_used] = ver_obs_ms;
-                                ver_seen[t_used] = true;
-                            } else {
-                                ver_ms_est[t_used] = 0.75 * ver_ms_est[t_used] + 0.25 * ver_obs_ms;
-                            }
-                            for j in 1..=8 {
-                                if j != t_used {
-                                    let implied = (ver_ms_est[t_used]
-                                        + (BASE_VER_MS[j] - BASE_VER_MS[t_used]))
-                                        .max(1.0);
-                                    if !ver_seen[j] {
-                                        ver_ms_est[j] = implied;
-                                    } else {
-                                        ver_ms_est[j] = 0.90 * ver_ms_est[j] + 0.10 * implied;
-                                    }
-                                }
-                            }
-                        }
-                        r_ema_tok = 0.90 * r_ema_tok + 0.10 * ((1 + accepted_drafts) as f64);
-                        r_ema_ms = 0.90 * r_ema_ms + 0.10 * total_step_ms;
-                        if !used_mtp && !used_lookup {
-                            req_utility_gate.record(
-                                (1 + accepted_drafts) as f64,
-                                total_step_ms,
-                                req_ema_d1,
-                            );
-                        }
-                        guard.utility_gate = req_utility_gate;
-                        if let Some(LoadedModel::Mistral5(m5)) = guard.loaded_mut() {
-                            m5.chance_calib = chance_calib.clone();
-                        }
-                    }
-                }
-
-                if let Some((rollback_tokens, inject_tokens)) = pending_rollback {
-                    let rb = rollback_tokens.min(generated.len());
-                    generated.truncate(generated.len() - rb);
-                    context_tokens.truncate(context_tokens.len() - rb);
-                    let keep_target = context_tokens.len();
-                    context_tokens.extend_from_slice(&inject_tokens);
-                    generated.extend_from_slice(&inject_tokens);
-                    pre_sampled = None;
-                    last_logits = match self.resync_mistral5_rollback(
-                        seq_slot,
-                        priority,
-                        &sched_cls,
-                        keep_target,
-                        &context_tokens,
-                        &image_slices,
-                        &req_image_hashes,
-                        cancel,
-                    ) {
-                        Ok(l) => l,
-                        Err(_) if is_cancelled(cancel) => break,
-                        Err(e) => return Err(e),
-                    };
-                    loop_breaker.reset();
-                    continue;
-                }
-
-                if stopped {
-                    break;
-                }
-            }
-            Ok(())
+                DecodeStepOut::GreedyBurst {
+                    extra_tokens: extra_b,
+                    next: Box::new(next_b),
+                },
+            ))
         })();
+        Some(run)
+    }
+}
 
-        let decode_ns = t_decode_start.elapsed().as_nanos() as u64;
-        let owned_slot = slot_lease.as_ref().map(|l| l.slot);
+#[cfg(test)]
+mod driver_unit_tests {
+    use super::*;
 
-        if decode_res.is_ok()
-            && let Some(s) = owned_slot
-            && !capture_trace
-            && !self.batch_coord.other_slot_busy(s)
-        {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let inner = &mut *guard;
-            if !inner.debug_taps.enabled
-                && let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut()
-            {
-                let tracker_len = m5.slots.seq_trackers[s].tokens.len();
-                if tracker_len >= MISTRAL5_SDSA_TOKENS_PER_PAGE
-                    && let Some(park_pos) = m5
-                        .model
-                        .ckpt_positions_le(s, tracker_len)
-                        .into_iter()
-                        .find(|&p| {
-                            !m5.slots.seq_trackers[s]
-                                .image_hashes
-                                .iter()
-                                .any(|&(st, en, _)| st < p && en > p)
-                        })
-                    && park_pos >= V3_DISK_CKPT_GAP_TOKENS
-                    && let Err(e) = park_mistral5_slot_v3(m5, s, false)
-                {
-                    log_warn("park", &format!("post-decode slot={s} park failed: {e}"));
-                }
+    #[test]
+    fn slice_media_for_chunk_partial_overlap_with_delimiters() {
+        let pid = 10u32;
+        let brk = 12u32;
+        let end = 13u32;
+        let mut full_tokens = vec![1u32, 2, 3];
+        let span_start = full_tokens.len();
+        full_tokens.extend_from_slice(&[pid, pid, brk, pid, pid, end]);
+        let span_end = full_tokens.len();
+        full_tokens.extend_from_slice(&[4, 5]);
+
+        let hidden = 4usize;
+        let mut emb = Vec::with_capacity(4 * hidden);
+        for r in 0..4 {
+            for c in 0..hidden {
+                emb.push((r * 10 + c) as f32);
             }
         }
-
-        let (expert_hit_pct, mtp_accepted, mtp_drafts, batch_size) = {
-            let _quantum = self.daemon.gpu_scheduler.acquire_quantum(
-                SchedulerClass::Interactive {
-                    model_id: self.model_config.model_id.clone(),
-                },
-                None,
-            )?;
-            let _lease = self.gate.acquire(RequestPriority::Interactive);
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let inner = &mut *guard;
-            if decode_res.is_err()
-                && let Some(s) = owned_slot
-                && let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut()
-            {
-                let _ = m5.model.reset_seq(s);
-                m5.slots.seq_trackers[s] = SeqSlotTracker::default();
-            }
-            let metrics = if let Some(LoadedModel::Mistral5(m5)) = inner.loaded_ref() {
-                let end_exp = m5.model.expert_cache_telemetry();
-                let dl = end_exp
-                    .total_lookups
-                    .saturating_sub(start_expert_stats.total_lookups);
-                let dh = end_exp
-                    .total_vram_hits
-                    .saturating_sub(start_expert_stats.total_vram_hits);
-                let hit_pct = if dl > 0 {
-                    (dh as f64 / dl as f64 * 100.0) as f32
-                } else if end_exp.total_lookups > 0 {
-                    end_exp.hit_rate_pct as f32
-                } else {
-                    100.0
-                };
-                let ma = m5
-                    .slots
-                    .mtp_stats
-                    .total_accepted
-                    .saturating_sub(start_mtp_acc);
-                let md = m5
-                    .slots
-                    .mtp_stats
-                    .total_drafts
-                    .saturating_sub(start_mtp_drafts);
-                let bs = if m5.slots.b2_batches_executed > start_b2 {
-                    2
-                } else {
-                    1
-                };
-                (hit_pct, ma, md, bs)
-            } else {
-                (100.0, 0, 0, 1)
-            };
-            let mut protected = self.batch_coord.slot_busy_flags();
-            if let Some(s) = owned_slot
-                && s < protected.len()
-            {
-                protected[s] = true;
-            }
-            inner.update_vram_peak();
-            inner.apply_pending_vram_pressure(&protected, &self.pending_vram, &self.daemon);
-            let _ = inner.enforce_vram_quota(&protected);
-            metrics
+        let span = EncodedMediaSpan {
+            token_start: span_start,
+            token_end: span_end,
+            media: Arc::new(EncodedMedia {
+                embeddings_f32: emb,
+                token_count: 4,
+                hidden_size: hidden,
+                mrope_positions: None,
+                content_hash: [0xAB; 32],
+            }),
         };
 
-        decode_res?;
-        Ok(RunResult {
-            prompt_tokens: prompt_tokens.len(),
-            cached_tokens: matched_len,
-            generated_tokens: generated,
-            trace: captured_trace,
-            ttft_ns,
-            decode_ns,
-            hit_max_tokens,
-            expert_hit_pct,
-            mtp_accepted,
-            mtp_drafts,
-            batch_size,
-        })
+        let sliced =
+            slice_media_for_chunk(std::slice::from_ref(&span), &full_tokens, Some(pid), 5, 11);
+        assert_eq!(sliced.len(), 1);
+        assert_eq!(sliced[0].token_start, 0);
+        assert_eq!(sliced[0].token_end, 4);
+        assert_eq!(sliced[0].media.token_count, 2);
+        assert_eq!(
+            sliced[0].media.embeddings_f32,
+            vec![20.0, 21.0, 22.0, 23.0, 30.0, 31.0, 32.0, 33.0]
+        );
+
+        let only_end =
+            slice_media_for_chunk(std::slice::from_ref(&span), &full_tokens, Some(pid), 8, 11);
+        assert!(only_end.is_empty());
     }
 }

@@ -24,7 +24,7 @@ use crate::engine::vram_pressure::{VramPressureTarget, poll_vram_pressure_target
 
 use crate::daemon::{DaemonEngineHook, DaemonRuntime, SchedulerClass};
 use crate::engine::driver::{
-    CpuDenseGqaHost, DenseGqaHost, HybridMoeHost, MuseGlimmerHost, Qwen4Host, park_mistral5_slot_v3,
+    CpuDenseGqaHost, DenseGqaHost, HybridMoeHost, Mistral5Host, MuseGlimmerHost, Qwen4Host,
 };
 use crate::engine::prefix_store::scan_park_dir;
 use crate::engine::slots::{ActiveRequestGuard, is_cancelled};
@@ -34,8 +34,8 @@ use crate::{
 };
 use caldera_codec::{ImageAttachment, LoopAction, Ngram4Index};
 use caldera_cuda::{
-    CudaRuntime, DeviceRuntimeLease, EagerDebugTap, KernelLibrary, NvrtcGemmBackend, Sm89Kernels,
-    Sm89MoeKernels, TwoSidedSuperblockArena, VramBroker,
+    CudaRuntime, DeviceRuntimeLease, KernelLibrary, NvrtcGemmBackend, Sm89Kernels, Sm89MoeKernels,
+    TwoSidedSuperblockArena, VramBroker,
 };
 use caldera_formats::{Abl4File, BasaltFile, DenseLoraFile, GgufFile, SafetensorsModel};
 use caldera_hal::{
@@ -234,6 +234,8 @@ pub(crate) struct SlotRuntimeState {
     pub(crate) ema_decode1_ms: f64,
     pub(crate) b2_batches_executed: u64,
     pub(crate) mtp_stats: MtpBenchStats,
+    pub(crate) paired_ema_p: f64,
+    pub(crate) chance_calib: DraftChanceCalib,
 }
 
 impl SlotRuntimeState {
@@ -244,6 +246,8 @@ impl SlotRuntimeState {
             ema_decode1_ms: 0.0,
             b2_batches_executed: 0,
             mtp_stats: MtpBenchStats::default(),
+            paired_ema_p: 0.60,
+            chance_calib: DraftChanceCalib::default(),
         }
     }
 }
@@ -262,8 +266,6 @@ pub(crate) struct Mistral5Runtime {
     pub(crate) model: Mistral5Model,
     pub(crate) desired_host_bytes: u64,
     pub(crate) legacy_fc_states: HashMap<BlockHash, ParkedLegacyEntry>,
-    pub(crate) paired_ema_p: f64,
-    pub(crate) chance_calib: DraftChanceCalib,
     pub(crate) slots: SlotRuntimeState,
 }
 
@@ -304,12 +306,18 @@ pub(crate) fn park_backend_slot_v3(
     v3_store: &V3PagedPrefixStore,
     seq_slot: usize,
     force_disk: bool,
-    align_rewind: bool,
 ) -> Result<Option<(BlockHash, usize)>, EngineError> {
     let cur = backend.seq_len(seq_slot);
     if cur == 0 {
         return Ok(None);
     }
+    let (align_rewind, pinned_pre) = match backend.as_prefix_parkable() {
+        Some(p) => (
+            p.align_rewind_on_park(),
+            p.pinned_extra_checkpoint(seq_slot),
+        ),
+        None => return Ok(None),
+    };
     if align_rewind {
         let pt = v3_store.page_tokens();
         if cur >= pt && !cur.is_multiple_of(pt) {
@@ -322,7 +330,13 @@ pub(crate) fn park_backend_slot_v3(
     let Some(parkable) = backend.as_prefix_parkable() else {
         return Ok(None);
     };
-    park_prefix_v3(parkable, v3_store, seq_slot, tracker, force_disk)
+    let res = park_prefix_v3(parkable, v3_store, seq_slot, tracker, force_disk)?;
+    if let (Some((_, tip_len)), Some((ckpt_pos, ckpt_buf))) = (res, pinned_pre)
+        && ckpt_pos < tip_len
+    {
+        let _ = park_extra_ckpt_v3(v3_store, tracker, ckpt_pos, ckpt_buf, force_disk);
+    }
+    Ok(res)
 }
 
 pub(crate) enum LoadedModel {
@@ -381,20 +395,12 @@ impl LoadedModel {
     }
 
     fn park_slot_to_v3(&mut self, slot: usize, force_disk: bool) {
-        let align_rewind = !matches!(self, Self::Mistral5(_));
-        let pinned_pre = match self {
-            Self::Mistral5(m5) => m5.model.pinned_prefill_ckpt(slot),
-            _ => None,
-        };
         let (backend, slots) = self.backend_and_slots_mut();
         if let (Some(store), Some(tracker)) =
             (slots.v3_store.as_ref(), slots.seq_trackers.get_mut(slot))
-            && let Ok(Some((_, tip_len))) =
-                park_backend_slot_v3(backend, tracker, store, slot, force_disk, align_rewind)
-            && let Some((ckpt_pos, ckpt_buf)) = pinned_pre
-            && ckpt_pos < tip_len
+            && let Err(e) = park_backend_slot_v3(backend, tracker, store, slot, force_disk)
         {
-            let _ = park_extra_ckpt_v3(store, tracker, ckpt_pos, ckpt_buf, force_disk);
+            log_warn("park", &format!("slot={slot} park failed: {e}"));
         }
     }
 
@@ -405,20 +411,11 @@ impl LoadedModel {
                 continue;
             }
             self.park_slot_to_v3(slot, true);
-            if let Self::Mistral5(m5) = self {
-                if m5.model.seq_len(slot) > 0 {
-                    m5.model.reset_seq(slot)?;
-                    m5.slots.seq_trackers[slot] = SeqSlotTracker::default();
-                } else if m5.model.mtp_pos(slot) > 0 {
-                    m5.model.commit_mtp(slot, 0);
-                }
-            } else {
-                let (backend, slots) = self.backend_and_slots_mut();
-                if backend.seq_len(slot) > 0 {
-                    backend.reset_seq(slot)?;
-                }
-                slots.seq_trackers[slot] = SeqSlotTracker::default();
+            let (backend, slots) = self.backend_and_slots_mut();
+            if backend.slot_has_state(slot) {
+                backend.reset_seq(slot)?;
             }
+            slots.seq_trackers[slot] = SeqSlotTracker::default();
         }
         Ok(())
     }
@@ -628,21 +625,6 @@ impl EngineInner {
     pub(crate) fn update_vram_peak(&mut self) {
         if let Some(ActiveModelContext::Gpu(ref gpu)) = self.active {
             self.vram_pressure.update_peak(gpu.rt());
-        }
-    }
-
-    pub(crate) fn build_tap(&self, force_all_layers: bool) -> EagerDebugTap {
-        if force_all_layers {
-            EagerDebugTap::enabled(None)
-        } else if self.debug_taps.enabled {
-            let filter = if self.debug_taps.layers.is_empty() {
-                None
-            } else {
-                Some(self.debug_taps.layers.clone())
-            };
-            EagerDebugTap::enabled(filter)
-        } else {
-            EagerDebugTap::disabled()
         }
     }
 
@@ -1398,8 +1380,6 @@ fn load_gpu_context(
                 model,
                 desired_host_bytes,
                 legacy_fc_states,
-                paired_ema_p: 0.60,
-                chance_calib: DraftChanceCalib::default(),
                 slots: SlotRuntimeState::new(topology.max_batch_slots, v3_store),
             };
             (
@@ -2517,17 +2497,9 @@ impl CalderaEngine {
             LoadedModel::Mistral5(ref m5) => m5.legacy_fc_states.len(),
             _ => 0,
         };
-        if let LoadedModel::Mistral5(ref mut m5) = gpu.loaded {
-            park_mistral5_slot_v3(m5, seq_slot, true)?;
-            if let Some(store) = m5.slots.v3_store.as_ref() {
-                store.flush();
-                return Ok(store.disk_ckpt_count() + extra_legacy);
-            }
-            return Ok(extra_legacy);
-        }
         let (backend, slots) = gpu.loaded.backend_and_slots_mut();
         let Some(store) = slots.v3_store.as_ref() else {
-            return Ok(0);
+            return Ok(extra_legacy);
         };
         let Some(tracker) = slots.seq_trackers.get_mut(seq_slot) else {
             return Err(EngineError::Invalid(format!(
@@ -2535,9 +2507,9 @@ impl CalderaEngine {
                 slots.seq_trackers.len()
             )));
         };
-        let _ = park_backend_slot_v3(backend, tracker, store, seq_slot, true, true)?;
+        let _ = park_backend_slot_v3(backend, tracker, store, seq_slot, true)?;
         store.flush();
-        Ok(store.disk_ckpt_count())
+        Ok(store.disk_ckpt_count() + extra_legacy)
     }
 
     pub fn restore_parked_prefix_bundle(
@@ -3451,21 +3423,7 @@ impl CalderaEngine {
         } else if self.is_muse_glimmer {
             run_with_host!(MuseGlimmerHost(self))
         } else if self.is_mistral5 {
-            self.run_generation_mistral5(
-                prompt_tokens,
-                images,
-                max_new_tokens,
-                sampling,
-                priority,
-                capture_trace,
-                persistent_banned_tokens,
-                allow_paired_spec,
-                cancel.as_ref(),
-                on_prefill_progress,
-                is_mask_active,
-                mask_logits,
-                on_token,
-            )
+            run_with_host!(Mistral5Host(self))
         } else {
             run_with_host!(DenseGqaHost(self))
         };
@@ -4838,6 +4796,395 @@ mod tests {
         }
 
         let _ = daemon.release_device_if_idle();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mistral5_unified_generic_driver_spec_park_clone_b2_and_rollback() {
+        use caldera_models::write_synthetic_mistral5_basalt;
+        use std::sync::Barrier;
+
+        let Ok(probe_rt) = CudaRuntime::new(0) else {
+            return;
+        };
+        if !probe_rt.info.is_sm120() {
+            return;
+        }
+        drop(probe_rt);
+
+        let dir = std::env::temp_dir().join(format!(
+            "caldera-m5-generic-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let park_dir = dir.join("park");
+        std::fs::create_dir_all(&park_dir).unwrap();
+        let basalt_path = dir.join("synth_m5_generic.basalt");
+        write_synthetic_mistral5_basalt(&basalt_path, 2048).unwrap();
+
+        let daemon_cfg = DaemonRuntimeConfig {
+            vram_broker: VramBrokerConfig {
+                budget_bytes: Some(3 * VRAM_BROKER_SLAB_BYTES),
+                headroom_bytes: 0,
+                slab_bytes: VRAM_BROKER_SLAB_BYTES,
+                enforce_live_headroom: false,
+            },
+            host_memory_broker: HostMemoryBrokerConfig::manual(),
+            spawn_nvml_watcher: false,
+            spawn_sleep_monitor: false,
+            ..DaemonRuntimeConfig::default()
+        };
+        let daemon = DaemonRuntime::new(daemon_cfg).unwrap();
+
+        let prompt_short: Vec<u32> = (0..48u32).map(|i| ((i % 12) * 5 + 3) % 120 + 1).collect();
+
+        {
+            let mut pol_k0 = PolicyConfig::default_for(basalt_path.clone());
+            pol_k0.ctx_size = 2048;
+            pol_k0.use_mtp = false;
+            pol_k0.spec_depth = 0;
+            let eng_k0 = CalderaEngine::load_with_daemon(pol_k0, Arc::clone(&daemon)).unwrap();
+            let res_k0 = eng_k0
+                .run_generation_unmasked(
+                    &prompt_short,
+                    12,
+                    SamplingParams::greedy(),
+                    RequestPriority::Interactive,
+                    false,
+                    |_| Ok(true),
+                )
+                .unwrap();
+            assert_eq!(res_k0.generated_tokens.len(), 12);
+
+            let banned_list = [res_k0.generated_tokens[0], res_k0.generated_tokens[2]];
+            let res_k0_banned = eng_k0
+                .run_generation_controlled(
+                    &prompt_short,
+                    &[],
+                    10,
+                    SamplingParams::greedy(),
+                    RequestPriority::Interactive,
+                    false,
+                    &banned_list,
+                    false,
+                    None,
+                    None,
+                    || false,
+                    |_| Ok(()),
+                    |_| Ok(TokenStepDecision::Continue),
+                )
+                .unwrap();
+            assert_eq!(res_k0_banned.generated_tokens.len(), 10);
+            for b in banned_list {
+                assert!(!res_k0_banned.generated_tokens.contains(&b));
+            }
+            drop(eng_k0);
+
+            let mut pol_lookup = PolicyConfig::default_for(basalt_path.clone());
+            pol_lookup.ctx_size = 2048;
+            pol_lookup.use_mtp = false;
+            pol_lookup.spec_depth = 3;
+            let eng_lookup =
+                CalderaEngine::load_with_daemon(pol_lookup, Arc::clone(&daemon)).unwrap();
+            let res_lookup = eng_lookup
+                .run_generation_unmasked(
+                    &prompt_short,
+                    12,
+                    SamplingParams::greedy(),
+                    RequestPriority::Interactive,
+                    false,
+                    |_| Ok(true),
+                )
+                .unwrap();
+            assert_eq!(res_lookup.generated_tokens, res_k0.generated_tokens);
+            drop(eng_lookup);
+
+            let mut pol_mtp = PolicyConfig::default_for(basalt_path.clone());
+            pol_mtp.ctx_size = 2048;
+            pol_mtp.use_mtp = true;
+            pol_mtp.spec_depth = 3;
+            pol_mtp.allow_bg_batch_2 = true;
+            pol_mtp.park_dir = Some(park_dir.clone());
+            let eng =
+                Arc::new(CalderaEngine::load_with_daemon(pol_mtp, Arc::clone(&daemon)).unwrap());
+
+            let res_mtp = eng
+                .run_generation_unmasked(
+                    &prompt_short,
+                    12,
+                    SamplingParams::greedy(),
+                    RequestPriority::Interactive,
+                    false,
+                    |_| Ok(true),
+                )
+                .unwrap();
+            assert_eq!(res_mtp.generated_tokens, res_k0.generated_tokens);
+            assert!(res_mtp.mtp_drafts > 0);
+            assert!((0.0..=100.0).contains(&res_mtp.expert_hit_pct));
+
+            let res_mtp_banned = eng
+                .run_generation_controlled(
+                    &prompt_short,
+                    &[],
+                    10,
+                    SamplingParams::greedy(),
+                    RequestPriority::Interactive,
+                    false,
+                    &banned_list,
+                    false,
+                    None,
+                    None,
+                    || false,
+                    |_| Ok(()),
+                    |_| Ok(TokenStepDecision::Continue),
+                )
+                .unwrap();
+            assert_eq!(
+                res_mtp_banned.generated_tokens,
+                res_k0_banned.generated_tokens
+            );
+
+            let stoch_params = SamplingParams {
+                temperature: 0.7,
+                top_p: 0.9,
+                top_k: 32,
+                min_p: 0.05,
+                seed: 0x5150_4c54,
+                ..SamplingParams::greedy()
+            };
+            let res_stoch = eng
+                .run_generation_controlled(
+                    &prompt_short,
+                    &[],
+                    10,
+                    stoch_params.clone(),
+                    RequestPriority::Interactive,
+                    false,
+                    &[banned_list[0]],
+                    false,
+                    None,
+                    None,
+                    || false,
+                    |_| Ok(()),
+                    |_| Ok(TokenStepDecision::Continue),
+                )
+                .unwrap();
+            assert_eq!(res_stoch.generated_tokens.len(), 10);
+            assert!(!res_stoch.generated_tokens.contains(&banned_list[0]));
+            assert!(res_stoch.generated_tokens.iter().all(|&t| t < 128));
+
+            let mut injected_once = false;
+            let res_rb = eng
+                .run_generation_controlled(
+                    &prompt_short,
+                    &[],
+                    10,
+                    SamplingParams::greedy(),
+                    RequestPriority::Interactive,
+                    false,
+                    &[],
+                    false,
+                    None,
+                    None,
+                    || false,
+                    |_| Ok(()),
+                    |info| {
+                        if !injected_once && info.step >= 3 {
+                            injected_once = true;
+                            return Ok(TokenStepDecision::RollbackAndInject {
+                                rollback_tokens: 2,
+                                inject_tokens: vec![7, 11, 13],
+                            });
+                        }
+                        Ok(TokenStepDecision::Continue)
+                    },
+                )
+                .unwrap();
+            assert!(injected_once);
+            assert_eq!(res_rb.generated_tokens.len(), 10);
+            assert!(res_rb.generated_tokens.windows(3).any(|w| w == [7, 11, 13]));
+
+            let res_trace = eng
+                .run_generation_unmasked(
+                    &prompt_short[..8],
+                    1,
+                    SamplingParams::greedy(),
+                    RequestPriority::Interactive,
+                    true,
+                    |_| Ok(true),
+                )
+                .unwrap();
+            let tr = res_trace.trace.expect("expected captured trace");
+            assert_eq!(tr.layers.len(), 3);
+            assert_eq!(tr.hidden_size, 384);
+
+            let long_prompt: Vec<u32> = (0..400u32).map(|i| ((i * 7 + 5) % 120) + 1).collect();
+            let r_long = eng
+                .run_generation_unmasked(
+                    &long_prompt,
+                    6,
+                    SamplingParams::greedy(),
+                    RequestPriority::Interactive,
+                    false,
+                    |_| Ok(true),
+                )
+                .unwrap();
+            assert_eq!(r_long.generated_tokens.len(), 6);
+
+            let mut branch_prompt = long_prompt.clone();
+            branch_prompt.extend_from_slice(&[91, 92, 93, 94]);
+            let r_branch = eng
+                .run_generation_unmasked(
+                    &branch_prompt,
+                    4,
+                    SamplingParams::greedy(),
+                    RequestPriority::Interactive,
+                    false,
+                    |_| Ok(true),
+                )
+                .unwrap();
+            assert_eq!(r_branch.cached_tokens, 384);
+
+            let mut exact_cont = branch_prompt.clone();
+            exact_cont.extend_from_slice(&r_branch.generated_tokens);
+            let expected_exact_cached = exact_cont.len() - 1;
+            exact_cont.extend_from_slice(&[51, 52, 53]);
+            let r_exact = eng
+                .run_generation_unmasked(
+                    &exact_cont,
+                    4,
+                    SamplingParams::greedy(),
+                    RequestPriority::Interactive,
+                    false,
+                    |_| Ok(true),
+                )
+                .unwrap();
+            assert_eq!(r_exact.cached_tokens, expected_exact_cached);
+
+            let parked_ckpts = eng.park_s_state_now(0).unwrap();
+            assert!(parked_ckpts >= 1);
+            let freed = eng.demote_to_warm_ram().unwrap();
+            assert!(freed > 0);
+            assert_eq!(eng.vram_used_bytes(), 0);
+            let restored = eng.promote_from_warm_ram().unwrap();
+            assert!(restored > 0);
+
+            let r_after_warm = eng
+                .run_generation_unmasked(
+                    &long_prompt,
+                    6,
+                    SamplingParams::greedy(),
+                    RequestPriority::Interactive,
+                    false,
+                    |_| Ok(true),
+                )
+                .unwrap();
+            assert_eq!(r_after_warm.cached_tokens, 384);
+            assert_eq!(r_after_warm.generated_tokens, r_long.generated_tokens);
+
+            let p_a: Vec<u32> = (0..24u32).map(|i| ((i * 3 + 7) % 120) + 1).collect();
+            let p_b: Vec<u32> = (0..24u32).map(|i| ((i * 5 + 11) % 120) + 1).collect();
+            let ref_a = eng
+                .run_generation_unmasked(
+                    &p_a,
+                    10,
+                    SamplingParams::greedy(),
+                    RequestPriority::Interactive,
+                    false,
+                    |_| Ok(true),
+                )
+                .unwrap()
+                .generated_tokens;
+            let ref_b = eng
+                .run_generation_unmasked(
+                    &p_b,
+                    10,
+                    SamplingParams::greedy(),
+                    RequestPriority::Interactive,
+                    false,
+                    |_| Ok(true),
+                )
+                .unwrap()
+                .generated_tokens;
+
+            let barrier = Arc::new(Barrier::new(2));
+            let decode_barrier = Arc::new(Barrier::new(2));
+            let e_a = Arc::clone(&eng);
+            let b_a = Arc::clone(&barrier);
+            let db_a = Arc::clone(&decode_barrier);
+            let pa_c = p_a.clone();
+            let t_a = thread::spawn(move || {
+                b_a.wait();
+                e_a.run_generation_controlled(
+                    &pa_c,
+                    &[],
+                    10,
+                    SamplingParams::greedy(),
+                    RequestPriority::Background,
+                    false,
+                    &[],
+                    true,
+                    None,
+                    None,
+                    || false,
+                    |_| Ok(()),
+                    |info| {
+                        if info.step == 0 {
+                            db_a.wait();
+                        }
+                        Ok(TokenStepDecision::Continue)
+                    },
+                )
+                .unwrap()
+            });
+            let e_b = Arc::clone(&eng);
+            let b_b = Arc::clone(&barrier);
+            let db_b = Arc::clone(&decode_barrier);
+            let pb_c = p_b.clone();
+            let t_b = thread::spawn(move || {
+                b_b.wait();
+                e_b.run_generation_controlled(
+                    &pb_c,
+                    &[],
+                    10,
+                    SamplingParams::greedy(),
+                    RequestPriority::Background,
+                    false,
+                    &[],
+                    true,
+                    None,
+                    None,
+                    || false,
+                    |_| Ok(()),
+                    |info| {
+                        if info.step == 0 {
+                            db_b.wait();
+                        }
+                        Ok(TokenStepDecision::Continue)
+                    },
+                )
+                .unwrap()
+            });
+            let out_a = t_a.join().unwrap();
+            let out_b = t_b.join().unwrap();
+            assert_eq!(out_a.generated_tokens, ref_a);
+            assert_eq!(out_b.generated_tokens, ref_b);
+            assert!(out_a.batch_size >= 2 && out_b.batch_size >= 2);
+            assert!(eng.b2_batch_count() > 0);
+        }
+
+        assert_eq!(daemon.active_engine_count(), 0);
+        {
+            let broker = daemon.vram_broker().unwrap();
+            assert_eq!(broker.snapshot().total_leased_slabs(), 0);
+            broker.release_all_free_slabs().unwrap();
+        }
+        assert!(daemon.release_device_if_idle().unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

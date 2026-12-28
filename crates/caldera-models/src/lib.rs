@@ -24,9 +24,10 @@ use std::path::Path;
 use thiserror::Error;
 
 pub use backend::{
-    DraftProposal, EncodedMedia, EncodedMediaSpan, ForwardStepOutput, MediaInput, ModelBackend,
-    ModelTopology, ParkedPageBlob, ParkedRunningStateBlob, PlannedMedia, PosEncodingKind,
-    PrefixParkable, SideTableSchema, SpeculativeBackend, StepBatchItem, VerifyOutcome,
+    DraftProposal, EncodedMedia, EncodedMediaSpan, ForwardStepOutput, GpuSampleSpec, MediaInput,
+    ModelBackend, ModelTopology, ParkedPageBlob, ParkedRunningStateBlob, PlannedMedia,
+    PosEncodingKind, PrefillChunkOptions, PrefixParkable, SideTableSchema, SpeculativeBackend,
+    SplitVerifyCommit, SplitVerifyEval, SplitVerifyMode, StepBatchItem, VerifyOutcome,
     VisionBackend, VramShrinkable, WarmRamStandby, compute_argmax_and_pmax,
     find_delimited_media_spans, find_media_spans,
 };
@@ -42,12 +43,11 @@ pub use hybrid_moe::{
     write_synthetic_qwen4exp_sharded_gguf,
 };
 pub use mistral5::{
-    GpuSampleSpec, MemAuditSnapshot, Mistral5LoadOptions, Mistral5Model, Mistral5PhaseProfile,
-    capture_mem_audit,
+    MemAuditSnapshot, Mistral5LoadOptions, Mistral5Model, Mistral5PhaseProfile, capture_mem_audit,
 };
 pub use mistral5_cpu_ref::{
     BasaltModelConfig, CpuMistral5Ref, Mistral5BlockKind, Mistral5BlockSpec, Mistral5Config,
-    Mistral5ForwardOutput, Mistral5MtpOutput,
+    Mistral5ForwardOutput, Mistral5MtpOutput, write_synthetic_mistral5_basalt,
 };
 pub use muse_glimmer::{
     CpuMuseGlimmerRef, MuseGlimmerConfig, MuseGlimmerDFlashConfig, MuseGlimmerDraftOutput,

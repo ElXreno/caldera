@@ -6,6 +6,7 @@ mod loader;
 mod mtp;
 mod prefill;
 
+pub use crate::backend::GpuSampleSpec;
 pub use crate::common::arena_host::{MemAuditSnapshot, capture_mem_audit};
 pub use crate::common::vision::{
     CachedVisionEmbedding, CpuVisionRef, DecodedImage, ImagePlan, VisionEncoder,
@@ -16,9 +17,9 @@ pub use prefill::find_mistral_image_blocks;
 
 use crate::backend::{
     DraftProposal, EncodedMedia, EncodedMediaSpan, ForwardStepOutput, MediaInput, ModelBackend,
-    ModelTopology, ParkedRunningStateBlob, PlannedMedia, PrefixParkable, SpeculativeBackend,
-    StepBatchItem, VerifyOutcome, VisionBackend, VramShrinkable, WarmRamStandby,
-    compute_argmax_and_pmax,
+    ModelTopology, ParkedRunningStateBlob, PlannedMedia, PrefillChunkOptions, PrefixParkable,
+    SpeculativeBackend, SplitVerifyCommit, SplitVerifyEval, SplitVerifyMode, StepBatchItem,
+    VerifyOutcome, VisionBackend, VramShrinkable, WarmRamStandby, compute_argmax_and_pmax,
 };
 use crate::common::adapters::{AdapterIdentityHash, RuntimeAdapterSlots};
 use crate::common::arena_host::{BasaltUringDiskFallback, HostTokenEmbd, VramQuotaReclaimable};
@@ -55,6 +56,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
 
 pub(super) const BASE_SCRATCH_CHUNK: usize = 512;
 pub(super) const MAX_PROMPT_CHUNK: usize = 8192;
@@ -898,16 +900,6 @@ impl SubPhaseTimers {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct GpuSampleSpec {
-    pub temperature: f32,
-    pub top_p: f32,
-    pub top_k: u32,
-    pub min_p: f32,
-    pub seed: u64,
-    pub base_step: u64,
-}
-
-#[derive(Debug, Clone, Copy)]
 pub struct VisionEncodeStats {
     pub plan: ImagePlan,
     pub encode_ms: f64,
@@ -1020,6 +1012,7 @@ pub struct Mistral5Model {
     pub(super) draft_vocab: DraftVocabState,
     pub(super) pending_verify_routing: Option<PendingVerifyRouting<MAX_BATCH>>,
     pub(super) spec_pending: [Option<(u32, usize)>; MAX_BATCH],
+    pub(super) split_verify_state: [Option<(usize, usize)>; MAX_BATCH],
     pub(super) spec_rng_state: u64,
     pub(super) prefill_bank_copy_ev: [OwnedCuEvent; 2],
     pub(super) prefill_bank_comp_ev: [OwnedCuEvent; 2],
@@ -1148,6 +1141,10 @@ impl Mistral5Model {
             .get(seq_slot)
             .map(|s| s.mtp_pos)
             .unwrap_or(0)
+    }
+
+    pub fn has_seq_last_h(&self, seq_slot: usize) -> bool {
+        self.seq_states.get(seq_slot).is_some_and(|s| s.has_last_h)
     }
 
     pub fn mtp_max_pages(&self) -> usize {
@@ -1489,6 +1486,7 @@ impl ModelBackend for Mistral5Model {
                 )));
             }
             self.spec_pending[seq_slot] = None;
+            self.split_verify_state[seq_slot] = None;
             return Ok(());
         }
         Mistral5Model::reset_seq(self, seq_slot)
@@ -1502,6 +1500,7 @@ impl ModelBackend for Mistral5Model {
             )));
         }
         self.spec_pending[seq_slot] = None;
+        self.split_verify_state[seq_slot] = None;
         if target_len == 0 {
             Mistral5Model::reset_seq(self, seq_slot)?;
             return Ok(true);
@@ -1526,6 +1525,7 @@ impl ModelBackend for Mistral5Model {
             return ModelBackend::rewind_seq(self, src_slot, prefix_len);
         }
         self.spec_pending[dst_slot] = None;
+        self.split_verify_state[dst_slot] = None;
         if prefix_len == 0 {
             Mistral5Model::reset_seq(self, dst_slot)?;
             return Ok(true);
@@ -1539,6 +1539,28 @@ impl ModelBackend for Mistral5Model {
         tokens: &[u32],
         media: &[EncodedMediaSpan],
     ) -> Result<ForwardStepOutput, ModelError> {
+        ModelBackend::prefill_chunk_with_opts(
+            self,
+            seq_slot,
+            tokens,
+            media,
+            PrefillChunkOptions {
+                want_logits: true,
+                want_greedy: false,
+                populate_drafter: true,
+            },
+            &[],
+        )
+    }
+
+    fn prefill_chunk_with_opts(
+        &mut self,
+        seq_slot: usize,
+        tokens: &[u32],
+        media: &[EncodedMediaSpan],
+        opts: PrefillChunkOptions,
+        banned_tokens: &[u32],
+    ) -> Result<ForwardStepOutput, ModelError> {
         self.ensure_not_demoted()?;
         if seq_slot >= MAX_BATCH {
             return Err(ModelError::InvalidConfig(format!(
@@ -1546,17 +1568,61 @@ impl ModelBackend for Mistral5Model {
             )));
         }
         self.spec_pending[seq_slot] = None;
+        self.split_verify_state[seq_slot] = None;
+        let greedy_only = !opts.want_logits;
+        let populate_mtp = opts.populate_drafter && self.mtp_weights.is_some();
         let (h0, m0) = self.expert_cache_stats();
-        let out = self.prefill_chunk_with_media_spans(seq_slot, tokens, media)?;
-        let (argmax_token, p_max) = compute_argmax_and_pmax(&out.logits, &[]);
+        let mut no_tap = EagerDebugTap::disabled();
+        let (mut outs, mut greedy) = self.prefill_chunk_with_media_spans(
+            seq_slot,
+            tokens,
+            media,
+            greedy_only,
+            populate_mtp,
+            &mut no_tap,
+        )?;
         let (h1, m1) = self.expert_cache_stats();
-        Ok(ForwardStepOutput {
-            logits_f32: Some(out.logits),
-            argmax_token,
-            p_max,
-            expert_hits: h1.saturating_sub(h0),
-            expert_misses: m1.saturating_sub(m0),
-        })
+        let expert_hits = h1.saturating_sub(h0);
+        let expert_misses = m1.saturating_sub(m0);
+        if greedy_only {
+            let (argmax_token, p_max) = greedy.pop().unwrap_or((0, 0.0));
+            let logits_f32 = if opts.want_greedy && banned_tokens.contains(&argmax_token) {
+                Some(self.read_logits_row(0)?)
+            } else {
+                None
+            };
+            Ok(ForwardStepOutput {
+                logits_f32,
+                argmax_token,
+                p_max,
+                expert_hits,
+                expert_misses,
+            })
+        } else {
+            let out = outs.pop().ok_or_else(|| {
+                ModelError::InvalidConfig("prefill_chunk_with_opts produced no output".into())
+            })?;
+            let (argmax_token, p_max) = compute_argmax_and_pmax(&out.logits, banned_tokens);
+            Ok(ForwardStepOutput {
+                logits_f32: Some(out.logits),
+                argmax_token,
+                p_max,
+                expert_hits,
+                expert_misses,
+            })
+        }
+    }
+
+    fn set_defer_prefill_refill(&mut self, defer: bool) {
+        self.set_defer_wide_prefill_refill(defer);
+    }
+
+    fn finish_deferred_prefill_refill(&mut self) -> Result<(), ModelError> {
+        Mistral5Model::finish_deferred_prefill_refill(self)
+    }
+
+    fn supports_gpu_sampling(&self) -> bool {
+        Mistral5Model::supports_gpu_sampling(self)
     }
 
     fn decode_one(
@@ -1572,6 +1638,79 @@ impl ModelBackend for Mistral5Model {
         };
         let mut outs = ModelBackend::decode_batch(self, std::slice::from_ref(&item), want_logits)?;
         Ok(outs.remove(0))
+    }
+
+    fn decode_one_sampled(
+        &mut self,
+        seq_slot: usize,
+        token: u32,
+        spec: GpuSampleSpec,
+        banned_tokens: &[u32],
+    ) -> Result<ForwardStepOutput, ModelError> {
+        self.ensure_not_demoted()?;
+        if seq_slot >= MAX_BATCH {
+            return Err(ModelError::InvalidConfig(format!(
+                "seq_slot {seq_slot} >= {MAX_BATCH}"
+            )));
+        }
+        if !self.supports_gpu_sampling() {
+            return ModelBackend::decode_one(self, seq_slot, token, true);
+        }
+        self.spec_pending[seq_slot] = None;
+        let pos_before = self.seq_states[seq_slot].pos;
+        let do_mtp_sync = self.mtp_weights.is_some()
+            && pos_before > 0
+            && self.seq_states[seq_slot].has_last_h
+            && self.seq_states[seq_slot].mtp_pos + 1 == pos_before
+            && self.save_seq_last_h_for_k0(seq_slot)?;
+        let (h0, m0) = self.expert_cache_stats();
+        let mut no_tap = EagerDebugTap::disabled();
+        let tok_slice = [token];
+        let (_, sampled) = self.decode_verify_batch_inner(
+            &[(seq_slot, tok_slice.as_slice())],
+            &mut no_tap,
+            decode::FullLogitsMode::None,
+            false,
+            Some(spec),
+        )?;
+        let (argmax_token, p_max) = sampled[0];
+        let logits_f32 = if argmax_token == u32::MAX || banned_tokens.contains(&argmax_token) {
+            Some(self.read_logits_row(0)?)
+        } else {
+            None
+        };
+        if do_mtp_sync {
+            self.commit_mtp_k0_gpu(seq_slot, pos_before, token)?;
+        }
+        let (h1, m1) = self.expert_cache_stats();
+        Ok(ForwardStepOutput {
+            logits_f32,
+            argmax_token,
+            p_max,
+            expert_hits: h1.saturating_sub(h0),
+            expert_misses: m1.saturating_sub(m0),
+        })
+    }
+
+    fn rewind_candidates_le(&self, seq_slot: usize, max_len: usize) -> Option<Vec<usize>> {
+        Some(self.ckpt_positions_le(seq_slot, max_len))
+    }
+
+    fn can_clone_from_busy_slot(&self) -> bool {
+        true
+    }
+
+    fn slot_has_state(&self, seq_slot: usize) -> bool {
+        self.seq_len(seq_slot) > 0 || self.mtp_pos(seq_slot) > 0
+    }
+
+    fn graph_capture_count(&self) -> u64 {
+        self.graph_capture_count
+    }
+
+    fn expert_cache_decode_stats(&self) -> Option<(u64, u64)> {
+        let d = self.expert_cache.decode_telemetry();
+        Some((d.total_vram_hits, d.total_cpu_misses))
     }
 
     fn decode_batch(
@@ -1618,8 +1757,6 @@ impl ModelBackend for Mistral5Model {
             }
         }
 
-        let any_banned = items.iter().any(|it| !it.banned_tokens.is_empty());
-        let need_logits = want_logits || any_banned;
         let tok_arrs: Vec<[u32; 1]> = items.iter().map(|it| [it.token]).collect();
         let refs: Vec<(usize, &[u32])> = items
             .iter()
@@ -1629,51 +1766,62 @@ impl ModelBackend for Mistral5Model {
 
         let (h0, m0) = self.expert_cache_stats();
         let mut no_tap = EagerDebugTap::disabled();
-        let mode = if need_logits {
+        let mode = if want_logits {
             decode::FullLogitsMode::Owned
         } else {
             decode::FullLogitsMode::None
         };
         let (full_outs, greedy) =
             self.decode_verify_batch_inner(&refs, &mut no_tap, mode, false, None)?;
-        for (slot, target_mtp_len, tok) in mtp_sync_slots {
-            self.commit_mtp_k0_gpu(slot, target_mtp_len, tok)?;
-        }
-        let (h1, m1) = self.expert_cache_stats();
-        let dh = h1.saturating_sub(h0);
-        let dm = m1.saturating_sub(m0);
 
         let mut results = Vec::with_capacity(items.len());
         let mut full_iter = full_outs.into_iter();
         for (idx, it) in items.iter().enumerate() {
             let (mut argmax_token, mut p_max) = greedy[idx];
-            let mut logits_opt = if need_logits {
+            let mut logits_opt = if want_logits {
                 full_iter.next().map(|o| o.logits)
             } else {
                 None
             };
-            if !it.banned_tokens.is_empty()
-                && let Some(ref mut logits) = logits_opt
-            {
+            if want_logits {
+                if !it.banned_tokens.is_empty()
+                    && let Some(ref mut logits) = logits_opt
+                {
+                    for &b in it.banned_tokens {
+                        if let Some(slot) = logits.get_mut(b as usize) {
+                            *slot = f32::NEG_INFINITY;
+                        }
+                    }
+                    let (am, pm) = compute_argmax_and_pmax(logits, &[]);
+                    argmax_token = am;
+                    p_max = pm;
+                }
+            } else if !it.banned_tokens.is_empty() && it.banned_tokens.contains(&argmax_token) {
+                let mut logits = self.read_logits_row(idx)?;
                 for &b in it.banned_tokens {
                     if let Some(slot) = logits.get_mut(b as usize) {
                         *slot = f32::NEG_INFINITY;
                     }
                 }
-                let (am, pm) = compute_argmax_and_pmax(logits, &[]);
+                let (am, pm) = compute_argmax_and_pmax(&logits, &[]);
                 argmax_token = am;
                 p_max = pm;
-                if !want_logits {
-                    logits_opt = None;
-                }
             }
             results.push(ForwardStepOutput {
                 logits_f32: logits_opt,
                 argmax_token,
                 p_max,
-                expert_hits: if idx == 0 { dh } else { 0 },
-                expert_misses: if idx == 0 { dm } else { 0 },
+                expert_hits: 0,
+                expert_misses: 0,
             });
+        }
+        for (slot, target_mtp_len, tok) in mtp_sync_slots {
+            self.commit_mtp_k0_gpu(slot, target_mtp_len, tok)?;
+        }
+        let (h1, m1) = self.expert_cache_stats();
+        if let Some(first) = results.first_mut() {
+            first.expert_hits = h1.saturating_sub(h0);
+            first.expert_misses = m1.saturating_sub(m0);
         }
         Ok(results)
     }
@@ -1735,11 +1883,250 @@ impl ModelBackend for Mistral5Model {
 
 impl SpeculativeBackend for Mistral5Model {
     fn max_draft_depth(&self) -> usize {
-        3
+        4
     }
 
     fn owns_kv_cache(&self) -> bool {
         false
+    }
+
+    fn supports_split_verify(&self) -> bool {
+        true
+    }
+
+    fn has_neural_drafter(&self) -> bool {
+        self.mtp_weights.is_some()
+    }
+
+    fn can_verify_in_place(&self, seq_slot: usize, verify_tokens_len: usize) -> bool {
+        self.can_verify_greedy_in_place(seq_slot, verify_tokens_len)
+    }
+
+    fn prepare_lookup_verify(
+        &mut self,
+        seq_slot: usize,
+        tok_0: u32,
+        sync_drafter: bool,
+    ) -> Result<bool, ModelError> {
+        self.ensure_not_demoted()?;
+        if seq_slot >= MAX_BATCH {
+            return Err(ModelError::InvalidConfig(format!(
+                "seq_slot {seq_slot} >= {MAX_BATCH}"
+            )));
+        }
+        self.split_verify_state[seq_slot] = None;
+        let mtp_before = self.seq_states[seq_slot].mtp_pos;
+        if sync_drafter && self.mtp_weights.is_some() {
+            let ok = self.commit_mtp_tok0_from_last_h(seq_slot, mtp_before + 1, tok_0)?;
+            if !ok {
+                return Ok(false);
+            }
+        }
+        self.split_verify_state[seq_slot] = Some((self.seq_states[seq_slot].pos, mtp_before));
+        Ok(true)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn draft_adaptive_chain(
+        &mut self,
+        seq_slot: usize,
+        last_token: u32,
+        initial_depth: usize,
+        max_depth: usize,
+        should_extend: &mut dyn FnMut(&[(u32, f32)]) -> bool,
+    ) -> Result<(Vec<(u32, f32)>, Option<f64>), ModelError> {
+        self.ensure_not_demoted()?;
+        if seq_slot >= MAX_BATCH {
+            return Err(ModelError::InvalidConfig(format!(
+                "seq_slot {seq_slot} >= {MAX_BATCH}"
+            )));
+        }
+        self.split_verify_state[seq_slot] = None;
+        let mtp_before = self.seq_states[seq_slot].mtp_pos;
+        let eff_max = max_depth.min(self.max_draft_depth());
+        let (pairs, step_ms) = self.draft_mtp_adaptive_greedy_with_conf(
+            seq_slot,
+            last_token,
+            initial_depth,
+            eff_max,
+            |p| should_extend(p),
+        )?;
+        self.split_verify_state[seq_slot] = Some((self.seq_states[seq_slot].pos, mtp_before));
+        Ok((pairs, step_ms))
+    }
+
+    fn commit_k0_after_draft(&mut self, seq_slot: usize) {
+        if seq_slot < MAX_BATCH
+            && let Some((_, mtp_before)) = self.split_verify_state[seq_slot].take()
+        {
+            self.commit_mtp(seq_slot, mtp_before + 1);
+        }
+    }
+
+    fn split_verify_eval(
+        &mut self,
+        seq_slot: usize,
+        verify_tokens: &[u32],
+        mode: SplitVerifyMode,
+        logits_buf: &mut Vec<f32>,
+        hidden_buf: &mut Vec<f32>,
+    ) -> Result<SplitVerifyEval, ModelError> {
+        self.ensure_not_demoted()?;
+        if seq_slot >= MAX_BATCH {
+            return Err(ModelError::InvalidConfig(format!(
+                "seq_slot {seq_slot} >= {MAX_BATCH}"
+            )));
+        }
+        let mtp_before = self.split_verify_state[seq_slot]
+            .map(|(_, mb)| mb)
+            .unwrap_or_else(|| self.seq_states[seq_slot].mtp_pos);
+        let backup = self.verify_backup_ptr_for(seq_slot);
+        let snap_pos = self.snapshot_seq_state(seq_slot, backup)?;
+        self.split_verify_state[seq_slot] = Some((snap_pos, mtp_before));
+
+        let in_place = self.can_verify_greedy_in_place(seq_slot, verify_tokens.len());
+        match mode {
+            SplitVerifyMode::GpuGreedy if in_place => {
+                let g = self.verify_seq_tokens_greedy(seq_slot, verify_tokens)?;
+                Ok(SplitVerifyEval::GpuTokens(g))
+            }
+            SplitVerifyMode::GpuSampled(spec) if in_place && self.supports_gpu_sampling() => {
+                let g = self.verify_seq_tokens_sampled(seq_slot, verify_tokens, spec)?;
+                Ok(SplitVerifyEval::GpuTokens(g))
+            }
+            _ => {
+                self.verify_seq_tokens_into(seq_slot, verify_tokens, logits_buf, hidden_buf)?;
+                Ok(SplitVerifyEval::LogitsInBuf)
+            }
+        }
+    }
+
+    fn split_verify_read_logits_row(&mut self, row: usize) -> Result<Option<Vec<f32>>, ModelError> {
+        self.try_read_verify_logits_row(row)
+    }
+
+    fn split_verify_commit(
+        &mut self,
+        seq_slot: usize,
+        verify_tokens: &[u32],
+        accepted_drafts: usize,
+        sync_drafter: bool,
+        need_replay_logits: bool,
+        gpu_fast_path: bool,
+        hidden_buf: &[f32],
+    ) -> Result<SplitVerifyCommit, ModelError> {
+        self.ensure_not_demoted()?;
+        if seq_slot >= MAX_BATCH {
+            return Err(ModelError::InvalidConfig(format!(
+                "seq_slot {seq_slot} >= {MAX_BATCH}"
+            )));
+        }
+        if verify_tokens.is_empty() || accepted_drafts >= verify_tokens.len() {
+            return Err(ModelError::InvalidConfig(format!(
+                "invalid split_verify_commit accepted_drafts={accepted_drafts} for verify_tokens len {}",
+                verify_tokens.len()
+            )));
+        }
+        let (snap_pos, mtp_pos_before) =
+            self.split_verify_state[seq_slot].take().ok_or_else(|| {
+                ModelError::InvalidConfig(
+                    "split_verify_commit called without active split_verify_eval".into(),
+                )
+            })?;
+        let drafts_len = verify_tokens.len() - 1;
+        let accepted_slice = &verify_tokens[..=accepted_drafts];
+        let do_sync_mtp = sync_drafter && self.mtp_weights.is_some();
+        let mut no_tap = EagerDebugTap::disabled();
+        let mut replay_logits = None;
+        let mut replay_ns = 0u64;
+        let mut mtp_replayed = false;
+
+        if accepted_drafts == drafts_len {
+            if need_replay_logits {
+                let t_rep = Instant::now();
+                let backup = self.verify_backup_ptr_for(seq_slot);
+                self.restore_seq_state(seq_slot, backup, snap_pos)?;
+                let replay_out = if do_sync_mtp {
+                    mtp_replayed = true;
+                    self.prefill_seq_with_mtp(seq_slot, accepted_slice, &mut no_tap)?
+                } else {
+                    self.prefill_seq(seq_slot, accepted_slice, &mut no_tap)?
+                };
+                replay_logits = Some(replay_out.logits);
+                replay_ns = t_rep.elapsed().as_nanos() as u64;
+            }
+        } else {
+            let t_rep = Instant::now();
+            let backup = self.verify_backup_ptr_for(seq_slot);
+            let fast_ok = if need_replay_logits {
+                false
+            } else {
+                self.replay_gdp_only(seq_slot, backup, snap_pos, accepted_slice.len())?
+            };
+            if !fast_ok {
+                self.restore_seq_state(seq_slot, backup, snap_pos)?;
+                if gpu_fast_path && !need_replay_logits {
+                    if do_sync_mtp {
+                        mtp_replayed = true;
+                        let _ = self.prefill_seq_greedy_with_mtp(seq_slot, accepted_slice)?;
+                    } else {
+                        let _ = self.prefill_seq_greedy(seq_slot, accepted_slice)?;
+                    }
+                } else {
+                    let replay_out = if do_sync_mtp {
+                        mtp_replayed = true;
+                        self.prefill_seq_with_mtp(seq_slot, accepted_slice, &mut no_tap)?
+                    } else {
+                        self.prefill_seq(seq_slot, accepted_slice, &mut no_tap)?
+                    };
+                    replay_logits = Some(replay_out.logits);
+                }
+            }
+            replay_ns = t_rep.elapsed().as_nanos() as u64;
+        }
+
+        let t_cm = Instant::now();
+        if do_sync_mtp && !mtp_replayed {
+            let target_mtp_len = mtp_pos_before + 1 + accepted_drafts;
+            let gpu_committed = self.commit_mtp_from_verify_gpu(
+                seq_slot,
+                target_mtp_len,
+                mtp_pos_before,
+                verify_tokens,
+            )?;
+            if !gpu_committed {
+                let cur_mtp_pos = self.mtp_pos(seq_slot);
+                let hidden_size = self.m5_config.hidden_size;
+                if target_mtp_len > cur_mtp_pos && !hidden_buf.is_empty() {
+                    let mut tail_pairs: Vec<(u32, &[f32])> =
+                        Vec::with_capacity(target_mtp_len - cur_mtp_pos);
+                    for p in cur_mtp_pos..target_mtp_len {
+                        let rel = p.saturating_sub(mtp_pos_before);
+                        let h_end = rel * hidden_size;
+                        if rel > 0 && rel < verify_tokens.len() && h_end <= hidden_buf.len() {
+                            let h_slice = &hidden_buf[(rel - 1) * hidden_size..h_end];
+                            tail_pairs.push((verify_tokens[rel], h_slice));
+                        }
+                    }
+                    if tail_pairs.len() == target_mtp_len - cur_mtp_pos {
+                        self.commit_mtp_synced(seq_slot, target_mtp_len, &tail_pairs)?;
+                    } else {
+                        self.commit_mtp(seq_slot, cur_mtp_pos);
+                    }
+                } else {
+                    self.commit_mtp(seq_slot, cur_mtp_pos.min(target_mtp_len));
+                }
+            }
+        } else {
+            self.resolve_pending_verify_slot(seq_slot, accepted_slice.len())?;
+        }
+        let commit_ns = t_cm.elapsed().as_nanos() as u64;
+
+        Ok(SplitVerifyCommit {
+            replay_logits,
+            replay_ns,
+            commit_ns,
+        })
     }
 
     fn draft_proposal(
@@ -2062,6 +2449,18 @@ impl VisionBackend for Mistral5Model {
             .map(|v| v.encoder.config().image_token_id)
             .unwrap_or(10)
     }
+
+    fn media_break_token_id(&self) -> Option<u32> {
+        self.vision
+            .as_ref()
+            .map(|v| v.encoder.config().image_break_token_id)
+    }
+
+    fn media_end_token_id(&self) -> Option<u32> {
+        self.vision
+            .as_ref()
+            .map(|v| v.encoder.config().image_end_token_id)
+    }
 }
 
 impl PrefixParkable for Mistral5Model {
@@ -2128,6 +2527,7 @@ impl PrefixParkable for Mistral5Model {
             return Err(ModelError::InvalidConfig("invalid seq_slot".into()));
         }
         self.spec_pending[seq_slot] = None;
+        self.split_verify_state[seq_slot] = None;
         let page_toks = self.kv_layout.tokens_per_page;
         let total_pages = keep_pages + pages.len();
         let expected_pages = state.token_count.div_ceil(page_toks);
@@ -2148,6 +2548,26 @@ impl PrefixParkable for Mistral5Model {
             self.seq_states[seq_slot].reset_ckpts(None);
         }
         Ok(state.token_count)
+    }
+
+    fn align_rewind_on_park(&self) -> bool {
+        false
+    }
+
+    fn supports_inline_prefill_park(&self) -> bool {
+        false
+    }
+
+    fn pin_prefill_checkpoint(&mut self, seq_slot: usize) {
+        self.pin_prefill_aligned_ckpt(seq_slot);
+    }
+
+    fn pinned_extra_checkpoint(&self, seq_slot: usize) -> Option<(usize, Arc<Vec<u8>>)> {
+        self.pinned_prefill_ckpt(seq_slot)
+    }
+
+    fn parkable_len_le(&self, seq_slot: usize, max_len: usize) -> Option<usize> {
+        self.best_rewind_ckpt_pos(seq_slot, max_len)
     }
 }
 

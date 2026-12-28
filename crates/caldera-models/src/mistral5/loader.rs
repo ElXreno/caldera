@@ -1924,6 +1924,7 @@ impl Mistral5Model {
                 draft_vocab,
                 pending_verify_routing: None,
                 spec_pending: [None; MAX_BATCH],
+                split_verify_state: [None; MAX_BATCH],
                 spec_rng_state: 0x243f_6a88_85a3_08d3,
                 prefill_bank_copy_ev,
                 prefill_bank_comp_ev,
@@ -2088,6 +2089,7 @@ impl Mistral5Model {
             )));
         }
         self.spec_pending[seq_slot] = None;
+        self.split_verify_state[seq_slot] = None;
         self.rt.bind_current_thread()?;
         self.flush_pending_verify_routing()?;
         let seq = &mut self.seq_states[seq_slot];
@@ -4397,6 +4399,7 @@ impl Mistral5Model {
             self.rt.compute_stream,
         )?;
         self.spec_pending = [None; MAX_BATCH];
+        self.split_verify_state = [None; MAX_BATCH];
 
         self.rt.blocking_sync_copy()?;
         self.rt.blocking_sync_compute()?;
