@@ -1157,8 +1157,8 @@ fn parity_gdp_conv_scan_gram_prompt_gate_norm() {
             let cols = n_heads * v_dim;
             let pl_bytes = mxfp8_planes_bytes(total_t as u32, cols as u32);
             let sc_off = mxfp8_planes_scale_offset(total_t as u32, cols as u32);
-            let d_pl_fused = DevBuf::alloc(&rt, pl_bytes);
-            let d_pl_ref = DevBuf::alloc(&rt, pl_bytes);
+            let d_pl_fused = DevBuf::from_slice(&rt, &vec![0u8; pl_bytes]);
+            let d_pl_ref = DevBuf::from_slice(&rt, &vec![0u8; pl_bytes]);
             let d_pf32 = DevBuf::alloc(&rt, ref_gate_out.len() * 4);
             lib.gdp_gate_norm_planes(
                 rt.compute_stream,
@@ -3511,7 +3511,7 @@ fn parity_sdsa_idx_scores_qmma_multiseq_and_causal() {
     let d_kv_lens = DevBuf::from_slice(&rt, &kv_lens);
     let d_qpos = DevBuf::from_slice(&rt, &q_positions);
     let d_seq = DevBuf::from_slice(&rt, &seq_ids);
-    let d_scores = DevBuf::alloc(&rt, num_queries * scores_stride * 4);
+    let d_scores = DevBuf::from_slice(&rt, &vec![0.0f32; num_queries * scores_stride]);
 
     for causal in [true, false] {
         lib.sdsa_idx_scores(
@@ -4822,7 +4822,7 @@ fn parity_sm120_mxfp8_tma_and_relu2() {
         let d_x = DevBuf::from_slice(&rt, &x);
         let p_bytes = mxfp8_planes_bytes(m as u32, k as u32);
         let sc_off = mxfp8_planes_scale_offset(m as u32, k as u32);
-        let d_planes = DevBuf::alloc(&rt, p_bytes);
+        let d_planes = DevBuf::from_slice(&rt, &vec![0u8; p_bytes]);
         lib.mxfp8_quantize_planes(
             rt.compute_stream,
             MxFp8QuantizePlanesParams {
@@ -4901,7 +4901,7 @@ fn parity_sm120_mxfp8_tma_and_relu2() {
             let cap = 16.0f32;
             let out_bytes = mxfp8_planes_bytes(m as u32, n as u32);
             let out_sc_off = mxfp8_planes_scale_offset(m as u32, n as u32);
-            let d_out = DevBuf::alloc(&rt, out_bytes);
+            let d_out = DevBuf::from_slice(&rt, &vec![0u8; out_bytes]);
             lib.mxfp8_dense_planes_relu2(
                 rt.compute_stream,
                 MxFp8DenseRelu2Params {
@@ -5121,7 +5121,7 @@ fn parity_sm120_w4a8_moe_grouped() {
         let d_x = DevBuf::from_slice(&rt, &x);
         let x_bytes = mxfp8_planes_bytes(n_tokens as u32, k_up as u32);
         let x_sc_off = mxfp8_planes_scale_offset(n_tokens as u32, k_up as u32);
-        let d_x_pl = DevBuf::alloc(&rt, x_bytes);
+        let d_x_pl = DevBuf::from_slice(&rt, &vec![0u8; x_bytes]);
         lib.mxfp8_quantize_planes(
             rt.compute_stream,
             MxFp8QuantizePlanesParams {
@@ -5146,7 +5146,7 @@ fn parity_sm120_w4a8_moe_grouped() {
 
         let up_out_bytes = mxfp8_planes_bytes(total_tasks as u32, n_up as u32);
         let up_out_sc_off = mxfp8_planes_scale_offset(total_tasks as u32, n_up as u32);
-        let d_up_pl = DevBuf::alloc(&rt, up_out_bytes);
+        let d_up_pl = DevBuf::from_slice(&rt, &vec![0u8; up_out_bytes]);
         lib.mxfp4_moe_w4a8_gemm(
             rt.compute_stream,
             MxFp4MoeW4A8Params {

@@ -5617,6 +5617,8 @@ extern "C" __global__ void mxfp4_quantize_x_3term(
         dst_u32[lane] = q2_val;
     } else if (lane == 12u) {
         dst_u32[12u] = s_all;
+    } else if (lane < 16u) {
+        dst_u32[lane] = 0u;
     }
     pdl_launch_dependents(pdl);
 }
@@ -5696,6 +5698,8 @@ extern "C" __global__ void mxfp8_quantize_x_2term(
         dst_u32[lane] = q1_val;
     } else if (lane == 16u) {
         dst_u32[16u] = s_all;
+    } else if (lane < 20u) {
+        dst_u32[lane] = 0u;
     }
     pdl_launch_dependents(pdl);
 }
@@ -5797,6 +5801,8 @@ __device__ __forceinline__ void mma_store_q2term_warp(float r, MxFp8QuantBlock2*
         dst_u32[lane] = q1_val;
     } else if (lane == 16u) {
         dst_u32[16u] = s_all;
+    } else if (lane < 20u) {
+        dst_u32[lane] = 0u;
     }
 }
 
@@ -6369,6 +6375,8 @@ extern "C" __global__ void mxfp8_quantize_x_2term_relu2(
         dst_u32[lane] = q1_val;
     } else if (lane == 16u) {
         dst_u32[16u] = s_all;
+    } else if (lane < 20u) {
+        dst_u32[lane] = 0u;
     }
     pdl_launch_dependents(pdl);
 }

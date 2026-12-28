@@ -48,6 +48,9 @@
           pkgs.makeBinaryWrapper
           pkgs.pkg-config
         ];
+        buildInputs = [
+          pkgs.rust-jemalloc-sys
+        ];
         doCheck = true;
         cargoTestFlags = [
           "--workspace"
@@ -56,6 +59,9 @@
         checkFlags = [
           "--test-threads=1"
         ];
+        postCheck = ''
+          cargo test --release --offline -p caldera-cli --test host_allocator -- --test-threads=1
+        '';
         postFixup = ''
           wrapProgram "$out/bin/caldera" \
             --prefix LD_LIBRARY_PATH : "${nvrtcLib}:/run/opengl-driver/lib" \
