@@ -100,6 +100,31 @@ pub fn capture_mem_audit(stage: &str, rt: Option<&CudaRuntime>) -> MemAuditSnaps
     snap
 }
 
+pub fn usable_live_vmm_slabs(
+    rt: &CudaRuntime,
+    broker: &VramBroker,
+    cap_slabs: usize,
+) -> Result<usize, CudaError> {
+    let slab_bytes = broker.slab_bytes().max(SUPERBLOCK_BYTES);
+    let snap = broker.snapshot();
+    let avail_slabs = broker
+        .max_slabs()
+        .saturating_sub(
+            snap.total_leased_slabs()
+                .saturating_add(snap.transient_slabs),
+        )
+        .max(1);
+    let (free_driver_bytes, _) = rt.free_vram()?;
+    let pooled_bytes = snap.free_physical_slabs.saturating_mul(slab_bytes);
+    let usable_live_bytes = free_driver_bytes
+        .saturating_sub(snap.headroom_bytes)
+        .saturating_add(pooled_bytes);
+    Ok((usable_live_bytes / slab_bytes)
+        .max(1)
+        .min(avail_slabs)
+        .min(cap_slabs.max(1)))
+}
+
 pub struct PlannedDenseItem {
     pub name: String,
     pub offset: usize,

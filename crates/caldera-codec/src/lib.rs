@@ -25,7 +25,8 @@ pub use glimmer::{
 };
 pub use grammar::{
     GrammarEngine, GrammarSpec, GrammarStats, LazyGrammarConfig, LazyGrammarController, MaskAction,
-    apply_mask_to_logits, build_tool_calls_schema, build_unordered_json_schema_lark,
+    MaskActionRef, TokenAllowCheck, apply_mask_to_logits, build_tool_calls_schema,
+    build_unordered_json_schema_lark,
 };
 pub use hf::{HfChatCodec, HfTokEnv};
 pub use parser::{
@@ -2875,6 +2876,282 @@ mod tests {
         assert!(!gl_enc.tokens.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qwen_xml_tool_call_with_literal_tool_call_close_inside_parameter() {
+        let edit_tool = ToolDefinition {
+            name: "edit_file".to_string(),
+            description: Some("Edit file content".to_string()),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "content": { "type": "string" }
+                },
+                "required": ["path", "content"],
+                "additionalProperties": false
+            }),
+        };
+        let payload = "<tool_call>\n<function=edit_file>\n<parameter=path>\nsrc/parser.rs\n</parameter>\n<parameter=content>\nlet tag = \"</tool_call>\";\nlet end = \"</function></tool_call>\";\n</parameter>\n</function>\n</tool_call>";
+        for chunk_size in [1usize, 3, 7, 19, payload.len()] {
+            let mut cfg = ToolParserConfig::new(ChatDialect::Qwen);
+            cfg.tools = vec![edit_tool.clone()];
+            cfg.stream_tools = true;
+            let mut parser = StreamingToolParser::new(cfg);
+            let mut events = Vec::new();
+            let chars: Vec<char> = payload.chars().collect();
+            for ch in chars.chunks(chunk_size) {
+                let piece: String = ch.iter().collect();
+                let step = parser.push_text(&piece);
+                assert_eq!(step.recovery, RecoveryAction::None);
+                events.extend(step.events);
+            }
+            events.extend(parser.finish());
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, ParseEvent::ToolCallAborted { .. })),
+                "chunk_size={chunk_size} aborted prematurely"
+            );
+            let mut streamed_json = String::new();
+            let mut complete = Vec::new();
+            for ev in events {
+                match ev {
+                    ParseEvent::ToolCallArgsDelta { delta, .. } => streamed_json.push_str(&delta),
+                    ParseEvent::ToolCallComplete(tc) => complete.push(tc),
+                    _ => {}
+                }
+            }
+            assert_eq!(complete.len(), 1);
+            let expected_content =
+                "let tag = \"</tool_call>\";\nlet end = \"</function></tool_call>\";";
+            assert_eq!(
+                complete[0].arguments["path"].as_str(),
+                Some("src/parser.rs")
+            );
+            assert_eq!(
+                complete[0].arguments["content"].as_str(),
+                Some(expected_content)
+            );
+            let streamed_val: Value = serde_json::from_str(&streamed_json).unwrap();
+            assert_eq!(streamed_val, complete[0].arguments);
+        }
+
+        let malformed_tail = "<tool_call><function=edit_file><parameter=path>a.rs</parameter>trailing</function></tool_call>";
+        let mut cfg = ToolParserConfig::new(ChatDialect::Qwen);
+        cfg.tools = vec![edit_tool];
+        cfg.stream_tools = true;
+        let mut parser = StreamingToolParser::new(cfg);
+        let step = parser.push_text(malformed_tail);
+        let mut deltas = String::new();
+        for ev in step.events {
+            if let ParseEvent::ToolCallArgsDelta { delta, .. } = ev {
+                deltas.push_str(&delta);
+            }
+        }
+        assert!(
+            deltas.starts_with('{') && deltas.ends_with('}'),
+            "deltas={deltas}"
+        );
+    }
+
+    #[test]
+    fn qwen_xml_nullable_ref_union_and_enum_string_schemas_stay_json_strings() {
+        let tool = ToolDefinition {
+            name: "record_item".to_string(),
+            description: None,
+            parameters: json!({
+                "$defs": {
+                    "str_ref": { "type": "string" }
+                },
+                "type": "object",
+                "properties": {
+                    "code": { "type": ["string", "null"] },
+                    "flag": { "type": ["string", "null"] },
+                    "empty": { "type": ["string", "null"] },
+                    "union_val": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+                    "ref_val": { "$ref": "#/$defs/str_ref" },
+                    "enum_val": { "enum": ["100", "200"] }
+                },
+                "required": ["code", "flag", "empty", "union_val", "ref_val", "enum_val"],
+                "additionalProperties": false
+            }),
+        };
+        let payload = concat!(
+            "<tool_call><function=record_item>",
+            "<parameter=code>123</parameter>",
+            "<parameter=flag>true</parameter>",
+            "<parameter=empty>null</parameter>",
+            "<parameter=union_val>456</parameter>",
+            "<parameter=ref_val>false</parameter>",
+            "<parameter=enum_val>100</parameter>",
+            "</function></tool_call>"
+        );
+        let mut cfg = ToolParserConfig::new(ChatDialect::Qwen);
+        cfg.tools = vec![tool];
+        cfg.stream_tools = true;
+        let mut parser = StreamingToolParser::new(cfg);
+        let mut events = Vec::new();
+        for ch in payload.chars() {
+            let s = ch.to_string();
+            let step = parser.push_text(&s);
+            assert_eq!(step.recovery, RecoveryAction::None);
+            events.extend(step.events);
+        }
+        events.extend(parser.finish());
+        let mut streamed_json = String::new();
+        let mut complete = Vec::new();
+        for ev in events {
+            match ev {
+                ParseEvent::ToolCallArgsDelta { delta, .. } => streamed_json.push_str(&delta),
+                ParseEvent::ToolCallComplete(tc) => complete.push(tc),
+                ParseEvent::ToolCallAborted { .. } => panic!("unexpected abort"),
+                _ => {}
+            }
+        }
+        assert_eq!(complete.len(), 1);
+        let expected = json!({
+            "code": "123",
+            "flag": "true",
+            "empty": null,
+            "union_val": "456",
+            "ref_val": "false",
+            "enum_val": "100"
+        });
+        assert_eq!(complete[0].arguments, expected);
+        let streamed_val: Value = serde_json::from_str(&streamed_json).unwrap();
+        assert_eq!(streamed_val, expected);
+    }
+
+    #[test]
+    fn grammar_cached_mask_ref_forced_token_and_optional_think_zero_clone() {
+        let mistral_codec = HfChatCodec::from_json_str(
+            &byte_level_tokenizer_json(ChatDialect::MistralTekken),
+            None,
+            None,
+            Some(ChatDialect::MistralTekken),
+        )
+        .unwrap();
+        let engine = GrammarEngine::from_chat_codec(&mistral_codec).unwrap();
+        let schema = json!({
+            "type": "object",
+            "properties": { "ok": { "const": true } },
+            "required": ["ok"],
+            "additionalProperties": false
+        });
+
+        let mut ctrl = engine
+            .create_lazy_controller(LazyGrammarConfig::json_schema_with_thinking(
+                ChatDialect::MistralTekken,
+                schema.clone(),
+                false,
+                true,
+            ))
+            .unwrap();
+        let think_tok = mistral_codec.encode("[THINK]").unwrap()[0];
+        let brace_tok = mistral_codec.encode("{").unwrap()[0];
+        let z_tok = mistral_codec.encode("z").unwrap()[0];
+
+        assert!(matches!(
+            ctrl.compute_mask_ref().unwrap(),
+            MaskActionRef::AllowedBits(_)
+        ));
+        let steps_after_first = ctrl.stats().constrained_steps;
+        let ns_after_first = ctrl.stats().total_constrained_mask_ns;
+        assert_eq!(steps_after_first, 1);
+
+        assert_eq!(
+            ctrl.check_token_allowed(think_tok).unwrap(),
+            TokenAllowCheck::Allowed
+        );
+        assert_eq!(
+            ctrl.check_token_allowed(brace_tok).unwrap(),
+            TokenAllowCheck::Allowed
+        );
+        assert_eq!(
+            ctrl.check_token_allowed(z_tok).unwrap(),
+            TokenAllowCheck::Denied
+        );
+        assert_eq!(ctrl.stats().constrained_steps, steps_after_first);
+        assert_eq!(ctrl.stats().total_constrained_mask_ns, ns_after_first);
+
+        let think_piece = mistral_codec.decode_raw(&[think_tok]).unwrap();
+        assert!(!ctrl.commit_token(think_tok, &think_piece).unwrap());
+        assert_eq!(
+            ctrl.compute_mask_ref().unwrap(),
+            MaskActionRef::Unconstrained
+        );
+        assert_eq!(
+            ctrl.check_token_allowed(z_tok).unwrap(),
+            TokenAllowCheck::Unconstrained
+        );
+
+        let close_tok = mistral_codec.encode("[/THINK]").unwrap()[0];
+        let close_piece = mistral_codec.decode_raw(&[close_tok]).unwrap();
+        assert!(ctrl.commit_token(close_tok, &close_piece).unwrap());
+
+        let mut forced_seen = false;
+        for tok in mistral_codec.encode("{\"ok\":true}").unwrap() {
+            let step_before = ctrl.stats().constrained_steps;
+            let forced_tok = match ctrl.compute_mask_ref().unwrap() {
+                MaskActionRef::ForceToken(ft) => Some(ft),
+                MaskActionRef::AllowedBits(_) => None,
+                other => panic!("unexpected mask action: {other:?}"),
+            };
+            assert_eq!(ctrl.stats().constrained_steps, step_before + 1);
+            if let Some(ft) = forced_tok {
+                forced_seen = true;
+                assert_eq!(ft, tok);
+                assert_eq!(
+                    ctrl.check_token_allowed(z_tok).unwrap(),
+                    TokenAllowCheck::ForceToken(ft)
+                );
+            } else {
+                assert_eq!(
+                    ctrl.check_token_allowed(tok).unwrap(),
+                    TokenAllowCheck::Allowed
+                );
+            }
+            assert_eq!(ctrl.stats().constrained_steps, step_before + 1);
+            let piece = mistral_codec.decode_raw(&[tok]).unwrap();
+            ctrl.commit_token(tok, &piece).unwrap();
+        }
+        assert!(forced_seen);
+        assert!(ctrl.is_accepting().unwrap());
+
+        let glimmer_codec = HfChatCodec::from_json_str(
+            &byte_level_tokenizer_json(ChatDialect::MuseGlimmer),
+            None,
+            None,
+            Some(ChatDialect::MuseGlimmer),
+        )
+        .unwrap();
+        let glimmer_engine = GrammarEngine::from_chat_codec(&glimmer_codec).unwrap();
+        let mut g_opt = glimmer_engine
+            .create_lazy_controller(LazyGrammarConfig::json_schema_with_thinking(
+                ChatDialect::MuseGlimmer,
+                schema,
+                false,
+                true,
+            ))
+            .unwrap();
+        let prefix_toks = glimmer_codec.encode(" to=self<|message|>").unwrap();
+        assert!(prefix_toks.len() > 1);
+        for &tok in &prefix_toks {
+            let chk = g_opt.check_token_allowed(tok).unwrap();
+            assert!(
+                matches!(chk, TokenAllowCheck::Allowed)
+                    || matches!(chk, TokenAllowCheck::ForceToken(t) if t == tok),
+                "unexpected check for multi-token optional think: {chk:?}"
+            );
+            let piece = glimmer_codec.decode_raw(&[tok]).unwrap();
+            g_opt.commit_token(tok, &piece).unwrap();
+        }
+        assert!(!g_opt.is_active());
+        assert!(g_opt.in_think());
+        g_opt.set_in_think(false);
+        assert!(!g_opt.in_think());
     }
 
     mod prop_tests {

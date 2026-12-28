@@ -196,7 +196,10 @@ impl InferenceService for CodecBackedService {
         tokio::spawn(async move {
             let prompt_tokens = prompt_ids.len() as u32;
             let _ = tx
-                .send(GenerationEvent::PromptUsage { prompt_tokens })
+                .send(GenerationEvent::PromptUsage {
+                    prompt_tokens,
+                    cached_tokens: 0,
+                })
                 .await;
 
             if force_empty_abort {
@@ -697,7 +700,10 @@ impl InferenceService for TekkenCodecService {
         tokio::spawn(async move {
             let prompt_tokens = prompt_ids.len() as u32;
             let _ = tx
-                .send(GenerationEvent::PromptUsage { prompt_tokens })
+                .send(GenerationEvent::PromptUsage {
+                    prompt_tokens,
+                    cached_tokens: 0,
+                })
                 .await;
 
             let mut lazy = if !tools.is_empty() {
@@ -1006,7 +1012,10 @@ async fn anthropic_adaptive_thinking_workspace_note_array_tool_result_tool_choic
             tokio::spawn(async move {
                 let prompt_tokens = prompt_ids.len() as u32;
                 let _ = tx
-                    .send(GenerationEvent::PromptUsage { prompt_tokens })
+                    .send(GenerationEvent::PromptUsage {
+                        prompt_tokens,
+                        cached_tokens: 0,
+                    })
                     .await;
                 let mut lazy = if !tools.is_empty() {
                     Some(
@@ -1435,7 +1444,10 @@ async fn multimodal_openai_and_anthropic_protocol_decoding_and_validation() {
         fn generate(&self, req: GenerationRequest) -> Result<GenerationStream, ServerError> {
             self.captured.lock().unwrap().push(req);
             let (tx, rx) = mpsc::channel(16);
-            let _ = tx.try_send(GenerationEvent::PromptUsage { prompt_tokens: 16 });
+            let _ = tx.try_send(GenerationEvent::PromptUsage {
+                prompt_tokens: 16,
+                cached_tokens: 0,
+            });
             let _ = tx.try_send(GenerationEvent::TextDelta("red square on blue".to_string()));
             let _ = tx.try_send(GenerationEvent::Done(GenerationSummary {
                 stop: GenerationStop::Stop,
@@ -1693,6 +1705,7 @@ async fn live_mistral5_multimodal_openai_and_anthropic_e2e() {
             tokio::task::spawn_blocking(move || {
                 let _ = tx.blocking_send(GenerationEvent::PromptUsage {
                     prompt_tokens: p_len,
+                    cached_tokens: 0,
                 });
                 let mut gen_ids = Vec::new();
                 let mut decoded_prev = String::new();
@@ -2286,7 +2299,10 @@ async fn wave4_anthropic_ordering_server_tools_is_error_cache_signature_and_inte
     let svc = Arc::new(Wave4MockService::new(|_, tx| {
         tokio::spawn(async move {
             let _ = tx
-                .send(GenerationEvent::PromptUsage { prompt_tokens: 100 })
+                .send(GenerationEvent::PromptUsage {
+                    prompt_tokens: 100,
+                    cached_tokens: 70,
+                })
                 .await;
             let _ = tx
                 .send(GenerationEvent::ThinkingDelta("deep plan".to_string()))
@@ -2482,7 +2498,10 @@ async fn wave4_web_ui_monitor_cancel_shutdown_and_image_stripping() {
         let slow = req.messages.iter().any(|m| m.content.contains("SLOW"));
         tokio::spawn(async move {
             let _ = tx
-                .send(GenerationEvent::PromptUsage { prompt_tokens: 16 })
+                .send(GenerationEvent::PromptUsage {
+                    prompt_tokens: 16,
+                    cached_tokens: 0,
+                })
                 .await;
             let _ = tx
                 .send(GenerationEvent::PrefillProgress {
@@ -3407,4 +3426,784 @@ async fn stage_b3b_model_scoped_controls_demote_and_expanded_telemetry_json() {
     assert!(js_body.contains("WarmRamStandby"));
     assert!(js_body.contains("HostExpertVmm"));
     assert!(js_body.contains("AccountedPinned"));
+}
+
+struct StageCMockService {
+    gen_fn: Box<dyn Fn(GenerationRequest) -> Result<GenerationStream, ServerError> + Send + Sync>,
+    captured: Mutex<Vec<GenerationRequest>>,
+}
+
+impl StageCMockService {
+    fn new(
+        f: impl Fn(GenerationRequest) -> Result<GenerationStream, ServerError> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            gen_fn: Box::new(f),
+            captured: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl InferenceService for StageCMockService {
+    fn resolve_model_name(&self, requested: &str) -> Option<String> {
+        match requested.trim() {
+            "" | "mistral5" | "mistral-5-nano" => Some("mistral-5-nano".to_string()),
+            "glimmer" | "muse-glimmer-1.5-30b" => Some("muse-glimmer-1.5-30b".to_string()),
+            _ => None,
+        }
+    }
+
+    fn list_models(&self) -> Vec<ModelDescriptor> {
+        vec![
+            ModelDescriptor {
+                id: "mistral-5-nano".to_string(),
+                created: 1_700_000_000,
+                owned_by: "caldera".to_string(),
+            },
+            ModelDescriptor {
+                id: "muse-glimmer-1.5-30b".to_string(),
+                created: 1_700_000_000,
+                owned_by: "caldera".to_string(),
+            },
+        ]
+    }
+
+    fn telemetry(&self) -> TelemetryMetadata {
+        TelemetryMetadata::default()
+    }
+
+    fn swap_abl4(&self, _req: SwapAbl4Request) -> Result<ControlAck, ServerError> {
+        Err(ServerError::NotFound("unused".to_string()))
+    }
+
+    fn swap_lora(&self, _req: SwapLoraRequest) -> Result<ControlAck, ServerError> {
+        Err(ServerError::NotFound("unused".to_string()))
+    }
+
+    fn set_debug_taps(&self, _req: DebugTapConfig) -> Result<DebugTapStatus, ServerError> {
+        Err(ServerError::NotFound("unused".to_string()))
+    }
+
+    fn get_debug_taps(&self) -> DebugTapStatus {
+        DebugTapStatus::default()
+    }
+
+    fn generate(&self, req: GenerationRequest) -> Result<GenerationStream, ServerError> {
+        self.captured.lock().unwrap().push(req.clone());
+        (self.gen_fn)(req)
+    }
+}
+
+#[tokio::test]
+async fn stage_c_anthropic_message_start_cache_usage_and_canonical_model_id() {
+    let svc = Arc::new(StageCMockService::new(|_req| {
+        let (tx, rx) = mpsc::channel(32);
+        tokio::spawn(async move {
+            let _ = tx
+                .send(GenerationEvent::PromptUsage {
+                    prompt_tokens: 500,
+                    cached_tokens: 380,
+                })
+                .await;
+            let _ = tx
+                .send(GenerationEvent::TextDelta("cached hello".to_string()))
+                .await;
+            let _ = tx
+                .send(GenerationEvent::Done(GenerationSummary {
+                    stop: GenerationStop::Stop,
+                    stop_sequence: None,
+                    usage: TokenUsage {
+                        prompt_tokens: 500,
+                        completion_tokens: 6,
+                    },
+                    metrics: GenerationMetrics {
+                        cached_tokens: 380,
+                        ..GenerationMetrics::default()
+                    },
+                }))
+                .await;
+        });
+        Ok(rx)
+    }));
+    let app = build_router(Arc::clone(&svc));
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .header("x-request-id", "stagec-anth-cache")
+                .body(Body::from(
+                    json!({
+                        "model": "mistral5",
+                        "max_tokens": 64,
+                        "stream": true,
+                        "messages": [{"role": "user", "content": "hi"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let raw = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    let frames = parse_sse(&raw);
+    let msg_start = frames
+        .iter()
+        .find(|(ev, _)| ev.as_deref() == Some("message_start"))
+        .unwrap();
+    let ms_val: Value = serde_json::from_str(&msg_start.1).unwrap();
+    assert_eq!(ms_val["message"]["model"], "mistral-5-nano");
+    assert_eq!(ms_val["message"]["usage"]["input_tokens"], 120);
+    assert_eq!(ms_val["message"]["usage"]["cache_read_input_tokens"], 380);
+    assert_eq!(ms_val["message"]["usage"]["cache_creation_input_tokens"], 0);
+
+    let msg_delta = frames
+        .iter()
+        .find(|(ev, _)| ev.as_deref() == Some("message_delta"))
+        .unwrap();
+    let md_val: Value = serde_json::from_str(&msg_delta.1).unwrap();
+    assert_eq!(md_val["usage"]["input_tokens"], 120);
+    assert_eq!(md_val["usage"]["cache_read_input_tokens"], 380);
+
+    let mon_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/ui/requests/stagec-anth-cache")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let mon_val: Value =
+        serde_json::from_slice(&mon_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(mon_val["model"], "mistral-5-nano");
+
+    let oai_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("x-request-id", "stagec-oai-alias")
+                .body(Body::from(
+                    json!({
+                        "model": "glimmer",
+                        "messages": [{"role": "user", "content": "hi"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(oai_resp.status(), StatusCode::OK);
+    let oai_val: Value =
+        serde_json::from_slice(&oai_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(oai_val["model"], "muse-glimmer-1.5-30b");
+}
+
+#[tokio::test]
+async fn stage_c_tool_choice_none_effort_without_thinking_redacted_and_raw_openai_args() {
+    let svc = Arc::new(StageCMockService::new(|_req| {
+        let (tx, rx) = mpsc::channel(16);
+        let _ = tx.try_send(GenerationEvent::TextDelta("ok".to_string()));
+        let _ = tx.try_send(GenerationEvent::Done(GenerationSummary {
+            stop: GenerationStop::Stop,
+            stop_sequence: None,
+            usage: TokenUsage {
+                prompt_tokens: 10,
+                completion_tokens: 1,
+            },
+            metrics: GenerationMetrics::default(),
+        }));
+        Ok(rx)
+    }));
+    let app = build_router(Arc::clone(&svc));
+
+    let anth_default_keep = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "mistral5",
+                        "max_tokens": 64,
+                        "output_config": {"effort": "high"},
+                        "effort": "max",
+                        "tool_choice": {"type": "none"},
+                        "tools": [{
+                            "name": "read_file",
+                            "input_schema": {"type": "object", "properties": {}}
+                        }],
+                        "messages": [
+                            {"role": "user", "content": "step 1"},
+                            {
+                                "role": "assistant",
+                                "content": [{"type": "redacted_thinking", "data": "opaque"}]
+                            },
+                            {"role": "user", "content": "summarize"}
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(anth_default_keep.status(), StatusCode::OK);
+    let cap1 = svc.captured.lock().unwrap().last().cloned().unwrap();
+    assert!(cap1.keep_tool_prefix);
+    assert_eq!(cap1.prompt_tools.len(), 1);
+    assert!(cap1.tools.is_empty());
+    assert!(!cap1.enable_thinking);
+    assert_eq!(cap1.reasoning_effort, None);
+    assert_eq!(cap1.messages.len(), 3);
+    assert_eq!(cap1.messages[1].role, caldera_codec::ChatRole::Assistant);
+    assert_eq!(cap1.messages[1].content, "");
+
+    let anth_strip = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .header("x-caldera-keep-tool-prefix", "false")
+                .body(Body::from(
+                    json!({
+                        "model": "mistral5",
+                        "max_tokens": 64,
+                        "tool_choice": {"type": "none"},
+                        "tools": [{
+                            "name": "read_file",
+                            "input_schema": {"type": "object", "properties": {}}
+                        }],
+                        "messages": [{"role": "user", "content": "summarize"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(anth_strip.status(), StatusCode::OK);
+    let cap2 = svc.captured.lock().unwrap().last().cloned().unwrap();
+    assert!(!cap2.keep_tool_prefix);
+    assert!(cap2.prompt_tools.is_empty());
+    assert!(cap2.tools.is_empty());
+
+    let oai_none_keep_and_raw_args = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "mistral5",
+                        "tool_choice": "none",
+                        "tools": [{
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "parameters": {"type": "object", "properties": {}}
+                            }
+                        }],
+                        "messages": [
+                            {"role": "user", "content": "check"},
+                            {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [
+                                    {
+                                        "id": "call_ok",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "read_file",
+                                            "arguments": "{\"path\":\"a.rs\"}"
+                                        }
+                                    },
+                                    {
+                                        "id": "call_trunc",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "read_file",
+                                            "arguments": "{\"path\":\"b.rs"
+                                        }
+                                    }
+                                ]
+                            },
+                            {"role": "user", "content": "continue"}
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(oai_none_keep_and_raw_args.status(), StatusCode::OK);
+    let cap3 = svc.captured.lock().unwrap().last().cloned().unwrap();
+    assert!(cap3.keep_tool_prefix);
+    assert_eq!(cap3.prompt_tools.len(), 1);
+    assert!(cap3.tools.is_empty());
+    assert_eq!(
+        cap3.messages[1].tool_calls[0].arguments,
+        json!({"path": "a.rs"})
+    );
+    assert_eq!(
+        cap3.messages[1].tool_calls[1].arguments,
+        Value::String("{\"path\":\"b.rs".to_string())
+    );
+
+    let oai_strip = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("x-caldera-keep-tool-prefix", "false")
+                .body(Body::from(
+                    json!({
+                        "model": "mistral5",
+                        "tool_choice": "none",
+                        "tools": [{
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "parameters": {"type": "object", "properties": {}}
+                            }
+                        }],
+                        "messages": [{"role": "user", "content": "summarize"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(oai_strip.status(), StatusCode::OK);
+    let cap4 = svc.captured.lock().unwrap().last().cloned().unwrap();
+    assert!(!cap4.keep_tool_prefix);
+    assert!(cap4.prompt_tools.is_empty());
+}
+
+#[tokio::test]
+async fn stage_c_tool_call_aborted_after_start_emits_sse_error_and_open_block_id_checked() {
+    let abort_svc = Arc::new(StageCMockService::new(|_req| {
+        let (tx, rx) = mpsc::channel(32);
+        tokio::spawn(async move {
+            let _ = tx
+                .send(GenerationEvent::PromptUsage {
+                    prompt_tokens: 40,
+                    cached_tokens: 10,
+                })
+                .await;
+            let _ = tx
+                .send(GenerationEvent::ToolCallStart {
+                    index: 0,
+                    id: "call_1".to_string(),
+                    name: "edit_file".to_string(),
+                })
+                .await;
+            let _ = tx
+                .send(GenerationEvent::ToolCallArgsDelta {
+                    index: 0,
+                    id: "call_wrong".to_string(),
+                    delta: "{\"bad\":true}".to_string(),
+                })
+                .await;
+            let _ = tx
+                .send(GenerationEvent::ToolCallArgsDelta {
+                    index: 0,
+                    id: "call_1".to_string(),
+                    delta: "{\"path\":\"src".to_string(),
+                })
+                .await;
+            let _ = tx
+                .send(GenerationEvent::Abort {
+                    reason: AbortReason::RetryableToolFailure,
+                    usage: TokenUsage {
+                        prompt_tokens: 40,
+                        completion_tokens: 8,
+                    },
+                })
+                .await;
+        });
+        Ok(rx)
+    }));
+    let abort_app = build_router(Arc::clone(&abort_svc));
+
+    let anth_resp = abort_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .header("x-request-id", "stagec-anth-tool-abort")
+                .body(Body::from(
+                    json!({
+                        "model": "mistral5",
+                        "max_tokens": 64,
+                        "stream": true,
+                        "messages": [{"role": "user", "content": "edit"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let anth_raw = String::from_utf8(
+        anth_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!anth_raw.contains("bad"));
+    assert!(!anth_raw.contains("\"stop_reason\":\"max_tokens\""));
+    let anth_frames = parse_sse(&anth_raw);
+    assert!(anth_frames.iter().any(|(ev, data)| {
+        ev.as_deref() == Some("error")
+            && serde_json::from_str::<Value>(data).unwrap()["error"]["type"] == "api_error"
+    }));
+    let mon_anth = abort_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/ui/requests/stagec-anth-tool-abort")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let mon_anth_val: Value =
+        serde_json::from_slice(&mon_anth.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(mon_anth_val["status"], "error");
+    assert_eq!(mon_anth_val["http_status"], 500);
+
+    let oai_resp = abort_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("x-request-id", "stagec-oai-tool-abort")
+                .body(Body::from(
+                    json!({
+                        "model": "mistral5",
+                        "stream": true,
+                        "messages": [{"role": "user", "content": "edit"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let oai_raw = String::from_utf8(
+        oai_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!oai_raw.contains("\"finish_reason\":\"length\""));
+    assert!(oai_raw.contains("\"type\":\"api_error\""));
+    assert!(oai_raw.contains("[DONE]"));
+
+    let max_tok_svc = Arc::new(StageCMockService::new(|_req| {
+        let (tx, rx) = mpsc::channel(16);
+        tokio::spawn(async move {
+            let _ = tx
+                .send(GenerationEvent::PromptUsage {
+                    prompt_tokens: 20,
+                    cached_tokens: 5,
+                })
+                .await;
+            let _ = tx.send(GenerationEvent::TextDelta("cut".to_string())).await;
+            let _ = tx
+                .send(GenerationEvent::Abort {
+                    reason: AbortReason::MaxTokens,
+                    usage: TokenUsage {
+                        prompt_tokens: 20,
+                        completion_tokens: 1,
+                    },
+                })
+                .await;
+        });
+        Ok(rx)
+    }));
+    let max_resp = build_router(max_tok_svc)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "mistral5",
+                        "max_tokens": 1,
+                        "stream": true,
+                        "messages": [{"role": "user", "content": "hi"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let max_raw = String::from_utf8(
+        max_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(max_raw.contains("\"stop_reason\":\"max_tokens\""));
+}
+
+#[tokio::test]
+async fn stage_c_disconnect_during_blocking_generate_cancels_and_cleans_monitor() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(AtomicBool::new(false));
+    let seen_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+
+    let entered_c = Arc::clone(&entered);
+    let release_c = Arc::clone(&release);
+    let seen_c = Arc::clone(&seen_cancel);
+    let svc = Arc::new(StageCMockService::new(move |req| {
+        *seen_c.lock().unwrap() = Some(Arc::clone(&req.cancel));
+        entered_c.notify_one();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !req.cancel.load(Ordering::Acquire)
+            && !release_c.load(Ordering::Acquire)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Err(ServerError::ServiceUnavailable("cancelled".to_string()))
+    }));
+    let app = build_router(Arc::clone(&svc));
+
+    for (uri, req_id, body) in [
+        (
+            "/v1/messages",
+            "stagec-disconnect-anth",
+            json!({
+                "model": "mistral5",
+                "max_tokens": 32,
+                "stream": true,
+                "messages": [{"role": "user", "content": "slow load"}]
+            }),
+        ),
+        (
+            "/v1/chat/completions",
+            "stagec-disconnect-oai",
+            json!({
+                "model": "mistral5",
+                "stream": true,
+                "messages": [{"role": "user", "content": "slow load"}]
+            }),
+        ),
+    ] {
+        *seen_cancel.lock().unwrap() = None;
+        let app_req = app.clone();
+        let fut = tokio::spawn(async move {
+            let _ = app_req
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .header("x-request-id", req_id)
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await;
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+            .await
+            .expect("generate did not start");
+        fut.abort();
+        let _ = fut.await;
+
+        let cancel_flag = seen_cancel.lock().unwrap().clone().unwrap();
+        assert!(
+            cancel_flag.load(Ordering::Acquire),
+            "disconnect during blocking generate must set cancel for {uri}"
+        );
+
+        let detail = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/ui/requests/{req_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(detail.status(), StatusCode::OK);
+        let detail_val: Value =
+            serde_json::from_slice(&detail.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(detail_val["status"], "cancelled");
+        assert_eq!(detail_val["http_status"], 499);
+
+        let state_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/ui/state")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let state_val: Value =
+            serde_json::from_slice(&state_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(state_val["active_requests"].as_array().unwrap().is_empty());
+    }
+    release.store(true, Ordering::Release);
+}
+
+#[tokio::test]
+async fn stage_c_ui_cancel_finishes_with_499_cancelled_not_500_api_error() {
+    use std::sync::atomic::Ordering;
+
+    let svc = Arc::new(StageCMockService::new(|req| {
+        let cancel = Arc::clone(&req.cancel);
+        let (tx, rx) = mpsc::channel(16);
+        tokio::spawn(async move {
+            let _ = tx
+                .send(GenerationEvent::PromptUsage {
+                    prompt_tokens: 20,
+                    cached_tokens: 0,
+                })
+                .await;
+            let _ = tx
+                .send(GenerationEvent::TextDelta("working".to_string()))
+                .await;
+            for _ in 0..200 {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+        Ok(rx)
+    }));
+    let app = build_router(svc);
+
+    for (uri, req_id, body) in [
+        (
+            "/v1/messages",
+            "stagec-ui-cancel-anth",
+            json!({
+                "model": "mistral5",
+                "max_tokens": 64,
+                "stream": true,
+                "messages": [{"role": "user", "content": "wait"}]
+            }),
+        ),
+        (
+            "/v1/chat/completions",
+            "stagec-ui-cancel-oai",
+            json!({
+                "model": "mistral5",
+                "stream": true,
+                "messages": [{"role": "user", "content": "wait"}]
+            }),
+        ),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .header("x-request-id", req_id)
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let cancel_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/ui/requests/{req_id}/cancel"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancel_resp.status(), StatusCode::OK);
+
+        let body_raw = String::from_utf8(
+            resp.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!body_raw.contains("api_error"));
+
+        let detail = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/ui/requests/{req_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let detail_val: Value =
+            serde_json::from_slice(&detail.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(detail_val["status"], "cancelled");
+        assert_eq!(detail_val["http_status"], 499);
+    }
 }

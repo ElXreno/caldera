@@ -299,6 +299,10 @@ def stream_anthropic(host: str, port: int, payload: dict, timeout: float = 180.0
     body = json.dumps(req).encode("utf-8")
     events: list[str] = []
     text_parts: list[str] = []
+    input_json_parts: list[str] = []
+    tool_use_names: list[str] = []
+    start_usage: dict = {}
+    start_model: str | None = None
     usage: dict = {}
     stop_reason: str | None = None
 
@@ -336,12 +340,21 @@ def stream_anthropic(host: str, port: int, payload: dict, timeout: float = 180.0
                     continue
                 if cur_ev == "message_start":
                     msg = obj.get("message") or {}
+                    if isinstance(msg.get("model"), str):
+                        start_model = msg["model"]
                     if isinstance(msg.get("usage"), dict):
+                        start_usage = dict(msg["usage"])
                         usage.update(msg["usage"])
+                elif cur_ev == "content_block_start":
+                    cb = obj.get("content_block") or {}
+                    if cb.get("type") == "tool_use" and isinstance(cb.get("name"), str):
+                        tool_use_names.append(cb["name"])
                 elif cur_ev == "content_block_delta":
                     delta = obj.get("delta") or {}
                     if delta.get("type") == "text_delta":
                         text_parts.append(delta.get("text", ""))
+                    elif delta.get("type") == "input_json_delta":
+                        input_json_parts.append(delta.get("partial_json", ""))
                 elif cur_ev == "message_delta":
                     delta = obj.get("delta") or {}
                     if delta.get("stop_reason"):
@@ -355,7 +368,11 @@ def stream_anthropic(host: str, port: int, payload: dict, timeout: float = 180.0
     return {
         "status": 200,
         "events": events,
+        "model": start_model,
         "text": "".join(text_parts),
+        "tool_use_names": tool_use_names,
+        "input_json_deltas": input_json_parts,
+        "start_usage": start_usage,
         "usage": usage,
         "stop_reason": stop_reason,
     }
@@ -1357,6 +1374,113 @@ def run_model_scenarios(
             )
             detail_parts.append(f"rerank={st_r} top_idx={rr_res[0].get('index') if rr_res else None}")
         rec("11_aux_under_active_llm", "PASS" if (emb_ok and rr_ok) else "FAIL", " ".join(detail_parts))
+
+    alias_req = (model_cfg.get("aliases") or [model_id])[0]
+    anth_tools = [
+        {
+            "name": "lookup_host",
+            "description": "Look up metadata for a host by name.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "hostname": {"type": "string"},
+                    "include_metrics": {"type": "boolean"},
+                },
+                "required": ["hostname"],
+                "additionalProperties": False,
+            },
+        }
+    ]
+    shared_prefix = build_prefix_turn1()
+    r_c1 = stream_anthropic(
+        host,
+        port,
+        {
+            "model": alias_req,
+            "max_tokens": 96,
+            "temperature": 0.0,
+            "tools": anth_tools,
+            "tool_choice": {"type": "any"},
+            "messages": [
+                {"role": "user", "content": shared_prefix + "\nCall lookup_host for alpha-node."}
+            ],
+        },
+    )
+    canonical_ok = r_c1["status"] == 200 and r_c1.get("model") == model_id
+    deltas_joined = "".join(r_c1.get("input_json_deltas") or [])
+    delta_json_ok = False
+    if r_c1["status"] == 200 and "lookup_host" in (r_c1.get("tool_use_names") or []) and deltas_joined:
+        try:
+            parsed_args = json.loads(deltas_joined)
+            delta_json_ok = isinstance(parsed_args, dict) and "hostname" in parsed_args
+        except Exception:
+            delta_json_ok = False
+    r_c2 = stream_anthropic(
+        host,
+        port,
+        {
+            "model": model_id,
+            "max_tokens": 32,
+            "temperature": 0.0,
+            "tools": anth_tools,
+            "tool_choice": {"type": "none"},
+            "messages": [
+                {"role": "user", "content": shared_prefix + "\nCall lookup_host for alpha-node."},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_stagec",
+                            "name": "lookup_host",
+                            "input": {"hostname": "alpha-node"},
+                        }
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_stagec", "content": "status=up"},
+                        {"type": "text", "text": "Summarize status in three words."},
+                    ],
+                },
+            ],
+        },
+    )
+    start_cached = int((r_c2.get("start_usage") or {}).get("cache_read_input_tokens") or 0)
+    cache_start_ok = r_c2["status"] == 200 and start_cached >= 1000
+
+    warm_ok = True
+    warm_detail = "skip_cpu"
+    if not is_cpu:
+        st_dem, _, _ = http_json(
+            host, port, "POST", f"/v1/control/models/{urllib.parse.quote(model_id, safe='')}/demote", timeout=60.0
+        )
+        if st_dem == 200:
+            r_prom = stream_openai(
+                host,
+                port,
+                {
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": "Reply with one word: READY."}],
+                    "max_tokens": 16,
+                    "temperature": 0.0,
+                    "reasoning_effort": "none",
+                },
+                timeout=120.0,
+            )
+            warm_ok = r_prom["status"] == 200 and bool(r_prom.get("content", "").strip())
+            warm_detail = f"demote=200 promote={r_prom['status']}"
+        else:
+            warm_ok = False
+            warm_detail = f"demote={st_dem}"
+
+    ok_11b = canonical_ok and delta_json_ok and cache_start_ok and warm_ok
+    rec(
+        "11b_stage_c_daily_driver",
+        "PASS" if ok_11b else "FAIL",
+        f"canon={canonical_ok}({r_c1.get('model')}) delta_json={delta_json_ok} start_cached={start_cached} warm={warm_detail}",
+    )
 
     all_logs_after = server.log_slice(log_start) if server else []
     post_nvml_ex = sum(1 for ln in all_logs_after if "nvml shrink exhausted" in ln)

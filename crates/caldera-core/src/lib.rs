@@ -19,19 +19,21 @@ pub use daemon::{
 };
 pub use engine::{
     Abl4State, BackendRuntimeView, BackendSlotHost, BatchCoordinator, CalderaEngine,
-    DebugTapSettings, DecodeStepOut, DraftChanceCalib, EngineSlotSnapshot, EngineStartupInfo,
-    EngineTelemetry, EngineUiSnapshot, IdleReleaseResult, LoraState, Mistral5EngineProfile,
-    MtpBenchStats, NvmlPendingShrink, ParkedLegacyEntry, ParkedV3Hit, PriorityGate, PriorityLease,
-    RunResult, SeqSlotLease, SeqSlotTracker, StepTokenInfo, TokenStepDecision, V3_CKPT_MAGIC,
-    V3_PAGE_MAGIC, V3CheckpointHeader, V3DiskCkpt, V3PagedPrefixStore, V3ParkWriteOp, V3ParkWriter,
+    ClosureMaskProvider, DebugTapSettings, DecodeStepOut, DraftChanceCalib, EngineSlotSnapshot,
+    EngineStartupInfo, EngineTelemetry, EngineUiSnapshot, GpuTokenConstraintCheck,
+    IdleReleaseResult, LogitConstraintProvider, LoraState, Mistral5EngineProfile, MtpBenchStats,
+    NvmlPendingShrink, ParkedLegacyEntry, ParkedV3Hit, PriorityGate, PriorityLease, RunResult,
+    SeqSlotLease, SeqSlotTracker, StepTokenInfo, TokenStepDecision, V3_CKPT_MAGIC, V3_PAGE_MAGIC,
+    V3CheckpointHeader, V3DiskCkpt, V3PagedPrefixStore, V3ParkWriteOp, V3ParkWriter,
     VerifySessionGuard, VramPressureState, capture_cpu_golden_trace, decode_v3_ckpt_bytes,
     decode_v3_page_bytes, encode_v3_ckpt_bytes, encode_v3_page_bytes, find_best_parked_v3,
     park_prefix_v3, poll_vram_pressure_for_model, resolved_kv_dtype_for_policy, restore_prefix_v3,
-    run_generation_generic, sanitize_model_id, v3_ckpt_path, v3_model_root, v3_page_path,
-    vram_exceeds_quota,
+    run_generation_generic, run_generation_generic_constrained, sample_logits_constrained,
+    sanitize_model_id, v3_ckpt_path, v3_model_root, v3_page_path, vram_exceeds_quota,
 };
 pub use sampler::{
-    SamplingParams, apply_token_penalties, sample_next_token, sample_next_token_checked,
+    SamplingParams, TokenConstraint, apply_token_penalties, sample_next_token,
+    sample_next_token_checked, sample_next_token_constrained,
 };
 
 #[derive(Debug, Error)]

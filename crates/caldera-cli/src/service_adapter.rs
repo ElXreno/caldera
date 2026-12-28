@@ -1,16 +1,17 @@
 use crate::registry::ModelRegistryService;
 use caldera_codec::{
     ChatCodec, ChatDialect, ChatRenderRequest, CodecError, GrammarEngine, ImageAttachment,
-    LazyGrammarConfig, LoopBreakerMode, MaskAction, ParseEvent, RecoveryAction,
-    StreamingToolParser, ToolParserConfig, apply_mask_to_logits, unclosed_think_close_tag,
-    validate_image_bytes,
+    LazyGrammarConfig, LazyGrammarController, LoopBreakerMode, MaskActionRef, ParseEvent,
+    RecoveryAction, StreamingToolParser, TokenAllowCheck, ToolParserConfig,
+    unclosed_think_close_tag, validate_image_bytes,
 };
 use caldera_core::daemon::DaemonRuntimeHook;
 use caldera_core::{
     CalderaEngine, DaemonRuntime, DaemonRuntimeSnapshot, DebugTapSettings, EngineError,
-    RequestPriority, SamplingParams, TokenStepDecision,
+    GpuTokenConstraintCheck, LogitConstraintProvider, RequestPriority, SamplingParams,
+    TokenConstraint, TokenStepDecision, sample_logits_constrained,
 };
-use caldera_cuda::{CudaRuntime, NvrtcGemmBackend, VramBroker};
+use caldera_cuda::{CudaRuntime, DeviceRuntimeLease, NvrtcGemmBackend, VramBroker};
 use caldera_hal::{DType, EvictionTier, VramAction, VramSnapshot, log_warn, read_mem_snapshot};
 use caldera_models::{
     AuxQwen3Config, CpuEmbedderModel, CpuRerankerModel, EmbedderModel, ModelError, RerankerModel,
@@ -311,6 +312,8 @@ struct AuxCudaState {
     gemm: Arc<NvrtcGemmBackend>,
     vram_broker: Arc<VramBroker>,
     rt: Arc<CudaRuntime>,
+    #[allow(dead_code)]
+    device_lease: DeviceRuntimeLease,
 }
 
 struct AuxModelMeta {
@@ -768,6 +771,9 @@ impl AuxModelsHost {
                 .record_accounted_bytes(EvictionTier::AccountedPinned, pinned as isize);
         }
 
+        let device_lease = daemon
+            .acquire_device_lease()
+            .map_err(|e| format!("cuda device lease failed: {e}"))?;
         let state = Arc::new(Mutex::new(AuxLoadedState {
             reranker,
             embedder,
@@ -775,6 +781,7 @@ impl AuxModelsHost {
                 gemm,
                 vram_broker,
                 rt,
+                device_lease,
             }),
             tracked_host_bytes: pinned,
         }));
@@ -971,10 +978,14 @@ impl AuxModelsHost {
             rr.set_vram_cache_suppressed(suppressed);
             st.reranker = Some(rr);
         }
+        let device_lease = daemon
+            .acquire_device_lease()
+            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
         st.cuda = Some(AuxCudaState {
             gemm,
             vram_broker,
             rt,
+            device_lease,
         });
         let new_pinned = st
             .embedder
@@ -1722,12 +1733,236 @@ struct InFlightGuard {
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         if !self.request_id.is_empty() {
-            self.active_cancels.lock().unwrap().remove(&self.request_id);
+            self.active_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.request_id);
         }
         if let Some((epoch, ref last_ms)) = self.activity_clock {
             last_ms.store(epoch.elapsed().as_millis() as u64, Ordering::Release);
         }
         self.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct ServiceConstraintProvider<'a> {
+    step_counter: &'a RefCell<usize>,
+    step0_allowed: Option<&'a [u32]>,
+    pending_banned_tokens: &'a RefCell<Vec<u32>>,
+    grammar_ctrl: &'a RefCell<Option<LazyGrammarController>>,
+    grammar_stopped: &'a RefCell<bool>,
+    eos_ids: &'a [u32],
+}
+
+impl LogitConstraintProvider for ServiceConstraintProvider<'_> {
+    fn is_active(&mut self) -> bool {
+        (*self.step_counter.borrow() == 0 && self.step0_allowed.is_some())
+            || !self.pending_banned_tokens.borrow().is_empty()
+            || self
+                .grammar_ctrl
+                .borrow()
+                .as_ref()
+                .is_some_and(|ctrl| ctrl.is_active())
+    }
+
+    fn check_gpu_token(&mut self, token_id: u32) -> Result<GpuTokenConstraintCheck, EngineError> {
+        let step0 = if *self.step_counter.borrow() == 0 {
+            self.step0_allowed
+        } else {
+            None
+        };
+        if let Some(allowed) = step0
+            && !allowed.contains(&token_id)
+        {
+            return Ok(GpuTokenConstraintCheck::NeedLogits);
+        }
+        if self.pending_banned_tokens.borrow().contains(&token_id) {
+            return Ok(GpuTokenConstraintCheck::NeedLogits);
+        }
+        let check = if let Some(ref mut ctrl) = *self.grammar_ctrl.borrow_mut() {
+            match ctrl.check_token_allowed(token_id) {
+                Ok(TokenAllowCheck::Unconstrained) => GpuTokenConstraintCheck::Unconstrained,
+                Ok(TokenAllowCheck::Allowed) => GpuTokenConstraintCheck::Allowed,
+                Ok(TokenAllowCheck::ForceToken(ft)) => {
+                    let step0_ok = step0.is_none_or(|allowed| allowed.contains(&ft));
+                    let banned_ok = !self.pending_banned_tokens.borrow().contains(&ft);
+                    if step0_ok && banned_ok {
+                        GpuTokenConstraintCheck::ForceToken(ft)
+                    } else {
+                        GpuTokenConstraintCheck::NeedLogits
+                    }
+                }
+                Ok(TokenAllowCheck::Denied) => GpuTokenConstraintCheck::NeedLogits,
+                Ok(TokenAllowCheck::Stop) => {
+                    *self.grammar_stopped.borrow_mut() = true;
+                    GpuTokenConstraintCheck::Stop
+                }
+                Err(e) => {
+                    log_warn("grammar", &format!("check_token_allowed failed: {e}"));
+                    GpuTokenConstraintCheck::Unconstrained
+                }
+            }
+        } else if step0.is_some() || !self.pending_banned_tokens.borrow().is_empty() {
+            GpuTokenConstraintCheck::Allowed
+        } else {
+            GpuTokenConstraintCheck::Unconstrained
+        };
+        Ok(check)
+    }
+
+    fn check_forced_token(&mut self) -> Result<Option<u32>, EngineError> {
+        if (*self.step_counter.borrow() == 0 && self.step0_allowed.is_some())
+            || !self.pending_banned_tokens.borrow().is_empty()
+        {
+            return Ok(None);
+        }
+        if let Some(ref mut ctrl) = *self.grammar_ctrl.borrow_mut() {
+            match ctrl.compute_mask_ref() {
+                Ok(MaskActionRef::ForceToken(ft)) => Ok(Some(ft)),
+                Ok(MaskActionRef::Stop) => {
+                    *self.grammar_stopped.borrow_mut() = true;
+                    Ok(self.eos_ids.first().copied())
+                }
+                Ok(MaskActionRef::AllowedBits(_) | MaskActionRef::Unconstrained) => Ok(None),
+                Err(e) => {
+                    log_warn("grammar", &format!("compute_mask_ref failed: {e}"));
+                    Ok(None)
+                }
+            }
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn sample_from_logits(
+        &mut self,
+        logits: &mut [f32],
+        history: &[u32],
+        params: &SamplingParams,
+        step: u64,
+    ) -> Result<(u32, f32), EngineError> {
+        let extra_banned: Vec<u32> = self.pending_banned_tokens.borrow_mut().drain(..).collect();
+        let step0 = if *self.step_counter.borrow() == 0 {
+            self.step0_allowed
+        } else {
+            None
+        };
+        if let Some(allowed) = step0 {
+            if let Some(ref mut ctrl) = *self.grammar_ctrl.borrow_mut() {
+                match ctrl.compute_mask_ref() {
+                    Ok(MaskActionRef::AllowedBits(bits)) => {
+                        let filtered: Vec<u32> = allowed
+                            .iter()
+                            .copied()
+                            .filter(|&tok| {
+                                let idx = tok as usize;
+                                let w = idx >> 5;
+                                w < bits.len() && ((bits[w] >> (idx & 31)) & 1) != 0
+                            })
+                            .collect();
+                        return sample_logits_constrained(
+                            logits,
+                            history,
+                            TokenConstraint::AllowedList {
+                                tokens: filtered.as_slice(),
+                                banned: &extra_banned,
+                            },
+                            params,
+                            step,
+                        );
+                    }
+                    Ok(MaskActionRef::ForceToken(ft)) => {
+                        let constraint = if allowed.contains(&ft)
+                            && !extra_banned.contains(&ft)
+                            && (ft as usize) < logits.len()
+                        {
+                            TokenConstraint::ForceToken(ft)
+                        } else {
+                            TokenConstraint::AllowedList {
+                                tokens: &[],
+                                banned: &extra_banned,
+                            }
+                        };
+                        return sample_logits_constrained(
+                            logits, history, constraint, params, step,
+                        );
+                    }
+                    Ok(MaskActionRef::Stop) => {
+                        *self.grammar_stopped.borrow_mut() = true;
+                        if let Some(&eos) = self.eos_ids.first() {
+                            return Ok((eos, 1.0));
+                        }
+                    }
+                    Ok(MaskActionRef::Unconstrained) => {}
+                    Err(e) => {
+                        log_warn("grammar", &format!("compute_mask_ref failed: {e}"));
+                    }
+                }
+            }
+            return sample_logits_constrained(
+                logits,
+                history,
+                TokenConstraint::AllowedList {
+                    tokens: allowed,
+                    banned: &extra_banned,
+                },
+                params,
+                step,
+            );
+        }
+
+        if let Some(ref mut ctrl) = *self.grammar_ctrl.borrow_mut() {
+            match ctrl.compute_mask_ref() {
+                Ok(MaskActionRef::ForceToken(ft)) => {
+                    let constraint = if !extra_banned.contains(&ft) && (ft as usize) < logits.len()
+                    {
+                        TokenConstraint::ForceToken(ft)
+                    } else {
+                        TokenConstraint::AllowedList {
+                            tokens: &[],
+                            banned: &extra_banned,
+                        }
+                    };
+                    return sample_logits_constrained(logits, history, constraint, params, step);
+                }
+                Ok(MaskActionRef::AllowedBits(bits)) => {
+                    return sample_logits_constrained(
+                        logits,
+                        history,
+                        TokenConstraint::AllowedBitset {
+                            bits,
+                            banned: &extra_banned,
+                        },
+                        params,
+                        step,
+                    );
+                }
+                Ok(MaskActionRef::Stop) => {
+                    *self.grammar_stopped.borrow_mut() = true;
+                    if let Some(&eos) = self.eos_ids.first() {
+                        return Ok((eos, 1.0));
+                    }
+                }
+                Ok(MaskActionRef::Unconstrained) => {}
+                Err(e) => {
+                    log_warn("grammar", &format!("compute_mask_ref failed: {e}"));
+                }
+            }
+        }
+
+        for tok in extra_banned {
+            let idx = tok as usize;
+            if idx < logits.len() {
+                logits[idx] = f32::NEG_INFINITY;
+            }
+        }
+        sample_logits_constrained(
+            logits,
+            history,
+            TokenConstraint::Unconstrained,
+            params,
+            step,
+        )
     }
 }
 
@@ -1878,7 +2113,10 @@ impl EngineService {
 
     pub fn mark_retired(&self) {
         self.retired.store(true, Ordering::Release);
-        let cancels = self.active_cancels.lock().unwrap();
+        let cancels = self
+            .active_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for c in cancels.values() {
             c.store(true, Ordering::Release);
         }
@@ -1980,6 +2218,15 @@ impl InferenceService for DeferredEngineService {
             Some(ReadyService::Engine(svc)) => svc.served_model_name(),
             Some(ReadyService::AuxOnly(svc)) => svc.served_model_name(),
             Some(ReadyService::Registry(svc)) => svc.served_model_name(),
+            None => self.served_model_name.clone(),
+        }
+    }
+
+    fn resolve_model_name(&self, requested: &str) -> Option<String> {
+        match self.inner.read().unwrap().as_ref() {
+            Some(ReadyService::Engine(svc)) => svc.resolve_model_name(requested),
+            Some(ReadyService::AuxOnly(svc)) => svc.resolve_model_name(requested),
+            Some(ReadyService::Registry(svc)) => svc.resolve_model_name(requested),
             None => self.served_model_name.clone(),
         }
     }
@@ -2431,10 +2678,10 @@ impl InferenceService for EngineService {
         }
 
         let vocab = self.engine.config().vocab_size as u32;
-        for t in &mut prompt_tokens {
-            if *t >= vocab {
-                *t %= vocab.max(1);
-            }
+        if let Some(&bad_tok) = prompt_tokens.iter().find(|&&t| t >= vocab) {
+            return Err(ServerError::BadRequest(format!(
+                "prompt contains out-of-range token id {bad_tok} >= vocab_size {vocab}"
+            )));
         }
 
         let dialect = self.codec.dialect();
@@ -2527,7 +2774,7 @@ impl InferenceService for EngineService {
         if !request_id.is_empty() {
             self.active_cancels
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .insert(request_id.clone(), Arc::clone(&cancel_flag));
         }
         self.in_flight.fetch_add(1, Ordering::AcqRel);
@@ -2543,15 +2790,14 @@ impl InferenceService for EngineService {
 
         tokio::task::spawn_blocking(move || {
             let _in_flight = in_flight_guard;
-            let _ = tx.blocking_send(GenerationEvent::PromptUsage {
-                prompt_tokens: prompt_len,
-            });
+            let prompt_usage_sent = RefCell::new(false);
 
             let eos_ids = codec.eos_token_ids().to_vec();
             let mut sampling = initial_sampling;
             let mut completion_tokens: u32;
             let mut saw_tool_calls = false;
             let mut aborted = false;
+            let mut loop_terminated = false;
             let mut hit_eos = false;
             let mut hit_stop_seq: Option<String> = None;
             let mut emitted_any_client_event = false;
@@ -2585,24 +2831,31 @@ impl InferenceService for EngineService {
                 let allow_thinking_first = req.enable_thinking
                     && !disable_mistral_think
                     && (start_think_close.is_some() || step0_allowed.is_some());
+                let thinking_enabled_eff = req.enable_thinking && !disable_mistral_think;
 
                 let grammar_ctrl = RefCell::new(if let Some(ref ge) = grammar_engine {
                     let built = if !active_tools.is_empty() {
                         let cfg = match &req.tool_choice {
                             ToolChoice::Any | ToolChoice::Tool(_) => {
-                                LazyGrammarConfig::forced_tool_calls(
+                                let base = LazyGrammarConfig::forced_tool_calls(
                                     codec.dialect(),
                                     active_tools.clone(),
                                     allow_thinking_first,
-                                )
+                                );
+                                if thinking_enabled_eff && !allow_thinking_first {
+                                    base.with_optional_think(true)
+                                } else {
+                                    base
+                                }
                             }
                             _ => {
                                 if let Some(ref schema) = req.json_schema {
-                                    LazyGrammarConfig::tool_calls_or_json_schema(
+                                    LazyGrammarConfig::tool_calls_or_json_schema_with_thinking(
                                         codec.dialect(),
                                         active_tools.clone(),
                                         schema.clone(),
                                         start_think_close.is_some(),
+                                        thinking_enabled_eff,
                                     )
                                 } else {
                                     LazyGrammarConfig::for_tool_calls(
@@ -2614,10 +2867,11 @@ impl InferenceService for EngineService {
                         };
                         ge.create_lazy_controller(cfg).ok()
                     } else if let Some(ref schema) = req.json_schema {
-                        ge.create_lazy_controller(LazyGrammarConfig::json_schema_after_think(
+                        ge.create_lazy_controller(LazyGrammarConfig::json_schema_with_thinking(
                             codec.dialect(),
                             schema.clone(),
                             start_think_close.is_some(),
+                            thinking_enabled_eff,
                         ))
                         .ok()
                     } else {
@@ -2653,7 +2907,24 @@ impl InferenceService for EngineService {
                 let mut prefill_cb = |done: u32, total: u32, tok_s: f64| {
                     let _ = tx.try_send(GenerationEvent::PrefillProgress { done, total, tok_s });
                 };
-                let res = engine.run_generation_controlled(
+                let mut prefill_done_cb = |cached_tokens: u32| {
+                    if !*prompt_usage_sent.borrow() {
+                        *prompt_usage_sent.borrow_mut() = true;
+                        let _ = tx.blocking_send(GenerationEvent::PromptUsage {
+                            prompt_tokens: prompt_len,
+                            cached_tokens,
+                        });
+                    }
+                };
+                let mut constraint_provider = ServiceConstraintProvider {
+                    step_counter: &step_counter,
+                    step0_allowed: step0_allowed.as_deref(),
+                    pending_banned_tokens: &pending_banned_tokens,
+                    grammar_ctrl: &grammar_ctrl,
+                    grammar_stopped: &grammar_stopped,
+                    eos_ids: &eos_ids,
+                };
+                let res = engine.run_generation_constrained(
                     &prompt_tokens,
                     &prompt_images,
                     max_new_tokens,
@@ -2664,52 +2935,11 @@ impl InferenceService for EngineService {
                     allow_paired_spec,
                     Some(Arc::clone(&cancel_flag)),
                     Some(&mut prefill_cb),
-                    || {
-                        (*step_counter.borrow() == 0 && step0_allowed.is_some())
-                            || !pending_banned_tokens.borrow().is_empty()
-                            || grammar_ctrl
-                                .borrow()
-                                .as_ref()
-                                .is_some_and(|ctrl| ctrl.is_active())
-                    },
-                    |logits| {
-                        if *step_counter.borrow() == 0
-                            && let Some(ref allowed) = step0_allowed
-                        {
-                            for (idx, v) in logits.iter_mut().enumerate() {
-                                if !allowed.contains(&(idx as u32)) {
-                                    *v = f32::NEG_INFINITY;
-                                }
-                            }
-                        }
-                        for tok in pending_banned_tokens.borrow_mut().drain(..) {
-                            let idx = tok as usize;
-                            if idx < logits.len() {
-                                logits[idx] = f32::NEG_INFINITY;
-                            }
-                        }
-                        if let Some(ref mut ctrl) = *grammar_ctrl.borrow_mut() {
-                            match ctrl.compute_mask() {
-                                Ok(MaskAction::Mask(mask)) => {
-                                    apply_mask_to_logits(&mask, logits);
-                                }
-                                Ok(MaskAction::Stop) => {
-                                    *grammar_stopped.borrow_mut() = true;
-                                    if let Some(&eos) = eos_ids.first() {
-                                        for (idx, v) in logits.iter_mut().enumerate() {
-                                            if idx as u32 != eos {
-                                                *v = f32::NEG_INFINITY;
-                                            }
-                                        }
-                                    }
-                                }
-                                Ok(MaskAction::Unconstrained) | Err(_) => {}
-                            }
-                        }
-                        Ok(())
-                    },
+                    Some(&mut prefill_done_cb),
+                    &mut constraint_provider,
                     |info| {
                         *step_counter.borrow_mut() += 1;
+                        pending_banned_tokens.borrow_mut().clear();
                         if *grammar_stopped.borrow() || eos_ids.contains(&info.token_id) {
                             hit_eos = true;
                             return Ok(TokenStepDecision::Stop);
@@ -2766,28 +2996,42 @@ impl InferenceService for EngineService {
                                 }
                                 if effective_rb > 0
                                     && let Some(ref mut ctrl) = *grammar_ctrl.borrow_mut()
+                                    && let Err(e) = ctrl.rollback(effective_rb)
                                 {
-                                    let _ = ctrl.rollback(effective_rb);
+                                    log_warn("grammar", &format!("think-close rollback failed: {e}"));
                                 }
                                 decode_stream = CodecStreamDecoder::new(Arc::clone(&codec));
                                 let close_str = parser
                                     .active_think_close_tag()
                                     .or(start_think_close)
                                     .unwrap_or(tags.think_close);
-                                let close_injected =
-                                    if thinking_streamed && codec.dialect() != ChatDialect::MuseGlimmer
-                                    {
-                                        format!("{close_str}\n")
-                                    } else {
-                                        close_str.to_string()
-                                    };
+                                let expects_structured_after_think =
+                                    grammar_ctrl.borrow().is_some();
+                                let close_injected = if thinking_streamed
+                                    && !expects_structured_after_think
+                                    && codec.dialect() != ChatDialect::MuseGlimmer
+                                {
+                                    format!("{close_str}\n")
+                                } else {
+                                    close_str.to_string()
+                                };
                                 let inject_tokens = codec.encode(&close_injected).unwrap_or_default();
                                 if let Some(ref mut ctrl) = *grammar_ctrl.borrow_mut() {
                                     for &itok in &inject_tokens {
                                         let ipiece = codec.decode_raw(&[itok]).unwrap_or_default();
-                                        let _ = ctrl.commit_token(itok, &ipiece);
+                                        if let Err(e) = ctrl.commit_token(itok, &ipiece) {
+                                            log_warn(
+                                                "grammar",
+                                                &format!(
+                                                    "think-close inject commit_token failed: {e}"
+                                                ),
+                                            );
+                                        }
                                     }
                                 }
+                                completion_tokens = completion_tokens
+                                    .saturating_sub(effective_rb as u32)
+                                    .saturating_add(inject_tokens.len() as u32);
                                 parser.force_exit_thinking();
                                 log_warn(
                                     "loop",
@@ -2801,6 +3045,7 @@ impl InferenceService for EngineService {
                                 });
                             }
                             RecoveryAction::TerminateLoop => {
+                                loop_terminated = true;
                                 log_warn(
                                     "loop",
                                     &format!(
@@ -2813,10 +3058,6 @@ impl InferenceService for EngineService {
                                 rollback_tokens,
                                 retry_temperature,
                             } => {
-                                if let Some(ref mut ctrl) = *grammar_ctrl.borrow_mut() {
-                                    let _ = ctrl.rollback(rollback_tokens);
-                                }
-                                decode_stream = CodecStreamDecoder::new(Arc::clone(&codec));
                                 let offending = if tool_close_tok == Some(info.token_id) {
                                     let back = rollback_tokens.min(recent_tokens.len());
                                     recent_tokens
@@ -2827,13 +3068,41 @@ impl InferenceService for EngineService {
                                     Some(info.token_id)
                                 };
                                 if !retry_used && !emitted_any_client_event {
+                                    if let Some(ref mut ctrl) = *grammar_ctrl.borrow_mut()
+                                        && let Err(e) = ctrl.rollback(rollback_tokens)
+                                    {
+                                        log_warn(
+                                            "grammar",
+                                            &format!("tool retry rollback failed: {e}"),
+                                        );
+                                    }
+                                    decode_stream = CodecStreamDecoder::new(Arc::clone(&codec));
                                     retry_temp = Some(retry_temperature);
                                     failed_tool_token = offending;
                                     return Ok(TokenStepDecision::Stop);
                                 }
-                                if let Some(tok) = offending {
-                                    pending_banned_tokens.borrow_mut().push(tok);
+                                if !saw_tool_calls && rollback_tokens > 0 {
+                                    if let Some(ref mut ctrl) = *grammar_ctrl.borrow_mut()
+                                        && let Err(e) = ctrl.rollback(rollback_tokens)
+                                    {
+                                        log_warn(
+                                            "grammar",
+                                            &format!("in-place tool rollback failed: {e}"),
+                                        );
+                                    }
+                                    decode_stream = CodecStreamDecoder::new(Arc::clone(&codec));
+                                    if let Some(tok) = offending {
+                                        pending_banned_tokens.borrow_mut().push(tok);
+                                    }
+                                    completion_tokens =
+                                        completion_tokens.saturating_sub(rollback_tokens as u32);
+                                    return Ok(TokenStepDecision::RollbackAndInject {
+                                        rollback_tokens,
+                                        inject_tokens: Vec::new(),
+                                    });
                                 }
+                                aborted = true;
+                                return Ok(TokenStepDecision::Stop);
                             }
                             RecoveryAction::AbortToolCall { .. } => {
                                 aborted = true;
@@ -2949,6 +3218,7 @@ impl InferenceService for EngineService {
                 {
                     retry_used = true;
                     aborted = false;
+                    loop_terminated = false;
                     hit_eos = false;
                     hit_stop_seq = None;
                     saw_tool_calls = false;
@@ -2970,6 +3240,13 @@ impl InferenceService for EngineService {
                 Ok(run) => {
                     if cancel_flag.load(Ordering::Acquire) {
                         return;
+                    }
+                    if !*prompt_usage_sent.borrow() {
+                        *prompt_usage_sent.borrow_mut() = true;
+                        let _ = tx.blocking_send(GenerationEvent::PromptUsage {
+                            prompt_tokens: prompt_len,
+                            cached_tokens: run.cached_tokens as u32,
+                        });
                     }
                     if !aborted && hit_stop_seq.is_none() {
                         let tail = stop_filter.flush_remaining();
@@ -3008,6 +3285,12 @@ impl InferenceService for EngineService {
                         let _ = tx.blocking_send(GenerationEvent::Metrics(metrics));
                         let _ = tx.blocking_send(GenerationEvent::Abort {
                             reason: AbortReason::RetryableToolFailure,
+                            usage,
+                        });
+                    } else if loop_terminated {
+                        let _ = tx.blocking_send(GenerationEvent::Metrics(metrics));
+                        let _ = tx.blocking_send(GenerationEvent::Abort {
+                            reason: AbortReason::LoopTerminated,
                             usage,
                         });
                     } else {
@@ -3062,7 +3345,12 @@ impl InferenceService for EngineService {
     }
 
     fn cancel_request(&self, request_id: &str) -> bool {
-        if let Some(flag) = self.active_cancels.lock().unwrap().get(request_id) {
+        if let Some(flag) = self
+            .active_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(request_id)
+        {
             flag.store(true, Ordering::Release);
             true
         } else {
@@ -3219,14 +3507,18 @@ fn resolve_generation_stop(
     completion_tokens: u32,
     max_new_tokens: usize,
 ) -> GenerationStop {
-    if saw_tool_calls {
-        GenerationStop::ToolCalls
-    } else if hit_eos {
-        GenerationStop::Stop
-    } else if hit_stop_seq {
+    if hit_stop_seq {
         GenerationStop::StopSequence
+    } else if hit_eos {
+        if saw_tool_calls {
+            GenerationStop::ToolCalls
+        } else {
+            GenerationStop::Stop
+        }
     } else if hit_max_tokens || completion_tokens as usize >= max_new_tokens {
         GenerationStop::Length
+    } else if saw_tool_calls {
+        GenerationStop::ToolCalls
     } else {
         GenerationStop::Stop
     }
@@ -3361,6 +3653,14 @@ mod tests {
         assert_eq!(
             resolve_generation_stop(true, true, false, false, 8, 8),
             GenerationStop::ToolCalls
+        );
+        assert_eq!(
+            resolve_generation_stop(true, false, true, false, 4, 8),
+            GenerationStop::StopSequence
+        );
+        assert_eq!(
+            resolve_generation_stop(true, false, false, true, 8, 8),
+            GenerationStop::Length
         );
     }
 

@@ -1,4 +1,7 @@
-use crate::sampler::{SamplingParams, apply_token_penalties, sample_next_token_checked};
+use crate::sampler::{
+    SamplingParams, TokenConstraint, apply_token_penalties, sample_next_token_checked,
+    sample_next_token_constrained,
+};
 use crate::{EngineError, RequestPriority};
 use caldera_codec::{ConservativeLoopBreaker, LoopAction};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -77,6 +80,18 @@ impl DraftChanceCalib {
         self.prefuse_depth(max_k, ver_ms, draft_step_ms, r_rate) >= 2
     }
 
+    pub fn observed_rate(&self) -> f64 {
+        if self.mean_n > 0.0 {
+            self.mean_ok / self.mean_n
+        } else {
+            1.0
+        }
+    }
+
+    pub fn observed_samples(&self) -> f64 {
+        self.mean_n
+    }
+
     pub fn prefuse_depth(
         &self,
         max_k: usize,
@@ -84,18 +99,39 @@ impl DraftChanceCalib {
         draft_step_ms: f64,
         r_rate: f64,
     ) -> usize {
-        if max_k < 2 || ver_ms.len() <= 3 || self.mean_n < 6.0 {
-            return 1;
+        self.prefuse_depth_with_floor(max_k, ver_ms, draft_step_ms, r_rate, 1)
+    }
+
+    pub fn prefuse_depth_with_floor(
+        &self,
+        max_k: usize,
+        ver_ms: &[f64],
+        draft_step_ms: f64,
+        r_rate: f64,
+        min_k: usize,
+    ) -> usize {
+        if min_k == 0 && self.mean_n >= 3.5 && self.observed_rate() < 0.20 {
+            return 0;
         }
-        let nq = self.next_rate();
-        if nq < 0.70 {
-            return 1;
-        }
-        let marginal_2 = (ver_ms[3] - ver_ms[2]).max(0.0);
-        if nq * nq > r_rate * (marginal_2 + 0.85 * draft_step_ms) {
-            2
-        } else {
+        let base = if max_k < 2 || ver_ms.len() <= 3 || self.mean_n < 6.0 {
             1
+        } else {
+            let nq = self.next_rate();
+            if nq < 0.70 {
+                1
+            } else {
+                let marginal_2 = (ver_ms[3] - ver_ms[2]).max(0.0);
+                if nq * nq > r_rate * (marginal_2 + 0.85 * draft_step_ms) {
+                    2
+                } else {
+                    1
+                }
+            }
+        };
+        if min_k == 0 {
+            base.min(max_k)
+        } else {
+            base.max(min_k)
         }
     }
 
@@ -1258,6 +1294,27 @@ pub fn sample_logits_checked(
     }
 }
 
+pub fn sample_logits_constrained(
+    logits: &mut [f32],
+    history: &[u32],
+    constraint: TokenConstraint<'_>,
+    params: &SamplingParams,
+    step: u64,
+) -> Result<(u32, f32), EngineError> {
+    if params.has_penalties() && !matches!(constraint, TokenConstraint::ForceToken(_)) {
+        apply_token_penalties(logits, history, params);
+    }
+    if let Some(pair) = sample_next_token_constrained(logits, constraint, params, step) {
+        Ok(pair)
+    } else if let Some(eos) = params.eos_fallback_token {
+        Ok((eos, 1.0))
+    } else {
+        Err(EngineError::Invalid(
+            "all candidate logits are masked or non-finite".to_string(),
+        ))
+    }
+}
+
 pub fn observe_loop_breaker_step(
     loop_breaker: &mut ConservativeLoopBreaker,
     token: u32,
@@ -1668,6 +1725,102 @@ mod tests {
         assert!(high.should_prefuse_two(4, &ver_ms, draft_step_ms, 0.19));
         assert!(high.should_extend(&[(10, 0.94)], 4, &ver_ms, draft_step_ms, 0.19));
         assert!(high.should_extend(&[(10, 0.94), (11, 0.93)], 4, &ver_ms, draft_step_ms, 0.19));
+
+        let mut adversarial = DraftChanceCalib::default();
+        for _ in 0..3 {
+            adversarial.observe(&[0.50], 2, 0);
+        }
+        assert_eq!(
+            adversarial.prefuse_depth_with_floor(4, &ver_ms, draft_step_ms, 0.15, 0),
+            1
+        );
+        adversarial.observe(&[0.50], 2, 0);
+        assert_eq!(
+            adversarial.prefuse_depth_with_floor(4, &ver_ms, draft_step_ms, 0.15, 0),
+            0
+        );
+        assert_eq!(
+            adversarial.prefuse_depth_with_floor(4, &ver_ms, draft_step_ms, 0.15, 1),
+            1
+        );
+        assert_eq!(
+            adversarial.prefuse_depth(4, &ver_ms, draft_step_ms, 0.15),
+            1
+        );
+    }
+
+    #[test]
+    fn sample_logits_constrained_penalties_forced_and_fallback() {
+        let mut logits = vec![2.0f32, 1.9, 0.1, -1.0];
+        let params = SamplingParams {
+            repetition_penalty: 2.0,
+            ..SamplingParams::greedy()
+        };
+        let bits = [0b0011u32];
+        let (tok, _) = sample_logits_constrained(
+            &mut logits,
+            &[0],
+            TokenConstraint::AllowedBitset {
+                bits: &bits,
+                banned: &[],
+            },
+            &params,
+            0,
+        )
+        .unwrap();
+        assert_eq!(tok, 1);
+
+        let mut finite_forced = vec![0.25f32; 4];
+        assert_eq!(
+            sample_logits_constrained(
+                &mut finite_forced,
+                &[2],
+                TokenConstraint::ForceToken(2),
+                &params,
+                0,
+            )
+            .unwrap(),
+            (2, 1.0)
+        );
+        let mut non_finite_forced = vec![f32::NEG_INFINITY; 4];
+        assert!(
+            sample_logits_constrained(
+                &mut non_finite_forced,
+                &[2],
+                TokenConstraint::ForceToken(2),
+                &params,
+                0,
+            )
+            .is_err()
+        );
+        let mut banned_params = SamplingParams::greedy();
+        banned_params.banned_tokens = vec![2];
+        banned_params.eos_fallback_token = Some(3);
+        assert_eq!(
+            sample_logits_constrained(
+                &mut finite_forced,
+                &[],
+                TokenConstraint::ForceToken(2),
+                &banned_params,
+                0,
+            )
+            .unwrap(),
+            (3, 1.0)
+        );
+        let mut empty_mask = vec![1.0f32; 4];
+        assert!(
+            sample_logits_constrained(
+                &mut empty_mask,
+                &[],
+                TokenConstraint::AllowedBitset {
+                    bits: &[0u32],
+                    banned: &[],
+                },
+                &SamplingParams::greedy(),
+                0,
+            )
+            .is_err()
+        );
     }
 
     #[test]

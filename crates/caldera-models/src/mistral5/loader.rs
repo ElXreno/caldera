@@ -13,7 +13,7 @@ use crate::common::arena_host::{
     BasaltUringDiskFallback, DensePlanner, HostTokenEmbd, capture_mem_audit,
     ensure_two_sided_kv_sbs_mapped, lend_free_sbs_to_experts,
     load_host_vmm_experts_from_basalt_with_fallback, reclaim_expert_sbs,
-    two_sided_kv_sbs_need_mapping, upload_dense_slab_from_basalt,
+    two_sided_kv_sbs_need_mapping, upload_dense_slab_from_basalt, usable_live_vmm_slabs,
 };
 use crate::common::kv::{PrefixBundleDims, park_prefix_block_common, restore_prefix_block_common};
 use crate::common::moe::{
@@ -4286,17 +4286,22 @@ impl Mistral5Model {
         self.staging_buf = new_staging_buf;
 
         let target_slabs = if self.is_shared_vram_broker {
-            let snap = self.vram_broker.snapshot();
-            self.vram_broker
-                .max_slabs()
-                .saturating_sub(snap.total_leased_slabs() + snap.transient_slabs)
-                .max(1)
-                .min(self.vram_vmm.slab_count())
+            usable_live_vmm_slabs(&self.rt, &self.vram_broker, self.vram_vmm.slab_count())?
         } else {
             self.vram_vmm.slab_count()
         };
-        self.vram_vmm
-            .regrow_slabs(target_slabs * self.vram_vmm.slab_bytes())?;
+        let slab_bytes = self.vram_vmm.slab_bytes();
+        let mut mapped_slabs = 0usize;
+        for idx in 0..target_slabs {
+            match self.vram_vmm.map_slab(idx) {
+                Ok(_) => mapped_slabs += 1,
+                Err(CudaError::OutOfArena) if mapped_slabs >= 1 => break,
+                Err(e) => return Err(ModelError::Cuda(e)),
+            }
+        }
+        if mapped_slabs == 0 {
+            self.vram_vmm.regrow_slabs(slab_bytes)?;
+        }
         self.arena = TwoSidedSuperblockArena::new(
             self.vram_vmm.base_ptr(),
             self.vram_vmm.reserved_bytes(),

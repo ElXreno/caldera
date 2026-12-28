@@ -470,7 +470,7 @@ impl ApiMonitor {
             message: message.to_string(),
         };
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.logs.len() >= MAX_MONITOR_LOGS {
                 inner.logs.pop_front();
             }
@@ -500,7 +500,7 @@ impl ApiMonitor {
         };
 
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.total_requests = inner.total_requests.saturating_add(1);
             inner.active_rt.insert(
                 id.clone(),
@@ -556,19 +556,29 @@ impl ApiMonitor {
     }
 
     pub fn record_prompt_usage(&self, id: &str, prompt_tokens: u32) {
-        let mut inner = self.inner.lock().unwrap();
+        self.record_prompt_usage_with_cache(id, prompt_tokens, 0);
+    }
+
+    pub fn record_prompt_usage_with_cache(&self, id: &str, prompt_tokens: u32, cached_tokens: u32) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let cached = cached_tokens.min(prompt_tokens);
+        let uncached = prompt_tokens.saturating_sub(cached);
+        if cached > 0 {
+            inner.last_prefill_cached = cached;
+        }
         if let Some(req) = inner.find_mut(id) {
             req.timings.prompt_tokens = prompt_tokens;
+            req.timings.cached_tok = cached;
             if req.timings.prefill_total == 0 {
-                req.timings.prefill_total = prompt_tokens;
-                req.timings.prefill_done = prompt_tokens;
+                req.timings.prefill_total = uncached;
+                req.timings.prefill_done = uncached;
             }
         }
     }
 
     pub fn record_prefill_progress(&self, id: &str, done: u32, total: u32, tok_s: f64) {
         let agg_tok_s = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(rt) = inner.active_rt.get_mut(id)
                 && rt.first_token_at.is_none()
             {
@@ -604,7 +614,7 @@ impl ApiMonitor {
         }
         let now = Instant::now();
         let (win_tok_s, avg_tok_s, agg_tok_s, out_tok) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let mut ttft_ms = None;
             let (win, avg, cnt) = if let Some(rt) = inner.active_rt.get_mut(id) {
                 if rt.first_token_at.is_none() {
@@ -683,7 +693,7 @@ impl ApiMonitor {
     pub fn record_decode_tick(&self, id: &str, tool_preview: &str) {
         let now = Instant::now();
         let (win_tok_s, avg_tok_s, agg_tok_s, out_tok) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let mut ttft_ms = None;
             let (win, avg, cnt) = if let Some(rt) = inner.active_rt.get_mut(id) {
                 if rt.first_token_at.is_none() {
@@ -770,7 +780,7 @@ impl ApiMonitor {
         };
         let now = Instant::now();
         let (win_tok_s, avg_tok_s, agg_tok_s, out_tok) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let (win, avg, cnt) = if let Some(rt) = inner.active_rt.get_mut(id) {
                 while let Some(&front) = rt.recent_ticks.front() {
                     if now.saturating_duration_since(front) > Duration::from_secs(1) {
@@ -839,7 +849,7 @@ impl ApiMonitor {
     ) {
         let finished_at_ms = now_epoch_ms();
         let (duration_ms, timings_out) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let rt = inner.active_rt.remove(id);
             let duration_ms = rt
                 .as_ref()
@@ -975,7 +985,7 @@ impl ApiMonitor {
     }
 
     pub fn cancel_request(&self, id: &str) -> bool {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(rt) = inner.active_rt.get(id) {
             rt.cancel.store(true, Ordering::Release);
             return true;
@@ -984,14 +994,14 @@ impl ApiMonitor {
     }
 
     pub fn cancel_all_active(&self) {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         for rt in inner.active_rt.values() {
             rt.cancel.store(true, Ordering::Release);
         }
     }
 
     pub fn clear_finished(&self) -> (usize, usize) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let before = inner.requests.len();
         inner.requests.retain(|r| r.status == "active");
         let remaining = inner.requests.len();
@@ -1004,7 +1014,7 @@ impl ApiMonitor {
         filter: Option<&str>,
         limit: Option<usize>,
     ) -> Vec<MonitoredRequestSummary> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let needle = q
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
@@ -1037,7 +1047,7 @@ impl ApiMonitor {
     }
 
     pub fn get_request(&self, id: &str) -> Option<MonitoredRequest> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.requests.iter().find(|r| r.id == id).cloned()
     }
 
@@ -1045,7 +1055,7 @@ impl ApiMonitor {
         &self,
         tel: &TelemetryMetadata,
     ) -> (f64, u32, u32, u32, f64, f64, MonitorStats) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let dec = inner.current_decode_tok_s();
         let pre = inner.current_prefill_tok_s();
         let last_pre = inner.last_prefill_tok_s;
@@ -1075,7 +1085,7 @@ impl ApiMonitor {
 
     pub fn build_ui_state_payload<S: InferenceService>(&self, service: &S) -> UiStateResponse {
         let snap = service.ui_state();
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let dec = inner.current_decode_tok_s();
         let pre = inner.current_prefill_tok_s();
         let stats = inner.stats();
@@ -1140,7 +1150,7 @@ impl ApiMonitor {
         if !self.enabled {
             return Vec::new();
         }
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.active_rt.keys().cloned().collect()
     }
 
@@ -1769,5 +1779,58 @@ mod tests {
             }
         }
         assert_eq!(kinds, vec!["tick", "tool_args", "tool_args"]);
+    }
+
+    #[test]
+    fn api_monitor_recovers_after_mutex_poison() {
+        let mon = Arc::new(ApiMonitor::new(true));
+        let mon_clone = Arc::clone(&mon);
+        let handle = std::thread::spawn(move || {
+            let _guard = mon_clone.inner.lock().unwrap();
+            panic!("simulated monitor panic");
+        });
+        assert!(handle.join().is_err());
+        assert!(mon.inner.is_poisoned());
+
+        mon.push_log("INFO", "test", "after poison");
+        let cancel = Arc::new(AtomicBool::new(false));
+        mon.start_request(
+            "r-poison".to_string(),
+            "POST",
+            "/v1/messages",
+            "mistral-5-nano".to_string(),
+            true,
+            Value::Null,
+            Vec::new(),
+            Arc::clone(&cancel),
+        );
+        mon.record_prompt_usage_with_cache("r-poison", 200, 150);
+        mon.record_text_delta("r-poison", "output", "ok");
+        assert_eq!(mon.active_request_ids(), vec!["r-poison".to_string()]);
+        assert!(mon.cancel_request("r-poison"));
+        assert!(cancel.load(Ordering::Acquire));
+
+        mon.finish_request(
+            "r-poison",
+            "cancelled",
+            499,
+            TokenUsage {
+                prompt_tokens: 200,
+                completion_tokens: 1,
+            },
+            GenerationMetrics {
+                cached_tokens: 150,
+                ..GenerationMetrics::default()
+            },
+            None,
+            Some("generation cancelled"),
+            None,
+        );
+        let rec = mon.get_request("r-poison").unwrap();
+        assert_eq!(rec.status, "cancelled");
+        assert_eq!(rec.http_status, 499);
+        assert_eq!(rec.timings.cached_tok, 150);
+        assert!(mon.active_request_ids().is_empty());
+        assert_eq!(mon.list_summaries(None, None, None).len(), 1);
     }
 }

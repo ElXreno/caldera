@@ -42,15 +42,19 @@ fn unix_timestamp_secs() -> u64 {
         .unwrap_or(0)
 }
 
-struct CancelOnDrop {
+struct PendingRequestGuard {
     cancel: Arc<AtomicBool>,
+    monitor: Arc<ApiMonitor>,
+    req_id: String,
     armed: bool,
 }
 
-impl CancelOnDrop {
-    fn new(cancel: Arc<AtomicBool>) -> Self {
+impl PendingRequestGuard {
+    fn new(cancel: Arc<AtomicBool>, monitor: Arc<ApiMonitor>, req_id: String) -> Self {
         Self {
             cancel,
+            monitor,
+            req_id,
             armed: true,
         }
     }
@@ -60,12 +64,40 @@ impl CancelOnDrop {
     }
 }
 
-impl Drop for CancelOnDrop {
+impl Drop for PendingRequestGuard {
     fn drop(&mut self) {
         if self.armed {
             self.cancel.store(true, Ordering::Release);
+            self.monitor.finish_request(
+                &self.req_id,
+                "cancelled",
+                499,
+                TokenUsage::default(),
+                GenerationMetrics::default(),
+                None,
+                Some("client_disconnected"),
+                None,
+            );
         }
     }
+}
+
+fn parse_keep_tool_prefix_override(headers: &HeaderMap) -> Option<bool> {
+    if let Some(raw) = headers
+        .get("x-caldera-keep-tool-prefix")
+        .or_else(|| headers.get("x-strata-keep-tool-prefix"))
+        .and_then(|v| v.to_str().ok())
+    {
+        return match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" => Some(true),
+            "0" | "false" | "no" => Some(false),
+            _ => None,
+        };
+    }
+    if parse_keep_tool_prefix(headers) {
+        return Some(true);
+    }
+    None
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -440,7 +472,7 @@ pub async fn chat_completions<S: InferenceService>(
         Value::Null
     };
 
-    let keep_tool_prefix = parse_keep_tool_prefix(&headers);
+    let keep_tool_prefix_override = parse_keep_tool_prefix_override(&headers);
     let stream = req.stream.unwrap_or(false);
     let include_usage = req
         .stream_options
@@ -449,28 +481,32 @@ pub async fn chat_completions<S: InferenceService>(
         .unwrap_or(false);
     let model = state
         .service
-        .served_model_name()
+        .resolve_model_name(&req.model)
         .unwrap_or_else(|| req.model.clone());
 
     let cancel = Arc::new(AtomicBool::new(false));
-    let gen_req =
-        match convert_openai_request(req, keep_tool_prefix, Arc::clone(&cancel), req_id.clone()) {
-            Ok(r) => r,
-            Err(msg) => {
-                log_request_error(
-                    Some(&state.monitor),
-                    &req_id,
-                    "POST",
-                    "/v1/chat/completions",
-                    400,
-                    "invalid_request_error",
-                );
-                return with_request_id(
-                    openai_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", &msg),
-                    &req_id,
-                );
-            }
-        };
+    let gen_req = match convert_openai_request(
+        req,
+        keep_tool_prefix_override,
+        Arc::clone(&cancel),
+        req_id.clone(),
+    ) {
+        Ok(r) => r,
+        Err(msg) => {
+            log_request_error(
+                Some(&state.monitor),
+                &req_id,
+                "POST",
+                "/v1/chat/completions",
+                400,
+                "invalid_request_error",
+            );
+            return with_request_id(
+                openai_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", &msg),
+                &req_id,
+            );
+        }
+    };
 
     let offered_tools = summarize_offered_tools(&gen_req.tools);
     state.monitor.start_request(
@@ -483,6 +519,11 @@ pub async fn chat_completions<S: InferenceService>(
         offered_tools,
         Arc::clone(&cancel),
     );
+    let mut pending_guard = PendingRequestGuard::new(
+        Arc::clone(&cancel),
+        Arc::clone(&state.monitor),
+        req_id.clone(),
+    );
 
     let svc = Arc::clone(&state.service);
     let gen_res = match tokio::task::spawn_blocking(move || svc.generate(gen_req)).await {
@@ -494,16 +535,23 @@ pub async fn chat_completions<S: InferenceService>(
     let rx = match gen_res {
         Ok(rx) => rx,
         Err(err) => {
+            pending_guard.disarm();
+            let was_cancelled = cancel.load(Ordering::Acquire);
             let err_msg = err.to_string();
-            let code = match &err {
-                ServerError::BadRequest(_) => 400,
-                ServerError::NotFound(_) => 404,
-                ServerError::ServiceUnavailable(_) => 503,
-                ServerError::Internal(_) => 500,
+            let (status_label, code) = if was_cancelled {
+                ("cancelled", 499)
+            } else {
+                let c = match &err {
+                    ServerError::BadRequest(_) => 400,
+                    ServerError::NotFound(_) => 404,
+                    ServerError::ServiceUnavailable(_) => 503,
+                    ServerError::Internal(_) => 500,
+                };
+                ("error", c)
             };
             state.monitor.finish_request(
                 &req_id,
-                "error",
+                status_label,
                 code,
                 TokenUsage::default(),
                 GenerationMetrics::default(),
@@ -511,6 +559,21 @@ pub async fn chat_completions<S: InferenceService>(
                 Some(&err_msg),
                 None,
             );
+            if was_cancelled {
+                let resp = (
+                    StatusCode::from_u16(499).unwrap_or(StatusCode::REQUEST_TIMEOUT),
+                    Json(OpenAiErrorEnvelope {
+                        error: OpenAiErrorBody {
+                            message: "generation cancelled".to_string(),
+                            kind: "cancelled",
+                            param: None,
+                            code: Some("cancelled".to_string()),
+                        },
+                    }),
+                )
+                    .into_response();
+                return with_request_id(resp, &req_id);
+            }
             return with_request_id(map_service_error(&state.monitor, &req_id, err), &req_id);
         }
     };
@@ -540,6 +603,7 @@ pub async fn chat_completions<S: InferenceService>(
             )
             .await;
         });
+        pending_guard.disarm();
         let resp = Sse::new(ReceiverStream::new(sse_rx))
             .keep_alive(KeepAlive::default())
             .into_response();
@@ -555,6 +619,7 @@ pub async fn chat_completions<S: InferenceService>(
             Arc::clone(&state.shutdown),
             Arc::clone(&state.shutdown_flag),
             req_id.clone(),
+            pending_guard,
         )
         .await;
         with_request_id(resp, &req_id)
@@ -581,20 +646,24 @@ async fn collect_openai_response(
     shutdown: Arc<Notify>,
     shutdown_flag: Arc<AtomicBool>,
     req_id: String,
+    mut pending_guard: PendingRequestGuard,
 ) -> Response {
-    let mut drop_guard = CancelOnDrop::new(Arc::clone(&cancel));
     let mut text = String::new();
     let mut reasoning = String::new();
     let mut tool_calls: Vec<OpenAiToolCallWire> = Vec::new();
     let mut final_stop = OpenAiFinishReason::Stop;
     let mut usage = TokenUsage::default();
     let mut metrics = GenerationMetrics::default();
+    let mut prompt_cached_tokens = 0u32;
+    let mut open_streamed_tool: Option<String> = None;
     let mut completed = false;
     let mut saw_done = false;
     let mut saw_metrics = false;
+    let mut saw_prompt_usage = false;
 
     if shutdown_flag.load(Ordering::Acquire) {
         cancel.store(true, Ordering::Release);
+        pending_guard.disarm();
         monitor.finish_request(
             &req_id,
             "cancelled",
@@ -617,7 +686,7 @@ async fn collect_openai_response(
             biased;
             _ = shutdown.notified() => {
                 cancel.store(true, Ordering::Release);
-                drop_guard.disarm();
+                pending_guard.disarm();
                 monitor.finish_request(
                     &req_id,
                     "cancelled",
@@ -641,9 +710,19 @@ async fn collect_openai_response(
         };
 
         match ev {
-            GenerationEvent::PromptUsage { prompt_tokens } => {
+            GenerationEvent::PromptUsage {
+                prompt_tokens,
+                cached_tokens,
+            } => {
                 usage.prompt_tokens = prompt_tokens;
-                monitor.record_prompt_usage(&req_id, prompt_tokens);
+                prompt_cached_tokens = cached_tokens.min(prompt_tokens);
+                metrics.cached_tokens = prompt_cached_tokens;
+                saw_prompt_usage = true;
+                monitor.record_prompt_usage_with_cache(
+                    &req_id,
+                    prompt_tokens,
+                    prompt_cached_tokens,
+                );
             }
             GenerationEvent::PrefillProgress { done, total, tok_s } => {
                 monitor.record_prefill_progress(&req_id, done, total, tok_s);
@@ -655,7 +734,10 @@ async fn collect_openai_response(
                 monitor.record_text_delta(&req_id, "reasoning", &t);
                 reasoning.push_str(&t);
             }
-            GenerationEvent::ToolCallStart { name, .. } => {
+            GenerationEvent::ToolCallStart {
+                id: tc_id, name, ..
+            } => {
+                open_streamed_tool = Some(tc_id);
                 monitor.record_tool_delta(&req_id, &name);
             }
             GenerationEvent::ToolCallArgsDelta { delta, .. } => {
@@ -666,6 +748,9 @@ async fn collect_openai_response(
                 text.push_str(&t);
             }
             GenerationEvent::ToolCallComplete(tc) => {
+                if open_streamed_tool.as_deref() == Some(tc.id.as_str()) {
+                    open_streamed_tool = None;
+                }
                 monitor.record_tool_call(&req_id, &tc);
                 let args =
                     serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".to_string());
@@ -680,11 +765,19 @@ async fn collect_openai_response(
             }
             GenerationEvent::Metrics(m) => {
                 metrics = m;
+                if metrics.cached_tokens > 0 {
+                    prompt_cached_tokens = metrics.cached_tokens;
+                } else if prompt_cached_tokens > 0 {
+                    metrics.cached_tokens = prompt_cached_tokens;
+                }
                 saw_metrics = true;
             }
             GenerationEvent::Done(summary) => {
                 usage = summary.usage;
                 metrics = summary.metrics;
+                if metrics.cached_tokens == 0 && prompt_cached_tokens > 0 {
+                    metrics.cached_tokens = prompt_cached_tokens.min(usage.prompt_tokens);
+                }
                 final_stop = map_openai_finish(summary.stop, !tool_calls.is_empty());
                 completed = true;
                 saw_done = true;
@@ -695,61 +788,60 @@ async fn collect_openai_response(
                 usage: abort_usage,
             } => {
                 usage = abort_usage;
-                if reason == AbortReason::InternalError {
-                    drop_guard.disarm();
-                    log_request_error(
-                        Some(&monitor),
-                        &req_id,
-                        "POST",
-                        "/v1/chat/completions",
-                        500,
-                        "api_error",
-                    );
-                    monitor.finish_request(
-                        &req_id,
-                        "error",
-                        500,
-                        usage,
-                        metrics,
-                        None,
-                        Some("internal generation error"),
-                        None,
-                    );
-                    return openai_error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "api_error",
-                        "internal generation error",
-                    );
+                if metrics.cached_tokens == 0 && prompt_cached_tokens > 0 {
+                    metrics.cached_tokens = prompt_cached_tokens.min(usage.prompt_tokens);
                 }
-                if reason != AbortReason::MaxTokens
-                    && text.is_empty()
-                    && reasoning.is_empty()
-                    && tool_calls.is_empty()
-                {
-                    drop_guard.disarm();
+                let is_fatal_abort = matches!(
+                    reason,
+                    AbortReason::InternalError | AbortReason::LoopTerminated
+                ) || (reason != AbortReason::MaxTokens
+                    && (open_streamed_tool.is_some()
+                        || (text.is_empty() && reasoning.is_empty() && tool_calls.is_empty())));
+                if is_fatal_abort {
+                    pending_guard.disarm();
+                    let was_cancelled = cancel.load(Ordering::Acquire);
+                    let (status_label, http_code, status_code, err_kind, msg) = if was_cancelled {
+                        (
+                            "cancelled",
+                            499u16,
+                            StatusCode::from_u16(499).unwrap_or(StatusCode::REQUEST_TIMEOUT),
+                            "cancelled",
+                            "generation cancelled",
+                        )
+                    } else {
+                        let msg = match reason {
+                            AbortReason::InternalError => "internal generation error",
+                            AbortReason::LoopTerminated => "generation terminated by loop breaker",
+                            _ if open_streamed_tool.is_some() => "tool call aborted mid-stream",
+                            _ => "generation aborted before output",
+                        };
+                        (
+                            "error",
+                            500u16,
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "api_error",
+                            msg,
+                        )
+                    };
                     log_request_error(
                         Some(&monitor),
                         &req_id,
                         "POST",
                         "/v1/chat/completions",
-                        500,
-                        "api_error",
+                        http_code,
+                        err_kind,
                     );
                     monitor.finish_request(
                         &req_id,
-                        "error",
-                        500,
+                        status_label,
+                        http_code,
                         usage,
                         metrics,
                         None,
-                        Some("generation aborted before output"),
+                        Some(msg),
                         None,
                     );
-                    return openai_error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "api_error",
-                        "generation aborted before output",
-                    );
+                    return openai_error_response(status_code, err_kind, msg);
                 }
                 final_stop = OpenAiFinishReason::Length;
                 completed = true;
@@ -758,35 +850,46 @@ async fn collect_openai_response(
         }
     }
 
-    drop_guard.disarm();
+    pending_guard.disarm();
 
     if !completed {
         let was_cancelled = cancel.load(Ordering::Acquire);
-        let msg = if was_cancelled {
-            "generation cancelled"
+        let (status_label, http_code, status_code, err_kind, msg) = if was_cancelled {
+            (
+                "cancelled",
+                499u16,
+                StatusCode::from_u16(499).unwrap_or(StatusCode::REQUEST_TIMEOUT),
+                "cancelled",
+                "generation cancelled",
+            )
         } else {
-            "generation stream closed unexpectedly"
+            (
+                "error",
+                500u16,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "api_error",
+                "generation stream closed unexpectedly",
+            )
         };
-        let status_label = if was_cancelled { "cancelled" } else { "error" };
         log_request_error(
             Some(&monitor),
             &req_id,
             "POST",
             "/v1/chat/completions",
-            500,
-            "api_error",
+            http_code,
+            err_kind,
         );
         monitor.finish_request(
             &req_id,
             status_label,
-            500,
+            http_code,
             usage,
             metrics,
             None,
             Some(msg),
             None,
         );
-        return openai_error_response(StatusCode::INTERNAL_SERVER_ERROR, "api_error", msg);
+        return openai_error_response(status_code, err_kind, msg);
     }
 
     let finish_lbl = openai_finish_label(final_stop);
@@ -827,7 +930,7 @@ async fn collect_openai_response(
             },
             finish_reason: final_stop,
         }],
-        usage: if saw_done || saw_metrics {
+        usage: if saw_done || saw_metrics || saw_prompt_usage {
             OpenAiUsage::from_usage_and_metrics(usage, metrics)
         } else {
             OpenAiUsage::from(usage)
@@ -866,10 +969,12 @@ async fn drive_openai_sse(
     let mut emitted_any_tool = false;
     let mut next_tool_idx = 0usize;
     let mut streamed_tool_indices: HashMap<String, usize> = HashMap::new();
+    let mut open_streamed_tool: Option<String> = None;
     let mut streamed_chunks = 0u32;
     let mut finished = false;
     let mut last_usage = TokenUsage::default();
     let mut last_metrics = GenerationMetrics::default();
+    let mut prompt_cached_tokens = 0u32;
 
     if shutdown_flag.load(Ordering::Acquire) {
         cancel.store(true, Ordering::Release);
@@ -951,9 +1056,18 @@ async fn drive_openai_sse(
         };
 
         match ev {
-            GenerationEvent::PromptUsage { prompt_tokens } => {
+            GenerationEvent::PromptUsage {
+                prompt_tokens,
+                cached_tokens,
+            } => {
                 last_usage.prompt_tokens = prompt_tokens;
-                monitor.record_prompt_usage(&req_id, prompt_tokens);
+                prompt_cached_tokens = cached_tokens.min(prompt_tokens);
+                last_metrics.cached_tokens = prompt_cached_tokens;
+                monitor.record_prompt_usage_with_cache(
+                    &req_id,
+                    prompt_tokens,
+                    prompt_cached_tokens,
+                );
             }
             GenerationEvent::PrefillProgress { done, total, tok_s } => {
                 monitor.record_prefill_progress(&req_id, done, total, tok_s);
@@ -1182,6 +1296,7 @@ async fn drive_openai_sse(
                 let idx = next_tool_idx;
                 next_tool_idx += 1;
                 streamed_tool_indices.insert(tc_id.clone(), idx);
+                open_streamed_tool = Some(tc_id.clone());
                 emitted_any_tool = true;
                 let head_chunk = OpenAiChatChunk {
                     id: id.clone(),
@@ -1290,6 +1405,9 @@ async fn drive_openai_sse(
             }
             GenerationEvent::ToolCallComplete(tc) => {
                 monitor.record_tool_call(&req_id, &tc);
+                if open_streamed_tool.as_deref() == Some(tc.id.as_str()) {
+                    open_streamed_tool = None;
+                }
                 if streamed_tool_indices.contains_key(&tc.id) {
                     emitted_any_tool = true;
                     continue;
@@ -1439,9 +1557,19 @@ async fn drive_openai_sse(
             }
             GenerationEvent::Metrics(m) => {
                 last_metrics = m;
+                if last_metrics.cached_tokens > 0 {
+                    prompt_cached_tokens = last_metrics.cached_tokens;
+                } else if prompt_cached_tokens > 0 {
+                    last_metrics.cached_tokens = prompt_cached_tokens;
+                }
             }
             GenerationEvent::Done(summary) => {
                 last_usage = summary.usage;
+                let mut final_metrics = summary.metrics;
+                if final_metrics.cached_tokens == 0 && prompt_cached_tokens > 0 {
+                    final_metrics.cached_tokens =
+                        prompt_cached_tokens.min(summary.usage.prompt_tokens);
+                }
                 if !sent_any_chunk {
                     let role_chunk = OpenAiChatChunk {
                         id: id.clone(),
@@ -1474,7 +1602,7 @@ async fn drive_openai_sse(
                             "cancelled",
                             499,
                             summary.usage,
-                            summary.metrics,
+                            final_metrics,
                             None,
                             Some("client_disconnected"),
                             None,
@@ -1509,7 +1637,7 @@ async fn drive_openai_sse(
                         "cancelled",
                         499,
                         summary.usage,
-                        summary.metrics,
+                        final_metrics,
                         None,
                         Some("client_disconnected"),
                         None,
@@ -1525,7 +1653,7 @@ async fn drive_openai_sse(
                         choices: Vec::new(),
                         usage: Some(OpenAiUsage::from_usage_and_metrics(
                             summary.usage,
-                            summary.metrics,
+                            final_metrics,
                         )),
                     };
                     if send_json_event(&tx, &usage_chunk).await.is_err() {
@@ -1542,7 +1670,7 @@ async fn drive_openai_sse(
                             "cancelled",
                             499,
                             summary.usage,
-                            summary.metrics,
+                            final_metrics,
                             None,
                             Some("client_disconnected"),
                             None,
@@ -1559,7 +1687,7 @@ async fn drive_openai_sse(
                     "/v1/chat/completions",
                     200,
                     summary.usage,
-                    summary.metrics,
+                    final_metrics,
                     finish_lbl,
                 );
                 monitor.finish_request(
@@ -1567,7 +1695,7 @@ async fn drive_openai_sse(
                     "done",
                     200,
                     summary.usage,
-                    summary.metrics,
+                    final_metrics,
                     Some(finish_lbl),
                     None,
                     None,
@@ -1577,38 +1705,54 @@ async fn drive_openai_sse(
             }
             GenerationEvent::Abort { reason, usage } => {
                 last_usage = usage;
-                if reason == AbortReason::InternalError
-                    || (reason != AbortReason::MaxTokens && !sent_any_chunk)
-                {
-                    let msg = if reason == AbortReason::InternalError {
-                        "internal generation error"
+                if last_metrics.cached_tokens == 0 && prompt_cached_tokens > 0 {
+                    last_metrics.cached_tokens = prompt_cached_tokens.min(usage.prompt_tokens);
+                }
+                let has_open_tool = open_streamed_tool.is_some();
+                let is_error_abort = matches!(
+                    reason,
+                    AbortReason::InternalError | AbortReason::LoopTerminated
+                ) || (reason != AbortReason::MaxTokens
+                    && (!sent_any_chunk || has_open_tool));
+                if is_error_abort {
+                    let was_cancelled = cancel.load(Ordering::Acquire);
+                    let (status_label, http_code, err_kind, msg) = if was_cancelled {
+                        ("cancelled", 499u16, "cancelled", "generation cancelled")
                     } else {
-                        "generation aborted before output"
+                        let msg = match reason {
+                            AbortReason::InternalError => "internal generation error",
+                            AbortReason::LoopTerminated => "generation terminated by loop breaker",
+                            _ if has_open_tool => "tool call aborted mid-stream",
+                            _ => "generation aborted before output",
+                        };
+                        ("error", 500u16, "api_error", msg)
                     };
                     log_request_error(
                         Some(&monitor),
                         &req_id,
                         "POST",
                         "/v1/chat/completions",
-                        500,
-                        "api_error",
+                        http_code,
+                        err_kind,
                     );
-                    let err_env = OpenAiErrorEnvelope {
-                        error: OpenAiErrorBody {
-                            message: msg.to_string(),
-                            kind: "api_error",
-                            param: None,
-                            code: None,
-                        },
-                    };
-                    let _ = send_json_event(&tx, &err_env).await;
+                    if !was_cancelled {
+                        let err_env = OpenAiErrorEnvelope {
+                            error: OpenAiErrorBody {
+                                message: msg.to_string(),
+                                kind: "api_error",
+                                param: None,
+                                code: None,
+                            },
+                        };
+                        let _ = send_json_event(&tx, &err_env).await;
+                    }
                     let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
                     monitor.finish_request(
                         &req_id,
-                        "error",
-                        500,
+                        status_label,
+                        http_code,
                         usage,
-                        GenerationMetrics::default(),
+                        last_metrics,
                         None,
                         Some(msg),
                         None,
@@ -1648,7 +1792,7 @@ async fn drive_openai_sse(
                             "cancelled",
                             499,
                             usage,
-                            GenerationMetrics::default(),
+                            last_metrics,
                             None,
                             Some("client_disconnected"),
                             None,
@@ -1709,36 +1853,42 @@ async fn drive_openai_sse(
 
     if !finished {
         let was_cancelled = cancel.load(Ordering::Acquire);
-        let msg = if was_cancelled {
-            "generation cancelled"
+        let (status_label, http_code, err_kind, msg) = if was_cancelled {
+            ("cancelled", 499u16, "cancelled", "generation cancelled")
         } else {
-            "generation stream closed unexpectedly"
+            (
+                "error",
+                500u16,
+                "api_error",
+                "generation stream closed unexpectedly",
+            )
         };
-        let status_label = if was_cancelled { "cancelled" } else { "error" };
         log_request_error(
             Some(&monitor),
             &req_id,
             "POST",
             "/v1/chat/completions",
-            500,
-            "api_error",
+            http_code,
+            err_kind,
         );
-        let err_env = OpenAiErrorEnvelope {
-            error: OpenAiErrorBody {
-                message: msg.to_string(),
-                kind: "api_error",
-                param: None,
-                code: None,
-            },
-        };
-        let _ = send_json_event(&tx, &err_env).await;
+        if !was_cancelled {
+            let err_env = OpenAiErrorEnvelope {
+                error: OpenAiErrorBody {
+                    message: msg.to_string(),
+                    kind: "api_error",
+                    param: None,
+                    code: None,
+                },
+            };
+            let _ = send_json_event(&tx, &err_env).await;
+        }
         let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
         monitor.finish_request(
             &req_id,
             status_label,
-            500,
+            http_code,
             last_usage,
-            GenerationMetrics::default(),
+            last_metrics,
             None,
             Some(msg),
             None,
@@ -1825,7 +1975,7 @@ fn derive_openai_enable_thinking(req: &OpenAiChatRequest) -> bool {
 
 fn convert_openai_request(
     req: OpenAiChatRequest,
-    keep_tool_prefix: bool,
+    keep_tool_prefix_override: Option<bool>,
     cancel: Arc<AtomicBool>,
     request_id: String,
 ) -> Result<GenerationRequest, String> {
@@ -1885,7 +2035,7 @@ fn convert_openai_request(
         let mut tool_calls = Vec::with_capacity(m.tool_calls.len());
         for tc in m.tool_calls {
             let arguments = serde_json::from_str::<Value>(&tc.function.arguments)
-                .unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
+                .unwrap_or_else(|_| Value::String(tc.function.arguments));
             tool_calls.push(ToolCall {
                 id: tc.id,
                 name: tc.function.name,
@@ -1929,6 +2079,11 @@ fn convert_openai_request(
     {
         return Err(format!("tool_choice references unknown tool '{name}'"));
     }
+
+    let keep_tool_prefix = match keep_tool_prefix_override {
+        Some(v) => v,
+        None => matches!(tool_choice, ToolChoice::None) && !declared_tools.is_empty(),
+    };
 
     let (prompt_tools, tools) = match tool_choice {
         ToolChoice::None => {

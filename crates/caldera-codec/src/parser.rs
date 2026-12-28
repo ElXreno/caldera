@@ -959,17 +959,19 @@ impl StreamingToolParser {
                 break;
             };
             let key = after_open[..gt].trim();
-            let expected_type = self
+            let tool_params = self
                 .config
                 .tools
                 .iter()
                 .find(|t| t.name == x.name)
-                .and_then(|t| t.parameters.get("properties"))
-                .and_then(|p| p.get(key))
-                .and_then(|s| s.get("type"))
-                .and_then(Value::as_str);
+                .map(|t| &t.parameters);
+            let prop_schema =
+                tool_params.and_then(|root| find_tool_property_schema(root, root, key, 0));
+            let (is_text, is_null) = tool_params.map_or((false, false), |root| {
+                xml_schema_text_kinds(root, prop_schema, 0)
+            });
             let key_json = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_string());
-            if expected_type == Some("string") {
+            if is_text && !is_null {
                 let prefix = if x.emitted_any_param {
                     format!(",{key_json}:\"")
                 } else {
@@ -998,8 +1000,7 @@ impl StreamingToolParser {
                 .unwrap_or(raw_val)
                 .strip_suffix('\n')
                 .unwrap_or_else(|| raw_val.strip_prefix('\n').unwrap_or(raw_val));
-            let parsed_val = serde_json::from_str::<Value>(val_trimmed.trim())
-                .unwrap_or_else(|_| Value::String(val_trimmed.to_string()));
+            let parsed_val = decode_xml_param(val_trimmed, tool_params, prop_schema);
             let val_json =
                 serde_json::to_string(&parsed_val).unwrap_or_else(|_| "null".to_string());
             let delta = if x.emitted_any_param {
@@ -1014,6 +1015,31 @@ impl StreamingToolParser {
             });
             x.emitted_any_param = true;
             x.cursor += "<parameter=".len() + gt + 1 + end_pos + "</parameter>".len();
+        }
+        if closing && !x.closed_json {
+            if let Some(ref mut sp) = x.open_string_param {
+                let tail = &buf_slice[x.cursor..];
+                let mut raw = String::new();
+                if sp.pending_nl {
+                    raw.push('\n');
+                }
+                raw.push_str(tail);
+                let mut delta = json_escape_string_inner(&raw);
+                delta.push('"');
+                events.push(ParseEvent::ToolCallArgsDelta {
+                    index: x.index,
+                    id: x.id.clone(),
+                    delta,
+                });
+                x.cursor = buf_slice.len();
+                x.open_string_param = None;
+            }
+            events.push(ParseEvent::ToolCallArgsDelta {
+                index: x.index,
+                id: x.id.clone(),
+                delta: "}".to_string(),
+            });
+            x.closed_json = true;
         }
         if let ParserState::BufferingTaggedTool { xml_stream, .. } = &mut self.state {
             *xml_stream = xml;
@@ -1337,22 +1363,15 @@ impl StreamingToolParser {
                 .unwrap_or(raw_val)
                 .strip_suffix('\n')
                 .unwrap_or_else(|| raw_val.strip_prefix('\n').unwrap_or(raw_val));
-            let expected_type = self
+            let tool_params = self
                 .config
                 .tools
                 .iter()
                 .find(|t| t.name == name)
-                .and_then(|t| t.parameters.get("properties"))
-                .and_then(|p| p.get(&key))
-                .and_then(|s| s.get("type"))
-                .and_then(Value::as_str);
-            let parsed_val = if expected_type == Some("string") {
-                Value::String(val_trimmed.to_string())
-            } else if let Ok(v) = serde_json::from_str::<Value>(val_trimmed.trim()) {
-                v
-            } else {
-                Value::String(val_trimmed.to_string())
-            };
+                .map(|t| &t.parameters);
+            let prop_schema =
+                tool_params.and_then(|root| find_tool_property_schema(root, root, &key, 0));
+            let parsed_val = decode_xml_param(val_trimmed, tool_params, prop_schema);
             map.insert(key, parsed_val);
             cursor = after_close.trim();
         }
@@ -1512,13 +1531,33 @@ fn find_tag_outside_json_string(s: &str, close_tag: &str) -> Option<usize> {
     let trimmed = s.trim_start();
     if trimmed.starts_with("<function=") {
         let leading = s.len() - trimmed.len();
-        if let Some(fn_end) = trimmed.rfind("</function>") {
-            let after_fn = leading + fn_end + "</function>".len();
+        let gt = trimmed.find('>')?;
+        let mut cur = gt + 1;
+        while cur < trimmed.len() {
+            let rem = trimmed[cur..].trim_start();
+            cur = trimmed.len() - rem.len();
+            if rem.starts_with("</function>") {
+                let after_fn = leading + cur + "</function>".len();
+                if let Some(rel) = s[after_fn..].find(close_tag) {
+                    return Some(after_fn + rel);
+                }
+                return None;
+            }
+            let Some(after_param) = rem.strip_prefix("<parameter=") else {
+                break;
+            };
+            let pgt = after_param.find('>')?;
+            let after_pgt = &after_param[pgt + 1..];
+            let pend = after_pgt.find("</parameter>")?;
+            cur += "<parameter=".len() + pgt + 1 + pend + "</parameter>".len();
+        }
+        if let Some(fn_end) = trimmed[cur..].rfind("</function>") {
+            let after_fn = leading + cur + fn_end + "</function>".len();
             if let Some(rel) = s[after_fn..].find(close_tag) {
                 return Some(after_fn + rel);
             }
         }
-        return s.find(close_tag);
+        return None;
     }
 
     let bytes = s.as_bytes();
@@ -1671,6 +1710,130 @@ fn skip_complete_json_value(s: &str, start: usize) -> Option<usize> {
             }
         }
     }
+}
+
+fn deref_schema_depth<'a>(root: &'a Value, mut node: &'a Value, mut depth: usize) -> &'a Value {
+    while depth < 16 {
+        let Some(r) = node.get("$ref").and_then(Value::as_str) else {
+            break;
+        };
+        let Some(resolved) = crate::schema::resolve_json_pointer(root, r) else {
+            break;
+        };
+        node = resolved;
+        depth += 1;
+    }
+    node
+}
+
+fn find_tool_property_schema<'a>(
+    root: &'a Value,
+    params: &'a Value,
+    key: &str,
+    depth: usize,
+) -> Option<&'a Value> {
+    if depth > 16 {
+        return None;
+    }
+    let resolved = deref_schema_depth(root, params, depth);
+    let obj = resolved.as_object()?;
+    if let Some(props) = obj.get("properties").and_then(Value::as_object)
+        && let Some(prop) = props.get(key)
+    {
+        return Some(deref_schema_depth(root, prop, depth + 1));
+    }
+    for union_key in ["oneOf", "anyOf", "allOf"] {
+        if let Some(arr) = obj.get(union_key).and_then(Value::as_array) {
+            for alt in arr {
+                if let Some(found) = find_tool_property_schema(root, alt, key, depth + 1) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn xml_schema_text_kinds(root: &Value, schema: Option<&Value>, depth: usize) -> (bool, bool) {
+    if depth > 16 {
+        return (false, false);
+    }
+    let Some(raw_schema) = schema else {
+        return (false, false);
+    };
+    let resolved = deref_schema_depth(root, raw_schema, depth);
+    let Some(obj) = resolved.as_object() else {
+        return (false, false);
+    };
+    if let Some(en) = obj.get("enum").and_then(Value::as_array)
+        && !en.is_empty()
+    {
+        if en.iter().all(|v| v.is_string() || v.is_null()) {
+            let has_str = en.iter().any(Value::is_string);
+            let has_null = en.iter().any(Value::is_null);
+            return (has_str, has_null);
+        }
+        return (false, false);
+    }
+    if let Some(t) = obj.get("type") {
+        if let Some(ts) = t.as_str() {
+            return (ts == "string", ts == "null");
+        }
+        if let Some(arr) = t.as_array() {
+            let all_str_or_null = !arr.is_empty()
+                && arr
+                    .iter()
+                    .all(|v| matches!(v.as_str(), Some("string" | "null")));
+            if all_str_or_null {
+                let has_str = arr.iter().any(|v| v.as_str() == Some("string"));
+                let has_null = arr.iter().any(|v| v.as_str() == Some("null"));
+                return (has_str, has_null);
+            }
+        }
+        return (false, false);
+    }
+    if obj.contains_key("enum")
+        || obj.contains_key("const")
+        || obj.contains_key("properties")
+        || obj.contains_key("items")
+    {
+        return (false, false);
+    }
+    for union_key in ["anyOf", "oneOf", "allOf"] {
+        if let Some(arr) = obj.get(union_key).and_then(Value::as_array)
+            && !arr.is_empty()
+        {
+            if union_key == "allOf" && arr.len() != 1 {
+                return (false, false);
+            }
+            let mut any_text = false;
+            let mut any_null = false;
+            for branch in arr {
+                let (bt, bn) = xml_schema_text_kinds(root, Some(branch), depth + 1);
+                if !bt && !bn {
+                    return (false, false);
+                }
+                any_text |= bt;
+                any_null |= bn;
+            }
+            return (any_text, any_null);
+        }
+    }
+    (false, false)
+}
+
+fn decode_xml_param(raw: &str, root: Option<&Value>, schema: Option<&Value>) -> Value {
+    let (is_text, is_null) = match root {
+        Some(r) => xml_schema_text_kinds(r, schema, 0),
+        None => (false, false),
+    };
+    if is_text {
+        if is_null && raw.trim() == "null" {
+            return Value::Null;
+        }
+        return Value::String(raw.to_string());
+    }
+    serde_json::from_str::<Value>(raw.trim()).unwrap_or_else(|_| Value::String(raw.to_string()))
 }
 
 fn find_json_tool_args_prefix(s: &str) -> Option<(String, Option<String>, usize)> {

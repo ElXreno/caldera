@@ -260,6 +260,7 @@ pub enum GenerationStop {
 pub enum AbortReason {
     MaxTokens,
     RetryableToolFailure,
+    LoopTerminated,
     InternalError,
 }
 
@@ -276,6 +277,7 @@ pub struct GenerationSummary {
 pub enum GenerationEvent {
     PromptUsage {
         prompt_tokens: u32,
+        cached_tokens: u32,
     },
     PrefillProgress {
         done: u32,
@@ -432,6 +434,9 @@ pub trait InferenceService: Send + Sync + 'static {
     }
     fn served_model_name(&self) -> Option<String> {
         None
+    }
+    fn resolve_model_name(&self, _requested: &str) -> Option<String> {
+        self.served_model_name()
     }
     fn list_models(&self) -> Vec<ModelDescriptor>;
     fn telemetry(&self) -> TelemetryMetadata;

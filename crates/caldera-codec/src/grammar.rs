@@ -1293,7 +1293,7 @@ impl GrammarEngine {
     }
 
     pub fn cache_len(&self) -> usize {
-        self.cache.lock().unwrap().len()
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     pub fn cache_hits(&self) -> u64 {
@@ -1324,7 +1324,12 @@ impl GrammarEngine {
         dialect_hint: Option<ChatDialect>,
     ) -> Result<Matcher, CodecError> {
         let key = spec.cache_key(dialect_hint);
-        if let Some(hit) = self.cache.lock().unwrap().get(&key) {
+        if let Some(hit) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
             self.cache_hits.fetch_add(1, Ordering::AcqRel);
             return Ok(hit);
         }
@@ -1457,7 +1462,10 @@ impl GrammarEngine {
             return Err(CodecError::Grammar(err));
         }
         let cloned = matcher.deep_clone();
-        self.cache.lock().unwrap().insert(key, matcher);
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, matcher);
         Ok(cloned)
     }
 
@@ -1628,6 +1636,56 @@ pub enum MaskAction {
     Stop,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaskActionRef<'a> {
+    Unconstrained,
+    Stop,
+    ForceToken(u32),
+    AllowedBits(&'a [u32]),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenAllowCheck {
+    Unconstrained,
+    Allowed,
+    ForceToken(u32),
+    Denied,
+    Stop,
+}
+
+enum CachedMaskAction {
+    Stop,
+    Mask {
+        vob: SimpleVob,
+        single_token: Option<u32>,
+    },
+}
+
+fn single_allowed_token(bits: &[u32], vocab_limit: usize) -> Option<u32> {
+    let mut found: Option<u32> = None;
+    for (wi, &word) in bits.iter().enumerate() {
+        let base = wi * 32;
+        if base >= vocab_limit {
+            break;
+        }
+        let rem = vocab_limit - base;
+        let masked = if rem < 32 {
+            word & ((1u32 << rem) - 1)
+        } else {
+            word
+        };
+        let ones = masked.count_ones();
+        if ones == 0 {
+            continue;
+        }
+        if ones > 1 || found.is_some() {
+            return None;
+        }
+        found = Some((base + masked.trailing_zeros() as usize) as u32);
+    }
+    found
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GrammarStats {
     pub unconstrained_steps: u64,
@@ -1659,7 +1717,8 @@ pub struct LazyGrammarController {
     optional_think_seqs: Vec<Vec<TokenId>>,
     think_prefix_matched: Vec<TokenId>,
     think_prefix_in_matcher: bool,
-    last_grammar_mask: Option<SimpleVob>,
+    optional_think_orig_allowed: Vec<(u32, bool)>,
+    cached_mask: Option<CachedMaskAction>,
     p_cores: Vec<usize>,
     affinity_guard: Option<ThreadAffinityGuard>,
     active: bool,
@@ -1709,7 +1768,8 @@ impl LazyGrammarController {
             optional_think_seqs,
             think_prefix_matched: Vec::new(),
             think_prefix_in_matcher: true,
-            last_grammar_mask: None,
+            optional_think_orig_allowed: Vec::new(),
+            cached_mask: None,
             p_cores,
             affinity_guard: None,
             active: immediate,
@@ -1740,10 +1800,12 @@ impl LazyGrammarController {
     }
 
     pub fn set_in_think(&mut self, in_think: bool) {
+        self.cached_mask = None;
         self.in_think = in_think;
         if in_think {
             self.allow_optional_think = false;
             self.think_prefix_matched.clear();
+            self.optional_think_orig_allowed.clear();
         }
     }
 
@@ -1760,15 +1822,19 @@ impl LazyGrammarController {
             .map_err(|e| CodecError::Grammar(e.to_string()))
     }
 
-    pub fn compute_mask(&mut self) -> Result<MaskAction, CodecError> {
+    fn populate_cached_mask(&mut self) -> Result<bool, CodecError> {
         if !self.active {
             self.stats.unconstrained_steps += 1;
-            return Ok(MaskAction::Unconstrained);
+            return Ok(false);
+        }
+        if self.cached_mask.is_some() {
+            return Ok(true);
         }
 
         self.ensure_pinned();
 
         if self.allow_optional_think && !self.think_prefix_in_matcher {
+            self.optional_think_orig_allowed.clear();
             let vocab = self.tok_env.tok_trie().vocab_size();
             let mut vob = SimpleVob::alloc(vocab);
             let k = self.think_prefix_matched.len();
@@ -1777,17 +1843,20 @@ impl LazyGrammarController {
                     vob.allow_token(seq[k]);
                 }
             }
+            let single_token = single_allowed_token(vob.as_slice(), vob.len());
+            self.cached_mask = Some(CachedMaskAction::Mask { vob, single_token });
             self.stats.constrained_steps += 1;
-            return Ok(MaskAction::Mask(vob));
+            return Ok(true);
         }
 
         if self.matcher.is_stopped() {
             if self.rearm_after_close {
                 self.deactivate_and_reset()?;
                 self.stats.unconstrained_steps += 1;
-                return Ok(MaskAction::Unconstrained);
+                return Ok(false);
             }
-            return Ok(MaskAction::Stop);
+            self.cached_mask = Some(CachedMaskAction::Stop);
+            return Ok(true);
         }
 
         let t0 = Instant::now();
@@ -1796,21 +1865,90 @@ impl LazyGrammarController {
             .compute_mask()
             .map_err(|e| CodecError::Grammar(e.to_string()))?;
         if self.allow_optional_think {
-            self.last_grammar_mask = Some(mask.clone());
+            self.optional_think_orig_allowed.clear();
             let k = self.think_prefix_matched.len();
             for seq in &self.optional_think_seqs {
                 if seq.len() > k && seq[..k] == self.think_prefix_matched[..] {
-                    mask.allow_token(seq[k]);
+                    let tok = seq[k];
+                    if !self
+                        .optional_think_orig_allowed
+                        .iter()
+                        .any(|&(t, _)| t == tok)
+                    {
+                        self.optional_think_orig_allowed
+                            .push((tok, mask.is_allowed(tok)));
+                    }
+                    mask.allow_token(tok);
                 }
             }
         }
         let elapsed_ns = t0.elapsed().as_nanos() as u64;
         self.stats.constrained_steps += 1;
         self.stats.total_constrained_mask_ns += elapsed_ns;
-        Ok(MaskAction::Mask(mask))
+        let single_token = single_allowed_token(mask.as_slice(), mask.len());
+        self.cached_mask = Some(CachedMaskAction::Mask {
+            vob: mask,
+            single_token,
+        });
+        Ok(true)
+    }
+
+    pub fn compute_mask_ref(&mut self) -> Result<MaskActionRef<'_>, CodecError> {
+        if !self.populate_cached_mask()? {
+            return Ok(MaskActionRef::Unconstrained);
+        }
+        match self.cached_mask.as_ref() {
+            Some(CachedMaskAction::Stop) => Ok(MaskActionRef::Stop),
+            Some(CachedMaskAction::Mask {
+                single_token: Some(tok),
+                ..
+            }) => Ok(MaskActionRef::ForceToken(*tok)),
+            Some(CachedMaskAction::Mask {
+                vob,
+                single_token: None,
+            }) => Ok(MaskActionRef::AllowedBits(vob.as_slice())),
+            None => Ok(MaskActionRef::Unconstrained),
+        }
+    }
+
+    pub fn check_token_allowed(&mut self, token_id: u32) -> Result<TokenAllowCheck, CodecError> {
+        if !self.populate_cached_mask()? {
+            return Ok(TokenAllowCheck::Unconstrained);
+        }
+        match self.cached_mask.as_ref() {
+            Some(CachedMaskAction::Stop) => Ok(TokenAllowCheck::Stop),
+            Some(CachedMaskAction::Mask {
+                single_token: Some(tok),
+                ..
+            }) => Ok(TokenAllowCheck::ForceToken(*tok)),
+            Some(CachedMaskAction::Mask {
+                vob,
+                single_token: None,
+            }) => {
+                let idx = token_id as usize;
+                if idx < vob.len() && vob.is_allowed(token_id) {
+                    Ok(TokenAllowCheck::Allowed)
+                } else {
+                    Ok(TokenAllowCheck::Denied)
+                }
+            }
+            None => Ok(TokenAllowCheck::Unconstrained),
+        }
+    }
+
+    pub fn compute_mask(&mut self) -> Result<MaskAction, CodecError> {
+        if !self.populate_cached_mask()? {
+            return Ok(MaskAction::Unconstrained);
+        }
+        match self.cached_mask.as_ref() {
+            Some(CachedMaskAction::Stop) => Ok(MaskAction::Stop),
+            Some(CachedMaskAction::Mask { vob, .. }) => Ok(MaskAction::Mask(vob.clone())),
+            None => Ok(MaskAction::Unconstrained),
+        }
     }
 
     pub fn commit_token(&mut self, token_id: u32, token_text: &str) -> Result<bool, CodecError> {
+        self.cached_mask = None;
         if self.active {
             if self.allow_optional_think {
                 let mut candidate = self.think_prefix_matched.clone();
@@ -1824,7 +1962,7 @@ impl LazyGrammarController {
                     self.allow_optional_think = false;
                     self.think_prefix_matched.clear();
                     self.think_prefix_in_matcher = true;
-                    self.last_grammar_mask = None;
+                    self.optional_think_orig_allowed.clear();
                     self.tokens_in_region = 0;
                     self.tail.clear();
                     self.tail_tokens.clear();
@@ -1842,14 +1980,20 @@ impl LazyGrammarController {
                 if prefix_match {
                     self.think_prefix_matched = candidate;
                     if self.think_prefix_in_matcher {
-                        let grammar_allows = match self.last_grammar_mask.take() {
-                            Some(m) => m.is_allowed(token_id),
+                        let grammar_allows = match self
+                            .optional_think_orig_allowed
+                            .iter()
+                            .find(|&&(t, _)| t == token_id)
+                            .map(|&(_, allowed)| allowed)
+                        {
+                            Some(allowed) => allowed,
                             None => self
                                 .matcher
                                 .compute_mask()
                                 .map(|m| m.is_allowed(token_id))
                                 .unwrap_or(false),
                         };
+                        self.optional_think_orig_allowed.clear();
                         if grammar_allows {
                             self.matcher
                                 .consume_token(token_id)
@@ -1865,7 +2009,7 @@ impl LazyGrammarController {
                 self.allow_optional_think = false;
                 self.think_prefix_matched.clear();
                 self.think_prefix_in_matcher = true;
-                self.last_grammar_mask = None;
+                self.optional_think_orig_allowed.clear();
             }
 
             self.matcher
@@ -1958,9 +2102,11 @@ impl LazyGrammarController {
     }
 
     pub fn rollback(&mut self, num_tokens: usize) -> Result<(), CodecError> {
+        self.cached_mask = None;
         if !self.active || num_tokens == 0 {
             return Ok(());
         }
+        self.optional_think_orig_allowed.clear();
         let step = num_tokens.min(self.tokens_in_region);
         if step == self.tokens_in_region {
             self.matcher
@@ -1978,13 +2124,14 @@ impl LazyGrammarController {
     }
 
     pub fn deactivate_and_reset(&mut self) -> Result<(), CodecError> {
+        self.cached_mask = None;
         self.active = false;
         self.tokens_in_region = 0;
         self.tail.clear();
         self.tail_tokens.clear();
         self.think_prefix_matched.clear();
         self.think_prefix_in_matcher = true;
-        self.last_grammar_mask = None;
+        self.optional_think_orig_allowed.clear();
         self.affinity_guard = None;
         self.matcher
             .reset()

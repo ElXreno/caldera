@@ -34,6 +34,77 @@ pub const GENERIC_PREFILL_QUANTUM_TOKENS: usize = 512;
 pub const MISTRAL5_CHUNK_TOKENS: usize = 384;
 pub const MISTRAL5_PREFILL_CHUNK_TOKENS: usize = 8_192;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuTokenConstraintCheck {
+    Unconstrained,
+    Allowed,
+    ForceToken(u32),
+    NeedLogits,
+    Stop,
+}
+
+pub trait LogitConstraintProvider {
+    fn is_active(&mut self) -> bool;
+    fn check_gpu_token(&mut self, token_id: u32) -> Result<GpuTokenConstraintCheck, EngineError>;
+    fn check_forced_token(&mut self) -> Result<Option<u32>, EngineError>;
+    fn sample_from_logits(
+        &mut self,
+        logits: &mut [f32],
+        history: &[u32],
+        params: &SamplingParams,
+        step: u64,
+    ) -> Result<(u32, f32), EngineError>;
+}
+
+pub struct ClosureMaskProvider<A, M> {
+    is_mask_active: A,
+    mask_logits: M,
+}
+
+impl<A, M> ClosureMaskProvider<A, M> {
+    pub fn new(is_mask_active: A, mask_logits: M) -> Self {
+        Self {
+            is_mask_active,
+            mask_logits,
+        }
+    }
+}
+
+impl<A, M> LogitConstraintProvider for ClosureMaskProvider<A, M>
+where
+    A: FnMut() -> bool,
+    M: FnMut(&mut [f32]) -> Result<(), EngineError>,
+{
+    fn is_active(&mut self) -> bool {
+        (self.is_mask_active)()
+    }
+
+    fn check_gpu_token(&mut self, _token_id: u32) -> Result<GpuTokenConstraintCheck, EngineError> {
+        if (self.is_mask_active)() {
+            Ok(GpuTokenConstraintCheck::NeedLogits)
+        } else {
+            Ok(GpuTokenConstraintCheck::Unconstrained)
+        }
+    }
+
+    fn check_forced_token(&mut self) -> Result<Option<u32>, EngineError> {
+        Ok(None)
+    }
+
+    fn sample_from_logits(
+        &mut self,
+        logits: &mut [f32],
+        history: &[u32],
+        params: &SamplingParams,
+        step: u64,
+    ) -> Result<(u32, f32), EngineError> {
+        if (self.is_mask_active)() {
+            (self.mask_logits)(logits)?;
+        }
+        sample_logits_checked(logits, history, params, step)
+    }
+}
+
 pub struct BackendRuntimeView<'a, B: ModelBackend> {
     pub backend: &'a mut B,
     pub trackers: &'a mut [SeqSlotTracker],
@@ -458,6 +529,16 @@ fn update_ver_ms_curve(ver_ms: &mut [f64], t_used: usize, obs_ms: f64) {
     } else {
         ver_ms[idx] = 0.80 * ver_ms[idx] + 0.20 * obs_ms;
     }
+}
+
+#[inline]
+fn valid_forced_token(
+    ft: u32,
+    vocab_size: usize,
+    active_banned: &[u32],
+    persistent_banned: &[u32],
+) -> bool {
+    (ft as usize) < vocab_size && !active_banned.contains(&ft) && !persistent_banned.contains(&ft)
 }
 
 fn cancelled_run_result(prompt_tokens: usize, cached_tokens: usize, ttft_ns: u64) -> RunResult {
@@ -1082,16 +1163,58 @@ pub fn run_generation_generic<B, H, A, M, F>(
     persistent_banned_tokens: &[u32],
     allow_paired_spec: bool,
     cancel: Option<&Arc<AtomicBool>>,
-    mut on_prefill_progress: Option<&mut dyn FnMut(u32, u32, f64)>,
-    mut is_mask_active: A,
-    mut mask_logits: M,
-    mut on_token: F,
+    on_prefill_progress: Option<&mut dyn FnMut(u32, u32, f64)>,
+    is_mask_active: A,
+    mask_logits: M,
+    on_token: F,
 ) -> Result<RunResult, EngineError>
 where
     B: ModelBackend,
     H: BackendSlotHost<B>,
     A: FnMut() -> bool,
     M: FnMut(&mut [f32]) -> Result<(), EngineError>,
+    F: FnMut(StepTokenInfo) -> Result<TokenStepDecision, EngineError>,
+{
+    let mut provider = ClosureMaskProvider::new(is_mask_active, mask_logits);
+    run_generation_generic_constrained(
+        host,
+        prompt_tokens,
+        images,
+        max_new_tokens,
+        sampling,
+        priority,
+        capture_trace,
+        persistent_banned_tokens,
+        allow_paired_spec,
+        cancel,
+        on_prefill_progress,
+        None,
+        &mut provider,
+        on_token,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_generation_generic_constrained<B, H, P, F>(
+    host: &H,
+    prompt_tokens: &[u32],
+    images: &[ImageAttachment],
+    max_new_tokens: usize,
+    sampling: SamplingParams,
+    priority: RequestPriority,
+    capture_trace: bool,
+    persistent_banned_tokens: &[u32],
+    allow_paired_spec: bool,
+    cancel: Option<&Arc<AtomicBool>>,
+    mut on_prefill_progress: Option<&mut dyn FnMut(u32, u32, f64)>,
+    on_prefill_done: Option<&mut dyn FnMut(u32)>,
+    constraint: &mut P,
+    mut on_token: F,
+) -> Result<RunResult, EngineError>
+where
+    B: ModelBackend,
+    H: BackendSlotHost<B>,
+    P: LogitConstraintProvider + ?Sized,
     F: FnMut(StepTokenInfo) -> Result<TokenStepDecision, EngineError>,
 {
     let policy = host.policy();
@@ -1697,8 +1820,21 @@ where
                 cursor,
                 end,
             );
+            let mask_last = is_last && constraint.is_active();
+            let forced_first = if mask_last {
+                constraint.check_forced_token()?.filter(|&ft| {
+                    valid_forced_token(
+                        ft,
+                        vocab_size,
+                        &active_sampling.banned_tokens,
+                        persistent_banned_tokens,
+                    )
+                })
+            } else {
+                None
+            };
             let can_fast_greedy_last = is_last
-                && !is_mask_active()
+                && !mask_last
                 && active_sampling.temperature <= 0.0
                 && !active_sampling.has_penalties()
                 && active_sampling.banned_tokens.is_empty();
@@ -1740,7 +1876,9 @@ where
                             fast_res?;
                         } else {
                             let opts = PrefillChunkOptions {
-                                want_logits: is_last && !can_fast_greedy_last,
+                                want_logits: is_last
+                                    && !can_fast_greedy_last
+                                    && forced_first.is_none(),
                                 want_greedy: is_last && can_fast_greedy_last,
                                 populate_drafter,
                             };
@@ -1752,7 +1890,9 @@ where
                                 persistent_banned_tokens,
                             )?;
                             if is_last {
-                                if can_fast_greedy_last
+                                if let Some(ft) = forced_first {
+                                    pre_sampled = Some((ft, 1.0));
+                                } else if can_fast_greedy_last
                                     && step.p_max > 0.0
                                     && !persistent_banned_tokens.contains(&step.argmax_token)
                                 {
@@ -1862,6 +2002,9 @@ where
     }
 
     let ttft_ns = t_prefill_start.elapsed().as_nanos() as u64;
+    if let Some(cb) = on_prefill_done {
+        cb(matched_len as u32);
+    }
     let mut generated = Vec::with_capacity(max_new_tokens);
     let mut context_tokens = prompt_tokens.to_vec();
     let mut loop_breaker = ConservativeLoopBreaker::new(policy.loop_breaker);
@@ -1898,6 +2041,7 @@ where
         let mut r_ema_tok: f64 = 1.45;
         let mut r_ema_ms: f64 = 10.5;
         let mut chance_calib = chance_calib_init;
+        let mut masked_k0_streak: u32 = 0;
 
         if !host.batch_coord().any_other_slot_busy(seq_slot) {
             let _ = host.with_runtime(|view| {
@@ -1944,16 +2088,25 @@ where
 
             let (tok_0, p_max_0) = if let Some(pair) = pre_sampled.take() {
                 pair
+            } else if constraint.is_active()
+                && let Some(ft) = constraint.check_forced_token()?.filter(|&ft| {
+                    valid_forced_token(
+                        ft,
+                        vocab_size,
+                        &active_sampling.banned_tokens,
+                        persistent_banned_tokens,
+                    )
+                })
+            {
+                active_sampling.banned_tokens.clear();
+                (ft, 1.0)
             } else {
                 for &bt in persistent_banned_tokens {
                     if let Some(slot) = last_logits.get_mut(bt as usize) {
                         *slot = f32::NEG_INFINITY;
                     }
                 }
-                if is_mask_active() {
-                    mask_logits(&mut last_logits)?;
-                }
-                let pair = sample_logits_checked(
+                let pair = constraint.sample_from_logits(
                     &mut last_logits,
                     &context_tokens,
                     &active_sampling,
@@ -2092,7 +2245,10 @@ where
             }
 
             let remaining = max_new_tokens - generated.len();
-            let mask_now = is_mask_active();
+            let mask_now = constraint.is_active();
+            if !mask_now {
+                masked_k0_streak = 0;
+            }
             let (tap_enabled, burst_stop) =
                 host.with_runtime(|view| Ok((view.tap_enabled, view.burst_stop_tokens.clone())))?;
 
@@ -2119,21 +2275,39 @@ where
 
             if !want_draft {
                 let t_sd = Instant::now();
-                let want_greedy = !mask_now
-                    && active_sampling.temperature <= 0.0
-                    && !active_sampling.has_penalties()
-                    && active_sampling.banned_tokens.is_empty()
-                    && !capture_trace
-                    && !tap_enabled;
-                let sample_spec = maybe_gpu_sample_spec(
-                    want_greedy,
-                    mask_now,
-                    &active_sampling,
-                    capture_trace,
-                    tap_enabled,
-                    generated.len() as u64,
-                );
-                let paired_spec_k = if want_greedy
+                let forced_next = if mask_now && !capture_trace && !tap_enabled {
+                    constraint.check_forced_token()?.filter(|&ft| {
+                        valid_forced_token(
+                            ft,
+                            vocab_size,
+                            &active_sampling.banned_tokens,
+                            persistent_banned_tokens,
+                        )
+                    })
+                } else {
+                    None
+                };
+                let want_greedy = forced_next.is_some()
+                    || (!mask_now
+                        && active_sampling.temperature <= 0.0
+                        && !active_sampling.has_penalties()
+                        && active_sampling.banned_tokens.is_empty()
+                        && !capture_trace
+                        && !tap_enabled);
+                let sample_spec = if forced_next.is_some() {
+                    None
+                } else {
+                    maybe_gpu_sample_spec(
+                        want_greedy,
+                        mask_now,
+                        &active_sampling,
+                        capture_trace,
+                        tap_enabled,
+                        generated.len() as u64,
+                    )
+                };
+                let paired_spec_k = if forced_next.is_none()
+                    && want_greedy
                     && allow_paired_spec
                     && use_mtp
                     && spec_depth > 0
@@ -2166,87 +2340,93 @@ where
                 let mut did_burst = false;
                 let mut did_rollback = false;
 
-                match step_out {
-                    DecodeStepOut::Greedy(tok, pm) => {
-                        pre_sampled = Some((tok, pm));
-                    }
-                    DecodeStepOut::Full(logits) => {
-                        last_logits = logits;
-                    }
-                    DecodeStepOut::GreedyBurst { extra_tokens, next } => {
-                        did_burst = true;
-                        for (dtok, dpmax) in extra_tokens {
-                            let d_act = host.with_runtime(|view| {
-                                Ok(observe_loop_breaker_step(
-                                    &mut loop_breaker,
-                                    dtok,
-                                    dpmax,
-                                    &mut active_sampling,
-                                    view.loop_breaker_events,
-                                ))
-                            })?;
-                            generated.push(dtok);
-                            context_tokens.push(dtok);
-                            match on_token(StepTokenInfo {
-                                step: generated.len() - 1,
-                                token_id: dtok,
-                                p_max: dpmax,
-                                loop_action: d_act,
-                            })? {
-                                TokenStepDecision::Stop => {
+                if let Some(ft) = forced_next {
+                    active_sampling.banned_tokens.clear();
+                    pre_sampled = Some((ft, 1.0));
+                    last_logits.clear();
+                } else {
+                    match step_out {
+                        DecodeStepOut::Greedy(tok, pm) => {
+                            pre_sampled = Some((tok, pm));
+                        }
+                        DecodeStepOut::Full(logits) => {
+                            last_logits = logits;
+                        }
+                        DecodeStepOut::GreedyBurst { extra_tokens, next } => {
+                            did_burst = true;
+                            for (dtok, dpmax) in extra_tokens {
+                                let d_act = host.with_runtime(|view| {
+                                    Ok(observe_loop_breaker_step(
+                                        &mut loop_breaker,
+                                        dtok,
+                                        dpmax,
+                                        &mut active_sampling,
+                                        view.loop_breaker_events,
+                                    ))
+                                })?;
+                                generated.push(dtok);
+                                context_tokens.push(dtok);
+                                match on_token(StepTokenInfo {
+                                    step: generated.len() - 1,
+                                    token_id: dtok,
+                                    p_max: dpmax,
+                                    loop_action: d_act,
+                                })? {
+                                    TokenStepDecision::Stop => {
+                                        burst_stopped = true;
+                                        break;
+                                    }
+                                    TokenStepDecision::RollbackAndInject {
+                                        rollback_tokens,
+                                        inject_tokens,
+                                    } => {
+                                        let rb = rollback_tokens.min(generated.len());
+                                        generated.truncate(generated.len() - rb);
+                                        context_tokens.truncate(context_tokens.len() - rb);
+                                        let keep_target = context_tokens.len();
+                                        context_tokens.extend_from_slice(&inject_tokens);
+                                        generated.extend_from_slice(&inject_tokens);
+                                        pre_sampled = None;
+                                        last_logits = match generic_resync_after_rollback(
+                                            host,
+                                            seq_slot,
+                                            priority,
+                                            populate_drafter_base,
+                                            keep_target,
+                                            &context_tokens,
+                                            &mut media_buf,
+                                            &req_image_hashes,
+                                            cancel,
+                                        ) {
+                                            Ok(l) => l,
+                                            Err(_e) if is_cancelled(cancel) => {
+                                                burst_stopped = true;
+                                                break;
+                                            }
+                                            Err(e) => return Err(e),
+                                        };
+                                        loop_breaker.reset();
+                                        did_rollback = true;
+                                        break;
+                                    }
+                                    TokenStepDecision::Continue => {}
+                                }
+                                if d_act == LoopAction::Terminate {
                                     burst_stopped = true;
                                     break;
                                 }
-                                TokenStepDecision::RollbackAndInject {
-                                    rollback_tokens,
-                                    inject_tokens,
-                                } => {
-                                    let rb = rollback_tokens.min(generated.len());
-                                    generated.truncate(generated.len() - rb);
-                                    context_tokens.truncate(context_tokens.len() - rb);
-                                    let keep_target = context_tokens.len();
-                                    context_tokens.extend_from_slice(&inject_tokens);
-                                    generated.extend_from_slice(&inject_tokens);
-                                    pre_sampled = None;
-                                    last_logits = match generic_resync_after_rollback(
-                                        host,
-                                        seq_slot,
-                                        priority,
-                                        populate_drafter_base,
-                                        keep_target,
-                                        &context_tokens,
-                                        &mut media_buf,
-                                        &req_image_hashes,
-                                        cancel,
-                                    ) {
-                                        Ok(l) => l,
-                                        Err(_e) if is_cancelled(cancel) => {
-                                            burst_stopped = true;
-                                            break;
-                                        }
-                                        Err(e) => return Err(e),
-                                    };
-                                    loop_breaker.reset();
-                                    did_rollback = true;
+                                if generated.len() >= max_new_tokens {
+                                    hit_max_tokens = true;
+                                    burst_stopped = true;
                                     break;
                                 }
-                                TokenStepDecision::Continue => {}
                             }
-                            if d_act == LoopAction::Terminate {
-                                burst_stopped = true;
-                                break;
-                            }
-                            if generated.len() >= max_new_tokens {
-                                hit_max_tokens = true;
-                                burst_stopped = true;
-                                break;
-                            }
-                        }
-                        if !burst_stopped && !did_rollback {
-                            match *next {
-                                DecodeStepOut::Greedy(tok, pm) => pre_sampled = Some((tok, pm)),
-                                DecodeStepOut::Full(logits) => last_logits = logits,
-                                DecodeStepOut::GreedyBurst { .. } => {}
+                            if !burst_stopped && !did_rollback {
+                                match *next {
+                                    DecodeStepOut::Greedy(tok, pm) => pre_sampled = Some((tok, pm)),
+                                    DecodeStepOut::Full(logits) => last_logits = logits,
+                                    DecodeStepOut::GreedyBurst { .. } => {}
+                                }
                             }
                         }
                     }
@@ -2296,6 +2476,20 @@ where
                     Err(_e) if is_cancelled(cancel) => break,
                     Err(e) => return Err(e),
                 };
+                let min_k = usize::from(!mask_now);
+                let prefuse_k = chance_calib.prefuse_depth_with_floor(
+                    max_k,
+                    &ver_ms_est,
+                    draft_step_ms,
+                    r_rate,
+                    min_k,
+                );
+                let skip_draft_for_low_accept = mask_now && prefuse_k == 0 && masked_k0_streak < 15;
+                if skip_draft_for_low_accept {
+                    masked_k0_streak = masked_k0_streak.saturating_add(1);
+                } else if mask_now && prefuse_k == 0 {
+                    masked_k0_streak = 0;
+                }
                 let t_dr = Instant::now();
                 let (
                     draft_pairs,
@@ -2310,6 +2504,9 @@ where
                     host.with_runtime(|view| {
                         view.backend.bind_current_thread()?;
                         let caps_0 = view.backend.graph_capture_count();
+                        if skip_draft_for_low_accept {
+                            return Ok((Vec::new(), 0usize, false, false, false, caps_0, None));
+                        }
                         let match_len = view.ngram_index.draft_with_match(
                             &context_tokens,
                             5,
@@ -2350,12 +2547,7 @@ where
                             ));
                         }
                         if use_mtp && max_k >= 1 && spec.has_neural_drafter() {
-                            let initial_depth = chance_calib.prefuse_depth(
-                                max_k,
-                                &ver_ms_est,
-                                draft_step_ms,
-                                r_rate,
-                            );
+                            let initial_depth = prefuse_k.max(1);
                             let mut extend_cb = |pairs: &[(u32, f32)]| {
                                 chance_calib.should_extend(
                                     pairs,
@@ -2452,21 +2644,38 @@ where
 
                 if chosen_t <= 1 {
                     let t_ver = Instant::now();
-                    let mask_step = is_mask_active();
-                    let want_greedy = !mask_step
-                        && active_sampling.temperature <= 0.0
-                        && !active_sampling.has_penalties()
-                        && active_sampling.banned_tokens.is_empty()
-                        && !capture_trace
-                        && !tap_enabled;
-                    let want_sampled_spec = maybe_gpu_sample_spec(
-                        want_greedy,
-                        mask_step,
-                        &active_sampling,
-                        capture_trace,
-                        tap_enabled,
-                        generated.len() as u64,
-                    );
+                    let mask_step = constraint.is_active();
+                    let forced_next = if mask_step && !capture_trace && !tap_enabled {
+                        constraint.check_forced_token()?.filter(|&ft| {
+                            valid_forced_token(
+                                ft,
+                                vocab_size,
+                                &active_sampling.banned_tokens,
+                                persistent_banned_tokens,
+                            )
+                        })
+                    } else {
+                        None
+                    };
+                    let want_greedy = forced_next.is_some()
+                        || (!mask_step
+                            && active_sampling.temperature <= 0.0
+                            && !active_sampling.has_penalties()
+                            && active_sampling.banned_tokens.is_empty()
+                            && !capture_trace
+                            && !tap_enabled);
+                    let want_sampled_spec = if forced_next.is_some() {
+                        None
+                    } else {
+                        maybe_gpu_sample_spec(
+                            want_greedy,
+                            mask_step,
+                            &active_sampling,
+                            capture_trace,
+                            tap_enabled,
+                            generated.len() as u64,
+                        )
+                    };
                     let (step_out, did_capture) = {
                         let _gate = host.acquire_gate(priority);
                         host.with_runtime(|view| {
@@ -2517,15 +2726,21 @@ where
                     };
                     drop(_quantum_spec);
                     drop(_verify_guard);
-                    match step_out {
-                        DecodeStepOut::Greedy(tok, pm) => {
-                            pre_sampled = Some((tok, pm));
-                            last_logits.clear();
+                    if let Some(ft) = forced_next {
+                        active_sampling.banned_tokens.clear();
+                        pre_sampled = Some((ft, 1.0));
+                        last_logits.clear();
+                    } else {
+                        match step_out {
+                            DecodeStepOut::Greedy(tok, pm) => {
+                                pre_sampled = Some((tok, pm));
+                                last_logits.clear();
+                            }
+                            DecodeStepOut::Full(logits) => {
+                                last_logits = logits;
+                            }
+                            DecodeStepOut::GreedyBurst { .. } => {}
                         }
-                        DecodeStepOut::Full(logits) => {
-                            last_logits = logits;
-                        }
-                        DecodeStepOut::GreedyBurst { .. } => {}
                     }
                     let v1_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
                     let tot_ms = spec_t0.elapsed().as_secs_f64() * 1000.0;
@@ -2566,7 +2781,11 @@ where
                     continue;
                 }
 
-                let verify_k = (chosen_t - 1).min(draft_pairs.len());
+                let mask_verify = constraint.is_active();
+                let mut verify_k = (chosen_t - 1).min(draft_pairs.len());
+                if mask_verify && active_sampling.temperature > 0.0 && verify_k > 2 {
+                    verify_k = 2;
+                }
                 let drafts: Vec<u32> = draft_pairs.iter().take(verify_k).map(|&(t, _)| t).collect();
                 let draft_confs: Vec<f32> =
                     draft_pairs.iter().take(verify_k).map(|&(_, c)| c).collect();
@@ -2575,9 +2794,7 @@ where
                 verify_tokens.push(tok_0);
                 verify_tokens.extend_from_slice(&drafts);
 
-                let mask_verify = is_mask_active();
-                let can_gpu_greedy_verify = !mask_verify
-                    && active_sampling.temperature <= 0.0
+                let can_gpu_greedy_verify = active_sampling.temperature <= 0.0
                     && !active_sampling.has_penalties()
                     && active_sampling.banned_tokens.is_empty()
                     && !capture_trace
@@ -2602,6 +2819,7 @@ where
                 } else {
                     SplitVerifyMode::FullLogits
                 };
+                let is_greedy_eval = matches!(eval_mode, SplitVerifyMode::GpuGreedy);
 
                 let t_ver = Instant::now();
                 let eval_out = {
@@ -2638,13 +2856,49 @@ where
                 for (idx, &draft_tok) in drafts.iter().enumerate() {
                     let (target, p_max) = if let Some(ref g_outs) = gpu_tokens_opt {
                         let g_pair = g_outs[idx];
-                        let mask_step = is_mask_active();
-                        if g_pair.0 != u32::MAX
-                            && !mask_step
+                        let mask_step = constraint.is_active();
+                        let gpu_eligible = g_pair.0 != u32::MAX
                             && active_sampling.banned_tokens.is_empty()
-                            && !persistent_banned_tokens.contains(&g_pair.0)
-                        {
-                            g_pair
+                            && !persistent_banned_tokens.contains(&g_pair.0);
+                        let fast_pair = if !mask_step {
+                            gpu_eligible.then_some(g_pair)
+                        } else if is_greedy_eval && gpu_eligible {
+                            match constraint.check_gpu_token(g_pair.0)? {
+                                GpuTokenConstraintCheck::Unconstrained
+                                | GpuTokenConstraintCheck::Allowed => Some(g_pair),
+                                GpuTokenConstraintCheck::ForceToken(ft)
+                                    if valid_forced_token(
+                                        ft,
+                                        vocab_size,
+                                        &active_sampling.banned_tokens,
+                                        persistent_banned_tokens,
+                                    ) =>
+                                {
+                                    Some((ft, 1.0))
+                                }
+                                GpuTokenConstraintCheck::Stop => {
+                                    active_sampling.eos_fallback_token.map(|eos| (eos, 1.0))
+                                }
+                                GpuTokenConstraintCheck::ForceToken(_)
+                                | GpuTokenConstraintCheck::NeedLogits => None,
+                            }
+                        } else {
+                            constraint
+                                .check_forced_token()?
+                                .filter(|&ft| {
+                                    valid_forced_token(
+                                        ft,
+                                        vocab_size,
+                                        &active_sampling.banned_tokens,
+                                        persistent_banned_tokens,
+                                    )
+                                })
+                                .map(|ft| (ft, 1.0))
+                        };
+
+                        if let Some(pair) = fast_pair {
+                            active_sampling.banned_tokens.clear();
+                            pair
                         } else {
                             let row_opt = {
                                 let _gate = host.acquire_gate(priority);
@@ -2667,10 +2921,7 @@ where
                                     *slot = f32::NEG_INFINITY;
                                 }
                             }
-                            if mask_step {
-                                mask_logits(&mut row_logits)?;
-                            }
-                            let pair = sample_logits_checked(
+                            let pair = constraint.sample_from_logits(
                                 &mut row_logits,
                                 &context_tokens,
                                 &active_sampling,
@@ -2680,23 +2931,38 @@ where
                             pair
                         }
                     } else {
-                        let row = &mut verify_logits_buf[idx * vocab_size..(idx + 1) * vocab_size];
-                        for &bt in persistent_banned_tokens {
-                            if let Some(slot) = row.get_mut(bt as usize) {
-                                *slot = f32::NEG_INFINITY;
+                        let forced = if constraint.is_active() {
+                            constraint.check_forced_token()?.filter(|&ft| {
+                                valid_forced_token(
+                                    ft,
+                                    vocab_size,
+                                    &active_sampling.banned_tokens,
+                                    persistent_banned_tokens,
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(ft) = forced {
+                            active_sampling.banned_tokens.clear();
+                            (ft, 1.0)
+                        } else {
+                            let row =
+                                &mut verify_logits_buf[idx * vocab_size..(idx + 1) * vocab_size];
+                            for &bt in persistent_banned_tokens {
+                                if let Some(slot) = row.get_mut(bt as usize) {
+                                    *slot = f32::NEG_INFINITY;
+                                }
                             }
+                            let pair = constraint.sample_from_logits(
+                                row,
+                                &context_tokens,
+                                &active_sampling,
+                                generated.len() as u64,
+                            )?;
+                            active_sampling.banned_tokens.clear();
+                            pair
                         }
-                        if is_mask_active() {
-                            mask_logits(row)?;
-                        }
-                        let pair = sample_logits_checked(
-                            row,
-                            &context_tokens,
-                            &active_sampling,
-                            generated.len() as u64,
-                        )?;
-                        active_sampling.banned_tokens.clear();
-                        pair
                     };
 
                     if target == draft_tok {
@@ -2747,13 +3013,77 @@ where
                 }
                 let sample_ns = t_samp.elapsed().as_nanos() as u64;
 
+                let bonus_fast: Option<(u32, f32)> =
+                    if !stopped && pending_rollback.is_none() && accepted_drafts == drafts.len() {
+                        let mask_bonus = constraint.is_active();
+                        if let Some(ref g_outs) = gpu_tokens_opt {
+                            let g_last = g_outs[accepted_drafts];
+                            let gpu_eligible = g_last.0 != u32::MAX
+                                && active_sampling.banned_tokens.is_empty()
+                                && !persistent_banned_tokens.contains(&g_last.0);
+                            if !mask_bonus {
+                                gpu_eligible.then_some(g_last)
+                            } else if is_greedy_eval && gpu_eligible {
+                                match constraint.check_gpu_token(g_last.0)? {
+                                    GpuTokenConstraintCheck::Unconstrained
+                                    | GpuTokenConstraintCheck::Allowed => Some(g_last),
+                                    GpuTokenConstraintCheck::ForceToken(ft)
+                                        if valid_forced_token(
+                                            ft,
+                                            vocab_size,
+                                            &active_sampling.banned_tokens,
+                                            persistent_banned_tokens,
+                                        ) =>
+                                    {
+                                        Some((ft, 1.0))
+                                    }
+                                    GpuTokenConstraintCheck::Stop => {
+                                        active_sampling.eos_fallback_token.map(|eos| (eos, 1.0))
+                                    }
+                                    GpuTokenConstraintCheck::ForceToken(_)
+                                    | GpuTokenConstraintCheck::NeedLogits => None,
+                                }
+                            } else {
+                                constraint
+                                    .check_forced_token()?
+                                    .filter(|&ft| {
+                                        valid_forced_token(
+                                            ft,
+                                            vocab_size,
+                                            &active_sampling.banned_tokens,
+                                            persistent_banned_tokens,
+                                        )
+                                    })
+                                    .map(|ft| (ft, 1.0))
+                            }
+                        } else if mask_bonus {
+                            constraint
+                                .check_forced_token()?
+                                .filter(|&ft| {
+                                    valid_forced_token(
+                                        ft,
+                                        vocab_size,
+                                        &active_sampling.banned_tokens,
+                                        persistent_banned_tokens,
+                                    )
+                                })
+                                .map(|ft| (ft, 1.0))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                if bonus_fast.is_some() {
+                    active_sampling.banned_tokens.clear();
+                }
+
                 {
                     let _quantum_commit = host
                         .daemon()
                         .gpu_scheduler
                         .acquire_quantum(sched_cls.clone(), None)?;
                     let _gate = host.acquire_gate(priority);
-                    let mask_bonus = is_mask_active();
                     host.with_runtime(|view| {
                         view.backend.bind_current_thread()?;
                         let abl4_h = view.abl4_hash;
@@ -2763,17 +3093,13 @@ where
                             EngineError::Invalid("model lost speculative backend".to_string())
                         })?;
 
-                        if accepted_drafts == drafts.len() {
-                            if let Some(ref g_outs) = gpu_tokens_opt {
-                                let g_last = g_outs[accepted_drafts];
-                                if g_last.0 != u32::MAX
-                                    && !mask_bonus
-                                    && active_sampling.banned_tokens.is_empty()
-                                    && !persistent_banned_tokens.contains(&g_last.0)
-                                {
-                                    pre_sampled = Some(g_last);
-                                    last_logits.clear();
-                                } else if let Some(row) =
+                        if accepted_drafts == drafts.len() && !stopped && pending_rollback.is_none()
+                        {
+                            if let Some(pair) = bonus_fast {
+                                pre_sampled = Some(pair);
+                                last_logits.clear();
+                            } else if gpu_tokens_opt.is_some() {
+                                if let Some(row) =
                                     spec.split_verify_read_logits_row(accepted_drafts)?
                                 {
                                     last_logits = row;
@@ -3154,7 +3480,7 @@ where
             }
 
             if hit_burst_stop_at.is_some()
-                || is_mask_active()
+                || constraint.is_active()
                 || !active_sampling.banned_tokens.is_empty()
             {
                 let target_ctx = context_tokens.len();
@@ -4468,5 +4794,792 @@ mod driver_unit_tests {
         let only_end =
             slice_media_for_chunk(std::slice::from_ref(&span), &full_tokens, Some(pid), 8, 11);
         assert!(only_end.is_empty());
+    }
+
+    struct MockSplitVerifyBackend {
+        topo: caldera_models::ModelTopology,
+        slot_lens: Vec<usize>,
+        slot_ckpts: Vec<Vec<usize>>,
+        checkpoint_stride: usize,
+        draft_seq: Vec<(u32, f32)>,
+        gpu_verify_rows: Vec<(u32, f32)>,
+        row_logits_fn: Box<dyn Fn(usize, usize) -> Vec<f32> + Send>,
+        lazy_logits_reads: usize,
+        draft_calls: usize,
+        eval_modes: Vec<SplitVerifyMode>,
+        decode_one_calls: usize,
+        last_verify_len: usize,
+    }
+
+    impl MockSplitVerifyBackend {
+        fn new(
+            vocab_size: usize,
+            checkpoint_stride: usize,
+            draft_seq: Vec<(u32, f32)>,
+            gpu_verify_rows: Vec<(u32, f32)>,
+            row_logits_fn: Box<dyn Fn(usize, usize) -> Vec<f32> + Send>,
+        ) -> Self {
+            Self {
+                topo: caldera_models::ModelTopology {
+                    model_id: "mock-split".to_string(),
+                    num_weight_layers: 1,
+                    num_exec_slots: 1,
+                    residual_streams: 1,
+                    max_batch_slots: 2,
+                    max_context_len: 4096,
+                    vocab_size,
+                    pos_encoding: PosEncodingKind::Linear1D,
+                    kv_slots: Vec::new(),
+                    running_state: caldera_kv::RunningStateSchema::default(),
+                    side_tables: Vec::new(),
+                    expert_layout: None,
+                },
+                slot_lens: vec![0; 2],
+                slot_ckpts: vec![Vec::new(); 2],
+                checkpoint_stride,
+                draft_seq,
+                gpu_verify_rows,
+                row_logits_fn,
+                lazy_logits_reads: 0,
+                draft_calls: 0,
+                eval_modes: Vec::new(),
+                decode_one_calls: 0,
+                last_verify_len: 0,
+            }
+        }
+
+        fn record_checkpoints(&mut self, seq_slot: usize, old_len: usize, new_len: usize) {
+            if self.checkpoint_stride == 0 {
+                return;
+            }
+            let first_mult = (old_len / self.checkpoint_stride + 1) * self.checkpoint_stride;
+            let mut pos = first_mult;
+            while pos <= new_len {
+                if !self.slot_ckpts[seq_slot].contains(&pos) {
+                    self.slot_ckpts[seq_slot].push(pos);
+                }
+                pos += self.checkpoint_stride;
+            }
+        }
+    }
+
+    impl ModelBackend for MockSplitVerifyBackend {
+        fn topology(&self) -> &caldera_models::ModelTopology {
+            &self.topo
+        }
+
+        fn seq_len(&self, seq_slot: usize) -> usize {
+            self.slot_lens[seq_slot]
+        }
+
+        fn reset_seq(&mut self, seq_slot: usize) -> Result<(), ModelError> {
+            self.slot_lens[seq_slot] = 0;
+            self.slot_ckpts[seq_slot].clear();
+            Ok(())
+        }
+
+        fn rewind_seq(&mut self, seq_slot: usize, target_len: usize) -> Result<bool, ModelError> {
+            if target_len == 0 {
+                self.reset_seq(seq_slot)?;
+                return Ok(true);
+            }
+            if target_len == self.slot_lens[seq_slot] {
+                return Ok(true);
+            }
+            if self.slot_ckpts[seq_slot].contains(&target_len) {
+                self.slot_lens[seq_slot] = target_len;
+                self.slot_ckpts[seq_slot].retain(|&p| p <= target_len);
+                return Ok(true);
+            }
+            Ok(false)
+        }
+
+        fn rewind_candidates_le(&self, seq_slot: usize, max_len: usize) -> Option<Vec<usize>> {
+            let mut out: Vec<usize> = self.slot_ckpts[seq_slot]
+                .iter()
+                .copied()
+                .filter(|&p| p <= max_len)
+                .collect();
+            out.sort_unstable_by(|a, b| b.cmp(a));
+            Some(out)
+        }
+
+        fn clone_seq_prefix(
+            &mut self,
+            _src_slot: usize,
+            _dst_slot: usize,
+            _prefix_len: usize,
+        ) -> Result<bool, ModelError> {
+            Ok(false)
+        }
+
+        fn prefill_chunk(
+            &mut self,
+            seq_slot: usize,
+            tokens: &[u32],
+            _media: &[EncodedMediaSpan],
+        ) -> Result<ForwardStepOutput, ModelError> {
+            let old = self.slot_lens[seq_slot];
+            let new = old + tokens.len();
+            self.slot_lens[seq_slot] = new;
+            self.record_checkpoints(seq_slot, old, new);
+            let logits = (self.row_logits_fn)(0, self.topo.vocab_size);
+            let (argmax_token, p_max) = compute_argmax_and_pmax(&logits, &[]);
+            Ok(ForwardStepOutput {
+                logits_f32: Some(logits),
+                argmax_token,
+                p_max,
+                expert_hits: 0,
+                expert_misses: 0,
+            })
+        }
+
+        fn decode_one(
+            &mut self,
+            seq_slot: usize,
+            _token: u32,
+            want_logits: bool,
+        ) -> Result<ForwardStepOutput, ModelError> {
+            self.decode_one_calls += 1;
+            let old = self.slot_lens[seq_slot];
+            let new = old + 1;
+            self.slot_lens[seq_slot] = new;
+            self.record_checkpoints(seq_slot, old, new);
+            let logits = (self.row_logits_fn)(0, self.topo.vocab_size);
+            let (argmax_token, p_max) = compute_argmax_and_pmax(&logits, &[]);
+            Ok(ForwardStepOutput {
+                logits_f32: want_logits.then_some(logits),
+                argmax_token,
+                p_max,
+                expert_hits: 0,
+                expert_misses: 0,
+            })
+        }
+
+        fn bind_current_thread(&self) -> Result<(), ModelError> {
+            Ok(())
+        }
+
+        fn sync_streams(&self) -> Result<(), ModelError> {
+            Ok(())
+        }
+
+        fn as_speculative(&mut self) -> Option<&mut dyn SpeculativeBackend> {
+            Some(self)
+        }
+    }
+
+    impl SpeculativeBackend for MockSplitVerifyBackend {
+        fn max_draft_depth(&self) -> usize {
+            4
+        }
+
+        fn owns_kv_cache(&self) -> bool {
+            true
+        }
+
+        fn draft_proposal(
+            &mut self,
+            _seq_slot: usize,
+            _last_token: u32,
+            depth: usize,
+        ) -> Result<DraftProposal, ModelError> {
+            let k = depth.min(self.draft_seq.len());
+            Ok(DraftProposal::Chain {
+                tokens: self.draft_seq.iter().take(k).map(|&(t, _)| t).collect(),
+                proposal_probs: Some(self.draft_seq.iter().take(k).map(|&(_, p)| p).collect()),
+            })
+        }
+
+        fn verify_proposal(
+            &mut self,
+            _seq_slot: usize,
+            _proposal: &DraftProposal,
+            _temperature: f32,
+            _top_p: f32,
+            _banned_tokens: &[u32],
+        ) -> Result<caldera_models::VerifyOutcome, ModelError> {
+            Err(ModelError::UnsupportedArch("mock uses split verify".into()))
+        }
+
+        fn supports_split_verify(&self) -> bool {
+            true
+        }
+
+        fn draft_adaptive_chain(
+            &mut self,
+            _seq_slot: usize,
+            _last_token: u32,
+            _initial_depth: usize,
+            max_depth: usize,
+            _should_extend: &mut dyn FnMut(&[(u32, f32)]) -> bool,
+        ) -> Result<(Vec<(u32, f32)>, Option<f64>), ModelError> {
+            self.draft_calls += 1;
+            let k = max_depth.min(self.draft_seq.len());
+            Ok((self.draft_seq[..k].to_vec(), Some(0.5)))
+        }
+
+        fn split_verify_eval(
+            &mut self,
+            _seq_slot: usize,
+            verify_tokens: &[u32],
+            mode: SplitVerifyMode,
+            logits_buf: &mut Vec<f32>,
+            _hidden_buf: &mut Vec<f32>,
+        ) -> Result<SplitVerifyEval, ModelError> {
+            self.eval_modes.push(mode);
+            self.last_verify_len = verify_tokens.len();
+            match mode {
+                SplitVerifyMode::GpuGreedy => {
+                    let mut out = Vec::with_capacity(verify_tokens.len());
+                    for i in 0..verify_tokens.len() {
+                        out.push(self.gpu_verify_rows.get(i).copied().unwrap_or((1, 0.9)));
+                    }
+                    Ok(SplitVerifyEval::GpuTokens(out))
+                }
+                SplitVerifyMode::FullLogits | SplitVerifyMode::GpuSampled(_) => {
+                    logits_buf.clear();
+                    for i in 0..verify_tokens.len() {
+                        logits_buf
+                            .extend_from_slice(&(self.row_logits_fn)(i, self.topo.vocab_size));
+                    }
+                    Ok(SplitVerifyEval::LogitsInBuf)
+                }
+            }
+        }
+
+        fn split_verify_read_logits_row(
+            &mut self,
+            row: usize,
+        ) -> Result<Option<Vec<f32>>, ModelError> {
+            self.lazy_logits_reads += 1;
+            if row < self.last_verify_len {
+                Ok(Some((self.row_logits_fn)(row, self.topo.vocab_size)))
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn split_verify_commit(
+            &mut self,
+            seq_slot: usize,
+            _verify_tokens: &[u32],
+            accepted_drafts: usize,
+            _sync_drafter: bool,
+            _need_replay_logits: bool,
+            _gpu_fast_path: bool,
+            _hidden_buf: &[f32],
+        ) -> Result<caldera_models::SplitVerifyCommit, ModelError> {
+            let old = self.slot_lens[seq_slot];
+            let new = old + 1 + accepted_drafts;
+            self.slot_lens[seq_slot] = new;
+            self.record_checkpoints(seq_slot, old, new);
+            Ok(caldera_models::SplitVerifyCommit::default())
+        }
+    }
+
+    struct MockHostState {
+        backend: MockSplitVerifyBackend,
+        trackers: Vec<SeqSlotTracker>,
+        mtp_stats: MtpBenchStats,
+        b2_batches_executed: u64,
+        ema_decode1_ms: f64,
+        paired_ema_p: f64,
+        chance_calib: DraftChanceCalib,
+        ngram_index: Ngram4Index,
+        loop_breaker_events: u64,
+        utility_gate: CascadeUtilityGate,
+    }
+
+    struct MockSlotHost {
+        daemon: Arc<DaemonRuntime>,
+        batch_coord: BatchCoordinator,
+        gate: crate::engine::slots::PriorityGate,
+        policy: PolicyConfig,
+        state: std::sync::Mutex<MockHostState>,
+    }
+
+    impl MockSlotHost {
+        fn new(backend: MockSplitVerifyBackend, spec_depth: usize) -> Self {
+            let daemon = DaemonRuntime::new(crate::daemon::DaemonRuntimeConfig {
+                backend: crate::daemon::BackendMode::Cpu,
+                host_memory_broker: caldera_hal::HostMemoryBrokerConfig::manual(),
+                spawn_nvml_watcher: false,
+                spawn_sleep_monitor: false,
+                ..crate::daemon::DaemonRuntimeConfig::default()
+            })
+            .unwrap();
+            let mut policy = PolicyConfig::default_for(std::path::PathBuf::from("mock.basalt"));
+            policy.ctx_size = 4096;
+            policy.spec_depth = spec_depth;
+            policy.use_mtp = spec_depth > 0;
+            policy.loop_breaker = caldera_codec::LoopBreakerMode::Off;
+            Self {
+                daemon,
+                batch_coord: BatchCoordinator::with_max_slots(2),
+                gate: crate::engine::slots::PriorityGate::new(),
+                policy,
+                state: std::sync::Mutex::new(MockHostState {
+                    backend,
+                    trackers: vec![SeqSlotTracker::default(); 2],
+                    mtp_stats: MtpBenchStats::default(),
+                    b2_batches_executed: 0,
+                    ema_decode1_ms: 8.0,
+                    paired_ema_p: 0.6,
+                    chance_calib: DraftChanceCalib::default(),
+                    ngram_index: Ngram4Index::new(12, 4096),
+                    loop_breaker_events: 0,
+                    utility_gate: CascadeUtilityGate::default(),
+                }),
+            }
+        }
+    }
+
+    impl BackendSlotHost<MockSplitVerifyBackend> for MockSlotHost {
+        fn model_id(&self) -> &str {
+            "mock-split"
+        }
+
+        fn daemon(&self) -> &Arc<DaemonRuntime> {
+            &self.daemon
+        }
+
+        fn batch_coord(&self) -> &BatchCoordinator {
+            &self.batch_coord
+        }
+
+        fn policy(&self) -> PolicyConfig {
+            self.policy.clone()
+        }
+
+        fn acquire_gate(&self, priority: RequestPriority) -> PriorityLease<'_> {
+            self.gate.acquire(priority)
+        }
+
+        fn prefill_active_for(&self, priority: RequestPriority) -> bool {
+            self.gate.prefill_active_for(priority)
+        }
+
+        fn acquire_prefill_turn(
+            &self,
+            priority: RequestPriority,
+            cancel: Option<&AtomicBool>,
+            should_yield_bg: &dyn Fn() -> bool,
+        ) -> PrefillTurnOutcome<'_> {
+            self.gate
+                .acquire_prefill_turn(priority, cancel, should_yield_bg)
+        }
+
+        fn should_yield_prefill(&self, priority: RequestPriority) -> bool {
+            self.gate.should_yield_prefill(priority)
+        }
+
+        fn wait_while_prefill_active(
+            &self,
+            priority: RequestPriority,
+            cancel: Option<&AtomicBool>,
+            should_wake: &dyn Fn() -> bool,
+        ) {
+            self.gate
+                .wait_while_prefill_active(priority, cancel, should_wake);
+        }
+
+        fn should_yield_bg(&self, _priority: RequestPriority) -> bool {
+            false
+        }
+
+        fn wait_no_interactive(&self, _cancel: Option<&AtomicBool>) {}
+
+        fn poll_vram_pressure(&self, _protected_slots: &[bool], _priority: RequestPriority) {}
+
+        fn finish_vram_quota(&self, _finished_slot: usize, _protected_slots: &[bool]) {}
+
+        fn with_runtime<R>(
+            &self,
+            f: impl FnOnce(BackendRuntimeView<'_, MockSplitVerifyBackend>) -> Result<R, EngineError>,
+        ) -> Result<R, EngineError> {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let inner = &mut *st;
+            f(BackendRuntimeView {
+                backend: &mut inner.backend,
+                trackers: &mut inner.trackers,
+                v3_store: None,
+                mtp_stats: &mut inner.mtp_stats,
+                b2_batches_executed: &mut inner.b2_batches_executed,
+                ema_decode1_ms: &mut inner.ema_decode1_ms,
+                paired_ema_p: &mut inner.paired_ema_p,
+                chance_calib: &mut inner.chance_calib,
+                ngram_index: &mut inner.ngram_index,
+                abl4_hash: [0u8; 32],
+                adapter_hash: [0u8; 32],
+                tap_enabled: false,
+                debug_taps: DebugTapSettings::default(),
+                burst_stop_tokens: Vec::new(),
+                loop_breaker_events: &mut inner.loop_breaker_events,
+                utility_gate: &mut inner.utility_gate,
+            })
+        }
+    }
+
+    struct ScriptedConstraintProvider {
+        active: bool,
+        forced: Option<u32>,
+        allowed_tokens: Vec<u32>,
+        sample_calls: usize,
+        gpu_checks: usize,
+    }
+
+    impl LogitConstraintProvider for ScriptedConstraintProvider {
+        fn is_active(&mut self) -> bool {
+            self.active
+        }
+
+        fn check_gpu_token(
+            &mut self,
+            token_id: u32,
+        ) -> Result<GpuTokenConstraintCheck, EngineError> {
+            self.gpu_checks += 1;
+            if !self.active {
+                return Ok(GpuTokenConstraintCheck::Unconstrained);
+            }
+            if let Some(ft) = self.forced {
+                return Ok(GpuTokenConstraintCheck::ForceToken(ft));
+            }
+            if self.allowed_tokens.contains(&token_id) {
+                Ok(GpuTokenConstraintCheck::Allowed)
+            } else {
+                Ok(GpuTokenConstraintCheck::NeedLogits)
+            }
+        }
+
+        fn check_forced_token(&mut self) -> Result<Option<u32>, EngineError> {
+            if self.active {
+                Ok(self.forced)
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn sample_from_logits(
+            &mut self,
+            logits: &mut [f32],
+            history: &[u32],
+            params: &SamplingParams,
+            step: u64,
+        ) -> Result<(u32, f32), EngineError> {
+            self.sample_calls += 1;
+            let constraint = if !self.active {
+                crate::sampler::TokenConstraint::Unconstrained
+            } else if let Some(ft) = self.forced {
+                crate::sampler::TokenConstraint::ForceToken(ft)
+            } else {
+                crate::sampler::TokenConstraint::AllowedList {
+                    tokens: &self.allowed_tokens,
+                    banned: &[],
+                }
+            };
+            crate::engine::slots::sample_logits_constrained(
+                logits, history, constraint, params, step,
+            )
+        }
+    }
+
+    #[test]
+    fn exact_prompt_retry_preserves_384_aligned_checkpoint_and_reports_prefill_done() {
+        let vocab = 64usize;
+        let backend = MockSplitVerifyBackend::new(
+            vocab,
+            384,
+            Vec::new(),
+            Vec::new(),
+            Box::new(|_, v| {
+                let mut l = vec![0.0f32; v];
+                l[7] = 5.0;
+                l
+            }),
+        );
+        let host = MockSlotHost::new(backend, 0);
+        let prompt: Vec<u32> = (0..800u32).map(|i| (i % 50) + 1).collect();
+
+        let mut unmasked = ScriptedConstraintProvider {
+            active: false,
+            forced: None,
+            allowed_tokens: Vec::new(),
+            sample_calls: 0,
+            gpu_checks: 0,
+        };
+        let r1 = run_generation_generic_constrained(
+            &host,
+            &prompt,
+            &[],
+            0,
+            SamplingParams::greedy(),
+            RequestPriority::Interactive,
+            false,
+            &[],
+            false,
+            None,
+            None,
+            None,
+            &mut unmasked,
+            |_| Ok(TokenStepDecision::Continue),
+        )
+        .unwrap();
+        assert_eq!(r1.cached_tokens, 0);
+        assert_eq!(host.state.lock().unwrap().backend.seq_len(0), 800);
+
+        let events: std::cell::RefCell<Vec<&'static str>> = std::cell::RefCell::new(Vec::new());
+        let mut observed_cached = None;
+        let mut on_prefill_done = |cached: u32| {
+            observed_cached = Some(cached);
+            events.borrow_mut().push("prefill_done");
+        };
+        let r2 = run_generation_generic_constrained(
+            &host,
+            &prompt,
+            &[],
+            2,
+            SamplingParams::greedy(),
+            RequestPriority::Interactive,
+            false,
+            &[],
+            false,
+            None,
+            None,
+            Some(&mut on_prefill_done),
+            &mut unmasked,
+            |_| {
+                events.borrow_mut().push("token");
+                Ok(TokenStepDecision::Continue)
+            },
+        )
+        .unwrap();
+        assert_eq!(r2.cached_tokens, 768);
+        assert_eq!(observed_cached, Some(768));
+        assert_eq!(*events.borrow(), vec!["prefill_done", "token", "token"]);
+    }
+
+    #[test]
+    fn split_verify_gpu_greedy_masked_fast_path_and_adversarial_k0_drop() {
+        let vocab = 64usize;
+        let prompt = vec![1u32, 2, 3, 4];
+
+        let backend_allow = MockSplitVerifyBackend::new(
+            vocab,
+            384,
+            vec![(11, 0.99), (12, 0.99)],
+            vec![(11, 0.99), (12, 0.99), (13, 0.99)],
+            Box::new(|_, v| {
+                let mut l = vec![0.0f32; v];
+                l[10] = 6.0;
+                l
+            }),
+        );
+        let host_allow = MockSlotHost::new(backend_allow, 2);
+        let mut prov_allow = ScriptedConstraintProvider {
+            active: true,
+            forced: None,
+            allowed_tokens: vec![10, 11, 12, 13],
+            sample_calls: 0,
+            gpu_checks: 0,
+        };
+        let r_allow = run_generation_generic_constrained(
+            &host_allow,
+            &prompt,
+            &[],
+            4,
+            SamplingParams::greedy(),
+            RequestPriority::Interactive,
+            false,
+            &[],
+            false,
+            None,
+            None,
+            None,
+            &mut prov_allow,
+            |_| Ok(TokenStepDecision::Continue),
+        )
+        .unwrap();
+        assert_eq!(r_allow.generated_tokens, vec![10, 11, 12, 13]);
+        assert!(prov_allow.gpu_checks >= 3);
+        let st_allow = host_allow.state.lock().unwrap();
+        assert_eq!(st_allow.backend.lazy_logits_reads, 0);
+        assert_eq!(
+            st_allow.backend.eval_modes,
+            vec![SplitVerifyMode::GpuGreedy]
+        );
+
+        let backend_force = MockSplitVerifyBackend::new(
+            vocab,
+            384,
+            vec![(22, 0.99)],
+            vec![(5, 0.99), (5, 0.99)],
+            Box::new(|_, v| {
+                let mut l = vec![0.0f32; v];
+                l[5] = 6.0;
+                l
+            }),
+        );
+        let host_force = MockSlotHost::new(backend_force, 1);
+        let mut prov_force = ScriptedConstraintProvider {
+            active: true,
+            forced: Some(22),
+            allowed_tokens: vec![22],
+            sample_calls: 0,
+            gpu_checks: 0,
+        };
+        let r_force = run_generation_generic_constrained(
+            &host_force,
+            &prompt,
+            &[],
+            3,
+            SamplingParams::greedy(),
+            RequestPriority::Interactive,
+            false,
+            &[],
+            false,
+            None,
+            None,
+            None,
+            &mut prov_force,
+            |_| Ok(TokenStepDecision::Continue),
+        )
+        .unwrap();
+        assert_eq!(r_force.generated_tokens, vec![22, 22, 22]);
+        assert_eq!(prov_force.sample_calls, 0);
+        assert_eq!(
+            host_force.state.lock().unwrap().backend.lazy_logits_reads,
+            0
+        );
+
+        let backend_need = MockSplitVerifyBackend::new(
+            vocab,
+            384,
+            vec![(30, 0.99), (31, 0.99)],
+            vec![(9, 0.99), (31, 0.99), (32, 0.99)],
+            Box::new(|_, v| {
+                let mut l = vec![0.0f32; v];
+                l[9] = 8.0;
+                l[25] = 6.0;
+                l
+            }),
+        );
+        let host_need = MockSlotHost::new(backend_need, 2);
+        let mut prov_need = ScriptedConstraintProvider {
+            active: true,
+            forced: None,
+            allowed_tokens: vec![25],
+            sample_calls: 0,
+            gpu_checks: 0,
+        };
+        let r_need = run_generation_generic_constrained(
+            &host_need,
+            &prompt,
+            &[],
+            2,
+            SamplingParams::greedy(),
+            RequestPriority::Interactive,
+            false,
+            &[],
+            false,
+            None,
+            None,
+            None,
+            &mut prov_need,
+            |_| Ok(TokenStepDecision::Continue),
+        )
+        .unwrap();
+        assert_eq!(r_need.generated_tokens, vec![25, 25]);
+        assert_eq!(host_need.state.lock().unwrap().backend.lazy_logits_reads, 1);
+
+        let backend_stoch_force = MockSplitVerifyBackend::new(
+            vocab,
+            384,
+            vec![(18, 0.99)],
+            vec![(5, 0.99), (5, 0.99)],
+            Box::new(|_, v| {
+                let mut l = vec![0.0f32; v];
+                l[5] = 6.0;
+                l
+            }),
+        );
+        let host_stoch = MockSlotHost::new(backend_stoch_force, 1);
+        let mut prov_stoch = ScriptedConstraintProvider {
+            active: true,
+            forced: Some(18),
+            allowed_tokens: vec![18],
+            sample_calls: 0,
+            gpu_checks: 0,
+        };
+        let stoch = SamplingParams {
+            temperature: 0.7,
+            top_p: 0.9,
+            seed: 42,
+            ..SamplingParams::greedy()
+        };
+        let r_stoch = run_generation_generic_constrained(
+            &host_stoch,
+            &prompt,
+            &[],
+            3,
+            stoch,
+            RequestPriority::Interactive,
+            false,
+            &[],
+            false,
+            None,
+            None,
+            None,
+            &mut prov_stoch,
+            |_| Ok(TokenStepDecision::Continue),
+        )
+        .unwrap();
+        assert_eq!(r_stoch.generated_tokens, vec![18, 18, 18]);
+        assert_eq!(prov_stoch.sample_calls, 0);
+        assert_eq!(
+            host_stoch.state.lock().unwrap().backend.eval_modes,
+            vec![SplitVerifyMode::FullLogits]
+        );
+
+        let backend_adv = MockSplitVerifyBackend::new(
+            vocab,
+            384,
+            vec![(40, 0.95)],
+            vec![(41, 0.95), (41, 0.95)],
+            Box::new(|_, v| {
+                let mut l = vec![0.0f32; v];
+                l[41] = 6.0;
+                l
+            }),
+        );
+        let host_adv = MockSlotHost::new(backend_adv, 2);
+        let mut prov_adv = ScriptedConstraintProvider {
+            active: true,
+            forced: None,
+            allowed_tokens: vec![41],
+            sample_calls: 0,
+            gpu_checks: 0,
+        };
+        let r_adv = run_generation_generic_constrained(
+            &host_adv,
+            &prompt,
+            &[],
+            10,
+            SamplingParams::greedy(),
+            RequestPriority::Interactive,
+            false,
+            &[],
+            false,
+            None,
+            None,
+            None,
+            &mut prov_adv,
+            |_| Ok(TokenStepDecision::Continue),
+        )
+        .unwrap();
+        assert_eq!(r_adv.generated_tokens.len(), 10);
+        let st_adv = host_adv.state.lock().unwrap();
+        assert_eq!(st_adv.backend.draft_calls, 4);
+        assert_eq!(st_adv.backend.decode_one_calls, 5);
     }
 }

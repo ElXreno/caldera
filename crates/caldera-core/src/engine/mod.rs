@@ -4,7 +4,10 @@ pub mod slots;
 pub mod vram_pressure;
 
 pub use crate::daemon::SleepGate;
-pub use driver::{BackendRuntimeView, BackendSlotHost, run_generation_generic};
+pub use driver::{
+    BackendRuntimeView, BackendSlotHost, ClosureMaskProvider, GpuTokenConstraintCheck,
+    LogitConstraintProvider, run_generation_generic, run_generation_generic_constrained,
+};
 pub use prefix_store::{
     ParkedLegacyEntry, ParkedV3Hit, V3_CKPT_MAGIC, V3_PAGE_MAGIC, V3CheckpointHeader, V3DiskCkpt,
     V3PagedPrefixStore, V3ParkWriteOp, V3ParkWriter, decode_v3_ckpt_bytes, decode_v3_page_bytes,
@@ -14,7 +17,7 @@ pub use prefix_store::{
 };
 pub use slots::{
     BatchCoordinator, DecodeStepOut, DraftChanceCalib, PriorityGate, PriorityLease, SeqSlotLease,
-    SeqSlotTracker, VerifySessionGuard,
+    SeqSlotTracker, VerifySessionGuard, sample_logits_checked, sample_logits_constrained,
 };
 pub use vram_pressure::{
     NvmlPendingShrink, VramPressureState, poll_vram_pressure_for_model, vram_exceeds_quota,
@@ -3363,6 +3366,45 @@ impl CalderaEngine {
         M: FnMut(&mut [f32]) -> Result<(), EngineError>,
         F: FnMut(StepTokenInfo) -> Result<TokenStepDecision, EngineError>,
     {
+        let mut provider = ClosureMaskProvider::new(is_mask_active, mask_logits);
+        self.run_generation_constrained(
+            prompt_tokens,
+            images,
+            max_new_tokens,
+            sampling,
+            priority,
+            capture_trace,
+            persistent_banned_tokens,
+            allow_paired_spec,
+            cancel,
+            on_prefill_progress,
+            None,
+            &mut provider,
+            on_token,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_generation_constrained<P, F>(
+        &self,
+        prompt_tokens: &[u32],
+        images: &[ImageAttachment],
+        max_new_tokens: usize,
+        sampling: SamplingParams,
+        priority: RequestPriority,
+        capture_trace: bool,
+        persistent_banned_tokens: &[u32],
+        allow_paired_spec: bool,
+        cancel: Option<Arc<AtomicBool>>,
+        on_prefill_progress: Option<&mut dyn FnMut(u32, u32, f64)>,
+        on_prefill_done: Option<&mut dyn FnMut(u32)>,
+        constraint: &mut P,
+        on_token: F,
+    ) -> Result<RunResult, EngineError>
+    where
+        P: LogitConstraintProvider + ?Sized,
+        F: FnMut(StepTokenInfo) -> Result<TokenStepDecision, EngineError>,
+    {
         if prompt_tokens.is_empty() {
             return Err(EngineError::Invalid(
                 "prompt_tokens must not be empty".to_string(),
@@ -3395,7 +3437,7 @@ impl CalderaEngine {
 
         macro_rules! run_with_host {
             ($host:expr) => {
-                run_generation_generic(
+                run_generation_generic_constrained(
                     &$host,
                     prompt_tokens,
                     images,
@@ -3407,8 +3449,8 @@ impl CalderaEngine {
                     allow_paired_spec,
                     cancel.as_ref(),
                     on_prefill_progress,
-                    is_mask_active,
-                    mask_logits,
+                    on_prefill_done,
+                    constraint,
                     on_token,
                 )
             };
