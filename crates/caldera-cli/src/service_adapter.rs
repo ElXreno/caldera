@@ -12,10 +12,15 @@ use caldera_core::{
     TokenConstraint, TokenStepDecision, sample_logits_constrained,
 };
 use caldera_cuda::{CudaRuntime, DeviceRuntimeLease, NvrtcGemmBackend, VramBroker};
-use caldera_hal::{DType, EvictionTier, VramAction, VramSnapshot, log_warn, read_mem_snapshot};
+use caldera_hal::{
+    DType, EvictionTier, NvmlTelemetryReader, VramAction, VramSnapshot, log_warn, read_mem_snapshot,
+};
 use caldera_models::{
     AuxQwen3Config, CpuEmbedderModel, CpuRerankerModel, EmbedderModel, ModelError, RerankerModel,
     l2_normalize_f32,
+};
+use caldera_oracle::{
+    NvmlBenchSummary, build_profile_detail_report, nvml_snapshot_to_report, sanitize_model_id,
 };
 use caldera_server::{
     AbortReason, ControlAck, ControlTelemetryResponse, DebugTapConfig, DebugTapStatus,
@@ -23,9 +28,9 @@ use caldera_server::{
     GenerationRequest, GenerationStop, GenerationStream, GenerationSummary, GpuSchedulerTelemetry,
     HardwareMemoryState, HostMemoryBrokerTelemetry, HostMemoryEventTelemetry, IdleReleaseAck,
     InferenceService, ModelDescriptor, ModelResidency, ModelRuntimeState, ModelSlotTelemetry,
-    RerankRequest, RerankResponse, RerankResultItem, ServerError, ServiceUiSnapshot, SlotState,
-    SwapAbl4Request, SwapLoraRequest, TelemetryMetadata, TokenUsage, ToolChoice,
-    VramBrokerTelemetry,
+    ProfileControlRequest, ProfileControlResponse, RerankRequest, RerankResponse, RerankResultItem,
+    ServerError, ServiceUiSnapshot, SlotState, SwapAbl4Request, SwapLoraRequest, TelemetryMetadata,
+    TokenUsage, ToolChoice, VramBrokerTelemetry,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -2165,6 +2170,34 @@ impl EngineService {
         }
         Ok(())
     }
+
+    fn build_profile_response(&self) -> Result<ProfileControlResponse, ServerError> {
+        if !self.engine.is_loaded() && !self.engine.is_demoted() {
+            return Err(ServerError::ServiceUnavailable(format!(
+                "model '{}' is not loaded",
+                sanitize_model_id(&self.effective_model_id())
+            )));
+        }
+        let detail = self.engine.engine_profile_detail();
+        let allow_nvml = !self.engine.daemon().is_cpu_only()
+            && self.engine.daemon().device().is_context_retained();
+        let nvml = if allow_nvml {
+            NvmlTelemetryReader::open(0).and_then(|reader| {
+                let snap = nvml_snapshot_to_report(reader.sample());
+                NvmlBenchSummary::from_snapshots(None, Some(snap), None)
+            })
+        } else {
+            None
+        };
+        let report = build_profile_detail_report(&detail, nvml, 0.0);
+        let profile =
+            serde_json::to_value(&report).map_err(|e| ServerError::Internal(e.to_string()))?;
+        Ok(ProfileControlResponse {
+            model: sanitize_model_id(&self.effective_model_id()),
+            timestamps_enabled: detail.profile_timestamps_enabled,
+            profile,
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -2316,6 +2349,28 @@ impl InferenceService for DeferredEngineService {
             Some(ReadyService::AuxOnly(svc)) => svc.get_debug_taps_for(model),
             Some(ReadyService::Registry(svc)) => svc.get_debug_taps_for(model),
             None => DebugTapStatus::default(),
+        }
+    }
+
+    fn get_profile_detail(
+        &self,
+        model: Option<&str>,
+    ) -> Result<ProfileControlResponse, ServerError> {
+        match self.ready()? {
+            ReadyService::Engine(svc) => svc.get_profile_detail(model),
+            ReadyService::AuxOnly(svc) => svc.get_profile_detail(model),
+            ReadyService::Registry(svc) => svc.get_profile_detail(model),
+        }
+    }
+
+    fn set_profile_control(
+        &self,
+        req: ProfileControlRequest,
+    ) -> Result<ProfileControlResponse, ServerError> {
+        match self.ready()? {
+            ReadyService::Engine(svc) => svc.set_profile_control(req),
+            ReadyService::AuxOnly(svc) => svc.set_profile_control(req),
+            ReadyService::Registry(svc) => svc.set_profile_control(req),
         }
     }
 
@@ -2561,6 +2616,44 @@ impl InferenceService for EngineService {
             capture_final_logits: s.capture_final_logits,
             overhead_active: s.enabled,
         }
+    }
+
+    fn get_profile_detail(
+        &self,
+        model: Option<&str>,
+    ) -> Result<ProfileControlResponse, ServerError> {
+        if self.retired.load(Ordering::Acquire) {
+            return Err(ServerError::ServiceUnavailable(
+                "model instance is unloading".to_string(),
+            ));
+        }
+        self.check_model_match(model)?;
+        self.build_profile_response()
+    }
+
+    fn set_profile_control(
+        &self,
+        req: ProfileControlRequest,
+    ) -> Result<ProfileControlResponse, ServerError> {
+        if self.retired.load(Ordering::Acquire) {
+            return Err(ServerError::ServiceUnavailable(
+                "model instance is unloading".to_string(),
+            ));
+        }
+        self.check_model_match(req.model.as_deref())?;
+        if !self.engine.is_loaded() && !self.engine.is_demoted() {
+            return Err(ServerError::ServiceUnavailable(format!(
+                "model '{}' is not loaded",
+                sanitize_model_id(&self.effective_model_id())
+            )));
+        }
+        if let Some(ts) = req.timestamps {
+            let _ = self.engine.set_profile_timestamps(ts);
+        }
+        if req.reset.unwrap_or(false) {
+            self.engine.reset_profile();
+        }
+        self.build_profile_response()
     }
 
     fn idle_release(&self) -> Result<IdleReleaseAck, ServerError> {
@@ -3211,6 +3304,10 @@ impl InferenceService for EngineService {
                         Ok(TokenStepDecision::Continue)
                     },
                 );
+
+                if let Some(ref ctrl) = *grammar_ctrl.borrow() {
+                    engine.record_grammar_stats(ctrl.stats());
+                }
 
                 if res.is_ok()
                     && let Some(temp) = retry_temp

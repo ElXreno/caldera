@@ -1,11 +1,12 @@
 use super::aux_kernels::AuxKernelLib;
 use super::{
-    ActivationScratch, BASE_SCRATCH_CHUNK, BELL_PREFILL_BANK_TASKS, BlockWeightPtrs, MAX_BATCH,
-    MAX_DRAFT_CHAIN_DEPTH, MAX_GRAPH_TOKENS, MAX_LOGITS_BATCH, MAX_PROMPT_CHUNK, MAX_VERIFY_REPLAY,
-    MISTRAL5_CUSTOM_SLOT_WEIGHTS, Mistral5Bell, Mistral5DiskFallback, Mistral5LoadOptions,
-    Mistral5Model, Mistral5PhaseProfile, Mistral5VisionState, MoeWeightPtrs, MtpWeightPtrs,
-    SeqRuntimeState, SharedBasaltDiskFallback, StepParamBuffers, SubPhaseTimers, VisionEncoder,
-    VisionEncoderConfig, VisionMediaCache,
+    ActivationScratch, BASE_SCRATCH_CHUNK, BELL_PREFILL_BANK_TASKS, BlockWeightPtrs,
+    GpuTimestampProfile, MAX_BATCH, MAX_DRAFT_CHAIN_DEPTH, MAX_GRAPH_TOKENS, MAX_LOGITS_BATCH,
+    MAX_PROMPT_CHUNK, MAX_VERIFY_REPLAY, MISTRAL5_CUSTOM_SLOT_WEIGHTS, Mistral5Bell,
+    Mistral5DiskFallback, Mistral5LoadOptions, Mistral5Model, Mistral5PhaseProfile,
+    Mistral5VheadStats, Mistral5VisionState, MoeWeightPtrs, MtpWeightPtrs, SeqRuntimeState,
+    SharedBasaltDiskFallback, StepParamBuffers, SubPhaseTimers, VisionEncoder, VisionEncoderConfig,
+    VisionMediaCache,
 };
 use crate::backend::{ModelTopology, PosEncodingKind, SideTableSchema};
 use crate::common::adapters::{RuntimeAdapterSlots, compute_adapter_identity_hash};
@@ -148,6 +149,108 @@ fn plan_mistral5_dense_only(
         let _ = planner.plan_vec_f32(basalt, "mtp.norm")?;
     }
     Ok(planner)
+}
+
+fn compute_decode_dense_read_bytes(basalt: &BasaltFile, m5_config: &Mistral5Config) -> u64 {
+    let mut sum = 0u64;
+    let mut add = |name: &str| {
+        if let Some(meta) = basalt.tensor(name) {
+            sum = sum.saturating_add(meta.bytes);
+        }
+    };
+    add("output_norm");
+    add("readout");
+    for &b in &m5_config.blocks {
+        let pfx = format!("blk.{}.", b.layer_idx);
+        match b.kind {
+            Mistral5BlockKind::Gdp => {
+                if b.moe_idx.is_some() {
+                    for suf in [
+                        "moe_read",
+                        "moe_norm",
+                        "moe_router",
+                        "moe_router_bias",
+                        "moe_lat_down",
+                        "moe_lat_norm",
+                        "moe_lat_up",
+                        "ffn_read",
+                        "ffn_norm",
+                        "ffn_write",
+                        "ffn_retain",
+                        "shexp_up",
+                        "shexp_down",
+                    ] {
+                        add(&format!("{pfx}{suf}"));
+                    }
+                }
+                for suf in [
+                    "attn_read",
+                    "attn_norm",
+                    "attn_write",
+                    "attn_retain",
+                    "gdp_in",
+                    "gdp_ab",
+                    "gdp_conv",
+                    "gdp_a_log",
+                    "gdp_dt_bias",
+                    "gdp_norm",
+                    "gdp_out",
+                ] {
+                    add(&format!("{pfx}{suf}"));
+                }
+            }
+            Mistral5BlockKind::Sdsa => {
+                if b.moe_idx.is_some() {
+                    for suf in [
+                        "moe_read",
+                        "moe_norm",
+                        "moe_router",
+                        "moe_router_bias",
+                        "moe_lat_down",
+                        "moe_lat_norm",
+                        "moe_lat_up",
+                        "ffn_read",
+                        "ffn_norm",
+                        "ffn_write",
+                        "ffn_retain",
+                        "shexp_up",
+                        "shexp_down",
+                    ] {
+                        add(&format!("{pfx}{suf}"));
+                    }
+                }
+                for suf in [
+                    "attn_read",
+                    "attn_norm",
+                    "attn_write",
+                    "attn_retain",
+                    "attn_qkv",
+                    "attn_out",
+                    "idx_q",
+                    "idx_kw",
+                    "idx_q_norm",
+                    "idx_q_norm_b",
+                    "idx_k_norm",
+                    "idx_k_norm_b",
+                ] {
+                    add(&format!("{pfx}{suf}"));
+                }
+            }
+            Mistral5BlockKind::Mlp => {
+                for suf in [
+                    "ffn_read",
+                    "ffn_norm",
+                    "ffn_write",
+                    "ffn_retain",
+                    "ffn_up",
+                    "ffn_down",
+                ] {
+                    add(&format!("{pfx}{suf}"));
+                }
+            }
+        }
+    }
+    sum
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -827,6 +930,7 @@ impl Mistral5Model {
 
             let adapters =
                 RuntimeAdapterSlots::alloc(&rt, m5_config.block_count, m5_config.hidden_size)?;
+            let decode_dense_read_bytes = compute_decode_dense_read_bytes(&basalt, &m5_config);
 
             let n_gdp = m5_config.num_gdp_layers();
             let n_sdsa = m5_config.num_sdsa_layers();
@@ -1346,6 +1450,10 @@ impl Mistral5Model {
             let off_sp_dc_probs = sp_res(MAX_DRAFT_CHAIN_DEPTH * MAX_BATCH * 4);
             let off_sp_dc_eids = sp_res(MAX_DRAFT_CHAIN_DEPTH * MAX_BATCH * top_k * 4);
             let off_sp_dv_ids = sp_res(draft_vocab.v_sub() * 4);
+            let decode_stamp_count = Mistral5Model::decode_stamp_count_for_blocks(blocks.len());
+            let draft_stamp_count = Mistral5Model::draft_stamp_count();
+            let off_sp_dec_stamps = sp_res(decode_stamp_count * 8);
+            let off_sp_drf_stamps = sp_res(draft_stamp_count * 8);
 
             let step_params_bytes = sp_off;
             let step_params_buf =
@@ -1377,6 +1485,8 @@ impl Mistral5Model {
                 draft_chain_probs: sp_slab + off_sp_dc_probs as u64,
                 draft_chain_eids: sp_slab + off_sp_dc_eids as u64,
                 draft_vocab_ids: sp_slab + off_sp_dv_ids as u64,
+                decode_stamps_dev: sp_slab + off_sp_dec_stamps as u64,
+                draft_stamps_dev: sp_slab + off_sp_drf_stamps as u64,
             };
 
             rt.copy_htod_async(
@@ -1675,12 +1785,8 @@ impl Mistral5Model {
             let mtp_draft_scalars_host = PinnedHostMmap::alloc_and_register(&rt, 512, 0)?;
             let draft_vocab_dyn_host =
                 PinnedHostMmap::alloc_and_register(&rt, (DRAFT_VOCAB_DYN_CAP * 4).max(256), 0)?;
-            let readback_bytes = align_up(
-                MAX_LOGITS_BATCH.max(MAX_DRAFT_CHAIN_DEPTH * MAX_BATCH) * 4,
-                64,
-            ) + align_up(MAX_LOGITS_BATCH * 4, 64)
-                + align_up(n_moe.max(1) * MAX_GRAPH_TOKENS * top_k * 4, 64)
-                + align_up(MAX_DRAFT_CHAIN_DEPTH * MAX_BATCH * top_k * 4, 64);
+            let (_, _, _, _, _, _, readback_bytes) =
+                Mistral5Model::readback_layout_offsets(blocks.len(), n_moe, top_k);
             let decode_readback_host =
                 PinnedHostMmap::alloc_and_register(&rt, readback_bytes.max(256), 0)?;
             let logits_readback_host = PinnedHostMmap::alloc_and_register(
@@ -1830,6 +1936,7 @@ impl Mistral5Model {
             let is_demoted = Arc::new(AtomicBool::new(false));
             owner_guard.disarm();
 
+            let gpu_ts_profile = GpuTimestampProfile::for_blocks(&blocks);
             let mut model = Self {
                 bell: Some(bell),
                 bell_ctrl,
@@ -1977,6 +2084,18 @@ impl Mistral5Model {
                 warm_dense_bundle,
                 is_demoted,
                 profile_gpu_phases: false,
+                profile_timestamps: false,
+                gpu_ts_profile,
+                prefill_layer_disk_misses: vec![0u64; n_expert_layers],
+                prefill_bell_layer_disk_misses: vec![0u64; n_expert_layers],
+                decode_staging_layer_disk_misses: vec![0u64; n_expert_layers],
+                layer_evictions: vec![0u64; n_expert_layers],
+                decode_dense_read_bytes,
+                decode_gpu_bytes_total: 0,
+                decode_ts_gpu_bytes_total: 0,
+                decode_byte_steps: 0,
+                decode_wall_ns: 0,
+                vhead_stats: Mistral5VheadStats::default(),
                 phase_profile,
                 sub_timers: SubPhaseTimers::default(),
             };
@@ -3759,6 +3878,12 @@ impl Mistral5Model {
         &mut self,
         queued: Vec<AsyncPromotionOp>,
     ) -> Result<(), ModelError> {
+        let mut pending_evicts: Vec<usize> = Vec::new();
+        for op in &queued {
+            if op.evicted_expert_id.is_some() {
+                pending_evicts.push(op.layer);
+            }
+        }
         let scheduled = schedule_async_promotions_common(
             &self.rt,
             self.promo_stream.raw(),
@@ -3770,6 +3895,11 @@ impl Mistral5Model {
             self.expert_blob_bytes,
             queued,
         )?;
+        for layer in pending_evicts {
+            if let Some(slot) = self.layer_evictions.get_mut(layer) {
+                *slot += 1;
+            }
+        }
         if scheduled {
             self.upload_vram_table_async(self.rt.compute_stream)?;
         }
@@ -4225,6 +4355,8 @@ impl Mistral5Model {
         self.step_params.draft_chain_probs = rebase_sp(self.step_params.draft_chain_probs);
         self.step_params.draft_chain_eids = rebase_sp(self.step_params.draft_chain_eids);
         self.step_params.draft_vocab_ids = rebase_sp(self.step_params.draft_vocab_ids);
+        self.step_params.decode_stamps_dev = rebase_sp(self.step_params.decode_stamps_dev);
+        self.step_params.draft_stamps_dev = rebase_sp(self.step_params.draft_stamps_dev);
         self.step_params_buf = new_sp_buf;
 
         self.draft_vocab.dirty_dyn = false;

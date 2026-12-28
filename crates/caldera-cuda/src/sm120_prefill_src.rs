@@ -1673,6 +1673,11 @@ struct VHeadScratch {
 };
 
 static_assert(sizeof(VHeadScratch) <= 33280, "VHeadScratch exceeds scratch budget");
+#ifndef offsetof
+#define offsetof(t, m) __builtin_offsetof(t, m)
+#endif
+static_assert(offsetof(VHeadScratch, rescored_cnt) == 33092, "VHeadScratch rescored_cnt offset must be 33092");
+static_assert(offsetof(VHeadScratch, uncertain_mask) == 33124, "VHeadScratch uncertain_mask offset must be 33124");
 
 __device__ __forceinline__ void atomic_max_f32_nonneg(float* addr, float val) {
     u32* uaddr = (u32*)addr;

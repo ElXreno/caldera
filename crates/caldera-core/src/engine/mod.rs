@@ -35,7 +35,7 @@ use crate::sampler::SamplingParams;
 use crate::{
     CascadeUtilityGate, EngineError, PolicyConfig, RequestPriority, is_basalt_path, is_gguf_path,
 };
-use caldera_codec::{ImageAttachment, LoopAction, Ngram4Index};
+use caldera_codec::{GrammarStats, ImageAttachment, LoopAction, Ngram4Index};
 use caldera_cuda::{
     CudaRuntime, DeviceRuntimeLease, KernelLibrary, NvrtcGemmBackend, Sm89Kernels, Sm89MoeKernels,
     TwoSidedSuperblockArena, VramBroker,
@@ -51,9 +51,9 @@ use caldera_models::common::adapters::load_abliteration_adapter;
 use caldera_models::{
     CapturedTrace, CpuDenseGqaBackend, CpuDenseGqaRef, CpuMistral5Ref, CpuMuseGlimmerRef,
     CpuQwen4Ref, DenseGqaModel, HybridMoeGgufModel, HybridMoeLoadOptions, MemAuditSnapshot,
-    Mistral5LoadOptions, Mistral5Model, Mistral5PhaseProfile, Model, ModelArch, ModelBackend,
-    ModelConfig, ModelError, ModelTopology, MuseGlimmerLoadOptions, MuseGlimmerModel,
-    Qwen4LoadOptions, Qwen4Model, WarmRamStandby, capture_mem_audit,
+    Mistral5LoadOptions, Mistral5Model, Mistral5PhaseProfile, Mistral5ProfileDetail, Model,
+    ModelArch, ModelBackend, ModelConfig, ModelError, ModelTopology, MuseGlimmerLoadOptions,
+    MuseGlimmerModel, Qwen4LoadOptions, Qwen4Model, WarmRamStandby, capture_mem_audit,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -86,12 +86,95 @@ pub struct LoraState {
     pub scale: f32,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuSamplerStats {
+    pub gpu_sampler_attempts: u64,
+    pub gpu_sampler_fallbacks_sentinel: u64,
+    pub gpu_sampler_fallbacks_banned: u64,
+    pub gpu_sampler_fallbacks_verify_replay: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuffixLookupStats {
+    pub probes: u64,
+    pub pure_hits: u64,
+    pub tail_ext_hits: u64,
+    pub draft_tokens: u64,
+    pub accepted_tokens: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoopBreakerStats {
+    pub total: u64,
+    pub observed: u64,
+    pub nudge_bans: u64,
+    pub force_close_rollbacks: u64,
+    pub terminates: u64,
+}
+
+impl LoopBreakerStats {
+    pub fn record(&mut self, action: LoopAction) {
+        match action {
+            LoopAction::None => {}
+            LoopAction::Observed => {
+                self.total = self.total.saturating_add(1);
+                self.observed = self.observed.saturating_add(1);
+            }
+            LoopAction::NudgeBanToken(_) => {
+                self.total = self.total.saturating_add(1);
+                self.nudge_bans = self.nudge_bans.saturating_add(1);
+            }
+            LoopAction::ForceCloseAndRollback { .. } => {
+                self.total = self.total.saturating_add(1);
+                self.force_close_rollbacks = self.force_close_rollbacks.saturating_add(1);
+            }
+            LoopAction::Terminate => {
+                self.total = self.total.saturating_add(1);
+                self.terminates = self.terminates.saturating_add(1);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineFastPathStats {
+    pub gpu_sampler: GpuSamplerStats,
+    pub suffix_lookup: SuffixLookupStats,
+    pub grammar: GrammarStats,
+    pub loop_breaker: LoopBreakerStats,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EngineProfileDetail {
+    pub mistral5_detail: Option<Mistral5ProfileDetail>,
+    pub mtp: MtpBenchStats,
+    pub calib_next_rate: f64,
+    pub calib_mean_obs: Option<f64>,
+    pub fast_paths: EngineFastPathStats,
+    pub mem_clock_khz: i32,
+    pub mem_bus_width_bits: i32,
+    pub vram_roofline_gb_s: f64,
+    pub arch_name: String,
+    pub kv_dtype: DType,
+    pub ctx_size: usize,
+    pub spec_depth: usize,
+    pub use_mtp: bool,
+    pub profile_timestamps_enabled: bool,
+    pub decode_wall_ns: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MtpBenchStats {
     pub spec_steps: u64,
     pub k0_steps: u64,
     pub total_drafts: u64,
     pub total_accepted: u64,
+    #[serde(default)]
+    pub neural_spec_steps: u64,
+    #[serde(default)]
+    pub neural_drafts: u64,
+    #[serde(default)]
+    pub neural_accepted: u64,
     pub full_accepts: u64,
     pub partial_replays: u64,
     pub draft_ns: u64,
@@ -494,6 +577,10 @@ pub(crate) struct EngineInner {
     pub(crate) vram_resident: Arc<AtomicBool>,
     pub(crate) unmapped_elastic_vram: Arc<AtomicBool>,
     pub(crate) loop_breaker_events: u64,
+    pub(crate) loop_breaker_stats: LoopBreakerStats,
+    pub(crate) gpu_sampler_stats: GpuSamplerStats,
+    pub(crate) suffix_stats: SuffixLookupStats,
+    pub(crate) grammar_stats: GrammarStats,
     pub(crate) paired_burst_stop_tokens: Vec<u32>,
 }
 
@@ -1822,6 +1909,10 @@ impl CalderaEngine {
             vram_resident: Arc::clone(&vram_resident),
             unmapped_elastic_vram: Arc::clone(&unmapped_elastic_vram),
             loop_breaker_events: 0,
+            loop_breaker_stats: LoopBreakerStats::default(),
+            gpu_sampler_stats: GpuSamplerStats::default(),
+            suffix_stats: SuffixLookupStats::default(),
+            grammar_stats: GrammarStats::default(),
             paired_burst_stop_tokens: Vec::new(),
         };
         inner.refresh_vram_hook_flags();
@@ -2423,16 +2514,130 @@ impl CalderaEngine {
         }
     }
 
+    pub fn set_profile_timestamps(&self, enabled: bool) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(LoadedModel::Mistral5(m5)) = guard.loaded_mut() {
+            m5.model.set_profile_timestamps(enabled);
+            m5.model.profile_timestamps_enabled()
+        } else {
+            false
+        }
+    }
+
+    pub fn profile_timestamps_enabled(&self) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.loaded_ref() {
+            Some(LoadedModel::Mistral5(m5)) => m5.model.profile_timestamps_enabled(),
+            _ => false,
+        }
+    }
+
+    pub fn record_grammar_stats(&self, stats: GrammarStats) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.grammar_stats.unconstrained_steps = guard
+            .grammar_stats
+            .unconstrained_steps
+            .saturating_add(stats.unconstrained_steps);
+        guard.grammar_stats.constrained_steps = guard
+            .grammar_stats
+            .constrained_steps
+            .saturating_add(stats.constrained_steps);
+        guard.grammar_stats.activations = guard
+            .grammar_stats
+            .activations
+            .saturating_add(stats.activations);
+        guard.grammar_stats.rollbacks = guard
+            .grammar_stats
+            .rollbacks
+            .saturating_add(stats.rollbacks);
+        guard.grammar_stats.total_constrained_mask_ns = guard
+            .grammar_stats
+            .total_constrained_mask_ns
+            .saturating_add(stats.total_constrained_mask_ns);
+    }
+
     pub fn reset_profile(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.gpu_sampler_stats = GpuSamplerStats::default();
+        guard.suffix_stats = SuffixLookupStats::default();
+        guard.loop_breaker_stats = LoopBreakerStats::default();
+        guard.grammar_stats = GrammarStats::default();
         if let Some(loaded) = guard.loaded_mut() {
             loaded.backend_and_slots_mut().1.mtp_stats = MtpBenchStats::default();
             match loaded {
-                LoadedModel::Mistral5(m5) => m5.model.reset_phase_profile(),
+                LoadedModel::Mistral5(m5) => m5.model.reset_profile(),
                 LoadedModel::MuseGlimmer(mg) => mg.model.reset_phase_profile(),
                 LoadedModel::HybridMoe(hm) => hm.model.reset_phase_profile(),
                 LoadedModel::CpuDenseGqa(_) | LoadedModel::DenseGqa(_) | LoadedModel::Qwen4(_) => {}
             }
+        }
+    }
+
+    pub fn engine_profile_detail(&self) -> EngineProfileDetail {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = &mut *guard;
+        let is_demoted = inner
+            .loaded_mut()
+            .and_then(|l| l.as_backend_mut().as_warm_ram_standby())
+            .is_some_and(|s| s.is_demoted());
+        if !is_demoted && self.daemon.device().is_context_retained() {
+            let _ = inner.bind_ctx();
+        }
+        let utility_acc = inner.utility_gate.ema_accepted;
+        let utility_ratio = inner.utility_gate.ema_verify_cost_ratio;
+        let (mem_clock_khz, mem_bus_width_bits, vram_roofline_gb_s) = inner
+            .gpu_ref()
+            .map(|g| {
+                let info = &g.rt().info;
+                (
+                    info.mem_clock_khz,
+                    info.mem_bus_width_bits,
+                    info.vram_roofline_gb_s(),
+                )
+            })
+            .unwrap_or((0, 0, 0.0));
+        let (mistral5_detail, mut mtp, calib_next_rate, calib_mean_obs, profile_timestamps_enabled) =
+            match inner.loaded_ref() {
+                Some(loaded) => {
+                    let slots = loaded.slot_state();
+                    let (next_r, mean_obs) = slots.chance_calib.summary_stats();
+                    let mean_opt =
+                        (slots.chance_calib.observed_samples() > 0.0).then_some(mean_obs);
+                    let (m5_det, ts_en) = match loaded {
+                        LoadedModel::Mistral5(m5) => (
+                            Some(m5.model.profile_detail()),
+                            m5.model.profile_timestamps_enabled(),
+                        ),
+                        _ => (None, false),
+                    };
+                    (m5_det, slots.mtp_stats.clone(), next_r, mean_opt, ts_en)
+                }
+                None => (None, MtpBenchStats::default(), 0.0, None, false),
+            };
+        mtp.utility_ema_accepted = utility_acc;
+        mtp.utility_ema_cost_ratio = utility_ratio;
+        let decode_wall_ns = mistral5_detail.as_ref().map_or(0, |d| d.decode_wall_ns);
+        EngineProfileDetail {
+            mistral5_detail,
+            mtp,
+            calib_next_rate,
+            calib_mean_obs,
+            fast_paths: EngineFastPathStats {
+                gpu_sampler: inner.gpu_sampler_stats,
+                suffix_lookup: inner.suffix_stats,
+                grammar: inner.grammar_stats,
+                loop_breaker: inner.loop_breaker_stats,
+            },
+            mem_clock_khz,
+            mem_bus_width_bits,
+            vram_roofline_gb_s,
+            arch_name: format!("{:?}", self.model_config.arch),
+            kv_dtype: self.model_config.kv_dtype,
+            ctx_size: inner.policy.ctx_size,
+            spec_depth: inner.policy.spec_depth,
+            use_mtp: inner.policy.use_mtp,
+            profile_timestamps_enabled,
+            decode_wall_ns,
         }
     }
 
@@ -5227,6 +5432,151 @@ mod tests {
             broker.release_all_free_slabs().unwrap();
         }
         assert!(daemon.release_device_if_idle().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loop_breaker_stats_breakdown_and_calib_summary_stats() {
+        let mut stats = LoopBreakerStats::default();
+        stats.record(LoopAction::None);
+        assert_eq!(stats, LoopBreakerStats::default());
+        stats.record(LoopAction::Observed);
+        stats.record(LoopAction::NudgeBanToken(42));
+        stats.record(LoopAction::ForceCloseAndRollback { rollback_tokens: 4 });
+        stats.record(LoopAction::Terminate);
+        assert_eq!(stats.total, 4);
+        assert_eq!(stats.observed, 1);
+        assert_eq!(stats.nudge_bans, 1);
+        assert_eq!(stats.force_close_rollbacks, 1);
+        assert_eq!(stats.terminates, 1);
+
+        let mut lb =
+            caldera_codec::ConservativeLoopBreaker::new(caldera_codec::LoopBreakerMode::Observe);
+        let mut sp = SamplingParams::greedy();
+        let mut ev_count = 0u64;
+        let mut obs_stats = LoopBreakerStats::default();
+        let mut saw_observed = false;
+        for _ in 0..600 {
+            let act = crate::engine::slots::observe_loop_breaker_step(
+                &mut lb,
+                7,
+                0.99,
+                &mut sp,
+                &mut ev_count,
+                &mut obs_stats,
+            );
+            if act == LoopAction::Observed {
+                saw_observed = true;
+            }
+        }
+        assert!(saw_observed);
+        assert_eq!(ev_count, obs_stats.total);
+        assert_eq!(obs_stats.observed, obs_stats.total);
+        assert_eq!(obs_stats.nudge_bans, 0);
+
+        let mut lb_nudge =
+            caldera_codec::ConservativeLoopBreaker::new(caldera_codec::LoopBreakerMode::Nudge);
+        let mut sp_nudge = SamplingParams::greedy();
+        let mut nudge_ev = 0u64;
+        let mut nudge_stats = LoopBreakerStats::default();
+        for _ in 0..600 {
+            let _ = crate::engine::slots::observe_loop_breaker_step(
+                &mut lb_nudge,
+                9,
+                0.99,
+                &mut sp_nudge,
+                &mut nudge_ev,
+                &mut nudge_stats,
+            );
+        }
+        assert!(nudge_stats.nudge_bans > 0);
+        assert_eq!(nudge_ev, nudge_stats.total);
+        assert!(sp_nudge.banned_tokens.contains(&9));
+
+        let mut calib = DraftChanceCalib::default();
+        assert_eq!(calib.summary_stats(), (0.0, 0.0));
+        calib.observe(&[0.9, 0.8], 3, 1);
+        let (next_rate, mean_obs) = calib.summary_stats();
+        assert!(next_rate > 0.0 && next_rate <= 1.0);
+        assert!((mean_obs - 0.5).abs() < 0.05);
+    }
+
+    #[test]
+    fn engine_record_grammar_stats_profile_detail_and_reset_profile() {
+        let dir =
+            std::env::temp_dir().join(format!("caldera_profile_detail_cpu_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let gguf_path = dir.join("tiny-profile.gguf");
+        write_synthetic_dense_gqa_gguf_for_test(
+            &gguf_path,
+            SynthDenseTestCfg {
+                vocab_size: 32,
+                hidden_size: 32,
+                intermediate_size: 64,
+                num_layers: 2,
+                num_q_heads: 4,
+                num_kv_heads: 2,
+                head_dim: 8,
+                context_length: 128,
+                seed: 1337,
+            },
+        );
+        let mut policy = PolicyConfig::default_for(gguf_path);
+        policy.backend = crate::BackendMode::Cpu;
+        policy.ctx_size = 128;
+        let daemon = DaemonRuntime::new(crate::daemon::DaemonRuntimeConfig {
+            backend: crate::BackendMode::Cpu,
+            host_memory_broker: caldera_hal::HostMemoryBrokerConfig::manual(),
+            spawn_nvml_watcher: false,
+            spawn_sleep_monitor: false,
+            ..crate::daemon::DaemonRuntimeConfig::default()
+        })
+        .unwrap();
+        let eng = CalderaEngine::load_with_daemon(policy, daemon).unwrap();
+        assert!(!eng.profile_timestamps_enabled());
+        assert!(!eng.set_profile_timestamps(true));
+
+        eng.record_grammar_stats(GrammarStats {
+            unconstrained_steps: 10,
+            constrained_steps: 4,
+            activations: 1,
+            rollbacks: 0,
+            total_constrained_mask_ns: 200_000,
+        });
+        eng.record_grammar_stats(GrammarStats {
+            unconstrained_steps: 5,
+            constrained_steps: 6,
+            activations: 2,
+            rollbacks: 1,
+            total_constrained_mask_ns: 300_000,
+        });
+
+        let detail = eng.engine_profile_detail();
+        assert!(detail.mistral5_detail.is_none());
+        assert_eq!(detail.arch_name, "LlamaDense");
+        assert_eq!(detail.ctx_size, 128);
+        assert_eq!(detail.fast_paths.grammar.unconstrained_steps, 15);
+        assert_eq!(detail.fast_paths.grammar.constrained_steps, 10);
+        assert_eq!(detail.fast_paths.grammar.activations, 3);
+        assert_eq!(detail.fast_paths.grammar.rollbacks, 1);
+        assert_eq!(detail.fast_paths.grammar.total_constrained_mask_ns, 500_000);
+
+        eng.reset_profile();
+        let after_reset = eng.engine_profile_detail();
+        assert_eq!(after_reset.fast_paths.grammar, GrammarStats::default());
+        assert_eq!(
+            after_reset.fast_paths.gpu_sampler,
+            GpuSamplerStats::default()
+        );
+        assert_eq!(
+            after_reset.fast_paths.suffix_lookup,
+            SuffixLookupStats::default()
+        );
+        assert_eq!(
+            after_reset.fast_paths.loop_breaker,
+            LoopBreakerStats::default()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -986,6 +986,25 @@ impl ExpertCacheBank {
         experts: &[usize],
         max_promotions: usize,
     ) -> Result<(usize, usize, Vec<AsyncPromotionOp>), KvError> {
+        self.record_layer_async_capped_inner(layer, experts, max_promotions, false)
+    }
+
+    pub fn record_decode_layer_async_capped(
+        &mut self,
+        layer: usize,
+        experts: &[usize],
+        max_promotions: usize,
+    ) -> Result<(usize, usize, Vec<AsyncPromotionOp>), KvError> {
+        self.record_layer_async_capped_inner(layer, experts, max_promotions, true)
+    }
+
+    fn record_layer_async_capped_inner(
+        &mut self,
+        layer: usize,
+        experts: &[usize],
+        max_promotions: usize,
+        record_decode: bool,
+    ) -> Result<(usize, usize, Vec<AsyncPromotionOp>), KvError> {
         let num_layers = self.layers.len();
         let cache = self
             .layers
@@ -1029,6 +1048,9 @@ impl ExpertCacheBank {
             }
         }
         self.layer_stats[layer].record(hits, misses, queued.len(), false);
+        if record_decode {
+            self.decode_layer_stats[layer].record(hits, misses, queued.len(), false);
+        }
         self.total_stats.record(hits, misses, queued.len(), false);
         Ok((hits, misses, queued))
     }

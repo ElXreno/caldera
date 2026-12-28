@@ -16,9 +16,9 @@ pub use bell::{
     ActiveWindowGuard, BELL_FLAG_ALLOW_MULTI_BATCH, BELL_FLAG_DOWN_COLMAJOR,
     BELL_FLAG_SHARED_EXPERT, BELL_STATUS_BYPASSED_GPU, BELL_STATUS_ERROR, BELL_STATUS_EXECUTED_CPU,
     BELL_STATUS_PENDING, BellControlBlock, BellControlSnapshot, BellDispatchSummary,
-    BellExpertKind, BellExpertTask, BellStats, BellTimingStats, CallbackExpertSource,
-    ExpertWeightSource, ExpertWeights, MAX_BELL_TASKS, MappedBellRegion, MoeBell, OwnedBellRegion,
-    PinnedChunkPtr,
+    BellExpertKind, BellExpertTask, BellLayerStats, BellStats, BellTimingStats,
+    CallbackExpertSource, ExpertWeightSource, ExpertWeights, MAX_BELL_TASKS, MappedBellRegion,
+    MoeBell, OwnedBellRegion, PinnedChunkPtr,
 };
 pub use gemm::{
     CpuGemmScratch, CpuWeightFormat, VarlenQuerySpec, cpu_add_inplace_f32,

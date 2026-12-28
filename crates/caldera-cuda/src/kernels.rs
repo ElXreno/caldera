@@ -1097,6 +1097,8 @@ const MX8_CPASYNC_SMEM_BYTES: u32 = 70_656;
 const W4A8_BT64_SMEM_BYTES: u32 = 37_376;
 const W4A8_BT96_SMEM_BYTES: u32 = 45_824;
 const VHEAD_SCRATCH_STRUCT_BYTES: usize = 33_280;
+pub const VHEAD_SCRATCH_RESCORED_CNT_OFFSET: usize = 33_092;
+pub const VHEAD_SCRATCH_UNCERTAIN_MASK_OFFSET: usize = 33_124;
 const NVFP4_TMA_SMEM_BYTES: u32 = 85_120;
 const NVFP4_DECODE_ATTN_SMEM_BYTES: u32 = 13_312;
 const QWEN4_I8_TMA_SMEM_BYTES: u32 = 68_608;
@@ -2178,6 +2180,7 @@ pub struct KernelLibrary {
     argmax_bf16: CuFunction,
     add_bias_f32: CuFunction,
     add_bias_bf16: CuFunction,
+    stamp_globaltimer_u64: CuFunction,
     wide_residual_step_fn: CuFunction,
     wide_residual_step_abl4_fn: CuFunction,
     dequant_mxfp8_tile_to_bf16_fn: CuFunction,
@@ -2732,6 +2735,8 @@ impl KernelLibrary {
             let argmax_bf16 = load_module_fn(rt, general_module, "argmax_bf16")?;
             let add_bias_f32 = load_module_fn(rt, general_module, "add_bias_f32")?;
             let add_bias_bf16 = load_module_fn(rt, general_module, "add_bias_bf16")?;
+            let stamp_globaltimer_u64 =
+                load_module_fn(rt, general_module, "stamp_globaltimer_u64")?;
 
             let (
                 decode_gemv_fp8_qmma_f32,
@@ -3343,6 +3348,7 @@ impl KernelLibrary {
                 argmax_bf16,
                 add_bias_f32,
                 add_bias_bf16,
+                stamp_globaltimer_u64,
                 wide_residual_step_fn,
                 wide_residual_step_abl4_fn,
                 dequant_mxfp8_tile_to_bf16_fn,
@@ -3566,6 +3572,7 @@ impl KernelLibrary {
     pub fn kernel_resource_stats(&self) -> Vec<(&'static str, i32, i32, i32)> {
         let mut out = Vec::new();
         let funcs: &[(&'static str, Option<CuFunction>)] = &[
+            ("stamp_globaltimer_u64", Some(self.stamp_globaltimer_u64)),
             ("wide_residual_step", Some(self.wide_residual_step_fn)),
             (
                 "paged_gqa_attention_f32_bf16",
@@ -5828,6 +5835,23 @@ impl KernelLibrary {
         ];
         let r_cfg = PdlLaunchConfig::new([p.m, 1, 1], [128, 1, 1], 0, p.enable_pdl);
         unsafe { r_cfg.launch(&self.rt, red_fn, stream, &mut r_args) }
+    }
+
+    pub fn stamp_globaltimer_u64(
+        &self,
+        stream: CuStream,
+        mut dst: CuDevicePtr,
+        mut idx: u32,
+        enable_pdl: bool,
+    ) -> Result<(), CudaError> {
+        let mut pdl = u32::from(enable_pdl && self.rt.info.is_sm120());
+        let mut args: [*mut c_void; 3] = [
+            &mut dst as *mut CuDevicePtr as *mut c_void,
+            &mut idx as *mut u32 as *mut c_void,
+            &mut pdl as *mut u32 as *mut c_void,
+        ];
+        let cfg = PdlLaunchConfig::new([1, 1, 1], [1, 1, 1], 0, pdl != 0);
+        unsafe { cfg.launch(&self.rt, self.stamp_globaltimer_u64, stream, &mut args) }
     }
 
     pub fn mx_vhead_vs_offset(m: u32, k: u32) -> usize {

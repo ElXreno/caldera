@@ -74,6 +74,7 @@ pub use kernels::{
     SdsaIdxKeyPanelsSliceParams, SdsaIdxPanelScoresParams, SdsaIdxPrepareParams,
     SdsaIdxQueryPanelsParams, SdsaIdxScoresParams, SdsaIdxTopkParams,
     SdsaIdxTopkRunningSampledParams, SdsaKvStoreParams, SoftmaxParams, SwigluParams,
+    VHEAD_SCRATCH_RESCORED_CNT_OFFSET, VHEAD_SCRATCH_UNCERTAIN_MASK_OFFSET,
     WideResidualStepAbl4Params, WideResidualStepParams, hybrid_attn_accum_bytes,
     hybrid_decode_attn_scratch_bytes, hybrid_kv_cell_bytes, hybrid_swa_ring_cells,
     mx_head_proxy_bytes, mx_head_proxy_offsets, mxfp4_w4a8_block_tokens, mxfp4_w4a8_max_blocks,
@@ -172,6 +173,8 @@ pub const MISTRAL5_TOTAL_CHUNKS: usize = MISTRAL5_EXPERT_LAYERS * MISTRAL5_CHUNK
 pub const MISTRAL5_EXPERTS_PER_LAYER: usize = 512;
 
 pub const CU_DEV_ATTR_MULTIPROCESSOR_COUNT: c_int = 16;
+pub const CU_DEV_ATTR_MEMORY_CLOCK_RATE: c_int = 36;
+pub const CU_DEV_ATTR_GLOBAL_MEMORY_BUS_WIDTH: c_int = 37;
 pub const CU_DEV_ATTR_L2_CACHE_SIZE: c_int = 38;
 pub const CU_DEV_ATTR_CC_MAJOR: c_int = 75;
 pub const CU_DEV_ATTR_CC_MINOR: c_int = 76;
@@ -954,9 +957,18 @@ pub struct CudaDeviceInfo {
     pub vram_free: usize,
     pub vram_total: usize,
     pub can_stream_mem_ops: bool,
+    pub mem_clock_khz: i32,
+    pub mem_bus_width_bits: i32,
 }
 
 impl CudaDeviceInfo {
+    pub fn vram_roofline_gb_s(&self) -> f64 {
+        if self.mem_clock_khz <= 0 || self.mem_bus_width_bits <= 0 {
+            return 0.0;
+        }
+        2.0 * (self.mem_clock_khz as f64 * 1e3) * (self.mem_bus_width_bits as f64 / 8.0) / 1e9
+    }
+
     pub fn is_sm120(&self) -> bool {
         self.cc_major == 12 && self.cc_minor == 0
     }
@@ -1023,6 +1035,8 @@ impl CudaRuntime {
             let smem_per_cta = get_attr(CU_DEV_ATTR_MAX_SMEM_PER_BLOCK_OPTIN)?;
             let can_stream_mem_ops =
                 get_attr(CU_DEV_ATTR_CAN_USE_STREAM_MEM_OPS_V1).unwrap_or(0) != 0;
+            let mem_clock_khz = get_attr(CU_DEV_ATTR_MEMORY_CLOCK_RATE).unwrap_or(0);
+            let mem_bus_width_bits = get_attr(CU_DEV_ATTR_GLOBAL_MEMORY_BUS_WIDTH).unwrap_or(0);
 
             struct PrimaryCtxGuard {
                 release_fn: unsafe extern "C" fn(CuDevice) -> CuResult,
@@ -1095,6 +1109,8 @@ impl CudaRuntime {
                     vram_free,
                     vram_total,
                     can_stream_mem_ops,
+                    mem_clock_khz,
+                    mem_bus_width_bits,
                 },
             }))
         }
@@ -3910,5 +3926,150 @@ mod tests {
             3 * chunk_bytes
         );
         assert_eq!(store.mapped_chunks(), 0);
+    }
+
+    #[test]
+    fn stamp_globaltimer_u64_monotonic_stream_and_graph_zero_local() {
+        assert_eq!(crate::VHEAD_SCRATCH_RESCORED_CNT_OFFSET, 33_092);
+        assert_eq!(crate::VHEAD_SCRATCH_UNCERTAIN_MASK_OFFSET, 33_124);
+
+        let Ok(rt) = CudaRuntime::new(0) else {
+            return;
+        };
+        assert!(rt.info.mem_bus_width_bits >= 0);
+        if rt.info.mem_clock_khz > 0 && rt.info.mem_bus_width_bits > 0 {
+            assert!(rt.info.vram_roofline_gb_s() > 10.0);
+        }
+
+        let nvrtc = NvrtcApi::load().unwrap();
+        let arch = rt.info.arch_family();
+        let prog = nvrtc
+            .compile_cached_with_driver(
+                crate::cuda_src::SM120_GENERAL_KERNELS_SRC,
+                &arch,
+                rt.info.driver_version,
+                None,
+            )
+            .unwrap();
+        if prog.is_cubin {
+            let cubin_path = std::env::temp_dir().join(format!(
+                "caldera_general_stamp_check_{}.cubin",
+                std::process::id()
+            ));
+            fs::write(&cubin_path, &prog.image).unwrap();
+            let output = std::process::Command::new("cuobjdump")
+                .arg("--dump-resource-usage")
+                .arg(&cubin_path)
+                .output();
+            let _ = fs::remove_file(&cubin_path);
+            if let Ok(out) = output
+                && out.status.success()
+            {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let mut checked = 0usize;
+                for line in stdout.lines() {
+                    if let Some(pos) = line.find("LOCAL:") {
+                        let tail = line[pos + 6..].trim_start();
+                        let num_str: String =
+                            tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+                        let local_bytes: usize = num_str.parse().unwrap_or(usize::MAX);
+                        assert_eq!(
+                            local_bytes, 0,
+                            "general cubin reported non-zero LOCAL in line: {line}"
+                        );
+                        checked += 1;
+                    }
+                }
+                assert!(checked > 0);
+            }
+        }
+
+        let cache = crate::default_nvrtc_cache_dir();
+        let lib = crate::KernelLibrary::load(&rt, cache.as_deref()).unwrap();
+        let stats = lib.kernel_resource_stats();
+        let mut saw_stamp = false;
+        for (name, _regs, local, _smem) in stats {
+            assert_eq!(local, 0, "kernel {name} spilled {local}B local memory");
+            if name == "stamp_globaltimer_u64" {
+                saw_stamp = true;
+            }
+        }
+        assert!(saw_stamp);
+
+        let n_stamps = 16usize;
+        let stamps_buf =
+            crate::GpuBuffer::alloc_zeroed(&rt, n_stamps * 8, rt.compute_stream).unwrap();
+        let enable_pdl = rt.info.is_sm120();
+        for idx in 0..n_stamps {
+            lib.stamp_globaltimer_u64(
+                rt.compute_stream,
+                stamps_buf.dev_ptr(),
+                idx as u32,
+                enable_pdl,
+            )
+            .unwrap();
+        }
+        rt.blocking_sync_compute().unwrap();
+        let mut host_a = vec![0u64; n_stamps];
+        rt.copy_dtoh_sync(&mut host_a, stamps_buf.dev_ptr())
+            .unwrap();
+        assert!(host_a[0] > 0);
+        for w in host_a.windows(2) {
+            assert!(
+                w[0] <= w[1],
+                "non-monotonic stream stamp {} > {}",
+                w[0],
+                w[1]
+            );
+        }
+
+        rt.memset_async(stamps_buf.dev_ptr(), 0, n_stamps * 8, rt.compute_stream)
+            .unwrap();
+        rt.blocking_sync_compute().unwrap();
+
+        let mut graph = crate::SegmentedCudaGraph::new();
+        graph
+            .capture_segment(&rt, rt.compute_stream, |stream| {
+                for idx in 0..n_stamps {
+                    lib.stamp_globaltimer_u64(
+                        stream,
+                        stamps_buf.dev_ptr(),
+                        idx as u32,
+                        enable_pdl,
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        graph.launch_segment(0, rt.compute_stream).unwrap();
+        rt.blocking_sync_compute().unwrap();
+        let mut g_run1 = vec![0u64; n_stamps];
+        rt.copy_dtoh_sync(&mut g_run1, stamps_buf.dev_ptr())
+            .unwrap();
+        assert!(g_run1[0] >= host_a[n_stamps - 1]);
+        for w in g_run1.windows(2) {
+            assert!(
+                w[0] <= w[1],
+                "non-monotonic graph stamp {} > {}",
+                w[0],
+                w[1]
+            );
+        }
+
+        graph.launch_segment(0, rt.compute_stream).unwrap();
+        rt.blocking_sync_compute().unwrap();
+        let mut g_run2 = vec![0u64; n_stamps];
+        rt.copy_dtoh_sync(&mut g_run2, stamps_buf.dev_ptr())
+            .unwrap();
+        assert!(g_run2[0] >= g_run1[n_stamps - 1]);
+        for w in g_run2.windows(2) {
+            assert!(
+                w[0] <= w[1],
+                "non-monotonic graph replay stamp {} > {}",
+                w[0],
+                w[1]
+            );
+        }
     }
 }

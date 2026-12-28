@@ -472,9 +472,16 @@ fn build_synthetic_mistral5_basalt(dir: &Path) -> PathBuf {
 }
 
 fn build_synthetic_mistral5_basalt_with_ctx(dir: &Path, context_length: usize) -> PathBuf {
+    build_synthetic_mistral5_basalt_with_ctx_and_vocab(dir, context_length, 128)
+}
+
+fn build_synthetic_mistral5_basalt_with_ctx_and_vocab(
+    dir: &Path,
+    context_length: usize,
+    vocab: usize,
+) -> PathBuf {
     let e = 128usize;
     let ff = 128usize;
-    let vocab = 128usize;
     let n_exp = 4usize;
     let exp_used = 2usize;
     let exp_ff = 128usize;
@@ -3025,6 +3032,172 @@ fn synthetic_mistral5_adaptive_mtp_fused2_and_vmm_regrow_refill() {
         &baseline_logits,
         after.logits_f32.as_ref().unwrap(),
         "regrow_refill_parity",
+    );
+
+    drop(model);
+    assert_eq!(vram_broker.snapshot().total_leased_slabs(), 0);
+}
+
+#[test]
+fn synthetic_mistral5_profile_timestamps_vhead_expert_map_and_roofline() {
+    let dir = TempDir::new("m5_profile_timestamps");
+    let basalt_path = build_synthetic_mistral5_basalt_with_ctx_and_vocab(&dir.path, 4096, 33_024);
+    let nvrtc_cache = shared_nvrtc_cache_dir();
+    let gpu = GpuCtx::new(Some(&nvrtc_cache));
+    let (rt, kernels, gemm) = gpu.refs();
+
+    let slab_bytes = caldera_models::common::SUPERBLOCK_BYTES;
+    let vram_broker = VramBroker::new(
+        &rt,
+        VramBrokerConfig {
+            budget_bytes: Some(3 * slab_bytes),
+            headroom_bytes: 0,
+            slab_bytes,
+            enforce_live_headroom: false,
+        },
+    )
+    .unwrap();
+    let caps = HardwareCaps::detect();
+    let shared_bell = SharedMoeBell::from_topology(&caps.cpu).unwrap();
+    let shared_uring = SharedUringDiskFallback::new_arc().unwrap();
+
+    let mut model = Mistral5Model::load_basalt(
+        &rt,
+        kernels,
+        gemm,
+        &basalt_path,
+        Mistral5LoadOptions {
+            max_ram_bytes: Some(0),
+            expert_cache_slots: Some(3),
+            max_vram_arena_bytes: Some(3 * slab_bytes),
+            nvrtc_cache_dir: Some(nvrtc_cache),
+            vram_broker: Some(Arc::clone(&vram_broker)),
+            shared_bell: Some(Arc::clone(&shared_bell)),
+            shared_uring: Some(Arc::clone(&shared_uring)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert!(!model.profile_timestamps_enabled());
+    let prompt: Vec<u32> = (0..24).map(|i| ((i * 5 + 1) % 64) as u32).collect();
+    let sample_spec = GpuSampleSpec {
+        temperature: 0.7,
+        top_p: 0.9,
+        top_k: 16,
+        min_p: 0.0,
+        seed: 42,
+        base_step: 1,
+    };
+
+    let (tok0_base, _) = model.prefill_seq_greedy_with_mtp(0, &prompt).unwrap();
+    let dec1_base = model.decode_batch_greedy(&[(0, tok0_base)]).unwrap()[0].0;
+    let dec2_base = ModelBackend::decode_one_sampled(&mut model, 0, dec1_base, sample_spec, &[])
+        .unwrap()
+        .argmax_token;
+    let drafts_base = model.draft_mtp_greedy_with_conf(0, dec2_base, 3).unwrap();
+    assert_eq!(drafts_base.len(), 3);
+    let verify_toks_base = [dec2_base, drafts_base[0].0, drafts_base[1].0];
+    let ver_base = model
+        .verify_batch_greedy(&[(0, &verify_toks_base)])
+        .unwrap();
+
+    let detail_off = model.profile_detail();
+    assert!(!detail_off.profile_timestamps_enabled);
+    assert_eq!(detail_off.gpu_phases.decode_k1_steps, 0);
+    assert_eq!(detail_off.gpu_phases.verify_steps, 0);
+    if rt.info.is_sm120() {
+        assert_eq!(detail_off.vhead.vhead_steps, 3);
+        assert_eq!(detail_off.vhead.vhead_cols, 5);
+    }
+    assert!(detail_off.roofline.avg_gpu_bytes_per_step > 0);
+    assert!(detail_off.decode_wall_ns > 0);
+
+    model.reset_state().unwrap();
+    model.reset_profile();
+    let cleared = model.profile_detail();
+    assert_eq!(cleared.vhead.vhead_steps, 0);
+    assert_eq!(cleared.roofline.total_gpu_bytes, 0);
+    assert_eq!(cleared.decode_wall_ns, 0);
+
+    model.set_profile_timestamps(true);
+    assert!(model.profile_timestamps_enabled());
+
+    let (tok0_ts, _) = model.prefill_seq_greedy_with_mtp(0, &prompt).unwrap();
+    assert_eq!(tok0_ts, tok0_base);
+    let dec1_ts = model.decode_batch_greedy(&[(0, tok0_ts)]).unwrap()[0].0;
+    assert_eq!(dec1_ts, dec1_base);
+    let dec2_ts = ModelBackend::decode_one_sampled(&mut model, 0, dec1_ts, sample_spec, &[])
+        .unwrap()
+        .argmax_token;
+    assert_eq!(dec2_ts, dec2_base);
+    let drafts_ts = model.draft_mtp_greedy_with_conf(0, dec2_ts, 3).unwrap();
+    assert_eq!(drafts_ts.len(), 3);
+    for i in 0..3 {
+        assert_eq!(drafts_ts[i].0, drafts_base[i].0);
+    }
+    let verify_toks_ts = [dec2_ts, drafts_ts[0].0, drafts_ts[1].0];
+    let ver_ts = model.verify_batch_greedy(&[(0, &verify_toks_ts)]).unwrap();
+    assert_eq!(ver_ts.len(), ver_base.len());
+    for i in 0..verify_toks_ts.len() {
+        assert_eq!(ver_ts[0][i].0, ver_base[0][i].0);
+    }
+
+    let detail = model.profile_detail();
+    assert!(detail.profile_timestamps_enabled);
+    assert_eq!(detail.gpu_phases.decode_k1_steps, 2);
+    assert_eq!(detail.gpu_phases.verify_steps, 1);
+    assert_eq!(detail.gpu_phases.draft_steps, 3);
+    assert!(detail.gpu_phases.step_gpu_total_us > 0.0);
+    assert!(detail.gpu_phases.gdp_linear_us > 0.0);
+    assert!(detail.gpu_phases.gdp_scan_us > 0.0);
+    assert!(detail.gpu_phases.sdsa_us > 0.0);
+    assert!(detail.gpu_phases.lm_head_us > 0.0);
+    assert!(detail.gpu_phases.sampler_us > 0.0);
+    assert!(detail.gpu_phases.draft_backbone_us > 0.0);
+    assert!(detail.gpu_phases.draft_head_us > 0.0);
+
+    assert_eq!(detail.raw_timestamps.decode_k1.steps, 2);
+    assert_eq!(detail.raw_timestamps.verify.steps, 1);
+    assert!(!detail.layers.is_empty());
+    for layer in &detail.layers {
+        assert_eq!(layer.calls, 3);
+        assert!(layer.total_us > 0.0);
+        assert!(layer.max_total_us + 1e-6 >= layer.total_us);
+    }
+
+    assert!(!detail.expert_map.is_empty());
+    let total_disk_misses: u64 = detail.expert_map.iter().map(|e| e.total_disk_misses).sum();
+    assert!(total_disk_misses > 0);
+    assert!(detail.expert_map.iter().any(|e| e.role == "backbone"));
+    assert!(detail.expert_map.iter().any(|e| e.role == "mtp"));
+
+    if rt.info.mem_clock_khz > 0 && rt.info.mem_bus_width_bits > 0 {
+        assert!(detail.roofline.vram_roofline_gb_s > 0.0);
+        assert!(detail.roofline.vram_roofline_util_pct > 0.0);
+    }
+    assert!(detail.roofline.achieved_vram_gb_s_gpu_active > 0.0);
+    assert!(detail.roofline.achieved_vram_gb_s_wall > 0.0);
+    assert!(detail.roofline.avg_gpu_bytes_per_step > 0);
+    if rt.info.is_sm120() {
+        assert_eq!(detail.vhead.vhead_steps, 3);
+        assert_eq!(detail.vhead.vhead_cols, 5);
+    }
+
+    model.reset_profile();
+    let after_reset = model.profile_detail();
+    assert_eq!(after_reset.gpu_phases.decode_k1_steps, 0);
+    assert_eq!(after_reset.gpu_phases.verify_steps, 0);
+    assert_eq!(after_reset.gpu_phases.draft_steps, 0);
+    assert_eq!(after_reset.vhead.vhead_steps, 0);
+    assert_eq!(after_reset.roofline.total_gpu_bytes, 0);
+    assert_eq!(
+        after_reset
+            .expert_map
+            .iter()
+            .map(|e| e.total_disk_misses)
+            .sum::<u64>(),
+        0
     );
 
     drop(model);

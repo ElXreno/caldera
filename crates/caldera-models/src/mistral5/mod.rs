@@ -34,11 +34,11 @@ use crate::{
 };
 use aux_kernels::AuxKernelLib;
 use caldera_cpu::{
-    ActiveWindowGuard, BellExpertTask, BellStats, BellTimingStats, CpuError, MoeBell,
-    SharedBellActiveWindowGuard, SharedMoeBell,
+    ActiveWindowGuard, BellExpertTask, BellLayerStats, BellStats, BellTimingStats, CpuError,
+    MoeBell, SharedBellActiveWindowGuard, SharedMoeBell,
 };
 use caldera_cuda::{
-    ArenaOwnerId, BrokeredVmmArena, ChunkPinLease, CuDevicePtr, CudaError, CudaRuntime,
+    ArenaOwnerId, BrokeredVmmArena, ChunkPinLease, CuDevicePtr, CuStream, CudaError, CudaRuntime,
     EagerDebugTap, GpuBuffer, HostExpertDiskFallback, HostVmmExpertStore, KernelLibrary,
     LoraSlotDesc, MappedBellBuffer, NvrtcGemmBackend, OwnedCuEvent, OwnedCuStream, PinnedHostMmap,
     SegmentedCudaGraph, SideStreamForkJoin, TwoSidedSuperblockArena, VramBroker, WarmRamBundle,
@@ -174,7 +174,24 @@ impl Mistral5Bell {
     pub(super) fn reset_timing_stats(&self) {
         match self {
             Self::Private(b) => b.reset_timing_stats(),
-            Self::Shared(s) => s.shared_bell().reset_timing_stats(),
+            Self::Shared(s) => {
+                s.shared_bell().reset_timing_stats();
+                s.reset_layer_stats();
+            }
+        }
+    }
+
+    pub(super) fn layer_stats(&self, num_layers: usize) -> Vec<BellLayerStats> {
+        match self {
+            Self::Private(b) => b.layer_stats(num_layers),
+            Self::Shared(s) => s.layer_stats(),
+        }
+    }
+
+    pub(super) fn reset_layer_stats(&self) {
+        match self {
+            Self::Private(b) => b.reset_layer_stats(),
+            Self::Shared(s) => s.reset_layer_stats(),
         }
     }
 }
@@ -554,6 +571,7 @@ pub(super) struct GraphKey {
     pub(super) hybrid_cold_split: bool,
     pub(super) single_graph_bell: bool,
     pub(super) use_vhead: bool,
+    pub(super) profile_timestamps: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -866,6 +884,305 @@ pub(super) struct StepParamBuffers {
     pub(super) draft_chain_probs: CuDevicePtr,
     pub(super) draft_chain_eids: CuDevicePtr,
     pub(super) draft_vocab_ids: CuDevicePtr,
+    pub(super) decode_stamps_dev: CuDevicePtr,
+    pub(super) draft_stamps_dev: CuDevicePtr,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubPhaseTiming {
+    pub sum_ns: u64,
+    pub max_ns: u64,
+}
+
+impl SubPhaseTiming {
+    pub fn record(&mut self, ns: u64) {
+        self.sum_ns = self.sum_ns.saturating_add(ns);
+        self.max_ns = self.max_ns.max(ns);
+    }
+
+    pub fn avg_us(&self, calls: u64) -> f64 {
+        if calls == 0 {
+            0.0
+        } else {
+            self.sum_ns as f64 / (calls as f64 * 1000.0)
+        }
+    }
+
+    pub fn max_us(&self) -> f64 {
+        self.max_ns as f64 / 1000.0
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerGpuTiming {
+    pub block_idx: usize,
+    pub kind: String,
+    pub expert_layer: Option<usize>,
+    pub calls: u64,
+    pub gdp_linear: SubPhaseTiming,
+    pub gdp_scan: SubPhaseTiming,
+    pub sdsa: SubPhaseTiming,
+    pub shexp: SubPhaseTiming,
+    pub mlp: SubPhaseTiming,
+    pub moe_router: SubPhaseTiming,
+    pub moe_gpu: SubPhaseTiming,
+    pub bell_wait_exposed: SubPhaseTiming,
+    pub bell_overlapped: SubPhaseTiming,
+    pub moe_finish: SubPhaseTiming,
+    pub total: SubPhaseTiming,
+}
+
+impl LayerGpuTiming {
+    pub fn reset_counters(&mut self) {
+        self.calls = 0;
+        self.gdp_linear = SubPhaseTiming::default();
+        self.gdp_scan = SubPhaseTiming::default();
+        self.sdsa = SubPhaseTiming::default();
+        self.shexp = SubPhaseTiming::default();
+        self.mlp = SubPhaseTiming::default();
+        self.moe_router = SubPhaseTiming::default();
+        self.moe_gpu = SubPhaseTiming::default();
+        self.bell_wait_exposed = SubPhaseTiming::default();
+        self.bell_overlapped = SubPhaseTiming::default();
+        self.moe_finish = SubPhaseTiming::default();
+        self.total = SubPhaseTiming::default();
+    }
+
+    pub fn to_profile_entry(&self) -> Mistral5LayerProfileEntry {
+        let c = self.calls;
+        Mistral5LayerProfileEntry {
+            block_idx: self.block_idx,
+            kind: self.kind.clone(),
+            expert_layer: self.expert_layer,
+            calls: c,
+            gdp_linear_us: self.gdp_linear.avg_us(c),
+            gdp_scan_us: self.gdp_scan.avg_us(c),
+            sdsa_us: self.sdsa.avg_us(c),
+            shexp_us: self.shexp.avg_us(c),
+            mlp_us: self.mlp.avg_us(c),
+            moe_router_us: self.moe_router.avg_us(c),
+            moe_gpu_us: self.moe_gpu.avg_us(c),
+            bell_wait_exposed_us: self.bell_wait_exposed.avg_us(c),
+            bell_overlapped_us: self.bell_overlapped.avg_us(c),
+            moe_finish_us: self.moe_finish.avg_us(c),
+            total_us: self.total.avg_us(c),
+            max_total_us: self.total.max_us(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuPhaseBucket {
+    pub steps: u64,
+    pub gdp_linear_ns: u64,
+    pub gdp_scan_ns: u64,
+    pub sdsa_ns: u64,
+    pub shexp_ns: u64,
+    pub mlp_ns: u64,
+    pub moe_router_ns: u64,
+    pub moe_gpu_ns: u64,
+    pub moe_finish_ns: u64,
+    pub bell_wait_exposed_ns: u64,
+    pub bell_overlapped_ns: u64,
+    pub lm_head_ns: u64,
+    pub sampler_ns: u64,
+    pub step_gpu_total_ns: u64,
+    pub step_gpu_active_ns: u64,
+    pub layers: Vec<LayerGpuTiming>,
+}
+
+impl GpuPhaseBucket {
+    pub fn reset_counters(&mut self) {
+        self.steps = 0;
+        self.gdp_linear_ns = 0;
+        self.gdp_scan_ns = 0;
+        self.sdsa_ns = 0;
+        self.shexp_ns = 0;
+        self.mlp_ns = 0;
+        self.moe_router_ns = 0;
+        self.moe_gpu_ns = 0;
+        self.moe_finish_ns = 0;
+        self.bell_wait_exposed_ns = 0;
+        self.bell_overlapped_ns = 0;
+        self.lm_head_ns = 0;
+        self.sampler_ns = 0;
+        self.step_gpu_total_ns = 0;
+        self.step_gpu_active_ns = 0;
+        for l in &mut self.layers {
+            l.reset_counters();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuTimestampProfile {
+    pub decode_k1: GpuPhaseBucket,
+    pub verify: GpuPhaseBucket,
+    pub layers_all: Vec<LayerGpuTiming>,
+    pub lm_head_mode: String,
+    pub draft_steps: u64,
+    pub draft_backbone_ns: u64,
+    pub draft_head_ns: u64,
+    pub draft_head_mode: String,
+}
+
+impl GpuTimestampProfile {
+    pub(super) fn for_blocks(blocks: &[BlockWeightPtrs]) -> Self {
+        let template = init_layer_gpu_timings(blocks);
+        Self {
+            decode_k1: GpuPhaseBucket {
+                layers: template.clone(),
+                ..Default::default()
+            },
+            verify: GpuPhaseBucket {
+                layers: template.clone(),
+                ..Default::default()
+            },
+            layers_all: template,
+            lm_head_mode: String::new(),
+            draft_steps: 0,
+            draft_backbone_ns: 0,
+            draft_head_ns: 0,
+            draft_head_mode: String::new(),
+        }
+    }
+
+    pub fn reset_counters(&mut self) {
+        self.decode_k1.reset_counters();
+        self.verify.reset_counters();
+        for l in &mut self.layers_all {
+            l.reset_counters();
+        }
+        self.lm_head_mode.clear();
+        self.draft_steps = 0;
+        self.draft_backbone_ns = 0;
+        self.draft_head_ns = 0;
+        self.draft_head_mode.clear();
+    }
+}
+
+fn init_layer_gpu_timings(blocks: &[BlockWeightPtrs]) -> Vec<LayerGpuTiming> {
+    let mut out = Vec::with_capacity(blocks.len());
+    for (idx, b) in blocks.iter().enumerate() {
+        let (kind, expert_layer) = match b {
+            BlockWeightPtrs::Gdp { moe: Some(m), .. } => ("gdp_moe", Some(m.moe_idx)),
+            BlockWeightPtrs::Gdp { moe: None, .. } => ("gdp", None),
+            BlockWeightPtrs::Sdsa { moe: Some(m), .. } => ("sdsa_moe", Some(m.moe_idx)),
+            BlockWeightPtrs::Sdsa { moe: None, .. } => ("sdsa", None),
+            BlockWeightPtrs::Mlp { .. } => ("mlp", None),
+        };
+        out.push(LayerGpuTiming {
+            block_idx: idx,
+            kind: kind.to_string(),
+            expert_layer,
+            ..Default::default()
+        });
+    }
+    out
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Mistral5GpuPhasesUs {
+    pub decode_k1_steps: u64,
+    pub verify_steps: u64,
+    pub draft_steps: u64,
+    pub gdp_linear_us: f64,
+    pub gdp_scan_us: f64,
+    pub sdsa_us: f64,
+    pub shexp_us: f64,
+    pub mlp_us: f64,
+    pub moe_router_us: f64,
+    pub moe_gpu_us: f64,
+    pub moe_finish_us: f64,
+    pub bell_wait_exposed_us: f64,
+    pub bell_overlapped_us: f64,
+    pub lm_head_us: f64,
+    pub lm_head_mode: String,
+    pub draft_backbone_us: f64,
+    pub draft_head_us: f64,
+    pub draft_head_mode: String,
+    pub sampler_us: f64,
+    pub step_gpu_total_us: f64,
+    pub step_gpu_active_us: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Mistral5LayerProfileEntry {
+    pub block_idx: usize,
+    pub kind: String,
+    pub expert_layer: Option<usize>,
+    pub calls: u64,
+    pub gdp_linear_us: f64,
+    pub gdp_scan_us: f64,
+    pub sdsa_us: f64,
+    pub shexp_us: f64,
+    pub mlp_us: f64,
+    pub moe_router_us: f64,
+    pub moe_gpu_us: f64,
+    pub bell_wait_exposed_us: f64,
+    pub bell_overlapped_us: f64,
+    pub moe_finish_us: f64,
+    pub total_us: f64,
+    pub max_total_us: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExpertLayerMapEntry {
+    pub expert_layer: usize,
+    pub block_idx: usize,
+    pub role: String,
+    pub vram_slots: usize,
+    pub total_experts: usize,
+    pub all_resident: bool,
+    pub decode_vram_hits: u64,
+    pub decode_ram_hits: u64,
+    pub decode_disk_misses: u64,
+    pub decode_vram_hit_pct: f64,
+    pub total_vram_hits: u64,
+    pub total_ram_hits: u64,
+    pub total_disk_misses: u64,
+    pub promotions: u64,
+    pub evictions: u64,
+    pub disk_fallback_ms: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Mistral5RooflineDetail {
+    pub mem_clock_khz: i32,
+    pub mem_bus_width_bits: i32,
+    pub vram_roofline_gb_s: f64,
+    pub achieved_vram_gb_s_gpu_active: f64,
+    pub achieved_vram_gb_s_wall: f64,
+    pub vram_roofline_util_pct: f64,
+    pub achieved_cpu_bell_gb_s: f64,
+    pub avg_gpu_bytes_per_step: u64,
+    pub total_gpu_bytes: u64,
+    pub decode_steps: u64,
+    pub sum_step_gpu_active_ns: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Mistral5VheadStats {
+    pub vhead_steps: u64,
+    pub vhead_cols: u64,
+    pub vhead_fallback_steps: u64,
+    pub vhead_fallback_cols: u64,
+    pub vhead_rescored_rows_total: u64,
+    pub vhead_avg_rescored_rows: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Mistral5ProfileDetail {
+    pub profile_timestamps_enabled: bool,
+    pub gpu_phases: Mistral5GpuPhasesUs,
+    pub raw_timestamps: GpuTimestampProfile,
+    pub layers: Vec<Mistral5LayerProfileEntry>,
+    pub expert_map: Vec<ExpertLayerMapEntry>,
+    pub roofline: Mistral5RooflineDetail,
+    pub vhead: Mistral5VheadStats,
+    pub decode_wall_ns: u64,
+    pub bell_bytes: u64,
+    pub bell_busy_ns: u64,
 }
 
 pub(super) struct WidePrefillLoan {
@@ -998,7 +1315,8 @@ pub struct Mistral5Model {
     pub(super) seq_states: [SeqRuntimeState; MAX_BATCH],
     pub(super) verify_backup_s_state: [CuDevicePtr; MAX_BATCH],
     pub(super) graphs: HashMap<GraphKey, CapturedMistral5Graph>,
-    pub(super) draft_chain_graphs: HashMap<(usize, usize, usize, bool, bool), SegmentedCudaGraph>,
+    pub(super) draft_chain_graphs:
+        HashMap<(usize, usize, usize, bool, bool, bool), SegmentedCudaGraph>,
     pub(super) replay_graphs: HashMap<(usize, usize, usize, usize), SegmentedCudaGraph>,
     pub(super) graph_capture_count: u64,
     pub(super) ring_ev: OwnedCuEvent,
@@ -1065,6 +1383,18 @@ pub struct Mistral5Model {
     pub(super) warm_dense_bundle: Arc<WarmRamBundle>,
     pub(super) is_demoted: Arc<AtomicBool>,
     pub(super) profile_gpu_phases: bool,
+    pub(super) profile_timestamps: bool,
+    pub(super) gpu_ts_profile: GpuTimestampProfile,
+    pub(super) prefill_layer_disk_misses: Vec<u64>,
+    pub(super) prefill_bell_layer_disk_misses: Vec<u64>,
+    pub(super) decode_staging_layer_disk_misses: Vec<u64>,
+    pub(super) layer_evictions: Vec<u64>,
+    pub(super) decode_dense_read_bytes: u64,
+    pub(super) decode_gpu_bytes_total: u64,
+    pub(super) decode_ts_gpu_bytes_total: u64,
+    pub(super) decode_byte_steps: u64,
+    pub(super) decode_wall_ns: u64,
+    pub(super) vhead_stats: Mistral5VheadStats,
     pub(super) phase_profile: Mistral5PhaseProfile,
     pub(super) sub_timers: SubPhaseTimers,
 }
@@ -1228,6 +1558,519 @@ impl Mistral5Model {
         self.profile_gpu_phases = enabled;
     }
 
+    pub fn set_profile_timestamps(&mut self, enabled: bool) {
+        self.profile_timestamps = enabled;
+    }
+
+    pub fn profile_timestamps_enabled(&self) -> bool {
+        self.profile_timestamps
+    }
+
+    pub(super) const fn decode_stamp_count_for_blocks(n_blocks: usize) -> usize {
+        n_blocks * 12 + 8
+    }
+
+    pub(super) const fn draft_stamp_count() -> usize {
+        MAX_DRAFT_CHAIN_DEPTH * 8 + 2
+    }
+
+    pub(super) fn readback_layout_offsets(
+        n_blocks: usize,
+        n_moe: usize,
+        top_k: usize,
+    ) -> (usize, usize, usize, usize, usize, usize, usize) {
+        let rb_val_off = align_up(
+            MAX_LOGITS_BATCH.max(MAX_DRAFT_CHAIN_DEPTH * MAX_BATCH) * 4,
+            64,
+        );
+        let rb_topk_off = rb_val_off + align_up(MAX_LOGITS_BATCH * 4, 64);
+        let rb_mtp_eids_off =
+            rb_topk_off + align_up(n_moe.max(1) * MAX_GRAPH_TOKENS * top_k * 4, 64);
+        let rb_vhead_off =
+            rb_mtp_eids_off + align_up(MAX_DRAFT_CHAIN_DEPTH * MAX_BATCH * top_k * 4, 64);
+        let rb_decode_stamps_off = rb_vhead_off + 64;
+        let rb_draft_stamps_off =
+            rb_decode_stamps_off + align_up(Self::decode_stamp_count_for_blocks(n_blocks) * 8, 64);
+        let total_bytes = rb_draft_stamps_off + align_up(Self::draft_stamp_count() * 8, 64);
+        (
+            rb_val_off,
+            rb_topk_off,
+            rb_mtp_eids_off,
+            rb_vhead_off,
+            rb_decode_stamps_off,
+            rb_draft_stamps_off,
+            total_bytes,
+        )
+    }
+
+    pub(super) fn emit_decode_stamp(
+        &self,
+        stream: CuStream,
+        enabled: bool,
+        slot: usize,
+        enable_pdl: bool,
+    ) -> Result<(), CudaError> {
+        if !enabled {
+            return Ok(());
+        }
+        self.kernels.stamp_globaltimer_u64(
+            stream,
+            self.step_params.decode_stamps_dev,
+            slot as u32,
+            enable_pdl,
+        )
+    }
+
+    pub(super) fn emit_draft_stamp(
+        &self,
+        stream: CuStream,
+        enabled: bool,
+        slot: usize,
+        enable_pdl: bool,
+    ) -> Result<(), CudaError> {
+        if !enabled {
+            return Ok(());
+        }
+        self.kernels.stamp_globaltimer_u64(
+            stream,
+            self.step_params.draft_stamps_dev,
+            slot as u32,
+            enable_pdl,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_decode_timestamps(
+        &mut self,
+        tokens_per_seq: usize,
+        stamps: &[u64],
+        use_single_bell: bool,
+        segmented_bell: bool,
+        hybrid_cold_split: bool,
+        ran_gpu_sampler: bool,
+        used_vhead: bool,
+    ) {
+        let n_blocks = self.blocks.len();
+        if stamps.len() < Self::decode_stamp_count_for_blocks(n_blocks) {
+            return;
+        }
+        let is_verify = tokens_per_seq > 1;
+        let mut step_gdp_lin = 0u64;
+        let mut step_gdp_scan = 0u64;
+        let mut step_sdsa = 0u64;
+        let mut step_shexp = 0u64;
+        let mut step_mlp = 0u64;
+        let mut step_moe_router = 0u64;
+        let mut step_moe_gpu = 0u64;
+        let mut step_moe_finish = 0u64;
+        let mut step_bell_exposed = 0u64;
+        let mut step_bell_overlap = 0u64;
+
+        for (b_idx, block) in self.blocks.iter().enumerate() {
+            let base = b_idx * 12;
+            let s = &stamps[base..base + 12];
+            let t_blk_start = s[0];
+            let t_blk_end = s[8];
+            let blk_total = t_blk_end.saturating_sub(t_blk_start);
+
+            let mut gdp_lin = 0u64;
+            let mut gdp_scan = 0u64;
+            let mut sdsa_ns = 0u64;
+            let mut shexp_ns = 0u64;
+            let mut mlp_ns = 0u64;
+            let mut moe_router_ns = 0u64;
+            let mut moe_gpu_ns = 0u64;
+            let mut bell_exposed_ns = 0u64;
+            let mut bell_overlap_ns = 0u64;
+            let mut moe_finish_ns = 0u64;
+
+            match block {
+                BlockWeightPtrs::Mlp { .. } => {
+                    mlp_ns = blk_total;
+                }
+                BlockWeightPtrs::Gdp { moe, .. } => {
+                    let has_moe = moe.is_some();
+                    let t_mixer_start = if has_moe { s[1] } else { t_blk_start };
+                    gdp_lin = s[2]
+                        .saturating_sub(t_mixer_start)
+                        .saturating_add(s[4].saturating_sub(s[3]));
+                    gdp_scan = s[3].saturating_sub(s[2]);
+                    if has_moe {
+                        moe_router_ns = s[1].saturating_sub(t_blk_start);
+                        shexp_ns = s[5].saturating_sub(s[4]);
+                        moe_gpu_ns = s[10].saturating_sub(s[9]);
+                        let t_post_wait =
+                            if use_single_bell || (segmented_bell && !hybrid_cold_split) {
+                                bell_exposed_ns = s[7].saturating_sub(s[6]);
+                                let bell_wall = s[7].saturating_sub(s[1]);
+                                bell_overlap_ns = bell_wall.saturating_sub(bell_exposed_ns);
+                                s[7]
+                            } else if segmented_bell && hybrid_cold_split {
+                                moe_gpu_ns = moe_gpu_ns.saturating_add(s[7].saturating_sub(s[6]));
+                                s[7]
+                            } else {
+                                s[6]
+                            };
+                        moe_finish_ns = t_blk_end.saturating_sub(t_post_wait);
+                    }
+                }
+                BlockWeightPtrs::Sdsa { moe, .. } => {
+                    let has_moe = moe.is_some();
+                    let t_mixer_start = if has_moe { s[1] } else { t_blk_start };
+                    sdsa_ns = s[4].saturating_sub(t_mixer_start);
+                    if has_moe {
+                        moe_router_ns = s[1].saturating_sub(t_blk_start);
+                        shexp_ns = s[5].saturating_sub(s[4]);
+                        moe_gpu_ns = s[10].saturating_sub(s[9]);
+                        let t_post_wait = if use_single_bell {
+                            bell_exposed_ns = s[11].saturating_sub(s[5].max(s[10]));
+                            let bell_wall = s[11].saturating_sub(s[1]);
+                            bell_overlap_ns = bell_wall.saturating_sub(bell_exposed_ns);
+                            s[6]
+                        } else if segmented_bell && !hybrid_cold_split {
+                            bell_exposed_ns = s[7].saturating_sub(s[6]);
+                            let bell_wall = s[7].saturating_sub(s[1]);
+                            bell_overlap_ns = bell_wall.saturating_sub(bell_exposed_ns);
+                            s[7]
+                        } else if segmented_bell && hybrid_cold_split {
+                            moe_gpu_ns = moe_gpu_ns.saturating_add(s[7].saturating_sub(s[6]));
+                            s[7]
+                        } else {
+                            s[6]
+                        };
+                        moe_finish_ns = t_blk_end.saturating_sub(t_post_wait);
+                    }
+                }
+            }
+
+            step_gdp_lin = step_gdp_lin.saturating_add(gdp_lin);
+            step_gdp_scan = step_gdp_scan.saturating_add(gdp_scan);
+            step_sdsa = step_sdsa.saturating_add(sdsa_ns);
+            step_shexp = step_shexp.saturating_add(shexp_ns);
+            step_mlp = step_mlp.saturating_add(mlp_ns);
+            step_moe_router = step_moe_router.saturating_add(moe_router_ns);
+            step_moe_gpu = step_moe_gpu.saturating_add(moe_gpu_ns);
+            step_bell_exposed = step_bell_exposed.saturating_add(bell_exposed_ns);
+            step_bell_overlap = step_bell_overlap.saturating_add(bell_overlap_ns);
+            step_moe_finish = step_moe_finish.saturating_add(moe_finish_ns);
+
+            let update_layer = |lt: &mut LayerGpuTiming| {
+                lt.calls += 1;
+                lt.gdp_linear.record(gdp_lin);
+                lt.gdp_scan.record(gdp_scan);
+                lt.sdsa.record(sdsa_ns);
+                lt.shexp.record(shexp_ns);
+                lt.mlp.record(mlp_ns);
+                lt.moe_router.record(moe_router_ns);
+                lt.moe_gpu.record(moe_gpu_ns);
+                lt.bell_wait_exposed.record(bell_exposed_ns);
+                lt.bell_overlapped.record(bell_overlap_ns);
+                lt.moe_finish.record(moe_finish_ns);
+                lt.total.record(blk_total);
+            };
+            if let Some(lt) = self.gpu_ts_profile.layers_all.get_mut(b_idx) {
+                update_layer(lt);
+            }
+            let bucket_layers = if is_verify {
+                &mut self.gpu_ts_profile.verify.layers
+            } else {
+                &mut self.gpu_ts_profile.decode_k1.layers
+            };
+            if let Some(lt) = bucket_layers.get_mut(b_idx) {
+                update_layer(lt);
+            }
+        }
+
+        let tail = n_blocks * 12;
+        let t_readout_start = stamps[tail];
+        let t_lm_head_end = stamps[tail + 1];
+        let lm_head_ns = t_lm_head_end.saturating_sub(t_readout_start);
+        let (sampler_ns, t_step_end) = if ran_gpu_sampler {
+            let t_s0 = stamps[tail + 2];
+            let t_s1 = stamps[tail + 3];
+            (t_s1.saturating_sub(t_s0), t_s1)
+        } else {
+            (0u64, t_lm_head_end)
+        };
+        let t_step_start = if n_blocks > 0 {
+            stamps[0]
+        } else {
+            t_readout_start
+        };
+        let step_total_ns = t_step_end.saturating_sub(t_step_start);
+        let step_active_ns = step_total_ns.saturating_sub(step_bell_exposed);
+
+        let bucket = if is_verify {
+            &mut self.gpu_ts_profile.verify
+        } else {
+            &mut self.gpu_ts_profile.decode_k1
+        };
+        bucket.steps += 1;
+        bucket.gdp_linear_ns = bucket.gdp_linear_ns.saturating_add(step_gdp_lin);
+        bucket.gdp_scan_ns = bucket.gdp_scan_ns.saturating_add(step_gdp_scan);
+        bucket.sdsa_ns = bucket.sdsa_ns.saturating_add(step_sdsa);
+        bucket.shexp_ns = bucket.shexp_ns.saturating_add(step_shexp);
+        bucket.mlp_ns = bucket.mlp_ns.saturating_add(step_mlp);
+        bucket.moe_router_ns = bucket.moe_router_ns.saturating_add(step_moe_router);
+        bucket.moe_gpu_ns = bucket.moe_gpu_ns.saturating_add(step_moe_gpu);
+        bucket.moe_finish_ns = bucket.moe_finish_ns.saturating_add(step_moe_finish);
+        bucket.bell_wait_exposed_ns = bucket
+            .bell_wait_exposed_ns
+            .saturating_add(step_bell_exposed);
+        bucket.bell_overlapped_ns = bucket.bell_overlapped_ns.saturating_add(step_bell_overlap);
+        bucket.lm_head_ns = bucket.lm_head_ns.saturating_add(lm_head_ns);
+        bucket.sampler_ns = bucket.sampler_ns.saturating_add(sampler_ns);
+        bucket.step_gpu_total_ns = bucket.step_gpu_total_ns.saturating_add(step_total_ns);
+        bucket.step_gpu_active_ns = bucket.step_gpu_active_ns.saturating_add(step_active_ns);
+
+        self.gpu_ts_profile.lm_head_mode = if used_vhead {
+            "mx_vhead".to_string()
+        } else {
+            "exact_mxfp8".to_string()
+        };
+    }
+
+    pub(super) fn record_draft_timestamps(
+        &mut self,
+        step_depth: usize,
+        stamps: &[u64],
+        head_mode: &'static str,
+    ) {
+        let need = step_depth * 8;
+        if stamps.len() < need {
+            return;
+        }
+        for s in 0..step_depth {
+            let base = s * 8;
+            let t_step_start = stamps[base];
+            let t_head_start = stamps[base + 6];
+            let t_step_end = stamps[base + 7];
+            let backbone_ns = t_head_start.saturating_sub(t_step_start);
+            let head_ns = t_step_end.saturating_sub(t_head_start);
+            self.gpu_ts_profile.draft_steps += 1;
+            self.gpu_ts_profile.draft_backbone_ns = self
+                .gpu_ts_profile
+                .draft_backbone_ns
+                .saturating_add(backbone_ns);
+            self.gpu_ts_profile.draft_head_ns =
+                self.gpu_ts_profile.draft_head_ns.saturating_add(head_ns);
+        }
+        self.gpu_ts_profile.draft_head_mode = head_mode.to_string();
+    }
+
+    pub fn profile_detail(&self) -> Mistral5ProfileDetail {
+        let k1 = &self.gpu_ts_profile.decode_k1;
+        let ver = &self.gpu_ts_profile.verify;
+        let ts_steps = k1.steps.saturating_add(ver.steps);
+        let avg_step_us = |a: u64, b: u64| -> f64 {
+            if ts_steps == 0 {
+                0.0
+            } else {
+                a.saturating_add(b) as f64 / (ts_steps as f64 * 1000.0)
+            }
+        };
+        let draft_steps = self.gpu_ts_profile.draft_steps;
+        let draft_avg_us = |ns: u64| -> f64 {
+            if draft_steps == 0 {
+                0.0
+            } else {
+                ns as f64 / (draft_steps as f64 * 1000.0)
+            }
+        };
+        let default_lm_mode = if self.head_proxy != 0 {
+            "mx_vhead"
+        } else {
+            "exact_mxfp8"
+        };
+        let lm_head_mode = if self.gpu_ts_profile.lm_head_mode.is_empty() {
+            default_lm_mode.to_string()
+        } else {
+            self.gpu_ts_profile.lm_head_mode.clone()
+        };
+        let draft_head_mode = if self.gpu_ts_profile.draft_head_mode.is_empty() {
+            if self.head_proxy != 0 {
+                "mx_screen_top1".to_string()
+            } else if self.rt.info.is_sm120() && self.output_weight.dtype == DType::MxFp8 {
+                "subset_mxfp8".to_string()
+            } else {
+                "full_mxfp8".to_string()
+            }
+        } else {
+            self.gpu_ts_profile.draft_head_mode.clone()
+        };
+
+        let gpu_phases = Mistral5GpuPhasesUs {
+            decode_k1_steps: k1.steps,
+            verify_steps: ver.steps,
+            draft_steps,
+            gdp_linear_us: avg_step_us(k1.gdp_linear_ns, ver.gdp_linear_ns),
+            gdp_scan_us: avg_step_us(k1.gdp_scan_ns, ver.gdp_scan_ns),
+            sdsa_us: avg_step_us(k1.sdsa_ns, ver.sdsa_ns),
+            shexp_us: avg_step_us(k1.shexp_ns, ver.shexp_ns),
+            mlp_us: avg_step_us(k1.mlp_ns, ver.mlp_ns),
+            moe_router_us: avg_step_us(k1.moe_router_ns, ver.moe_router_ns),
+            moe_gpu_us: avg_step_us(k1.moe_gpu_ns, ver.moe_gpu_ns),
+            moe_finish_us: avg_step_us(k1.moe_finish_ns, ver.moe_finish_ns),
+            bell_wait_exposed_us: avg_step_us(k1.bell_wait_exposed_ns, ver.bell_wait_exposed_ns),
+            bell_overlapped_us: avg_step_us(k1.bell_overlapped_ns, ver.bell_overlapped_ns),
+            lm_head_us: avg_step_us(k1.lm_head_ns, ver.lm_head_ns),
+            lm_head_mode,
+            draft_backbone_us: draft_avg_us(self.gpu_ts_profile.draft_backbone_ns),
+            draft_head_us: draft_avg_us(self.gpu_ts_profile.draft_head_ns),
+            draft_head_mode,
+            sampler_us: avg_step_us(k1.sampler_ns, ver.sampler_ns),
+            step_gpu_total_us: avg_step_us(k1.step_gpu_total_ns, ver.step_gpu_total_ns),
+            step_gpu_active_us: avg_step_us(k1.step_gpu_active_ns, ver.step_gpu_active_ns),
+        };
+
+        let layers: Vec<Mistral5LayerProfileEntry> = self
+            .gpu_ts_profile
+            .layers_all
+            .iter()
+            .map(LayerGpuTiming::to_profile_entry)
+            .collect();
+
+        let num_exp_layers = self.expert_cache.num_layers();
+        let total_experts = self.expert_cache.num_experts();
+        let bell_layer_stats = self
+            .bell
+            .as_ref()
+            .map(|b| b.layer_stats(num_exp_layers))
+            .unwrap_or_default();
+        let mut moe_to_block = vec![self.blocks.len(); num_exp_layers];
+        for (b_idx, blk) in self.blocks.iter().enumerate() {
+            let opt_m = match blk {
+                BlockWeightPtrs::Gdp { moe, .. } | BlockWeightPtrs::Sdsa { moe, .. } => *moe,
+                BlockWeightPtrs::Mlp { .. } => None,
+            };
+            if let Some(m) = opt_m
+                && m.moe_idx < num_exp_layers
+            {
+                moe_to_block[m.moe_idx] = b_idx;
+            }
+        }
+
+        let mut expert_map = Vec::with_capacity(num_exp_layers);
+        for (l, &block_idx) in moe_to_block.iter().enumerate() {
+            let role = if l < self.n_moe { "backbone" } else { "mtp" };
+            let decode_tel = self
+                .expert_cache
+                .decode_layer_telemetry(l)
+                .unwrap_or_default();
+            let total_tel = self.expert_cache.layer_telemetry(l).unwrap_or_default();
+            let bell_l = bell_layer_stats.get(l).copied().unwrap_or_default();
+            let prefill_staging_disk = self.prefill_layer_disk_misses.get(l).copied().unwrap_or(0);
+            let prefill_bell_disk = self
+                .prefill_bell_layer_disk_misses
+                .get(l)
+                .copied()
+                .unwrap_or(0);
+            let decode_staging_disk = self
+                .decode_staging_layer_disk_misses
+                .get(l)
+                .copied()
+                .unwrap_or(0);
+            let decode_bell_disk = bell_l.disk_fallbacks.saturating_sub(prefill_bell_disk);
+            let decode_disk_misses = decode_bell_disk.saturating_add(decode_staging_disk);
+            let decode_ram_hits = decode_tel
+                .total_cpu_misses
+                .saturating_sub(decode_disk_misses);
+            let total_disk_misses = bell_l
+                .disk_fallbacks
+                .saturating_add(prefill_staging_disk)
+                .saturating_add(decode_staging_disk);
+            let total_ram_hits = total_tel.total_cpu_misses.saturating_sub(total_disk_misses);
+            expert_map.push(ExpertLayerMapEntry {
+                expert_layer: l,
+                block_idx,
+                role: role.to_string(),
+                vram_slots: self.expert_cache.layer_slots(l).unwrap_or(0),
+                total_experts,
+                all_resident: self.expert_cache.is_layer_all_resident(l),
+                decode_vram_hits: decode_tel.total_vram_hits,
+                decode_ram_hits,
+                decode_disk_misses,
+                decode_vram_hit_pct: decode_tel.hit_rate_pct,
+                total_vram_hits: total_tel.total_vram_hits,
+                total_ram_hits,
+                total_disk_misses,
+                promotions: total_tel.total_h2d_promotions,
+                evictions: self.layer_evictions.get(l).copied().unwrap_or(0),
+                disk_fallback_ms: bell_l.disk_fallback_ns as f64 / 1e6,
+            });
+        }
+
+        let bell_timing = self.bell_timing_stats().unwrap_or_default();
+        let bell_bytes = bell_timing.total_bytes_processed;
+        let bell_busy_ns = bell_timing.total_busy_ns;
+        let achieved_cpu_bell_gb_s = if bell_busy_ns > 0 {
+            (bell_bytes as f64 / (bell_busy_ns as f64 * 1e-9)) / 1e9
+        } else {
+            0.0
+        };
+
+        let sum_step_gpu_active_ns = k1.step_gpu_active_ns.saturating_add(ver.step_gpu_active_ns);
+        let total_gpu_bytes = self.decode_gpu_bytes_total;
+        let ts_gpu_bytes = self.decode_ts_gpu_bytes_total;
+        let decode_steps = self.decode_byte_steps;
+        let avg_gpu_bytes_per_step = total_gpu_bytes.checked_div(decode_steps).unwrap_or(0);
+        let vram_roofline_gb_s = self.rt.info.vram_roofline_gb_s();
+        let achieved_vram_gb_s_gpu_active = if sum_step_gpu_active_ns > 0 {
+            (ts_gpu_bytes as f64 / (sum_step_gpu_active_ns as f64 * 1e-9)) / 1e9
+        } else {
+            0.0
+        };
+        let achieved_vram_gb_s_wall = if self.decode_wall_ns > 0 {
+            (total_gpu_bytes as f64 / (self.decode_wall_ns as f64 * 1e-9)) / 1e9
+        } else {
+            0.0
+        };
+        let vram_roofline_util_pct =
+            if vram_roofline_gb_s > 0.0 && achieved_vram_gb_s_gpu_active > 0.0 {
+                100.0 * achieved_vram_gb_s_gpu_active / vram_roofline_gb_s
+            } else {
+                0.0
+            };
+
+        let roofline = Mistral5RooflineDetail {
+            mem_clock_khz: self.rt.info.mem_clock_khz,
+            mem_bus_width_bits: self.rt.info.mem_bus_width_bits,
+            vram_roofline_gb_s,
+            achieved_vram_gb_s_gpu_active,
+            achieved_vram_gb_s_wall,
+            vram_roofline_util_pct,
+            achieved_cpu_bell_gb_s,
+            avg_gpu_bytes_per_step,
+            total_gpu_bytes,
+            decode_steps,
+            sum_step_gpu_active_ns,
+        };
+
+        let mut vhead = self.vhead_stats;
+        vhead.vhead_avg_rescored_rows = if vhead.vhead_cols > 0 {
+            vhead.vhead_rescored_rows_total as f64 / vhead.vhead_cols as f64
+        } else {
+            0.0
+        };
+
+        Mistral5ProfileDetail {
+            profile_timestamps_enabled: self.profile_timestamps,
+            gpu_phases,
+            raw_timestamps: self.gpu_ts_profile.clone(),
+            layers,
+            expert_map,
+            roofline,
+            vhead,
+            decode_wall_ns: self.decode_wall_ns,
+            bell_bytes,
+            bell_busy_ns,
+        }
+    }
+
+    pub fn reset_profile(&mut self) {
+        self.reset_phase_profile();
+    }
+
     pub fn phase_profile(&self) -> Mistral5PhaseProfile {
         let mut p = self.phase_profile.clone();
         p.host_vmm_mapped_bytes = self.expert_store.mapped_bytes();
@@ -1242,12 +2085,25 @@ impl Mistral5Model {
     }
 
     pub fn reset_phase_profile(&mut self) {
-        let _ = self.flush_pending_verify_routing();
+        if !self.is_demoted.load(Ordering::Acquire) {
+            let _ = self.flush_pending_verify_routing();
+        }
         self.phase_profile.reset_runtime_counters();
         self.sub_timers.reset();
         self.expert_cache.reset_telemetry();
+        self.gpu_ts_profile.reset_counters();
+        self.prefill_layer_disk_misses.fill(0);
+        self.prefill_bell_layer_disk_misses.fill(0);
+        self.decode_staging_layer_disk_misses.fill(0);
+        self.layer_evictions.fill(0);
+        self.decode_gpu_bytes_total = 0;
+        self.decode_ts_gpu_bytes_total = 0;
+        self.decode_byte_steps = 0;
+        self.decode_wall_ns = 0;
+        self.vhead_stats = Mistral5VheadStats::default();
         if let Some(ref bell) = self.bell {
             bell.reset_timing_stats();
+            bell.reset_layer_stats();
         }
     }
 

@@ -426,6 +426,13 @@ pub struct BellTimingStats {
     pub phase2_ns: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BellLayerStats {
+    pub disk_fallbacks: u64,
+    pub disk_fallback_ns: u64,
+    pub cpu_tasks: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BellStats {
     pub dispatches: u64,
@@ -615,6 +622,9 @@ struct BellSharedState {
     bypassed_gpu_tasks: AtomicU64,
     disk_fallbacks: AtomicU64,
     disk_fallback_ns: AtomicU64,
+    layer_disk_fallbacks: [AtomicU64; 64],
+    layer_disk_fallback_ns: [AtomicU64; 64],
+    layer_cpu_tasks: [AtomicU64; 64],
     timing_dispatches: AtomicU64,
     timing_tasks: AtomicU64,
     timing_bytes: AtomicU64,
@@ -1784,6 +1794,18 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
                 .fetch_add(disk_fallbacks as u64, Ordering::Relaxed);
             st.disk_fallback_ns
                 .fetch_add(disk_fallback_ns, Ordering::Relaxed);
+            let layer_idx = layer as usize;
+            if layer_idx < 64 {
+                if executed_cpu > 0 {
+                    st.layer_cpu_tasks[layer_idx].fetch_add(executed_cpu as u64, Ordering::Relaxed);
+                }
+                if disk_fallbacks > 0 {
+                    st.layer_disk_fallbacks[layer_idx]
+                        .fetch_add(disk_fallbacks as u64, Ordering::Relaxed);
+                    st.layer_disk_fallback_ns[layer_idx]
+                        .fetch_add(disk_fallback_ns, Ordering::Relaxed);
+                }
+            }
 
             ctrl.done_seq.store(seq, Ordering::SeqCst);
             if st.done_waiter_sleeping.0.load(Ordering::SeqCst) > 0 {
@@ -1904,6 +1926,9 @@ impl MoeBell {
             bypassed_gpu_tasks: AtomicU64::new(0),
             disk_fallbacks: AtomicU64::new(0),
             disk_fallback_ns: AtomicU64::new(0),
+            layer_disk_fallbacks: [const { AtomicU64::new(0) }; 64],
+            layer_disk_fallback_ns: [const { AtomicU64::new(0) }; 64],
+            layer_cpu_tasks: [const { AtomicU64::new(0) }; 64],
             timing_dispatches: AtomicU64::new(0),
             timing_tasks: AtomicU64::new(0),
             timing_bytes: AtomicU64::new(0),
@@ -2318,6 +2343,31 @@ impl MoeBell {
         self.state.timing_phase1_ns.store(0, Ordering::Relaxed);
         self.state.timing_pack_ns.store(0, Ordering::Relaxed);
         self.state.timing_phase2_ns.store(0, Ordering::Relaxed);
+        self.reset_layer_stats();
+    }
+
+    pub fn layer_stats(&self, num_layers: usize) -> Vec<BellLayerStats> {
+        let mut out = Vec::with_capacity(num_layers);
+        for l in 0..num_layers {
+            if l < 64 {
+                out.push(BellLayerStats {
+                    disk_fallbacks: self.state.layer_disk_fallbacks[l].load(Ordering::Relaxed),
+                    disk_fallback_ns: self.state.layer_disk_fallback_ns[l].load(Ordering::Relaxed),
+                    cpu_tasks: self.state.layer_cpu_tasks[l].load(Ordering::Relaxed),
+                });
+            } else {
+                out.push(BellLayerStats::default());
+            }
+        }
+        out
+    }
+
+    pub fn reset_layer_stats(&self) {
+        for l in 0..64 {
+            self.state.layer_disk_fallbacks[l].store(0, Ordering::Relaxed);
+            self.state.layer_disk_fallback_ns[l].store(0, Ordering::Relaxed);
+            self.state.layer_cpu_tasks[l].store(0, Ordering::Relaxed);
+        }
     }
 }
 

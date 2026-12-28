@@ -19,9 +19,9 @@ pub use service::{
     GenerationMetrics, GenerationRequest, GenerationStop, GenerationStream, GenerationSummary,
     GpuSchedulerTelemetry, HardwareMemoryState, HostMemoryBrokerTelemetry,
     HostMemoryEventTelemetry, IdleReleaseAck, IdleReleaseRequest, InferenceService,
-    ModelDescriptor, ModelResidency, ModelRuntimeState, ModelSlotTelemetry, RerankRequest,
-    RerankResponse, RerankResultItem, ServiceUiSnapshot, SlotState, SwapAbl4Request,
-    SwapLoraRequest, TokenUsage, ToolChoice, VramBrokerTelemetry,
+    ModelDescriptor, ModelResidency, ModelRuntimeState, ModelSlotTelemetry, ProfileControlRequest,
+    ProfileControlResponse, RerankRequest, RerankResponse, RerankResultItem, ServiceUiSnapshot,
+    SlotState, SwapAbl4Request, SwapLoraRequest, TokenUsage, ToolChoice, VramBrokerTelemetry,
 };
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue};

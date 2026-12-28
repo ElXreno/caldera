@@ -1,7 +1,8 @@
 use crate::monitor::parse_query_params;
 use crate::router::AppState;
 use crate::service::{
-    DebugTapConfig, IdleReleaseRequest, InferenceService, SwapAbl4Request, SwapLoraRequest,
+    DebugTapConfig, IdleReleaseRequest, InferenceService, ProfileControlRequest, SwapAbl4Request,
+    SwapLoraRequest,
 };
 use crate::{ServerError, resolve_request_id, with_request_id};
 use axum::Json;
@@ -124,6 +125,49 @@ pub async fn set_debug_taps<S: InferenceService>(
     };
     let resp = match res {
         Ok(status) => (StatusCode::OK, Json(status)).into_response(),
+        Err(err) => control_error(&state, &req_id, err),
+    };
+    with_request_id(resp, &req_id)
+}
+
+pub async fn get_profile<S: InferenceService>(
+    State(state): State<AppState<S>>,
+    headers: HeaderMap,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
+    let req_id = resolve_request_id(&headers);
+    let params = parse_query_params(raw_query.as_deref());
+    let model = params.get("model").cloned();
+    let svc = Arc::clone(&state.service);
+    let res =
+        match tokio::task::spawn_blocking(move || svc.get_profile_detail(model.as_deref())).await {
+            Ok(r) => r,
+            Err(e) => Err(ServerError::Internal(format!("profile worker failed: {e}"))),
+        };
+    let resp = match res {
+        Ok(profile) => (StatusCode::OK, Json(profile)).into_response(),
+        Err(err) => control_error(&state, &req_id, err),
+    };
+    with_request_id(resp, &req_id)
+}
+
+pub async fn set_profile<S: InferenceService>(
+    State(state): State<AppState<S>>,
+    headers: HeaderMap,
+    payload: Result<Json<ProfileControlRequest>, JsonRejection>,
+) -> Response {
+    let req_id = resolve_request_id(&headers);
+    let Json(req) = match payload {
+        Ok(j) => j,
+        Err(rej) => return control_bad_json(&state, &req_id, rej),
+    };
+    let svc = Arc::clone(&state.service);
+    let res = match tokio::task::spawn_blocking(move || svc.set_profile_control(req)).await {
+        Ok(r) => r,
+        Err(e) => Err(ServerError::Internal(format!("profile worker failed: {e}"))),
+    };
+    let resp = match res {
+        Ok(profile) => (StatusCode::OK, Json(profile)).into_response(),
         Err(err) => control_error(&state, &req_id, err),
     };
     with_request_id(resp, &req_id)

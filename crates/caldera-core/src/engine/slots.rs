@@ -92,6 +92,14 @@ impl DraftChanceCalib {
         self.mean_n
     }
 
+    pub fn summary_stats(&self) -> (f64, f64) {
+        if self.mean_n <= 0.0 {
+            (0.0, 0.0)
+        } else {
+            (self.next_rate(), self.observed_rate())
+        }
+    }
+
     pub fn prefuse_depth(
         &self,
         max_k: usize,
@@ -1321,10 +1329,12 @@ pub fn observe_loop_breaker_step(
     p_max: f32,
     active_sampling: &mut SamplingParams,
     event_counter: &mut u64,
+    stats: &mut crate::engine::LoopBreakerStats,
 ) -> LoopAction {
     let action = loop_breaker.observe_generated(token, p_max, false);
     if action != LoopAction::None {
         *event_counter = event_counter.saturating_add(1);
+        stats.record(action);
         if let LoopAction::NudgeBanToken(ban) = action {
             active_sampling.banned_tokens.push(ban);
         }

@@ -130,6 +130,7 @@ impl Mistral5Model {
         bank_idx: usize,
         moe_idx: usize,
         cold_chunk: &[(usize, Vec<u32>)],
+        is_decode: bool,
     ) -> Result<(usize, usize, usize), ModelError> {
         let t_h2d = Instant::now();
         let bank_cap = (self.staging_slots.len() / 2).max(1);
@@ -200,6 +201,14 @@ impl Mistral5Model {
                     }
                     self.disk_fallback
                         .read_expert(moe_idx, *eid, &mut fallback_tmp)?;
+                    let disk_vec = if is_decode {
+                        &mut self.decode_staging_layer_disk_misses
+                    } else {
+                        &mut self.prefill_layer_disk_misses
+                    };
+                    if let Some(cnt) = disk_vec.get_mut(moe_idx) {
+                        *cnt += 1;
+                    }
                     self.rt.copy_htod_slice_async(
                         dst,
                         &fallback_tmp[..self.expert_blob_bytes],
@@ -868,7 +877,8 @@ impl Mistral5Model {
         for (ci, slot) in chunk_metas.iter_mut().enumerate().take(n_chunks.min(2)) {
             let lo = ci * bank_cap;
             let hi = (lo + bank_cap).min(cold_groups.len());
-            *slot = self.enqueue_cold_bank((base_bank + ci) & 1, moe_idx, &cold_groups[lo..hi])?;
+            *slot =
+                self.enqueue_cold_bank((base_bank + ci) & 1, moe_idx, &cold_groups[lo..hi], false)?;
         }
 
         let can_w4a8 = chunk_len > 8
@@ -968,7 +978,7 @@ impl Mistral5Model {
                 let lo = next_ci * bank_cap;
                 let hi = (lo + bank_cap).min(cold_groups.len());
                 chunk_metas[next_ci] =
-                    self.enqueue_cold_bank(bank_idx, moe_idx, &cold_groups[lo..hi])?;
+                    self.enqueue_cold_bank(bank_idx, moe_idx, &cold_groups[lo..hi], false)?;
             }
         }
 
@@ -1077,8 +1087,12 @@ impl Mistral5Model {
             for (ci, slot) in chunk_metas.iter_mut().enumerate().take(n_chunks.min(2)) {
                 let lo = ci * bank_cap;
                 let hi = (lo + bank_cap).min(pcie_cold.len());
-                *slot =
-                    self.enqueue_cold_bank((base_bank + ci) & 1, moe_idx, &pcie_cold[lo..hi])?;
+                *slot = self.enqueue_cold_bank(
+                    (base_bank + ci) & 1,
+                    moe_idx,
+                    &pcie_cold[lo..hi],
+                    true,
+                )?;
             }
 
             for ci in 0..n_chunks {
@@ -1133,7 +1147,7 @@ impl Mistral5Model {
                     let lo = next_ci * bank_cap;
                     let hi = (lo + bank_cap).min(pcie_cold.len());
                     chunk_metas[next_ci] =
-                        self.enqueue_cold_bank(bank_idx, moe_idx, &pcie_cold[lo..hi])?;
+                        self.enqueue_cold_bank(bank_idx, moe_idx, &pcie_cold[lo..hi], true)?;
                 }
             }
         }
@@ -2711,6 +2725,9 @@ impl Mistral5Model {
                     }
                     self.disk_fallback
                         .read_expert(moe_idx, eid, &mut fallback_tmp)?;
+                    if let Some(cnt) = self.prefill_layer_disk_misses.get_mut(moe_idx) {
+                        *cnt += 1;
+                    }
                     self.rt.copy_htod_slice_async(
                         dst,
                         &fallback_tmp[..self.expert_blob_bytes],
@@ -3248,6 +3265,12 @@ impl Mistral5Model {
         self.draft_vocab.observe_tokens(tokens);
         self.phase_profile.prefill_calls += 1;
         self.phase_profile.prefill_tokens += tokens.len() as u64;
+        let num_exp_layers = self.expert_cache.num_layers();
+        let prefill_bell_before = self
+            .bell
+            .as_ref()
+            .map(|b| b.layer_stats(num_exp_layers))
+            .unwrap_or_default();
         let sync_phases = self.profile_gpu_phases;
 
         let stream = self.rt.compute_stream;
@@ -4979,6 +5002,16 @@ impl Mistral5Model {
         }
 
         if used_host_bell {
+            let prefill_bell_after = self
+                .bell
+                .as_ref()
+                .map(|b| b.layer_stats(num_exp_layers))
+                .unwrap_or_default();
+            for (l, dst) in self.prefill_bell_layer_disk_misses.iter_mut().enumerate() {
+                let b = prefill_bell_before.get(l).map_or(0, |s| s.disk_fallbacks);
+                let a = prefill_bell_after.get(l).map_or(0, |s| s.disk_fallbacks);
+                *dst = dst.saturating_add(a.saturating_sub(b));
+            }
             self.wait_host_pinned_idle()?;
             self.step_scalars_host.as_u32_mut()[48] = self.bell_seq;
             self.rt.copy_htod_pinned_async(

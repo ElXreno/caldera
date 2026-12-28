@@ -36,6 +36,7 @@ impl Mistral5Model {
                         && k.hybrid_cold_split == key.hybrid_cold_split
                         && k.single_graph_bell == key.single_graph_bell
                         && k.use_vhead == key.use_vhead
+                        && k.profile_timestamps == key.profile_timestamps
                         && k.kv_bucket != key.kv_bucket
                 })
                 .collect();
@@ -52,6 +53,7 @@ impl Mistral5Model {
         let record_gdp_replay = key.record_gdp_replay;
         let single_graph_bell = key.single_graph_bell;
         let use_vhead = key.use_vhead;
+        let prof_ts = key.profile_timestamps;
         let enable_pdl = self.rt.info.is_sm120();
         let h = self.m5_config.hidden_size;
         let top_k = self.m5_config.expert_used_count;
@@ -86,6 +88,9 @@ impl Mistral5Model {
                     u32,
                 ) = (0, 0, 0, 0, 0, 0, 0);
                 for (b_idx, block) in self.blocks.iter().enumerate() {
+                    let base = b_idx * 12;
+                    let stamp_base = prof_ts.then_some(base);
+                    self.emit_decode_stamp(stream, prof_ts, base, enable_pdl)?;
                     let reuse_x_qx = self
                         .emit_block_prefix_with_write_opt(
                             stream, block, total_t, pend, true, enable_pdl,
@@ -140,6 +145,7 @@ impl Mistral5Model {
                                     total_t * top_k * 4,
                                     stream,
                                 )?;
+                                self.emit_decode_stamp(stream, prof_ts, base + 1, enable_pdl)?;
                                 let fuse_lat_norm = exp_lat <= 1024;
                                 let merge_norm_w = if fuse_lat_norm { m.moe_lat_norm } else { 0 };
                                 let merge_out = if fuse_lat_norm {
@@ -149,10 +155,12 @@ impl Mistral5Model {
                                 };
                                 let eps = self.m5_config.rms_eps as f32;
                                 let side = self.side_fj.fork(stream)?;
+                                self.emit_decode_stamp(side, prof_ts, base + 9, enable_pdl)?;
                                 self.emit_moe_vram_grouped_gemv(
                                     side, m.moe_idx, total_t, enable_pdl,
                                 )
                                 .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
+                                self.emit_decode_stamp(side, prof_ts, base + 10, enable_pdl)?;
                                 if use_single_bell && is_sdsa {
                                     let (warm_ptr, warm_bytes) =
                                         self.next_block_prefetch_target(b_idx);
@@ -174,6 +182,7 @@ impl Mistral5Model {
                                         warm_bytes / 4,
                                         enable_pdl,
                                     )?;
+                                    self.emit_decode_stamp(side, prof_ts, base + 11, enable_pdl)?;
                                 }
                                 let _ = self
                                     .emit_mixer_and_optional_shexp_opt(
@@ -186,10 +195,13 @@ impl Mistral5Model {
                                         true,
                                         true,
                                         reuse_x_qx,
+                                        stamp_base,
                                         enable_pdl,
                                     )
                                     .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
+                                self.emit_decode_stamp(stream, prof_ts, base + 5, enable_pdl)?;
                                 self.side_fj.join(stream)?;
+                                self.emit_decode_stamp(stream, prof_ts, base + 6, enable_pdl)?;
                                 if use_single_bell {
                                     if !is_sdsa {
                                         let (warm_ptr, warm_bytes) =
@@ -210,6 +222,12 @@ impl Mistral5Model {
                                             eps,
                                             warm_ptr,
                                             warm_bytes,
+                                            enable_pdl,
+                                        )?;
+                                        self.emit_decode_stamp(
+                                            stream,
+                                            prof_ts,
+                                            base + 7,
                                             enable_pdl,
                                         )?;
                                     }
@@ -234,6 +252,7 @@ impl Mistral5Model {
                                     )
                                     .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
                                 }
+                                self.emit_decode_stamp(stream, prof_ts, base + 8, enable_pdl)?;
                                 pend = (
                                     self.scratch.sh_out,
                                     self.scratch.routed_out,
@@ -255,9 +274,11 @@ impl Mistral5Model {
                                         true,
                                         true,
                                         reuse_x_qx,
+                                        stamp_base,
                                         enable_pdl,
                                     )
                                     .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
+                                self.emit_decode_stamp(stream, prof_ts, base + 8, enable_pdl)?;
                             }
                         }
                         BlockWeightPtrs::Mlp { .. } => {
@@ -272,12 +293,16 @@ impl Mistral5Model {
                                     true,
                                     true,
                                     reuse_x_qx,
+                                    stamp_base,
                                     enable_pdl,
                                 )
                                 .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
+                            self.emit_decode_stamp(stream, prof_ts, base + 8, enable_pdl)?;
                         }
                     }
                 }
+                let tail = self.blocks.len() * 12;
+                self.emit_decode_stamp(stream, prof_ts, tail, enable_pdl)?;
                 self.emit_readout_and_logits_with_write(
                     stream,
                     total_t,
@@ -289,6 +314,7 @@ impl Mistral5Model {
                     enable_pdl,
                 )
                 .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
+                self.emit_decode_stamp(stream, prof_ts, tail + 1, enable_pdl)?;
                 if record_gdp_replay {
                     for bi in 0..batch {
                         let dst_h =
@@ -338,6 +364,8 @@ impl Mistral5Model {
                                 .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
                         }
                         for i in start_idx..moe_b_idx {
+                            let base_i = i * 12;
+                            self.emit_decode_stamp(stream, prof_ts, base_i, enable_pdl)?;
                             self.emit_block_prefix_and_mixer_reads(
                                 stream,
                                 &self.blocks[i],
@@ -345,17 +373,25 @@ impl Mistral5Model {
                                 enable_pdl,
                             )
                             .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
-                            self.emit_mixer_and_optional_shexp(
-                                stream,
-                                &self.blocks[i],
-                                batch,
-                                tokens_per_seq,
-                                kv_bucket,
-                                record_gdp_replay,
-                                enable_pdl,
-                            )
-                            .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
+                            let _ = self
+                                .emit_mixer_and_optional_shexp_opt(
+                                    stream,
+                                    &self.blocks[i],
+                                    batch,
+                                    tokens_per_seq,
+                                    kv_bucket,
+                                    record_gdp_replay,
+                                    false,
+                                    false,
+                                    false,
+                                    prof_ts.then_some(base_i),
+                                    enable_pdl,
+                                )
+                                .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
+                            self.emit_decode_stamp(stream, prof_ts, base_i + 8, enable_pdl)?;
                         }
+                        let moe_base = moe_b_idx * 12;
+                        self.emit_decode_stamp(stream, prof_ts, moe_base, enable_pdl)?;
                         self.emit_block_prefix_and_mixer_reads(
                             stream,
                             &self.blocks[moe_b_idx],
@@ -380,9 +416,7 @@ impl Mistral5Model {
                             total_t * top_k * 4,
                             stream,
                         )?;
-                        if key.hybrid_cold_split {
-                            Ok(())
-                        } else {
+                        if !key.hybrid_cold_split {
                             let exp_tab = self.step_params.expert_tables
                                 + (m.moe_idx * self.expert_count * 8) as u64;
                             self.kernels.moe_ring(
@@ -407,8 +441,9 @@ impl Mistral5Model {
                                     dedup_cold: total_t >= 2,
                                     enable_pdl,
                                 },
-                            )
+                            )?;
                         }
+                        self.emit_decode_stamp(stream, prof_ts, moe_base + 1, enable_pdl)
                     })?;
                     seg_kinds.push(if key.hybrid_cold_split {
                         SegmentKind::MoEHybridMetaEnd { moe_idx: m.moe_idx }
@@ -417,20 +452,30 @@ impl Mistral5Model {
                     });
 
                     seg_graph.capture_segment(&self.rt, self.rt.compute_stream, |stream| {
+                        let moe_base = moe_b_idx * 12;
                         let side = self.side_fj.fork(stream)?;
+                        self.emit_decode_stamp(side, prof_ts, moe_base + 9, enable_pdl)?;
                         self.emit_moe_vram_grouped_gemv(side, m.moe_idx, total_t, enable_pdl)
                             .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
-                        self.emit_mixer_and_optional_shexp(
-                            stream,
-                            &self.blocks[moe_b_idx],
-                            batch,
-                            tokens_per_seq,
-                            kv_bucket,
-                            record_gdp_replay,
-                            enable_pdl,
-                        )
-                        .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
+                        self.emit_decode_stamp(side, prof_ts, moe_base + 10, enable_pdl)?;
+                        let _ = self
+                            .emit_mixer_and_optional_shexp_opt(
+                                stream,
+                                &self.blocks[moe_b_idx],
+                                batch,
+                                tokens_per_seq,
+                                kv_bucket,
+                                record_gdp_replay,
+                                false,
+                                false,
+                                false,
+                                prof_ts.then_some(moe_base),
+                                enable_pdl,
+                            )
+                            .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
+                        self.emit_decode_stamp(stream, prof_ts, moe_base + 5, enable_pdl)?;
                         self.side_fj.join(stream)?;
+                        self.emit_decode_stamp(stream, prof_ts, moe_base + 6, enable_pdl)?;
                         Ok(())
                     })?;
                     seg_kinds.push(if key.hybrid_cold_split {
@@ -440,6 +485,8 @@ impl Mistral5Model {
                     });
 
                     seg_graph.capture_segment(&self.rt, self.rt.compute_stream, |stream| {
+                        let moe_base = moe_b_idx * 12;
+                        self.emit_decode_stamp(stream, prof_ts, moe_base + 7, enable_pdl)?;
                         self.emit_moe_finish_lat_and_write(
                             stream,
                             spec,
@@ -451,6 +498,7 @@ impl Mistral5Model {
                             enable_pdl,
                         )
                         .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
+                        self.emit_decode_stamp(stream, prof_ts, moe_base + 8, enable_pdl)?;
                         Ok(())
                     })?;
                     seg_kinds.push(SegmentKind::Normal);
@@ -472,6 +520,8 @@ impl Mistral5Model {
                                 .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
                         }
                         for i in start_idx..n_blocks {
+                            let base_i = i * 12;
+                            self.emit_decode_stamp(stream, prof_ts, base_i, enable_pdl)?;
                             self.emit_block_prefix_and_mixer_reads(
                                 stream,
                                 &self.blocks[i],
@@ -479,17 +529,25 @@ impl Mistral5Model {
                                 enable_pdl,
                             )
                             .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
-                            self.emit_mixer_and_optional_shexp(
-                                stream,
-                                &self.blocks[i],
-                                batch,
-                                tokens_per_seq,
-                                kv_bucket,
-                                record_gdp_replay,
-                                enable_pdl,
-                            )
-                            .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
+                            let _ = self
+                                .emit_mixer_and_optional_shexp_opt(
+                                    stream,
+                                    &self.blocks[i],
+                                    batch,
+                                    tokens_per_seq,
+                                    kv_bucket,
+                                    record_gdp_replay,
+                                    false,
+                                    false,
+                                    false,
+                                    prof_ts.then_some(base_i),
+                                    enable_pdl,
+                                )
+                                .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
+                            self.emit_decode_stamp(stream, prof_ts, base_i + 8, enable_pdl)?;
                         }
+                        let tail = n_blocks * 12;
+                        self.emit_decode_stamp(stream, prof_ts, tail, enable_pdl)?;
                         self.emit_readout_and_logits_opt(
                             stream,
                             total_t,
@@ -500,6 +558,7 @@ impl Mistral5Model {
                             enable_pdl,
                         )
                         .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
+                        self.emit_decode_stamp(stream, prof_ts, tail + 1, enable_pdl)?;
                         if record_gdp_replay {
                             for bi in 0..batch {
                                 let dst_h = self.scratch.verify_h_finals
@@ -540,6 +599,7 @@ impl Mistral5Model {
         kv_bucket: usize,
         record_eids: bool,
         use_mtp_bell: bool,
+        profile_timestamps: bool,
     ) -> Result<(), ModelError> {
         self.rt.blocking_sync_compute()?;
         self.rt.blocking_sync_side()?;
@@ -552,6 +612,7 @@ impl Mistral5Model {
             kv_bucket,
             record_eids,
             use_mtp_bell,
+            profile_timestamps,
         );
         self.adapters.force_adapter_nodes = false;
         res
@@ -564,6 +625,7 @@ impl Mistral5Model {
         kv_bucket: usize,
         record_eids: bool,
         use_mtp_bell: bool,
+        profile_timestamps: bool,
     ) -> Result<(), ModelError> {
         let mtp = self
             .mtp_weights
@@ -572,11 +634,13 @@ impl Mistral5Model {
             ModelError::InvalidConfig("host_embd missing device mapping for draft_chain".into())
         })?;
         if self.draft_chain_graphs.len() >= 8 {
-            let stale: Vec<(usize, usize, usize, bool, bool)> = self
+            let stale: Vec<(usize, usize, usize, bool, bool, bool)> = self
                 .draft_chain_graphs
                 .keys()
                 .copied()
-                .filter(|&(b, d, kv, _, _)| b == batch && d == depth && kv != kv_bucket)
+                .filter(|&(b, d, kv, _, _, pt)| {
+                    b == batch && d == depth && pt == profile_timestamps && kv != kv_bucket
+                })
                 .collect();
             for k in stale {
                 self.draft_chain_graphs.remove(&k);
@@ -606,6 +670,8 @@ impl Mistral5Model {
         let mut seg_graph = SegmentedCudaGraph::new();
         seg_graph.capture_segment(&self.rt, self.rt.compute_stream, |stream| {
             for step in 0..depth {
+                let d_base = step * 8;
+                self.emit_draft_stamp(stream, profile_timestamps, d_base, enable_pdl)?;
                 let step_pos = self.step_params.draft_chain_pos + (step * MAX_BATCH * 4) as u64;
                 let step_kv_len =
                     self.step_params.draft_chain_kv_len + (step * MAX_BATCH * 4) as u64;
@@ -779,7 +845,9 @@ impl Mistral5Model {
                         enable_pdl,
                     )?;
                 }
+                self.emit_draft_stamp(stream, profile_timestamps, d_base + 1, enable_pdl)?;
                 let side = self.side_fj.fork(stream)?;
+                self.emit_draft_stamp(side, profile_timestamps, d_base + 2, enable_pdl)?;
                 if !use_mtp_bell {
                     self.rt.memset_async(
                         self.scratch.moe_gpu_out,
@@ -790,6 +858,7 @@ impl Mistral5Model {
                 }
                 self.emit_moe_vram_grouped_gemv(side, mtp_expert_layer, batch, enable_pdl)
                     .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
+                self.emit_draft_stamp(side, profile_timestamps, d_base + 3, enable_pdl)?;
                 let fuse_mtp_norm = use_mtp_bell && exp_lat <= 1024;
                 if use_mtp_bell {
                     self.aux.moe_merge_wait_prefetch(
@@ -814,6 +883,7 @@ impl Mistral5Model {
                         0,
                         enable_pdl,
                     )?;
+                    self.emit_draft_stamp(side, profile_timestamps, d_base + 4, enable_pdl)?;
                 }
                 self.kernels.rmsnorm(
                     stream,
@@ -888,6 +958,7 @@ impl Mistral5Model {
                     enable_pdl,
                 )
                 .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
+                self.emit_draft_stamp(stream, profile_timestamps, d_base + 5, enable_pdl)?;
                 self.side_fj.join(stream)?;
                 if record_eids {
                     let dst_eids =
@@ -957,6 +1028,7 @@ impl Mistral5Model {
                         enable_pdl,
                     )
                     .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
+                self.emit_draft_stamp(stream, profile_timestamps, d_base + 6, enable_pdl)?;
                 if use_proxy_screen {
                     self.kernels.mx_screen_top1(
                         stream,
@@ -1015,11 +1087,19 @@ impl Mistral5Model {
                         )
                         .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
                 }
+                self.emit_draft_stamp(stream, profile_timestamps, d_base + 7, enable_pdl)?;
             }
             Ok(())
         })?;
         self.draft_chain_graphs.insert(
-            (batch, depth, kv_bucket, record_eids, use_mtp_bell),
+            (
+                batch,
+                depth,
+                kv_bucket,
+                record_eids,
+                use_mtp_bell,
+                profile_timestamps,
+            ),
             seg_graph,
         );
         self.graph_capture_count += 1;

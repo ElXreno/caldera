@@ -428,6 +428,23 @@ pub struct DebugTapStatus {
     pub overhead_active: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileControlRequest {
+    #[serde(default)]
+    pub timestamps: Option<bool>,
+    #[serde(default)]
+    pub reset: Option<bool>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProfileControlResponse {
+    pub model: String,
+    pub timestamps_enabled: bool,
+    pub profile: Value,
+}
+
 pub trait InferenceService: Send + Sync + 'static {
     fn is_loaded(&self) -> bool {
         true
@@ -471,6 +488,22 @@ pub trait InferenceService: Send + Sync + 'static {
     fn get_debug_taps(&self) -> DebugTapStatus;
     fn get_debug_taps_for(&self, _model: Option<&str>) -> DebugTapStatus {
         self.get_debug_taps()
+    }
+    fn get_profile_detail(
+        &self,
+        _model: Option<&str>,
+    ) -> Result<ProfileControlResponse, ServerError> {
+        Err(ServerError::NotFound(
+            "profile control unavailable".to_string(),
+        ))
+    }
+    fn set_profile_control(
+        &self,
+        _req: ProfileControlRequest,
+    ) -> Result<ProfileControlResponse, ServerError> {
+        Err(ServerError::NotFound(
+            "profile control unavailable".to_string(),
+        ))
     }
     fn idle_release(&self) -> Result<IdleReleaseAck, ServerError> {
         Ok(IdleReleaseAck {

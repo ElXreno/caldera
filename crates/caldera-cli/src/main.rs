@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use caldera_cli::{
-    cmd_bench, cmd_inspect_args, cmd_oracle, cmd_serve, help_text_for, top_level_help,
+    cmd_bench, cmd_diff, cmd_inspect_args, cmd_oracle, cmd_serve, help_text_for, top_level_help,
     version_string,
 };
 use std::env;
@@ -31,7 +31,7 @@ fn main() -> ExitCode {
                     }
                     None => {
                         eprintln!(
-                            "caldera: unknown subcommand '{sub}' (available: serve, bench, oracle, inspect)"
+                            "caldera: unknown subcommand '{sub}' (available: serve, bench, diff, oracle, inspect)"
                         );
                         ExitCode::from(2)
                     }
@@ -44,10 +44,11 @@ fn main() -> ExitCode {
         Some("inspect") => cmd_inspect_args(&args[1..]),
         Some("serve") => cmd_serve(&args[1..]),
         Some("bench") => cmd_bench(&args[1..]),
+        Some("diff") => cmd_diff(&args[1..]),
         Some("oracle") => cmd_oracle(&args[1..]),
         Some(other) => {
             eprintln!(
-                "caldera: unknown subcommand '{other}' (available: serve, bench, oracle, inspect; run 'caldera --help')"
+                "caldera: unknown subcommand '{other}' (available: serve, bench, diff, oracle, inspect; run 'caldera --help')"
             );
             ExitCode::from(2)
         }

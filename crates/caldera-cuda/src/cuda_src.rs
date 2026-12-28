@@ -7,15 +7,31 @@ typedef int i32;
 typedef unsigned long long u64;
 
 __device__ __forceinline__ void pdl_wait(u32 enable_pdl) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 900)
     if (enable_pdl) {
         asm volatile("griddepcontrol.wait;" ::: "memory");
     }
+#else
+    (void)enable_pdl;
+#endif
 }
 
 __device__ __forceinline__ void pdl_launch_dependents(u32 enable_pdl) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 900)
     if (enable_pdl) {
         asm volatile("griddepcontrol.launch_dependents;" :::);
     }
+#else
+    (void)enable_pdl;
+#endif
+}
+
+extern "C" __global__ void stamp_globaltimer_u64(u64* __restrict__ dst, u32 idx, u32 pdl) {
+    pdl_wait(pdl);
+    u64 t;
+    asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t));
+    dst[idx] = t;
+    pdl_launch_dependents(pdl);
 }
 
 __device__ __forceinline__ float bf16_to_f32(u16 x) {
@@ -1396,15 +1412,23 @@ typedef int i32;
 typedef unsigned long long u64;
 
 __device__ __forceinline__ void pdl_wait(u32 enable_pdl) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 900)
     if (enable_pdl) {
         asm volatile("griddepcontrol.wait;" ::: "memory");
     }
+#else
+    (void)enable_pdl;
+#endif
 }
 
 __device__ __forceinline__ void pdl_launch_dependents(u32 enable_pdl) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 900)
     if (enable_pdl) {
         asm volatile("griddepcontrol.launch_dependents;" :::);
     }
+#else
+    (void)enable_pdl;
+#endif
 }
 
 __device__ __forceinline__ float warp_reduce_max(float v) {

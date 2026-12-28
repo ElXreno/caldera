@@ -1,6 +1,7 @@
 pub mod allocator;
 pub mod broker;
 pub mod logging;
+pub mod nvml_telemetry;
 pub mod sleep;
 pub mod vram_watch;
 
@@ -15,6 +16,9 @@ pub use broker::{
 pub use logging::{
     LogLevel, format_log_record, format_utc_timestamp, log_debug, log_enabled, log_info, log_level,
     log_line, log_warn, set_log_level,
+};
+pub use nvml_telemetry::{
+    NvmlTelemetryReader, NvmlTelemetrySnapshot, decode_nvml_throttle_reasons,
 };
 pub use sleep::{DEFAULT_SYSTEM_DBUS_SOCKET, SleepMonitor, encode_prepare_for_sleep_signal};
 pub use vram_watch::{

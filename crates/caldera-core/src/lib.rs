@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 pub use caldera_hal::{LogLevel, log_debug, log_info, log_warn, set_log_level};
-pub use caldera_models::{CapturedTrace, ModelTopology};
+pub use caldera_models::{CapturedTrace, Mistral5ProfileDetail, ModelTopology};
 pub use daemon::{
     AUX_PROMOTION_WAIT, BackendMode, DaemonRuntime, DaemonRuntimeConfig, DaemonRuntimeSnapshot,
     GpuQuantumLease, GpuScheduler, GpuSchedulerSnapshot, SchedulerClass, SleepGate,
@@ -19,12 +19,13 @@ pub use daemon::{
 };
 pub use engine::{
     Abl4State, BackendRuntimeView, BackendSlotHost, BatchCoordinator, CalderaEngine,
-    ClosureMaskProvider, DebugTapSettings, DecodeStepOut, DraftChanceCalib, EngineSlotSnapshot,
-    EngineStartupInfo, EngineTelemetry, EngineUiSnapshot, GpuTokenConstraintCheck,
-    IdleReleaseResult, LogitConstraintProvider, LoraState, Mistral5EngineProfile, MtpBenchStats,
-    NvmlPendingShrink, ParkedLegacyEntry, ParkedV3Hit, PriorityGate, PriorityLease, RunResult,
-    SeqSlotLease, SeqSlotTracker, StepTokenInfo, TokenStepDecision, V3_CKPT_MAGIC, V3_PAGE_MAGIC,
-    V3CheckpointHeader, V3DiskCkpt, V3PagedPrefixStore, V3ParkWriteOp, V3ParkWriter,
+    ClosureMaskProvider, DebugTapSettings, DecodeStepOut, DraftChanceCalib, EngineFastPathStats,
+    EngineProfileDetail, EngineSlotSnapshot, EngineStartupInfo, EngineTelemetry, EngineUiSnapshot,
+    GpuSamplerStats, GpuTokenConstraintCheck, IdleReleaseResult, LogitConstraintProvider,
+    LoopBreakerStats, LoraState, Mistral5EngineProfile, MtpBenchStats, NvmlPendingShrink,
+    ParkedLegacyEntry, ParkedV3Hit, PriorityGate, PriorityLease, RunResult, SeqSlotLease,
+    SeqSlotTracker, StepTokenInfo, SuffixLookupStats, TokenStepDecision, V3_CKPT_MAGIC,
+    V3_PAGE_MAGIC, V3CheckpointHeader, V3DiskCkpt, V3PagedPrefixStore, V3ParkWriteOp, V3ParkWriter,
     VerifySessionGuard, VramPressureState, capture_cpu_golden_trace, decode_v3_ckpt_bytes,
     decode_v3_page_bytes, encode_v3_ckpt_bytes, encode_v3_page_bytes, find_best_parked_v3,
     park_prefix_v3, poll_vram_pressure_for_model, resolved_kv_dtype_for_policy, restore_prefix_v3,

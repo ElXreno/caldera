@@ -1,16 +1,18 @@
 use super::{
-    BlockWeightPtrs, ForwardOutputs, GpuSampleSpec, GraphKey, MAX_BATCH, MAX_DRAFT_CHAIN_DEPTH,
-    MAX_GRAPH_TOKENS, MAX_LOGITS_BATCH, MAX_PROMPT_CHUNK, MAX_VERIFY_REPLAY, Mistral5Model,
-    SegmentKind,
+    BlockWeightPtrs, ForwardOutputs, GpuSampleSpec, GraphKey, MAX_BATCH, MAX_GRAPH_TOKENS,
+    MAX_LOGITS_BATCH, MAX_PROMPT_CHUNK, MAX_VERIFY_REPLAY, Mistral5Model, SegmentKind,
 };
-use crate::common::align_up;
 use crate::common::spec::PendingVerifyRouting;
 use crate::{CapturedLayerOutput, Mistral5ForwardOutput, ModelError};
 use caldera_cpu::MAX_BELL_TASKS;
 use caldera_cuda::{
     CU_STREAM_WAIT_VALUE_EQ, CuDevicePtr, EagerDebugTap, GdpConvPrepParams, GdpScanParams,
     KernelLibrary, MoeRingParams, MxSampleLogitsTop64Params, SegmentedCudaGraph, TapRequest,
+    VHEAD_SCRATCH_RESCORED_CNT_OFFSET, VHEAD_SCRATCH_UNCERTAIN_MASK_OFFSET,
 };
+
+const _: () =
+    assert!(VHEAD_SCRATCH_UNCERTAIN_MASK_OFFSET - VHEAD_SCRATCH_RESCORED_CNT_OFFSET == 32);
 use caldera_hal::DType;
 use caldera_kv::{CachePhase, ExpertCacheBank};
 use std::time::Instant;
@@ -235,6 +237,7 @@ impl Mistral5Model {
             )));
         }
         self.rt.bind_current_thread()?;
+        let t_step_wall = Instant::now();
         self.verify_gdp_replay_lens = [0; MAX_BATCH];
         self.phase_profile.decode_calls += 1;
         let t_setup = Instant::now();
@@ -257,6 +260,7 @@ impl Mistral5Model {
 
         let mut flat_tokens = [0u32; MAX_GRAPH_TOKENS];
         let mut seq_slots = [0usize; MAX_BATCH];
+        let mut seq_pos_before = [0usize; MAX_BATCH];
         let mut page_counts = [0usize; MAX_BATCH];
         let mut max_kv_len = 0usize;
 
@@ -269,6 +273,7 @@ impl Mistral5Model {
                 )));
             }
             let pos = self.seq_states[seq_slot].pos;
+            seq_pos_before[bi] = pos;
             self.ensure_seq_pages(seq_slot, pos + tokens_per_seq)?;
             seq_slots[bi] = seq_slot;
             page_counts[bi] = if self.n_sdsa > 0 {
@@ -425,6 +430,7 @@ impl Mistral5Model {
                 self.run_decode_eager(batch, tokens_per_seq, kv_bucket, record_gdp_replay, tap)?;
             self.verify_logits_exact = true;
         } else {
+            let prof_ts = self.profile_timestamps;
             let key = GraphKey {
                 batch_size: batch,
                 tokens_per_seq,
@@ -434,6 +440,7 @@ impl Mistral5Model {
                 hybrid_cold_split: use_hybrid_split,
                 single_graph_bell: use_single_graph_bell,
                 use_vhead,
+                profile_timestamps: prof_ts,
             };
             if !self.graphs.contains_key(&key) {
                 self.capture_decode_graph(key)?;
@@ -592,7 +599,15 @@ impl Mistral5Model {
         }
 
         let t_dtoh = Instant::now();
+        let prof_ts_active = self.profile_timestamps && !ran_eager;
+        let tail_stamp_base = self.blocks.len() * 12;
         if let Some(spec) = sample_spec {
+            self.emit_decode_stamp(
+                self.rt.compute_stream,
+                prof_ts_active,
+                tail_stamp_base + 2,
+                enable_pdl,
+            )?;
             let vs_ptr = if !self.verify_logits_exact {
                 self.scratch.head_proxy_scratch
                     + KernelLibrary::mx_vhead_vs_offset(total_t as u32, h as u32) as u64
@@ -617,6 +632,12 @@ impl Mistral5Model {
                     base_step: spec.base_step,
                     enable_pdl,
                 },
+            )?;
+            self.emit_decode_stamp(
+                self.rt.compute_stream,
+                prof_ts_active,
+                tail_stamp_base + 3,
+                enable_pdl,
             )?;
         } else if ran_eager {
             self.aux.argmax_pmax_f32(
@@ -649,15 +670,22 @@ impl Mistral5Model {
             self.verify_logits_rows = total_t;
         }
 
-        let rb_val_off = align_up(
-            MAX_LOGITS_BATCH.max(MAX_DRAFT_CHAIN_DEPTH * MAX_BATCH) * 4,
-            64,
-        );
-        let rb_topk_off = rb_val_off + align_up(MAX_LOGITS_BATCH * 4, 64);
+        let (rb_val_off, rb_topk_off, _, rb_vhead_off, rb_decode_stamps_off, _, _) =
+            Self::readback_layout_offsets(self.blocks.len(), self.n_moe, top_k);
+        let decode_stamp_count = Self::decode_stamp_count_for_blocks(self.blocks.len());
+        let read_vhead_scratch = !self.verify_logits_exact && self.scratch.head_proxy_scratch != 0;
         let compute_stream = self.rt.compute_stream;
         let argmax_idx_dev = self.scratch.argmax_idx;
         let argmax_val_dev = self.scratch.argmax_val;
         let step_topk_dev = self.step_params.step_topk_ids;
+        let decode_stamps_dev = self.step_params.decode_stamps_dev;
+        let vhead_readback_dev = if read_vhead_scratch {
+            self.scratch.head_proxy_scratch
+                + (KernelLibrary::mx_vhead_vs_offset(total_t as u32, h as u32)
+                    + VHEAD_SCRATCH_RESCORED_CNT_OFFSET) as u64
+        } else {
+            0
+        };
         let x_attn_dev = self.scratch.x_attn;
         let logits_dev = self.scratch.logits_f32;
         let rt = std::sync::Arc::clone(&self.rt);
@@ -681,6 +709,24 @@ impl Mistral5Model {
                 rb_topk_off,
                 step_topk_dev,
                 self.n_moe * MAX_GRAPH_TOKENS * top_k * 4,
+                compute_stream,
+            )?;
+        }
+        if read_vhead_scratch {
+            rt.copy_dtoh_pinned_async(
+                &mut self.decode_readback_host,
+                rb_vhead_off,
+                vhead_readback_dev,
+                36,
+                compute_stream,
+            )?;
+        }
+        if prof_ts_active {
+            rt.copy_dtoh_pinned_async(
+                &mut self.decode_readback_host,
+                rb_decode_stamps_off,
+                decode_stamps_dev,
+                decode_stamp_count * 8,
                 compute_stream,
             )?;
         }
@@ -793,6 +839,135 @@ impl Mistral5Model {
         }
         self.phase_profile.decode_post_dtoh_ns += t_dtoh.elapsed().as_nanos() as u64;
 
+        let mut unique_rescored_lb = 0u64;
+        let mut vhead_uncertain = false;
+        if read_vhead_scratch {
+            let vh_u32_off = rb_vhead_off / 4;
+            let vh_slice = &self.decode_readback_host.as_u32_slice()[vh_u32_off..vh_u32_off + 9];
+            let col_mask = if total_t >= 32 {
+                u32::MAX
+            } else {
+                (1u32 << total_t) - 1
+            };
+            let masked_uncertain = vh_slice[8] & col_mask;
+            self.vhead_stats.vhead_steps += 1;
+            self.vhead_stats.vhead_cols += total_t as u64;
+            if masked_uncertain != 0 {
+                self.vhead_stats.vhead_fallback_steps += 1;
+                self.vhead_stats.vhead_fallback_cols += masked_uncertain.count_ones() as u64;
+                vhead_uncertain = true;
+            }
+            let mut max_rc = 0u32;
+            let mut sum_rc = 0u64;
+            for &rc in &vh_slice[..total_t.min(8)] {
+                sum_rc = sum_rc.saturating_add(rc as u64);
+                max_rc = max_rc.max(rc);
+            }
+            self.vhead_stats.vhead_rescored_rows_total = self
+                .vhead_stats
+                .vhead_rescored_rows_total
+                .saturating_add(sum_rc);
+            unique_rescored_lb = (max_rc as usize).min(vocab) as u64;
+        }
+
+        if prof_ts_active {
+            let stamps_u64_off = rb_decode_stamps_off / 8;
+            let stamps_copy: Vec<u64> = self.decode_readback_host.as_slice::<u64>()
+                [stamps_u64_off..stamps_u64_off + decode_stamp_count]
+                .to_vec();
+            let segmented_bell = !self.all_on_card && !use_single_graph_bell;
+            self.record_decode_timestamps(
+                tokens_per_seq,
+                &stamps_copy,
+                !self.all_on_card && use_single_graph_bell,
+                segmented_bell,
+                use_hybrid_split,
+                sample_spec.is_some(),
+                !self.verify_logits_exact,
+            );
+        }
+
+        let mut unique_vram_experts = 0u64;
+        if self.n_moe > 0 {
+            let topk_u32_off = rb_topk_off / 4;
+            let topk_len = self.n_moe * MAX_GRAPH_TOKENS * top_k;
+            let raw_topk =
+                &self.decode_readback_host.as_u32_slice()[topk_u32_off..topk_u32_off + topk_len];
+            let step_tok_topk = total_t * top_k;
+            let mut seen = [0u32; MAX_GRAPH_TOKENS * 16];
+            for m in 0..self.n_moe {
+                let base = m * MAX_GRAPH_TOKENS * top_k;
+                let mut seen_len = 0usize;
+                for &eid_u32 in &raw_topk[base..base + step_tok_topk] {
+                    let eid = eid_u32 as usize;
+                    if eid >= self.expert_count {
+                        continue;
+                    }
+                    if seen[..seen_len].contains(&eid_u32) {
+                        continue;
+                    }
+                    if seen_len < seen.len() {
+                        seen[seen_len] = eid_u32;
+                        seen_len += 1;
+                    }
+                    if self.expert_cache.vram_slot_ptr(m, eid) != 0 {
+                        unique_vram_experts += 1;
+                    }
+                }
+            }
+        }
+
+        let dense_step_bytes = self
+            .decode_dense_read_bytes
+            .saturating_add((total_t * h * 2) as u64);
+        let lm_row_bytes = self
+            .output_weight
+            .dtype
+            .bytes_for_elements(self.output_weight.cols) as u64;
+        let output_weight_bytes = (self.output_weight.rows as u64).saturating_mul(lm_row_bytes);
+        let lm_step_bytes = if self.verify_logits_exact {
+            output_weight_bytes
+        } else {
+            (self.head_proxy_bytes as u64)
+                .saturating_add(unique_rescored_lb.saturating_mul(lm_row_bytes))
+                .saturating_add(if vhead_uncertain {
+                    output_weight_bytes
+                } else {
+                    0
+                })
+        };
+        let moe_vram_bytes = unique_vram_experts.saturating_mul(self.expert_blob_bytes as u64);
+        let idx_key_bytes = self.kv_layout.indexer_row_bytes as u64;
+        let kv_tok_bytes = self.kv_layout.kv_row_bytes as u64;
+        let idx_top_k = self.m5_config.idx_top_k as u64;
+        let mut sdsa_kv_bytes = 0u64;
+        for &pos0 in seq_pos_before.iter().take(batch) {
+            for ti in 0..tokens_per_seq {
+                let kv_i = (pos0 + ti + 1) as u64;
+                let per_layer = kv_i
+                    .saturating_mul(idx_key_bytes)
+                    .saturating_add(kv_i.min(idx_top_k).saturating_mul(kv_tok_bytes));
+                sdsa_kv_bytes =
+                    sdsa_kv_bytes.saturating_add((self.n_sdsa as u64).saturating_mul(per_layer));
+            }
+        }
+        let gdp_state_bytes = (self.n_gdp as u64)
+            .saturating_mul(batch as u64)
+            .saturating_mul(2)
+            .saturating_mul((self.s_state_layer_bytes + self.conv_state_layer_bytes) as u64);
+        let step_gpu_bytes = dense_step_bytes
+            .saturating_add(lm_step_bytes)
+            .saturating_add(moe_vram_bytes)
+            .saturating_add(sdsa_kv_bytes)
+            .saturating_add(gdp_state_bytes);
+        self.decode_gpu_bytes_total = self.decode_gpu_bytes_total.saturating_add(step_gpu_bytes);
+        if prof_ts_active {
+            self.decode_ts_gpu_bytes_total = self
+                .decode_ts_gpu_bytes_total
+                .saturating_add(step_gpu_bytes);
+        }
+        self.decode_byte_steps += 1;
+
         let t_promo = Instant::now();
         if self.n_moe > 0 {
             let topk_u32_off = rb_topk_off / 4;
@@ -831,6 +1006,9 @@ impl Mistral5Model {
             }
         }
         self.phase_profile.decode_promo_ns += t_promo.elapsed().as_nanos() as u64;
+        self.decode_wall_ns = self
+            .decode_wall_ns
+            .saturating_add(t_step_wall.elapsed().as_nanos() as u64);
 
         Ok((outputs, greedy_out))
     }

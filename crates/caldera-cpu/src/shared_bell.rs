@@ -256,6 +256,9 @@ struct RegisteredSourceEntry {
     active: AtomicBool,
     host_tasks: Mutex<Option<Vec<BellExpertTask>>>,
     service_gate: Mutex<()>,
+    layer_disk_fallbacks: Vec<AtomicU64>,
+    layer_disk_fallback_ns: Vec<AtomicU64>,
+    layer_cpu_tasks: Vec<AtomicU64>,
 }
 
 struct SharedBellPoolState {
@@ -1543,6 +1546,17 @@ fn service_registered_source(
             .fetch_add(disk_fallbacks as u64, Ordering::Relaxed);
         st.disk_fallback_ns
             .fetch_add(disk_fallback_ns, Ordering::Relaxed);
+        if layer < entry.layer_cpu_tasks.len() {
+            if total_executed_cpu > 0 {
+                entry.layer_cpu_tasks[layer]
+                    .fetch_add(total_executed_cpu as u64, Ordering::Relaxed);
+            }
+            if disk_fallbacks > 0 {
+                entry.layer_disk_fallbacks[layer]
+                    .fetch_add(disk_fallbacks as u64, Ordering::Relaxed);
+                entry.layer_disk_fallback_ns[layer].fetch_add(disk_fallback_ns, Ordering::Relaxed);
+            }
+        }
 
         ctrl.done_seq.store(seq, Ordering::SeqCst);
         if st.done_waiter_sleeping.0.load(Ordering::SeqCst) > 0 {
@@ -1888,6 +1902,7 @@ impl SharedMoeBell {
         unsafe {
             region.ctrl_mut().reset();
         }
+        let num_layers = layout.num_layers;
         let id = self.state.next_source_id.fetch_add(1, Ordering::Relaxed);
         let entry = Arc::new(RegisteredSourceEntry {
             id,
@@ -1900,6 +1915,9 @@ impl SharedMoeBell {
             active: AtomicBool::new(true),
             host_tasks: Mutex::new(None),
             service_gate: Mutex::new(()),
+            layer_disk_fallbacks: (0..num_layers).map(|_| AtomicU64::new(0)).collect(),
+            layer_disk_fallback_ns: (0..num_layers).map(|_| AtomicU64::new(0)).collect(),
+            layer_cpu_tasks: (0..num_layers).map(|_| AtomicU64::new(0)).collect(),
         });
         {
             let mut guard = self.state.sources.lock().unwrap_or_else(|e| e.into_inner());
@@ -2251,6 +2269,33 @@ impl SharedMoeBell {
         self.state.timing_pack_ns.store(0, Ordering::Relaxed);
         self.state.timing_phase2_ns.store(0, Ordering::Relaxed);
     }
+
+    pub fn layer_stats(&self, id: BellSourceId) -> Vec<crate::BellLayerStats> {
+        let Ok(entry) = self.find_source(id) else {
+            return Vec::new();
+        };
+        let n = entry.layer_cpu_tasks.len();
+        let mut out = Vec::with_capacity(n);
+        for l in 0..n {
+            out.push(crate::BellLayerStats {
+                disk_fallbacks: entry.layer_disk_fallbacks[l].load(Ordering::Relaxed),
+                disk_fallback_ns: entry.layer_disk_fallback_ns[l].load(Ordering::Relaxed),
+                cpu_tasks: entry.layer_cpu_tasks[l].load(Ordering::Relaxed),
+            });
+        }
+        out
+    }
+
+    pub fn reset_layer_stats(&self, id: BellSourceId) {
+        let Ok(entry) = self.find_source(id) else {
+            return;
+        };
+        for l in 0..entry.layer_cpu_tasks.len() {
+            entry.layer_disk_fallbacks[l].store(0, Ordering::Relaxed);
+            entry.layer_disk_fallback_ns[l].store(0, Ordering::Relaxed);
+            entry.layer_cpu_tasks[l].store(0, Ordering::Relaxed);
+        }
+    }
 }
 
 pub struct SharedBellActiveWindowGuard {
@@ -2406,6 +2451,14 @@ impl SharedBellClient {
 
     pub fn timing_stats(&self) -> BellTimingStats {
         self.bell.timing_stats()
+    }
+
+    pub fn layer_stats(&self) -> Vec<crate::BellLayerStats> {
+        self.bell.layer_stats(self.source_id)
+    }
+
+    pub fn reset_layer_stats(&self) {
+        self.bell.reset_layer_stats(self.source_id);
     }
 }
 
@@ -3643,6 +3696,14 @@ mod tests {
         for i in 0..latent_dim {
             assert!((got2[i] - ref2[i]).abs() < 1e-4);
         }
+        let lstats = bell.layer_stats(sid);
+        assert_eq!(lstats.len(), 1);
+        assert_eq!(lstats[0].disk_fallbacks, 3);
+        assert_eq!(lstats[0].cpu_tasks, 3);
+        bell.reset_layer_stats(sid);
+        let lstats_after = bell.layer_stats(sid);
+        assert_eq!(lstats_after[0].disk_fallbacks, 0);
+        assert_eq!(lstats_after[0].cpu_tasks, 0);
         bell.unregister_source(sid);
     }
 }

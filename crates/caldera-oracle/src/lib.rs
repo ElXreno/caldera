@@ -1,5 +1,6 @@
 mod bench;
 mod golden;
+mod profile_diff;
 mod verify;
 
 use caldera_core::{CalderaEngine, CapturedTrace, PolicyConfig, capture_cpu_golden_trace};
@@ -10,12 +11,22 @@ use thiserror::Error;
 
 pub use bench::{
     BenchConfig, BenchRunner, DeterministicBenchInput, ProcCpuTicks, ZswapReading, ZswapSource,
-    compute_host_cpu_pct, parse_proc_stat_ticks, parse_smaps_rollup_ram_kib, parse_vm_hwm_kib,
-    parse_zswap_pages_from_cgroup_stat, parse_zswap_pages_from_meminfo,
-    parse_zswap_pages_from_vmstat, read_self_cpu_ticks, read_self_ram_kib, read_self_vm_hwm_kib,
-    read_zswap_pages, system_clk_tck, system_page_size,
+    compute_host_cpu_pct, nvml_snapshot_to_report, parse_proc_stat_ticks,
+    parse_smaps_rollup_ram_kib, parse_vm_hwm_kib, parse_zswap_pages_from_cgroup_stat,
+    parse_zswap_pages_from_meminfo, parse_zswap_pages_from_vmstat, read_self_cpu_ticks,
+    read_self_ram_kib, read_self_vm_hwm_kib, read_zswap_pages, system_clk_tck, system_page_size,
 };
 pub use golden::{GOLDEN_MAGIC, GOLDEN_VERSION, GoldenTrace, LayerTrace};
+pub use profile_diff::{
+    ACTIVE_THROTTLE_REASONS, BenchDetailReport, BenchDiffReport, BenchRunConfig, DiffOptions,
+    ExpertLayerDelta, ExpertLayerMapEntry, FastPathsReport, GpuPhasesUsPerStep,
+    GpuSamplerStatsReport, GrammarStatsReport, LayerGpuTimingEntry, LayerHotspotDiff,
+    LoopBreakerStatsReport, MetricDelta, MetricDirection, MetricStatus, MtpStatsReport,
+    NvmlBenchSummary, NvmlDiff, NvmlSnapshotReport, PROFILE_SCHEMA_VERSION, ProfileDetailReport,
+    RooflineReport, SuffixLookupStatsReport, SummaryVerdict, VheadStatsReport,
+    build_profile_detail_report, compare_bench_reports, compute_vram_roofline_gb_s,
+    format_diff_table, sanitize_model_id,
+};
 pub use verify::{
     GoldenParityReport, LayerParityReport, LogitsParityReport, ParityThresholds, topk_overlap,
     verify_golden_trace,

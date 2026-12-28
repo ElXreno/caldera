@@ -10,6 +10,7 @@ use caldera_hal::{HardwareCaps, ThreadAffinityGuard, pin_current_thread};
 use llguidance::api::TopLevelGrammar;
 use llguidance::toktrie::{SimpleVob, TokEnv, TokenId};
 use llguidance::{Matcher, ParserFactory};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1686,7 +1687,7 @@ fn single_allowed_token(bits: &[u32], vocab_limit: usize) -> Option<u32> {
     found
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrammarStats {
     pub unconstrained_steps: u64,
     pub constrained_steps: u64,
@@ -2237,5 +2238,25 @@ fn trim_tail_with_tokens(buf: &mut String, tokens: &mut Vec<(TokenId, usize)>, m
         && let Some(first) = tokens.first_mut()
     {
         first.1 = first.1.saturating_sub(cut - dropped);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grammar_stats_serde_roundtrip() {
+        let stats = GrammarStats {
+            unconstrained_steps: 42,
+            constrained_steps: 17,
+            activations: 3,
+            rollbacks: 1,
+            total_constrained_mask_ns: 850_000,
+        };
+        let encoded = serde_json::to_string(&stats).unwrap();
+        let decoded: GrammarStats = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, stats);
+        assert!((decoded.avg_constrained_mask_us() - 50.0).abs() < 1e-9);
     }
 }

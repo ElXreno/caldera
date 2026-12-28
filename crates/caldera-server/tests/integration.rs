@@ -7,8 +7,8 @@ use caldera_codec::{
 use caldera_server::{
     AbortReason, ControlAck, DebugTapConfig, DebugTapStatus, GenerationEvent, GenerationMetrics,
     GenerationRequest, GenerationStop, GenerationStream, GenerationSummary, InferenceService,
-    ModelDescriptor, ServerError, SwapAbl4Request, SwapLoraRequest, TelemetryMetadata, TokenUsage,
-    ToolChoice, build_router,
+    ModelDescriptor, ProfileControlRequest, ProfileControlResponse, ServerError, SwapAbl4Request,
+    SwapLoraRequest, TelemetryMetadata, TokenUsage, ToolChoice, build_router,
 };
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -4206,4 +4206,240 @@ async fn stage_c_ui_cancel_finishes_with_499_cancelled_not_500_api_error() {
         assert_eq!(detail_val["status"], "cancelled");
         assert_eq!(detail_val["http_status"], 499);
     }
+}
+
+struct ProfileControlMock {
+    timestamps_enabled: Mutex<bool>,
+    resets: Mutex<u64>,
+    last_model_query: Mutex<Option<String>>,
+}
+
+impl ProfileControlMock {
+    fn new() -> Self {
+        Self {
+            timestamps_enabled: Mutex::new(false),
+            resets: Mutex::new(0),
+            last_model_query: Mutex::new(None),
+        }
+    }
+}
+
+impl InferenceService for ProfileControlMock {
+    fn list_models(&self) -> Vec<ModelDescriptor> {
+        vec![ModelDescriptor {
+            id: "mistral5-demo".to_string(),
+            created: 1_700_000_000,
+            owned_by: "caldera".to_string(),
+        }]
+    }
+
+    fn telemetry(&self) -> TelemetryMetadata {
+        TelemetryMetadata {
+            active_model: "mistral5-demo".to_string(),
+            vram_used_mib: 16_384,
+            vram_free_mib: 8_192,
+            ram_pool_mib: 32_768,
+            expert_hit_pct: 89.5,
+            active_requests: 0,
+            loop_breaker_events: 0,
+            ..TelemetryMetadata::default()
+        }
+    }
+
+    fn swap_abl4(&self, req: SwapAbl4Request) -> Result<ControlAck, ServerError> {
+        Ok(ControlAck {
+            applied: true,
+            active_path: req.path,
+            scale: req.scale.unwrap_or(1.0),
+        })
+    }
+
+    fn swap_lora(&self, req: SwapLoraRequest) -> Result<ControlAck, ServerError> {
+        Ok(ControlAck {
+            applied: true,
+            active_path: req.path,
+            scale: req.scale.unwrap_or(1.0),
+        })
+    }
+
+    fn set_debug_taps(&self, req: DebugTapConfig) -> Result<DebugTapStatus, ServerError> {
+        Ok(DebugTapStatus {
+            enabled: req.enabled,
+            layers: req.layers,
+            capture_hidden: req.capture_hidden,
+            capture_router_logits: req.capture_router_logits,
+            capture_final_logits: req.capture_final_logits,
+            overhead_active: req.enabled,
+        })
+    }
+
+    fn get_debug_taps(&self) -> DebugTapStatus {
+        DebugTapStatus::default()
+    }
+
+    fn get_profile_detail(
+        &self,
+        model: Option<&str>,
+    ) -> Result<ProfileControlResponse, ServerError> {
+        *self.last_model_query.lock().unwrap() = model.map(str::to_string);
+        if let Some(m) = model
+            && m != "mistral5-demo"
+        {
+            return Err(ServerError::NotFound(format!("model '{m}' not found")));
+        }
+        let ts = *self.timestamps_enabled.lock().unwrap();
+        let resets = *self.resets.lock().unwrap();
+        Ok(ProfileControlResponse {
+            model: "mistral5-demo".to_string(),
+            timestamps_enabled: ts,
+            profile: json!({
+                "schema_version": 1,
+                "resets_seen": resets,
+            }),
+        })
+    }
+
+    fn set_profile_control(
+        &self,
+        req: ProfileControlRequest,
+    ) -> Result<ProfileControlResponse, ServerError> {
+        if let Some(ref m) = req.model
+            && m != "mistral5-demo"
+        {
+            return Err(ServerError::NotFound(format!("model '{m}' not found")));
+        }
+        if let Some(ts) = req.timestamps {
+            *self.timestamps_enabled.lock().unwrap() = ts;
+        }
+        if req.reset.unwrap_or(false) {
+            *self.resets.lock().unwrap() += 1;
+        }
+        self.get_profile_detail(req.model.as_deref())
+    }
+
+    fn generate(&self, _req: GenerationRequest) -> Result<GenerationStream, ServerError> {
+        let (_tx, rx) = mpsc::channel(1);
+        Ok(rx)
+    }
+}
+
+#[tokio::test]
+async fn control_profile_endpoints_and_telemetry_strict_key_set() {
+    let default_svc = Arc::new(CodecBackedService::new("ok", GenerationStop::Stop, None));
+    let default_app = build_router(default_svc);
+    let default_get = default_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/control/profile")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(default_get.status(), StatusCode::NOT_FOUND);
+
+    let mock = Arc::new(ProfileControlMock::new());
+    let app = build_router(Arc::clone(&mock));
+
+    let get_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/control/profile?model=mistral5-demo")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let get_val: Value =
+        serde_json::from_slice(&get_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(get_val["model"], "mistral5-demo");
+    assert_eq!(get_val["timestamps_enabled"], false);
+    assert_eq!(get_val["profile"]["schema_version"], 1);
+    assert_eq!(
+        *mock.last_model_query.lock().unwrap(),
+        Some("mistral5-demo".to_string())
+    );
+
+    let post_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/control/profile")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"timestamps": true, "reset": true, "model": "mistral5-demo"})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_resp.status(), StatusCode::OK);
+    let post_val: Value =
+        serde_json::from_slice(&post_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(post_val["timestamps_enabled"], true);
+    assert_eq!(post_val["profile"]["resets_seen"], 1);
+
+    let bad_model = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/control/profile?model=missing")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_model.status(), StatusCode::NOT_FOUND);
+
+    let bad_json = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/control/profile")
+                .header("content-type", "application/json")
+                .body(Body::from("{invalid"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_json.status(), StatusCode::BAD_REQUEST);
+
+    let tel_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/control/telemetry")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tel_resp.status(), StatusCode::OK);
+    let tel_val: Value =
+        serde_json::from_slice(&tel_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_only_keys(
+        &tel_val,
+        &[
+            "active_model",
+            "vram_used_mib",
+            "vram_free_mib",
+            "ram_pool_mib",
+            "host_vmm_mapped_mib",
+            "host_vmm_total_mib",
+            "disk_fallback_reads",
+            "disk_fallback_ms",
+            "expert_hit_pct",
+            "active_requests",
+            "loop_breaker_events",
+            "models",
+            "vram_broker",
+            "host_memory_broker",
+            "gpu_scheduler",
+        ],
+    );
 }

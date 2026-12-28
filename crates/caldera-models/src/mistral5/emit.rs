@@ -319,6 +319,7 @@ impl Mistral5Model {
             record_gdp_replay,
             aligned_ckpt,
             false,
+            None,
             enable_pdl,
         )
     }
@@ -341,6 +342,7 @@ impl Mistral5Model {
         record_gdp_replay: bool,
         aligned_ckpt: Option<(usize, CuDevicePtr, CuDevicePtr)>,
         reuse_x_qx: bool,
+        stamp_base: Option<usize>,
         enable_pdl: bool,
     ) -> Result<(), ModelError> {
         let total_t = batch * tokens_per_seq;
@@ -456,6 +458,9 @@ impl Mistral5Model {
                     enable_pdl,
                 },
             )?;
+        }
+        if let Some(base) = stamp_base {
+            self.emit_decode_stamp(stream, true, base + 2, enable_pdl)?;
         }
         if let Some(t0) = t_lin0 {
             self.rt.blocking_sync_compute()?;
@@ -576,6 +581,9 @@ impl Mistral5Model {
             run_scan_range(split_t, tail_t, 1)?;
         } else {
             run_scan_range(0, tokens_per_seq, batch)?;
+        }
+        if let Some(base) = stamp_base {
+            self.emit_decode_stamp(stream, true, base + 3, enable_pdl)?;
         }
 
         let t_lin1 = if sync_sub { Some(Instant::now()) } else { None };
@@ -2410,6 +2418,7 @@ impl Mistral5Model {
             false,
             false,
             false,
+            None,
             enable_pdl,
         )?;
         Ok(())
@@ -2427,6 +2436,7 @@ impl Mistral5Model {
         defer_final_write: bool,
         fuse_abl4: bool,
         reuse_x_qx: bool,
+        stamp_base: Option<usize>,
         enable_pdl: bool,
     ) -> Result<
         (
@@ -2480,6 +2490,7 @@ impl Mistral5Model {
                     record_gdp_replay,
                     None,
                     reuse_x_qx,
+                    stamp_base,
                     enable_pdl,
                 )?;
                 if !fuse_abl4 {
@@ -2496,6 +2507,9 @@ impl Mistral5Model {
                             enable_pdl,
                         },
                     )?;
+                }
+                if let Some(base) = stamp_base {
+                    self.emit_decode_stamp(stream, true, base + 4, enable_pdl)?;
                 }
                 if let Some(m) = moe {
                     let fuse_shexp_q = self.can_fuse_wide_res_q2term(total_t, m.shexp_up);
@@ -2641,6 +2655,9 @@ impl Mistral5Model {
                             enable_pdl,
                         },
                     )?;
+                }
+                if let Some(base) = stamp_base {
+                    self.emit_decode_stamp(stream, true, base + 4, enable_pdl)?;
                 }
                 if let Some(m) = moe {
                     let fuse_shexp_q = self.can_fuse_wide_res_q2term(total_t, m.shexp_up);

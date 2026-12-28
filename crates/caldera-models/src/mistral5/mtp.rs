@@ -1,8 +1,4 @@
-use super::{
-    MAX_BATCH, MAX_DRAFT_CHAIN_DEPTH, MAX_GRAPH_TOKENS, MAX_LOGITS_BATCH, MAX_VERIFY_REPLAY,
-    Mistral5Model,
-};
-use crate::common::align_up;
+use super::{MAX_BATCH, MAX_DRAFT_CHAIN_DEPTH, MAX_LOGITS_BATCH, MAX_VERIFY_REPLAY, Mistral5Model};
 use crate::common::spec::SpeculativeDrafter;
 use crate::{Mistral5MtpOutput, ModelError};
 use caldera_cuda::{
@@ -236,7 +232,7 @@ impl Mistral5Model {
             if mtp_expert_layer < self.expert_cache.num_layers() && inflight_promo_ops < 48 {
                 let t_h2d = Instant::now();
                 let budget = 16usize.min(48usize.saturating_sub(inflight_promo_ops));
-                let _ = self.expert_cache.record_layer_async_capped(
+                let _ = self.expert_cache.record_decode_layer_async_capped(
                     mtp_expert_layer,
                     &deferred_eids,
                     budget,
@@ -381,13 +377,8 @@ impl Mistral5Model {
             .collect();
         let mut all_draft_eids = Vec::with_capacity(depth * batch * top_k);
 
-        let rb_val_off = align_up(
-            MAX_LOGITS_BATCH.max(MAX_DRAFT_CHAIN_DEPTH * MAX_BATCH) * 4,
-            64,
-        );
-        let rb_topk_off = rb_val_off + align_up(MAX_LOGITS_BATCH * 4, 64);
-        let rb_mtp_eids_off =
-            rb_topk_off + align_up(self.n_moe.max(1) * MAX_GRAPH_TOKENS * top_k * 4, 64);
+        let (rb_val_off, _, rb_mtp_eids_off, _, _, rb_draft_stamps_off, _) =
+            Self::readback_layout_offsets(self.blocks.len(), self.n_moe, top_k);
         let exp_tab =
             self.step_params.expert_tables + (mtp_expert_layer * self.expert_count * 8) as u64;
         let gpu_only_mtp = !collect_outputs;
@@ -497,7 +488,15 @@ impl Mistral5Model {
                 let max_ctx = self.m5_config.context_length.max(256);
                 let min_kv_bucket = self.m5_config.idx_top_k.min(max_ctx).max(256);
                 let kv_bucket = super::decode::sdsa_kv_bucket(max_end_kv, min_kv_bucket, max_ctx);
-                let gkey = (batch, step_depth, kv_bucket, record_eids, use_mtp_bell);
+                let prof_ts = self.profile_timestamps;
+                let gkey = (
+                    batch,
+                    step_depth,
+                    kv_bucket,
+                    record_eids,
+                    use_mtp_bell,
+                    prof_ts,
+                );
                 if !self.draft_chain_graphs.contains_key(&gkey) {
                     self.capture_draft_chain_graph(
                         batch,
@@ -505,6 +504,7 @@ impl Mistral5Model {
                         kv_bucket,
                         record_eids,
                         use_mtp_bell,
+                        prof_ts,
                     )?;
                 }
                 if use_mtp_bell {
@@ -522,16 +522,28 @@ impl Mistral5Model {
                 } else {
                     None
                 };
-                let has_chain_probs = self.head_proxy != 0
-                    || !(self.rt.info.is_sm120()
-                        && self.output_weight.dtype == DType::MxFp8
-                        && self.output_weight.cols.is_multiple_of(128)
-                        && batch <= 8
-                        && self.scratch.subset_lm_head_scratch_bytes
-                            >= KernelLibrary::mxfp8_subset_lm_head_argmax_scratch_bytes(
-                                batch as u32,
-                                e as u32,
-                            ));
+                let use_proxy_screen_head = self.head_proxy != 0
+                    && batch <= MAX_LOGITS_BATCH
+                    && self.scratch.head_proxy_scratch_bytes
+                        >= KernelLibrary::mx_screen_top1_scratch_bytes(batch as u32, e as u32);
+                let use_subset_lm_head = !use_proxy_screen_head
+                    && self.rt.info.is_sm120()
+                    && self.output_weight.dtype == DType::MxFp8
+                    && self.output_weight.cols.is_multiple_of(128)
+                    && batch <= 8
+                    && self.scratch.subset_lm_head_scratch_bytes
+                        >= KernelLibrary::mxfp8_subset_lm_head_argmax_scratch_bytes(
+                            batch as u32,
+                            e as u32,
+                        );
+                let draft_head_mode = if use_proxy_screen_head {
+                    "mx_screen_top1"
+                } else if use_subset_lm_head {
+                    "subset_mxfp8"
+                } else {
+                    "full_mxfp8"
+                };
+                let has_chain_probs = self.head_proxy != 0 || !use_subset_lm_head;
                 self.draft_chain_graphs[&gkey].launch_segment(0, stream)?;
                 let rt = Arc::clone(&self.rt);
                 rt.copy_dtoh_pinned_async(
@@ -559,6 +571,15 @@ impl Mistral5Model {
                         stream,
                     )?;
                 }
+                if prof_ts {
+                    rt.copy_dtoh_pinned_async(
+                        &mut self.decode_readback_host,
+                        rb_draft_stamps_off,
+                        self.step_params.draft_stamps_dev,
+                        step_depth * 8 * 8,
+                        stream,
+                    )?;
+                }
                 self.decode_done_ev.record(stream)?;
                 self.decode_done_ev.synchronize()?;
                 drop(_mtp_bell_window);
@@ -568,6 +589,13 @@ impl Mistral5Model {
                 self.host_pinned_in_use = false;
                 self.mtp_k0_pinned_in_use = false;
                 self.phase_profile.mtp_draft_compute_ns += t_mtp_step.elapsed().as_nanos() as u64;
+                if prof_ts {
+                    let stamps_u64_off = rb_draft_stamps_off / 8;
+                    let stamps_copy: Vec<u64> = self.decode_readback_host.as_slice::<u64>()
+                        [stamps_u64_off..stamps_u64_off + step_depth * 8]
+                        .to_vec();
+                    self.record_draft_timestamps(step_depth, &stamps_copy, draft_head_mode);
+                }
 
                 if record_eids {
                     let eids_u32_off = rb_mtp_eids_off / 4;
@@ -1146,7 +1174,7 @@ impl Mistral5Model {
             if mtp_expert_layer < self.expert_cache.num_layers() && inflight_promo_ops < 48 {
                 let t_h2d = Instant::now();
                 let budget = 16usize.min(48usize.saturating_sub(inflight_promo_ops));
-                let _ = self.expert_cache.record_layer_async_capped(
+                let _ = self.expert_cache.record_decode_layer_async_capped(
                     mtp_expert_layer,
                     &all_draft_eids,
                     budget,

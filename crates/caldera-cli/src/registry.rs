@@ -17,8 +17,8 @@ use caldera_server::{
     ControlAck, ControlTelemetryResponse, DebugTapConfig, DebugTapStatus, EmbeddingsRequest,
     EmbeddingsResponse, GenerationRequest, GenerationStream, HardwareMemoryState, IdleReleaseAck,
     InferenceService, ModelDescriptor, ModelResidency, ModelRuntimeState, ModelSlotTelemetry,
-    RerankRequest, RerankResponse, ServerError, ServiceUiSnapshot, SlotState, SwapAbl4Request,
-    SwapLoraRequest, TelemetryMetadata,
+    ProfileControlRequest, ProfileControlResponse, RerankRequest, RerankResponse, ServerError,
+    ServiceUiSnapshot, SlotState, SwapAbl4Request, SwapLoraRequest, TelemetryMetadata,
 };
 use serde::{Deserialize, Deserializer};
 use std::collections::{HashMap, HashSet};
@@ -2184,6 +2184,23 @@ impl ModelRegistryService {
         })
     }
 
+    fn loaded_service_for_profile(
+        &self,
+        requested: Option<&str>,
+    ) -> Result<Arc<EngineService>, ServerError> {
+        let slot = self.pick_control_target_slot(requested)?;
+        let inner = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match (inner.state, inner.service.as_ref()) {
+            (ModelSlotState::CoResidentVram | ModelSlotState::WarmRam, Some(svc)) => {
+                Ok(Arc::clone(svc))
+            }
+            _ => Err(ServerError::ServiceUnavailable(format!(
+                "model '{}' is not loaded",
+                slot.entry.id
+            ))),
+        }
+    }
+
     fn control_service_for_locked(
         &self,
         requested: Option<&str>,
@@ -2456,6 +2473,23 @@ impl InferenceService for ModelRegistryService {
             .service
             .clone();
         svc.map(|s| s.get_debug_taps()).unwrap_or_default()
+    }
+
+    fn get_profile_detail(
+        &self,
+        model: Option<&str>,
+    ) -> Result<ProfileControlResponse, ServerError> {
+        let svc = self.loaded_service_for_profile(model)?;
+        svc.get_profile_detail(None)
+    }
+
+    fn set_profile_control(
+        &self,
+        mut req: ProfileControlRequest,
+    ) -> Result<ProfileControlResponse, ServerError> {
+        let target = req.model.take();
+        let svc = self.loaded_service_for_profile(target.as_deref())?;
+        svc.set_profile_control(req)
     }
 
     fn idle_release(&self) -> Result<IdleReleaseAck, ServerError> {

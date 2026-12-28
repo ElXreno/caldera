@@ -130,6 +130,10 @@ fn build_router_inner<S: InferenceService>(
             "/v1/control/debug/taps",
             get(control::get_debug_taps::<S>).post(control::set_debug_taps::<S>),
         )
+        .route(
+            "/v1/control/profile",
+            get(control::get_profile::<S>).post(control::set_profile::<S>),
+        )
         .route("/v1/control/idle-release", post(control::idle_release::<S>))
         .route(
             "/v1/control/models/{id}/load",

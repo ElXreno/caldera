@@ -1,8 +1,28 @@
+use crate::profile_diff::{NvmlBenchSummary, NvmlSnapshotReport};
 use crate::{BenchReport, OracleError};
-use caldera_hal::{EnergyMeter, EnergySample};
+use caldera_hal::{EnergyMeter, EnergySample, NvmlTelemetryReader, NvmlTelemetrySnapshot};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::time::{Duration, Instant};
+
+pub fn nvml_snapshot_to_report(snap: NvmlTelemetrySnapshot) -> NvmlSnapshotReport {
+    NvmlSnapshotReport {
+        power_w: snap.power_w,
+        sm_clock_mhz: snap.sm_clock_mhz,
+        max_sm_clock_mhz: snap.max_sm_clock_mhz,
+        mem_clock_mhz: snap.mem_clock_mhz,
+        max_mem_clock_mhz: snap.max_mem_clock_mhz,
+        temp_c: snap.temp_c,
+        vram_used_mib: snap.vram_used_mib,
+        vram_total_mib: snap.vram_total_mib,
+        throttle_reasons_mask: snap.throttle_reasons_mask,
+        throttle_reasons: snap
+            .throttle_reasons
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ZswapSource {
@@ -236,6 +256,9 @@ pub struct BenchRunner {
     energy_meter: Option<EnergyMeter>,
     start_energy: Option<EnergySample>,
     steady_start_energy: Option<EnergySample>,
+    nvml_reader: Option<NvmlTelemetryReader>,
+    nvml_post_warmup: Option<NvmlSnapshotReport>,
+    nvml_post_prefill: Option<NvmlSnapshotReport>,
     decode_tokens: usize,
     vram_peak_mib: u64,
     ram_peak_mib: u64,
@@ -250,6 +273,16 @@ impl BenchRunner {
     pub fn start(config: BenchConfig) -> Self {
         let initial_ram_mib = read_self_ram_kib().map(|k| k / 1024).unwrap_or(0);
         let energy_meter = Some(EnergyMeter::open_best_effort(0));
+        let gpu_active = !config.cc.eq_ignore_ascii_case("cpu")
+            && !config.device.to_ascii_lowercase().starts_with("cpu");
+        let nvml_reader = if gpu_active {
+            NvmlTelemetryReader::open(0)
+        } else {
+            None
+        };
+        let nvml_post_warmup = nvml_reader
+            .as_ref()
+            .map(|r| nvml_snapshot_to_report(r.sample()));
         Self {
             config,
             start_wall: Instant::now(),
@@ -259,6 +292,9 @@ impl BenchRunner {
             start_energy: energy_meter.as_ref().map(EnergyMeter::sample),
             energy_meter,
             steady_start_energy: None,
+            nvml_reader,
+            nvml_post_warmup,
+            nvml_post_prefill: None,
             decode_tokens: 0,
             vram_peak_mib: 0,
             ram_peak_mib: initial_ram_mib,
@@ -274,6 +310,10 @@ impl BenchRunner {
         if self.first_token_at.is_none() {
             self.first_token_at = Some(Instant::now());
             self.steady_start_energy = self.energy_meter.as_ref().map(EnergyMeter::sample);
+            self.nvml_post_prefill = self
+                .nvml_reader
+                .as_ref()
+                .map(|r| nvml_snapshot_to_report(r.sample()));
         }
     }
 
@@ -285,6 +325,10 @@ impl BenchRunner {
         if self.first_token_at.is_none() && count > 0 {
             self.first_token_at = Some(Instant::now());
             self.steady_start_energy = self.energy_meter.as_ref().map(EnergyMeter::sample);
+            self.nvml_post_prefill = self
+                .nvml_reader
+                .as_ref()
+                .map(|r| nvml_snapshot_to_report(r.sample()));
         }
         self.decode_tokens += count;
     }
@@ -319,7 +363,19 @@ impl BenchRunner {
     }
 
     pub fn finish(self) -> BenchReport {
+        self.finish_with_nvml().0
+    }
+
+    pub fn finish_with_nvml(self) -> (BenchReport, Option<NvmlBenchSummary>, Duration) {
         let end_wall = Instant::now();
+        let nvml_post_decode = self
+            .nvml_reader
+            .as_ref()
+            .map(|r| nvml_snapshot_to_report(r.sample()));
+        let steady_energy = self.energy_meter.as_ref().and_then(|meter| {
+            let s0 = self.steady_start_energy.or(self.start_energy)?;
+            Some(meter.elapsed_energy(&s0))
+        });
         let end_cpu = read_self_cpu_ticks();
         let end_zswap = read_zswap_pages();
         let end_ram_mib = read_self_ram_kib().map(|k| k / 1024).unwrap_or(0);
@@ -350,11 +406,18 @@ impl BenchRunner {
             _ => (None, None),
         };
 
-        let energy_joules = self.energy_joules.or_else(|| {
-            let meter = self.energy_meter.as_ref()?;
-            let s0 = self.steady_start_energy.or(self.start_energy)?;
-            meter.elapsed_energy(&s0).total_joules
-        });
+        let energy_joules = self
+            .energy_joules
+            .or_else(|| steady_energy.and_then(|e| e.total_joules));
+        let decode_secs = decode_duration.as_secs_f64();
+        let decode_avg_power_w = steady_energy
+            .and_then(|e| e.gpu_joules)
+            .filter(|j| j.is_finite() && *j >= 0.0 && decode_secs > 0.0)
+            .map(|j| normalize_f64(j / decode_secs))
+            .or_else(|| nvml_post_decode.as_ref().and_then(|s| s.power_w));
+        let post_prefill = self.nvml_post_prefill.or(self.nvml_post_warmup);
+        let nvml_summary =
+            NvmlBenchSummary::from_snapshots(post_prefill, nvml_post_decode, decode_avg_power_w);
 
         let fallback_ticks = ProcCpuTicks {
             utime: 0,
@@ -375,7 +438,8 @@ impl BenchRunner {
             expert_vram_hit_pct,
             oracle_kl_div: self.oracle_kl_div,
         };
-        Self::from_deterministic(&self.config, &input)
+        let report = Self::from_deterministic(&self.config, &input);
+        (report, nvml_summary, decode_duration)
     }
 
     pub fn from_deterministic(

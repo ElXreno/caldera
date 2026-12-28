@@ -11,15 +11,17 @@ use caldera_cuda::{CudaRuntime, VRAM_BROKER_SLAB_BYTES, VramBrokerConfig};
 use caldera_formats::{BasaltFile, GgufFile};
 use caldera_hal::{DType, HardwareCaps, LogLevel, log_info, set_log_level};
 use caldera_oracle::{
-    BenchConfig, BenchReport, BenchRunner, GoldenParityReport, GoldenTrace, ParityThresholds,
-    captured_trace_to_golden, run_mistral5_sequential_oracle, verify_golden_trace,
+    BenchConfig, BenchDetailReport, BenchReport, BenchRunConfig, BenchRunner, DiffOptions,
+    GoldenParityReport, GoldenTrace, NvmlBenchSummary, ParityThresholds,
+    build_profile_detail_report, captured_trace_to_golden, compare_bench_reports,
+    format_diff_table, run_mistral5_sequential_oracle, sanitize_model_id, verify_golden_trace,
 };
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub fn version_string() -> String {
     let ver = env!("CARGO_PKG_VERSION");
@@ -37,7 +39,8 @@ pub fn top_level_help() -> String {
 Usage:\n  caldera <SUBCOMMAND> [OPTIONS]\n  caldera [--help | -h | --version | -V]\n\n\
 Subcommands:\n  \
 serve     Start the OpenAI and Anthropic compatible HTTP inference server\n  \
-bench     Run prefill/decode throughput and memory benchmark\n  \
+bench     Run prefill/decode throughput and memory benchmark (or --diff two reports)\n  \
+diff      Compare two bench JSON reports offline and classify regressions\n  \
 oracle    Capture or verify layer-by-layer parity against a golden trace\n  \
 inspect   Print detected CPU, RAM, GPU, and optional .basalt metadata as JSON\n  \
 help      Show help for caldera or a specific subcommand\n\n\
@@ -47,7 +50,8 @@ Options:\n  \
 Examples:\n  \
 caldera inspect\n  \
 caldera serve --model /path/to/model.basalt --port 8100\n  \
-caldera bench --model /path/to/model.basalt --prompt-len 128 --gen-len 64 --json",
+caldera bench --model /path/to/model.basalt --prompt-len 128 --gen-len 64 --profile-detail --out run.json\n  \
+caldera diff base.json cand.json --fail-on-regress-pct 5.0",
         version_string()
     )
 }
@@ -56,6 +60,7 @@ pub fn help_text_for(subcommand: &str) -> Option<&'static str> {
     match subcommand {
         "serve" => Some(SERVE_HELP),
         "bench" => Some(BENCH_HELP),
+        "diff" => Some(DIFF_HELP),
         "oracle" => Some(ORACLE_HELP),
         "inspect" => Some(INSPECT_HELP),
         _ => None,
@@ -103,13 +108,14 @@ Examples:
   caldera serve --embed-model /path/to/embed.gguf --rerank-model /path/to/rerank.gguf --port 8096";
 
 const BENCH_HELP: &str = "\
-Run synthetic prefill and decode throughput benchmarks on the active GPU.
+Run synthetic prefill and decode throughput benchmarks on the active GPU, or diff two saved JSON reports offline.
 
 Usage:
   caldera bench --model <PATH> [OPTIONS]
+  caldera bench --diff <BASE.json> <CAND.json> [DIFF OPTIONS]
 
 Options:
-  --model <PATH>               Path to .basalt, .gguf file, or safetensors directory (required)
+  --model <PATH>               Path to .basalt, .gguf file, or safetensors directory (required unless --diff)
   --backend <auto|cuda|cpu>    Execution backend (default: auto)
   --prompt-len <TOKENS>        Prompt length in tokens (default: 16)
   --gen-len <TOKENS>           Generated tokens per run (default: 16)
@@ -125,12 +131,37 @@ Options:
   --max-running <1..=8>        Maximum concurrent running sequence slots (default: 2)
   --max-ram-gib <GIB>          Override maximum host RAM pool size in GiB
   --log-level <warn|info|debug> Log verbosity (default: info)
-  --json                       Emit BenchReport as pretty JSON
-  --profile                    Print detailed Mistral-5 phase and GPU-synced profiles to stderr
+  --json                       Emit report or diff as pretty JSON
+  --profile                    Print legacy Mistral-5 phase and GPU-synced profiles to stderr
+  --profile-detail             Enable single-run in-graph GPU timestamps, NVML, roofline, and fast-path detail
+  --out <FILE>                 Write JSON report (or diff output) to file
+  --diff <BASE> <CAND>         Compare two saved bench JSON reports offline (no GPU or --model needed)
+  --threshold-pct <F64>        Noise floor percentage for --diff (default: 2.0)
+  --fail-on-regress-pct <F64>  Exit 1 if a headline or GPU phase regresses beyond this percentage
+  --strict                     Fail on regressions even when an NVML throttle confounder is detected
   -h, --help                   Print this help message and exit
 
 Examples:
-  caldera bench --model /path/to/model.basalt --prompt-len 128 --gen-len 64 --json";
+  caldera bench --model /path/to/model.basalt --prompt-len 128 --gen-len 64 --profile-detail --out run.json
+  caldera bench --diff base.json cand.json --threshold-pct 2.0 --fail-on-regress-pct 5.0";
+
+const DIFF_HELP: &str = "\
+Compare two saved Caldera bench JSON reports offline and classify regressions.
+
+Usage:
+  caldera diff <BASE.json> <CAND.json> [OPTIONS]
+
+Options:
+  --threshold-pct <F64>        Noise floor percentage (default: 2.0)
+  --fail-on-regress-pct <F64>  Exit 1 if a headline or GPU phase regresses beyond this percentage
+  --strict                     Fail on regressions even when an NVML throttle confounder is detected
+  --json                       Emit BenchDiffReport as pretty JSON instead of ASCII table
+  --out <FILE>                 Write diff output to file
+  -h, --help                   Print this help message and exit
+
+Examples:
+  caldera diff base.json cand.json
+  caldera diff base.json cand.json --json --fail-on-regress-pct 5.0 --strict";
 
 const ORACLE_HELP: &str = "\
 Capture or verify numerical parity against a CPU or GPU golden trace.
@@ -516,6 +547,27 @@ pub fn cmd_inspect_args(tail: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn format_kv_dtype_label(dt: DType) -> &'static str {
+    match dt {
+        DType::F32 => "f32",
+        DType::F16 => "fp16",
+        DType::Bf16 => "bf16",
+        DType::Fp8E4m3 => "fp8",
+        DType::MxFp8 => "mxfp8",
+        DType::MxFp4 => "mxfp4",
+        DType::NvFp4 => "nvfp4",
+        DType::Q8_0 => "int8",
+    }
+}
+
+fn parse_non_negative_f64(flag: &str, raw: &str) -> Result<f64, String> {
+    let v = raw.parse::<f64>().map_err(|e| format!("bad {flag}: {e}"))?;
+    if !v.is_finite() || v < 0.0 {
+        return Err(format!("{flag} must be a non-negative finite number"));
+    }
+    Ok(v)
+}
+
 pub fn run_bench_engine(
     engine: &CalderaEngine,
     prompt_len: usize,
@@ -530,6 +582,16 @@ fn run_bench_engine_seeded(
     gen_len: usize,
     seed: usize,
 ) -> Result<(BenchReport, Vec<u32>), String> {
+    let (report, tokens, _, _) = run_bench_engine_full(engine, prompt_len, gen_len, seed)?;
+    Ok((report, tokens))
+}
+
+fn run_bench_engine_full(
+    engine: &CalderaEngine,
+    prompt_len: usize,
+    gen_len: usize,
+    seed: usize,
+) -> Result<(BenchReport, Vec<u32>, Option<NvmlBenchSummary>, Duration), String> {
     let vocab = engine.config().vocab_size.max(2);
     let prompt_tokens: Vec<u32> = (0..prompt_len.max(1))
         .map(|i| ((i * 7 + seed) % vocab) as u32)
@@ -580,8 +642,8 @@ fn run_bench_engine_seeded(
     let tel = engine.telemetry();
     runner.record_vram_peak_mib(tel.vram_peak_mib);
     runner.set_expert_vram_hit_pct(tel.expert_hit_pct as f64);
-    let report = runner.finish();
-    Ok((report, run.generated_tokens))
+    let (report, nvml, decode_dur) = runner.finish_with_nvml();
+    Ok((report, run.generated_tokens, nvml, decode_dur))
 }
 
 pub fn run_oracle_verify_engine(
@@ -1199,6 +1261,126 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn run_bench_diff(
+    base_path: &Path,
+    cand_path: &Path,
+    opts: DiffOptions,
+    json_out: bool,
+    out_path: Option<&Path>,
+) -> ExitCode {
+    let base = match BenchDetailReport::load(base_path) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("caldera diff: failed to load {}: {e}", base_path.display());
+            return ExitCode::from(1);
+        }
+    };
+    let cand = match BenchDetailReport::load(cand_path) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("caldera diff: failed to load {}: {e}", cand_path.display());
+            return ExitCode::from(1);
+        }
+    };
+    let diff = compare_bench_reports(&base, &cand, &opts);
+    let rendered = if json_out {
+        match diff.to_json_pretty() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("caldera diff: failed to serialize diff report: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        format_diff_table(&diff)
+    };
+    if let Some(path) = out_path
+        && let Err(e) = std::fs::write(path, &rendered)
+    {
+        eprintln!("caldera diff: failed to write {}: {e}", path.display());
+        return ExitCode::from(1);
+    }
+    println!("{rendered}");
+    if diff.should_fail(&opts) {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+pub fn cmd_diff(args: &[String]) -> ExitCode {
+    if has_help_flag(args) {
+        println!("{DIFF_HELP}");
+        return ExitCode::SUCCESS;
+    }
+    let mut positional: Vec<PathBuf> = Vec::new();
+    let mut threshold_pct: f64 = DiffOptions::default().threshold_pct;
+    let mut fail_on_regress_pct: Option<f64> = None;
+    let mut strict = false;
+    let mut json_out = false;
+    let mut out_path: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let res = match arg {
+            "--diff" => {
+                if i + 2 >= args.len() {
+                    Err("--diff requires <BASE.json> <CAND.json>".to_string())
+                } else {
+                    positional.push(PathBuf::from(&args[i + 1]));
+                    positional.push(PathBuf::from(&args[i + 2]));
+                    i += 2;
+                    Ok(())
+                }
+            }
+            "--threshold-pct" => next_flag_val(args, &mut i, arg)
+                .and_then(|v| parse_non_negative_f64(arg, &v))
+                .map(|v| threshold_pct = v),
+            "--fail-on-regress-pct" => next_flag_val(args, &mut i, arg)
+                .and_then(|v| parse_non_negative_f64(arg, &v))
+                .map(|v| fail_on_regress_pct = Some(v)),
+            "--strict" => {
+                strict = true;
+                Ok(())
+            }
+            "--json" => {
+                json_out = true;
+                Ok(())
+            }
+            "--out" => next_flag_val(args, &mut i, arg).map(|v| out_path = Some(PathBuf::from(v))),
+            other if other.starts_with('-') => Err(format!("unknown flag for diff: {other}")),
+            other => {
+                positional.push(PathBuf::from(other));
+                Ok(())
+            }
+        };
+        if let Err(e) = res {
+            eprintln!("caldera diff: {e}");
+            return ExitCode::from(2);
+        }
+        i += 1;
+    }
+
+    if positional.len() != 2 {
+        eprintln!("caldera diff: expected <BASE.json> <CAND.json>");
+        return ExitCode::from(2);
+    }
+    let opts = DiffOptions {
+        threshold_pct,
+        fail_on_regress_pct,
+        strict,
+        ..DiffOptions::default()
+    };
+    run_bench_diff(
+        &positional[0],
+        &positional[1],
+        opts,
+        json_out,
+        out_path.as_deref(),
+    )
+}
+
 pub fn cmd_bench(args: &[String]) -> ExitCode {
     if has_help_flag(args) {
         println!("{BENCH_HELP}");
@@ -1220,6 +1402,12 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
     let mut backend_override: Option<BackendMode> = None;
     let mut json_out = false;
     let mut profile = false;
+    let mut profile_detail = false;
+    let mut out_path: Option<PathBuf> = None;
+    let mut diff_pair: Option<(PathBuf, PathBuf)> = None;
+    let mut threshold_pct: f64 = DiffOptions::default().threshold_pct;
+    let mut fail_on_regress_pct: Option<f64> = None;
+    let mut strict = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -1294,6 +1482,30 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
                 profile = true;
                 Ok(())
             }
+            "--profile-detail" => {
+                profile_detail = true;
+                Ok(())
+            }
+            "--out" => next_flag_val(args, &mut i, arg).map(|v| out_path = Some(PathBuf::from(v))),
+            "--diff" => {
+                if i + 2 >= args.len() {
+                    Err("--diff requires <BASE.json> <CAND.json>".to_string())
+                } else {
+                    diff_pair = Some((PathBuf::from(&args[i + 1]), PathBuf::from(&args[i + 2])));
+                    i += 2;
+                    Ok(())
+                }
+            }
+            "--threshold-pct" => next_flag_val(args, &mut i, arg)
+                .and_then(|v| parse_non_negative_f64(arg, &v))
+                .map(|v| threshold_pct = v),
+            "--fail-on-regress-pct" => next_flag_val(args, &mut i, arg)
+                .and_then(|v| parse_non_negative_f64(arg, &v))
+                .map(|v| fail_on_regress_pct = Some(v)),
+            "--strict" => {
+                strict = true;
+                Ok(())
+            }
             other => Err(format!("unknown flag for bench: {other}")),
         };
         if let Err(e) = res {
@@ -1301,6 +1513,16 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
         i += 1;
+    }
+
+    if let Some((base_path, cand_path)) = diff_pair {
+        let opts = DiffOptions {
+            threshold_pct,
+            fail_on_regress_pct,
+            strict,
+            ..DiffOptions::default()
+        };
+        return run_bench_diff(&base_path, &cand_path, opts, json_out, out_path.as_deref());
     }
 
     let Some(model_path) = model_path else {
@@ -1372,13 +1594,96 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
             }
         })
         .unwrap_or(0.0);
-    let (report, _) = match run_bench_engine(&engine, prompt_len, gen_len) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("caldera bench: execution failed: {e}");
+
+    if profile_detail {
+        let _ = engine.set_profile_timestamps(true);
+    }
+    let (report, _, nvml_summary, decode_dur) =
+        match run_bench_engine_full(&engine, prompt_len, gen_len, 1) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("caldera bench: execution failed: {e}");
+                return ExitCode::from(1);
+            }
+        };
+
+    if profile_detail {
+        let eng_detail = engine.engine_profile_detail();
+        let run_config = BenchRunConfig {
+            model_id: sanitize_model_id(&engine.config().model_id),
+            arch: eng_detail.arch_name.clone(),
+            prompt_len,
+            gen_len,
+            ctx_size: eng_detail.ctx_size,
+            kv_dtype: format_kv_dtype_label(eng_detail.kv_dtype).to_string(),
+            spec_depth: eng_detail.spec_depth,
+            use_mtp: eng_detail.use_mtp,
+            profile_timestamps_enabled: eng_detail.profile_timestamps_enabled,
+        };
+        let prof_report =
+            build_profile_detail_report(&eng_detail, nvml_summary, decode_dur.as_secs_f64());
+        let detail_report = BenchDetailReport::new(
+            report.clone(),
+            load_ms,
+            load_gb_s,
+            Some(run_config),
+            Some(prof_report),
+        );
+        let payload = match detail_report.to_json_pretty() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("caldera bench: failed to serialize detail report: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        if let Some(ref path) = out_path
+            && let Err(e) = std::fs::write(path, &payload)
+        {
+            eprintln!("caldera bench: failed to write {}: {e}", path.display());
             return ExitCode::from(1);
         }
-    };
+        if json_out {
+            println!("{payload}");
+        } else {
+            let prof = detail_report.profile_detail.as_ref();
+            let vram_bw = prof.map_or(0.0, |p| p.roofline.achieved_vram_gb_s_gpu_active);
+            let util_pct = prof.map_or(0.0, |p| p.roofline.vram_roofline_util_pct);
+            let step_us = prof.map_or(0.0, |p| p.gpu_phases_us_per_step.step_gpu_total_us);
+            let bell_us = prof.map_or(0.0, |p| p.gpu_phases_us_per_step.bell_wait_exposed_us);
+            println!(
+                "device={} cc={} load_ms={:.1} load_gb_s={:.2} ttft_ms={:.2} tpot_ms={:.2} decode_tok_s={:.2} vram_peak_mib={} vram_bw_gb_s={:.1} roofline_pct={:.1} step_gpu_us={:.1} bell_exposed_us={:.1}",
+                report.device,
+                report.cc,
+                load_ms,
+                load_gb_s,
+                report.ttft_ms,
+                report.tpot_ms,
+                report.decode_tok_s,
+                report.vram_peak_mib,
+                vram_bw,
+                util_pct,
+                step_us,
+                bell_us,
+            );
+        }
+        if profile && let Some(live_prof) = engine.mistral5_profile() {
+            eprintln!(
+                "=== LIVE PROFILE ===\n{}",
+                serde_json::to_string_pretty(&live_prof).unwrap()
+            );
+            engine.set_profile_gpu_phases(true);
+            let _ = run_bench_engine_seeded(&engine, prompt_len, gen_len.min(16), 13);
+            engine.set_profile_gpu_phases(false);
+            if let Some(gpu_prof) = engine.mistral5_profile() {
+                eprintln!(
+                    "=== GPU-SYNCED PHASE PROFILE ===\n{}",
+                    serde_json::to_string_pretty(&gpu_prof).unwrap()
+                );
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
     if profile && let Some(live_prof) = engine.mistral5_profile() {
         eprintln!(
             "=== LIVE PROFILE ===\n{}",
@@ -1394,29 +1699,40 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
             );
         }
     }
-    if json_out {
+
+    if json_out || out_path.is_some() {
         let mut val = serde_json::to_value(&report).unwrap();
         if let Some(obj) = val.as_object_mut() {
             obj.insert("load_ms".to_string(), json!(load_ms));
             obj.insert("load_s".to_string(), json!(load_ms / 1000.0));
             obj.insert("load_gb_s".to_string(), json!(load_gb_s));
         }
-        println!("{}", serde_json::to_string_pretty(&val).unwrap());
-    } else {
-        println!(
-            "device={} cc={} load_ms={:.1} load_gb_s={:.2} ttft_ms={:.2} tpot_ms={:.2} decode_tok_s={:.2} vram_peak_mib={} host_cpu_pct={:.2} zswap_delta_pages={}",
-            report.device,
-            report.cc,
-            load_ms,
-            load_gb_s,
-            report.ttft_ms,
-            report.tpot_ms,
-            report.decode_tok_s,
-            report.vram_peak_mib,
-            report.host_cpu_pct,
-            report.zswap_delta_pages
-        );
+        let payload = serde_json::to_string_pretty(&val).unwrap();
+        if let Some(ref path) = out_path
+            && let Err(e) = std::fs::write(path, &payload)
+        {
+            eprintln!("caldera bench: failed to write {}: {e}", path.display());
+            return ExitCode::from(1);
+        }
+        if json_out {
+            println!("{payload}");
+            return ExitCode::SUCCESS;
+        }
     }
+
+    println!(
+        "device={} cc={} load_ms={:.1} load_gb_s={:.2} ttft_ms={:.2} tpot_ms={:.2} decode_tok_s={:.2} vram_peak_mib={} host_cpu_pct={:.2} zswap_delta_pages={}",
+        report.device,
+        report.cc,
+        load_ms,
+        load_gb_s,
+        report.ttft_ms,
+        report.tpot_ms,
+        report.decode_tok_s,
+        report.vram_peak_mib,
+        report.host_cpu_pct,
+        report.zswap_delta_pages
+    );
     ExitCode::SUCCESS
 }
 
@@ -1686,11 +2002,174 @@ mod tests {
                 .contains("--idle-unload-secs")
         );
         assert!(help_text_for("bench").unwrap().contains("--prompt-len"));
+        assert!(help_text_for("bench").unwrap().contains("--profile-detail"));
+        assert!(help_text_for("bench").unwrap().contains("--diff"));
+        assert!(help_text_for("bench").unwrap().contains("--out"));
+        assert!(
+            help_text_for("diff")
+                .unwrap()
+                .contains("--fail-on-regress-pct")
+        );
         assert!(help_text_for("oracle").unwrap().contains("--sequential"));
         assert!(help_text_for("inspect").unwrap().contains("--model"));
         assert_eq!(cmd_serve(&["--help".to_string()]), ExitCode::SUCCESS);
         assert_eq!(cmd_bench(&["-h".to_string()]), ExitCode::SUCCESS);
+        assert_eq!(cmd_diff(&["--help".to_string()]), ExitCode::SUCCESS);
         assert_eq!(cmd_oracle(&["--help".to_string()]), ExitCode::SUCCESS);
         assert_eq!(cmd_inspect_args(&["-h".to_string()]), ExitCode::SUCCESS);
+    }
+
+    fn fixture_bench_detail(
+        decode_tok_s: f64,
+        sm_clock_mhz: u32,
+        throttled: bool,
+    ) -> BenchDetailReport {
+        let bench = BenchReport {
+            device: "Demo GPU".to_string(),
+            cc: "12.0".to_string(),
+            ttft_ms: 100.0,
+            tpot_ms: 1000.0 / decode_tok_s,
+            decode_tok_s,
+            prefill_tok_s: 3200.0,
+            steady_j_per_tok: Some(1.0),
+            vram_peak_mib: 16384,
+            ram_peak_mib: 4096,
+            zswap_delta_pages: 0,
+            expert_vram_hit_pct: 90.0,
+            host_cpu_pct: 25.0,
+            oracle_kl_div: None,
+        };
+        let run_config = BenchRunConfig {
+            model_id: "demo-model".to_string(),
+            arch: "Mistral5Hybrid".to_string(),
+            prompt_len: 128,
+            gen_len: 128,
+            ctx_size: 4096,
+            kv_dtype: "fp8".to_string(),
+            spec_depth: 3,
+            use_mtp: true,
+            profile_timestamps_enabled: true,
+        };
+        let nvml = NvmlBenchSummary {
+            power_w: Some(140.0),
+            decode_avg_power_w: Some(138.0),
+            sm_clock_mhz: Some(sm_clock_mhz),
+            max_sm_clock_mhz: Some(2500),
+            mem_clock_mhz: Some(14000),
+            max_mem_clock_mhz: Some(14000),
+            temp_c: Some(68),
+            peak_temp_c: Some(70),
+            vram_used_mib: Some(16384),
+            vram_total_mib: Some(24576),
+            throttle_reasons_mask: Some(if throttled { 0x4 } else { 0 }),
+            throttle_reasons: if throttled {
+                vec!["sw_power_cap".to_string()]
+            } else {
+                Vec::new()
+            },
+            post_prefill: None,
+            post_decode: None,
+        };
+        let mut prof = caldera_oracle::ProfileDetailReport::default();
+        prof.gpu_phases_us_per_step.step_gpu_total_us = 1_000_000.0 / decode_tok_s;
+        prof.nvml = Some(nvml);
+        BenchDetailReport::new(bench, 1500.0, 12.0, Some(run_config), Some(prof))
+    }
+
+    #[test]
+    fn cli_bench_diff_table_json_confounder_and_strict_exit_codes() {
+        let dir =
+            std::env::temp_dir().join(format!("caldera_cli_diff_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let base_path = dir.join("base.json");
+        let reg_path = dir.join("reg.json");
+        let conf_path = dir.join("conf.json");
+        let table_out = dir.join("diff.txt");
+        let json_out = dir.join("diff.json");
+
+        fixture_bench_detail(120.0, 2400, false)
+            .save(&base_path)
+            .unwrap();
+        fixture_bench_detail(100.0, 2400, false)
+            .save(&reg_path)
+            .unwrap();
+        fixture_bench_detail(100.0, 2000, true)
+            .save(&conf_path)
+            .unwrap();
+
+        let base_s = base_path.display().to_string();
+        let reg_s = reg_path.display().to_string();
+        let conf_s = conf_path.display().to_string();
+        let table_s = table_out.display().to_string();
+        let json_s = json_out.display().to_string();
+
+        let rc_table = cmd_bench(&[
+            "--diff".to_string(),
+            base_s.clone(),
+            reg_s.clone(),
+            "--out".to_string(),
+            table_s.clone(),
+        ]);
+        assert_eq!(rc_table, ExitCode::SUCCESS);
+        let table_raw = std::fs::read_to_string(&table_out).unwrap();
+        assert!(table_raw.contains("VERDICT: REGRESSED"));
+        assert!(table_raw.contains("decode_tok_s"));
+
+        let rc_json = cmd_bench(&[
+            "--diff".to_string(),
+            base_s.clone(),
+            reg_s.clone(),
+            "--json".to_string(),
+            "--out".to_string(),
+            json_s.clone(),
+        ]);
+        assert_eq!(rc_json, ExitCode::SUCCESS);
+        let diff_rep: caldera_oracle::BenchDiffReport =
+            serde_json::from_str(&std::fs::read_to_string(&json_out).unwrap()).unwrap();
+        assert_eq!(
+            diff_rep.summary_verdict,
+            caldera_oracle::SummaryVerdict::Regressed
+        );
+
+        let rc_fail = cmd_bench(&[
+            "--diff".to_string(),
+            base_s.clone(),
+            reg_s.clone(),
+            "--fail-on-regress-pct".to_string(),
+            "5.0".to_string(),
+        ]);
+        assert_eq!(rc_fail, ExitCode::from(1));
+
+        let rc_conf = cmd_bench(&[
+            "--diff".to_string(),
+            base_s.clone(),
+            conf_s.clone(),
+            "--fail-on-regress-pct".to_string(),
+            "5.0".to_string(),
+        ]);
+        assert_eq!(rc_conf, ExitCode::SUCCESS);
+
+        let rc_strict = cmd_bench(&[
+            "--diff".to_string(),
+            base_s.clone(),
+            conf_s.clone(),
+            "--fail-on-regress-pct".to_string(),
+            "5.0".to_string(),
+            "--strict".to_string(),
+        ]);
+        assert_eq!(rc_strict, ExitCode::from(1));
+
+        let rc_subcmd = cmd_diff(&[
+            base_s,
+            conf_s,
+            "--fail-on-regress-pct".to_string(),
+            "5.0".to_string(),
+            "--strict".to_string(),
+        ]);
+        assert_eq!(rc_subcmd, ExitCode::from(1));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -11,8 +11,8 @@ use crate::engine::slots::{
     is_cancelled, longest_common_token_prefix, observe_loop_breaker_step, sample_logits_checked,
 };
 use crate::engine::{
-    CalderaEngine, DebugTapSettings, LoadedModel, MtpBenchStats, RunResult, StepTokenInfo,
-    TokenStepDecision, park_backend_slot_v3,
+    CalderaEngine, DebugTapSettings, GpuSamplerStats, LoadedModel, LoopBreakerStats, MtpBenchStats,
+    RunResult, StepTokenInfo, SuffixLookupStats, TokenStepDecision, park_backend_slot_v3,
 };
 use crate::sampler::SamplingParams;
 use crate::{CascadeUtilityGate, EngineError, PolicyConfig, RequestPriority};
@@ -121,6 +121,9 @@ pub struct BackendRuntimeView<'a, B: ModelBackend> {
     pub debug_taps: DebugTapSettings,
     pub burst_stop_tokens: Vec<u32>,
     pub loop_breaker_events: &'a mut u64,
+    pub loop_breaker_stats: &'a mut LoopBreakerStats,
+    pub gpu_sampler_stats: &'a mut GpuSamplerStats,
+    pub suffix_stats: &'a mut SuffixLookupStats,
     pub utility_gate: &'a mut CascadeUtilityGate,
 }
 
@@ -839,12 +842,29 @@ fn generic_exec_decode_batch<B: ModelBackend, H: BackendSlotHost<B>>(
             && view.backend.supports_gpu_sampling()
         {
             let item = &items[0];
+            view.gpu_sampler_stats.gpu_sampler_attempts = view
+                .gpu_sampler_stats
+                .gpu_sampler_attempts
+                .saturating_add(1);
             let step = view.backend.decode_one_sampled(
                 item.seq_slot,
                 item.token,
                 spec,
                 &item.persistent_banned,
             )?;
+            if step.logits_f32.is_some() {
+                if step.argmax_token == u32::MAX {
+                    view.gpu_sampler_stats.gpu_sampler_fallbacks_sentinel = view
+                        .gpu_sampler_stats
+                        .gpu_sampler_fallbacks_sentinel
+                        .saturating_add(1);
+                } else if item.persistent_banned.contains(&step.argmax_token) {
+                    view.gpu_sampler_stats.gpu_sampler_fallbacks_banned = view
+                        .gpu_sampler_stats
+                        .gpu_sampler_fallbacks_banned
+                        .saturating_add(1);
+                }
+            }
             let tr = &mut view.trackers[item.seq_slot];
             tr.tokens.push(item.token);
             tr.abl4_hash = view.abl4_hash;
@@ -2123,6 +2143,7 @@ where
                     p_max_0,
                     &mut active_sampling,
                     view.loop_breaker_events,
+                    view.loop_breaker_stats,
                 ))
             })?;
 
@@ -2362,6 +2383,7 @@ where
                                         dpmax,
                                         &mut active_sampling,
                                         view.loop_breaker_events,
+                                        view.loop_breaker_stats,
                                     ))
                                 })?;
                                 generated.push(dtok);
@@ -2507,6 +2529,7 @@ where
                         if skip_draft_for_low_accept {
                             return Ok((Vec::new(), 0usize, false, false, false, caps_0, None));
                         }
+                        view.suffix_stats.probes = view.suffix_stats.probes.saturating_add(1);
                         let match_len = view.ngram_index.draft_with_match(
                             &context_tokens,
                             5,
@@ -2536,6 +2559,8 @@ where
                             false
                         };
                         if lookup_ok {
+                            view.suffix_stats.pure_hits =
+                                view.suffix_stats.pure_hits.saturating_add(1);
                             return Ok((
                                 ngram_buf.iter().map(|&t| (t, 1.0f32)).collect::<Vec<_>>(),
                                 0usize,
@@ -2582,6 +2607,8 @@ where
                                                 ext_ctx.push(t);
                                             }
                                             let ext_room = lookup_k - pairs.len();
+                                            view.suffix_stats.probes =
+                                                view.suffix_stats.probes.saturating_add(1);
                                             let ext_match = view.ngram_index.draft_with_match(
                                                 &ext_ctx,
                                                 6,
@@ -2595,6 +2622,10 @@ where
                                                     1 + pairs.len() + ngram_buf.len(),
                                                 )
                                             {
+                                                view.suffix_stats.tail_ext_hits = view
+                                                    .suffix_stats
+                                                    .tail_ext_hits
+                                                    .saturating_add(1);
                                                 for &t in &ngram_buf {
                                                     pairs.push((t, 0.94));
                                                 }
@@ -2617,6 +2648,10 @@ where
                         }
                         view.ngram_index
                             .draft(&context_tokens, max_k.max(1), &mut ngram_buf);
+                        if !ngram_buf.is_empty() {
+                            view.suffix_stats.pure_hits =
+                                view.suffix_stats.pure_hits.saturating_add(1);
+                        }
                         Ok((
                             ngram_buf.iter().map(|&t| (t, 1.0f32)).collect::<Vec<_>>(),
                             0usize,
@@ -2697,12 +2732,30 @@ where
                             } else if let Some(s_spec) = want_sampled_spec
                                 && view.backend.supports_gpu_sampling()
                             {
+                                view.gpu_sampler_stats.gpu_sampler_attempts = view
+                                    .gpu_sampler_stats
+                                    .gpu_sampler_attempts
+                                    .saturating_add(1);
                                 let step = view.backend.decode_one_sampled(
                                     seq_slot,
                                     tok_0,
                                     s_spec,
                                     persistent_banned_tokens,
                                 )?;
+                                if step.logits_f32.is_some() {
+                                    if step.argmax_token == u32::MAX {
+                                        view.gpu_sampler_stats.gpu_sampler_fallbacks_sentinel =
+                                            view.gpu_sampler_stats
+                                                .gpu_sampler_fallbacks_sentinel
+                                                .saturating_add(1);
+                                    } else if persistent_banned_tokens.contains(&step.argmax_token)
+                                    {
+                                        view.gpu_sampler_stats.gpu_sampler_fallbacks_banned = view
+                                            .gpu_sampler_stats
+                                            .gpu_sampler_fallbacks_banned
+                                            .saturating_add(1);
+                                    }
+                                }
                                 if let Some(logits) = step.logits_f32 {
                                     DecodeStepOut::Full(logits)
                                 } else {
@@ -2851,12 +2904,24 @@ where
                 let mut stopped = false;
                 let mut need_replay_logits = false;
                 let mut pending_rollback: Option<(usize, Vec<u32>)> = None;
+                let mut step_gpu_attempts = 0u64;
+                let mut step_gpu_fb_sentinel = 0u64;
+                let mut step_gpu_fb_banned = 0u64;
+                let mut step_gpu_fb_verify_replay = 0u64;
 
                 let t_samp = Instant::now();
                 for (idx, &draft_tok) in drafts.iter().enumerate() {
                     let (target, p_max) = if let Some(ref g_outs) = gpu_tokens_opt {
                         let g_pair = g_outs[idx];
+                        step_gpu_attempts = step_gpu_attempts.saturating_add(1);
                         let mask_step = constraint.is_active();
+                        if g_pair.0 == u32::MAX {
+                            step_gpu_fb_sentinel = step_gpu_fb_sentinel.saturating_add(1);
+                        } else if !active_sampling.banned_tokens.is_empty()
+                            || persistent_banned_tokens.contains(&g_pair.0)
+                        {
+                            step_gpu_fb_banned = step_gpu_fb_banned.saturating_add(1);
+                        }
                         let gpu_eligible = g_pair.0 != u32::MAX
                             && active_sampling.banned_tokens.is_empty()
                             && !persistent_banned_tokens.contains(&g_pair.0);
@@ -2913,6 +2978,8 @@ where
                                 })?
                             };
                             let Some(mut row_logits) = row_opt else {
+                                step_gpu_fb_verify_replay =
+                                    step_gpu_fb_verify_replay.saturating_add(1);
                                 need_replay_logits = true;
                                 break;
                             };
@@ -2974,6 +3041,7 @@ where
                                 p_max,
                                 &mut active_sampling,
                                 view.loop_breaker_events,
+                                view.loop_breaker_stats,
                             ))
                         })?;
                         generated.push(draft_tok);
@@ -3018,6 +3086,14 @@ where
                         let mask_bonus = constraint.is_active();
                         if let Some(ref g_outs) = gpu_tokens_opt {
                             let g_last = g_outs[accepted_drafts];
+                            step_gpu_attempts = step_gpu_attempts.saturating_add(1);
+                            if g_last.0 == u32::MAX {
+                                step_gpu_fb_sentinel = step_gpu_fb_sentinel.saturating_add(1);
+                            } else if !active_sampling.banned_tokens.is_empty()
+                                || persistent_banned_tokens.contains(&g_last.0)
+                            {
+                                step_gpu_fb_banned = step_gpu_fb_banned.saturating_add(1);
+                            }
                             let gpu_eligible = g_last.0 != u32::MAX
                                 && active_sampling.banned_tokens.is_empty()
                                 && !persistent_banned_tokens.contains(&g_last.0);
@@ -3104,6 +3180,8 @@ where
                                 {
                                     last_logits = row;
                                 } else {
+                                    step_gpu_fb_verify_replay =
+                                        step_gpu_fb_verify_replay.saturating_add(1);
                                     need_replay_logits = true;
                                 }
                             } else {
@@ -3112,6 +3190,49 @@ where
                                     &verify_logits_buf[accepted_drafts * vocab_size
                                         ..(accepted_drafts + 1) * vocab_size],
                                 );
+                            }
+                        }
+
+                        view.gpu_sampler_stats.gpu_sampler_attempts = view
+                            .gpu_sampler_stats
+                            .gpu_sampler_attempts
+                            .saturating_add(step_gpu_attempts);
+                        view.gpu_sampler_stats.gpu_sampler_fallbacks_sentinel = view
+                            .gpu_sampler_stats
+                            .gpu_sampler_fallbacks_sentinel
+                            .saturating_add(step_gpu_fb_sentinel);
+                        view.gpu_sampler_stats.gpu_sampler_fallbacks_banned = view
+                            .gpu_sampler_stats
+                            .gpu_sampler_fallbacks_banned
+                            .saturating_add(step_gpu_fb_banned);
+                        view.gpu_sampler_stats.gpu_sampler_fallbacks_verify_replay = view
+                            .gpu_sampler_stats
+                            .gpu_sampler_fallbacks_verify_replay
+                            .saturating_add(step_gpu_fb_verify_replay);
+
+                        if used_lookup || (!used_mtp && !drafts.is_empty()) {
+                            view.suffix_stats.draft_tokens = view
+                                .suffix_stats
+                                .draft_tokens
+                                .saturating_add(drafts.len() as u64);
+                            view.suffix_stats.accepted_tokens = view
+                                .suffix_stats
+                                .accepted_tokens
+                                .saturating_add(accepted_drafts as u64);
+                        } else if used_mtp {
+                            let tail_drafts = drafts.len().saturating_sub(neural_draft_count);
+                            if tail_drafts > 0 {
+                                let _neural_accepted = accepted_drafts.min(neural_draft_count);
+                                let tail_accepted =
+                                    accepted_drafts.saturating_sub(neural_draft_count);
+                                view.suffix_stats.draft_tokens = view
+                                    .suffix_stats
+                                    .draft_tokens
+                                    .saturating_add(tail_drafts as u64);
+                                view.suffix_stats.accepted_tokens = view
+                                    .suffix_stats
+                                    .accepted_tokens
+                                    .saturating_add(tail_accepted as u64);
                             }
                         }
 
@@ -3142,6 +3263,12 @@ where
                         view.mtp_stats.spec_steps += 1;
                         view.mtp_stats.total_drafts += drafts.len() as u64;
                         view.mtp_stats.total_accepted += accepted_drafts as u64;
+                        if used_mtp {
+                            view.mtp_stats.neural_spec_steps += 1;
+                            view.mtp_stats.neural_drafts += neural_draft_count as u64;
+                            view.mtp_stats.neural_accepted +=
+                                accepted_drafts.min(neural_draft_count) as u64;
+                        }
                         if accepted_drafts == drafts.len() {
                             view.mtp_stats.full_accepts += 1;
                         } else {
@@ -3339,6 +3466,9 @@ where
                     view.mtp_stats.spec_steps += 1;
                     view.mtp_stats.total_drafts += drafted_count as u64;
                     view.mtp_stats.total_accepted += outcome.accepted_tokens.len() as u64;
+                    view.mtp_stats.neural_spec_steps += 1;
+                    view.mtp_stats.neural_drafts += drafted_count as u64;
+                    view.mtp_stats.neural_accepted += outcome.accepted_tokens.len() as u64;
                     if outcome.accepted_tokens.len() >= drafted_count {
                         view.mtp_stats.full_accepts += 1;
                     } else {
@@ -3400,6 +3530,7 @@ where
                         pm,
                         &mut active_sampling,
                         view.loop_breaker_events,
+                        view.loop_breaker_stats,
                     ))
                 })?;
                 generated.push(dtok);
@@ -3813,6 +3944,9 @@ macro_rules! impl_gpu_with_runtime {
                 debug_taps,
                 burst_stop_tokens,
                 loop_breaker_events: &mut inner.loop_breaker_events,
+                loop_breaker_stats: &mut inner.loop_breaker_stats,
+                gpu_sampler_stats: &mut inner.gpu_sampler_stats,
+                suffix_stats: &mut inner.suffix_stats,
                 utility_gate: &mut inner.utility_gate,
             });
             inner.update_vram_peak();
@@ -3869,6 +4003,9 @@ impl BackendSlotHost<CpuDenseGqaBackend> for CpuDenseGqaHost<'_> {
             debug_taps,
             burst_stop_tokens,
             loop_breaker_events: &mut inner.loop_breaker_events,
+            loop_breaker_stats: &mut inner.loop_breaker_stats,
+            gpu_sampler_stats: &mut inner.gpu_sampler_stats,
+            suffix_stats: &mut inner.suffix_stats,
             utility_gate: &mut inner.utility_gate,
         })
     }
@@ -4214,6 +4351,9 @@ impl BackendSlotHost<Qwen4Model> for Qwen4Host<'_> {
                 view.mtp_stats.spec_steps += 1;
                 view.mtp_stats.total_drafts += st.drafted_count as u64;
                 view.mtp_stats.total_accepted += st.accepted_draft_count as u64;
+                view.mtp_stats.neural_spec_steps += 1;
+                view.mtp_stats.neural_drafts += st.drafted_count as u64;
+                view.mtp_stats.neural_accepted += st.accepted_draft_count as u64;
                 if st.drafted_count > 0 && st.accepted_draft_count == st.drafted_count {
                     view.mtp_stats.full_accepts += 1;
                 } else if st.drafted_count > 0 {
@@ -4457,6 +4597,9 @@ impl BackendSlotHost<MuseGlimmerModel> for MuseGlimmerHost<'_> {
             view.mtp_stats.spec_steps += 1;
             view.mtp_stats.total_drafts += (drafts_a.len() + drafts_b.len()) as u64;
             view.mtp_stats.total_accepted += (acc_a + acc_b) as u64;
+            view.mtp_stats.neural_spec_steps += 1;
+            view.mtp_stats.neural_drafts += (drafts_a.len() + drafts_b.len()) as u64;
+            view.mtp_stats.neural_accepted += (acc_a + acc_b) as u64;
             view.mtp_stats.draft_ns += draft_ns;
             view.mtp_stats.verify_ns += verify_ns;
             view.mtp_stats.commit_ns += commit_ns;
@@ -4642,7 +4785,21 @@ impl BackendSlotHost<Mistral5Model> for Mistral5Host<'_> {
             }
             let next_a = {
                 let (gt, gp) = g_all[0][acc_a];
-                if banned_a.contains(&gt) {
+                view.gpu_sampler_stats.gpu_sampler_attempts = view
+                    .gpu_sampler_stats
+                    .gpu_sampler_attempts
+                    .saturating_add((acc_a + 1) as u64);
+                if gt == u32::MAX {
+                    view.gpu_sampler_stats.gpu_sampler_fallbacks_sentinel = view
+                        .gpu_sampler_stats
+                        .gpu_sampler_fallbacks_sentinel
+                        .saturating_add(1);
+                    DecodeStepOut::Full(view.backend.read_logits_row(acc_a)?)
+                } else if banned_a.contains(&gt) {
+                    view.gpu_sampler_stats.gpu_sampler_fallbacks_banned = view
+                        .gpu_sampler_stats
+                        .gpu_sampler_fallbacks_banned
+                        .saturating_add(1);
                     DecodeStepOut::Full(view.backend.read_logits_row(acc_a)?)
                 } else {
                     DecodeStepOut::Greedy(gt, gp)
@@ -4650,7 +4807,21 @@ impl BackendSlotHost<Mistral5Model> for Mistral5Host<'_> {
             };
             let next_b = {
                 let (gt, gp) = g_all[1][acc_b];
-                if banned_b.contains(&gt) {
+                view.gpu_sampler_stats.gpu_sampler_attempts = view
+                    .gpu_sampler_stats
+                    .gpu_sampler_attempts
+                    .saturating_add((acc_b + 1) as u64);
+                if gt == u32::MAX {
+                    view.gpu_sampler_stats.gpu_sampler_fallbacks_sentinel = view
+                        .gpu_sampler_stats
+                        .gpu_sampler_fallbacks_sentinel
+                        .saturating_add(1);
+                    DecodeStepOut::Full(view.backend.read_logits_row(1 + paired_k + acc_b)?)
+                } else if banned_b.contains(&gt) {
+                    view.gpu_sampler_stats.gpu_sampler_fallbacks_banned = view
+                        .gpu_sampler_stats
+                        .gpu_sampler_fallbacks_banned
+                        .saturating_add(1);
                     DecodeStepOut::Full(view.backend.read_logits_row(1 + paired_k + acc_b)?)
                 } else {
                     DecodeStepOut::Greedy(gt, gp)
@@ -4726,6 +4897,9 @@ impl BackendSlotHost<Mistral5Model> for Mistral5Host<'_> {
             view.mtp_stats.spec_steps += 1;
             view.mtp_stats.total_drafts += (2 * paired_k) as u64;
             view.mtp_stats.total_accepted += (acc_a + acc_b) as u64;
+            view.mtp_stats.neural_spec_steps += 1;
+            view.mtp_stats.neural_drafts += (2 * paired_k) as u64;
+            view.mtp_stats.neural_accepted += (acc_a + acc_b) as u64;
             view.mtp_stats.draft_ns += draft_ns;
             view.mtp_stats.verify_ns += verify_ns;
             view.mtp_stats.replay_ns += replay_ns;
@@ -5088,6 +5262,9 @@ mod driver_unit_tests {
         chance_calib: DraftChanceCalib,
         ngram_index: Ngram4Index,
         loop_breaker_events: u64,
+        loop_breaker_stats: LoopBreakerStats,
+        gpu_sampler_stats: GpuSamplerStats,
+        suffix_stats: SuffixLookupStats,
         utility_gate: CascadeUtilityGate,
     }
 
@@ -5129,6 +5306,9 @@ mod driver_unit_tests {
                     chance_calib: DraftChanceCalib::default(),
                     ngram_index: Ngram4Index::new(12, 4096),
                     loop_breaker_events: 0,
+                    loop_breaker_stats: LoopBreakerStats::default(),
+                    gpu_sampler_stats: GpuSamplerStats::default(),
+                    suffix_stats: SuffixLookupStats::default(),
                     utility_gate: CascadeUtilityGate::default(),
                 }),
             }
@@ -5216,6 +5396,9 @@ mod driver_unit_tests {
                 debug_taps: DebugTapSettings::default(),
                 burst_stop_tokens: Vec::new(),
                 loop_breaker_events: &mut inner.loop_breaker_events,
+                loop_breaker_stats: &mut inner.loop_breaker_stats,
+                gpu_sampler_stats: &mut inner.gpu_sampler_stats,
+                suffix_stats: &mut inner.suffix_stats,
                 utility_gate: &mut inner.utility_gate,
             })
         }
@@ -5581,5 +5764,59 @@ mod driver_unit_tests {
         let st_adv = host_adv.state.lock().unwrap();
         assert_eq!(st_adv.backend.draft_calls, 4);
         assert_eq!(st_adv.backend.decode_one_calls, 5);
+    }
+
+    #[test]
+    fn gpu_sampler_fallbacks_and_suffix_lookup_counters_tracked() {
+        let vocab = 64usize;
+        let prompt = vec![1u32, 2, 3, 4];
+
+        let backend_fb = MockSplitVerifyBackend::new(
+            vocab,
+            384,
+            vec![(11, 0.99), (12, 0.99)],
+            vec![(u32::MAX, 0.0), (15, 0.99), (13, 0.99)],
+            Box::new(|row, v| {
+                let mut l = vec![0.0f32; v];
+                let pick = if row == 0 { 11 } else { 20 };
+                l[pick] = 8.0;
+                l
+            }),
+        );
+        let host_fb = MockSlotHost::new(backend_fb, 2);
+        let mut unmasked = ScriptedConstraintProvider {
+            active: false,
+            forced: None,
+            allowed_tokens: Vec::new(),
+            sample_calls: 0,
+            gpu_checks: 0,
+        };
+        let r_fb = run_generation_generic_constrained(
+            &host_fb,
+            &prompt,
+            &[],
+            3,
+            SamplingParams::greedy(),
+            RequestPriority::Interactive,
+            false,
+            &[15],
+            false,
+            None,
+            None,
+            None,
+            &mut unmasked,
+            |_| Ok(TokenStepDecision::Continue),
+        )
+        .unwrap();
+        assert_eq!(r_fb.generated_tokens, vec![11, 11, 20]);
+        let st_fb = host_fb.state.lock().unwrap();
+        assert_eq!(st_fb.gpu_sampler_stats.gpu_sampler_attempts, 2);
+        assert_eq!(st_fb.gpu_sampler_stats.gpu_sampler_fallbacks_sentinel, 1);
+        assert_eq!(st_fb.gpu_sampler_stats.gpu_sampler_fallbacks_banned, 1);
+        assert_eq!(
+            st_fb.gpu_sampler_stats.gpu_sampler_fallbacks_verify_replay,
+            0
+        );
+        assert!(st_fb.suffix_stats.probes >= 1);
     }
 }
