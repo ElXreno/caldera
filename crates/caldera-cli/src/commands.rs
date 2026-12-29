@@ -2,13 +2,17 @@ use crate::{
     AuxModelsHost, AuxOnlyService, DeferredEngineService, EngineService, ModelRegistryService,
     ServeConfig,
 };
-use caldera_codec::{ChatCodec, GgufChatCodec, HfChatCodec, LoopBreakerMode, MistralTekkenCodec};
+use caldera_codec::{
+    ChatCodec, DeepSeekV41Codec, GgufChatCodec, HfChatCodec, LoopBreakerMode, MistralTekkenCodec,
+};
 use caldera_core::{
-    BackendMode, CalderaEngine, CapturedTrace, DaemonRuntime, DaemonRuntimeConfig, PolicyConfig,
-    RequestPriority, SamplingParams, capture_cpu_golden_trace, is_basalt_path, is_gguf_path,
+    BackendMode, CalderaEngine, CapturedTrace, DaemonRuntime, DaemonRuntimeConfig,
+    DeepSeekV4Sidecars, PolicyConfig, RequestPriority, SamplingParams,
+    capture_cpu_golden_trace_with_sidecars, is_basalt_path, is_deepseek_v4_gguf,
+    is_deepseek_v4_path, is_gguf_path,
 };
 use caldera_cuda::{CudaRuntime, VRAM_BROKER_SLAB_BYTES, VramBrokerConfig};
-use caldera_formats::{BasaltFile, GgufFile};
+use caldera_formats::{BasaltFile, DSparkExl3File, Exl3PackFile, GgufFile};
 use caldera_hal::{DType, HardwareCaps, LogLevel, log_info, set_log_level};
 use caldera_oracle::{
     BenchConfig, BenchDetailReport, BenchReport, BenchRunConfig, BenchRunner, DiffOptions,
@@ -86,7 +90,17 @@ Options:
   --ctx-size <TOKENS>          Context window size (default: 1048576 for .basalt, 32768 otherwise)
   --kv-dtype <fp8|mxfp8|nvfp4|int8|bf16|fp16> KV cache element dtype (default: model native for .basalt, bf16 otherwise)
   --abl-proj <PATH>            Runtime refusal projection sidecar (.abl4)
-  --lora <PATH>                Dense LoRA adapter merged at load time (.lora)
+  --lora <PATH>                Dense LoRA adapter merged at load time (.lora or .gguf)
+  --exl3-experts <PATH>        DeepSeek-V4.1 EXL3 routed expert pack (XOL3EXP1)
+  --exl3-mirror <PATH>         Optional secondary EXL3 expert mirror pack for striping
+  --rank <PATH>                Optional calibration expert rank file (rank.bin)
+  --engram <PATH>              Optional DeepSeek-V4.1 Engram directory or GGUF (repeatable)
+  --dspark <PATH>              Optional DSpark MTP sidecar GGUF
+  --dspark-exl3 <PATH>         Optional DSpark EXL3 expert pack (XOL3DSP1)
+  --mmproj <PATH>              Optional DeepSeek-V4.1 vision projector GGUF
+  --dense-requant <q6_k|none>  Optional load-time dense Q8_0 requantization mode
+  --route-bias <F32>           Optional DeepSeek-V4.1 decode VRAM router bias
+  --route-bias-file <F32>      Optional DeepSeek-V4.1 decode disk-tier router penalty
   --loop-breaker <MODE>        Loop breaker mode: off|observe|nudge|full (default: nudge for .basalt, observe otherwise)
   --spec <0..=15>              Speculative decode depth (default: model native for .basalt, 0 otherwise)
   --no-mtp                     Disable multi-token prediction drafting
@@ -122,7 +136,17 @@ Options:
   --ctx-size <TOKENS>          Context window size (default: 4096)
   --kv-dtype <fp8|nvfp4|int8|bf16> KV cache element dtype (default: model native for .basalt, bf16 otherwise)
   --abl-proj <PATH>            Runtime refusal projection sidecar (.abl4)
-  --lora <PATH>                Dense LoRA adapter (.lora)
+  --lora <PATH>                Dense LoRA adapter (.lora or .gguf)
+  --exl3-experts <PATH>        DeepSeek-V4.1 EXL3 routed expert pack (XOL3EXP1)
+  --exl3-mirror <PATH>         Optional secondary EXL3 expert mirror pack
+  --rank <PATH>                Optional calibration expert rank file
+  --engram <PATH>              Optional DeepSeek-V4.1 Engram directory or GGUF (repeatable)
+  --dspark <PATH>              Optional DSpark MTP sidecar GGUF
+  --dspark-exl3 <PATH>         Optional DSpark EXL3 expert pack (XOL3DSP1)
+  --mmproj <PATH>              Optional DeepSeek-V4.1 vision projector GGUF
+  --dense-requant <q6_k|none>  Optional load-time dense Q8_0 requantization mode
+  --route-bias <F32>           Optional DeepSeek-V4.1 decode VRAM router bias
+  --route-bias-file <F32>      Optional DeepSeek-V4.1 decode disk-tier router penalty
   --loop-breaker <MODE>        Loop breaker mode: off|observe|nudge|full
   --spec <0..=4>               Speculative decode depth (default: 3 for .basalt, 0 otherwise)
   --no-mtp                     Disable multi-token prediction drafting
@@ -179,7 +203,17 @@ Options:
   --kv-dtype <fp8|nvfp4|int8|bf16> KV cache element dtype (default: model native for .basalt, bf16 otherwise)
   --thresholds <PROFILE>       Parity thresholds: bf16|quantized|mistral5|strict
   --abl-proj <PATH>            Runtime refusal projection sidecar (.abl4)
-  --lora <PATH>                Dense LoRA adapter (.lora)
+  --lora <PATH>                Dense LoRA adapter (.lora or .gguf)
+  --exl3-experts <PATH>        DeepSeek-V4.1 EXL3 routed expert pack (XOL3EXP1)
+  --exl3-mirror <PATH>         Optional secondary EXL3 expert mirror pack
+  --rank <PATH>                Optional calibration expert rank file
+  --engram <PATH>              Optional DeepSeek-V4.1 Engram directory or GGUF (repeatable)
+  --dspark <PATH>              Optional DSpark MTP sidecar GGUF
+  --dspark-exl3 <PATH>         Optional DSpark EXL3 expert pack (XOL3DSP1)
+  --mmproj <PATH>              Optional DeepSeek-V4.1 vision projector GGUF
+  --dense-requant <q6_k|none>  Optional load-time dense Q8_0 requantization mode
+  --route-bias <F32>           Optional DeepSeek-V4.1 decode VRAM router bias
+  --route-bias-file <F32>      Optional DeepSeek-V4.1 decode disk-tier router penalty
   --log-level <warn|info|debug> Log verbosity (default: info)
   -h, --help                   Print this help message and exit
 
@@ -193,7 +227,17 @@ Usage:
   caldera inspect [--model <PATH> | <PATH>] [OPTIONS]
 
 Options:
-  --model <PATH>               Optional .basalt model file to inspect
+  --model <PATH>               Optional .basalt or .gguf model file to inspect
+  --exl3-experts <PATH>        Optional DeepSeek-V4.1 EXL3 routed expert pack to inspect
+  --exl3-mirror <PATH>         Optional secondary EXL3 expert mirror pack
+  --rank <PATH>                Optional calibration expert rank file
+  --engram <PATH>              Optional DeepSeek-V4.1 Engram path (repeatable)
+  --dspark <PATH>              Optional DSpark MTP sidecar GGUF
+  --dspark-exl3 <PATH>         Optional DSpark EXL3 expert pack to inspect
+  --mmproj <PATH>              Optional DeepSeek-V4.1 vision projector GGUF
+  --dense-requant <q6_k|none>  Optional dense requantization mode
+  --route-bias <F32>           Optional decode VRAM router bias
+  --route-bias-file <F32>      Optional decode disk-tier router penalty
   --log-level <warn|info|debug> Log verbosity (default: info)
   -h, --help                   Print this help message and exit
 
@@ -273,6 +317,154 @@ fn next_flag_val(args: &[String], idx: &mut usize, flag: &str) -> Result<String,
     Ok(args[*idx].clone())
 }
 
+fn try_parse_ds41_sidecar_flag(
+    arg: &str,
+    args: &[String],
+    idx: &mut usize,
+    sidecars: &mut DeepSeekV4Sidecars,
+) -> Option<Result<(), String>> {
+    match arg {
+        "--exl3-experts" => Some(
+            next_flag_val(args, idx, arg).map(|v| sidecars.exl3_experts = Some(PathBuf::from(v))),
+        ),
+        "--exl3-mirror" => Some(
+            next_flag_val(args, idx, arg).map(|v| sidecars.exl3_mirror = Some(PathBuf::from(v))),
+        ),
+        "--rank" => {
+            Some(next_flag_val(args, idx, arg).map(|v| sidecars.rank = Some(PathBuf::from(v))))
+        }
+        "--engram" => {
+            Some(next_flag_val(args, idx, arg).map(|v| sidecars.engram.push(PathBuf::from(v))))
+        }
+        "--dspark" => {
+            Some(next_flag_val(args, idx, arg).map(|v| sidecars.dspark = Some(PathBuf::from(v))))
+        }
+        "--dspark-exl3" => Some(
+            next_flag_val(args, idx, arg).map(|v| sidecars.dspark_exl3 = Some(PathBuf::from(v))),
+        ),
+        "--mmproj" => {
+            Some(next_flag_val(args, idx, arg).map(|v| sidecars.mmproj = Some(PathBuf::from(v))))
+        }
+        "--dense-requant" => Some(next_flag_val(args, idx, arg).and_then(|v| {
+            let t = v.trim();
+            if t.eq_ignore_ascii_case("q6_k")
+                || t.eq_ignore_ascii_case("q6k")
+                || t.eq_ignore_ascii_case("none")
+            {
+                sidecars.dense_requant = Some(v);
+                Ok(())
+            } else {
+                Err(format!(
+                    "unsupported --dense-requant '{v}' (use q6_k or none)"
+                ))
+            }
+        })),
+        "--route-bias" => Some(next_flag_val(args, idx, arg).and_then(|v| {
+            let parsed = v
+                .parse::<f32>()
+                .map_err(|e| format!("bad --route-bias: {e}"))?;
+            if !parsed.is_finite() {
+                return Err("--route-bias must be finite".to_string());
+            }
+            sidecars.route_bias = Some(parsed);
+            Ok(())
+        })),
+        "--route-bias-file" => Some(next_flag_val(args, idx, arg).and_then(|v| {
+            let parsed = v
+                .parse::<f32>()
+                .map_err(|e| format!("bad --route-bias-file: {e}"))?;
+            if !parsed.is_finite() {
+                return Err("--route-bias-file must be finite".to_string());
+            }
+            sidecars.route_bias_file = Some(parsed);
+            Ok(())
+        })),
+        _ => None,
+    }
+}
+
+fn push_incompatible_ds41_flags(sidecars: &DeepSeekV4Sidecars, bad_flags: &mut Vec<&'static str>) {
+    if sidecars.exl3_experts.is_some() {
+        bad_flags.push("--exl3-experts");
+    }
+    if sidecars.exl3_mirror.is_some() {
+        bad_flags.push("--exl3-mirror");
+    }
+    if sidecars.rank.is_some() {
+        bad_flags.push("--rank");
+    }
+    if !sidecars.engram.is_empty() {
+        bad_flags.push("--engram");
+    }
+    if sidecars.dspark.is_some() {
+        bad_flags.push("--dspark");
+    }
+    if sidecars.dspark_exl3.is_some() {
+        bad_flags.push("--dspark-exl3");
+    }
+    if sidecars.mmproj.is_some() {
+        bad_flags.push("--mmproj");
+    }
+    if sidecars.dense_requant.is_some() {
+        bad_flags.push("--dense-requant");
+    }
+    if sidecars.route_bias.is_some() {
+        bad_flags.push("--route-bias");
+    }
+    if sidecars.route_bias_file.is_some() {
+        bad_flags.push("--route-bias-file");
+    }
+}
+
+fn inspect_ds41_sidecars(sidecars: &DeepSeekV4Sidecars) -> Result<Option<Value>, String> {
+    if *sidecars == DeepSeekV4Sidecars::default() {
+        return Ok(None);
+    }
+    let exl3_info = match sidecars.exl3_experts {
+        Some(ref p) => {
+            let pack = Exl3PackFile::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            Some(json!({
+                "path": p.display().to_string(),
+                "n_layers": pack.header.n_layers,
+                "n_experts": pack.header.n_experts,
+                "n_embd": pack.header.n_embd,
+                "n_ff": pack.header.n_ff,
+                "top_k": pack.header.top_k,
+                "swiglu_limit": pack.header.swiglu_limit,
+                "file_bytes": pack.file_len,
+                "rate_classes": pack.rate_classes.len(),
+            }))
+        }
+        None => None,
+    };
+    let dspark_exl3_info = match sidecars.dspark_exl3 {
+        Some(ref p) => {
+            let dsp = DSparkExl3File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            Some(json!({
+                "path": p.display().to_string(),
+                "n_blocks": dsp.header.n_blocks,
+                "n_experts": dsp.header.n_experts,
+                "n_embd": dsp.header.n_embd,
+                "n_ff": dsp.header.n_ff,
+                "swiglu_limit": dsp.header.swiglu_limit,
+            }))
+        }
+        None => None,
+    };
+    Ok(Some(json!({
+        "exl3_experts": exl3_info,
+        "exl3_mirror": sidecars.exl3_mirror.as_ref().map(|p| p.display().to_string()),
+        "rank": sidecars.rank.as_ref().map(|p| p.display().to_string()),
+        "engram": sidecars.engram.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        "dspark": sidecars.dspark.as_ref().map(|p| p.display().to_string()),
+        "dspark_exl3": dspark_exl3_info,
+        "mmproj": sidecars.mmproj.as_ref().map(|p| p.display().to_string()),
+        "dense_requant": sidecars.dense_requant,
+        "route_bias": sidecars.route_bias,
+        "route_bias_file": sidecars.route_bias_file,
+    })))
+}
+
 pub fn inspect_basalt(path: &Path) -> Result<Value, String> {
     let bf = BasaltFile::open(path).map_err(|e| e.to_string())?;
     let sections: Vec<Value> = bf
@@ -350,8 +542,17 @@ pub fn inspect_basalt(path: &Path) -> Result<Value, String> {
 
 pub fn inspect_gguf(path: &Path) -> Result<Value, String> {
     let gguf = GgufFile::open(path).map_err(|e| e.to_string())?;
-    let q4 = gguf.parse_qwen4exp_meta().ok();
-    let hf = gguf.to_hf_config().ok();
+    let ds41 = gguf.parse_deepseek41_meta().ok();
+    let q4 = if ds41.is_some() {
+        None
+    } else {
+        gguf.parse_qwen4exp_meta().ok()
+    };
+    let hf = if ds41.is_some() {
+        None
+    } else {
+        gguf.to_hf_config().ok()
+    };
     Ok(json!({
         "path": path.display().to_string(),
         "version": gguf.header.version,
@@ -360,6 +561,32 @@ pub fn inspect_gguf(path: &Path) -> Result<Value, String> {
         "name": gguf.meta_str("general.name"),
         "tensor_count": gguf.tensors.len(),
         "total_tensor_bytes": gguf.total_tensor_bytes(),
+        "deepseek41": ds41.map(|c| json!({
+            "num_layers": c.num_layers,
+            "hidden_size": c.hidden_size,
+            "vocab_size": c.vocab_size,
+            "max_position_embeddings": c.max_position_embeddings,
+            "num_attention_heads": c.num_attention_heads,
+            "num_kv_heads": c.num_kv_heads,
+            "head_dim": c.head_dim,
+            "rope_dim": c.rope_dim,
+            "q_lora_rank": c.q_lora_rank,
+            "o_lora_rank": c.o_lora_rank,
+            "o_groups": c.o_groups,
+            "sliding_window": c.sliding_window,
+            "num_experts": c.num_experts,
+            "num_experts_per_tok": c.num_experts_per_tok,
+            "moe_intermediate_size": c.moe_intermediate_size,
+            "num_shared_experts": c.num_shared_experts,
+            "hc_count": c.hc_count,
+            "swiglu_limit": c.swiglu_limit,
+            "attn_o_fp8": c.attn_o_fp8,
+            "kv_sources": c.kv_sources,
+            "index_sources": c.index_sources,
+            "engram_layers": c.engram_layers,
+            "engram_rows": c.engram_rows,
+            "image_token_id": c.image_token_id,
+        })),
         "qwen4exp": q4.map(|c| json!({
             "block_count": c.block_count,
             "context_length": c.context_length,
@@ -384,6 +611,42 @@ pub fn inspect_gguf(path: &Path) -> Result<Value, String> {
     }))
 }
 
+fn is_xolotl_ds41_tokenizer_dir(dir: &Path) -> bool {
+    dir.is_dir()
+        && dir.join("vocab.json").is_file()
+        && dir.join("merges.txt").is_file()
+        && dir.join("token_type.json").is_file()
+}
+
+fn is_deepseek41_gguf_tokenizer(gguf: &GgufFile) -> bool {
+    is_deepseek_v4_gguf(gguf)
+        || gguf
+            .meta_str("tokenizer.ggml.pre")
+            .is_some_and(|p| p.eq_ignore_ascii_case("joyai-llm"))
+}
+
+fn load_gguf_chat_codec(path: &Path) -> Result<Arc<dyn ChatCodec>, String> {
+    let gguf = GgufFile::open(path).map_err(|e| e.to_string())?;
+    if is_deepseek41_gguf_tokenizer(&gguf) {
+        match DeepSeekV41Codec::from_gguf(&gguf) {
+            Ok(c) => return Ok(Arc::new(c)),
+            Err(gguf_err) => {
+                if let Some(parent) = path.parent() {
+                    let sib = parent.join("tokenizer");
+                    if is_xolotl_ds41_tokenizer_dir(&sib) {
+                        let c =
+                            DeepSeekV41Codec::from_xolotl_dir(&sib).map_err(|e| e.to_string())?;
+                        return Ok(Arc::new(c));
+                    }
+                }
+                return Err(gguf_err.to_string());
+            }
+        }
+    }
+    let c = GgufChatCodec::from_gguf(&gguf).map_err(|e| e.to_string())?;
+    Ok(Arc::new(c))
+}
+
 fn load_basalt_chat_codec(path: &Path) -> Result<Arc<dyn ChatCodec>, String> {
     if let Ok(bf) = BasaltFile::open(path)
         && bf.meta.as_ref().is_some_and(|m| m.arch == "museglimmer")
@@ -405,22 +668,23 @@ pub fn load_chat_codec(
             return load_basalt_chat_codec(dir);
         }
         if is_gguf_path(dir) {
-            let c = GgufChatCodec::from_gguf_path(dir).map_err(|e| e.to_string())?;
+            return load_gguf_chat_codec(dir);
+        }
+        if is_xolotl_ds41_tokenizer_dir(dir) {
+            let c = DeepSeekV41Codec::from_xolotl_dir(dir).map_err(|e| e.to_string())?;
             return Ok(Arc::new(c));
         }
         if dir.join("tokenizer.json").is_file() || !is_gguf_path(model_path) {
             let c = HfChatCodec::from_dir(dir).map_err(|e| e.to_string())?;
             return Ok(Arc::new(c));
         }
-        let c = GgufChatCodec::from_gguf_path(model_path).map_err(|e| e.to_string())?;
-        return Ok(Arc::new(c));
+        return load_gguf_chat_codec(model_path);
     }
     if is_basalt_path(model_path) {
         return load_basalt_chat_codec(model_path);
     }
     if is_gguf_path(model_path) {
-        let c = GgufChatCodec::from_gguf_path(model_path).map_err(|e| e.to_string())?;
-        return Ok(Arc::new(c));
+        return load_gguf_chat_codec(model_path);
     }
     let tok_dir = if model_path.is_dir() {
         model_path.to_path_buf()
@@ -430,6 +694,10 @@ pub fn load_chat_codec(
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."))
     };
+    if is_xolotl_ds41_tokenizer_dir(&tok_dir) {
+        let c = DeepSeekV41Codec::from_xolotl_dir(&tok_dir).map_err(|e| e.to_string())?;
+        return Ok(Arc::new(c));
+    }
     let c = HfChatCodec::from_dir(&tok_dir)
         .map_err(|e| format!("failed to load tokenizer from {}: {e}", tok_dir.display()))?;
     Ok(Arc::new(c))
@@ -451,10 +719,16 @@ pub fn cmd_inspect_args(tail: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let mut basalt_path: Option<PathBuf> = None;
+    let mut deepseek_v4 = DeepSeekV4Sidecars::default();
     let mut i = 0usize;
     while i < tail.len() {
         let arg = tail[i].as_str();
-        if arg == "--model" {
+        if let Some(res) = try_parse_ds41_sidecar_flag(arg, tail, &mut i, &mut deepseek_v4) {
+            if let Err(e) = res {
+                eprintln!("caldera inspect: {e}");
+                return ExitCode::from(2);
+            }
+        } else if arg == "--model" {
             match next_flag_val(tail, &mut i, arg) {
                 Ok(v) => basalt_path = Some(PathBuf::from(v)),
                 Err(e) => {
@@ -542,6 +816,16 @@ pub fn cmd_inspect_args(tail: &[String]) -> ExitCode {
     }
     if let Some(g) = gguf_info {
         report["gguf"] = g;
+    }
+    match inspect_ds41_sidecars(&deepseek_v4) {
+        Ok(Some(sc)) => {
+            report["deepseek41_sidecars"] = sc;
+        }
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("caldera inspect: failed to inspect sidecars: {e}");
+            return ExitCode::from(1);
+        }
     }
     println!("{}", serde_json::to_string_pretty(&report).unwrap());
     ExitCode::SUCCESS
@@ -688,101 +972,105 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
     let mut web_dir: Option<PathBuf> = None;
     let mut ui_monitor_override: Option<bool> = None;
     let mut backend_override: Option<BackendMode> = None;
+    let mut deepseek_v4 = DeepSeekV4Sidecars::default();
 
     let mut i = 0usize;
     while i < args.len() {
         let arg = args[i].as_str();
         let res =
-            match arg {
-                "--config" => {
-                    next_flag_val(args, &mut i, arg).map(|v| config_path = Some(PathBuf::from(v)))
+            if let Some(r) = try_parse_ds41_sidecar_flag(arg, args, &mut i, &mut deepseek_v4) {
+                r
+            } else {
+                match arg {
+                    "--config" => next_flag_val(args, &mut i, arg)
+                        .map(|v| config_path = Some(PathBuf::from(v))),
+                    "--model" => next_flag_val(args, &mut i, arg)
+                        .map(|v| model_path = Some(PathBuf::from(v))),
+                    "--embed-model" => next_flag_val(args, &mut i, arg)
+                        .map(|v| embed_model_path = Some(PathBuf::from(v))),
+                    "--rerank-model" => next_flag_val(args, &mut i, arg)
+                        .map(|v| rerank_model_path = Some(PathBuf::from(v))),
+                    "--tokenizer" => next_flag_val(args, &mut i, arg)
+                        .map(|v| tokenizer_dir = Some(PathBuf::from(v))),
+                    "--backend" => next_flag_val(args, &mut i, arg)
+                        .and_then(|v| BackendMode::parse(&v))
+                        .map(|v| backend_override = Some(v)),
+                    "--host" => next_flag_val(args, &mut i, arg).map(|v| host = Some(v)),
+                    "--port" => next_flag_val(args, &mut i, arg)
+                        .and_then(|v| v.parse::<u16>().map_err(|e| format!("bad --port: {e}")))
+                        .map(|v| port = Some(v)),
+                    "--ctx-size" => next_flag_val(args, &mut i, arg)
+                        .and_then(|v| {
+                            v.parse::<usize>()
+                                .map_err(|e| format!("bad --ctx-size: {e}"))
+                        })
+                        .map(|v| ctx_size = Some(v)),
+                    "--kv-dtype" => next_flag_val(args, &mut i, arg)
+                        .and_then(|v| parse_kv_dtype(&v))
+                        .map(|v| kv_dtype = Some(v)),
+                    "--abl-proj" => {
+                        next_flag_val(args, &mut i, arg).map(|v| abl_proj = Some(PathBuf::from(v)))
+                    }
+                    "--lora" => {
+                        next_flag_val(args, &mut i, arg).map(|v| lora = Some(PathBuf::from(v)))
+                    }
+                    "--loop-breaker" => next_flag_val(args, &mut i, arg)
+                        .and_then(|v| parse_loop_breaker(&v))
+                        .map(|v| loop_breaker = Some(v)),
+                    "--spec" => next_flag_val(args, &mut i, arg)
+                        .and_then(|v| parse_spec_depth(&v))
+                        .map(|v| spec_depth = Some(v)),
+                    "--no-mtp" => {
+                        no_mtp = true;
+                        Ok(())
+                    }
+                    "--allow-bg-batch-2" => {
+                        allow_bg_batch_2 = Some(true);
+                        Ok(())
+                    }
+                    "--no-bg-batch-2" => {
+                        allow_bg_batch_2 = Some(false);
+                        Ok(())
+                    }
+                    "--max-running" => next_flag_val(args, &mut i, arg)
+                        .and_then(|v| parse_max_running(&v))
+                        .map(|v| max_running = Some(v)),
+                    "--max-ram-gib" => next_flag_val(args, &mut i, arg)
+                        .and_then(|v| {
+                            v.parse::<u64>()
+                                .map_err(|e| format!("bad --max-ram-gib: {e}"))
+                        })
+                        .map(|v| max_ram_gib = Some(v)),
+                    "--vram-headroom-mib" => next_flag_val(args, &mut i, arg)
+                        .and_then(|v| {
+                            v.parse::<usize>()
+                                .map_err(|e| format!("bad --vram-headroom-mib: {e}"))
+                        })
+                        .map(|v| vram_headroom_mib = Some(v)),
+                    "--park-dir" => {
+                        next_flag_val(args, &mut i, arg).map(|v| park_dir = Some(PathBuf::from(v)))
+                    }
+                    "--idle-unload-secs" => next_flag_val(args, &mut i, arg)
+                        .and_then(|v| {
+                            v.parse::<u64>()
+                                .map_err(|e| format!("bad --idle-unload-secs: {e}"))
+                        })
+                        .map(|v| idle_unload_secs = Some(v)),
+                    "--web-dir" => {
+                        next_flag_val(args, &mut i, arg).map(|v| web_dir = Some(PathBuf::from(v)))
+                    }
+                    "--no-ui-monitor" => {
+                        ui_monitor_override = Some(false);
+                        Ok(())
+                    }
+                    "--log-level" => next_flag_val(args, &mut i, arg)
+                        .and_then(|v| LogLevel::parse(&v))
+                        .map(|v| log_level = Some(v)),
+                    "--served-model-name" => {
+                        next_flag_val(args, &mut i, arg).map(|v| served_model_name = Some(v))
+                    }
+                    other => Err(format!("unknown flag for serve: {other}")),
                 }
-                "--model" => {
-                    next_flag_val(args, &mut i, arg).map(|v| model_path = Some(PathBuf::from(v)))
-                }
-                "--embed-model" => next_flag_val(args, &mut i, arg)
-                    .map(|v| embed_model_path = Some(PathBuf::from(v))),
-                "--rerank-model" => next_flag_val(args, &mut i, arg)
-                    .map(|v| rerank_model_path = Some(PathBuf::from(v))),
-                "--tokenizer" => {
-                    next_flag_val(args, &mut i, arg).map(|v| tokenizer_dir = Some(PathBuf::from(v)))
-                }
-                "--backend" => next_flag_val(args, &mut i, arg)
-                    .and_then(|v| BackendMode::parse(&v))
-                    .map(|v| backend_override = Some(v)),
-                "--host" => next_flag_val(args, &mut i, arg).map(|v| host = Some(v)),
-                "--port" => next_flag_val(args, &mut i, arg)
-                    .and_then(|v| v.parse::<u16>().map_err(|e| format!("bad --port: {e}")))
-                    .map(|v| port = Some(v)),
-                "--ctx-size" => next_flag_val(args, &mut i, arg)
-                    .and_then(|v| {
-                        v.parse::<usize>()
-                            .map_err(|e| format!("bad --ctx-size: {e}"))
-                    })
-                    .map(|v| ctx_size = Some(v)),
-                "--kv-dtype" => next_flag_val(args, &mut i, arg)
-                    .and_then(|v| parse_kv_dtype(&v))
-                    .map(|v| kv_dtype = Some(v)),
-                "--abl-proj" => {
-                    next_flag_val(args, &mut i, arg).map(|v| abl_proj = Some(PathBuf::from(v)))
-                }
-                "--lora" => next_flag_val(args, &mut i, arg).map(|v| lora = Some(PathBuf::from(v))),
-                "--loop-breaker" => next_flag_val(args, &mut i, arg)
-                    .and_then(|v| parse_loop_breaker(&v))
-                    .map(|v| loop_breaker = Some(v)),
-                "--spec" => next_flag_val(args, &mut i, arg)
-                    .and_then(|v| parse_spec_depth(&v))
-                    .map(|v| spec_depth = Some(v)),
-                "--no-mtp" => {
-                    no_mtp = true;
-                    Ok(())
-                }
-                "--allow-bg-batch-2" => {
-                    allow_bg_batch_2 = Some(true);
-                    Ok(())
-                }
-                "--no-bg-batch-2" => {
-                    allow_bg_batch_2 = Some(false);
-                    Ok(())
-                }
-                "--max-running" => next_flag_val(args, &mut i, arg)
-                    .and_then(|v| parse_max_running(&v))
-                    .map(|v| max_running = Some(v)),
-                "--max-ram-gib" => next_flag_val(args, &mut i, arg)
-                    .and_then(|v| {
-                        v.parse::<u64>()
-                            .map_err(|e| format!("bad --max-ram-gib: {e}"))
-                    })
-                    .map(|v| max_ram_gib = Some(v)),
-                "--vram-headroom-mib" => next_flag_val(args, &mut i, arg)
-                    .and_then(|v| {
-                        v.parse::<usize>()
-                            .map_err(|e| format!("bad --vram-headroom-mib: {e}"))
-                    })
-                    .map(|v| vram_headroom_mib = Some(v)),
-                "--park-dir" => {
-                    next_flag_val(args, &mut i, arg).map(|v| park_dir = Some(PathBuf::from(v)))
-                }
-                "--idle-unload-secs" => next_flag_val(args, &mut i, arg)
-                    .and_then(|v| {
-                        v.parse::<u64>()
-                            .map_err(|e| format!("bad --idle-unload-secs: {e}"))
-                    })
-                    .map(|v| idle_unload_secs = Some(v)),
-                "--web-dir" => {
-                    next_flag_val(args, &mut i, arg).map(|v| web_dir = Some(PathBuf::from(v)))
-                }
-                "--no-ui-monitor" => {
-                    ui_monitor_override = Some(false);
-                    Ok(())
-                }
-                "--log-level" => next_flag_val(args, &mut i, arg)
-                    .and_then(|v| LogLevel::parse(&v))
-                    .map(|v| log_level = Some(v)),
-                "--served-model-name" => {
-                    next_flag_val(args, &mut i, arg).map(|v| served_model_name = Some(v))
-                }
-                other => Err(format!("unknown flag for serve: {other}")),
             };
         if let Err(e) = res {
             eprintln!("caldera serve: {e}");
@@ -841,6 +1129,7 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
         if served_model_name.is_some() {
             bad_flags.push("--served-model-name");
         }
+        push_incompatible_ds41_flags(&deepseek_v4, &mut bad_flags);
         if !bad_flags.is_empty() {
             eprintln!(
                 "caldera serve: flags incompatible with --config: {}",
@@ -1020,6 +1309,7 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
     let resolved_backend = backend_override.unwrap_or(BackendMode::Auto);
     let llm_setup = if let Some(model_path) = model_path {
         let is_basalt = is_basalt_path(&model_path);
+        let is_ds41 = is_deepseek_v4_path(&model_path);
         let codec = match load_chat_codec(&model_path, tokenizer_dir.as_deref()) {
             Ok(c) => c,
             Err(e) => {
@@ -1029,15 +1319,19 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
         };
         let mut policy = PolicyConfig::default_for(model_path);
         policy.backend = resolved_backend;
-        policy.ctx_size = ctx_size.unwrap_or(if is_basalt { policy.ctx_size } else { 32_768 });
-        policy.kv_dtype = kv_dtype.unwrap_or(if is_basalt {
+        policy.ctx_size = ctx_size.unwrap_or(if is_basalt || is_ds41 {
+            policy.ctx_size
+        } else {
+            32_768
+        });
+        policy.kv_dtype = kv_dtype.unwrap_or(if is_basalt || is_ds41 {
             policy.kv_dtype
         } else {
             DType::Bf16
         });
         policy.abl_proj = abl_proj;
         policy.lora = lora;
-        let resolved_lb = loop_breaker.unwrap_or(if is_basalt {
+        let resolved_lb = loop_breaker.unwrap_or(if is_basalt || is_ds41 {
             LoopBreakerMode::Nudge
         } else {
             LoopBreakerMode::Observe
@@ -1062,6 +1356,7 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
         }
         policy.park_dir = park_dir;
         policy.idle_unload_secs = idle_unload_secs.unwrap_or(0);
+        policy.deepseek_v4 = deepseek_v4;
         Some((policy, codec, resolved_lb))
     } else {
         None
@@ -1408,105 +1703,114 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
     let mut threshold_pct: f64 = DiffOptions::default().threshold_pct;
     let mut fail_on_regress_pct: Option<f64> = None;
     let mut strict = false;
+    let mut deepseek_v4 = DeepSeekV4Sidecars::default();
 
     let mut i = 0usize;
     while i < args.len() {
         let arg = args[i].as_str();
-        let res = match arg {
-            "--model" => {
-                next_flag_val(args, &mut i, arg).map(|v| model_path = Some(PathBuf::from(v)))
-            }
-            "--backend" => next_flag_val(args, &mut i, arg)
-                .and_then(|v| BackendMode::parse(&v))
-                .map(|v| backend_override = Some(v)),
-            "--prompt-len" => next_flag_val(args, &mut i, arg)
-                .and_then(|v| {
-                    v.parse::<usize>()
-                        .map_err(|e| format!("bad --prompt-len: {e}"))
-                })
-                .map(|v| prompt_len = v),
-            "--gen-len" => next_flag_val(args, &mut i, arg)
-                .and_then(|v| {
-                    v.parse::<usize>()
-                        .map_err(|e| format!("bad --gen-len: {e}"))
-                })
-                .map(|v| gen_len = v),
-            "--ctx-size" => next_flag_val(args, &mut i, arg)
-                .and_then(|v| {
-                    v.parse::<usize>()
-                        .map_err(|e| format!("bad --ctx-size: {e}"))
-                })
-                .map(|v| ctx_size = v),
-            "--kv-dtype" => next_flag_val(args, &mut i, arg)
-                .and_then(|v| parse_kv_dtype(&v))
-                .map(|v| kv_dtype = Some(v)),
-            "--abl-proj" => {
-                next_flag_val(args, &mut i, arg).map(|v| abl_proj = Some(PathBuf::from(v)))
-            }
-            "--lora" => next_flag_val(args, &mut i, arg).map(|v| lora = Some(PathBuf::from(v))),
-            "--loop-breaker" => next_flag_val(args, &mut i, arg)
-                .and_then(|v| parse_loop_breaker(&v))
-                .map(|v| loop_breaker = Some(v)),
-            "--spec" => next_flag_val(args, &mut i, arg)
-                .and_then(|v| parse_spec_depth(&v))
-                .map(|v| spec_depth = Some(v)),
-            "--no-mtp" => {
-                no_mtp = true;
-                Ok(())
-            }
-            "--allow-bg-batch-2" => {
-                allow_bg_batch_2 = Some(true);
-                Ok(())
-            }
-            "--no-bg-batch-2" => {
-                allow_bg_batch_2 = Some(false);
-                Ok(())
-            }
-            "--max-running" => next_flag_val(args, &mut i, arg)
-                .and_then(|v| parse_max_running(&v))
-                .map(|v| max_running = Some(v)),
-            "--max-ram-gib" => next_flag_val(args, &mut i, arg)
-                .and_then(|v| {
-                    v.parse::<u64>()
-                        .map_err(|e| format!("bad --max-ram-gib: {e}"))
-                })
-                .map(|v| max_ram_gib = Some(v)),
-            "--log-level" => next_flag_val(args, &mut i, arg)
-                .and_then(|v| LogLevel::parse(&v))
-                .map(set_log_level),
-            "--json" => {
-                json_out = true;
-                Ok(())
-            }
-            "--profile" => {
-                profile = true;
-                Ok(())
-            }
-            "--profile-detail" => {
-                profile_detail = true;
-                Ok(())
-            }
-            "--out" => next_flag_val(args, &mut i, arg).map(|v| out_path = Some(PathBuf::from(v))),
-            "--diff" => {
-                if i + 2 >= args.len() {
-                    Err("--diff requires <BASE.json> <CAND.json>".to_string())
-                } else {
-                    diff_pair = Some((PathBuf::from(&args[i + 1]), PathBuf::from(&args[i + 2])));
-                    i += 2;
+        let res = if let Some(r) = try_parse_ds41_sidecar_flag(arg, args, &mut i, &mut deepseek_v4)
+        {
+            r
+        } else {
+            match arg {
+                "--model" => {
+                    next_flag_val(args, &mut i, arg).map(|v| model_path = Some(PathBuf::from(v)))
+                }
+                "--backend" => next_flag_val(args, &mut i, arg)
+                    .and_then(|v| BackendMode::parse(&v))
+                    .map(|v| backend_override = Some(v)),
+                "--prompt-len" => next_flag_val(args, &mut i, arg)
+                    .and_then(|v| {
+                        v.parse::<usize>()
+                            .map_err(|e| format!("bad --prompt-len: {e}"))
+                    })
+                    .map(|v| prompt_len = v),
+                "--gen-len" => next_flag_val(args, &mut i, arg)
+                    .and_then(|v| {
+                        v.parse::<usize>()
+                            .map_err(|e| format!("bad --gen-len: {e}"))
+                    })
+                    .map(|v| gen_len = v),
+                "--ctx-size" => next_flag_val(args, &mut i, arg)
+                    .and_then(|v| {
+                        v.parse::<usize>()
+                            .map_err(|e| format!("bad --ctx-size: {e}"))
+                    })
+                    .map(|v| ctx_size = v),
+                "--kv-dtype" => next_flag_val(args, &mut i, arg)
+                    .and_then(|v| parse_kv_dtype(&v))
+                    .map(|v| kv_dtype = Some(v)),
+                "--abl-proj" => {
+                    next_flag_val(args, &mut i, arg).map(|v| abl_proj = Some(PathBuf::from(v)))
+                }
+                "--lora" => next_flag_val(args, &mut i, arg).map(|v| lora = Some(PathBuf::from(v))),
+                "--loop-breaker" => next_flag_val(args, &mut i, arg)
+                    .and_then(|v| parse_loop_breaker(&v))
+                    .map(|v| loop_breaker = Some(v)),
+                "--spec" => next_flag_val(args, &mut i, arg)
+                    .and_then(|v| parse_spec_depth(&v))
+                    .map(|v| spec_depth = Some(v)),
+                "--no-mtp" => {
+                    no_mtp = true;
                     Ok(())
                 }
+                "--allow-bg-batch-2" => {
+                    allow_bg_batch_2 = Some(true);
+                    Ok(())
+                }
+                "--no-bg-batch-2" => {
+                    allow_bg_batch_2 = Some(false);
+                    Ok(())
+                }
+                "--max-running" => next_flag_val(args, &mut i, arg)
+                    .and_then(|v| parse_max_running(&v))
+                    .map(|v| max_running = Some(v)),
+                "--max-ram-gib" => next_flag_val(args, &mut i, arg)
+                    .and_then(|v| {
+                        v.parse::<u64>()
+                            .map_err(|e| format!("bad --max-ram-gib: {e}"))
+                    })
+                    .map(|v| max_ram_gib = Some(v)),
+                "--log-level" => next_flag_val(args, &mut i, arg)
+                    .and_then(|v| LogLevel::parse(&v))
+                    .map(set_log_level),
+                "--json" => {
+                    json_out = true;
+                    Ok(())
+                }
+                "--profile" => {
+                    profile = true;
+                    Ok(())
+                }
+                "--profile-detail" => {
+                    profile_detail = true;
+                    Ok(())
+                }
+                "--out" => {
+                    next_flag_val(args, &mut i, arg).map(|v| out_path = Some(PathBuf::from(v)))
+                }
+                "--diff" => {
+                    if i + 2 >= args.len() {
+                        Err("--diff requires <BASE.json> <CAND.json>".to_string())
+                    } else {
+                        diff_pair =
+                            Some((PathBuf::from(&args[i + 1]), PathBuf::from(&args[i + 2])));
+                        i += 2;
+                        Ok(())
+                    }
+                }
+                "--threshold-pct" => next_flag_val(args, &mut i, arg)
+                    .and_then(|v| parse_non_negative_f64(arg, &v))
+                    .map(|v| threshold_pct = v),
+                "--fail-on-regress-pct" => next_flag_val(args, &mut i, arg)
+                    .and_then(|v| parse_non_negative_f64(arg, &v))
+                    .map(|v| fail_on_regress_pct = Some(v)),
+                "--strict" => {
+                    strict = true;
+                    Ok(())
+                }
+                other => Err(format!("unknown flag for bench: {other}")),
             }
-            "--threshold-pct" => next_flag_val(args, &mut i, arg)
-                .and_then(|v| parse_non_negative_f64(arg, &v))
-                .map(|v| threshold_pct = v),
-            "--fail-on-regress-pct" => next_flag_val(args, &mut i, arg)
-                .and_then(|v| parse_non_negative_f64(arg, &v))
-                .map(|v| fail_on_regress_pct = Some(v)),
-            "--strict" => {
-                strict = true;
-                Ok(())
-            }
-            other => Err(format!("unknown flag for bench: {other}")),
         };
         if let Err(e) = res {
             eprintln!("caldera bench: {e}");
@@ -1530,6 +1834,7 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let is_basalt = is_basalt_path(&model_path);
+    let is_ds41 = is_deepseek_v4_path(&model_path);
 
     let mut policy = PolicyConfig::default_for(model_path);
     policy.backend = backend_override.unwrap_or(BackendMode::Auto);
@@ -1541,14 +1846,14 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     policy.ctx_size = ctx_size.max(min_ctx);
-    policy.kv_dtype = kv_dtype.unwrap_or(if is_basalt {
+    policy.kv_dtype = kv_dtype.unwrap_or(if is_basalt || is_ds41 {
         policy.kv_dtype
     } else {
         DType::Bf16
     });
     policy.abl_proj = abl_proj;
     policy.lora = lora;
-    policy.loop_breaker = loop_breaker.unwrap_or(if is_basalt {
+    policy.loop_breaker = loop_breaker.unwrap_or(if is_basalt || is_ds41 {
         LoopBreakerMode::Nudge
     } else {
         LoopBreakerMode::Observe
@@ -1566,6 +1871,7 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
         policy.max_running = mr;
     }
     policy.max_ram_gib = max_ram_gib;
+    policy.deepseek_v4 = deepseek_v4;
 
     let load_t0 = Instant::now();
     let dcfg = DaemonRuntimeConfig::from_policy(&policy);
@@ -1606,6 +1912,37 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
+
+    if let Some(ds_prof) = engine.deepseek_v4_phase_profile() {
+        let total_exp = ds_prof
+            .decode_hit_experts
+            .saturating_add(ds_prof.decode_pcie_experts)
+            .saturating_add(ds_prof.decode_cpu_experts)
+            .saturating_add(ds_prof.decode_fileg_experts);
+        let hit_pct = if total_exp > 0 {
+            (ds_prof.decode_hit_experts as f64 / total_exp as f64) * 100.0
+        } else {
+            100.0
+        };
+        log_info(
+            "ds41_prof",
+            &format!(
+                "experts hit={}({:.1}%) pcie={} cpu={} fileg={} ms readback={:.1} pcie={:.1} cpu={:.1} fileg={:.1} dspark calls={} drafted={} ms={:.1}",
+                ds_prof.decode_hit_experts,
+                hit_pct,
+                ds_prof.decode_pcie_experts,
+                ds_prof.decode_cpu_experts,
+                ds_prof.decode_fileg_experts,
+                ds_prof.decode_readback_ns as f64 / 1e6,
+                ds_prof.decode_pcie_ns as f64 / 1e6,
+                ds_prof.decode_cpu_ns as f64 / 1e6,
+                ds_prof.decode_fileg_ns as f64 / 1e6,
+                ds_prof.dspark_calls,
+                ds_prof.dspark_drafted_tokens,
+                ds_prof.dspark_draft_ns as f64 / 1e6,
+            ),
+        );
+    }
 
     if profile_detail {
         let eng_detail = engine.engine_profile_detail();
@@ -1749,54 +2086,67 @@ pub fn cmd_oracle(args: &[String]) -> ExitCode {
     let mut tokens: Vec<u32> = vec![1, 2, 3, 4, 5, 6, 7, 8];
     let mut kv_dtype: Option<DType> = None;
     let mut thresholds: Option<ParityThresholds> = None;
+    let mut max_ram_gib: Option<u64> = None;
     let mut cpu_ref = false;
     let mut sequential = false;
+    let mut deepseek_v4 = DeepSeekV4Sidecars::default();
 
     let mut i = 0usize;
     while i < args.len() {
         let arg = args[i].as_str();
-        let res = match arg {
-            "--model" => {
-                next_flag_val(args, &mut i, arg).map(|v| model_path = Some(PathBuf::from(v)))
+        let res = if let Some(r) = try_parse_ds41_sidecar_flag(arg, args, &mut i, &mut deepseek_v4)
+        {
+            r
+        } else {
+            match arg {
+                "--model" => {
+                    next_flag_val(args, &mut i, arg).map(|v| model_path = Some(PathBuf::from(v)))
+                }
+                "--dump" => {
+                    next_flag_val(args, &mut i, arg).map(|v| dump_path = Some(PathBuf::from(v)))
+                }
+                "--verify" => {
+                    next_flag_val(args, &mut i, arg).map(|v| verify_path = Some(PathBuf::from(v)))
+                }
+                "--abl-proj" => {
+                    next_flag_val(args, &mut i, arg).map(|v| abl_proj = Some(PathBuf::from(v)))
+                }
+                "--lora" => next_flag_val(args, &mut i, arg).map(|v| lora = Some(PathBuf::from(v))),
+                "--tokens" => next_flag_val(args, &mut i, arg).and_then(|v| {
+                    let parsed: Result<Vec<u32>, _> = v
+                        .split(',')
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| s.trim().parse::<u32>())
+                        .collect();
+                    parsed
+                        .map_err(|e| format!("bad --tokens: {e}"))
+                        .map(|t| tokens = t)
+                }),
+                "--kv-dtype" => next_flag_val(args, &mut i, arg)
+                    .and_then(|v| parse_kv_dtype(&v))
+                    .map(|v| kv_dtype = Some(v)),
+                "--thresholds" => next_flag_val(args, &mut i, arg)
+                    .and_then(|v| parse_thresholds(&v))
+                    .map(|v| thresholds = Some(v)),
+                "--max-ram-gib" => next_flag_val(args, &mut i, arg)
+                    .and_then(|v| {
+                        v.parse::<u64>()
+                            .map_err(|e| format!("bad --max-ram-gib: {e}"))
+                    })
+                    .map(|v| max_ram_gib = Some(v)),
+                "--cpu-ref" => {
+                    cpu_ref = true;
+                    Ok(())
+                }
+                "--sequential" => {
+                    sequential = true;
+                    Ok(())
+                }
+                "--log-level" => next_flag_val(args, &mut i, arg)
+                    .and_then(|v| LogLevel::parse(&v))
+                    .map(set_log_level),
+                other => Err(format!("unknown flag for oracle: {other}")),
             }
-            "--dump" => {
-                next_flag_val(args, &mut i, arg).map(|v| dump_path = Some(PathBuf::from(v)))
-            }
-            "--verify" => {
-                next_flag_val(args, &mut i, arg).map(|v| verify_path = Some(PathBuf::from(v)))
-            }
-            "--abl-proj" => {
-                next_flag_val(args, &mut i, arg).map(|v| abl_proj = Some(PathBuf::from(v)))
-            }
-            "--lora" => next_flag_val(args, &mut i, arg).map(|v| lora = Some(PathBuf::from(v))),
-            "--tokens" => next_flag_val(args, &mut i, arg).and_then(|v| {
-                let parsed: Result<Vec<u32>, _> = v
-                    .split(',')
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| s.trim().parse::<u32>())
-                    .collect();
-                parsed
-                    .map_err(|e| format!("bad --tokens: {e}"))
-                    .map(|t| tokens = t)
-            }),
-            "--kv-dtype" => next_flag_val(args, &mut i, arg)
-                .and_then(|v| parse_kv_dtype(&v))
-                .map(|v| kv_dtype = Some(v)),
-            "--thresholds" => next_flag_val(args, &mut i, arg)
-                .and_then(|v| parse_thresholds(&v))
-                .map(|v| thresholds = Some(v)),
-            "--cpu-ref" => {
-                cpu_ref = true;
-                Ok(())
-            }
-            "--sequential" => {
-                sequential = true;
-                Ok(())
-            }
-            "--log-level" => next_flag_val(args, &mut i, arg)
-                .and_then(|v| LogLevel::parse(&v))
-                .map(set_log_level),
-            other => Err(format!("unknown flag for oracle: {other}")),
         };
         if let Err(e) = res {
             eprintln!("caldera oracle: {e}");
@@ -1817,19 +2167,75 @@ pub fn cmd_oracle(args: &[String]) -> ExitCode {
     }
 
     let is_basalt = is_basalt_path(&model_path);
-    let default_basalt_kv = PolicyConfig::default_for(model_path.clone()).kv_dtype;
-    let resolved_kv = kv_dtype.unwrap_or(if is_basalt {
-        default_basalt_kv
+    let is_ds41 = is_deepseek_v4_path(&model_path);
+    let default_kv = PolicyConfig::default_for(model_path.clone()).kv_dtype;
+    let resolved_kv = kv_dtype.unwrap_or(if is_basalt || is_ds41 {
+        default_kv
     } else {
         DType::Bf16
     });
     let resolved_thresholds = thresholds.unwrap_or_else(|| {
-        if is_basalt {
+        if is_basalt || is_ds41 {
             ParityThresholds::mistral5()
         } else {
             ParityThresholds::bf16()
         }
     });
+
+    if is_ds41 && sequential {
+        let golden_path = dump_path
+            .as_deref()
+            .or(verify_path.as_deref())
+            .unwrap_or_else(|| Path::new("golden.bin"));
+        let captured = match capture_cpu_golden_trace_with_sidecars(
+            &model_path,
+            &tokens,
+            abl_proj.as_deref(),
+            lora.as_deref(),
+            &deepseek_v4,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("caldera oracle: cpu reference failed: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let reference = captured_to_golden(captured);
+        if let Err(e) = reference.save(golden_path) {
+            eprintln!(
+                "caldera oracle: failed to save {}: {e}",
+                golden_path.display()
+            );
+            return ExitCode::from(1);
+        }
+        let mut policy = PolicyConfig::default_for(model_path);
+        policy.ctx_size = 4096.max(tokens.len() + 64);
+        policy.kv_dtype = resolved_kv;
+        policy.abl_proj = abl_proj;
+        policy.lora = lora;
+        policy.max_ram_gib = max_ram_gib;
+        policy.deepseek_v4 = deepseek_v4;
+        let engine = match CalderaEngine::load(policy) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("caldera oracle: failed to load model: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let report = match run_oracle_verify_engine(&engine, &reference, &resolved_thresholds) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("caldera oracle: verification failed: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        println!("{}", report.to_json_pretty().unwrap());
+        return if report.passed {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        };
+    }
 
     if sequential || (is_basalt && dump_path.is_some() && verify_path.is_some()) {
         let golden_path = dump_path
@@ -1860,11 +2266,12 @@ pub fn cmd_oracle(args: &[String]) -> ExitCode {
     }
 
     if cpu_ref && let Some(ref path) = dump_path {
-        let captured = match capture_cpu_golden_trace(
+        let captured = match capture_cpu_golden_trace_with_sidecars(
             &model_path,
             &tokens,
             abl_proj.as_deref(),
             lora.as_deref(),
+            &deepseek_v4,
         ) {
             Ok(c) => c,
             Err(e) => {
@@ -1896,6 +2303,8 @@ pub fn cmd_oracle(args: &[String]) -> ExitCode {
     policy.kv_dtype = resolved_kv;
     policy.abl_proj = abl_proj;
     policy.lora = lora;
+    policy.max_ram_gib = max_ram_gib;
+    policy.deepseek_v4 = deepseek_v4;
     let engine = match CalderaEngine::load(policy) {
         Ok(e) => e,
         Err(e) => {
@@ -2012,6 +2421,22 @@ mod tests {
         );
         assert!(help_text_for("oracle").unwrap().contains("--sequential"));
         assert!(help_text_for("inspect").unwrap().contains("--model"));
+        for sub in ["serve", "bench", "oracle", "inspect"] {
+            let h = help_text_for(sub).unwrap();
+            for flag in [
+                "--exl3-experts",
+                "--exl3-mirror",
+                "--rank",
+                "--engram",
+                "--dspark",
+                "--dspark-exl3",
+                "--mmproj",
+                "--dense-requant",
+                "--route-bias",
+            ] {
+                assert!(h.contains(flag), "missing {flag} in {sub} help");
+            }
+        }
         assert_eq!(cmd_serve(&["--help".to_string()]), ExitCode::SUCCESS);
         assert_eq!(cmd_bench(&["-h".to_string()]), ExitCode::SUCCESS);
         assert_eq!(cmd_diff(&["--help".to_string()]), ExitCode::SUCCESS);

@@ -20,11 +20,12 @@ use caldera_codec::{ConservativeLoopBreaker, ImageAttachment, LoopAction, Ngram4
 use caldera_cuda::{EagerDebugTap, GpuBuffer};
 use caldera_hal::{log_info, log_warn};
 use caldera_models::{
-    CapturedTrace, CpuDenseGqaBackend, DenseGqaModel, DenseGqaScratch, DraftProposal, EncodedMedia,
-    EncodedMediaSpan, ForwardStepOutput, GpuSampleSpec, HybridMoeGgufModel, MediaInput,
-    Mistral5Model, Model, ModelBackend, ModelError, MuseGlimmerModel, PosEncodingKind,
-    PrefillChunkOptions, Qwen4ImageEmbedSpan, Qwen4Model, SpeculativeBackend, SplitVerifyEval,
-    SplitVerifyMode, StepBatchItem, compute_argmax_and_pmax, find_delimited_media_spans,
+    CapturedTrace, CpuDenseGqaBackend, DeepSeekV4Model, DenseGqaModel, DenseGqaScratch,
+    DraftProposal, EncodedMedia, EncodedMediaSpan, ForwardStepOutput, GpuSampleSpec,
+    HybridMoeGgufModel, MediaInput, Mistral5Model, Model, ModelBackend, ModelError,
+    MuseGlimmerModel, PosEncodingKind, PrefillChunkOptions, Qwen4ImageEmbedSpan, Qwen4Model,
+    SpeculativeBackend, SplitVerifyEval, SplitVerifyMode, StepBatchItem, compute_argmax_and_pmax,
+    find_delimited_media_spans,
 };
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -780,10 +781,12 @@ fn generic_preempt_bg_slot<'a, B: ModelBackend, H: BackendSlotHost<B>>(
                     want_greedy: false,
                     populate_drafter,
                 };
-                if let Err(e) =
+                view.backend.set_cancel_flag(cancel.cloned());
+                let pf_res =
                     view.backend
-                        .prefill_chunk_with_opts(new_slot, slice, &chunk_media, opts, &[])
-                {
+                        .prefill_chunk_with_opts(new_slot, slice, &chunk_media, opts, &[]);
+                view.backend.set_cancel_flag(None);
+                if let Err(e) = pf_res {
                     let _ = view.backend.reset_seq(new_slot);
                     view.trackers[new_slot] = SeqSlotTracker::default();
                     return Err(e.into());
@@ -1146,9 +1149,19 @@ fn generic_resync_after_rollback<B: ModelBackend, H: BackendSlotHost<B>>(
                 want_greedy: false,
                 populate_drafter,
             };
-            let step =
+            view.backend.set_cancel_flag(cancel.cloned());
+            let step_res =
                 view.backend
-                    .prefill_chunk_with_opts(seq_slot, slice, &chunk_media, opts, &[])?;
+                    .prefill_chunk_with_opts(seq_slot, slice, &chunk_media, opts, &[]);
+            view.backend.set_cancel_flag(None);
+            let step = match step_res {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = view.backend.reset_seq(seq_slot);
+                    view.trackers[seq_slot] = SeqSlotTracker::default();
+                    return Err(e.into());
+                }
+            };
             view.trackers[seq_slot].tokens.extend_from_slice(slice);
             view.trackers[seq_slot].abl4_hash = view.abl4_hash;
             view.trackers[seq_slot].adapter_hash = view.adapter_hash;
@@ -1877,13 +1890,14 @@ where
                     Err(e) => return Err(e),
                 };
                 let _gate = host.acquire_gate(priority);
-                host.with_runtime(|view| {
+                let chunk_cancelled = host.with_runtime(|view| {
                     view.backend.bind_current_thread()?;
                     let populate_drafter = populate_drafter_base && !view.tap_enabled;
                     if !is_last {
                         deferred_refill_guard.armed = true;
                     }
                     view.backend.set_defer_prefill_refill(!is_last);
+                    view.backend.set_cancel_flag(cancel.cloned());
                     let chunk_res: Result<(), EngineError> = (|| {
                         if !is_last
                             && let Some(fast_res) = host.prefill_intermediate_fast(
@@ -1926,7 +1940,10 @@ where
                         }
                         Ok(())
                     })();
+                    view.backend.set_cancel_flag(None);
                     if let Err(e) = chunk_res {
+                        let cancelled_err = matches!(e, EngineError::Model(ModelError::Cancelled))
+                            || is_cancelled(cancel);
                         if let Err(re) = view.backend.finish_deferred_prefill_refill() {
                             log_warn("prefill", &format!("deferred refill cleanup failed: {re}"));
                         }
@@ -1938,6 +1955,9 @@ where
                         }
                         view.trackers[seq_slot] = SeqSlotTracker::default();
                         deferred_refill_guard.armed = false;
+                        if cancelled_err {
+                            return Ok(true);
+                        }
                         return Err(e);
                     }
                     if is_last {
@@ -1986,8 +2006,16 @@ where
                     {
                         parkable.pin_prefill_checkpoint(seq_slot);
                     }
-                    Ok(())
+                    Ok(false)
                 })?;
+                if chunk_cancelled {
+                    drop(deferred_refill_guard);
+                    return Ok(cancelled_run_result(
+                        prompt_tokens.len(),
+                        matched_len,
+                        t_prefill_start.elapsed().as_nanos() as u64,
+                    ));
+                }
             }
 
             cursor = end;
@@ -4192,6 +4220,201 @@ impl BackendSlotHost<HybridMoeGgufModel> for HybridMoeHost<'_> {
     fn retain_on_complete(
         &self,
         view: &mut BackendRuntimeView<'_, HybridMoeGgufModel>,
+        seq_slot: usize,
+        _prompt_len: usize,
+        hashes_unchanged: bool,
+        capture_trace: bool,
+        decode_ok: bool,
+    ) {
+        if decode_ok && hashes_unchanged && !capture_trace && !view.tap_enabled {
+            let cur = view.backend.seq_len(seq_slot);
+            view.trackers[seq_slot].truncate(cur);
+            return;
+        }
+        let _ = view.backend.reset_seq(seq_slot);
+        view.trackers[seq_slot] = SeqSlotTracker::default();
+    }
+}
+
+pub(crate) struct DeepSeekV4Host<'a>(pub(crate) &'a CalderaEngine);
+
+impl BackendSlotHost<DeepSeekV4Model> for DeepSeekV4Host<'_> {
+    impl_engine_host_common!(keep);
+    impl_gpu_with_runtime!(DeepSeekV4Model, DeepSeekV4);
+
+    fn interactive_pair_window(&self) -> Duration {
+        Duration::from_millis(25)
+    }
+
+    fn prefill_quantum_tokens(&self) -> usize {
+        caldera_models::deepseek_v4::forward::DS41_MAX_PREFILL_CHUNK
+    }
+
+    fn prefill_max_solo_chunk_tokens(&self) -> usize {
+        caldera_models::deepseek_v4::forward::DS41_MAX_PREFILL_CHUNK
+    }
+
+    fn min_utility_ratio(&self) -> f64 {
+        0.60
+    }
+
+    fn effective_spec_depth(&self, policy_spec_depth: usize, max_draft_depth: usize) -> usize {
+        if policy_spec_depth == 3 && max_draft_depth > 3 {
+            max_draft_depth
+        } else {
+            policy_spec_depth.min(max_draft_depth)
+        }
+    }
+
+    fn prefill_trace_override(
+        &self,
+        view: &mut BackendRuntimeView<'_, DeepSeekV4Model>,
+        seq_slot: usize,
+        prompt_tokens: &[u32],
+        matched_len: usize,
+        media: &[EncodedMediaSpan],
+        capture_trace: bool,
+    ) -> Option<Result<(ForwardStepOutput, Option<CapturedTrace>), EngineError>> {
+        let mut tap = build_tap_from_settings(&view.debug_taps, capture_trace);
+        let run = (|| -> Result<(ForwardStepOutput, Option<CapturedTrace>), EngineError> {
+            let suffix = &prompt_tokens[matched_len..];
+            if matched_len == 0 {
+                view.backend.reset_seq(seq_slot)?;
+            }
+            let out = view
+                .backend
+                .forward_with_tap(seq_slot, suffix, media, &mut tap)?;
+            let n = suffix.len();
+            let v = view.backend.meta().vocab_size;
+            let final_logits = out.logits[(n - 1) * v..n * v].to_vec();
+            let trace = CapturedTrace {
+                model_id: view.backend.topology().model_id.clone(),
+                prompt_tokens: prompt_tokens.to_vec(),
+                hidden_size: view.backend.meta().hidden_size as u32,
+                vocab_size: v as u32,
+                layers: out.layers,
+                final_logits: final_logits.clone(),
+            };
+            Ok((
+                ForwardStepOutput {
+                    logits_f32: Some(final_logits),
+                    argmax_token: out.argmax_token,
+                    p_max: out.p_max,
+                    expert_hits: out.expert_hits,
+                    expert_misses: out.expert_misses,
+                },
+                Some(trace),
+            ))
+        })();
+        Some(run)
+    }
+
+    fn exec_paired_spec_b2(
+        &self,
+        view: &mut BackendRuntimeView<'_, DeepSeekV4Model>,
+        slot_a: usize,
+        tok_a: u32,
+        k_a: usize,
+        banned_a: &[u32],
+        slot_b: usize,
+        tok_b: u32,
+        k_b: usize,
+        banned_b: &[u32],
+    ) -> Option<Result<(DecodeStepOut, DecodeStepOut), EngineError>> {
+        if slot_a == slot_b || !view.backend.has_neural_drafter() {
+            return None;
+        }
+        let run = (|| -> Result<(DecodeStepOut, DecodeStepOut), EngineError> {
+            let t_pair = Instant::now();
+            let max_a = k_a.min(3) + 1;
+            let max_b = k_b.min(3) + 1;
+            let (step_a, step_b) = view.backend.speculative_pair_b2_greedy_with_stops(
+                slot_a,
+                tok_a,
+                max_a,
+                banned_a,
+                &view.burst_stop_tokens,
+                slot_b,
+                tok_b,
+                max_b,
+                banned_b,
+                &view.burst_stop_tokens,
+            )?;
+            let n_a = step_a.emitted_tokens.len();
+            let n_b = step_b.emitted_tokens.len();
+            if n_a == 0 || n_b == 0 {
+                return Err(EngineError::Invalid(
+                    "DeepSeek-V4 paired speculative step emitted no tokens".to_string(),
+                ));
+            }
+            view.trackers[slot_a].tokens.push(tok_a);
+            view.trackers[slot_a]
+                .tokens
+                .extend_from_slice(&step_a.emitted_tokens[..n_a - 1]);
+            view.trackers[slot_a].abl4_hash = view.abl4_hash;
+            view.trackers[slot_a].adapter_hash = view.adapter_hash;
+            view.trackers[slot_b].tokens.push(tok_b);
+            view.trackers[slot_b]
+                .tokens
+                .extend_from_slice(&step_b.emitted_tokens[..n_b - 1]);
+            view.trackers[slot_b].abl4_hash = view.abl4_hash;
+            view.trackers[slot_b].adapter_hash = view.adapter_hash;
+
+            view.ngram_index.push(tok_a);
+            for &t in &step_a.emitted_tokens[..n_a - 1] {
+                view.ngram_index.push(t);
+            }
+            view.ngram_index.push(tok_b);
+            for &t in &step_b.emitted_tokens[..n_b - 1] {
+                view.ngram_index.push(t);
+            }
+
+            for st in [&step_a, &step_b] {
+                view.mtp_stats.spec_steps += 1;
+                view.mtp_stats.total_drafts += st.drafted_count as u64;
+                view.mtp_stats.total_accepted += st.accepted_draft_count as u64;
+                view.mtp_stats.neural_spec_steps += 1;
+                view.mtp_stats.neural_drafts += st.drafted_count as u64;
+                view.mtp_stats.neural_accepted += st.accepted_draft_count as u64;
+                if st.drafted_count > 0 && st.accepted_draft_count == st.drafted_count {
+                    view.mtp_stats.full_accepts += 1;
+                } else if st.drafted_count > 0 {
+                    view.mtp_stats.partial_replays += 1;
+                }
+            }
+            view.mtp_stats.verify_ns += t_pair.elapsed().as_nanos() as u64;
+            *view.b2_batches_executed += 1;
+
+            let out_a = DecodeStepOut::GreedyBurst {
+                extra_tokens: step_a.emitted_tokens[..n_a - 1]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &t)| (t, step_a.emitted_pmax.get(i).copied().unwrap_or(1.0)))
+                    .collect(),
+                next: Box::new(DecodeStepOut::Greedy(
+                    step_a.next_anchor,
+                    step_a.emitted_pmax.get(n_a - 1).copied().unwrap_or(1.0),
+                )),
+            };
+            let out_b = DecodeStepOut::GreedyBurst {
+                extra_tokens: step_b.emitted_tokens[..n_b - 1]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &t)| (t, step_b.emitted_pmax.get(i).copied().unwrap_or(1.0)))
+                    .collect(),
+                next: Box::new(DecodeStepOut::Greedy(
+                    step_b.next_anchor,
+                    step_b.emitted_pmax.get(n_b - 1).copied().unwrap_or(1.0),
+                )),
+            };
+            Ok((out_a, out_b))
+        })();
+        Some(run)
+    }
+
+    fn retain_on_complete(
+        &self,
+        view: &mut BackendRuntimeView<'_, DeepSeekV4Model>,
         seq_slot: usize,
         _prompt_len: usize,
         hashes_unchanged: bool,

@@ -171,6 +171,21 @@ impl BasaltArchRegistry {
                 is_moe: true,
             },
             ArchDescriptor {
+                canonical_name: "deepseek_v41".to_string(),
+                aliases: vec![
+                    "deepseek41".to_string(),
+                    "deepseek_v4_1".to_string(),
+                    "deepseekv41".to_string(),
+                ],
+                family: ArchFamily::DeepSeekMla,
+                attention: AttentionKind::MlaLatent,
+                recurrent: RecurrentKind::None,
+                pos_encoding: PosEncodingKind::DecoupledRopeMla,
+                default_kv_slot: DefaultKvSlotHint::MlaLatent,
+                default_dialect_hint: "deepseek_v41_dsml".to_string(),
+                is_moe: true,
+            },
+            ArchDescriptor {
                 canonical_name: "gemma4".to_string(),
                 aliases: vec![
                     "gemma_4".to_string(),
@@ -452,6 +467,24 @@ mod tests {
                 ArchFamily::DeepSeekMla,
                 DefaultKvSlotHint::MlaLatent,
                 "deepseek_dsml",
+            ),
+            (
+                "deepseek41",
+                ArchFamily::DeepSeekMla,
+                DefaultKvSlotHint::MlaLatent,
+                "deepseek_v41_dsml",
+            ),
+            (
+                "deepseek_v41",
+                ArchFamily::DeepSeekMla,
+                DefaultKvSlotHint::MlaLatent,
+                "deepseek_v41_dsml",
+            ),
+            (
+                "deepseek-v4.1",
+                ArchFamily::DeepSeekMla,
+                DefaultKvSlotHint::MlaLatent,
+                "deepseek_v41_dsml",
             ),
             (
                 "gemma4",

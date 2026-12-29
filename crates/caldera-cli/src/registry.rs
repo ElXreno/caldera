@@ -3,8 +3,9 @@ use crate::service_adapter::daemon_snapshot_to_telemetry;
 use crate::{AuxModelsHost, EngineService};
 use caldera_codec::LoopBreakerMode;
 use caldera_core::{
-    BackendMode, CalderaEngine, DaemonRuntime, DaemonRuntimeConfig, EngineError, PolicyConfig,
-    is_basalt_path, is_gguf_path,
+    BackendMode, CalderaEngine, DaemonRuntime, DaemonRuntimeConfig, DeepSeekV4Sidecars,
+    EngineError, PolicyConfig, is_basalt_path, is_deepseek_v4_gguf, is_deepseek_v4_path,
+    is_gguf_path,
 };
 use caldera_cuda::{VRAM_BROKER_SLAB_BYTES, VramBrokerConfig};
 use caldera_formats::{BasaltFile, GgufFile};
@@ -135,6 +136,26 @@ pub struct RegistryModelConfig {
     pub idle_demote_secs: Option<u64>,
     #[serde(default)]
     pub idle_unload_secs: Option<u64>,
+    #[serde(default)]
+    pub exl3_experts: Option<PathBuf>,
+    #[serde(default)]
+    pub exl3_mirror: Option<PathBuf>,
+    #[serde(default)]
+    pub rank: Option<PathBuf>,
+    #[serde(default)]
+    pub engram: Vec<PathBuf>,
+    #[serde(default)]
+    pub dspark: Option<PathBuf>,
+    #[serde(default)]
+    pub dspark_exl3: Option<PathBuf>,
+    #[serde(default)]
+    pub mmproj: Option<PathBuf>,
+    #[serde(default)]
+    pub dense_requant: Option<String>,
+    #[serde(default)]
+    pub route_bias: Option<f32>,
+    #[serde(default)]
+    pub route_bias_file: Option<f32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -458,6 +479,26 @@ fn estimate_model_min_vram_bytes(entry: &ResolvedModelEntry) -> usize {
     if is_gguf_path(path)
         && let Ok(gguf) = GgufFile::open(path)
     {
+        if is_deepseek_v4_gguf(&gguf) {
+            let mut dense_bytes = 0u64;
+            for (name, meta) in &gguf.tensor_meta {
+                if name != "token_embd.weight" {
+                    dense_bytes = dense_bytes.saturating_add(meta.byte_len);
+                }
+            }
+            let dspark_extra =
+                if entry.policy.use_mtp && entry.policy.deepseek_v4.dspark_exl3.is_some() {
+                    3u64 << 30
+                } else {
+                    0
+                };
+            let floor = (12u64 << 30).saturating_add(dspark_extra);
+            let est = dense_bytes
+                .saturating_add(4u64 << 30)
+                .saturating_add(dspark_extra)
+                .max(floor);
+            return usize::try_from(est).unwrap_or(usize::MAX);
+        }
         if HybridMoeGgufModel::is_hybrid_moe_gguf(&gguf) {
             let mut dense_bytes = 0u64;
             for (name, meta) in &gguf.tensor_meta {
@@ -545,6 +586,34 @@ fn estimate_model_host_ram_bytes(entry: &ResolvedModelEntry, cpu_only: bool) -> 
     if is_gguf_path(path)
         && let Ok(gguf) = GgufFile::open(path)
     {
+        if is_deepseek_v4_gguf(&gguf) {
+            let token_embd_bytes = gguf
+                .tensor_meta("token_embd.weight")
+                .map_or(0, |m| m.byte_len);
+            let mmproj_bytes = entry
+                .policy
+                .deepseek_v4
+                .mmproj
+                .as_deref()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map_or(0, |m| m.len());
+            if let Some(ref exl3_path) = entry.policy.deepseek_v4.exl3_experts {
+                let default_cap = 68u64 << 30;
+                let total = match std::fs::metadata(exl3_path).ok() {
+                    Some(meta) => meta
+                        .len()
+                        .saturating_add(token_embd_bytes)
+                        .saturating_add(mmproj_bytes)
+                        .saturating_add(2u64 << 30),
+                    None => default_cap,
+                };
+                return match entry.policy.max_ram_gib {
+                    Some(g) => total.min(g << 30),
+                    None => total.min(default_cap),
+                };
+            }
+            return cap_override(token_embd_bytes.saturating_add(mmproj_bytes));
+        }
         if HybridMoeGgufModel::is_hybrid_moe_gguf(&gguf) {
             let mut host_bytes = 0u64;
             for (name, meta) in &gguf.tensor_meta {
@@ -636,15 +705,18 @@ fn build_resolved_entries(cfg: &ServeConfig) -> Result<Vec<ResolvedModelEntry>, 
         }
 
         let is_basalt = is_basalt_path(&m.model);
+        let is_ds41 = is_deepseek_v4_path(&m.model);
         let mut policy = PolicyConfig::default_for(m.model.clone());
-        policy.ctx_size = m
-            .ctx_size
-            .unwrap_or(if is_basalt { policy.ctx_size } else { 32_768 });
+        policy.ctx_size = m.ctx_size.unwrap_or(if is_basalt || is_ds41 {
+            policy.ctx_size
+        } else {
+            32_768
+        });
         let kv_dtype = match m.kv_dtype.as_deref() {
             Some(s) => Some(parse_kv_dtype(s)?),
             None => None,
         };
-        policy.kv_dtype = kv_dtype.unwrap_or(if is_basalt {
+        policy.kv_dtype = kv_dtype.unwrap_or(if is_basalt || is_ds41 {
             policy.kv_dtype
         } else {
             DType::Bf16
@@ -654,7 +726,7 @@ fn build_resolved_entries(cfg: &ServeConfig) -> Result<Vec<ResolvedModelEntry>, 
         let resolved_lb = match m.loop_breaker.as_deref() {
             Some(s) => parse_loop_breaker(s)?,
             None => {
-                if is_basalt {
+                if is_basalt || is_ds41 {
                     LoopBreakerMode::Nudge
                 } else {
                     LoopBreakerMode::Observe
@@ -692,6 +764,32 @@ fn build_resolved_entries(cfg: &ServeConfig) -> Result<Vec<ResolvedModelEntry>, 
         }
         policy.park_dir = m.park_dir.clone();
         policy.idle_unload_secs = 0;
+        if let Some(rb) = m.route_bias
+            && !rb.is_finite()
+        {
+            return Err(format!("model '{id}': route_bias must be finite"));
+        }
+        if let Some(rbf) = m.route_bias_file
+            && !rbf.is_finite()
+        {
+            return Err(format!("model '{id}': route_bias_file must be finite"));
+        }
+        policy.deepseek_v4 = DeepSeekV4Sidecars {
+            exl3_experts: m.exl3_experts.clone(),
+            exl3_mirror: m.exl3_mirror.clone(),
+            rank: m.rank.clone(),
+            engram: m.engram.clone(),
+            dspark: m.dspark.clone(),
+            dspark_exl3: m.dspark_exl3.clone(),
+            mmproj: m.mmproj.clone(),
+            dense_requant: m.dense_requant.clone(),
+            route_bias: m.route_bias,
+            route_bias_file: m.route_bias_file,
+        };
+        policy
+            .deepseek_v4
+            .resolve_dense_requant_q6k()
+            .map_err(|e| format!("model '{id}': {e}"))?;
 
         let idle_demote_secs = m.idle_demote_secs.or(cfg.idle_demote_secs).unwrap_or(0);
         let idle_unload_secs = m.idle_unload_secs.or(cfg.idle_unload_secs).unwrap_or(0);
@@ -1376,7 +1474,14 @@ impl ModelRegistryService {
         }
         match demote_slot_inner(&peer_slot, true) {
             Ok(changed) => changed,
-            Err(_) => {
+            Err(e) => {
+                log_warn(
+                    "registry",
+                    &format!(
+                        "demote peer model=\"{}\" failed, unloading to cold: {e}",
+                        peer_slot.entry.id
+                    ),
+                );
                 let (unloaded, _) = unload_slot_inner(&peer_slot, false);
                 unloaded
             }
@@ -3579,5 +3684,106 @@ mod tests {
         assert_eq!(evicted, 1);
         assert_eq!(svc.slot_state("qwen4"), Some(ModelSlotState::Cold));
         assert_eq!(svc.slot_state("glimmer"), Some(ModelSlotState::WarmRam));
+    }
+
+    #[test]
+    fn registry_parses_deepseek_v4_sidecars_and_estimates_vram_and_host_ram() {
+        let dir = std::env::temp_dir().join(format!("caldera_reg_ds41_est_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let gguf_path = dir.join("ds41.gguf");
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"GGUF");
+        raw.extend_from_slice(&3u32.to_le_bytes());
+        raw.extend_from_slice(&0u64.to_le_bytes());
+        raw.extend_from_slice(&1u64.to_le_bytes());
+        let key = "general.architecture";
+        raw.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        raw.extend_from_slice(key.as_bytes());
+        raw.extend_from_slice(&(caldera_formats::GgufValueType::String as u32).to_le_bytes());
+        let val = "deepseek41";
+        raw.extend_from_slice(&(val.len() as u64).to_le_bytes());
+        raw.extend_from_slice(val.as_bytes());
+        while !raw.len().is_multiple_of(32) {
+            raw.push(0);
+        }
+        std::fs::write(&gguf_path, &raw).unwrap();
+
+        let cfg: ServeConfig = serde_json::from_value(json!({
+            "models": [
+                {
+                    "id": "ds41-dspark",
+                    "model": gguf_path.display().to_string(),
+                    "exl3_experts": "/nonexistent/experts.exl3e",
+                    "exl3_mirror": "/nonexistent/experts.mirror",
+                    "rank": "/nonexistent/rank.bin",
+                    "engram": ["/nonexistent/engram-a", "/nonexistent/engram-b"],
+                    "dspark": "/nonexistent/dspark.gguf",
+                    "dspark_exl3": "/nonexistent/dspark.exl3",
+                    "mmproj": "/nonexistent/mmproj.gguf",
+                    "dense_requant": "q6_k",
+                    "route_bias": 0.125,
+                    "route_bias_file": 0.25
+                },
+                {
+                    "id": "ds41-no-mtp",
+                    "model": gguf_path.display().to_string(),
+                    "exl3_experts": "/nonexistent/experts.exl3e",
+                    "dspark": "/nonexistent/dspark.gguf",
+                    "dspark_exl3": "/nonexistent/dspark.exl3",
+                    "no_mtp": true,
+                    "max_ram_gib": 54
+                }
+            ]
+        }))
+        .unwrap();
+
+        let entries = build_resolved_entries(&cfg).unwrap();
+        assert_eq!(entries.len(), 2);
+
+        let e0 = &entries[0];
+        assert_eq!(e0.policy.kv_dtype, DType::NvFp4);
+        assert_eq!(e0.policy.ctx_size, 262_144);
+        assert_eq!(e0.policy.spec_depth, 5);
+        assert!(e0.policy.use_mtp);
+        assert_eq!(
+            e0.policy.deepseek_v4.exl3_experts.as_deref(),
+            Some(Path::new("/nonexistent/experts.exl3e"))
+        );
+        assert_eq!(
+            e0.policy.deepseek_v4.exl3_mirror.as_deref(),
+            Some(Path::new("/nonexistent/experts.mirror"))
+        );
+        assert_eq!(
+            e0.policy.deepseek_v4.rank.as_deref(),
+            Some(Path::new("/nonexistent/rank.bin"))
+        );
+        assert_eq!(e0.policy.deepseek_v4.engram.len(), 2);
+        assert_eq!(
+            e0.policy.deepseek_v4.dspark.as_deref(),
+            Some(Path::new("/nonexistent/dspark.gguf"))
+        );
+        assert_eq!(
+            e0.policy.deepseek_v4.dspark_exl3.as_deref(),
+            Some(Path::new("/nonexistent/dspark.exl3"))
+        );
+        assert_eq!(
+            e0.policy.deepseek_v4.mmproj.as_deref(),
+            Some(Path::new("/nonexistent/mmproj.gguf"))
+        );
+        assert_eq!(e0.policy.deepseek_v4.dense_requant.as_deref(), Some("q6_k"));
+        assert_eq!(e0.policy.deepseek_v4.route_bias, Some(0.125));
+        assert_eq!(e0.policy.deepseek_v4.route_bias_file, Some(0.25));
+        assert!(e0.policy.deepseek_v4.resolve_dense_requant_q6k().unwrap());
+
+        assert_eq!(estimate_model_min_vram_bytes(e0), 15usize << 30);
+        assert_eq!(estimate_model_host_ram_bytes(e0, false), 68u64 << 30);
+
+        let e1 = &entries[1];
+        assert!(!e1.policy.use_mtp);
+        assert_eq!(estimate_model_min_vram_bytes(e1), 12usize << 30);
+        assert_eq!(estimate_model_host_ram_bytes(e1, false), 54u64 << 30);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

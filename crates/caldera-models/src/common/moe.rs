@@ -1,4 +1,5 @@
 use crate::ModelError;
+use crate::common::align_up;
 use caldera_cpu::{
     BellExpertKind, BellSourceLayout, CallbackExpertSource, CpuError, ExpertHostSource,
     ExpertWeightSource, FallbackExpertHostSource, MAX_BELL_TASKS, MoeBell, PinnedChunkPtr,
@@ -73,7 +74,9 @@ impl HostEvictionCallback for HostExpertStoreEvictor {
             return 0;
         }
         let before = self.store.mapped_bytes();
-        let capped = target_bytes.min(self.desired_bytes.saturating_sub(before));
+        let chunk_b = self.store.chunk_bytes().max(1);
+        let capped = (target_bytes.min(self.desired_bytes.saturating_sub(before)) / chunk_b)
+            .saturating_mul(chunk_b);
         if capped == 0 {
             return 0;
         }
@@ -440,11 +443,11 @@ pub fn seed_expert_cache_to_vram(
     seeded_slots: Vec<SeededSlot>,
     expert_blob_bytes: usize,
 ) -> Result<(), ModelError> {
-    let mut fallback_pinned: Option<PinnedHostMmap> = None;
     let mut init_leases: Vec<ChunkPinLease> = Vec::with_capacity(256);
     let mut init_dsts: Vec<CuDevicePtr> = Vec::with_capacity(256);
     let mut init_srcs: Vec<*const c_void> = Vec::with_capacity(256);
     let mut init_sizes: Vec<usize> = Vec::with_capacity(256);
+    let mut disk_only: Vec<SeededSlot> = Vec::new();
 
     let flush_batch = |leases: &mut Vec<ChunkPinLease>,
                        dsts: &mut Vec<CuDevicePtr>,
@@ -494,33 +497,7 @@ pub fn seed_expert_cache_to_vram(
                 )?;
             }
         } else {
-            flush_batch(
-                &mut init_leases,
-                &mut init_dsts,
-                &mut init_srcs,
-                &mut init_sizes,
-            )?;
-            if fallback_pinned.is_none() {
-                fallback_pinned = Some(PinnedHostMmap::alloc_and_register(
-                    expert_store.runtime(),
-                    expert_blob_bytes.max(4096),
-                    0,
-                )?);
-            }
-            let stage = fallback_pinned.as_mut().expect("allocated above");
-            disk_fallback.read_expert(
-                slot_info.layer,
-                slot_info.expert_id,
-                &mut stage.as_bytes_mut()[..expert_blob_bytes],
-            )?;
-            rt.copy_htod_pinned_async(
-                slot_info.dst_device_ptr,
-                stage,
-                0,
-                expert_blob_bytes,
-                rt.copy_stream,
-            )?;
-            rt.blocking_sync_copy()?;
+            disk_only.push(slot_info);
         }
     }
     flush_batch(
@@ -529,6 +506,64 @@ pub fn seed_expert_cache_to_vram(
         &mut init_srcs,
         &mut init_sizes,
     )?;
+
+    if disk_only.is_empty() {
+        return Ok(());
+    }
+
+    disk_only.sort_unstable_by_key(|s| (s.layer, s.expert_id));
+    let slot_stride = align_up(expert_blob_bytes.max(1), 4096);
+    let batch_n = ((128 << 20) / slot_stride)
+        .clamp(1, 16)
+        .min(disk_only.len());
+    let bank_bytes = batch_n * slot_stride;
+    let store_rt = expert_store.runtime();
+    let mut banks = [
+        PinnedHostMmap::alloc_and_register(store_rt, bank_bytes, 0)?,
+        PinnedHostMmap::alloc_and_register(store_rt, bank_bytes, 0)?,
+    ];
+    let evs = [
+        OwnedCuEvent::new_blocking(store_rt)?,
+        OwnedCuEvent::new_blocking(store_rt)?,
+    ];
+    let mut in_flight = [false; 2];
+    let mut cur = 0usize;
+
+    let res: Result<(), ModelError> = (|| {
+        for chunk in disk_only.chunks(batch_n) {
+            if in_flight[cur] {
+                evs[cur].synchronize()?;
+                in_flight[cur] = false;
+            }
+            {
+                let bank_slice = &mut banks[cur].as_bytes_mut()[..chunk.len() * slot_stride];
+                let mut reqs: Vec<(usize, usize, &mut [u8])> = chunk
+                    .iter()
+                    .zip(bank_slice.chunks_exact_mut(slot_stride))
+                    .map(|(slot, slice)| {
+                        (slot.layer, slot.expert_id, &mut slice[..expert_blob_bytes])
+                    })
+                    .collect();
+                let _ = disk_fallback.read_experts_multi_layer(&mut reqs)?;
+            }
+            for (i, slot) in chunk.iter().enumerate() {
+                rt.copy_htod_pinned_async(
+                    slot.dst_device_ptr,
+                    &banks[cur],
+                    i * slot_stride,
+                    expert_blob_bytes,
+                    rt.copy_stream,
+                )?;
+            }
+            evs[cur].record(rt.copy_stream)?;
+            in_flight[cur] = true;
+            cur ^= 1;
+        }
+        Ok(())
+    })();
+    let sync_res = rt.blocking_sync_copy();
+    res?;
+    sync_res?;
     Ok(())
 }
 

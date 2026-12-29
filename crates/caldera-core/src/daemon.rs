@@ -718,12 +718,12 @@ impl DaemonRuntime {
         let bell_cores = if let Some(ref requested) = config.bell_cores {
             let inter = intersect_cpu_list(requested, &allowed);
             if inter.is_empty() {
-                intersect_cpu_list(&caps.cpu.e_cores, &allowed)
+                caps.cpu.moe_worker_cores()
             } else {
                 inter
             }
         } else {
-            intersect_cpu_list(&caps.cpu.e_cores, &allowed)
+            caps.cpu.moe_worker_cores()
         };
         let shared_bell = if !bell_cores.is_empty() {
             SharedMoeBell::with_cores(bell_cores, 80, caps.cpu.umwait_max_time)?

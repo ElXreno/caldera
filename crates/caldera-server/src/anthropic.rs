@@ -117,7 +117,7 @@ fn parse_keep_tool_prefix_override(headers: &HeaderMap) -> Option<bool> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnthropicOutputConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_optional_effort")]
     pub effort: Option<String>,
     #[serde(default)]
     pub format: Option<Value>,
@@ -148,7 +148,7 @@ pub struct AnthropicMessageRequest {
     pub thinking: Option<AnthropicThinkingConfig>,
     #[serde(default)]
     pub output_config: Option<AnthropicOutputConfig>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_optional_effort")]
     pub effort: Option<String>,
 }
 
@@ -2272,9 +2272,9 @@ fn parse_anthropic_tool_choice(raw: Option<&Value>) -> Result<ToolChoice, String
 fn resolve_anthropic_reasoning_effort(
     req: &AnthropicMessageRequest,
     thinking_enabled: bool,
-) -> Option<String> {
+) -> Result<Option<String>, String> {
     if !thinking_enabled {
-        return None;
+        return Ok(None);
     }
     let explicit = req
         .output_config
@@ -2284,7 +2284,7 @@ fn resolve_anthropic_reasoning_effort(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     if let Some(eff) = explicit {
-        return Some(eff.to_ascii_lowercase());
+        return crate::normalize_and_validate_reasoning_effort(eff);
     }
     if let Some(budget) = req.thinking.as_ref().and_then(|t| t.budget_tokens) {
         let level = if budget < 2048 {
@@ -2294,9 +2294,9 @@ fn resolve_anthropic_reasoning_effort(
         } else {
             "max"
         };
-        return Some(level.to_string());
+        return Ok(Some(level.to_string()));
     }
-    Some("high".to_string())
+    Ok(Some("high".to_string()))
 }
 
 fn extract_output_format_schema(output_config: Option<&AnthropicOutputConfig>) -> Option<Value> {
@@ -2475,7 +2475,7 @@ fn convert_anthropic_request(
     request_id: String,
 ) -> Result<GenerationRequest, String> {
     let tool_choice = parse_anthropic_tool_choice(req.tool_choice.as_ref())?;
-    let reasoning_effort = resolve_anthropic_reasoning_effort(&req, thinking_enabled);
+    let reasoning_effort = resolve_anthropic_reasoning_effort(&req, thinking_enabled)?;
     let json_schema = extract_output_format_schema(req.output_config.as_ref());
 
     let mut tool_map: HashMap<String, ToolDefinition> = HashMap::with_capacity(req.tools.len());

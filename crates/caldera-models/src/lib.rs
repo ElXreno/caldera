@@ -4,6 +4,7 @@ pub mod backend;
 pub mod common;
 pub mod cpu_aux;
 pub mod cpu_backend;
+pub mod deepseek_v4;
 pub mod dense_gqa;
 pub mod embedder;
 pub mod hybrid_moe;
@@ -16,7 +17,9 @@ pub mod reference_cpu;
 pub mod reranker;
 
 use caldera_cuda::CudaError;
-use caldera_formats::{FormatError, HfModelConfig, HfModelFamily, SafetensorsModel};
+use caldera_formats::{
+    DeepSeek41GgufMeta, FormatError, HfModelConfig, HfModelFamily, SafetensorsModel,
+};
 use caldera_hal::DType;
 use caldera_kv::KvError;
 use serde::{Deserialize, Serialize};
@@ -33,6 +36,10 @@ pub use backend::{
 };
 pub use cpu_aux::{CpuEmbedderModel, CpuRerankerModel};
 pub use cpu_backend::{CpuDenseGqaBackend, dequantize_row_to_f32, dot_row_f32};
+pub use deepseek_v4::{
+    CpuDeepSeekV4Ref, DeepSeekV4ForwardOutput, DeepSeekV4LoadOptions, DeepSeekV4Model,
+    DeepSeekV4PhaseProfile, DeepSeekV4SpecStepResult,
+};
 pub use dense_gqa::{DenseGqaModel, DenseGqaScratch};
 pub use embedder::{
     AuxQwen3Config, CpuEmbedderRef, EmbedBatchResult, EmbedderModel, GgufBpeTokenizer,
@@ -85,6 +92,8 @@ pub enum ModelError {
     MissingTensor(String),
     #[error("shape mismatch: {0}")]
     ShapeMismatch(String),
+    #[error("generation cancelled")]
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +103,7 @@ pub enum ModelArch {
     Mistral5Hybrid,
     MuseGlimmerHybrid,
     Qwen4Hybrid,
+    DeepSeekV4Hybrid,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -265,6 +275,44 @@ impl ModelConfig {
             sparse_top_k: cfg.qsa_idx_top_k,
             max_context_len: cfg.context_length,
             weight_dtype: DType::NvFp4,
+            kv_dtype,
+        }
+    }
+
+    pub fn from_deepseek_v4(
+        model_id: impl Into<String>,
+        meta: &DeepSeek41GgufMeta,
+        max_context_len: usize,
+        kv_dtype: DType,
+    ) -> Self {
+        let num_sparse_mqa_layers = meta.compress_ratios.iter().filter(|&&r| r > 0).count();
+        let shared_ff = meta.num_shared_experts.max(1) * meta.moe_intermediate_size;
+        Self {
+            model_id: model_id.into(),
+            arch: ModelArch::DeepSeekV4Hybrid,
+            model_family: HfModelFamily::Llama,
+            vocab_size: meta.vocab_size,
+            hidden_size: meta.hidden_size,
+            intermediate_size: shared_ff,
+            moe_intermediate_size: Some(meta.moe_intermediate_size),
+            num_layers: meta.num_layers,
+            num_q_heads: meta.num_attention_heads,
+            num_kv_heads: meta.num_kv_heads,
+            head_dim: meta.head_dim,
+            rms_norm_eps: meta.rms_norm_eps,
+            rope_theta: meta.yarn.rope_theta,
+            tie_word_embeddings: false,
+            attention_bias: false,
+            qk_norm: true,
+            sliding_window: Some(meta.sliding_window),
+            tensor_prefix: "blk.".to_string(),
+            num_experts: meta.num_experts,
+            top_k: meta.num_experts_per_tok,
+            num_gdp_layers: 0,
+            num_sparse_mqa_layers,
+            sparse_top_k: meta.indexer_topk,
+            max_context_len,
+            weight_dtype: DType::Q8_0,
             kv_dtype,
         }
     }

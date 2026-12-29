@@ -1,14 +1,15 @@
 use crate::registry::ModelRegistryService;
 use caldera_codec::{
-    ChatCodec, ChatDialect, ChatRenderRequest, CodecError, GrammarEngine, ImageAttachment,
-    LazyGrammarConfig, LazyGrammarController, LoopBreakerMode, MaskActionRef, ParseEvent,
-    RecoveryAction, StreamingToolParser, TokenAllowCheck, ToolParserConfig,
+    ChatCodec, ChatDialect, ChatRenderRequest, CodecError, DS41_DSML_TOKEN, DS41_IMAGE_PLACEHOLDER,
+    DeepSeekV41ReasoningEffort, GrammarEngine, ImageAttachment, LazyGrammarConfig,
+    LazyGrammarController, LoopBreakerMode, MaskActionRef, ParseEvent, RecoveryAction,
+    StreamingToolParser, TokenAllowCheck, ToolParserConfig, parse_deepseek_v41_reasoning_effort,
     unclosed_think_close_tag, validate_image_bytes,
 };
 use caldera_core::daemon::DaemonRuntimeHook;
 use caldera_core::{
     CalderaEngine, DaemonRuntime, DaemonRuntimeSnapshot, DebugTapSettings, EngineError,
-    GpuTokenConstraintCheck, LogitConstraintProvider, RequestPriority, SamplingParams,
+    GpuTokenConstraintCheck, LogitConstraintProvider, MediaInput, RequestPriority, SamplingParams,
     TokenConstraint, TokenStepDecision, sample_logits_constrained,
 };
 use caldera_cuda::{CudaRuntime, DeviceRuntimeLease, NvrtcGemmBackend, VramBroker};
@@ -2080,6 +2081,7 @@ impl EngineService {
             Some(tags.tool_call_open),
             Some(tags.think_close),
             tags.alt_think_close,
+            (codec.dialect() == ChatDialect::DeepSeekV41).then_some(DS41_DSML_TOKEN),
         ]
         .into_iter()
         .flatten()
@@ -2761,6 +2763,54 @@ impl InferenceService for EngineService {
                 "active model does not support image inputs".to_string(),
             ));
         }
+        if !prompt_images.is_empty() && self.codec.dialect() == ChatDialect::DeepSeekV41 {
+            let codec_img_id = self
+                .codec
+                .encode(DS41_IMAGE_PLACEHOLDER)
+                .ok()
+                .and_then(|v| (v.len() == 1).then_some(v[0]))
+                .or_else(|| self.engine.vision_placeholder_token_id())
+                .ok_or_else(|| {
+                    ServerError::BadRequest(
+                        "deepseek-v41 codec missing image placeholder token".to_string(),
+                    )
+                })?;
+            let mut planned_list = Vec::with_capacity(prompt_images.len());
+            for img in &prompt_images {
+                let planned = self
+                    .engine
+                    .plan_media(&MediaInput::Image {
+                        bytes: img.bytes.clone(),
+                        media_type: img.media_type.clone(),
+                    })
+                    .map_err(|e| ServerError::BadRequest(e.to_string()))?;
+                planned_list.push(planned);
+            }
+            let mut expanded = Vec::with_capacity(prompt_tokens.len());
+            let mut img_idx = 0usize;
+            for &tok in &prompt_tokens {
+                if tok == codec_img_id {
+                    let planned = planned_list.get(img_idx).ok_or_else(|| {
+                        ServerError::BadRequest(
+                            "prompt contains more image placeholders than attached images"
+                                .to_string(),
+                        )
+                    })?;
+                    expanded.extend_from_slice(&planned.expanded_placeholder_tokens);
+                    img_idx += 1;
+                } else {
+                    expanded.push(tok);
+                }
+            }
+            if img_idx != planned_list.len() {
+                return Err(ServerError::BadRequest(format!(
+                    "prompt contained {} image placeholders for {} images",
+                    img_idx,
+                    planned_list.len()
+                )));
+            }
+            prompt_tokens = expanded;
+        }
         if prompt_tokens.is_empty() {
             let fallback = if self.codec.dialect() == ChatDialect::MistralTekken {
                 1
@@ -2782,6 +2832,15 @@ impl InferenceService for EngineService {
         let disable_mistral_think = dialect == ChatDialect::MistralTekken
             && !req.enable_thinking
             && matches!(req.reasoning_effort.as_deref(), None | Some("none"));
+        let disable_ds41_think = dialect == ChatDialect::DeepSeekV41
+            && (!req.enable_thinking
+                || req.reasoning_effort.as_deref().is_some_and(|e| {
+                    matches!(
+                        parse_deepseek_v41_reasoning_effort(e),
+                        Ok(DeepSeekV41ReasoningEffort::Disabled)
+                    )
+                }));
+        let disable_think = disable_mistral_think || disable_ds41_think;
         let mut persistent_banned = Vec::new();
         if disable_mistral_think {
             for tag in [Some(tags.think_open), tags.alt_think_open]
@@ -2806,7 +2865,7 @@ impl InferenceService for EngineService {
         let start_think_close = unclosed_think_close_tag(dialect, &rendered_prompt);
         let step0_allowed: Option<Vec<u32>> = match &req.tool_choice {
             ToolChoice::Any | ToolChoice::Tool(_)
-                if req.enable_thinking && !disable_mistral_think && start_think_close.is_none() =>
+                if req.enable_thinking && !disable_think && start_think_close.is_none() =>
             {
                 let mut allowed = Vec::new();
                 for tag in [
@@ -2915,16 +2974,16 @@ impl InferenceService for EngineService {
                 parser_cfg.stream_tools = req.stream;
                 parser_cfg.loop_breaker_mode = loop_mode;
                 parser_cfg.json_answer = req.json_schema.is_some();
-                parser_cfg.enable_thinking = req.enable_thinking && !disable_mistral_think;
+                parser_cfg.enable_thinking = req.enable_thinking && !disable_think;
                 parser_cfg.stop_on_tool_prefix = req.keep_tool_prefix
                     || (req.tool_choice == ToolChoice::None && !req.prompt_tools.is_empty());
                 let mut parser =
                     StreamingToolParser::from_rendered_prompt(parser_cfg, &rendered_prompt);
 
                 let allow_thinking_first = req.enable_thinking
-                    && !disable_mistral_think
+                    && !disable_think
                     && (start_think_close.is_some() || step0_allowed.is_some());
-                let thinking_enabled_eff = req.enable_thinking && !disable_mistral_think;
+                let thinking_enabled_eff = req.enable_thinking && !disable_think;
 
                 let grammar_ctrl = RefCell::new(if let Some(ref ge) = grammar_engine {
                     let built = if !active_tools.is_empty() {
@@ -3068,8 +3127,7 @@ impl InferenceService for EngineService {
                                 pending_banned_tokens.borrow_mut().push(ban);
                             }
                             RecoveryAction::ForceCloseThinkAndRollback { rollback_tokens } => {
-                                let thinking_streamed =
-                                    req.enable_thinking && !disable_mistral_think;
+                                let thinking_streamed = req.enable_thinking && !disable_think;
                                 let effective_rb = if thinking_streamed { 0 } else { rollback_tokens };
                                 if effective_rb == 0 {
                                     for ev in step_out.events {
@@ -3227,7 +3285,7 @@ impl InferenceService for EngineService {
                                     }
                                 }
                                 ParseEvent::ThinkingDelta(t) => {
-                                    if req.enable_thinking && !disable_mistral_think {
+                                    if req.enable_thinking && !disable_think {
                                         emitted_any_client_event = true;
                                     }
                                     if !t.is_empty() {

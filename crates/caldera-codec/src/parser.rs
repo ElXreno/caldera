@@ -124,6 +124,31 @@ struct ActiveXmlToolStream {
 }
 
 #[derive(Debug, Clone)]
+struct ActiveDsmlParam {
+    name: String,
+    is_string: bool,
+    raw_buf: String,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveDsmlInvoke {
+    index: usize,
+    id: String,
+    name: String,
+    args: serde_json::Map<String, Value>,
+    emitted_any_param: bool,
+    streamed_start: bool,
+    active_param: Option<ActiveDsmlParam>,
+}
+
+#[derive(Debug, Clone)]
+struct DsmlStreamState {
+    buf: String,
+    emitted_any_call: bool,
+    current_invoke: Option<ActiveDsmlInvoke>,
+}
+
+#[derive(Debug, Clone)]
 enum ParserState {
     Normal,
     Thinking {
@@ -140,6 +165,7 @@ enum ParserState {
         array_emitted_any: bool,
         streamed: Option<ActiveStreamedTool>,
     },
+    BufferingDsmlTool(DsmlStreamState),
 }
 
 pub struct StreamingToolParser {
@@ -250,7 +276,9 @@ impl StreamingToolParser {
         }
         matches!(
             self.state,
-            ParserState::BufferingTaggedTool { .. } | ParserState::BufferingMistralTool { .. }
+            ParserState::BufferingTaggedTool { .. }
+                | ParserState::BufferingMistralTool { .. }
+                | ParserState::BufferingDsmlTool(_)
         )
     }
 
@@ -311,6 +339,7 @@ impl StreamingToolParser {
             let has_buffered_bytes = match &self.state {
                 ParserState::BufferingTaggedTool { buf, .. } => !buf.is_empty(),
                 ParserState::BufferingMistralTool { buf, .. } => !buf.is_empty(),
+                ParserState::BufferingDsmlTool(ds) => !ds.buf.is_empty(),
                 _ => false,
             };
             if was_in_tool || has_buffered_bytes {
@@ -434,6 +463,19 @@ impl StreamingToolParser {
                     });
                 }
             }
+            ParserState::BufferingDsmlTool(ds) => {
+                let clean =
+                    ds.emitted_any_call && ds.current_invoke.is_none() && ds.buf.trim().is_empty();
+                ds.buf.clear();
+                ds.current_invoke = None;
+                self.tool_tokens_buffered = 0;
+                self.state = ParserState::Normal;
+                if !clean {
+                    events.push(ParseEvent::ToolCallAborted {
+                        had_prior_output: self.had_prior_output,
+                    });
+                }
+            }
         }
         events
     }
@@ -446,6 +488,13 @@ impl StreamingToolParser {
                 ..
             } => streamed.is_some() || xml_stream.is_some(),
             ParserState::BufferingMistralTool { streamed, .. } => streamed.is_some(),
+            ParserState::BufferingDsmlTool(ds) => {
+                ds.emitted_any_call
+                    || ds
+                        .current_invoke
+                        .as_ref()
+                        .is_some_and(|inv| inv.streamed_start)
+            }
             _ => false,
         }
     }
@@ -480,6 +529,11 @@ impl StreamingToolParser {
                     *array_emitted_any = false;
                     *streamed = None;
                 }
+                ParserState::BufferingDsmlTool(ds) => {
+                    ds.buf.clear();
+                    ds.emitted_any_call = false;
+                    ds.current_invoke = None;
+                }
                 _ => {}
             }
             RecoveryAction::RollbackAndRetryTool {
@@ -510,6 +564,9 @@ impl StreamingToolParser {
                 }
                 ParserState::BufferingMistralTool { buf, .. } => {
                     buf.push_str(text);
+                }
+                ParserState::BufferingDsmlTool(ds) => {
+                    ds.buf.push_str(text);
                 }
             }
         }
@@ -570,7 +627,13 @@ impl StreamingToolParser {
                                 self.tool_tokens_buffered = 0;
                                 self.tool_nudges_used = 0;
                                 self.tool_retries_used = 0;
-                                if tags.tool_call_close.is_some() {
+                                if self.config.dialect == ChatDialect::DeepSeekV41 {
+                                    self.state = ParserState::BufferingDsmlTool(DsmlStreamState {
+                                        buf: rest,
+                                        emitted_any_call: false,
+                                        current_invoke: None,
+                                    });
+                                } else if tags.tool_call_close.is_some() {
                                     self.state = ParserState::BufferingTaggedTool {
                                         buf: rest,
                                         streamed: None,
@@ -700,6 +763,14 @@ impl StreamingToolParser {
                 }
                 ParserState::BufferingMistralTool { .. } => {
                     let step = self.step_mistral_tool(events);
+                    match step {
+                        MistralStep::NeedMore => return RecoveryAction::None,
+                        MistralStep::Continue => continue,
+                        MistralStep::Recovery(act) => return act,
+                    }
+                }
+                ParserState::BufferingDsmlTool(_) => {
+                    let step = self.step_dsml_tool(events);
                     match step {
                         MistralStep::NeedMore => return RecoveryAction::None,
                         MistralStep::Continue => continue,
@@ -1043,6 +1114,291 @@ impl StreamingToolParser {
         }
         if let ParserState::BufferingTaggedTool { xml_stream, .. } = &mut self.state {
             *xml_stream = xml;
+        }
+    }
+
+    fn step_dsml_tool(&mut self, events: &mut Vec<ParseEvent>) -> MistralStep {
+        const CALLS_CLOSE: &str = "</\u{ff5c}DSML\u{ff5c} calls>";
+        const INVOKE_OPEN: &str = "<\u{ff5c}DSML\u{ff5c} invoke name=\"";
+        const INVOKE_CLOSE: &str = "</\u{ff5c}DSML\u{ff5c} invoke>";
+        const PARAM_OPEN: &str = "<\u{ff5c}DSML\u{ff5c} parameter name=\"";
+        const PARAM_CLOSE: &str = "</\u{ff5c}DSML\u{ff5c} parameter>";
+
+        let mut ds = match std::mem::replace(&mut self.state, ParserState::Normal) {
+            ParserState::BufferingDsmlTool(state) => state,
+            other => {
+                self.state = other;
+                return MistralStep::NeedMore;
+            }
+        };
+
+        loop {
+            if ds.current_invoke.is_none() {
+                let trimmed_len = ds.buf.len() - ds.buf.trim_start().len();
+                if trimmed_len > 0 {
+                    ds.buf.drain(..trimmed_len);
+                }
+                if ds.buf.is_empty() {
+                    self.state = ParserState::BufferingDsmlTool(ds);
+                    return MistralStep::NeedMore;
+                }
+                if let Some(rest) = ds.buf.strip_prefix(CALLS_CLOSE) {
+                    let rest = rest.to_string();
+                    if !ds.emitted_any_call {
+                        self.state = ParserState::BufferingDsmlTool(ds);
+                        return MistralStep::Recovery(self.escalate_tool_failure(events));
+                    }
+                    self.tool_tokens_buffered = 0;
+                    self.tool_nudges_used = 0;
+                    self.tool_retries_used = 0;
+                    self.state = ParserState::Normal;
+                    self.pending = rest;
+                    return MistralStep::Continue;
+                }
+                if let Some(after_open) = ds.buf.strip_prefix(INVOKE_OPEN) {
+                    let Some(q_pos) = after_open.find('"') else {
+                        if ds.buf.len() > 512 {
+                            self.state = ParserState::BufferingDsmlTool(ds);
+                            return MistralStep::Recovery(self.escalate_tool_failure(events));
+                        }
+                        self.state = ParserState::BufferingDsmlTool(ds);
+                        return MistralStep::NeedMore;
+                    };
+                    let after_q = &after_open[q_pos + 1..];
+                    let Some(gt_pos) = after_q.find('>') else {
+                        if ds.buf.len() > 512 {
+                            self.state = ParserState::BufferingDsmlTool(ds);
+                            return MistralStep::Recovery(self.escalate_tool_failure(events));
+                        }
+                        self.state = ParserState::BufferingDsmlTool(ds);
+                        return MistralStep::NeedMore;
+                    };
+                    let name = dsml_unescape_attr(&after_open[..q_pos]);
+                    let consumed = INVOKE_OPEN.len() + q_pos + 1 + gt_pos + 1;
+                    ds.buf.drain(..consumed);
+                    if !self.is_allowed_tool_name(&name) {
+                        self.state = ParserState::BufferingDsmlTool(ds);
+                        return MistralStep::Recovery(self.escalate_tool_failure(events));
+                    }
+                    let (index, id, streamed_start) = if self.config.stream_tools {
+                        let active = self.reserve_streamed_tool(&name, None, events);
+                        events.push(ParseEvent::ToolCallArgsDelta {
+                            index: active.index,
+                            id: active.id.clone(),
+                            delta: "{".to_string(),
+                        });
+                        (active.index, active.id, true)
+                    } else {
+                        (0, String::new(), false)
+                    };
+                    ds.current_invoke = Some(ActiveDsmlInvoke {
+                        index,
+                        id,
+                        name,
+                        args: serde_json::Map::new(),
+                        emitted_any_param: false,
+                        streamed_start,
+                        active_param: None,
+                    });
+                    continue;
+                }
+                if CALLS_CLOSE.starts_with(ds.buf.as_str())
+                    || INVOKE_OPEN.starts_with(ds.buf.as_str())
+                {
+                    self.state = ParserState::BufferingDsmlTool(ds);
+                    return MistralStep::NeedMore;
+                }
+                self.state = ParserState::BufferingDsmlTool(ds);
+                return MistralStep::Recovery(self.escalate_tool_failure(events));
+            }
+
+            let has_param = ds
+                .current_invoke
+                .as_ref()
+                .is_some_and(|inv| inv.active_param.is_some());
+            if has_param {
+                if let Some(end_pos) = ds.buf.find(PARAM_CLOSE) {
+                    let tail_raw = ds.buf[..end_pos].to_string();
+                    ds.buf.drain(..end_pos + PARAM_CLOSE.len());
+                    let inv = ds.current_invoke.as_mut().unwrap();
+                    let mut param = inv.active_param.take().unwrap();
+                    if param.is_string {
+                        let tail_unescaped =
+                            crate::profile::unescape_dsml_param_value(&tail_raw, PARAM_CLOSE);
+                        if self.config.stream_tools && inv.streamed_start {
+                            let mut delta = json_escape_string_inner(&tail_unescaped);
+                            delta.push('"');
+                            events.push(ParseEvent::ToolCallArgsDelta {
+                                index: inv.index,
+                                id: inv.id.clone(),
+                                delta,
+                            });
+                        }
+                        param.raw_buf.push_str(&tail_unescaped);
+                        inv.args.insert(param.name, Value::String(param.raw_buf));
+                    } else {
+                        param.raw_buf.push_str(&tail_raw);
+                        let unescaped =
+                            crate::profile::unescape_dsml_param_value(&param.raw_buf, PARAM_CLOSE);
+                        let parsed = serde_json::from_str::<Value>(unescaped.trim())
+                            .unwrap_or_else(|_| Value::String(unescaped));
+                        if self.config.stream_tools && inv.streamed_start {
+                            let val_json = serde_json::to_string(&parsed)
+                                .unwrap_or_else(|_| "null".to_string());
+                            events.push(ParseEvent::ToolCallArgsDelta {
+                                index: inv.index,
+                                id: inv.id.clone(),
+                                delta: val_json,
+                            });
+                        }
+                        inv.args.insert(param.name, parsed);
+                    }
+                    continue;
+                }
+
+                let inv = ds.current_invoke.as_mut().unwrap();
+                let param = inv.active_param.as_mut().unwrap();
+                if param.is_string && self.config.stream_tools && inv.streamed_start {
+                    let hold = dsml_param_stream_holdback(&ds.buf, PARAM_CLOSE);
+                    let safe_len = ds.buf.len().saturating_sub(hold);
+                    if safe_len > 0 && ds.buf.is_char_boundary(safe_len) {
+                        let chunk: String = ds.buf.drain(..safe_len).collect();
+                        let unescaped =
+                            crate::profile::unescape_dsml_param_value(&chunk, PARAM_CLOSE);
+                        if !unescaped.is_empty() {
+                            events.push(ParseEvent::ToolCallArgsDelta {
+                                index: inv.index,
+                                id: inv.id.clone(),
+                                delta: json_escape_string_inner(&unescaped),
+                            });
+                            param.raw_buf.push_str(&unescaped);
+                        }
+                    }
+                }
+                self.state = ParserState::BufferingDsmlTool(ds);
+                return MistralStep::NeedMore;
+            }
+
+            let trimmed_len = ds.buf.len() - ds.buf.trim_start().len();
+            if trimmed_len > 0 {
+                ds.buf.drain(..trimmed_len);
+            }
+            if ds.buf.is_empty() {
+                self.state = ParserState::BufferingDsmlTool(ds);
+                return MistralStep::NeedMore;
+            }
+            if ds.buf.starts_with(INVOKE_CLOSE) {
+                ds.buf.drain(..INVOKE_CLOSE.len());
+                let inv = ds.current_invoke.take().unwrap();
+                if self.config.stream_tools && inv.streamed_start {
+                    events.push(ParseEvent::ToolCallArgsDelta {
+                        index: inv.index,
+                        id: inv.id.clone(),
+                        delta: "}".to_string(),
+                    });
+                }
+                let reserved = inv.streamed_start.then_some((inv.index, inv.id));
+                match self.finalize_tool_call(&inv.name, Value::Object(inv.args), None, reserved) {
+                    Ok(call) => {
+                        self.had_prior_output = true;
+                        self.saw_turn_content = true;
+                        events.push(ParseEvent::ToolCallComplete(call));
+                        ds.emitted_any_call = true;
+                        continue;
+                    }
+                    Err(_) => {
+                        if inv.streamed_start || ds.emitted_any_call {
+                            self.tool_tokens_buffered = 0;
+                            self.tool_nudges_used = 0;
+                            self.state = ParserState::Normal;
+                            events.push(ParseEvent::ToolCallAborted {
+                                had_prior_output: self.had_prior_output,
+                            });
+                            return MistralStep::Recovery(RecoveryAction::AbortToolCall {
+                                had_prior_output: self.had_prior_output,
+                            });
+                        }
+                        self.state = ParserState::BufferingDsmlTool(ds);
+                        return MistralStep::Recovery(self.escalate_tool_failure(events));
+                    }
+                }
+            }
+            if let Some(after_open) = ds.buf.strip_prefix(PARAM_OPEN) {
+                let Some(q_pos) = after_open.find('"') else {
+                    if ds.buf.len() > 512 {
+                        self.state = ParserState::BufferingDsmlTool(ds);
+                        return MistralStep::Recovery(self.escalate_tool_failure(events));
+                    }
+                    self.state = ParserState::BufferingDsmlTool(ds);
+                    return MistralStep::NeedMore;
+                };
+                let after_q = &after_open[q_pos + 1..];
+                let Some(gt_pos) = after_q.find('>') else {
+                    if ds.buf.len() > 512 {
+                        self.state = ParserState::BufferingDsmlTool(ds);
+                        return MistralStep::Recovery(self.escalate_tool_failure(events));
+                    }
+                    self.state = ParserState::BufferingDsmlTool(ds);
+                    return MistralStep::NeedMore;
+                };
+                let key = dsml_unescape_attr(&after_open[..q_pos]);
+                let attrs = &after_q[..gt_pos];
+                let inv_name = ds.current_invoke.as_ref().unwrap().name.clone();
+                let is_string = if attrs.contains("string=\"true\"") {
+                    true
+                } else if attrs.contains("string=\"false\"") {
+                    false
+                } else {
+                    let tool_params = self
+                        .config
+                        .tools
+                        .iter()
+                        .find(|t| t.name == inv_name)
+                        .map(|t| &t.parameters);
+                    let prop_schema =
+                        tool_params.and_then(|root| find_tool_property_schema(root, root, &key, 0));
+                    match prop_schema {
+                        None => true,
+                        Some(_) => {
+                            let (is_text, _) =
+                                xml_schema_text_kinds(tool_params.unwrap(), prop_schema, 0);
+                            is_text
+                        }
+                    }
+                };
+                let consumed = PARAM_OPEN.len() + q_pos + 1 + gt_pos + 1;
+                ds.buf.drain(..consumed);
+                let inv = ds.current_invoke.as_mut().unwrap();
+                if self.config.stream_tools && inv.streamed_start {
+                    let key_json =
+                        serde_json::to_string(&key).unwrap_or_else(|_| "\"\"".to_string());
+                    let prefix = match (inv.emitted_any_param, is_string) {
+                        (false, true) => format!("{key_json}:\""),
+                        (true, true) => format!(",{key_json}:\""),
+                        (false, false) => format!("{key_json}:"),
+                        (true, false) => format!(",{key_json}:"),
+                    };
+                    events.push(ParseEvent::ToolCallArgsDelta {
+                        index: inv.index,
+                        id: inv.id.clone(),
+                        delta: prefix,
+                    });
+                    inv.emitted_any_param = true;
+                }
+                inv.active_param = Some(ActiveDsmlParam {
+                    name: key,
+                    is_string,
+                    raw_buf: String::new(),
+                });
+                continue;
+            }
+            if INVOKE_CLOSE.starts_with(ds.buf.as_str()) || PARAM_OPEN.starts_with(ds.buf.as_str())
+            {
+                self.state = ParserState::BufferingDsmlTool(ds);
+                return MistralStep::NeedMore;
+            }
+            self.state = ParserState::BufferingDsmlTool(ds);
+            return MistralStep::Recovery(self.escalate_tool_failure(events));
         }
     }
 
@@ -1460,7 +1816,39 @@ fn generation_prompt_suffix(dialect: ChatDialect, rendered_prompt: &str) -> Opti
             }
             best_end.map(|end| &rendered_prompt[end..])
         }
+        ChatDialect::DeepSeekV41 => {
+            let header = "<\u{ff5c}Assistant\u{ff5c}>";
+            let pos = rendered_prompt.rfind(header)?;
+            let suffix = &rendered_prompt[pos + header.len()..];
+            if suffix.contains("<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>") {
+                return None;
+            }
+            Some(suffix)
+        }
     }
+}
+
+fn dsml_unescape_attr(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn dsml_param_stream_holdback(tail: &str, param_close: &str) -> usize {
+    let mut hold = partial_suffix_match(tail, &[param_close]);
+    let close_tail = param_close.strip_prefix('<').unwrap_or(param_close);
+    let lt_target = format!("lt;{close_tail}");
+    if let Some(amp_pos) = tail.rfind('&') {
+        let mut rest = &tail[amp_pos + 1..];
+        while let Some(after) = rest.strip_prefix("amp;") {
+            rest = after;
+        }
+        if rest.is_empty() || "amp;".starts_with(rest) || lt_target.starts_with(rest) {
+            hold = hold.max(tail.len() - amp_pos);
+        }
+    }
+    hold
 }
 
 pub fn unclosed_think_close_tag(
@@ -1515,7 +1903,10 @@ fn partial_suffix_match(text: &str, tags: &[&str]) -> usize {
                 break;
             }
             let start = text.len() - len;
-            if text.is_char_boundary(start) && text[start..] == tag[..len] {
+            if text.is_char_boundary(start)
+                && tag.is_char_boundary(len)
+                && text[start..] == tag[..len]
+            {
                 longest = len;
                 break;
             }

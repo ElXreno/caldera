@@ -107,6 +107,15 @@ fn byte_level_tokenizer_json(dialect: ChatDialect) -> String {
             "<|eom|>",
             "<|eot|>",
         ],
+        ChatDialect::DeepSeekV41 => &[
+            "<\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}>",
+            "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>",
+            "<\u{ff5c}User\u{ff5c}>",
+            "<\u{ff5c}Assistant\u{ff5c}>",
+            "<\u{ff5c}System\u{ff5c}>",
+            "<think>",
+            "</think>",
+        ],
     };
     let mut added_tokens = Vec::new();
     for &tok in specials {

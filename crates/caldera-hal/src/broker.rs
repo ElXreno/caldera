@@ -708,6 +708,10 @@ impl HostMemoryBroker {
         guard.evicted_bytes_by_tier
     }
 
+    pub fn max_ram_override(&self) -> Option<u64> {
+        self.inner.config.max_ram_override
+    }
+
     pub fn snapshot(&self) -> HostMemoryBrokerSnapshot {
         let (clients, accounted, evictions_by_tier, mem, last_event) =
             self.inner.clients_snapshot();

@@ -431,6 +431,8 @@ pub struct ProfileDetailReport {
     pub roofline: RooflineReport,
     pub nvml: Option<NvmlBenchSummary>,
     pub fast_paths: FastPathsReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deepseek_v4_phase: Option<caldera_core::DeepSeekV4PhaseProfile>,
 }
 
 impl Default for ProfileDetailReport {
@@ -443,6 +445,7 @@ impl Default for ProfileDetailReport {
             roofline: RooflineReport::default(),
             nvml: None,
             fast_paths: FastPathsReport::default(),
+            deepseek_v4_phase: None,
         }
     }
 }
@@ -651,6 +654,7 @@ pub fn build_profile_detail_report(
             mtp,
             loop_breaker,
         },
+        deepseek_v4_phase: engine.deepseek_v4_detail.clone(),
     }
 }
 
@@ -2410,6 +2414,7 @@ mod tests {
                     terminates: 0,
                 },
             },
+            deepseek_v4_phase: None,
         };
         BenchDetailReport::new(
             sample_bench_report(),
@@ -2809,6 +2814,7 @@ mod tests {
 
         let engine_detail = caldera_core::EngineProfileDetail {
             mistral5_detail: Some(m5_populated),
+            deepseek_v4_detail: None,
             mtp: caldera_core::MtpBenchStats {
                 spec_steps: 10,
                 total_drafts: 20,

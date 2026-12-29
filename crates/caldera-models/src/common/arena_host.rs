@@ -11,13 +11,15 @@ use caldera_cuda::{
     MISTRAL5_HOST_CHUNK_BYTES, OwnedCuEvent, PinnedHostMmap, TwoSidedSuperblockArena, VramBroker,
 };
 use caldera_formats::{BasaltFile, BasaltTensorMeta};
-use caldera_hal::DType;
+use caldera_hal::{DType, RamBudgetController, log_warn, read_mem_snapshot};
 use caldera_io::{DIRECT_IO_ALIGN, DirectFile, DirectUringReader, ReadSpan};
 use caldera_kv::ExpertCacheBank;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
@@ -810,10 +812,14 @@ where
     };
 
     let mut experts_disk_bytes = 0u64;
+    let load_ctrl = RamBudgetController::new(None);
+    let start_snap = read_mem_snapshot();
+    let baseline_swap_free = start_snap.swap_free_bytes;
+    let load_reserve = load_ctrl.load_reserve_bytes(&start_snap);
+    let stop_load = AtomicBool::new(false);
     let mut all_aligned = true;
     for cidx in 0..initial_chunks {
         let (disk_off, payload_bytes) = chunk_spec(cidx)?;
-        experts_disk_bytes = experts_disk_bytes.saturating_add(payload_bytes as u64);
         let aligned_need = payload_bytes.div_ceil(DIRECT_IO_ALIGN) * DIRECT_IO_ALIGN;
         if !disk_off.is_multiple_of(DIRECT_IO_ALIGN as u64) || aligned_need > chunk_bytes {
             all_aligned = false;
@@ -842,9 +848,13 @@ where
         thread::scope(|scope| {
             let mut prep_handles = Vec::with_capacity(n_prep);
             for (w, tx) in prep_txs.into_iter().enumerate() {
+                let stop_ref = &stop_load;
                 prep_handles.push(scope.spawn(move || {
                     let mut cidx = w;
                     while cidx < initial_chunks {
+                        if stop_ref.load(Ordering::Acquire) {
+                            break;
+                        }
                         let remaining_bytes = (initial_chunks - cidx).saturating_mul(chunk_bytes);
                         let res = HostMmapBuffer::alloc(chunk_bytes, remaining_bytes)
                             .map(|mut buf| {
@@ -916,6 +926,23 @@ where
 
             let io_res = (|| -> Result<(), ModelError> {
                 for cidx in 0..initial_chunks {
+                    if cidx > 0
+                        && cidx.is_multiple_of(8)
+                        && let Some(reason) = load_ctrl.load_pressure_stop(
+                            &read_mem_snapshot(),
+                            baseline_swap_free,
+                            load_reserve,
+                        )
+                    {
+                        stop_load.store(true, Ordering::Release);
+                        log_warn(
+                            "ram",
+                            &format!(
+                                "stopped basalt host expert load early: reason={reason} loaded_chunks={cidx}/{initial_chunks}"
+                            ),
+                        );
+                        break;
+                    }
                     let (disk_off, payload_bytes) = chunk_spec(cidx)?;
                     let (got_idx, mut buf) = prep_rxs[cidx % n_prep]
                         .recv()
@@ -937,6 +964,8 @@ where
                                 "short chunk read on chunk {cidx}: got {got} expected {payload_bytes}"
                             )));
                         }
+                        experts_disk_bytes =
+                            experts_disk_bytes.saturating_add(payload_bytes as u64);
                     }
                     perm_tx.send((cidx, payload_bytes, buf)).map_err(|_| {
                         ModelError::InvalidConfig("expert permute worker terminated".into())
@@ -945,6 +974,7 @@ where
                 Ok(())
             })();
 
+            stop_load.store(true, Ordering::Release);
             drop(prep_rxs);
             drop(perm_tx);
             for h in prep_handles {
@@ -961,6 +991,10 @@ where
             Ok::<(), ModelError>(())
         })?;
     } else {
+        for cidx in 0..initial_chunks {
+            let (_, payload_bytes) = chunk_spec(cidx)?;
+            experts_disk_bytes = experts_disk_bytes.saturating_add(payload_bytes as u64);
+        }
         let target_bytes = initial_chunks * MISTRAL5_HOST_CHUNK_BYTES;
         expert_store.regrow_chunks(target_bytes, |chunk_idx, slice| {
             read_chunk_fallback(chunk_idx, slice)?;
@@ -968,6 +1002,205 @@ where
         })?;
     }
     Ok(experts_disk_bytes)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DirectExpertSpan {
+    pub chunk_idx: usize,
+    pub file_offset: u64,
+    pub payload_bytes: usize,
+}
+
+pub fn load_host_vmm_direct_spans(
+    rt: impl CudaRuntimeRef,
+    file_path: &Path,
+    expert_store: &HostVmmExpertStore,
+    spans: &[DirectExpertSpan],
+    ram_budget: &RamBudgetController,
+    reserve_bytes: u64,
+) -> Result<u64, ModelError> {
+    if spans.is_empty() {
+        return Ok(0);
+    }
+    let rt = rt.into_runtime_arc();
+    let chunk_bytes = expert_store.chunk_bytes();
+    let file_len = fs::metadata(file_path)
+        .map_err(|e| ModelError::InvalidConfig(e.to_string()))?
+        .len();
+    let direct_file = DirectFile::open_readonly(file_path).ok();
+    let buffered_file = File::open(file_path)?;
+    let mut ring = direct_file
+        .as_ref()
+        .and_then(|_| DirectUringReader::new(32, 64 << 10).ok());
+
+    let start_snap = read_mem_snapshot();
+    let baseline_swap_free = start_snap.swap_free_bytes;
+    let mut total_bytes = 0u64;
+    let mut loaded_total = 0usize;
+    let wave_size = 64usize;
+
+    for wave_raw in spans.chunks(wave_size) {
+        if let Some(reason) =
+            ram_budget.load_pressure_stop(&read_mem_snapshot(), baseline_swap_free, reserve_bytes)
+        {
+            log_warn(
+                "ram",
+                &format!(
+                    "stopped host expert load early: reason={reason} loaded_chunks={loaded_total}/{}",
+                    spans.len()
+                ),
+            );
+            break;
+        }
+        let mut wave: Vec<DirectExpertSpan> = wave_raw.to_vec();
+        wave.sort_unstable_by_key(|s| s.file_offset);
+        let wave_len = wave.len();
+        let stop_wave = AtomicBool::new(false);
+        let n_prep = std::thread::available_parallelism()
+            .map(|n| n.get().saturating_sub(2))
+            .unwrap_or(4)
+            .clamp(1, 6)
+            .min(wave_len);
+        let mut prep_txs = Vec::with_capacity(n_prep);
+        let mut prep_rxs = Vec::with_capacity(n_prep);
+        for _ in 0..n_prep {
+            let (tx, rx) = mpsc::sync_channel::<Result<(usize, HostMmapBuffer), String>>(1);
+            prep_txs.push(tx);
+            prep_rxs.push(rx);
+        }
+        let (reg_tx, reg_rx) = mpsc::sync_channel::<(usize, HostMmapBuffer)>(4);
+
+        let wave_stopped = thread::scope(|scope| -> Result<bool, ModelError> {
+            let mut prep_handles = Vec::with_capacity(n_prep);
+            let remaining_after_wave = spans.len().saturating_sub(loaded_total);
+            for (w, tx) in prep_txs.into_iter().enumerate() {
+                let stop_ref = &stop_wave;
+                prep_handles.push(scope.spawn(move || {
+                    let mut idx = w;
+                    while idx < wave_len {
+                        if stop_ref.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let rem = remaining_after_wave
+                            .saturating_sub(idx)
+                            .saturating_mul(chunk_bytes);
+                        let res = HostMmapBuffer::alloc(chunk_bytes, rem)
+                            .map(|mut buf| {
+                                buf.prefault_write();
+                                (idx, buf)
+                            })
+                            .map_err(|e| e.to_string());
+                        let is_err = res.is_err();
+                        if tx.send(res).is_err() || is_err {
+                            break;
+                        }
+                        idx += n_prep;
+                    }
+                }));
+            }
+
+            let rt_reg = Arc::clone(&rt);
+            let reg_handle = scope.spawn(move || -> Result<(), CudaError> {
+                rt_reg.bind_current_thread()?;
+                while let Ok((cidx, buf)) = reg_rx.recv() {
+                    expert_store.register_and_install_chunk(cidx, buf)?;
+                }
+                Ok(())
+            });
+
+            let mut stopped_mid_wave = false;
+            let io_res = (|| -> Result<(), ModelError> {
+                for (wi, span) in wave.iter().enumerate() {
+                    if wi > 0
+                        && wi.is_multiple_of(8)
+                        && let Some(reason) = ram_budget.load_pressure_stop(
+                            &read_mem_snapshot(),
+                            baseline_swap_free,
+                            reserve_bytes,
+                        )
+                    {
+                        stop_wave.store(true, Ordering::Release);
+                        stopped_mid_wave = true;
+                        log_warn(
+                            "ram",
+                            &format!(
+                                "stopped host expert load early: reason={reason} loaded_chunks={loaded_total}/{}",
+                                spans.len()
+                            ),
+                        );
+                        break;
+                    }
+                    let (got_idx, mut buf) = prep_rxs[wi % n_prep]
+                        .recv()
+                        .map_err(|_| {
+                            ModelError::InvalidConfig("span prep worker exited early".into())
+                        })?
+                        .map_err(ModelError::InvalidConfig)?;
+                    if got_idx != wi {
+                        return Err(ModelError::InvalidConfig(format!(
+                            "span prep out of order: got {got_idx} expected {wi}"
+                        )));
+                    }
+                    let payload = span.payload_bytes;
+                    if payload > buf.len() {
+                        return Err(ModelError::InvalidConfig(format!(
+                            "expert payload {payload} exceeds chunk {}",
+                            buf.len()
+                        )));
+                    }
+                    let aligned_len = align_up(payload, DIRECT_IO_ALIGN);
+                    let can_direct = direct_file.is_some()
+                        && ring.is_some()
+                        && span.file_offset.is_multiple_of(DIRECT_IO_ALIGN as u64)
+                        && aligned_len <= buf.len()
+                        && span.file_offset.saturating_add(aligned_len as u64) <= file_len;
+                    if can_direct {
+                        let df = direct_file.as_ref().expect("checked");
+                        let r = ring.as_mut().expect("checked");
+                        let got = r
+                            .read_into_mmap(df, span.file_offset, &mut buf, 0, aligned_len)
+                            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+                        if got < payload {
+                            return Err(ModelError::InvalidConfig(format!(
+                                "short direct span read: got {got} < {payload}"
+                            )));
+                        }
+                    } else {
+                        buffered_file
+                            .read_exact_at(&mut buf.as_mut_slice()[..payload], span.file_offset)?;
+                    }
+                    if payload < buf.len() {
+                        buf.as_mut_slice()[payload..].fill(0);
+                    }
+                    total_bytes = total_bytes.saturating_add(payload as u64);
+                    loaded_total += 1;
+                    reg_tx.send((span.chunk_idx, buf)).map_err(|_| {
+                        ModelError::InvalidConfig("cuda host registration thread terminated".into())
+                    })?;
+                }
+                Ok(())
+            })();
+
+            stop_wave.store(true, Ordering::Release);
+            drop(prep_rxs);
+            drop(reg_tx);
+            for h in prep_handles {
+                let _ = h.join();
+            }
+            let reg_res = reg_handle.join().map_err(|_| {
+                ModelError::InvalidConfig("cuda host registration thread panicked".into())
+            })?;
+            reg_res?;
+            io_res?;
+            Ok(stopped_mid_wave)
+        })?;
+
+        if wave_stopped {
+            break;
+        }
+    }
+
+    Ok(total_bytes)
 }
 
 pub struct HostTokenEmbd {

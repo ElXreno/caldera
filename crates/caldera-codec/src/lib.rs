@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod deepseek_v41;
 pub mod dialect;
 pub mod gguf_tok;
 pub mod glimmer;
@@ -12,6 +13,16 @@ pub mod tekken;
 pub mod template;
 pub mod vision;
 
+pub use deepseek_v41::{
+    DS41_ASSISTANT, DS41_BOS, DS41_CALLS_CLOSE, DS41_CALLS_OPEN, DS41_DEFAULT_REASONING_BUDGET,
+    DS41_DSML_TOKEN, DS41_EOS, DS41_GROUNDING_TOKENS, DS41_IMAGE_PLACEHOLDER, DS41_INVOKE_CLOSE,
+    DS41_INVOKE_OPEN_PREFIX, DS41_LATEST_REMINDER, DS41_PAD, DS41_PARAM_CLOSE,
+    DS41_PARAM_OPEN_PREFIX, DS41_PRE_PAT_CJK, DS41_PRE_PAT_DIGITS, DS41_PRE_PAT_MAIN, DS41_SYSTEM,
+    DS41_THINK_CLOSE, DS41_THINK_OPEN, DS41_USER, DeepSeekV41Codec, DeepSeekV41ReasoningEffort,
+    DeepSeekV41RenderedPrompt, build_deepseek_v41_pre_tokenizer,
+    format_deepseek_v41_reasoning_effort_header, parse_deepseek_v41_reasoning_effort,
+    render_deepseek_v41_chat,
+};
 pub use dialect::{
     ChatDialect, ChatMessage, ChatRenderRequest, ChatRole, DialectTags, ToolCall, ToolDefinition,
 };
@@ -35,7 +46,7 @@ pub use parser::{
 };
 pub use profile::{
     DialectProfile, NoVocab, ProfileStreamParser, ReplyForm, ToolArgEncoding, ToolForm,
-    TriggerSpec, VocabLookup,
+    TriggerSpec, VocabLookup, unescape_dsml_param_value,
 };
 pub use schema::{SchemaValidationError, validate_json_schema};
 pub use tekken::{MISTRAL5_TEKKEN_PATTERN, MistralTekkenCodec};
@@ -575,6 +586,16 @@ mod tests {
                 "<|image_start|>",
                 "<|image_end|>",
             ],
+            ChatDialect::DeepSeekV41 => vec![
+                DS41_BOS,
+                DS41_EOS,
+                DS41_SYSTEM,
+                DS41_USER,
+                DS41_ASSISTANT,
+                DS41_THINK_OPEN,
+                DS41_THINK_CLOSE,
+                DS41_DSML_TOKEN,
+            ],
         };
 
         let mut added_tokens = Vec::new();
@@ -785,6 +806,11 @@ mod tests {
                     assert!(rendered.contains("<|start|>system<|message|>"));
                     assert!(rendered.contains("<|start|>user<|message|>Weather in Paris?<|eot|>"));
                     assert!(rendered.ends_with("<|start|>assistant"));
+                }
+                ChatDialect::DeepSeekV41 => {
+                    assert!(rendered.contains(DS41_SYSTEM));
+                    assert!(rendered.contains(DS41_USER));
+                    assert!(rendered.contains(DS41_CALLS_OPEN));
                 }
             }
 

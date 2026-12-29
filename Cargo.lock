@@ -308,6 +308,7 @@ name = "caldera-formats"
 version = "0.1.0"
 dependencies = [
  "caldera-hal",
+ "caldera-io",
  "serde",
  "serde_json",
  "thiserror",

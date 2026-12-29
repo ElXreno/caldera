@@ -175,6 +175,7 @@ impl DialectProfile {
             ChatDialect::Qwen => Self::qwen_json(vocab),
             ChatDialect::MuseGlimmer => Self::muse_glimmer(vocab),
             ChatDialect::Llama => Self::llama_json(vocab),
+            ChatDialect::DeepSeekV41 => Self::deepseek_v41_dsml(vocab),
         }
     }
 
@@ -186,6 +187,8 @@ impl DialectProfile {
             "qwen_xml" | "qwen3" | "qwen3_5" => Some(Self::qwen_xml(vocab)),
             "muse_glimmer" | "museglimmer" | "glimmer" => Some(Self::muse_glimmer(vocab)),
             "llama_json" | "llama" => Some(Self::llama_json(vocab)),
+            "deepseek_v41_dsml" | "deepseek41" | "deepseek_v41" | "deepseek_v4_1"
+            | "deepseekv41" => Some(Self::deepseek_v41_dsml(vocab)),
             "deepseek_dsml" | "deepseek" | "deepseek_v3" | "deepseek_v4" => {
                 Some(Self::deepseek_dsml(vocab))
             }
@@ -314,6 +317,35 @@ impl DialectProfile {
         let eos = "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>".to_string();
         Self {
             name: "deepseek_dsml".to_string(),
+            reply: ReplyForm::ThinkBlock {
+                open: "<think>".to_string(),
+                close: "</think>".to_string(),
+            },
+            tool: ToolForm::XmlTag {
+                call_open: call_open.clone(),
+                call_close,
+                func_prefix,
+                arg_encoding: ToolArgEncoding::XmlParamBlocks {
+                    param_open,
+                    param_close,
+                },
+            },
+            think_trigger: Some(TriggerSpec::resolve("<think>", vocab)),
+            tool_trigger: Some(TriggerSpec::resolve(call_open, vocab)),
+            stop_markers: vec![eos],
+            allow_think_before_json: true,
+        }
+    }
+
+    pub fn deepseek_v41_dsml(vocab: &impl VocabLookup) -> Self {
+        let call_open = "<\u{ff5c}DSML\u{ff5c} calls>".to_string();
+        let call_close = "</\u{ff5c}DSML\u{ff5c} calls>".to_string();
+        let func_prefix = "<\u{ff5c}DSML\u{ff5c} invoke name=\"".to_string();
+        let param_open = "<\u{ff5c}DSML\u{ff5c} parameter name=\"".to_string();
+        let param_close = "</\u{ff5c}DSML\u{ff5c} parameter>".to_string();
+        let eos = "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>".to_string();
+        Self {
+            name: "deepseek_v41_dsml".to_string(),
             reply: ReplyForm::ThinkBlock {
                 open: "<think>".to_string(),
                 close: "</think>".to_string(),
@@ -1294,6 +1326,7 @@ impl ProfileStreamParser {
         param_open: &str,
         param_close: &str,
     ) -> Result<Map<String, Value>, String> {
+        let is_dsml = param_open.contains("\u{ff5c}DSML\u{ff5c}");
         let mut map = Map::new();
         let mut cursor = body.trim();
         while !cursor.is_empty() {
@@ -1304,7 +1337,7 @@ impl ProfileStreamParser {
                 return Err("unexpected trailing content in xml params".to_string());
             };
             let after_open = &cursor[pos + param_open.len()..];
-            let (key, force_string, val_start) =
+            let (key, string_attr, val_start) =
                 if param_open == "<arg_key>" && param_close == "</arg_value>" {
                     let Some((k, after_k)) = after_open.split_once("</arg_key>") else {
                         return Err("missing </arg_key>".to_string());
@@ -1313,7 +1346,7 @@ impl ProfileStreamParser {
                     let Some(val_rest) = after_k_trim.strip_prefix("<arg_value>") else {
                         return Err("missing <arg_value>".to_string());
                     };
-                    (k.trim().to_string(), false, val_rest)
+                    (k.trim().to_string(), None, val_rest)
                 } else if param_open.ends_with('"') {
                     let Some((raw_k, rest)) = after_open.split_once('"') else {
                         return Err("unclosed parameter name quote".to_string());
@@ -1321,19 +1354,24 @@ impl ProfileStreamParser {
                     let Some((attrs, after_gt)) = rest.split_once('>') else {
                         return Err("unclosed parameter open tag".to_string());
                     };
-                    let is_str_attr = attrs.contains("string=\"true\"");
-                    (unescape_xml_attr(raw_k), is_str_attr, after_gt)
+                    let str_attr = if attrs.contains("string=\"true\"") {
+                        Some(true)
+                    } else if attrs.contains("string=\"false\"") {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    (unescape_xml_attr(raw_k), str_attr, after_gt)
                 } else {
                     let Some((raw_k, after_gt)) = after_open.split_once('>') else {
                         return Err("unclosed parameter open tag".to_string());
                     };
-                    (raw_k.trim().to_string(), false, after_gt)
+                    (raw_k.trim().to_string(), None, after_gt)
                 };
 
             let Some((raw_val, after_close)) = val_start.split_once(param_close) else {
                 return Err("missing parameter close tag".to_string());
             };
-            let val_trimmed = strip_single_edge_newlines(raw_val);
             let expected_type = self
                 .tools
                 .iter()
@@ -1343,12 +1381,30 @@ impl ProfileStreamParser {
                 .and_then(|s| s.get("type"))
                 .and_then(Value::as_str);
 
-            let parsed_val = if force_string || expected_type == Some("string") {
-                Value::String(val_trimmed.to_string())
-            } else if let Ok(v) = serde_json::from_str::<Value>(val_trimmed.trim()) {
-                v
+            let parsed_val = if is_dsml {
+                let unescaped = unescape_dsml_param_value(raw_val, param_close);
+                match string_attr {
+                    Some(true) => Value::String(unescaped),
+                    Some(false) => serde_json::from_str::<Value>(unescaped.trim())
+                        .unwrap_or_else(|_| Value::String(unescaped)),
+                    None => {
+                        if expected_type == Some("string") {
+                            Value::String(unescaped)
+                        } else {
+                            serde_json::from_str::<Value>(unescaped.trim())
+                                .unwrap_or_else(|_| Value::String(unescaped))
+                        }
+                    }
+                }
             } else {
-                Value::String(val_trimmed.to_string())
+                let val_trimmed = strip_single_edge_newlines(raw_val);
+                if string_attr == Some(true) || expected_type == Some("string") {
+                    Value::String(val_trimmed.to_string())
+                } else if let Ok(v) = serde_json::from_str::<Value>(val_trimmed.trim()) {
+                    v
+                } else {
+                    Value::String(val_trimmed.to_string())
+                }
             };
             map.insert(key, parsed_val);
             cursor = after_close.trim();
@@ -1357,8 +1413,61 @@ impl ProfileStreamParser {
     }
 }
 
+pub fn unescape_dsml_param_value(value: &str, param_close: &str) -> String {
+    let tail = param_close.strip_prefix('<').unwrap_or(param_close);
+    if tail.is_empty() {
+        return value.to_string();
+    }
+    let needle = format!("lt;{tail}");
+    if !value.contains(&needle) {
+        return value.to_string();
+    }
+    let bytes = value.as_bytes();
+    let mut out = String::with_capacity(value.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let mut j = i + 1;
+            let mut amp_count = 0usize;
+            while j + 4 <= bytes.len() && &bytes[j..j + 4] == b"amp;" {
+                amp_count += 1;
+                j += 4;
+            }
+            if value[j..].starts_with(&needle) {
+                if amp_count == 0 {
+                    out.push('<');
+                } else {
+                    out.push('&');
+                    for _ in 0..(amp_count - 1) {
+                        out.push_str("amp;");
+                    }
+                    out.push_str("lt;");
+                }
+                out.push_str(tail);
+                i = j + needle.len();
+                continue;
+            }
+        }
+        let ch = value[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn derive_xml_close_tag(func_prefix: &str) -> Option<String> {
     let rest = func_prefix.strip_prefix('<')?;
+    if let Some(after_dsml) = rest.strip_prefix("\u{ff5c}DSML\u{ff5c} ") {
+        let word: String = after_dsml
+            .chars()
+            .take_while(|&c| !c.is_whitespace() && c != '=' && c != '>')
+            .collect();
+        return if word.is_empty() {
+            None
+        } else {
+            Some(format!("</\u{ff5c}DSML\u{ff5c} {word}>"))
+        };
+    }
     let tag_name: String = rest
         .chars()
         .take_while(|&c| !c.is_whitespace() && c != '=' && c != '>')

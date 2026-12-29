@@ -81,6 +81,11 @@ impl GrammarSpec {
                     let lark = build_tagged_tool_lark(tools, None, close_lit.as_deref(), false)?;
                     Ok(TopLevelGrammar::from_lark(lark))
                 }
+                ChatDialect::DeepSeekV41 => {
+                    let lark =
+                        build_deepseek_v41_tool_lark(tools, "\"\u{ff5c}DSML\u{ff5c}\"", false)?;
+                    Ok(TopLevelGrammar::from_lark(lark))
+                }
             },
             GrammarSpec::ForcedToolCalls { tools, dialect } => match dialect {
                 ChatDialect::MistralTekken => {
@@ -109,6 +114,11 @@ impl GrammarSpec {
                         .map_err(|e| CodecError::Grammar(e.to_string()))?;
                     let lark =
                         build_tagged_tool_lark(tools, Some(&open_lit), close_lit.as_deref(), true)?;
+                    Ok(TopLevelGrammar::from_lark(lark))
+                }
+                ChatDialect::DeepSeekV41 => {
+                    let lark =
+                        build_deepseek_v41_tool_lark(tools, "\"\u{ff5c}DSML\u{ff5c}\"", true)?;
                     Ok(TopLevelGrammar::from_lark(lark))
                 }
             },
@@ -150,6 +160,14 @@ impl GrammarSpec {
                         schema,
                         &open_lit,
                         close_lit.as_deref(),
+                    )?;
+                    Ok(TopLevelGrammar::from_lark(lark))
+                }
+                ChatDialect::DeepSeekV41 => {
+                    let lark = build_deepseek_v41_tools_or_json_lark(
+                        tools,
+                        schema,
+                        "\"\u{ff5c}DSML\u{ff5c}\"",
                     )?;
                     Ok(TopLevelGrammar::from_lark(lark))
                 }
@@ -232,7 +250,10 @@ pub fn build_tool_calls_schema(
     };
 
     match dialect {
-        ChatDialect::Qwen | ChatDialect::Llama | ChatDialect::MuseGlimmer => Ok(single_call),
+        ChatDialect::Qwen
+        | ChatDialect::Llama
+        | ChatDialect::MuseGlimmer
+        | ChatDialect::DeepSeekV41 => Ok(single_call),
         ChatDialect::MistralTekken => Ok(json!({
             "type": "array",
             "minItems": 1,
@@ -245,6 +266,7 @@ struct UnorderedLarkBuilder {
     rules: Vec<String>,
     next_id: usize,
     emitted_glimmer_param_str: bool,
+    emitted_dsml_param_str: bool,
 }
 
 impl UnorderedLarkBuilder {
@@ -253,6 +275,7 @@ impl UnorderedLarkBuilder {
             rules: Vec::new(),
             next_id: 0,
             emitted_glimmer_param_str: false,
+            emitted_dsml_param_str: false,
         }
     }
 
@@ -274,6 +297,15 @@ impl UnorderedLarkBuilder {
             ));
         }
         "gparam_str"
+    }
+
+    fn ensure_dsml_param_str(&mut self) -> &'static str {
+        if !self.emitted_dsml_param_str {
+            self.emitted_dsml_param_str = true;
+            self.rules
+                .push("dparam_str[suffix=\"</\"]: /(?s:.*)/".to_string());
+        }
+        "dparam_str"
     }
 
     fn emit_json_primitives(&mut self) {
@@ -859,6 +891,208 @@ impl UnorderedLarkBuilder {
         Ok(inv_name)
     }
 
+    fn compile_dsml_v41_param_rule(
+        &mut self,
+        key: &str,
+        prop_schema: Option<&Value>,
+        root: &Value,
+        dsml_expr: &str,
+    ) -> Result<String, CodecError> {
+        let resolved = prop_schema.and_then(|ps| {
+            ps.get("$ref")
+                .and_then(Value::as_str)
+                .and_then(|p| resolve_json_pointer(root, p))
+                .or(Some(ps))
+        });
+        let close_tag = format!("\"</\" {dsml_expr} \" parameter>\"");
+        let rule_name = self.fresh_name("dp");
+        if let Some(obj) = resolved.and_then(Value::as_object) {
+            if let Some(en) = obj.get("enum").and_then(Value::as_array)
+                && !en.is_empty()
+                && en.iter().all(Value::is_string)
+            {
+                let open_tail =
+                    serde_json::to_string(&format!(" parameter name=\"{key}\" string=\"true\">"))
+                        .map_err(|e| CodecError::Grammar(e.to_string()))?;
+                let mut alts = Vec::with_capacity(en.len());
+                for v in en {
+                    let lit = serde_json::to_string(v.as_str().unwrap_or(""))
+                        .map_err(|e| CodecError::Grammar(e.to_string()))?;
+                    alts.push(lit);
+                }
+                self.add_rule(
+                    &rule_name,
+                    &format!(
+                        "\"<\" {dsml_expr} {open_tail} ({}) {close_tag}",
+                        alts.join(" | ")
+                    ),
+                );
+                return Ok(rule_name);
+            }
+            if obj.get("type").and_then(Value::as_str) == Some("string") {
+                let open_tail =
+                    serde_json::to_string(&format!(" parameter name=\"{key}\" string=\"true\">"))
+                        .map_err(|e| CodecError::Grammar(e.to_string()))?;
+                let pstr = self.ensure_dsml_param_str();
+                self.add_rule(
+                    &rule_name,
+                    &format!("\"<\" {dsml_expr} {open_tail} {pstr} {dsml_expr} \" parameter>\""),
+                );
+                return Ok(rule_name);
+            }
+        }
+        if let Some(ps) = resolved {
+            let open_tail =
+                serde_json::to_string(&format!(" parameter name=\"{key}\" string=\"false\">"))
+                    .map_err(|e| CodecError::Grammar(e.to_string()))?;
+            let val_rule = self.compile_schema(ps, root, 1)?;
+            self.add_rule(
+                &rule_name,
+                &format!("\"<\" {dsml_expr} {open_tail} ws {val_rule} ws {close_tag}"),
+            );
+            return Ok(rule_name);
+        }
+        let open_tail =
+            serde_json::to_string(&format!(" parameter name=\"{key}\" string=\"true\">"))
+                .map_err(|e| CodecError::Grammar(e.to_string()))?;
+        let pstr = self.ensure_dsml_param_str();
+        self.add_rule(
+            &rule_name,
+            &format!("\"<\" {dsml_expr} {open_tail} {pstr} {dsml_expr} \" parameter>\""),
+        );
+        Ok(rule_name)
+    }
+
+    fn compile_dsml_v41_invoke(
+        &mut self,
+        tool: &ToolDefinition,
+        dsml_expr: &str,
+    ) -> Result<String, CodecError> {
+        let open_tail = serde_json::to_string(&format!(" invoke name=\"{}\">", tool.name))
+            .map_err(|e| CodecError::Grammar(e.to_string()))?;
+        let open_inv = format!("\"<\" {dsml_expr} {open_tail}");
+        let close_inv = format!("\"</\" {dsml_expr} \" invoke>\"");
+
+        let root = &tool.parameters;
+        let obj = root.as_object();
+        let props = obj
+            .and_then(|o| o.get("properties"))
+            .and_then(Value::as_object);
+        let mut required_names: Vec<String> = Vec::new();
+        let mut required_set: HashSet<String> = HashSet::new();
+        if let Some(req_arr) = obj
+            .and_then(|o| o.get("required"))
+            .and_then(Value::as_array)
+        {
+            for r in req_arr {
+                if let Some(s) = r.as_str()
+                    && required_set.insert(s.to_string())
+                {
+                    required_names.push(s.to_string());
+                }
+            }
+        }
+
+        let mut req_rules = Vec::new();
+        for rk in &required_names {
+            let ps = props.and_then(|p| p.get(rk));
+            req_rules.push(self.compile_dsml_v41_param_rule(rk, ps, root, dsml_expr)?);
+        }
+
+        let mut opt_rules = Vec::new();
+        if let Some(props_map) = props {
+            for (k, ps) in props_map {
+                if !required_set.contains(k) {
+                    opt_rules.push(self.compile_dsml_v41_param_rule(
+                        k,
+                        Some(ps),
+                        root,
+                        dsml_expr,
+                    )?);
+                }
+            }
+        }
+
+        let inv_name = self.fresh_name("dinv");
+        let n_req = req_rules.len();
+        if n_req == 0 {
+            if opt_rules.is_empty() {
+                self.add_rule(&inv_name, &format!("{open_inv} ws {close_inv}"));
+            } else {
+                let opt_u = self.fresh_name("dopt");
+                self.add_rule(&opt_u, &opt_rules.join(" | "));
+                self.add_rule(
+                    &inv_name,
+                    &format!("{open_inv} (ws {opt_u})* ws {close_inv}"),
+                );
+            }
+            return Ok(inv_name);
+        }
+
+        let opt_pre = if !opt_rules.is_empty() {
+            let opt_u = self.fresh_name("dopt");
+            self.add_rule(&opt_u, &opt_rules.join(" | "));
+            let pre = self.fresh_name("dopre");
+            self.add_rule(&pre, &format!("(ws {opt_u})*"));
+            Some(pre)
+        } else {
+            None
+        };
+
+        if n_req <= MAX_BITMASK_REQUIRED {
+            let full_mask = (1usize << n_req) - 1;
+            let state_prefix = self.fresh_name("dst");
+            for mask in 1usize..=full_mask {
+                let state_name = format!("{state_prefix}_m{mask}");
+                if mask.count_ones() == 1 {
+                    let idx = mask.trailing_zeros() as usize;
+                    self.add_rule(&state_name, &req_rules[idx]);
+                } else {
+                    let mut branches = Vec::new();
+                    for (idx, rr) in req_rules.iter().enumerate() {
+                        if (mask & (1usize << idx)) != 0 {
+                            let next_mask = mask ^ (1usize << idx);
+                            let next_state = format!("{state_prefix}_m{next_mask}");
+                            if let Some(ref pre) = opt_pre {
+                                branches.push(format!("{rr} {pre} ws {next_state}"));
+                            } else {
+                                branches.push(format!("{rr} ws {next_state}"));
+                            }
+                        }
+                    }
+                    self.add_rule(&state_name, &branches.join(" | "));
+                }
+            }
+            let root_state = format!("{state_prefix}_m{full_mask}");
+            if let Some(pre) = opt_pre {
+                self.add_rule(
+                    &inv_name,
+                    &format!("{open_inv} {pre} ws {root_state} {pre} ws {close_inv}"),
+                );
+            } else {
+                self.add_rule(
+                    &inv_name,
+                    &format!("{open_inv} ws {root_state} ws {close_inv}"),
+                );
+            }
+            return Ok(inv_name);
+        }
+
+        if let Some(pre) = opt_pre {
+            let seq: Vec<String> = req_rules.iter().map(|r| format!("{pre} ws {r}")).collect();
+            self.add_rule(
+                &inv_name,
+                &format!("{open_inv} {} {pre} ws {close_inv}", seq.join(" ")),
+            );
+        } else {
+            self.add_rule(
+                &inv_name,
+                &format!("{open_inv} ws {} ws {close_inv}", req_rules.join(" ws ")),
+            );
+        }
+        Ok(inv_name)
+    }
+
     fn finish(mut self, start_rules: Vec<String>) -> String {
         self.emit_json_primitives();
         let mut out = Vec::with_capacity(start_rules.len() + self.rules.len());
@@ -1205,6 +1439,55 @@ fn build_muse_glimmer_tools_or_json_lark(
     Ok(builder.finish(vec![start_rule, gcall_any, inv_any]))
 }
 
+fn build_deepseek_v41_tool_lark(
+    tools: &[ToolDefinition],
+    dsml_expr: &str,
+    forced: bool,
+) -> Result<String, CodecError> {
+    if tools.is_empty() {
+        return Err(CodecError::Grammar(
+            "cannot build tool grammar from empty tool list".to_string(),
+        ));
+    }
+    let mut builder = UnorderedLarkBuilder::new();
+    let open_calls = format!("\"<\" {dsml_expr} \" calls>\"");
+    let close_calls = format!("\"</\" {dsml_expr} \" calls>\"");
+    let mut inv_rules = Vec::with_capacity(tools.len());
+    for tool in tools {
+        inv_rules.push(builder.compile_dsml_v41_invoke(tool, dsml_expr)?);
+    }
+    let inv_any = format!("dinv_any: {}", inv_rules.join(" | "));
+    let start_rule = if forced {
+        format!("start: ws {open_calls} ws dinv_any (ws dinv_any)* ws {close_calls}")
+    } else {
+        format!("start: ws dinv_any (ws dinv_any)* ws {close_calls}")
+    };
+    Ok(builder.finish(vec![start_rule, inv_any]))
+}
+
+fn build_deepseek_v41_tools_or_json_lark(
+    tools: &[ToolDefinition],
+    schema: &Value,
+    dsml_expr: &str,
+) -> Result<String, CodecError> {
+    if tools.is_empty() {
+        return build_unordered_json_schema_lark(schema);
+    }
+    let mut builder = UnorderedLarkBuilder::new();
+    let open_calls = format!("\"<\" {dsml_expr} \" calls>\"");
+    let close_calls = format!("\"</\" {dsml_expr} \" calls>\"");
+    let mut inv_rules = Vec::with_capacity(tools.len());
+    for tool in tools {
+        inv_rules.push(builder.compile_dsml_v41_invoke(tool, dsml_expr)?);
+    }
+    let answer_rule = builder.compile_schema(schema, schema, 0)?;
+    let inv_any = format!("dinv_any: {}", inv_rules.join(" | "));
+    let start_rule = format!(
+        "start: ws ({open_calls} ws dinv_any (ws dinv_any)* ws {close_calls} | {answer_rule}) ws"
+    );
+    Ok(builder.finish(vec![start_rule, inv_any]))
+}
+
 type GrammarCacheKey = (u8, u8, [u8; 32]);
 
 struct GrammarMatcherCache {
@@ -1372,6 +1655,11 @@ impl GrammarEngine {
                     let lark = build_tagged_tool_lark(tools, None, close_expr.as_deref(), false)?;
                     TopLevelGrammar::from_lark(lark)
                 }
+                ChatDialect::DeepSeekV41 => {
+                    let dsml_expr = self.special_or_literal("\u{ff5c}DSML\u{ff5c}")?;
+                    let lark = build_deepseek_v41_tool_lark(tools, &dsml_expr, false)?;
+                    TopLevelGrammar::from_lark(lark)
+                }
             },
             GrammarSpec::ForcedToolCalls { tools, dialect } => match dialect {
                 ChatDialect::MistralTekken => {
@@ -1407,6 +1695,11 @@ impl GrammarEngine {
                         close_expr.as_deref(),
                         true,
                     )?;
+                    TopLevelGrammar::from_lark(lark)
+                }
+                ChatDialect::DeepSeekV41 => {
+                    let dsml_expr = self.special_or_literal("\u{ff5c}DSML\u{ff5c}")?;
+                    let lark = build_deepseek_v41_tool_lark(tools, &dsml_expr, true)?;
                     TopLevelGrammar::from_lark(lark)
                 }
             },
@@ -1452,6 +1745,11 @@ impl GrammarEngine {
                         &open_expr,
                         close_expr.as_deref(),
                     )?;
+                    TopLevelGrammar::from_lark(lark)
+                }
+                ChatDialect::DeepSeekV41 => {
+                    let dsml_expr = self.special_or_literal("\u{ff5c}DSML\u{ff5c}")?;
+                    let lark = build_deepseek_v41_tools_or_json_lark(tools, schema, &dsml_expr)?;
                     TopLevelGrammar::from_lark(lark)
                 }
             },

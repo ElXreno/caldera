@@ -9,6 +9,8 @@ pub enum ChatDialect {
     Qwen,
     MistralTekken,
     MuseGlimmer,
+    #[serde(rename = "deepseek-v41")]
+    DeepSeekV41,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +32,7 @@ impl ChatDialect {
             ChatDialect::Qwen => "qwen",
             ChatDialect::MistralTekken => "mistral-tekken",
             ChatDialect::MuseGlimmer => "muse-glimmer",
+            ChatDialect::DeepSeekV41 => "deepseek-v41",
         }
     }
 
@@ -75,6 +78,16 @@ impl ChatDialect {
                 tool_args_separator: None,
                 default_eos_tokens: &["<|eot|>", "<|end_of_text|>"],
             },
+            ChatDialect::DeepSeekV41 => DialectTags {
+                think_open: "<think>",
+                think_close: "</think>",
+                alt_think_open: None,
+                alt_think_close: None,
+                tool_call_open: "<\u{ff5c}DSML\u{ff5c} calls>",
+                tool_call_close: Some("</\u{ff5c}DSML\u{ff5c} calls>"),
+                tool_args_separator: None,
+                default_eos_tokens: &["<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>"],
+            },
         }
     }
 
@@ -83,6 +96,12 @@ impl ChatDialect {
             special_tokens.iter().any(|t| t == needle)
                 || template.is_some_and(|tpl| tpl.contains(needle))
         };
+        if has_token("<\u{ff5c}DSML\u{ff5c} calls>")
+            || (has_token("<\u{ff5c}User\u{ff5c}>") && has_token("<\u{ff5c}Assistant\u{ff5c}>"))
+            || has_token("<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>")
+        {
+            return ChatDialect::DeepSeekV41;
+        }
         if has_token("<atem:function_calls>")
             || (has_token("<|start|>") && has_token("<|message|>") && has_token("<|eom|>"))
         {
@@ -109,6 +128,7 @@ impl ChatDialect {
             ChatDialect::Llama => LLAMA_DEFAULT_TEMPLATE,
             ChatDialect::MistralTekken => MISTRAL_TEKKEN_DEFAULT_TEMPLATE,
             ChatDialect::MuseGlimmer => MUSE_GLIMMER_DEFAULT_TEMPLATE,
+            ChatDialect::DeepSeekV41 => DEEPSEEK_V41_DEFAULT_TEMPLATE,
         }
     }
 
@@ -460,4 +480,71 @@ const MUSE_GLIMMER_DEFAULT_TEMPLATE: &str = r#"{{- bos_token if bos_token else '
 {%- endfor %}
 {%- if add_generation_prompt %}
 {{- '<|start|>assistant' }}
+{%- endif %}"#;
+
+const DEEPSEEK_V41_DEFAULT_TEMPLATE: &str = r#"{{- bos_token if bos_token else '<｜begin▁of▁sentence｜>' }}
+{%- set thinking = false if (enable_thinking is defined and enable_thinking is sameas false) else true %}
+{%- set effort_str = (reasoning_effort | string | lower) if reasoning_effort is defined and reasoning_effort is not none else 'high' %}
+{%- if effort_str in ['none', 'off', 'disabled', 'false', '0'] %}
+{%- set thinking = false %}
+{%- endif %}
+{%- set budget = 50 if effort_str in ['minimal', 'low'] else (62 if effort_str == 'medium' else (100 if effort_str in ['max', 'maximum'] else (effort_str | int if effort_str | int >= 1 and effort_str | int <= 100 else 75))) %}
+{%- if thinking or (messages and messages[0].role == 'system') or tools or json_schema %}
+{{- '<｜System｜>' }}
+{%- if thinking %}
+{{- 'Reasoning Effort: ' ~ budget ~ ' (range 1-100, the higher the value, the more thorough the reasoning)\n\n' }}
+{%- endif %}
+{%- if messages and messages[0].role == 'system' %}
+{{- messages[0].content }}
+{%- endif %}
+{%- if tools %}
+{{- '\n\n## Tools\n\nYou have access to a set of tools to help answer the user\'s question. You can invoke tools by writing a "<｜DSML｜ calls>" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="$TOOL_NAME">\n<｜DSML｜ parameter name="$PARAMETER_NAME" string="true|false">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name="$TOOL_NAME2">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string="true"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string="false"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n' }}
+{%- for tool in tools %}
+{{- tool.function | tojson }}
+{%- if not loop.last %}{{- '\n' }}{%- endif %}
+{%- endfor %}
+{{- '\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n' }}
+{%- endif %}
+{%- if json_schema %}
+{{- '\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n' ~ (json_schema | tojson) }}
+{%- endif %}
+{%- endif %}
+{%- for message in messages %}
+{%- if loop.first and message.role == 'system' %}
+{%- elif message.role == 'system' %}
+{{- '<｜System｜>' ~ message.content }}
+{%- elif message.role == 'user' %}
+{{- '<｜User｜>' ~ message.content }}
+{%- elif message.role == 'tool' %}
+{{- '<｜User｜><tool_result>' ~ message.content ~ '</tool_result>' }}
+{%- elif message.role == 'assistant' %}
+{{- '<｜Assistant｜>' }}
+{%- if thinking %}
+{{- '<think>' ~ (message.reasoning_content if message.reasoning_content else '') ~ '</think>' }}
+{%- else %}
+{{- '</think>' }}
+{%- endif %}
+{{- message.content }}
+{%- if message.tool_calls %}
+{{- '\n\n<｜DSML｜ calls>\n' }}
+{%- for tc in message.tool_calls %}
+{{- '<｜DSML｜ invoke name="' ~ tc.name ~ '">\n' }}
+{%- for k, v in tc.arguments.items() %}
+{%- if v is string %}
+{{- '<｜DSML｜ parameter name="' ~ k ~ '" string="true">' ~ v ~ '</｜DSML｜ parameter>' }}
+{%- else %}
+{{- '<｜DSML｜ parameter name="' ~ k ~ '" string="false">' ~ (v | tojson) ~ '</｜DSML｜ parameter>' }}
+{%- endif %}
+{%- if not loop.last %}{{- '\n' }}{%- endif %}
+{%- endfor %}
+{{- '\n</｜DSML｜ invoke>' }}
+{%- if not loop.last %}{{- '\n' }}{%- endif %}
+{%- endfor %}
+{{- '\n</｜DSML｜ calls>' }}
+{%- endif %}
+{{- eos_token if eos_token else '<｜end▁of▁sentence｜>' }}
+{%- endif %}
+{%- endfor %}
+{%- if add_generation_prompt %}
+{{- '<｜Assistant｜>' ~ ('<think>' if thinking else '</think>') }}
 {%- endif %}"#;

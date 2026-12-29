@@ -27,9 +27,56 @@ pub use service::{
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use axum::response::Response;
 use caldera_core::{log_info, log_warn};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
+
+pub(crate) fn deserialize_optional_effort<'de, D>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrInt {
+        Str(String),
+        Int(i64),
+        UInt(u64),
+    }
+    match Option::<StringOrInt>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(StringOrInt::Str(s)) => Ok(Some(s)),
+        Some(StringOrInt::Int(v)) => Ok(Some(v.to_string())),
+        Some(StringOrInt::UInt(v)) => Ok(Some(v.to_string())),
+    }
+}
+
+pub(crate) fn normalize_and_validate_reasoning_effort(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.as_str() {
+        "none" | "off" | "disabled" | "false" | "minimal" | "low" | "medium" | "high" | "xhigh"
+        | "max" | "maximum" => Ok(Some(trimmed)),
+        s if s.bytes().all(|b| b.is_ascii_digit()) => {
+            let n: u32 = s
+                .parse()
+                .map_err(|_| format!("invalid reasoning_effort '{raw}': expected 0..=100"))?;
+            if n <= 100 {
+                Ok(Some(n.to_string()))
+            } else {
+                Err(format!(
+                    "reasoning_effort '{raw}' out of range: expected 0..=100"
+                ))
+            }
+        }
+        _ => Err(format!(
+            "unsupported reasoning_effort '{raw}': expected none, low, medium, high, xhigh, max, or 0..=100"
+        )),
+    }
+}
 
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -1479,6 +1526,252 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn openai_and_anthropic_reasoning_effort_named_and_numeric_budgets() {
+        for (raw, expected) in [
+            ("none", Some("none")),
+            ("low", Some("low")),
+            ("medium", Some("medium")),
+            ("high", Some("high")),
+            ("xhigh", Some("xhigh")),
+            ("max", Some("max")),
+            ("0", Some("0")),
+            ("1", Some("1")),
+            ("50", Some("50")),
+            ("75", Some("75")),
+            ("100", Some("100")),
+            ("  ", None),
+        ] {
+            assert_eq!(
+                normalize_and_validate_reasoning_effort(raw)
+                    .unwrap()
+                    .as_deref(),
+                expected
+            );
+        }
+        assert!(normalize_and_validate_reasoning_effort("101").is_err());
+        assert!(normalize_and_validate_reasoning_effort("-5").is_err());
+        assert!(normalize_and_validate_reasoning_effort("extreme").is_err());
+
+        type CapturedEfforts = Arc<Mutex<Vec<(Option<String>, bool)>>>;
+        let captured: CapturedEfforts = Arc::new(Mutex::new(Vec::new()));
+        let cap_c = Arc::clone(&captured);
+        let svc = Arc::new(MockService::new(move |req, tx| {
+            cap_c
+                .lock()
+                .unwrap()
+                .push((req.reasoning_effort.clone(), req.enable_thinking));
+            let _ = tx.blocking_send(GenerationEvent::TextDelta("ok".to_string()));
+            let _ = tx.blocking_send(GenerationEvent::Done(GenerationSummary {
+                stop: GenerationStop::Stop,
+                stop_sequence: None,
+                usage: TokenUsage {
+                    prompt_tokens: 4,
+                    completion_tokens: 1,
+                },
+                metrics: GenerationMetrics::default(),
+            }));
+        }));
+        let app = build_router(svc);
+
+        for (effort_val, exp_str, exp_think) in [
+            (json!("0"), "0", false),
+            (json!("none"), "none", false),
+            (json!("low"), "low", true),
+            (json!("medium"), "medium", true),
+            (json!("high"), "high", true),
+            (json!("xhigh"), "xhigh", true),
+            (json!("max"), "max", true),
+            (json!("50"), "50", true),
+            (json!("100"), "100", true),
+            (json!(62), "62", true),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/chat/completions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "model": "deepseek-v41",
+                                "messages": [{"role": "user", "content": "hi"}],
+                                "reasoning_effort": effort_val,
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let last = captured.lock().unwrap().last().cloned().unwrap();
+            assert_eq!(last.0.as_deref(), Some(exp_str));
+            assert_eq!(last.1, exp_think);
+        }
+
+        for bad in [json!("101"), json!("bogus"), json!(-1)] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/chat/completions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "model": "deepseek-v41",
+                                "messages": [{"role": "user", "content": "hi"}],
+                                "reasoning_effort": bad,
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        }
+
+        for (effort_val, exp_str) in [
+            (json!("0"), "0"),
+            (json!("75"), "75"),
+            (json!("100"), "100"),
+            (json!("xhigh"), "xhigh"),
+            (json!(42), "42"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/messages")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "model": "deepseek-v41",
+                                "max_tokens": 32,
+                                "thinking": {"type": "adaptive"},
+                                "output_config": {"effort": effort_val},
+                                "messages": [{"role": "user", "content": "hi"}],
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let last = captured.lock().unwrap().last().cloned().unwrap();
+            assert_eq!(last.0.as_deref(), Some(exp_str));
+            assert!(last.1);
+        }
+
+        let bad_anth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "model": "deepseek-v41",
+                            "max_tokens": 32,
+                            "thinking": {"type": "adaptive"},
+                            "output_config": {"effort": "150"},
+                            "messages": [{"role": "user", "content": "hi"}],
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_anth.status(), StatusCode::BAD_REQUEST);
+
+        let dsml_svc = Arc::new(MockService::new(|req, tx| {
+            let mut pcfg = ToolParserConfig::new(ChatDialect::DeepSeekV41);
+            pcfg.tools = req.tools.clone();
+            pcfg.stream_tools = false;
+            let mut parser = StreamingToolParser::new(pcfg);
+            let chunks = [
+                "<think>plan</think>",
+                "<\u{ff5c}DSML\u{ff5c} calls>\n",
+                "<\u{ff5c}DSML\u{ff5c} invoke name=\"get_weather\">\n",
+                "<\u{ff5c}DSML\u{ff5c} parameter name=\"city\" string=\"true\">Paris</\u{ff5c}DSML\u{ff5c} parameter>\n",
+                "</\u{ff5c}DSML\u{ff5c} invoke>\n",
+                "</\u{ff5c}DSML\u{ff5c} calls>",
+            ];
+            let usage = TokenUsage {
+                prompt_tokens: 10,
+                completion_tokens: 6,
+            };
+            for (i, ch) in chunks.iter().enumerate() {
+                let out = parser.observe_token(i as u32 + 1, 0.99, ch);
+                for ev in out.events {
+                    let _ = tx.blocking_send(GenerationEvent::from_parse_event(ev, usage));
+                }
+            }
+            for ev in parser.finish() {
+                let _ = tx.blocking_send(GenerationEvent::from_parse_event(ev, usage));
+            }
+            let _ = tx.blocking_send(GenerationEvent::Done(GenerationSummary {
+                stop: GenerationStop::ToolCalls,
+                stop_sequence: None,
+                usage,
+                metrics: GenerationMetrics::default(),
+            }));
+        }));
+        let dsml_app = build_router(dsml_svc);
+        let resp = dsml_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "model": "deepseek-v41",
+                            "reasoning_effort": "62",
+                            "messages": [{"role": "user", "content": "weather"}],
+                            "tools": [{
+                                "type": "function",
+                                "function": {
+                                    "name": "get_weather",
+                                    "parameters": {
+                                        "type": "object",
+                                        "properties": {"city": {"type": "string"}},
+                                        "required": ["city"]
+                                    }
+                                }
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(body["choices"][0]["message"]["reasoning_content"], "plan");
+        assert_eq!(
+            body["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "get_weather"
+        );
+        let args: Value = serde_json::from_str(
+            body["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(args["city"], "Paris");
     }
 
     fn decode_chunked_if_needed(raw: &str) -> String {

@@ -1,8 +1,14 @@
 use crate::CpuError;
+use crate::exl3::{
+    Exl3ExpertLayoutDesc, Exl3MatLayoutDesc, exl3_cpu_tier, exl3_expert_gate_up_bands_ptr,
+    exl3_mul1_gemv_bands_ptr, exl3_prepare_input_cpu,
+};
 use crate::kernels::{
     CpuExpertFormat, MXFP4_BLOCK_BYTES, MXFP4_BLOCK_ELEMS, Q8Batch4Buf, Q8Block, Q8Block4,
     Q8TokenBuf, mxfp4_matmul_rows_fast, mxfp4_matvec_rows_fast, mxfp4_sparse_down_colmajor_rows,
-    mxfp4_sparse_down_fits, mxfp4_up_q8_rows_relu2_masks, quantize_q8_4_ptrs,
+    mxfp4_sparse_down_fits, mxfp4_up_q8_rows_relu2_masks, quant_matmul_rows_fast,
+    quant_matvec_rows_fast, quantize_q8_4_ptrs, swiglu_gate_up_matmul_rows_fast,
+    swiglu_gate_up_rows_fast,
 };
 use crate::wait::{
     MAX_UMWAIT_US, WaitOutcome, wait_until_ne_umwait_futex, wait_until_ne_umwait_futex_active,
@@ -495,7 +501,57 @@ pub(crate) struct Q8PackJob {
 unsafe impl Send for Q8PackJob {}
 unsafe impl Sync for Q8PackJob {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Exl3RateClassBell {
+    pub k2: [u16; 3],
+    pub layout: Exl3ExpertLayoutDesc,
+    pub gate: Exl3MatLayoutDesc,
+    pub up: Exl3MatLayoutDesc,
+    pub down: Exl3MatLayoutDesc,
+    pub up_offset: usize,
+    pub down_offset: usize,
+    pub bytes: usize,
+}
+
+impl Exl3RateClassBell {
+    pub fn from_dims_k2(n_embd: usize, n_ff: usize, k2: [u16; 3]) -> Result<Self, CpuError> {
+        let layout = Exl3ExpertLayoutDesc::from_dims_k2(n_embd, n_ff, k2[0], k2[1], k2[2])?;
+        Self::from_layout(layout)
+    }
+
+    pub fn from_layout(layout: Exl3ExpertLayoutDesc) -> Result<Self, CpuError> {
+        layout.validate()?;
+        Ok(Self {
+            k2: [layout.gate.k2, layout.up.k2, layout.down.k2],
+            gate: layout.gate,
+            up: layout.up,
+            down: layout.down,
+            up_offset: layout.up.trellis_offset,
+            down_offset: layout.down.trellis_offset,
+            bytes: layout.bytes,
+            layout,
+        })
+    }
+
+    pub fn validate(&self) -> Result<(), CpuError> {
+        self.layout.validate()?;
+        if self.k2 != [self.layout.gate.k2, self.layout.up.k2, self.layout.down.k2]
+            || self.gate != self.layout.gate
+            || self.up != self.layout.up
+            || self.down != self.layout.down
+            || self.up_offset != self.layout.up.trellis_offset
+            || self.down_offset != self.layout.down.trellis_offset
+            || self.bytes != self.layout.bytes
+        {
+            return Err(CpuError::InvalidDimensions(
+                "Exl3RateClassBell fields inconsistent with layout".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
 pub enum BellExpertKind {
     #[default]
     MxFp4Relu2,
@@ -504,6 +560,12 @@ pub enum BellExpertKind {
         down_format: CpuExpertFormat,
         up_offset: usize,
         down_offset: usize,
+    },
+    Exl3Swiglu {
+        swiglu_limit: f32,
+        rate_classes: Vec<Exl3RateClassBell>,
+        expert_buckets: Arc<[u8]>,
+        experts_per_layer: usize,
     },
 }
 
@@ -542,6 +604,33 @@ impl BellExpertKind {
             down_offset,
         }
     }
+
+    pub fn exl3_rate_class(&self, layer: usize, expert_id: usize) -> Option<&Exl3RateClassBell> {
+        let BellExpertKind::Exl3Swiglu {
+            rate_classes,
+            expert_buckets,
+            experts_per_layer,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if *experts_per_layer == 0 || expert_id >= *experts_per_layer {
+            return None;
+        }
+        let flat = layer
+            .checked_mul(*experts_per_layer)?
+            .checked_add(expert_id)?;
+        let bucket = *expert_buckets.get(flat)? as usize;
+        rate_classes.get(bucket)
+    }
+
+    pub fn exl3_max_blob_bytes(&self) -> Option<usize> {
+        let BellExpertKind::Exl3Swiglu { rate_classes, .. } = self else {
+            return None;
+        };
+        rate_classes.iter().map(|r| r.bytes).max()
+    }
 }
 
 pub(crate) struct ActiveBellTask {
@@ -562,6 +651,14 @@ pub(crate) struct ActiveBellTask {
     pub(crate) all_finite: bool,
     pub(crate) use_colmajor: bool,
     pub(crate) weight: f32,
+    pub(crate) exl3_blob_len: usize,
+    pub(crate) exl3_layout: Option<Exl3ExpertLayoutDesc>,
+    pub(crate) exl3_xh_gate_ptr: *mut f32,
+    pub(crate) exl3_xsums_gate_ptr: *mut f32,
+    pub(crate) exl3_xh_up_ptr: *mut f32,
+    pub(crate) exl3_xsums_up_ptr: *mut f32,
+    pub(crate) exl3_xh_down_ptr: *mut f32,
+    pub(crate) exl3_xsums_down_ptr: *mut f32,
 }
 
 unsafe impl Send for ActiveBellTask {}
@@ -593,6 +690,7 @@ unsafe impl Sync for ActiveBellWork {}
 struct BellSharedState {
     region: MappedBellRegion,
     source: Arc<dyn ExpertWeightSource>,
+    expert_kind: BellExpertKind,
     umwait_budget_us: u64,
     umwait_max_tsc: Option<u32>,
     down_colmajor: AtomicBool,
@@ -823,74 +921,149 @@ fn run_bell_worker_fused(st: &BellSharedState, on_coordinator: bool) {
             let u_idx = tid - q8_total;
             let e = u_idx / up_parts;
             let part = u_idx % up_parts;
-            let r0 = part_row_gran(part, up_parts, work.hidden_dim, 32);
-            let r1 = part_row_gran(part + 1, up_parts, work.hidden_dim, 32);
+            let r0 = part_row_gran(part, up_parts, work.hidden_dim, work.up_gran);
+            let r1 = part_row_gran(part + 1, up_parts, work.hidden_dim, work.up_gran);
             let task = &work.tasks[e];
             if r0 < r1 {
-                if task.use_colmajor {
-                    let all_finite = if task.q8_m4_slot != usize::MAX {
-                        let qsync = &st.q8_sync[task.q8_m4_slot];
-                        while qsync.ready.0.load(Ordering::Acquire) == 0 {
-                            if st.wave_aborted.load(Ordering::Acquire) {
-                                break;
-                            }
-                            wait_until_ne_umwait_futex(
-                                &qsync.ready.0,
-                                0,
-                                Some(&qsync.waiters_sleeping.0),
-                                st.umwait_budget_us,
-                                st.umwait_max_tsc,
+                match work.expert_kind {
+                    BellExpertKind::MxFp4Relu2 => {
+                        if task.use_colmajor {
+                            let all_finite = if task.q8_m4_slot != usize::MAX {
+                                let qsync = &st.q8_sync[task.q8_m4_slot];
+                                while qsync.ready.0.load(Ordering::Acquire) == 0 {
+                                    if st.wave_aborted.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    wait_until_ne_umwait_futex(
+                                        &qsync.ready.0,
+                                        0,
+                                        Some(&qsync.waiters_sleeping.0),
+                                        st.umwait_budget_us,
+                                        st.umwait_max_tsc,
+                                    );
+                                }
+                                if st.wave_aborted.load(Ordering::Acquire) {
+                                    finish_wave_task(st);
+                                    break;
+                                }
+                                qsync.all_finite.0.load(Ordering::Acquire) != 0
+                            } else {
+                                task.all_finite
+                            };
+                            let bc = task.batch_count;
+                            let q0 = task.q8_offset;
+                            mxfp4_up_q8_rows_relu2_masks(
+                                task.up_ptr,
+                                work.up_row_bytes,
+                                &work.q8_blk_ptrs[q0..q0 + bc],
+                                task.q8_m4_ptr,
+                                &work.x_fallback_ptrs[q0..q0 + bc],
+                                all_finite,
+                                task.hidden_ptr,
+                                task.group_masks_ptr,
+                                r0,
+                                r1,
+                                work.clamp,
+                            );
+                        } else if task.batch_count == 1 {
+                            let lat = unsafe {
+                                std::slice::from_raw_parts(task.lat_ptr, work.latent_dim)
+                            };
+                            mxfp4_matvec_rows_fast(
+                                unsafe { task.up_ptr.add(r0 * work.up_row_bytes) },
+                                work.up_row_bytes,
+                                lat,
+                                unsafe { task.hidden_ptr.add(r0) },
+                                r1 - r0,
+                                work.clamp,
+                                1.0,
+                                true,
+                            );
+                        } else {
+                            mxfp4_matmul_rows_fast(
+                                unsafe { task.up_ptr.add(r0 * work.up_row_bytes) },
+                                work.up_row_bytes,
+                                task.lat_ptr,
+                                work.latent_dim,
+                                unsafe { task.hidden_ptr.add(r0) },
+                                work.hidden_dim,
+                                task.batch_count,
+                                r1 - r0,
+                                work.clamp,
+                                1.0,
+                                true,
                             );
                         }
-                        if st.wave_aborted.load(Ordering::Acquire) {
-                            finish_wave_task(st);
-                            break;
+                    }
+                    BellExpertKind::SwigluQuant { gate_up_format, .. } => {
+                        if task.batch_count == 1 {
+                            let lat = unsafe {
+                                std::slice::from_raw_parts(task.lat_ptr, work.latent_dim)
+                            };
+                            swiglu_gate_up_rows_fast(
+                                gate_up_format,
+                                unsafe { task.gate_ptr.add(r0 * work.up_row_bytes) },
+                                unsafe { task.up_ptr.add(r0 * work.up_row_bytes) },
+                                work.up_row_bytes,
+                                lat,
+                                unsafe { task.hidden_ptr.add(r0) },
+                                r1 - r0,
+                            );
+                        } else {
+                            swiglu_gate_up_matmul_rows_fast(
+                                gate_up_format,
+                                unsafe { task.gate_ptr.add(r0 * work.up_row_bytes) },
+                                unsafe { task.up_ptr.add(r0 * work.up_row_bytes) },
+                                work.up_row_bytes,
+                                task.lat_ptr,
+                                work.latent_dim,
+                                unsafe { task.hidden_ptr.add(r0) },
+                                work.hidden_dim,
+                                task.batch_count,
+                                r1 - r0,
+                            );
                         }
-                        qsync.all_finite.0.load(Ordering::Acquire) != 0
-                    } else {
-                        task.all_finite
-                    };
-                    let bc = task.batch_count;
-                    let q0 = task.q8_offset;
-                    mxfp4_up_q8_rows_relu2_masks(
-                        task.up_ptr,
-                        work.up_row_bytes,
-                        &work.q8_blk_ptrs[q0..q0 + bc],
-                        task.q8_m4_ptr,
-                        &work.x_fallback_ptrs[q0..q0 + bc],
-                        all_finite,
-                        task.hidden_ptr,
-                        task.group_masks_ptr,
-                        r0,
-                        r1,
-                        work.clamp,
-                    );
-                } else if task.batch_count == 1 {
-                    let lat = unsafe { std::slice::from_raw_parts(task.lat_ptr, work.latent_dim) };
-                    mxfp4_matvec_rows_fast(
-                        unsafe { task.up_ptr.add(r0 * work.up_row_bytes) },
-                        work.up_row_bytes,
-                        lat,
-                        unsafe { task.hidden_ptr.add(r0) },
-                        r1 - r0,
-                        work.clamp,
-                        1.0,
-                        true,
-                    );
-                } else {
-                    mxfp4_matmul_rows_fast(
-                        unsafe { task.up_ptr.add(r0 * work.up_row_bytes) },
-                        work.up_row_bytes,
-                        task.lat_ptr,
-                        work.latent_dim,
-                        unsafe { task.hidden_ptr.add(r0) },
-                        work.hidden_dim,
-                        task.batch_count,
-                        r1 - r0,
-                        work.clamp,
-                        1.0,
-                        true,
-                    );
+                    }
+                    BellExpertKind::Exl3Swiglu { swiglu_limit, .. } => {
+                        if let Some(ref layout) = task.exl3_layout {
+                            let bc = task.batch_count;
+                            let blob = unsafe {
+                                std::slice::from_raw_parts(task.gate_ptr, task.exl3_blob_len)
+                            };
+                            let xh_g = unsafe {
+                                std::slice::from_raw_parts(
+                                    task.exl3_xh_gate_ptr,
+                                    bc * work.latent_dim,
+                                )
+                            };
+                            let xs_g =
+                                unsafe { std::slice::from_raw_parts(task.exl3_xsums_gate_ptr, bc) };
+                            let xh_u = unsafe {
+                                std::slice::from_raw_parts(
+                                    task.exl3_xh_up_ptr,
+                                    bc * work.latent_dim,
+                                )
+                            };
+                            let xs_u =
+                                unsafe { std::slice::from_raw_parts(task.exl3_xsums_up_ptr, bc) };
+                            unsafe {
+                                exl3_expert_gate_up_bands_ptr(
+                                    exl3_cpu_tier(),
+                                    blob,
+                                    layout,
+                                    xh_g,
+                                    xs_g,
+                                    xh_u,
+                                    xs_u,
+                                    bc,
+                                    r0,
+                                    r1,
+                                    task.hidden_ptr,
+                                    swiglu_limit,
+                                );
+                            }
+                        }
+                    }
                 }
             }
             let sync = &st.expert_sync[e];
@@ -909,6 +1082,27 @@ fn run_bell_worker_fused(st: &BellSharedState, on_coordinator: bool) {
                         }
                     }
                     sync.active_len.0.store(n_active, Ordering::Relaxed);
+                } else if let Some(ref layout) = task.exl3_layout {
+                    let bc = task.batch_count;
+                    let blob =
+                        unsafe { std::slice::from_raw_parts(task.gate_ptr, task.exl3_blob_len) };
+                    let hidden = unsafe {
+                        std::slice::from_raw_parts(task.hidden_ptr, bc * work.hidden_dim)
+                    };
+                    let xh_d = unsafe {
+                        std::slice::from_raw_parts_mut(task.exl3_xh_down_ptr, bc * work.hidden_dim)
+                    };
+                    let xs_d =
+                        unsafe { std::slice::from_raw_parts_mut(task.exl3_xsums_down_ptr, bc) };
+                    let suh_down = &blob
+                        [layout.down.suh_offset..layout.down.suh_offset + layout.down.suh_bytes];
+                    if exl3_prepare_input_cpu(suh_down, hidden, work.hidden_dim, bc, xh_d, xs_d)
+                        .is_err()
+                    {
+                        abort_active_wave(st);
+                        finish_wave_task(st);
+                        break;
+                    }
                 }
                 sync.ready.0.store(1, Ordering::SeqCst);
                 if sync.waiters_sleeping.0.load(Ordering::SeqCst) > 0 {
@@ -944,52 +1138,112 @@ fn run_bell_worker_fused(st: &BellSharedState, on_coordinator: bool) {
                 break;
             }
             let task = &work.tasks[e];
-            if task.use_colmajor {
-                let n_active = sync.active_len.0.load(Ordering::Acquire);
-                let active_cgs =
-                    unsafe { std::slice::from_raw_parts(task.active_cgs_ptr, n_active) };
-                let active_masks =
-                    unsafe { std::slice::from_raw_parts(task.active_masks_ptr, n_active) };
-                mxfp4_sparse_down_colmajor_rows(
-                    task.down_ptr,
-                    work.latent_dim,
-                    active_cgs,
-                    active_masks,
-                    task.hidden_ptr,
-                    task.batch_count,
-                    task.out_ptr,
-                    work.latent_dim,
-                    r0,
-                    r1,
-                    task.weight,
-                );
-            } else if task.batch_count == 1 {
-                let hidden =
-                    unsafe { std::slice::from_raw_parts(task.hidden_ptr, work.hidden_dim) };
-                mxfp4_matvec_rows_fast(
-                    unsafe { task.down_ptr.add(r0 * work.down_row_bytes) },
-                    work.down_row_bytes,
-                    hidden,
-                    unsafe { task.out_ptr.add(r0) },
-                    r1 - r0,
-                    0.0,
-                    task.weight,
-                    false,
-                );
-            } else {
-                mxfp4_matmul_rows_fast(
-                    unsafe { task.down_ptr.add(r0 * work.down_row_bytes) },
-                    work.down_row_bytes,
-                    task.hidden_ptr,
-                    work.hidden_dim,
-                    unsafe { task.out_ptr.add(r0) },
-                    work.latent_dim,
-                    task.batch_count,
-                    r1 - r0,
-                    0.0,
-                    task.weight,
-                    false,
-                );
+            match work.expert_kind {
+                BellExpertKind::MxFp4Relu2 => {
+                    if task.use_colmajor {
+                        let n_active = sync.active_len.0.load(Ordering::Acquire);
+                        let active_cgs =
+                            unsafe { std::slice::from_raw_parts(task.active_cgs_ptr, n_active) };
+                        let active_masks =
+                            unsafe { std::slice::from_raw_parts(task.active_masks_ptr, n_active) };
+                        mxfp4_sparse_down_colmajor_rows(
+                            task.down_ptr,
+                            work.latent_dim,
+                            active_cgs,
+                            active_masks,
+                            task.hidden_ptr,
+                            task.batch_count,
+                            task.out_ptr,
+                            work.latent_dim,
+                            r0,
+                            r1,
+                            task.weight,
+                        );
+                    } else if task.batch_count == 1 {
+                        let hidden =
+                            unsafe { std::slice::from_raw_parts(task.hidden_ptr, work.hidden_dim) };
+                        mxfp4_matvec_rows_fast(
+                            unsafe { task.down_ptr.add(r0 * work.down_row_bytes) },
+                            work.down_row_bytes,
+                            hidden,
+                            unsafe { task.out_ptr.add(r0) },
+                            r1 - r0,
+                            0.0,
+                            task.weight,
+                            false,
+                        );
+                    } else {
+                        mxfp4_matmul_rows_fast(
+                            unsafe { task.down_ptr.add(r0 * work.down_row_bytes) },
+                            work.down_row_bytes,
+                            task.hidden_ptr,
+                            work.hidden_dim,
+                            unsafe { task.out_ptr.add(r0) },
+                            work.latent_dim,
+                            task.batch_count,
+                            r1 - r0,
+                            0.0,
+                            task.weight,
+                            false,
+                        );
+                    }
+                }
+                BellExpertKind::SwigluQuant { down_format, .. } => {
+                    if task.batch_count == 1 {
+                        let hidden =
+                            unsafe { std::slice::from_raw_parts(task.hidden_ptr, work.hidden_dim) };
+                        quant_matvec_rows_fast(
+                            down_format,
+                            unsafe { task.down_ptr.add(r0 * work.down_row_bytes) },
+                            work.down_row_bytes,
+                            hidden,
+                            unsafe { task.out_ptr.add(r0) },
+                            r1 - r0,
+                            task.weight,
+                        );
+                    } else {
+                        quant_matmul_rows_fast(
+                            down_format,
+                            unsafe { task.down_ptr.add(r0 * work.down_row_bytes) },
+                            work.down_row_bytes,
+                            task.hidden_ptr,
+                            work.hidden_dim,
+                            unsafe { task.out_ptr.add(r0) },
+                            work.latent_dim,
+                            task.batch_count,
+                            r1 - r0,
+                            task.weight,
+                        );
+                    }
+                }
+                BellExpertKind::Exl3Swiglu { .. } => {
+                    if let Some(ref layout) = task.exl3_layout {
+                        let bc = task.batch_count;
+                        let blob = unsafe {
+                            std::slice::from_raw_parts(task.gate_ptr, task.exl3_blob_len)
+                        };
+                        let xh_d = unsafe {
+                            std::slice::from_raw_parts(task.exl3_xh_down_ptr, bc * work.hidden_dim)
+                        };
+                        let xs_d =
+                            unsafe { std::slice::from_raw_parts(task.exl3_xsums_down_ptr, bc) };
+                        unsafe {
+                            exl3_mul1_gemv_bands_ptr(
+                                exl3_cpu_tier(),
+                                blob,
+                                &layout.down,
+                                xh_d,
+                                xs_d,
+                                bc,
+                                r0,
+                                r1,
+                                task.out_ptr,
+                                work.latent_dim,
+                                task.weight,
+                            );
+                        }
+                    }
+                }
             }
             finish_wave_task(st);
         }
@@ -1042,6 +1296,12 @@ pub(crate) struct CoordinatorScratch {
     pub(crate) group_masks_bufs: Vec<Vec<u32>>,
     pub(crate) active_cgs_bufs: Vec<Vec<u16>>,
     pub(crate) active_masks_bufs: Vec<Vec<u32>>,
+    pub(crate) exl3_xh_gate_bufs: Vec<Vec<f32>>,
+    pub(crate) exl3_xsums_gate_bufs: Vec<Vec<f32>>,
+    pub(crate) exl3_xh_up_bufs: Vec<Vec<f32>>,
+    pub(crate) exl3_xsums_up_bufs: Vec<Vec<f32>>,
+    pub(crate) exl3_xh_down_bufs: Vec<Vec<f32>>,
+    pub(crate) exl3_xsums_down_bufs: Vec<Vec<f32>>,
     pub(crate) q8_pool: Vec<Q8TokenBuf>,
     pub(crate) q8_m4_pool: Vec<Q8Batch4Buf>,
     pub(crate) q8_m4_seen_ptrs: Vec<*const f32>,
@@ -1061,6 +1321,12 @@ impl CoordinatorScratch {
             group_masks_bufs: (0..MAX_BELL_TASKS).map(|_| Vec::new()).collect(),
             active_cgs_bufs: (0..MAX_BELL_TASKS).map(|_| Vec::new()).collect(),
             active_masks_bufs: (0..MAX_BELL_TASKS).map(|_| Vec::new()).collect(),
+            exl3_xh_gate_bufs: (0..MAX_BELL_TASKS).map(|_| Vec::new()).collect(),
+            exl3_xsums_gate_bufs: (0..MAX_BELL_TASKS).map(|_| Vec::new()).collect(),
+            exl3_xh_up_bufs: (0..MAX_BELL_TASKS).map(|_| Vec::new()).collect(),
+            exl3_xsums_up_bufs: (0..MAX_BELL_TASKS).map(|_| Vec::new()).collect(),
+            exl3_xh_down_bufs: (0..MAX_BELL_TASKS).map(|_| Vec::new()).collect(),
+            exl3_xsums_down_bufs: (0..MAX_BELL_TASKS).map(|_| Vec::new()).collect(),
             q8_pool: Vec::with_capacity(64),
             q8_m4_pool: Vec::with_capacity(MAX_BELL_TASKS),
             q8_m4_seen_ptrs: Vec::with_capacity(MAX_BELL_TASKS),
@@ -1072,6 +1338,59 @@ impl CoordinatorScratch {
             active_tasks: Vec::with_capacity(MAX_BELL_TASKS),
         }
     }
+
+    pub(crate) fn ensure_exl3_buffers(
+        &mut self,
+        idx: usize,
+        bc: usize,
+        latent_dim: usize,
+        hidden_dim: usize,
+    ) {
+        let need_x = bc * latent_dim;
+        let need_h = bc * hidden_dim;
+        if self.exl3_xh_gate_bufs[idx].len() < need_x {
+            self.exl3_xh_gate_bufs[idx].resize(need_x, 0.0);
+        }
+        if self.exl3_xsums_gate_bufs[idx].len() < bc {
+            self.exl3_xsums_gate_bufs[idx].resize(bc, 0.0);
+        }
+        if self.exl3_xh_up_bufs[idx].len() < need_x {
+            self.exl3_xh_up_bufs[idx].resize(need_x, 0.0);
+        }
+        if self.exl3_xsums_up_bufs[idx].len() < bc {
+            self.exl3_xsums_up_bufs[idx].resize(bc, 0.0);
+        }
+        if self.exl3_xh_down_bufs[idx].len() < need_h {
+            self.exl3_xh_down_bufs[idx].resize(need_h, 0.0);
+        }
+        if self.exl3_xsums_down_bufs[idx].len() < bc {
+            self.exl3_xsums_down_bufs[idx].resize(bc, 0.0);
+        }
+    }
+}
+
+pub(crate) fn prepare_exl3_for_wave(
+    scratch: &mut CoordinatorScratch,
+    latent_dim: usize,
+) -> Result<(), CpuError> {
+    for task in &scratch.active_tasks {
+        let Some(ref layout) = task.exl3_layout else {
+            continue;
+        };
+        let bc = task.batch_count;
+        let blob = unsafe { std::slice::from_raw_parts(task.gate_ptr, task.exl3_blob_len) };
+        let x = unsafe { std::slice::from_raw_parts(task.lat_ptr, bc * latent_dim) };
+        let xh_g =
+            unsafe { std::slice::from_raw_parts_mut(task.exl3_xh_gate_ptr, bc * latent_dim) };
+        let xs_g = unsafe { std::slice::from_raw_parts_mut(task.exl3_xsums_gate_ptr, bc) };
+        let xh_u = unsafe { std::slice::from_raw_parts_mut(task.exl3_xh_up_ptr, bc * latent_dim) };
+        let xs_u = unsafe { std::slice::from_raw_parts_mut(task.exl3_xsums_up_ptr, bc) };
+        let suh_g = &blob[layout.gate.suh_offset..layout.gate.suh_offset + layout.gate.suh_bytes];
+        let suh_u = &blob[layout.up.suh_offset..layout.up.suh_offset + layout.up.suh_bytes];
+        exl3_prepare_input_cpu(suh_g, x, latent_dim, bc, xh_g, xs_g)?;
+        exl3_prepare_input_cpu(suh_u, x, latent_dim, bc, xh_u, xs_u)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn prepare_q8_for_wave(
@@ -1213,8 +1532,20 @@ fn execute_wave(
     if n_experts == 0 {
         return;
     }
-    let any_colmajor = scratch.active_tasks.iter().any(|t| t.use_colmajor);
-    if any_colmajor {
+    let is_exl3 = matches!(st.expert_kind, BellExpertKind::Exl3Swiglu { .. });
+    let any_colmajor = matches!(st.expert_kind, BellExpertKind::MxFp4Relu2)
+        && scratch.active_tasks.iter().any(|t| t.use_colmajor);
+    if is_exl3 {
+        let t_pack = std::time::Instant::now();
+        if prepare_exl3_for_wave(scratch, latent_dim).is_err() {
+            abort_active_wave(st);
+            return;
+        }
+        *pack_ns += t_pack.elapsed().as_nanos() as u64;
+        scratch.q8_jobs.clear();
+        scratch.q8_blk_ptrs.clear();
+        scratch.x_fallback_ptrs.clear();
+    } else if any_colmajor {
         let t_pack = std::time::Instant::now();
         prepare_q8_for_wave(scratch, latent_dim, n_spawned > 0);
         *pack_ns += t_pack.elapsed().as_nanos() as u64;
@@ -1225,15 +1556,44 @@ fn execute_wave(
     }
 
     let n_groups = hidden_dim / 32;
-    let up_parts = if any_colmajor {
-        let target = if n_experts <= 3 { 32 } else { 16 };
-        target.min(n_groups).max(1)
-    } else {
-        let target = (n_total_threads * 3).div_ceil(n_experts).clamp(4, 32);
-        target.min(n_groups).max(1)
+    let (up_gran, up_parts) = match st.expert_kind {
+        BellExpertKind::MxFp4Relu2 => {
+            let p = if any_colmajor {
+                let target = if n_experts <= 3 { 32 } else { 16 };
+                target.min(n_groups).max(1)
+            } else {
+                let target = (n_total_threads * 3).div_ceil(n_experts).clamp(4, 32);
+                target.min(n_groups).max(1)
+            };
+            (32usize, p)
+        }
+        BellExpertKind::SwigluQuant { .. } => {
+            let gran = if hidden_dim.is_multiple_of(4) { 4 } else { 1 };
+            let max_p = (hidden_dim / gran).max(1);
+            let p = (n_total_threads * 3)
+                .div_ceil(n_experts)
+                .clamp(4, 32)
+                .min(max_p);
+            (gran, p)
+        }
+        BellExpertKind::Exl3Swiglu { .. } => {
+            let max_p = (hidden_dim / 128).max(1);
+            let p = (n_total_threads * 2)
+                .div_ceil(n_experts)
+                .clamp(1, 32)
+                .min(max_p);
+            (128usize, p)
+        }
     };
 
-    let (down_gran, down_parts) = if any_colmajor {
+    let (down_gran, down_parts) = if is_exl3 {
+        let max_p = (latent_dim / 128).max(1);
+        let p = (n_total_threads * 2)
+            .div_ceil(n_experts)
+            .clamp(1, 32)
+            .min(max_p);
+        (128usize, p)
+    } else if any_colmajor {
         (64usize, (latent_dim / 64).max(1))
     } else {
         let gran = if latent_dim.is_multiple_of(4) { 4 } else { 1 };
@@ -1272,7 +1632,7 @@ fn execute_wave(
     let x_fb_moved = std::mem::take(&mut scratch.x_fallback_ptrs);
     unsafe {
         *st.work.get() = Some(ActiveBellWork {
-            expert_kind: BellExpertKind::MxFp4Relu2,
+            expert_kind: st.expert_kind.clone(),
             latent_dim,
             hidden_dim,
             up_row_bytes,
@@ -1281,7 +1641,7 @@ fn execute_wave(
             clamp,
             q8_job_total,
             up_parts,
-            up_gran: 32,
+            up_gran,
             down_parts,
             down_gran,
             total_tasks,
@@ -1377,27 +1737,89 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
             let clamp = ctrl.clamp;
             let payload_elems = st.region.payload_elems();
 
-            let dims_opt = if latent_dim == 0
-                || hidden_dim == 0
-                || !latent_dim.is_multiple_of(MXFP4_BLOCK_ELEMS)
-                || !hidden_dim.is_multiple_of(MXFP4_BLOCK_ELEMS)
-            {
-                None
-            } else {
-                let up_row_bytes = (latent_dim / MXFP4_BLOCK_ELEMS).checked_mul(MXFP4_BLOCK_BYTES);
-                let down_row_bytes =
-                    (hidden_dim / MXFP4_BLOCK_ELEMS).checked_mul(MXFP4_BLOCK_BYTES);
-                let up_bytes = up_row_bytes.and_then(|r| hidden_dim.checked_mul(r));
-                let down_bytes = down_row_bytes.and_then(|r| latent_dim.checked_mul(r));
-                match (up_row_bytes, down_row_bytes, up_bytes, down_bytes) {
-                    (Some(ur), Some(dr), Some(ub), Some(db)) => {
-                        ub.checked_add(db).map(|nb| (ur, dr, ub, nb))
+            let dims_opt = match &st.expert_kind {
+                BellExpertKind::MxFp4Relu2 => {
+                    if latent_dim == 0
+                        || hidden_dim == 0
+                        || !latent_dim.is_multiple_of(MXFP4_BLOCK_ELEMS)
+                        || !hidden_dim.is_multiple_of(MXFP4_BLOCK_ELEMS)
+                    {
+                        None
+                    } else {
+                        let up_row_bytes =
+                            (latent_dim / MXFP4_BLOCK_ELEMS).checked_mul(MXFP4_BLOCK_BYTES);
+                        let down_row_bytes =
+                            (hidden_dim / MXFP4_BLOCK_ELEMS).checked_mul(MXFP4_BLOCK_BYTES);
+                        let up_bytes = up_row_bytes.and_then(|r| hidden_dim.checked_mul(r));
+                        let down_bytes = down_row_bytes.and_then(|r| latent_dim.checked_mul(r));
+                        match (up_row_bytes, down_row_bytes, up_bytes, down_bytes) {
+                            (Some(ur), Some(dr), Some(ub), Some(db)) => {
+                                ub.checked_add(db).map(|nb| (ur, dr, 0usize, ub, nb))
+                            }
+                            _ => None,
+                        }
                     }
-                    _ => None,
+                }
+                BellExpertKind::SwigluQuant {
+                    gate_up_format,
+                    down_format,
+                    up_offset,
+                    down_offset,
+                } => {
+                    if latent_dim == 0 || hidden_dim == 0 {
+                        None
+                    } else {
+                        let up_row_bytes = gate_up_format.checked_row_bytes(latent_dim);
+                        let down_row_bytes = down_format.checked_row_bytes(hidden_dim);
+                        match (up_row_bytes, down_row_bytes) {
+                            (Some(ur), Some(dr)) => {
+                                let gate_bytes = hidden_dim.checked_mul(ur);
+                                let down_bytes = latent_dim.checked_mul(dr);
+                                match (gate_bytes, down_bytes) {
+                                    (Some(gb), Some(db)) => {
+                                        let offsets = if *up_offset == 0 && *down_offset == 0 {
+                                            gb.checked_add(gb).map(|d| (gb, d))
+                                        } else if *up_offset >= gb
+                                            && up_offset
+                                                .checked_add(gb)
+                                                .is_some_and(|u| *down_offset >= u)
+                                        {
+                                            Some((*up_offset, *down_offset))
+                                        } else {
+                                            None
+                                        };
+                                        offsets.and_then(|(uo, doff)| {
+                                            doff.checked_add(db).map(|nb| (ur, dr, uo, doff, nb))
+                                        })
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        }
+                    }
+                }
+                BellExpertKind::Exl3Swiglu { rate_classes, .. } => {
+                    if latent_dim == 0
+                        || hidden_dim == 0
+                        || !latent_dim.is_multiple_of(128)
+                        || !hidden_dim.is_multiple_of(128)
+                        || rate_classes.is_empty()
+                        || !rate_classes
+                            .iter()
+                            .all(|r| r.layout.n_embd == latent_dim && r.layout.n_ff == hidden_dim)
+                    {
+                        None
+                    } else {
+                        st.expert_kind
+                            .exl3_max_blob_bytes()
+                            .map(|nb| (0usize, 0usize, 0usize, 0usize, nb))
+                    }
                 }
             };
 
-            let Some((up_row_bytes, down_row_bytes, up_bytes, need_blob_bytes)) = dims_opt else {
+            let Some((up_row_bytes, down_row_bytes, up_off, down_off, need_blob_bytes)) = dims_opt
+            else {
                 if host_batch.is_none() {
                     let num_tasks = (ctrl.num_tasks as usize).min(MAX_BELL_TASKS);
                     for t in &mut ctrl.tasks[..num_tasks] {
@@ -1417,7 +1839,8 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
 
             let n_groups = hidden_dim / 32;
             let bell_colmajor = st.down_colmajor.load(Ordering::Acquire);
-            let colmajor_fits = mxfp4_sparse_down_fits(latent_dim, hidden_dim);
+            let colmajor_fits = matches!(st.expert_kind, BellExpertKind::MxFp4Relu2)
+                && mxfp4_sparse_down_fits(latent_dim, hidden_dim);
 
             let mut total_executed_cpu = 0u32;
             let mut bypassed_gpu = 0u32;
@@ -1469,6 +1892,19 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
                             any_error = true;
                             continue;
                         }
+                        let (task_need_bytes, exl3_layout) = match &st.expert_kind {
+                            BellExpertKind::Exl3Swiglu { .. } => {
+                                let Some(rc) = st
+                                    .expert_kind
+                                    .exl3_rate_class(layer as usize, task.expert_id as usize)
+                                else {
+                                    any_error = true;
+                                    continue;
+                                };
+                                (rc.bytes, Some(rc.layout))
+                            }
+                            _ => (need_blob_bytes, None),
+                        };
                         let t_fb = std::time::Instant::now();
                         let acquired = st.source.acquire_expert(
                             layer,
@@ -1478,7 +1914,7 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
                         let blob_ptr = match acquired {
                             Ok(ExpertWeights::PinnedChunk { bytes, chunk_id }) => {
                                 pin_guard.chunk_ids.push(chunk_id);
-                                if bytes.len() < need_blob_bytes {
+                                if bytes.len() < task_need_bytes {
                                     any_error = true;
                                     continue;
                                 }
@@ -1487,8 +1923,8 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
                             Ok(ExpertWeights::DiskFallback { len }) => {
                                 disk_fallbacks += 1;
                                 disk_fallback_ns += t_fb.elapsed().as_nanos() as u64;
-                                if len < need_blob_bytes
-                                    || scratch.fallback_bufs[idx].len() < need_blob_bytes
+                                if len < task_need_bytes
+                                    || scratch.fallback_bufs[idx].len() < task_need_bytes
                                 {
                                     any_error = true;
                                     continue;
@@ -1516,17 +1952,33 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
                                 scratch.active_masks_bufs[idx].resize(n_groups, 0);
                             }
                         }
+                        if exl3_layout.is_some() {
+                            scratch.ensure_exl3_buffers(idx, bc, latent_dim, hidden_dim);
+                        }
                         let payload_f32 = st.region.payload_ptr as *mut f32;
                         let lat_ptr = unsafe {
                             payload_f32.add(task.lat_offset_elems as usize) as *const f32
                         };
                         let out_ptr = unsafe { payload_f32.add(task.out_offset_elems as usize) };
+                        let (gate_ptr, up_ptr, down_ptr) = match &st.expert_kind {
+                            BellExpertKind::MxFp4Relu2 => (std::ptr::null(), blob_ptr, unsafe {
+                                blob_ptr.add(down_off)
+                            }),
+                            BellExpertKind::SwigluQuant { .. } => {
+                                (blob_ptr, unsafe { blob_ptr.add(up_off) }, unsafe {
+                                    blob_ptr.add(down_off)
+                                })
+                            }
+                            BellExpertKind::Exl3Swiglu { .. } => {
+                                (blob_ptr, std::ptr::null(), std::ptr::null())
+                            }
+                        };
                         scratch.active_tasks.push(ActiveBellTask {
                             task_idx: idx,
                             batch_count: bc,
-                            gate_ptr: std::ptr::null(),
-                            up_ptr: blob_ptr,
-                            down_ptr: unsafe { blob_ptr.add(up_bytes) },
+                            gate_ptr,
+                            up_ptr,
+                            down_ptr,
                             lat_ptr,
                             out_ptr,
                             hidden_ptr: scratch.hidden_bufs[idx].as_mut_ptr(),
@@ -1539,6 +1991,14 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
                             all_finite: true,
                             use_colmajor,
                             weight: task.weight,
+                            exl3_blob_len: task_need_bytes,
+                            exl3_layout,
+                            exl3_xh_gate_ptr: scratch.exl3_xh_gate_bufs[idx].as_mut_ptr(),
+                            exl3_xsums_gate_ptr: scratch.exl3_xsums_gate_bufs[idx].as_mut_ptr(),
+                            exl3_xh_up_ptr: scratch.exl3_xh_up_bufs[idx].as_mut_ptr(),
+                            exl3_xsums_up_ptr: scratch.exl3_xsums_up_bufs[idx].as_mut_ptr(),
+                            exl3_xh_down_ptr: scratch.exl3_xh_down_bufs[idx].as_mut_ptr(),
+                            exl3_xsums_down_ptr: scratch.exl3_xsums_down_bufs[idx].as_mut_ptr(),
                         });
                     }
                     acquire_ns += t_w_acq.elapsed().as_nanos() as u64;
@@ -1650,6 +2110,21 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
                         continue;
                     }
 
+                    let (task_need_bytes, exl3_layout) = match &st.expert_kind {
+                        BellExpertKind::Exl3Swiglu { .. } => {
+                            let Some(rc) = st
+                                .expert_kind
+                                .exl3_rate_class(layer as usize, task.expert_id as usize)
+                            else {
+                                task.status = BELL_STATUS_ERROR;
+                                any_error = true;
+                                continue;
+                            };
+                            (rc.bytes, Some(rc.layout))
+                        }
+                        _ => (need_blob_bytes, None),
+                    };
+
                     let t_fb = std::time::Instant::now();
                     let acquired = st.source.acquire_expert(
                         layer,
@@ -1659,7 +2134,7 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
                     let blob_ptr = match acquired {
                         Ok(ExpertWeights::PinnedChunk { bytes, chunk_id }) => {
                             pin_guard.chunk_ids.push(chunk_id);
-                            if bytes.len() < need_blob_bytes {
+                            if bytes.len() < task_need_bytes {
                                 task.status = BELL_STATUS_ERROR;
                                 any_error = true;
                                 continue;
@@ -1669,8 +2144,8 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
                         Ok(ExpertWeights::DiskFallback { len }) => {
                             disk_fallbacks += 1;
                             disk_fallback_ns += t_fb.elapsed().as_nanos() as u64;
-                            if len < need_blob_bytes
-                                || scratch.fallback_bufs[idx].len() < need_blob_bytes
+                            if len < task_need_bytes
+                                || scratch.fallback_bufs[idx].len() < task_need_bytes
                             {
                                 task.status = BELL_STATUS_ERROR;
                                 any_error = true;
@@ -1701,16 +2176,32 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
                             scratch.active_masks_bufs[idx].resize(n_groups, 0);
                         }
                     }
+                    if exl3_layout.is_some() {
+                        scratch.ensure_exl3_buffers(idx, bc, latent_dim, hidden_dim);
+                    }
                     let payload_f32 = st.region.payload_ptr as *mut f32;
                     let lat_ptr =
                         unsafe { payload_f32.add(task.lat_offset_elems as usize) as *const f32 };
                     let out_ptr = unsafe { payload_f32.add(task.out_offset_elems as usize) };
+                    let (gate_ptr, up_ptr, down_ptr) = match &st.expert_kind {
+                        BellExpertKind::MxFp4Relu2 => (std::ptr::null(), blob_ptr, unsafe {
+                            blob_ptr.add(down_off)
+                        }),
+                        BellExpertKind::SwigluQuant { .. } => {
+                            (blob_ptr, unsafe { blob_ptr.add(up_off) }, unsafe {
+                                blob_ptr.add(down_off)
+                            })
+                        }
+                        BellExpertKind::Exl3Swiglu { .. } => {
+                            (blob_ptr, std::ptr::null(), std::ptr::null())
+                        }
+                    };
                     scratch.active_tasks.push(ActiveBellTask {
                         task_idx: idx,
                         batch_count: bc,
-                        gate_ptr: std::ptr::null(),
-                        up_ptr: blob_ptr,
-                        down_ptr: unsafe { blob_ptr.add(up_bytes) },
+                        gate_ptr,
+                        up_ptr,
+                        down_ptr,
                         lat_ptr,
                         out_ptr,
                         hidden_ptr: scratch.hidden_bufs[idx].as_mut_ptr(),
@@ -1723,6 +2214,14 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
                         all_finite: true,
                         use_colmajor,
                         weight: task.weight,
+                        exl3_blob_len: task_need_bytes,
+                        exl3_layout,
+                        exl3_xh_gate_ptr: scratch.exl3_xh_gate_bufs[idx].as_mut_ptr(),
+                        exl3_xsums_gate_ptr: scratch.exl3_xsums_gate_bufs[idx].as_mut_ptr(),
+                        exl3_xh_up_ptr: scratch.exl3_xh_up_bufs[idx].as_mut_ptr(),
+                        exl3_xsums_up_ptr: scratch.exl3_xsums_up_bufs[idx].as_mut_ptr(),
+                        exl3_xh_down_ptr: scratch.exl3_xh_down_bufs[idx].as_mut_ptr(),
+                        exl3_xsums_down_ptr: scratch.exl3_xsums_down_bufs[idx].as_mut_ptr(),
                     });
                 }
                 acquire_ns = t_w_acq.elapsed().as_nanos() as u64;
@@ -1851,12 +2350,29 @@ impl MoeBell {
         region: MappedBellRegion,
         source: Arc<dyn ExpertWeightSource>,
     ) -> Result<Self, CpuError> {
-        Self::with_cores(
+        Self::with_cores_and_kind(
             region,
             topo.moe_worker_cores(),
             MAX_UMWAIT_US,
             topo.umwait_max_time,
             source,
+            BellExpertKind::MxFp4Relu2,
+        )
+    }
+
+    pub fn from_topology_with_kind(
+        topo: &CpuTopology,
+        region: MappedBellRegion,
+        source: Arc<dyn ExpertWeightSource>,
+        expert_kind: BellExpertKind,
+    ) -> Result<Self, CpuError> {
+        Self::with_cores_and_kind(
+            region,
+            topo.moe_worker_cores(),
+            MAX_UMWAIT_US,
+            topo.umwait_max_time,
+            source,
+            expert_kind,
         )
     }
 
@@ -1867,7 +2383,49 @@ impl MoeBell {
         umwait_max_tsc: Option<u32>,
         source: Arc<dyn ExpertWeightSource>,
     ) -> Result<Self, CpuError> {
+        Self::with_cores_and_kind(
+            region,
+            cores,
+            umwait_budget_us,
+            umwait_max_tsc,
+            source,
+            BellExpertKind::MxFp4Relu2,
+        )
+    }
+
+    pub fn with_cores_and_kind(
+        region: MappedBellRegion,
+        cores: Vec<usize>,
+        umwait_budget_us: u64,
+        umwait_max_tsc: Option<u32>,
+        source: Arc<dyn ExpertWeightSource>,
+        expert_kind: BellExpertKind,
+    ) -> Result<Self, CpuError> {
         region.validate()?;
+        if let BellExpertKind::Exl3Swiglu {
+            ref rate_classes,
+            ref expert_buckets,
+            experts_per_layer,
+            ..
+        } = expert_kind
+        {
+            if rate_classes.is_empty() || experts_per_layer == 0 {
+                return Err(CpuError::InvalidDimensions(
+                    "Exl3Swiglu requires non-empty rate_classes and experts_per_layer > 0".into(),
+                ));
+            }
+            for rc in rate_classes {
+                rc.validate()?;
+            }
+            for &b in expert_buckets.iter() {
+                if (b as usize) >= rate_classes.len() {
+                    return Err(CpuError::InvalidDimensions(format!(
+                        "Exl3Swiglu bucket index {b} out of range {}",
+                        rate_classes.len()
+                    )));
+                }
+            }
+        }
         unsafe {
             let ctrl = region.ctrl_mut();
             ctrl.doorbell.store(0, Ordering::SeqCst);
@@ -1897,6 +2455,7 @@ impl MoeBell {
         let state = Arc::new(BellSharedState {
             region,
             source,
+            expert_kind,
             umwait_budget_us: umwait_budget_us.min(MAX_UMWAIT_US),
             umwait_max_tsc,
             down_colmajor: AtomicBool::new(false),

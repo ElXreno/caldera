@@ -3,6 +3,7 @@ use caldera_formats::ExpertLayoutTable;
 use caldera_kv::{KvSlotSchema, RunningStateSchema, combined_v3_schema_hash};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PosEncodingKind {
@@ -314,6 +315,7 @@ pub trait ModelBackend: Send {
         Ok(step)
     }
     fn set_defer_prefill_refill(&mut self, _defer: bool) {}
+    fn set_cancel_flag(&mut self, _cancel: Option<Arc<AtomicBool>>) {}
     fn finish_deferred_prefill_refill(&mut self) -> Result<(), ModelError> {
         Ok(())
     }
@@ -381,6 +383,9 @@ pub trait ModelBackend: Send {
     fn bind_current_thread(&self) -> Result<(), ModelError>;
     fn sync_streams(&self) -> Result<(), ModelError>;
     fn expert_cache_stats(&self) -> (u64, u64) {
+        (0, 0)
+    }
+    fn disk_fallback_stats(&self) -> (u64, u64) {
         (0, 0)
     }
     fn vram_used_bytes(&self) -> usize {

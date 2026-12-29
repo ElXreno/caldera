@@ -99,6 +99,16 @@ pub struct CpuTopology {
     pub umwait_c02_enabled: bool,
 }
 
+pub fn select_worker_cores_from_allowed(allowed: &[usize]) -> Vec<usize> {
+    if allowed.len() > 4 {
+        let spare = (allowed.len() / 8).max(2);
+        let keep = allowed.len().saturating_sub(spare).max(1);
+        allowed[allowed.len() - keep..].to_vec()
+    } else {
+        allowed.to_vec()
+    }
+}
+
 impl CpuTopology {
     pub fn host_core(&self) -> usize {
         self.p_cores
@@ -109,18 +119,22 @@ impl CpuTopology {
     }
 
     pub fn moe_worker_cores(&self) -> Vec<usize> {
-        if !self.e_cores.is_empty() {
-            self.e_cores.clone()
-        } else if !self.p_cores.is_empty() {
-            self.p_cores.clone()
+        let allowed = allowed_cpu_set();
+        let pool = if !allowed.is_empty() {
+            allowed
         } else {
-            let allowed = allowed_cpu_set();
-            if !allowed.is_empty() {
-                allowed
+            let mut all = Vec::with_capacity(self.p_cores.len() + self.e_cores.len());
+            all.extend_from_slice(&self.p_cores);
+            all.extend_from_slice(&self.e_cores);
+            all.sort_unstable();
+            all.dedup();
+            if !all.is_empty() {
+                all
             } else {
-                (0..self.total_logical).collect()
+                (0..self.total_logical.max(1)).collect()
             }
-        }
+        };
+        select_worker_cores_from_allowed(&pool)
     }
 
     pub fn grammar_cores(&self) -> Vec<usize> {
@@ -1043,13 +1057,22 @@ impl RamBudgetController {
         self.last_pressure_reason
     }
 
-    pub fn initial_budget_bytes(&self, snap: &MemSnapshot, cold_weights_bytes: u64) -> u64 {
+    pub fn load_reserve_bytes(&self, snap: &MemSnapshot) -> u64 {
         let host_cap = match snap.cgroup_memory_max {
             Some(c) if snap.mem_total_bytes > 0 => c.min(snap.mem_total_bytes),
             Some(c) => c,
             None => snap.mem_total_bytes,
         };
-        let reserve = (8u64 << 30).max(host_cap / 10);
+        (8u64 << 30).max(host_cap / 10)
+    }
+
+    pub fn max_pool_cap_bytes(&self, snap: &MemSnapshot, cold_weights_bytes: u64) -> u64 {
+        let host_cap = match snap.cgroup_memory_max {
+            Some(c) if snap.mem_total_bytes > 0 => c.min(snap.mem_total_bytes),
+            Some(c) => c,
+            None => snap.mem_total_bytes,
+        };
+        let reserve = self.load_reserve_bytes(snap);
         let mut safe_cap = host_cap.saturating_sub(reserve);
         if let Some(ov) = self.max_ram_override {
             safe_cap = safe_cap.min(ov);
@@ -1057,6 +1080,35 @@ impl RamBudgetController {
         let raw = cold_weights_bytes.min(safe_cap);
         let step_unit = self.chunk_bytes.max(1);
         (raw / step_unit) * step_unit
+    }
+
+    pub fn initial_budget_bytes(&self, snap: &MemSnapshot, cold_weights_bytes: u64) -> u64 {
+        let mut safe_cap = self.max_pool_cap_bytes(snap, cold_weights_bytes);
+        let reserve = self.load_reserve_bytes(snap);
+        let eff_avail = snap.effective_available_bytes();
+        if eff_avail > 0 || snap.mem_total_bytes > 0 {
+            safe_cap = safe_cap.min(eff_avail.saturating_sub(reserve));
+        }
+        let step_unit = self.chunk_bytes.max(1);
+        (safe_cap / step_unit) * step_unit
+    }
+
+    pub fn load_pressure_stop(
+        &self,
+        snap: &MemSnapshot,
+        baseline_swap_free: u64,
+        reserve_bytes: u64,
+    ) -> Option<&'static str> {
+        if snap.mem_total_bytes > 0 && snap.effective_available_bytes() < reserve_bytes {
+            return Some("low_avail_during_load");
+        }
+        if baseline_swap_free.saturating_sub(snap.swap_free_bytes) >= (128u64 << 20) {
+            return Some("swap_growth_during_load");
+        }
+        if snap.psi_some_avg10.is_some_and(|p| p >= 10.0) {
+            return Some("psi_pressure_during_load");
+        }
+        None
     }
 
     pub fn evaluate(
@@ -1661,6 +1713,39 @@ mod tests {
         let init = ctrl.initial_budget_bytes(&snap, 46 << 30);
         assert_eq!(init, 46 << 30);
 
+        let tight_snap = MemSnapshot {
+            mem_total_bytes: 93 << 30,
+            mem_available_bytes: 40 << 30,
+            swap_free_bytes: 31 << 30,
+            ..Default::default()
+        };
+        let tight_init = ctrl.initial_budget_bytes(&tight_snap, 200 << 30);
+        let reserve = ctrl.load_reserve_bytes(&tight_snap);
+        assert!(tight_init <= (40u64 << 30).saturating_sub(reserve));
+        assert!(tight_init >= (29u64 << 30));
+        assert_eq!(
+            ctrl.load_pressure_stop(&tight_snap, 31 << 30, reserve),
+            None
+        );
+        let mut low_snap = tight_snap;
+        low_snap.mem_available_bytes = reserve.saturating_sub(1 << 20);
+        assert_eq!(
+            ctrl.load_pressure_stop(&low_snap, 31 << 30, reserve),
+            Some("low_avail_during_load")
+        );
+        let mut swap_snap = tight_snap;
+        swap_snap.swap_free_bytes = (31 << 30) - (256 << 20);
+        assert_eq!(
+            ctrl.load_pressure_stop(&swap_snap, 31 << 30, reserve),
+            Some("swap_growth_during_load")
+        );
+        let mut psi_snap = tight_snap;
+        psi_snap.psi_some_avg10 = Some(12.0);
+        assert_eq!(
+            ctrl.load_pressure_stop(&psi_snap, 31 << 30, reserve),
+            Some("psi_pressure_during_load")
+        );
+
         snap.mem_available_bytes = 12 << 30;
         let t0 = Instant::now();
         assert_eq!(
@@ -1812,9 +1897,27 @@ mod tests {
             assert!(allowed.contains(c));
         }
         assert!(allowed.contains(&caps.cpu.host_core()));
-        for c in caps.cpu.moe_worker_cores() {
-            assert!(allowed.contains(&c));
+        let worker_cores = caps.cpu.moe_worker_cores();
+        assert!(!worker_cores.is_empty());
+        for c in &worker_cores {
+            assert!(allowed.contains(c));
         }
+        assert_eq!(select_worker_cores_from_allowed(&[0]), vec![0]);
+        assert_eq!(select_worker_cores_from_allowed(&[0, 1]), vec![0, 1]);
+        assert_eq!(
+            select_worker_cores_from_allowed(&[0, 1, 2, 3]),
+            vec![0, 1, 2, 3]
+        );
+        assert_eq!(
+            select_worker_cores_from_allowed(&[0, 1, 2, 3, 4]),
+            vec![2, 3, 4]
+        );
+        let e16: Vec<usize> = (8..24).collect();
+        assert_eq!(select_worker_cores_from_allowed(&e16).len(), 14);
+        let all24: Vec<usize> = (0..24).collect();
+        let w24 = select_worker_cores_from_allowed(&all24);
+        assert_eq!(w24.len(), 21);
+        assert!(w24.contains(&3) && w24.contains(&23) && !w24.contains(&0));
         assert!(matches!(
             pin_current_thread(&[libc::CPU_SETSIZE as usize]),
             Err(HalError::Affinity(libc::EINVAL))

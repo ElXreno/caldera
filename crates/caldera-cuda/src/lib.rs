@@ -21,18 +21,42 @@ mod sm89_src;
 pub mod virtual_headers;
 pub mod vram_broker;
 
-pub use caldera_io::{HOST_MMAP_ALIGN_BYTES, HostMmapBuffer};
+pub use caldera_io::{
+    DirectRawSpan, DirectReadHandle, DirectReadPool, HOST_MMAP_ALIGN_BYTES, HostMmapBuffer,
+};
 pub use deepseek_v4::{
-    DEEPSEEK_V4_KERNEL_COUNT, DeepSeekV4Kernels, Ds41ClampedSwigluParams, Ds41CpuHcResult,
-    Ds41CsaFlashAttnD512Params, Ds41EngramGateAddParams, Ds41Exl3Mul1GemvParams,
-    Ds41FakeQuantFp8Pow2Params, Ds41Had128MulParams, Ds41HcMixSinkhornParams,
-    Ds41KvCompressPool2Params, Ds41RopeTail64Params, Ds41RouterTopkParams, Ds41YarnConfig,
-    compile_deepseek_v4_ptx_and_cubin, ds41_cpu_clamped_swiglu_f32,
-    ds41_cpu_csa_flash_attn_d512_f32, ds41_cpu_decode_mul1_state, ds41_cpu_engram_gate_add_f32,
-    ds41_cpu_exl3_mul1_gemv, ds41_cpu_fake_quant_fp8_pow2_32_f32, ds41_cpu_had128_mul_f16,
-    ds41_cpu_hc_mix_sinkhorn_f32, ds41_cpu_kv_compress_pool2_f32, ds41_cpu_read_trellis_state_k2,
-    ds41_cpu_rope_tail64_normal_f32, ds41_cpu_router_sqrt_softplus_topk_f32, ds41_f16_to_f32,
-    ds41_f32_to_f16, ds41_had128_in_place_f32, ds41_yarn_corr_dims,
+    DEEPSEEK_V4_KERNEL_COUNT, DS41_MARKOV_CONF_CTAS, DS41_MXFP4_BLOCK_BYTES,
+    DS41_MXFP4_ID128_ROW_BYTES, DS41_NVFP4_BLOCK_BYTES, DS41_NVFP4_D512_ROW_BYTES,
+    DeepSeekV4Kernels, Ds41CandBlockSelectParams, Ds41ClampedSwigluParams, Ds41CpuHcResult,
+    Ds41CsaFlashAttnD512MixedParams, Ds41CsaFlashAttnD512Params, Ds41DSparkBuildGroupsParams,
+    Ds41DSparkExl3MoeFusedParams, Ds41DSparkMarkovConfStepParams, Ds41DenseLoraAddParams,
+    Ds41DenseWeightFormat, Ds41EngramGateAddParams, Ds41Exl3GroupedDownParams,
+    Ds41Exl3GroupedGuSwigluParams, Ds41Exl3Mul1GemvParams, Ds41Exl3RateDesc,
+    Ds41FakeQuantFp4Params, Ds41FakeQuantFp8Pow2Params, Ds41GroupedWoAParams, Ds41Had128MulParams,
+    Ds41HcMixSinkhornParams, Ds41HcPostParams, Ds41HcPreParams, Ds41IndexerTopkSortedParams,
+    Ds41KvCompressPool2Params, Ds41KvPackScatterParams, Ds41LightningIndexerScoresParams,
+    Ds41RmsNormParams, Ds41RopeTail64Params, Ds41RouterTopkParams, Ds41SwaRingWriteBf16Params,
+    Ds41Vision2dRopeParams, Ds41VisionDownsampleConcatParams, Ds41VisionFlashAttnHd64Params,
+    Ds41VisionLayerNormParams, Ds41YarnConfig, compile_deepseek_v4_ptx_and_cubin, ds41_bf16_to_f32,
+    ds41_cpu_cand_block_select, ds41_cpu_clamped_swiglu_f32, ds41_cpu_csa_flash_attn_d512_f32,
+    ds41_cpu_csa_flash_attn_d512_mixed, ds41_cpu_csa_flash_attn_d512_mixed_bidir,
+    ds41_cpu_decode_mul1_state, ds41_cpu_dense_lora_add_f32, ds41_cpu_dequantize_q6_k_row,
+    ds41_cpu_dequantize_q8_0_row, ds41_cpu_dspark_markov_conf_step, ds41_cpu_engram_gate_add_f32,
+    ds41_cpu_exl3_grouped_moe, ds41_cpu_exl3_mul1_gemv, ds41_cpu_fake_quant_fp4_e4m3_16_f32,
+    ds41_cpu_fake_quant_fp4_pow2_32_f32, ds41_cpu_fake_quant_fp8_pow2_32_f32,
+    ds41_cpu_grouped_wo_a_f32, ds41_cpu_gumbel_from_counter, ds41_cpu_had128_mul_f16,
+    ds41_cpu_hc_mix_sinkhorn_f32, ds41_cpu_hc_post_f32, ds41_cpu_hc_pre_f32,
+    ds41_cpu_idxk_pack_mxfp4_row, ds41_cpu_idxk_unpack_mxfp4_row, ds41_cpu_indexer_topk_sorted,
+    ds41_cpu_kv_compress_pool2_f32, ds41_cpu_kv_pack_nvfp4_row, ds41_cpu_kv_unpack_nvfp4_row,
+    ds41_cpu_lightning_indexer_scores_mxfp4, ds41_cpu_quantize_q6_k_row,
+    ds41_cpu_quantize_q8_0_row, ds41_cpu_read_trellis_state_k2, ds41_cpu_rms_norm_f32,
+    ds41_cpu_rope_tail64_normal_f32, ds41_cpu_router_sqrt_softplus_topk_f32,
+    ds41_cpu_swa_ring_write_bf16, ds41_cpu_vision_2d_rope_f32,
+    ds41_cpu_vision_downsample_concat_f32, ds41_cpu_vision_flash_attn_hd64_f32,
+    ds41_cpu_vision_layernorm_f32, ds41_csa_splitk_scratch_bytes, ds41_dspark_markov_scratch_bytes,
+    ds41_dspark_moe_scratch_bytes, ds41_e2m1_to_f32, ds41_exl3_rate_desc_for_k2, ds41_f16_to_f32,
+    ds41_f32_to_bf16, ds41_f32_to_f16, ds41_f32_to_fp8_e4m3, ds41_fp8_e4m3_to_f32,
+    ds41_had128_in_place_f32, ds41_ue8m0_to_f32, ds41_yarn_corr_dims,
 };
 pub use graph::{
     CU_LAUNCH_ATTRIBUTE_IGNORE, CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
@@ -2119,6 +2143,47 @@ pub trait HostExpertDiskFallback: Send + Sync {
         }
         Ok(total)
     }
+
+    fn read_experts_multi_layer(
+        &self,
+        reqs: &mut [(usize, usize, &mut [u8])],
+    ) -> Result<usize, CudaError> {
+        let mut total = 0usize;
+        for (layer, eid, dst) in reqs.iter_mut() {
+            total = total.saturating_add(self.read_expert(*layer, *eid, dst)?);
+        }
+        Ok(total)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedDirectSpan {
+    pub path: PathBuf,
+    pub file_offset: u64,
+    pub dst_offset: usize,
+    pub len: usize,
+}
+
+pub struct PinnedDirectReadGuard<'a> {
+    handle: Option<caldera_io::DirectReadHandle>,
+    _pin: std::marker::PhantomData<&'a mut PinnedHostMmap>,
+}
+
+impl<'a> PinnedDirectReadGuard<'a> {
+    pub fn wait(mut self) -> Result<usize, CudaError> {
+        match self.handle.take() {
+            Some(h) => Ok(h.wait()?),
+            None => Ok(0),
+        }
+    }
+}
+
+impl Drop for PinnedDirectReadGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            let _ = h.wait();
+        }
+    }
 }
 
 pub struct PinnedHostMmap {
@@ -2317,6 +2382,107 @@ impl PinnedHostMmap {
     ) -> Result<usize, CudaError> {
         let got = ring.read_into_mmap(df, file_offset, &mut self.buf, dst_byte_off, len)?;
         Ok(got)
+    }
+
+    pub fn read_spans_direct_async<'a>(
+        &'a mut self,
+        pool: &caldera_io::DirectReadPool,
+        spans: &[PinnedDirectSpan],
+        target_total_parts: usize,
+    ) -> Result<PinnedDirectReadGuard<'a>, CudaError> {
+        let buf_len = self.len();
+        if spans.is_empty() {
+            return Ok(PinnedDirectReadGuard {
+                handle: None,
+                _pin: std::marker::PhantomData,
+            });
+        }
+
+        let mut sorted: Vec<(usize, usize, usize)> = Vec::with_capacity(spans.len());
+        for (idx, span) in spans.iter().enumerate() {
+            span.file_offset
+                .checked_add(span.len as u64)
+                .ok_or_else(|| {
+                    CudaError::InvalidArg("PinnedDirectSpan file_offset + len overflow".into())
+                })?;
+            let end = span.dst_offset.checked_add(span.len).ok_or_else(|| {
+                CudaError::InvalidArg("PinnedDirectSpan dst_offset + len overflow".into())
+            })?;
+            if end > buf_len {
+                return Err(CudaError::InvalidArg(format!(
+                    "PinnedDirectSpan [{}..{end}) exceeds PinnedHostMmap len {buf_len}",
+                    span.dst_offset
+                )));
+            }
+            if span.len > 0 {
+                sorted.push((span.dst_offset, end, idx));
+            }
+        }
+
+        if sorted.is_empty() {
+            return Ok(PinnedDirectReadGuard {
+                handle: None,
+                _pin: std::marker::PhantomData,
+            });
+        }
+
+        sorted.sort_unstable_by_key(|&(start, end, idx)| (start, end, idx));
+        for w in sorted.windows(2) {
+            if w[0].1 > w[1].0 {
+                return Err(CudaError::InvalidArg(format!(
+                    "overlapping PinnedDirectSpan destination ranges [{}..{}) and [{}..{})",
+                    w[0].0, w[0].1, w[1].0, w[1].1
+                )));
+            }
+        }
+
+        let mut caps = vec![0usize; spans.len()];
+        let align = caldera_io::DIRECT_IO_ALIGN;
+        for (pos, &(start, end, orig_idx)) in sorted.iter().enumerate() {
+            let next_start = if pos + 1 < sorted.len() {
+                sorted[pos + 1].0
+            } else {
+                buf_len
+            };
+            let len = end - start;
+            let avail = next_start - start;
+            let aligned_len = len.checked_add(align - 1).map(|v| v & !(align - 1));
+            caps[orig_idx] = match aligned_len {
+                Some(al) if avail >= al => al,
+                _ => len,
+            };
+        }
+
+        let base_ptr = self.as_mut_ptr();
+        let mut raw_spans = Vec::with_capacity(sorted.len());
+        for (idx, span) in spans.iter().enumerate() {
+            if span.len == 0 {
+                continue;
+            }
+            raw_spans.push(caldera_io::DirectRawSpan {
+                path: span.path.clone(),
+                file_offset: span.file_offset,
+                dst_ptr: unsafe { base_ptr.add(span.dst_offset) },
+                dst_capacity: caps[idx],
+                len: span.len,
+            });
+        }
+
+        let handle = unsafe { pool.start_raw_spans_async(raw_spans, target_total_parts)? };
+        Ok(PinnedDirectReadGuard {
+            handle: Some(handle),
+            _pin: std::marker::PhantomData,
+        })
+    }
+
+    pub fn read_spans_direct_sync(
+        &mut self,
+        pool: &caldera_io::DirectReadPool,
+        spans: &[PinnedDirectSpan],
+        target_total_parts: usize,
+    ) -> Result<usize, CudaError> {
+        self.read_spans_direct_async(pool, spans, target_total_parts)?
+            .wait()
     }
 }
 
@@ -2789,6 +2955,10 @@ impl HostVmmExpertStore {
             Some(2) => ChunkState::Evicting,
             _ => ChunkState::Unmapped,
         }
+    }
+
+    pub fn is_chunk_mapped(&self, chunk_idx: usize) -> bool {
+        self.chunk_state(chunk_idx) == ChunkState::Mapped
     }
 
     pub fn pin_count(&self, chunk_idx: usize) -> u32 {

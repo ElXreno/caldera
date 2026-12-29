@@ -1,3 +1,4 @@
+pub mod direct_pool;
 pub mod flatcake;
 pub mod mmap;
 pub mod parking;
@@ -42,6 +43,10 @@ pub enum IoError {
     Hal(#[from] caldera_hal::HalError),
 }
 
+pub use direct_pool::{
+    DEFAULT_DIRECT_POOL_WORKERS, DirectRawSpan, DirectReadHandle, DirectReadPool,
+    MAX_DIRECT_POOL_WORKERS,
+};
 pub use flatcake::{
     FLATCAKE_DEFAULT_EXTENT_ALIGN, FLATCAKE_MAGIC, FLATCAKE_MIN_EXTENT_ALIGN, FLATCAKE_VERSION,
     FlatCakeEntry, FlatCakeManifest, FlatCakeReader, FlatCakeWriter,

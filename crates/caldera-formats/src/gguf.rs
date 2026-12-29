@@ -3,6 +3,7 @@ use crate::{
     e8m0_to_f32, fp8_e4m3_to_f32,
 };
 use caldera_hal::DType;
+use caldera_io::SharedUringDiskFallback;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -10,6 +11,7 @@ use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
@@ -2823,21 +2825,36 @@ impl DeepSeek41GgufMeta {
     }
 }
 
+pub const ENGRAM_HOT_MAGIC: [u8; 8] = *b"XENGHOT1";
+const ENGRAM_COALESCE_PAGE_BYTES: u64 = 4096;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeepSeek41EngramHistoryEntry {
     Token(u32),
     Dead,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeepSeek41EngramReadStats {
+    pub coalesced_read_calls: u64,
+    pub unique_rows_fetched: u64,
+    pub hot_hits: u64,
+    pub cache_hits: u64,
+    pub bytes_read: u64,
+}
+
 enum EngramTableBacking {
     Fp8Split {
+        weight_path: PathBuf,
         weight_file: Arc<File>,
         weight_off: u64,
+        scale_path: PathBuf,
         scale_file: Arc<File>,
         scale_off: u64,
         rows: u64,
     },
     GgufRows {
+        path: PathBuf,
         file: Arc<File>,
         off: u64,
         rows: u64,
@@ -2846,14 +2863,31 @@ enum EngramTableBacking {
     },
 }
 
+struct EngramHotSet {
+    keys: Vec<u64>,
+    begin: Vec<usize>,
+    pool: Vec<u8>,
+    row_stride: usize,
+}
+
 struct EngramSharedTables {
     meta: DeepSeek41GgufMeta,
     cols: usize,
     dim: usize,
+    wrow: usize,
+    srow: usize,
+    ggml_type: Option<u32>,
     offsets: Vec<u64>,
     tables: Vec<EngramTableBacking>,
-    cache: Mutex<HashMap<u64, Vec<f32>>>,
+    shared_uring: Option<Arc<SharedUringDiskFallback>>,
+    hot_set: Mutex<Option<Arc<EngramHotSet>>>,
+    cache: Mutex<HashMap<u64, Vec<u8>>>,
     cache_cap: usize,
+    coalesced_read_calls: AtomicU64,
+    unique_rows_fetched: AtomicU64,
+    hot_hits: AtomicU64,
+    cache_hits: AtomicU64,
+    bytes_read: AtomicU64,
 }
 
 #[derive(Deserialize)]
@@ -2997,6 +3031,111 @@ fn dequant_iq4nl_row(raw: &[u8], out: &mut [f32]) {
     }
 }
 
+fn dequant_q5k_row(raw: &[u8], out: &mut [f32]) {
+    let blocks = out.len() / 256;
+    for b in 0..blocks {
+        let blk = &raw[b * 176..(b + 1) * 176];
+        let d = dequant_f16_bits(u16::from_le_bytes([blk[0], blk[1]]));
+        let dmin = dequant_f16_bits(u16::from_le_bytes([blk[2], blk[3]]));
+        let scales = &blk[4..16];
+        let high = &blk[16..48];
+        let low = &blk[48..176];
+        let ob = &mut out[b * 256..(b + 1) * 256];
+        for group in 0..8usize {
+            let sc = if group < 4 {
+                scales[group] & 63
+            } else {
+                (scales[group + 4] & 15) | ((scales[group - 4] >> 6) << 4)
+            };
+            let mn = if group < 4 {
+                scales[group + 4] & 63
+            } else {
+                (scales[group + 4] >> 4) | ((scales[group] >> 6) << 4)
+            };
+            let ds = d * (sc as f32);
+            let ms = dmin * (mn as f32);
+            for j in 0..32usize {
+                let ql = low[(group / 2) * 32 + j];
+                let q4 = if (group & 1) != 0 { ql >> 4 } else { ql & 15 };
+                let q = (q4 as i32) + (((high[j] >> group) & 1) as i32) * 16;
+                ob[group * 32 + j] = ds * (q as f32) - ms;
+            }
+        }
+    }
+}
+
+fn dequant_mxfp8_row(raw: &[u8], out: &mut [f32]) {
+    let blocks = out.len() / 32;
+    for b in 0..blocks {
+        let blk = &raw[b * 33..(b + 1) * 33];
+        let sc = if blk[0] == 0 {
+            2.0f32.powi(-127)
+        } else {
+            e8m0_to_f32(blk[0])
+        };
+        let ob = &mut out[b * 32..(b + 1) * 32];
+        for j in 0..32 {
+            ob[j] = fp8_e4m3_to_f32(blk[1 + j]) * sc;
+        }
+    }
+}
+
+fn dequant_fp8_split_row(w: &[u8], s: &[u8], out: &mut [f32]) {
+    for (q, &sb) in s.iter().enumerate() {
+        let sc = if sb == 0 {
+            2.0f32.powi(-127)
+        } else {
+            e8m0_to_f32(sb)
+        };
+        for x in 0..32 {
+            out[q * 32 + x] = fp8_e4m3_to_f32(w[q * 32 + x]) * sc;
+        }
+    }
+}
+
+pub fn engram_geometry_fingerprint(meta: &DeepSeek41GgufMeta) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3u64);
+        }
+    };
+    for v in [
+        meta.engram_heads as i64,
+        meta.engram_head_dim as i64,
+        meta.engram_max_ngram_size as i64,
+        meta.engram_pad_id as i64,
+    ] {
+        mix(&v.to_le_bytes());
+    }
+    for &l in &meta.engram_layers {
+        mix(&(l as i64).to_le_bytes());
+    }
+    for &r in &meta.engram_rows {
+        mix(&(r as i64).to_le_bytes());
+    }
+    for &p in &meta.engram_primes {
+        mix(&p.to_le_bytes());
+    }
+    for &m in &meta.engram_multipliers {
+        mix(&m.to_le_bytes());
+    }
+    for &tm in &meta.engram_token_map {
+        mix(&tm.to_le_bytes());
+    }
+    h
+}
+
+struct CoalescedRowSpan {
+    u0: usize,
+    count: usize,
+    w_off: u64,
+    w_len: usize,
+    s_off: u64,
+    s_len: usize,
+}
+
 impl EngramSharedTables {
     fn hash_position(
         &self,
@@ -3040,16 +3179,54 @@ impl EngramSharedTables {
         }
     }
 
-    fn fetch_row(&self, slot: usize, row: u64, dst: &mut [f32]) -> Result<(), FormatError> {
-        let key = ((slot as u64) << 40) | (row & 0x00ff_ffff_ffff);
-        if self.cache_cap > 0
-            && let Ok(guard) = self.cache.lock()
-            && let Some(cached) = guard.get(&key)
-        {
-            dst.copy_from_slice(cached);
-            return Ok(());
+    fn dequant_raw_row(
+        &self,
+        slot: usize,
+        w: &[u8],
+        s: &[u8],
+        dst: &mut [f32],
+    ) -> Result<(), FormatError> {
+        match &self.tables[slot] {
+            EngramTableBacking::Fp8Split { .. } => {
+                dequant_fp8_split_row(w, s, dst);
+                Ok(())
+            }
+            EngramTableBacking::GgufRows { ggml_type, .. } => match *ggml_type {
+                13 => {
+                    dequant_q5k_row(w, dst);
+                    Ok(())
+                }
+                14 => {
+                    dequant_q6k_row(w, dst);
+                    Ok(())
+                }
+                20 => {
+                    dequant_iq4nl_row(w, dst);
+                    Ok(())
+                }
+                43 => {
+                    dequant_mxfp8_row(w, dst);
+                    Ok(())
+                }
+                other => Err(FormatError::UnsupportedDType(format!(
+                    "unsupported Engram GGUF table type {other}"
+                ))),
+            },
         }
+    }
 
+    fn read_single_raw_row(
+        &self,
+        slot: usize,
+        row: u64,
+        dst: &mut [u8],
+    ) -> Result<(), FormatError> {
+        let rsz = self.wrow + self.srow;
+        if dst.len() < rsz {
+            return Err(FormatError::Invalid(
+                "Engram raw row buffer too small".into(),
+            ));
+        }
         match &self.tables[slot] {
             EngramTableBacking::Fp8Split {
                 weight_file,
@@ -3057,52 +3234,39 @@ impl EngramSharedTables {
                 scale_file,
                 scale_off,
                 rows,
+                ..
             } => {
                 if row >= *rows {
                     return Err(FormatError::Invalid(format!(
                         "Engram row {row} >= table rows {rows} at slot {slot}"
                     )));
                 }
-                let wb = self.dim;
-                let sb = self.dim / 32;
-                let mut w_buf = vec![0u8; wb];
-                let mut s_buf = vec![0u8; sb];
                 let w_at = weight_off
-                    .checked_add(row.checked_mul(wb as u64).ok_or_else(|| {
+                    .checked_add(row.checked_mul(self.wrow as u64).ok_or_else(|| {
                         FormatError::Invalid("Engram weight offset overflow".into())
                     })?)
                     .ok_or_else(|| FormatError::Invalid("Engram weight offset overflow".into()))?;
                 let s_at = scale_off
-                    .checked_add(row.checked_mul(sb as u64).ok_or_else(|| {
+                    .checked_add(row.checked_mul(self.srow as u64).ok_or_else(|| {
                         FormatError::Invalid("Engram scale offset overflow".into())
                     })?)
                     .ok_or_else(|| FormatError::Invalid("Engram scale offset overflow".into()))?;
-                read_exact_at_file(weight_file, &mut w_buf, w_at)?;
-                read_exact_at_file(scale_file, &mut s_buf, s_at)?;
-                for q in 0..sb {
-                    let sc = if s_buf[q] == 0 {
-                        2.0f32.powi(-127)
-                    } else {
-                        e8m0_to_f32(s_buf[q])
-                    };
-                    for x in 0..32 {
-                        dst[q * 32 + x] = fp8_e4m3_to_f32(w_buf[q * 32 + x]) * sc;
-                    }
-                }
+                read_exact_at_file(weight_file, &mut dst[..self.wrow], w_at)?;
+                read_exact_at_file(scale_file, &mut dst[self.wrow..rsz], s_at)?;
+                Ok(())
             }
             EngramTableBacking::GgufRows {
                 file,
                 off,
                 rows,
-                ggml_type,
                 row_bytes,
+                ..
             } => {
                 if row >= *rows {
                     return Err(FormatError::Invalid(format!(
                         "Engram GGUF row {row} >= table rows {rows} at slot {slot}"
                     )));
                 }
-                let mut raw = vec![0u8; *row_bytes];
                 let at = off
                     .checked_add(row.checked_mul(*row_bytes as u64).ok_or_else(|| {
                         FormatError::Invalid("Engram GGUF row offset overflow".into())
@@ -3110,25 +3274,253 @@ impl EngramSharedTables {
                     .ok_or_else(|| {
                         FormatError::Invalid("Engram GGUF row offset overflow".into())
                     })?;
-                read_exact_at_file(file, &mut raw, at)?;
-                match *ggml_type {
-                    14 => dequant_q6k_row(&raw, dst),
-                    20 => dequant_iq4nl_row(&raw, dst),
-                    other => {
-                        return Err(FormatError::UnsupportedDType(format!(
-                            "unsupported Engram GGUF table type {other}"
-                        )));
-                    }
+                read_exact_at_file(file, &mut dst[..*row_bytes], at)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn load_hot_pack(&self, path: &Path) -> Result<usize, FormatError> {
+        if !path.exists() {
+            return Ok(0);
+        }
+        let f = File::open(path)?;
+        let file_len = f.metadata()?.len();
+        if file_len < 40 {
+            return Err(FormatError::Invalid(format!(
+                "XENGHOT1 file too short ({file_len} bytes)"
+            )));
+        }
+        let mut hdr = [0u8; 40];
+        read_exact_at_file(&f, &mut hdr, 0)?;
+        if hdr[0..8] != ENGRAM_HOT_MAGIC {
+            return Err(FormatError::Invalid("bad XENGHOT1 magic".into()));
+        }
+        let version = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+        if version != 1 && version != 2 {
+            return Err(FormatError::Invalid(format!(
+                "unsupported XENGHOT1 version {version}"
+            )));
+        }
+        let slots = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+        let dim = u32::from_le_bytes(hdr[16..20].try_into().unwrap()) as usize;
+        let srsz = u32::from_le_bytes(hdr[20..24].try_into().unwrap()) as usize;
+        let fp = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
+        let count_u64 = u64::from_le_bytes(hdr[32..40].try_into().unwrap());
+        let rsz = self.wrow + self.srow;
+
+        let hdr_len = if version == 2 {
+            if file_len < 48 {
+                return Err(FormatError::Invalid(
+                    "XENGHOT1 v2 file shorter than 48B header".into(),
+                ));
+            }
+            let mut h2 = [0u8; 8];
+            read_exact_at_file(&f, &mut h2, 40)?;
+            let tbl_type = i32::from_le_bytes(h2[0..4].try_into().unwrap());
+            let row_bytes = u32::from_le_bytes(h2[4..8].try_into().unwrap()) as usize;
+            let expected_type = self.ggml_type.map(|t| t as i32).unwrap_or(-1);
+            if tbl_type != expected_type || row_bytes != rsz {
+                return Err(FormatError::Invalid(format!(
+                    "XENGHOT1 v2 table type/row_bytes ({tbl_type}, {row_bytes}) != ({expected_type}, {rsz})"
+                )));
+            }
+            48u64
+        } else {
+            if self.ggml_type.is_some() {
+                return Err(FormatError::Invalid(
+                    "XENGHOT1 v1 holds FP8 rows, but tables are GGUF quantized".into(),
+                ));
+            }
+            40u64
+        };
+
+        if slots != self.tables.len() || dim != self.dim || srsz != self.srow {
+            return Err(FormatError::Invalid(format!(
+                "XENGHOT1 shape ({slots}, {dim}, {srsz}) != ({}, {}, {})",
+                self.tables.len(),
+                self.dim,
+                self.srow
+            )));
+        }
+        let expected_fp = engram_geometry_fingerprint(&self.meta);
+        if fp != expected_fp {
+            return Err(FormatError::Invalid(format!(
+                "XENGHOT1 geometry fingerprint 0x{fp:016x} != expected 0x{expected_fp:016x}"
+            )));
+        }
+        let count = usize::try_from(count_u64)
+            .map_err(|_| FormatError::Invalid("XENGHOT1 row count overflow".into()))?;
+        let keys_bytes = count_u64
+            .checked_mul(8)
+            .ok_or_else(|| FormatError::Invalid("XENGHOT1 keys byte size overflow".into()))?;
+        let pool_bytes = count_u64
+            .checked_mul(rsz as u64)
+            .ok_or_else(|| FormatError::Invalid("XENGHOT1 pool byte size overflow".into()))?;
+        let expected_len = hdr_len
+            .checked_add(keys_bytes)
+            .and_then(|v| v.checked_add(pool_bytes))
+            .ok_or_else(|| FormatError::Invalid("XENGHOT1 file size overflow".into()))?;
+        if file_len != expected_len {
+            return Err(FormatError::Invalid(format!(
+                "XENGHOT1 truncated or oversized: file_len={file_len} != expected {expected_len}"
+            )));
+        }
+
+        let mut keys_raw = vec![0u8; keys_bytes as usize];
+        read_exact_at_file(&f, &mut keys_raw, hdr_len)?;
+        let keys: Vec<u64> = keys_raw
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| u64::from_le_bytes(c))
+            .collect();
+        for i in 1..keys.len() {
+            if keys[i] <= keys[i - 1] {
+                return Err(FormatError::Invalid(
+                    "XENGHOT1 keys are not strictly ascending".into(),
+                ));
+            }
+        }
+        for &k in &keys {
+            let e = (k >> 32) as usize;
+            let r = k & 0xffff_ffff;
+            if e >= self.tables.len() || r >= self.table_rows(e) {
+                return Err(FormatError::Invalid(format!(
+                    "XENGHOT1 key (slot={e}, row={r}) out of bounds"
+                )));
+            }
+        }
+
+        let mut pool = vec![0u8; pool_bytes as usize];
+        read_exact_at_file(&f, &mut pool, hdr_len + keys_bytes)?;
+
+        if !keys.is_empty() {
+            let checks = 64usize.min(keys.len());
+            let mut verify_buf = vec![0u8; rsz];
+            for k in 0..checks {
+                let idx = (keys.len() * k) / checks;
+                let slot = (keys[idx] >> 32) as usize;
+                let row = keys[idx] & 0xffff_ffff;
+                self.read_single_raw_row(slot, row, &mut verify_buf)?;
+                let hot_slice = &pool[idx * rsz..(idx + 1) * rsz];
+                if verify_buf.as_slice() != hot_slice {
+                    return Err(FormatError::Invalid(format!(
+                        "XENGHOT1 row ({slot}, {row}) differs from open Engram tables"
+                    )));
                 }
             }
         }
 
-        if self.cache_cap > 0
-            && let Ok(mut guard) = self.cache.lock()
-            && guard.len() < self.cache_cap
-        {
-            guard.insert(key, dst.to_vec());
+        let mut begin = vec![0usize; self.tables.len() + 1];
+        for (e, b) in begin.iter_mut().enumerate() {
+            let target_key = (e as u64) << 32;
+            *b = keys.partition_point(|&k| k < target_key);
         }
+
+        let loaded = count;
+        let mut guard = self.hot_set.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(Arc::new(EngramHotSet {
+            keys,
+            begin,
+            pool,
+            row_stride: rsz,
+        }));
+        Ok(loaded)
+    }
+
+    fn table_rows(&self, slot: usize) -> u64 {
+        match &self.tables[slot] {
+            EngramTableBacking::Fp8Split { rows, .. } => *rows,
+            EngramTableBacking::GgufRows { rows, .. } => *rows,
+        }
+    }
+
+    fn table_base_offsets(&self, slot: usize) -> (u64, u64) {
+        match &self.tables[slot] {
+            EngramTableBacking::Fp8Split {
+                weight_off,
+                scale_off,
+                ..
+            } => (*weight_off, *scale_off),
+            EngramTableBacking::GgufRows { off, .. } => (*off, 0),
+        }
+    }
+
+    fn read_coalesced_spans(
+        &self,
+        slot: usize,
+        spans: &[CoalescedRowSpan],
+        w_bufs: &mut [Vec<u8>],
+        s_bufs: &mut [Vec<u8>],
+    ) -> Result<(), FormatError> {
+        if spans.is_empty() {
+            return Ok(());
+        }
+        match &self.tables[slot] {
+            EngramTableBacking::Fp8Split {
+                weight_path,
+                weight_file,
+                scale_path,
+                scale_file,
+                ..
+            } => {
+                if let Some(ref uring) = self.shared_uring {
+                    let mut w_reqs: Vec<(u64, &mut [u8])> = spans
+                        .iter()
+                        .zip(w_bufs.iter_mut())
+                        .map(|(sp, buf)| (sp.w_off, buf.as_mut_slice()))
+                        .collect();
+                    uring
+                        .read_spans_into_slices(weight_path, &mut w_reqs)
+                        .map_err(|e| {
+                            FormatError::Invalid(format!("Engram io_uring weight read failed: {e}"))
+                        })?;
+                    let mut s_reqs: Vec<(u64, &mut [u8])> = spans
+                        .iter()
+                        .zip(s_bufs.iter_mut())
+                        .map(|(sp, buf)| (sp.s_off, buf.as_mut_slice()))
+                        .collect();
+                    uring
+                        .read_spans_into_slices(scale_path, &mut s_reqs)
+                        .map_err(|e| {
+                            FormatError::Invalid(format!("Engram io_uring scale read failed: {e}"))
+                        })?;
+                    self.coalesced_read_calls.fetch_add(2, Ordering::Relaxed);
+                } else {
+                    for ((sp, wb), sb) in spans.iter().zip(w_bufs.iter_mut()).zip(s_bufs.iter_mut())
+                    {
+                        read_exact_at_file(weight_file, wb, sp.w_off)?;
+                        read_exact_at_file(scale_file, sb, sp.s_off)?;
+                    }
+                    self.coalesced_read_calls
+                        .fetch_add((spans.len() * 2) as u64, Ordering::Relaxed);
+                }
+            }
+            EngramTableBacking::GgufRows { path, file, .. } => {
+                if let Some(ref uring) = self.shared_uring {
+                    let mut w_reqs: Vec<(u64, &mut [u8])> = spans
+                        .iter()
+                        .zip(w_bufs.iter_mut())
+                        .map(|(sp, buf)| (sp.w_off, buf.as_mut_slice()))
+                        .collect();
+                    uring
+                        .read_spans_into_slices(path, &mut w_reqs)
+                        .map_err(|e| {
+                            FormatError::Invalid(format!("Engram io_uring GGUF read failed: {e}"))
+                        })?;
+                    self.coalesced_read_calls.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    for (sp, wb) in spans.iter().zip(w_bufs.iter_mut()) {
+                        read_exact_at_file(file, wb, sp.w_off)?;
+                    }
+                    self.coalesced_read_calls
+                        .fetch_add(spans.len() as u64, Ordering::Relaxed);
+                }
+            }
+        }
+        let total_bytes: u64 = spans.iter().map(|s| (s.w_len + s.s_len) as u64).sum();
+        self.bytes_read.fetch_add(total_bytes, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -3156,16 +3548,27 @@ impl DeepSeek41EngramBatch {
     }
 }
 
+enum EngramJobSpec {
+    Contiguous {
+        history: Vec<DeepSeek41EngramHistoryEntry>,
+        pos0: usize,
+        count: usize,
+    },
+    MultiSlot {
+        histories: Vec<Vec<DeepSeek41EngramHistoryEntry>>,
+        positions: Vec<usize>,
+    },
+}
+
 struct EngramJob {
-    history: Vec<DeepSeek41EngramHistoryEntry>,
-    pos0: usize,
-    count: usize,
+    spec: EngramJobSpec,
     pair: Arc<(Mutex<EngramBatchState>, Condvar)>,
 }
 
 pub struct DeepSeek41EngramReader {
     shared: Arc<EngramSharedTables>,
-    history: Vec<DeepSeek41EngramHistoryEntry>,
+    histories: Vec<Vec<DeepSeek41EngramHistoryEntry>>,
+    active_slot: usize,
     tx: Option<mpsc::Sender<EngramJob>>,
     workers: Vec<JoinHandle<()>>,
 }
@@ -3176,6 +3579,17 @@ impl DeepSeek41EngramReader {
         paths: &[PathBuf],
         num_workers: usize,
         cache_cap_rows: usize,
+    ) -> Result<Self, FormatError> {
+        Self::open_with_options(meta, paths, num_workers, cache_cap_rows, None, None)
+    }
+
+    pub fn open_with_options(
+        meta: DeepSeek41GgufMeta,
+        paths: &[PathBuf],
+        num_workers: usize,
+        cache_cap_rows: usize,
+        shared_uring: Option<Arc<SharedUringDiskFallback>>,
+        hot_pack_path: Option<&Path>,
     ) -> Result<Self, FormatError> {
         if meta.engram_max_ngram_size > 8 || meta.engram_max_ngram_size < 2 {
             return Err(FormatError::Invalid(format!(
@@ -3236,7 +3650,7 @@ impl DeepSeek41EngramReader {
         }
 
         let mut tables = Vec::with_capacity(nel);
-        if !index_dirs.is_empty() {
+        let (wrow, srow, ggml_type) = if !index_dirs.is_empty() {
             let mut indexes = Vec::with_capacity(index_dirs.len());
             for dir in &index_dirs {
                 let raw = fs::read(dir.join("model.safetensors.index.json"))?;
@@ -3288,37 +3702,45 @@ impl DeepSeek41EngramReader {
                         "unexpected Engram scale {s_name}: dtype={s_dt}, shape={s_shape:?}"
                     )));
                 }
+                let wf = Arc::new(File::open(&w_path)?);
+                let sf = Arc::new(File::open(&s_path)?);
                 tables.push(EngramTableBacking::Fp8Split {
-                    weight_file: Arc::new(File::open(&w_path)?),
+                    weight_path: w_path,
+                    weight_file: wf,
                     weight_off: w_off,
-                    scale_file: Arc::new(File::open(&s_path)?),
+                    scale_path: s_path,
+                    scale_file: sf,
                     scale_off: s_off,
                     rows: expected_rows,
                 });
             }
+            (dim, dim / 32, None)
         } else if !gguf_candidates.is_empty() {
             let total_rows: u64 = meta.engram_rows.iter().try_fold(0u64, |acc, &r| {
                 acc.checked_add(r)
                     .ok_or_else(|| FormatError::Invalid("Engram GGUF total rows overflow".into()))
             })?;
-            let mut found = None;
+            let row_bytes_for_type = |ggml_type: u32| -> Result<usize, FormatError> {
+                match ggml_type {
+                    13 if dim.is_multiple_of(256) => Ok((dim / 256) * 176),
+                    14 if dim.is_multiple_of(256) => Ok((dim / 256) * 210),
+                    20 => Ok((dim / 32) * 18),
+                    43 => Ok((dim / 32) * 33),
+                    other => Err(FormatError::UnsupportedDType(format!(
+                        "unsupported Engram GGUF tensor ggml_type={other}"
+                    ))),
+                }
+            };
+            let mut found_combined = None;
             for gp in &gguf_candidates {
                 let gf = GgufFile::open_single(gp)?;
                 if let Some(tm) = gf.tensor_meta("per_layer_token_embd.weight").cloned() {
-                    found = Some((gp.clone(), tm, true));
+                    found_combined = Some((gp.clone(), tm));
                     break;
                 }
             }
-            if let Some((gp, tm, _)) = found {
-                let row_bytes = match tm.ggml_type {
-                    14 if dim.is_multiple_of(256) => (dim / 256) * 210,
-                    20 => (dim / 32) * 18,
-                    other => {
-                        return Err(FormatError::UnsupportedDType(format!(
-                            "unsupported Engram GGUF tensor ggml_type={other}"
-                        )));
-                    }
-                };
+            if let Some((gp, tm)) = found_combined {
+                let row_bytes = row_bytes_for_type(tm.ggml_type)?;
                 if tm.shape != [dim, total_rows as usize] {
                     return Err(FormatError::Invalid(format!(
                         "per_layer_token_embd.weight shape {:?} != [{dim}, {total_rows}]",
@@ -3335,6 +3757,7 @@ impl DeepSeek41EngramReader {
                             FormatError::Invalid("Engram GGUF row offset overflow".into())
                         })?;
                     tables.push(EngramTableBacking::GgufRows {
+                        path: gp.clone(),
                         file: Arc::clone(&f),
                         off: row_off,
                         rows,
@@ -3345,26 +3768,82 @@ impl DeepSeek41EngramReader {
                         FormatError::Invalid("Engram GGUF row cursor overflow".into())
                     })?;
                 }
+                (row_bytes, 0, Some(tm.ggml_type))
             } else {
-                return Err(FormatError::Invalid(
-                    "no per_layer_token_embd.weight found in Engram GGUF paths".into(),
-                ));
+                let mut format_type: Option<u32> = None;
+                let mut resolved_row_bytes = 0usize;
+                for (slot, &layer_id) in meta.engram_layers.iter().enumerate() {
+                    let tname = format!("blk.{layer_id}.engram_embd.weight");
+                    let mut matched = None;
+                    for gp in &gguf_candidates {
+                        let gf = GgufFile::open_single(gp)?;
+                        if let Some(tm) = gf.tensor_meta(&tname).cloned() {
+                            matched = Some((gp.clone(), tm));
+                            break;
+                        }
+                    }
+                    let (gp, tm) = matched.ok_or_else(|| {
+                        FormatError::Invalid(format!(
+                            "no per_layer_token_embd.weight or {tname} found in Engram GGUF paths"
+                        ))
+                    })?;
+                    let rows = meta.engram_rows[slot];
+                    if tm.shape != [dim, rows as usize] {
+                        return Err(FormatError::Invalid(format!(
+                            "{tname} shape {:?} != [{dim}, {rows}]",
+                            tm.shape
+                        )));
+                    }
+                    let rb = row_bytes_for_type(tm.ggml_type)?;
+                    if let Some(prev) = format_type
+                        && prev != tm.ggml_type
+                    {
+                        return Err(FormatError::Invalid(
+                            "mixed Engram GGUF table types across layers".into(),
+                        ));
+                    }
+                    format_type = Some(tm.ggml_type);
+                    resolved_row_bytes = rb;
+                    tables.push(EngramTableBacking::GgufRows {
+                        path: gp.clone(),
+                        file: Arc::new(File::open(&gp)?),
+                        off: tm.file_offset,
+                        rows,
+                        ggml_type: tm.ggml_type,
+                        row_bytes: rb,
+                    });
+                }
+                (resolved_row_bytes, 0, format_type)
             }
         } else {
             return Err(FormatError::Invalid(
                 "no Engram safetensors index dirs or GGUF files found".into(),
             ));
-        }
+        };
 
         let shared = Arc::new(EngramSharedTables {
             meta,
             cols,
             dim,
+            wrow,
+            srow,
+            ggml_type,
             offsets,
             tables,
+            shared_uring,
+            hot_set: Mutex::new(None),
             cache: Mutex::new(HashMap::new()),
             cache_cap: cache_cap_rows,
+            coalesced_read_calls: AtomicU64::new(0),
+            unique_rows_fetched: AtomicU64::new(0),
+            hot_hits: AtomicU64::new(0),
+            cache_hits: AtomicU64::new(0),
+            bytes_read: AtomicU64::new(0),
         });
+
+        if let Some(hp) = hot_pack_path {
+            let _ = shared.load_hot_pack(hp)?;
+        }
 
         let worker_count = num_workers.clamp(1, 16);
         let (tx, rx) = mpsc::channel::<EngramJob>();
@@ -3384,7 +3863,17 @@ impl DeepSeek41EngramReader {
                             Err(_) => break,
                         }
                     };
-                    let res = execute_engram_job(&sh_cl, &job.history, job.pos0, job.count);
+                    let res = match job.spec {
+                        EngramJobSpec::Contiguous {
+                            history,
+                            pos0,
+                            count,
+                        } => execute_engram_job_contiguous(&sh_cl, &history, pos0, count),
+                        EngramJobSpec::MultiSlot {
+                            histories,
+                            positions,
+                        } => execute_engram_job_multislot(&sh_cl, &histories, &positions),
+                    };
                     let (lock, cvar) = &*job.pair;
                     let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                     st.result = Some(res);
@@ -3396,7 +3885,8 @@ impl DeepSeek41EngramReader {
 
         Ok(Self {
             shared,
-            history: Vec::new(),
+            histories: vec![Vec::new()],
+            active_slot: 0,
             tx: Some(tx),
             workers,
         })
@@ -3406,11 +3896,102 @@ impl DeepSeek41EngramReader {
         &self.shared.meta
     }
 
-    pub fn clear_history(&mut self) {
-        self.history.clear();
+    pub fn geometry_fingerprint(&self) -> u64 {
+        engram_geometry_fingerprint(&self.shared.meta)
     }
 
-    pub fn set_token(&mut self, pos: usize, token_id: u32) -> Result<(), FormatError> {
+    pub fn load_hot_pack(&self, path: impl AsRef<Path>) -> Result<usize, FormatError> {
+        self.shared.load_hot_pack(path.as_ref())
+    }
+
+    pub fn stats(&self) -> DeepSeek41EngramReadStats {
+        DeepSeek41EngramReadStats {
+            coalesced_read_calls: self.shared.coalesced_read_calls.load(Ordering::Relaxed),
+            unique_rows_fetched: self.shared.unique_rows_fetched.load(Ordering::Relaxed),
+            hot_hits: self.shared.hot_hits.load(Ordering::Relaxed),
+            cache_hits: self.shared.cache_hits.load(Ordering::Relaxed),
+            bytes_read: self.shared.bytes_read.load(Ordering::Relaxed),
+        }
+    }
+
+    fn ensure_slot(&mut self, slot: usize) {
+        if slot >= self.histories.len() {
+            self.histories.resize_with(slot + 1, Vec::new);
+        }
+    }
+
+    pub fn active_history_slot(&self) -> usize {
+        self.active_slot
+    }
+
+    pub fn select_history(&mut self, slot: usize) {
+        self.ensure_slot(slot);
+        self.active_slot = slot;
+    }
+
+    pub fn reset_history(&mut self, slot: usize) {
+        if let Some(h) = self.histories.get_mut(slot) {
+            h.clear();
+        }
+    }
+
+    pub fn swap_histories(&mut self, a: usize, b: usize) {
+        if a == b {
+            return;
+        }
+        self.ensure_slot(a.max(b));
+        self.histories.swap(a, b);
+    }
+
+    pub fn clone_history_prefix(&mut self, src: usize, dst: usize, len: usize) {
+        self.ensure_slot(src.max(dst));
+        let take = len.min(self.histories[src].len());
+        let cloned = self.histories[src][..take].to_vec();
+        self.histories[dst] = cloned;
+    }
+
+    pub fn export_history_tail(&self, slot: usize) -> Vec<DeepSeek41EngramHistoryEntry> {
+        let Some(h) = self.histories.get(slot) else {
+            return Vec::new();
+        };
+        let keep = self.shared.meta.engram_max_ngram_size.saturating_sub(1);
+        let start = h.len().saturating_sub(keep);
+        h[start..].to_vec()
+    }
+
+    pub fn restore_history_tail(&mut self, slot: usize, tail: &[DeepSeek41EngramHistoryEntry]) {
+        self.ensure_slot(slot);
+        self.histories[slot] = tail.to_vec();
+    }
+
+    pub fn restore_history_tail_at(
+        &mut self,
+        slot: usize,
+        prefix_len: usize,
+        tail: &[DeepSeek41EngramHistoryEntry],
+    ) {
+        self.ensure_slot(slot);
+        let h = &mut self.histories[slot];
+        h.clear();
+        let pad_len = prefix_len.saturating_sub(tail.len());
+        h.resize(
+            pad_len,
+            DeepSeek41EngramHistoryEntry::Token(self.shared.meta.engram_pad_id),
+        );
+        let take = tail.len().min(prefix_len);
+        h.extend_from_slice(&tail[tail.len() - take..]);
+    }
+
+    pub fn clear_history(&mut self) {
+        self.reset_history(self.active_slot);
+    }
+
+    pub fn set_token_in(
+        &mut self,
+        slot: usize,
+        pos: usize,
+        token_id: u32,
+    ) -> Result<(), FormatError> {
         let cid = *self
             .shared
             .meta
@@ -3419,40 +4000,81 @@ impl DeepSeek41EngramReader {
             .ok_or_else(|| {
                 FormatError::Invalid(format!("Engram token_id {token_id} out of vocab bounds"))
             })?;
-        if pos >= self.history.len() {
-            self.history.resize(
+        self.ensure_slot(slot);
+        let hist = &mut self.histories[slot];
+        if pos >= hist.len() {
+            hist.resize(
                 pos + 1,
                 DeepSeek41EngramHistoryEntry::Token(self.shared.meta.engram_pad_id),
             );
         }
-        self.history[pos] = DeepSeek41EngramHistoryEntry::Token(cid);
+        hist[pos] = DeepSeek41EngramHistoryEntry::Token(cid);
         Ok(())
     }
 
-    pub fn set_dead(&mut self, pos: usize) {
-        if pos >= self.history.len() {
-            self.history.resize(
+    pub fn set_dead_in(&mut self, slot: usize, pos: usize) {
+        self.ensure_slot(slot);
+        let hist = &mut self.histories[slot];
+        if pos >= hist.len() {
+            hist.resize(
                 pos + 1,
                 DeepSeek41EngramHistoryEntry::Token(self.shared.meta.engram_pad_id),
             );
         }
-        self.history[pos] = DeepSeek41EngramHistoryEntry::Dead;
+        hist[pos] = DeepSeek41EngramHistoryEntry::Dead;
+    }
+
+    pub fn set_token(&mut self, pos: usize, token_id: u32) -> Result<(), FormatError> {
+        self.set_token_in(self.active_slot, pos, token_id)
+    }
+
+    pub fn set_dead(&mut self, pos: usize) {
+        self.set_dead_in(self.active_slot, pos);
     }
 
     pub fn hash_position(&self, pos: usize, slot: usize) -> Result<Vec<u64>, FormatError> {
-        if slot >= self.shared.tables.len() {
+        self.hash_position_in(self.active_slot, pos, slot)
+    }
+
+    pub fn hash_position_in(
+        &self,
+        history_slot: usize,
+        pos: usize,
+        engram_slot: usize,
+    ) -> Result<Vec<u64>, FormatError> {
+        if engram_slot >= self.shared.tables.len() {
             return Err(FormatError::Invalid(format!(
-                "Engram slot {slot} out of bounds"
+                "Engram slot {engram_slot} out of bounds"
             )));
         }
+        let hist = self
+            .histories
+            .get(history_slot)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let mut out = vec![0u64; self.shared.cols];
-        self.shared
-            .hash_position(&self.history, pos, slot, &mut out);
+        self.shared.hash_position(hist, pos, engram_slot, &mut out);
         Ok(out)
     }
 
     pub fn read_rows_sync(&self, pos0: usize, count: usize) -> Result<Vec<Vec<f32>>, FormatError> {
-        execute_engram_job(&self.shared, &self.history, pos0, count)
+        let hist = &self.histories[self.active_slot];
+        execute_engram_job_contiguous(&self.shared, hist, pos0, count)
+    }
+
+    pub fn read_rows_at_slots(
+        &self,
+        slots_and_pos: &[(usize, usize)],
+    ) -> Result<Vec<Vec<f32>>, FormatError> {
+        let mut histories = Vec::with_capacity(slots_and_pos.len());
+        let mut positions = Vec::with_capacity(slots_and_pos.len());
+        for &(hslot, pos) in slots_and_pos {
+            let h = self.histories.get(hslot).map(Vec::as_slice).unwrap_or(&[]);
+            let snap_end = pos.saturating_add(1).min(h.len());
+            histories.push(h[..snap_end].to_vec());
+            positions.push(pos);
+        }
+        execute_engram_job_multislot(&self.shared, &histories, &positions)
     }
 
     pub fn start_batch(
@@ -3471,15 +4093,54 @@ impl DeepSeek41EngramReader {
             }),
             Condvar::new(),
         ));
-        let snap_end = pos0.saturating_add(count).min(self.history.len());
-        let history = self.history[..snap_end].to_vec();
+        let hist = &self.histories[self.active_slot];
+        let snap_end = pos0.saturating_add(count).min(hist.len());
+        let history = hist[..snap_end].to_vec();
         tx.send(EngramJob {
-            history,
-            pos0,
-            count,
+            spec: EngramJobSpec::Contiguous {
+                history,
+                pos0,
+                count,
+            },
             pair: Arc::clone(&pair),
         })
         .map_err(|_| FormatError::Invalid("failed to submit Engram async batch".into()))?;
+        Ok(DeepSeek41EngramBatch { pair })
+    }
+
+    pub fn start_batch_at_slots(
+        &self,
+        slots_and_pos: &[(usize, usize)],
+    ) -> Result<DeepSeek41EngramBatch, FormatError> {
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or_else(|| FormatError::Invalid("Engram reader worker pool is closed".into()))?;
+        let pair = Arc::new((
+            Mutex::new(EngramBatchState {
+                done: false,
+                result: None,
+            }),
+            Condvar::new(),
+        ));
+        let mut histories = Vec::with_capacity(slots_and_pos.len());
+        let mut positions = Vec::with_capacity(slots_and_pos.len());
+        for &(hslot, pos) in slots_and_pos {
+            let h = self.histories.get(hslot).map(Vec::as_slice).unwrap_or(&[]);
+            let snap_end = pos.saturating_add(1).min(h.len());
+            histories.push(h[..snap_end].to_vec());
+            positions.push(pos);
+        }
+        tx.send(EngramJob {
+            spec: EngramJobSpec::MultiSlot {
+                histories,
+                positions,
+            },
+            pair: Arc::clone(&pair),
+        })
+        .map_err(|_| {
+            FormatError::Invalid("failed to submit Engram multi-slot async batch".into())
+        })?;
         Ok(DeepSeek41EngramBatch { pair })
     }
 }
@@ -3493,7 +4154,231 @@ impl Drop for DeepSeek41EngramReader {
     }
 }
 
-fn execute_engram_job(
+fn execute_engram_ids(
+    shared: &EngramSharedTables,
+    ids_per_slot: &[Vec<u64>],
+    count: usize,
+) -> Result<Vec<Vec<f32>>, FormatError> {
+    let nel = shared.tables.len();
+    let cols = shared.cols;
+    let dim = shared.dim;
+    let wb = shared.wrow;
+    let sb = shared.srow;
+    let rsz = wb + sb;
+    let hot_opt = shared
+        .hot_set
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+
+    let mut out = Vec::with_capacity(nel);
+    for (slot, ids) in ids_per_slot.iter().enumerate().take(nel) {
+        let mut slot_out = vec![0.0f32; count * cols * dim];
+        if count == 0 {
+            out.push(slot_out);
+            continue;
+        }
+        let max_rows = shared.table_rows(slot);
+        let mut requests: Vec<(u64, usize)> = ids
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(cell_idx, row_id)| (row_id, cell_idx))
+            .collect();
+        requests.sort_unstable_by_key(|&(row_id, _)| row_id);
+
+        let mut uniq: Vec<u64> = Vec::new();
+        let mut run_begin: Vec<usize> = Vec::new();
+        for (p, &(row_id, _)) in requests.iter().enumerate() {
+            if row_id >= max_rows {
+                return Err(FormatError::Invalid(format!(
+                    "Engram row {row_id} >= table rows {max_rows} at slot {slot}"
+                )));
+            }
+            if uniq.last().copied() != Some(row_id) {
+                uniq.push(row_id);
+                run_begin.push(p);
+            }
+        }
+        run_begin.push(requests.len());
+
+        let u_len = uniq.len();
+        shared
+            .unique_rows_fetched
+            .fetch_add(u_len as u64, Ordering::Relaxed);
+        let mut resolved = vec![false; u_len];
+        let mut row_f32 = vec![0.0f32; dim];
+
+        if let Some(ref hot) = hot_opt {
+            let mut h_idx = hot.begin[slot];
+            let h_end = hot.begin[slot + 1];
+            let mut local_hot_hits = 0u64;
+            for (u, &row_id) in uniq.iter().enumerate() {
+                if h_idx >= h_end {
+                    break;
+                }
+                let target_key = ((slot as u64) << 32) | row_id;
+                let rel = hot.keys[h_idx..h_end].partition_point(|&k| k < target_key);
+                h_idx += rel;
+                if h_idx < h_end && hot.keys[h_idx] == target_key {
+                    let raw = &hot.pool[h_idx * hot.row_stride..(h_idx + 1) * hot.row_stride];
+                    shared.dequant_raw_row(slot, &raw[..wb], &raw[wb..rsz], &mut row_f32)?;
+                    for &(_, cell_idx) in &requests[run_begin[u]..run_begin[u + 1]] {
+                        slot_out[cell_idx * dim..(cell_idx + 1) * dim].copy_from_slice(&row_f32);
+                    }
+                    resolved[u] = true;
+                    local_hot_hits += 1;
+                }
+            }
+            if local_hot_hits > 0 {
+                shared.hot_hits.fetch_add(local_hot_hits, Ordering::Relaxed);
+            }
+        }
+
+        if shared.cache_cap > 0 {
+            let mut local_cache_hits = 0u64;
+            let guard = shared.cache.lock().unwrap_or_else(|e| e.into_inner());
+            for (u, &row_id) in uniq.iter().enumerate() {
+                if resolved[u] {
+                    continue;
+                }
+                let key = ((slot as u64) << 40) | (row_id & 0x00ff_ffff_ffff);
+                if let Some(raw) = guard.get(&key) {
+                    shared.dequant_raw_row(slot, &raw[..wb], &raw[wb..rsz], &mut row_f32)?;
+                    for &(_, cell_idx) in &requests[run_begin[u]..run_begin[u + 1]] {
+                        slot_out[cell_idx * dim..(cell_idx + 1) * dim].copy_from_slice(&row_f32);
+                    }
+                    resolved[u] = true;
+                    local_cache_hits += 1;
+                }
+            }
+            drop(guard);
+            if local_cache_hits > 0 {
+                shared
+                    .cache_hits
+                    .fetch_add(local_cache_hits, Ordering::Relaxed);
+            }
+        }
+
+        let (base_w, base_s) = shared.table_base_offsets(slot);
+        let mut spans: Vec<CoalescedRowSpan> = Vec::new();
+        let mut i = 0usize;
+        while i < u_len {
+            if resolved[i] {
+                i += 1;
+                continue;
+            }
+            let r_start = uniq[i];
+            let w0 = base_w
+                .checked_add(
+                    r_start
+                        .checked_mul(wb as u64)
+                        .ok_or_else(|| FormatError::Invalid("Engram w0 overflow".into()))?,
+                )
+                .ok_or_else(|| FormatError::Invalid("Engram w0 overflow".into()))?;
+            let page = w0 & !(ENGRAM_COALESCE_PAGE_BYTES - 1);
+            let mut j = i + 1;
+            while j < u_len && !resolved[j] {
+                let wj = base_w
+                    .checked_add(
+                        uniq[j]
+                            .checked_mul(wb as u64)
+                            .ok_or_else(|| FormatError::Invalid("Engram wj overflow".into()))?,
+                    )
+                    .ok_or_else(|| FormatError::Invalid("Engram wj overflow".into()))?;
+                if (wj & !(ENGRAM_COALESCE_PAGE_BYTES - 1)) != page {
+                    break;
+                }
+                j += 1;
+            }
+            let r_end = uniq[j - 1];
+            let w1 = base_w
+                .checked_add(
+                    r_end
+                        .checked_mul(wb as u64)
+                        .and_then(|v| v.checked_add(wb as u64))
+                        .ok_or_else(|| FormatError::Invalid("Engram w1 overflow".into()))?,
+                )
+                .ok_or_else(|| FormatError::Invalid("Engram w1 overflow".into()))?;
+            let (s0, s_len) = if sb > 0 {
+                let s_start = base_s
+                    .checked_add(
+                        r_start
+                            .checked_mul(sb as u64)
+                            .ok_or_else(|| FormatError::Invalid("Engram s0 overflow".into()))?,
+                    )
+                    .ok_or_else(|| FormatError::Invalid("Engram s0 overflow".into()))?;
+                let s_end = base_s
+                    .checked_add(
+                        r_end
+                            .checked_mul(sb as u64)
+                            .and_then(|v| v.checked_add(sb as u64))
+                            .ok_or_else(|| FormatError::Invalid("Engram s1 overflow".into()))?,
+                    )
+                    .ok_or_else(|| FormatError::Invalid("Engram s1 overflow".into()))?;
+                (s_start, (s_end - s_start) as usize)
+            } else {
+                (0u64, 0usize)
+            };
+            spans.push(CoalescedRowSpan {
+                u0: i,
+                count: j - i,
+                w_off: w0,
+                w_len: (w1 - w0) as usize,
+                s_off: s0,
+                s_len,
+            });
+            i = j;
+        }
+
+        if !spans.is_empty() {
+            let mut w_bufs: Vec<Vec<u8>> = spans.iter().map(|sp| vec![0u8; sp.w_len]).collect();
+            let mut s_bufs: Vec<Vec<u8>> = spans.iter().map(|sp| vec![0u8; sp.s_len]).collect();
+            shared.read_coalesced_spans(slot, &spans, &mut w_bufs, &mut s_bufs)?;
+
+            let mut new_cache_entries: Vec<(u64, Vec<u8>)> = Vec::new();
+            for ((sp, w_span), s_span) in spans.iter().zip(w_bufs.iter()).zip(s_bufs.iter()) {
+                let r0 = uniq[sp.u0];
+                for k in 0..sp.count {
+                    let u = sp.u0 + k;
+                    let row = uniq[u];
+                    let delta = (row - r0) as usize;
+                    let w_slice = &w_span[delta * wb..(delta + 1) * wb];
+                    let s_slice = if sb > 0 {
+                        &s_span[delta * sb..(delta + 1) * sb]
+                    } else {
+                        &[][..]
+                    };
+                    shared.dequant_raw_row(slot, w_slice, s_slice, &mut row_f32)?;
+                    for &(_, cell_idx) in &requests[run_begin[u]..run_begin[u + 1]] {
+                        slot_out[cell_idx * dim..(cell_idx + 1) * dim].copy_from_slice(&row_f32);
+                    }
+                    if shared.cache_cap > 0 {
+                        let key = ((slot as u64) << 40) | (row & 0x00ff_ffff_ffff);
+                        let mut raw = Vec::with_capacity(rsz);
+                        raw.extend_from_slice(w_slice);
+                        raw.extend_from_slice(s_slice);
+                        new_cache_entries.push((key, raw));
+                    }
+                }
+            }
+            if shared.cache_cap > 0 && !new_cache_entries.is_empty() {
+                let mut guard = shared.cache.lock().unwrap_or_else(|e| e.into_inner());
+                for (key, raw) in new_cache_entries {
+                    if guard.len() >= shared.cache_cap {
+                        break;
+                    }
+                    guard.entry(key).or_insert(raw);
+                }
+            }
+        }
+
+        out.push(slot_out);
+    }
+    Ok(out)
+}
+
+fn execute_engram_job_contiguous(
     shared: &EngramSharedTables,
     history: &[DeepSeek41EngramHistoryEntry],
     pos0: usize,
@@ -3501,38 +4386,34 @@ fn execute_engram_job(
 ) -> Result<Vec<Vec<f32>>, FormatError> {
     let nel = shared.tables.len();
     let cols = shared.cols;
-    let dim = shared.dim;
-    let mut out = Vec::with_capacity(nel);
+    let mut ids_per_slot = Vec::with_capacity(nel);
     for slot in 0..nel {
-        let mut slot_out = vec![0.0f32; count * cols * dim];
-        if count > 0 {
-            let mut ids = vec![0u64; count * cols];
-            for t in 0..count {
-                shared.hash_position(history, pos0 + t, slot, &mut ids[t * cols..(t + 1) * cols]);
-            }
-            let mut requests: Vec<(u64, usize)> = ids
-                .iter()
-                .copied()
-                .enumerate()
-                .map(|(cell_idx, row_id)| (row_id, cell_idx))
-                .collect();
-            requests.sort_unstable_by_key(|&(row_id, _)| row_id);
-
-            let mut row_buf = vec![0.0f32; dim];
-            let mut i = 0usize;
-            while i < requests.len() {
-                let row_id = requests[i].0;
-                shared.fetch_row(slot, row_id, &mut row_buf)?;
-                while i < requests.len() && requests[i].0 == row_id {
-                    let cell_idx = requests[i].1;
-                    slot_out[cell_idx * dim..(cell_idx + 1) * dim].copy_from_slice(&row_buf);
-                    i += 1;
-                }
-            }
+        let mut ids = vec![0u64; count * cols];
+        for t in 0..count {
+            shared.hash_position(history, pos0 + t, slot, &mut ids[t * cols..(t + 1) * cols]);
         }
-        out.push(slot_out);
+        ids_per_slot.push(ids);
     }
-    Ok(out)
+    execute_engram_ids(shared, &ids_per_slot, count)
+}
+
+fn execute_engram_job_multislot(
+    shared: &EngramSharedTables,
+    histories: &[Vec<DeepSeek41EngramHistoryEntry>],
+    positions: &[usize],
+) -> Result<Vec<Vec<f32>>, FormatError> {
+    let nel = shared.tables.len();
+    let cols = shared.cols;
+    let count = positions.len();
+    let mut ids_per_slot = Vec::with_capacity(nel);
+    for slot in 0..nel {
+        let mut ids = vec![0u64; count * cols];
+        for (t, (hist, &pos)) in histories.iter().zip(positions.iter()).enumerate() {
+            shared.hash_position(hist, pos, slot, &mut ids[t * cols..(t + 1) * cols]);
+        }
+        ids_per_slot.push(ids);
+    }
+    execute_engram_ids(shared, &ids_per_slot, count)
 }
 
 #[cfg(test)]
@@ -5126,6 +6007,111 @@ mod tests {
         assert_eq!(sync_rows, async_rows);
         assert_eq!(sync_rows[0].len(), 4 * 4 * 32);
 
+        reader.select_history(1);
+        assert_eq!(reader.active_history_slot(), 1);
+        reader.clone_history_prefix(0, 1, 2);
+        assert_eq!(
+            reader.hash_position_in(1, 1, 0).unwrap(),
+            reader.hash_position_in(0, 1, 0).unwrap()
+        );
+        let tail = reader.export_history_tail(0);
+        assert_eq!(tail.len(), 2);
+        reader.restore_history_tail_at(2, 4, &tail);
+        assert_eq!(
+            reader.hash_position_in(2, 3, 0).unwrap(),
+            reader.hash_position_in(0, 3, 0).unwrap()
+        );
+        reader.swap_histories(1, 2);
+        assert_eq!(
+            reader.hash_position_in(1, 3, 0).unwrap(),
+            reader.hash_position_in(0, 3, 0).unwrap()
+        );
+        reader.reset_history(1);
+        assert!(reader.export_history_tail(1).is_empty());
+
+        let multi = reader.read_rows_at_slots(&[(0, 3), (2, 1)]).unwrap();
+        let multi_async = reader
+            .start_batch_at_slots(&[(0, 3), (2, 1)])
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(multi, multi_async);
+        assert_eq!(multi[0][..4 * 32], sync_rows[0][3 * 4 * 32..4 * 4 * 32]);
+
+        let mut uncached = DeepSeek41EngramReader::open_with_options(
+            reader.meta().clone(),
+            &[dir.join("engram")],
+            1,
+            0,
+            None,
+            Some(&dir.join("absent.hot")),
+        )
+        .unwrap();
+        uncached.set_token(0, 1).unwrap();
+        uncached.set_token(1, 3).unwrap();
+        uncached.set_dead(2);
+        uncached.set_token(3, 5).unwrap();
+        let coalesced_rows = uncached.read_rows_sync(0, 4).unwrap();
+        assert_eq!(coalesced_rows, sync_rows);
+        let st = uncached.stats();
+        assert!(st.unique_rows_fetched > 1);
+        assert!(st.coalesced_read_calls <= 2);
+
+        let shared_uring = SharedUringDiskFallback::new_arc().unwrap();
+        let mut uring_reader = DeepSeek41EngramReader::open_with_options(
+            reader.meta().clone(),
+            &[dir.join("engram")],
+            1,
+            0,
+            Some(shared_uring),
+            None,
+        )
+        .unwrap();
+        uring_reader.set_token(0, 1).unwrap();
+        uring_reader.set_token(1, 3).unwrap();
+        uring_reader.set_dead(2);
+        uring_reader.set_token(3, 5).unwrap();
+        let uring_rows = uring_reader.read_rows_sync(0, 4).unwrap();
+        assert_eq!(uring_rows, sync_rows);
+        assert_eq!(uring_reader.stats().coalesced_read_calls, 2);
+
+        let mut hot_keys: Vec<u64> = Vec::new();
+        for pos in 0..4 {
+            for r in uncached.hash_position(pos, 0).unwrap() {
+                hot_keys.push(r);
+            }
+        }
+        hot_keys.sort_unstable();
+        hot_keys.dedup();
+        let mut hot_raw = Vec::new();
+        hot_raw.extend_from_slice(&ENGRAM_HOT_MAGIC);
+        hot_raw.extend_from_slice(&1u32.to_le_bytes());
+        hot_raw.extend_from_slice(&1u32.to_le_bytes());
+        hot_raw.extend_from_slice(&32u32.to_le_bytes());
+        hot_raw.extend_from_slice(&1u32.to_le_bytes());
+        hot_raw.extend_from_slice(&uncached.geometry_fingerprint().to_le_bytes());
+        hot_raw.extend_from_slice(&(hot_keys.len() as u64).to_le_bytes());
+        for &k in &hot_keys {
+            hot_raw.extend_from_slice(&k.to_le_bytes());
+        }
+        let mut raw_row = vec![0u8; 33];
+        for &k in &hot_keys {
+            uncached
+                .shared
+                .read_single_raw_row(0, k, &mut raw_row)
+                .unwrap();
+            hot_raw.extend_from_slice(&raw_row);
+        }
+        let hot_path = dir.join("engram.hot");
+        std::fs::write(&hot_path, &hot_raw).unwrap();
+        let loaded = uncached.load_hot_pack(&hot_path).unwrap();
+        assert_eq!(loaded, hot_keys.len());
+        let calls_before = uncached.stats().coalesced_read_calls;
+        let hot_rows = uncached.read_rows_sync(0, 4).unwrap();
+        assert_eq!(hot_rows, sync_rows);
+        assert_eq!(uncached.stats().coalesced_read_calls, calls_before);
+        assert_eq!(uncached.stats().hot_hits, hot_keys.len() as u64);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5199,6 +6185,19 @@ mod tests {
         assert_eq!(dspark.entries.len(), 384);
         assert_eq!(dspark.record_headers.len(), 384);
 
+        let dspark_gguf_file = GgufFile::open(base.join("V41-MTP-Vision-1214.gguf")).unwrap();
+        let dspark_gguf =
+            crate::DSparkGgufMeta::from_gguf_for_target(&dspark_gguf_file, &meta, None).unwrap();
+        assert_eq!(
+            dspark_gguf.format,
+            crate::DSparkGgufFormat::DeepSeek41Sidecar
+        );
+        assert_eq!(dspark_gguf.mtp_blocks, vec![0, 1, 2]);
+        assert_eq!(dspark_gguf.image_token_id, Some(129264));
+        assert!(dspark_gguf.vision_config.is_some());
+
+        let mmproj_gguf = GgufFile::open(base.join("mmproj-BF16.gguf")).unwrap();
+
         let lora_gguf = GgufFile::open(base.join("abliteration-lora-1214.gguf")).unwrap();
         let lora = crate::DenseLoraFile::from_gguf(&lora_gguf).unwrap();
         assert_eq!(lora.rank, 2);
@@ -5213,6 +6212,18 @@ mod tests {
                 .unwrap();
         assert_eq!(ranks.len(), 15_360);
         assert_eq!(ranks[0], (26, 116));
+
+        let sidecar = crate::Exl3SidecarConfig {
+            meta: &meta,
+            exl3_pack: &exl3_pack,
+            exl3_mirror: None,
+            dspark_gguf: Some(&dspark_gguf),
+            dspark_exl3: Some(&dspark),
+            rank_pairs: Some(&ranks),
+            dense_lora: Some(&lora),
+            mmproj_gguf: Some(&mmproj_gguf),
+        };
+        sidecar.validate().unwrap();
 
         let eng_a = base.join("engram-a");
         let eng_b = base.join("engram-b");

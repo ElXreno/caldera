@@ -1,8 +1,9 @@
 use crate::{
-    ExpertLayoutTable, ExpertSlotSpec, FormatError, RateBucket, WeightFormat, exl3_tile_bytes_k2,
+    DSparkGgufMeta, DeepSeek41GgufMeta, DenseLoraFile, DenseLoraTarget, ExpertLayoutTable,
+    ExpertSlotSpec, FormatError, GgufFile, RateBucket, WeightFormat, exl3_tile_bytes_k2,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -14,6 +15,10 @@ pub const EXL3_PACK_FLAG_K2: u8 = 1;
 pub const EXL3_PACK_HEADER_BYTES: usize = 80;
 pub const EXL3_PACK_ENTRY_BYTES: usize = 16;
 pub const EXL3_BLOB_ALIGN_BYTES: u64 = 4096;
+
+pub const EXL3_MIRROR_MAGIC: [u8; 8] = *b"S41MIRR1";
+pub const EXL3_MIRROR_HEADER_BYTES: usize = 32;
+pub const EXL3_MIRROR_ENTRY_BYTES: usize = 16;
 
 pub const DSPARK_EXL3_MAGIC: [u8; 8] = *b"XOL3DSP1";
 pub const DSPARK_EXL3_VERSION: u32 = 1;
@@ -983,10 +988,26 @@ impl DSparkExl3File {
         block: usize,
         expert: usize,
     ) -> Result<(Exl3ExpertLayout, Vec<u8>), FormatError> {
+        let raw = self.read_entry_raw(block, expert)?;
+        self.unpack_entry_aligned_blob(block, expert, &raw)
+    }
+
+    pub fn unpack_entry_aligned_blob(
+        &self,
+        block: usize,
+        expert: usize,
+        raw: &[u8],
+    ) -> Result<(Exl3ExpertLayout, Vec<u8>), FormatError> {
         let entry = *self.entry(block, expert).ok_or_else(|| {
             FormatError::Invalid(format!("XOL3DSP1 entry ({block}, {expert}) out of bounds"))
         })?;
-        let raw = self.read_entry_raw(block, expert)?;
+        if raw.len() != entry.bytes as usize {
+            return Err(FormatError::Invalid(format!(
+                "XOL3DSP1 entry ({block}, {expert}) raw len {} != expected {}",
+                raw.len(),
+                entry.bytes
+            )));
+        }
         let layout = exl3_expert_layout(
             entry.k2_gate,
             entry.k2_up,
@@ -1127,6 +1148,578 @@ pub fn read_expert_rank_bin_checked(
     }
     let raw = fs::read(p)?;
     parse_expert_rank_bytes(&raw, max_layers, max_experts)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Exl3MirrorFormat {
+    FullPack,
+    SparseMirror,
+}
+
+#[derive(Debug, Clone)]
+pub struct Exl3ExpertMirrorFile {
+    path: Option<PathBuf>,
+    format: Exl3MirrorFormat,
+    file_len: u64,
+    n_layers: usize,
+    n_experts: usize,
+    mirrored_count: usize,
+    offsets: Vec<Option<(u64, u32)>>,
+}
+
+impl Exl3ExpertMirrorFile {
+    pub fn open(path: impl AsRef<Path>, primary: &Exl3PackFile) -> Result<Self, FormatError> {
+        Self::open_with_verify(path, primary, 0)
+    }
+
+    pub fn open_with_verify(
+        path: impl AsRef<Path>,
+        primary: &Exl3PackFile,
+        sample_checks: usize,
+    ) -> Result<Self, FormatError> {
+        let p = path.as_ref().to_path_buf();
+        let mut f = File::open(&p)?;
+        let file_len = f.metadata()?.len();
+        let mirror = Self::read_from(&mut f, file_len, primary, Some(p))?;
+        if sample_checks > 0 && primary.path.is_some() && mirror.mirrored_count > 0 {
+            let present: Vec<(usize, usize)> = (0..mirror.n_layers)
+                .flat_map(|l| (0..mirror.n_experts).map(move |e| (l, e)))
+                .filter(|&(l, e)| mirror.contains(l, e))
+                .collect();
+            let checks = sample_checks.min(present.len());
+            for k in 0..checks {
+                let idx = if checks > 1 {
+                    k * (present.len() - 1) / (checks - 1)
+                } else {
+                    0
+                };
+                let (l, e) = present[idx];
+                let a = primary.read_expert_blob(l, e)?;
+                let b = mirror.read_expert_blob(l, e)?;
+                if a != b {
+                    return Err(FormatError::Invalid(format!(
+                        "EXL3 mirror blob ({l}, {e}) differs from primary pack"
+                    )));
+                }
+            }
+        }
+        Ok(mirror)
+    }
+
+    pub fn read_from<R: Read + Seek>(
+        r: &mut R,
+        file_len: u64,
+        primary: &Exl3PackFile,
+        path: Option<PathBuf>,
+    ) -> Result<Self, FormatError> {
+        if file_len < 8 {
+            return Err(FormatError::Invalid(format!(
+                "EXL3 mirror file length {file_len} shorter than magic"
+            )));
+        }
+        r.seek(SeekFrom::Start(0))?;
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic)?;
+
+        let total = primary
+            .header
+            .n_layers
+            .checked_mul(primary.header.n_experts)
+            .ok_or_else(|| FormatError::Invalid("EXL3 mirror expert count overflow".into()))?;
+
+        if magic == EXL3_PACK_MAGIC {
+            let pack = Exl3PackFile::read_from(r, file_len, path.clone())?;
+            if pack.header.n_layers != primary.header.n_layers
+                || pack.header.n_experts != primary.header.n_experts
+                || pack.header.n_embd != primary.header.n_embd
+                || pack.header.n_ff != primary.header.n_ff
+                || pack.header.top_k != primary.header.top_k
+                || pack.header.codebook != primary.header.codebook
+            {
+                return Err(FormatError::Invalid(
+                    "EXL3 full mirror header geometry does not match primary pack".into(),
+                ));
+            }
+            if pack.entries.len() != primary.entries.len() {
+                return Err(FormatError::Invalid(
+                    "EXL3 full mirror entry count differs from primary pack".into(),
+                ));
+            }
+            let mut offsets = Vec::with_capacity(total);
+            for (idx, (me, pe)) in pack.entries.iter().zip(primary.entries.iter()).enumerate() {
+                if me.bytes != pe.bytes || me.resolved_k2()? != pe.resolved_k2()? {
+                    return Err(FormatError::Invalid(format!(
+                        "EXL3 full mirror entry {idx} layout/rate mismatches primary pack"
+                    )));
+                }
+                offsets.push(Some((me.off, me.bytes)));
+            }
+            return Ok(Self {
+                path,
+                format: Exl3MirrorFormat::FullPack,
+                file_len,
+                n_layers: primary.header.n_layers,
+                n_experts: primary.header.n_experts,
+                mirrored_count: total,
+                offsets,
+            });
+        }
+
+        if magic != EXL3_MIRROR_MAGIC {
+            return Err(FormatError::Invalid(
+                "EXL3 mirror bad magic (expected XOL3EXP1 or S41MIRR1)".into(),
+            ));
+        }
+        if file_len < EXL3_MIRROR_HEADER_BYTES as u64 {
+            return Err(FormatError::Invalid(format!(
+                "S41MIRR1 file length {file_len} shorter than 32B header"
+            )));
+        }
+        let mut hdr_rest = [0u8; EXL3_MIRROR_HEADER_BYTES - 8];
+        r.read_exact(&mut hdr_rest)?;
+        let src_size = u64::from_le_bytes(hdr_rest[0..8].try_into().unwrap());
+        let count_u64 = u64::from_le_bytes(hdr_rest[8..16].try_into().unwrap());
+        let data_off = u64::from_le_bytes(hdr_rest[16..24].try_into().unwrap());
+
+        if src_size != primary.file_len {
+            return Err(FormatError::Invalid(format!(
+                "S41MIRR1 src_size {src_size} != primary file_len {}",
+                primary.file_len
+            )));
+        }
+        let count = usize::try_from(count_u64)
+            .map_err(|_| FormatError::Invalid("S41MIRR1 entry count overflow".into()))?;
+        if count == 0 || count > total {
+            return Err(FormatError::Invalid(format!(
+                "S41MIRR1 entry count {count} invalid for total experts {total}"
+            )));
+        }
+        let table_bytes = count
+            .checked_mul(EXL3_MIRROR_ENTRY_BYTES)
+            .ok_or_else(|| FormatError::Invalid("S41MIRR1 entry table byte overflow".into()))?;
+        let table_end = (EXL3_MIRROR_HEADER_BYTES as u64)
+            .checked_add(table_bytes as u64)
+            .ok_or_else(|| FormatError::Invalid("S41MIRR1 table end overflow".into()))?;
+        if data_off < table_end
+            || data_off > file_len
+            || (data_off & (EXL3_BLOB_ALIGN_BYTES - 1)) != 0
+        {
+            return Err(FormatError::Invalid(format!(
+                "S41MIRR1 invalid data_off {data_off} for table_end={table_end}, file_len={file_len}"
+            )));
+        }
+
+        let mut raw_entries = vec![0u8; table_bytes];
+        r.read_exact(&mut raw_entries)?;
+        let mut offsets = vec![None; total];
+        for (i, chunk) in raw_entries
+            .as_chunks::<EXL3_MIRROR_ENTRY_BYTES>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            let l = i32::from_le_bytes(chunk[0..4].try_into().unwrap());
+            let e = i32::from_le_bytes(chunk[4..8].try_into().unwrap());
+            let off = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+            if l < 0
+                || e < 0
+                || (l as usize) >= primary.header.n_layers
+                || (e as usize) >= primary.header.n_experts
+            {
+                return Err(FormatError::Invalid(format!(
+                    "S41MIRR1 entry {i} ({l}, {e}) out of bounds"
+                )));
+            }
+            if off < data_off || (off & (EXL3_BLOB_ALIGN_BYTES - 1)) != 0 {
+                return Err(FormatError::Invalid(format!(
+                    "S41MIRR1 entry {i} offset {off} misaligned or before data_off {data_off}"
+                )));
+            }
+            let idx = (l as usize) * primary.header.n_experts + (e as usize);
+            if offsets[idx].is_some() {
+                return Err(FormatError::Invalid(format!(
+                    "S41MIRR1 duplicate entry ({l}, {e})"
+                )));
+            }
+            let p_entry = primary.entries[idx];
+            let aligned_span = (p_entry.bytes as u64)
+                .checked_add(EXL3_BLOB_ALIGN_BYTES - 1)
+                .map(|v| v & !(EXL3_BLOB_ALIGN_BYTES - 1))
+                .ok_or_else(|| FormatError::Invalid("S41MIRR1 span overflow".into()))?;
+            let end_off = off
+                .checked_add(aligned_span)
+                .ok_or_else(|| FormatError::Invalid("S41MIRR1 entry end overflow".into()))?;
+            if end_off > file_len {
+                return Err(FormatError::Invalid(format!(
+                    "S41MIRR1 entry {i} [{off}, {end_off}) exceeds file size {file_len}"
+                )));
+            }
+            offsets[idx] = Some((off, p_entry.bytes));
+        }
+
+        Ok(Self {
+            path,
+            format: Exl3MirrorFormat::SparseMirror,
+            file_len,
+            n_layers: primary.header.n_layers,
+            n_experts: primary.header.n_experts,
+            mirrored_count: count,
+            offsets,
+        })
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn format(&self) -> Exl3MirrorFormat {
+        self.format
+    }
+
+    pub fn file_len(&self) -> u64 {
+        self.file_len
+    }
+
+    pub fn n_layers(&self) -> usize {
+        self.n_layers
+    }
+
+    pub fn n_experts(&self) -> usize {
+        self.n_experts
+    }
+
+    pub fn mirrored_count(&self) -> usize {
+        self.mirrored_count
+    }
+
+    pub fn mirror_span(&self, layer: usize, expert: usize) -> Option<(u64, u32)> {
+        if layer >= self.n_layers || expert >= self.n_experts {
+            return None;
+        }
+        self.offsets[layer * self.n_experts + expert]
+    }
+
+    pub fn contains(&self, layer: usize, expert: usize) -> bool {
+        self.mirror_span(layer, expert).is_some()
+    }
+
+    pub fn read_expert_blob(&self, layer: usize, expert: usize) -> Result<Vec<u8>, FormatError> {
+        let (_, bytes) = self.mirror_span(layer, expert).ok_or_else(|| {
+            FormatError::Invalid(format!("EXL3 mirror does not contain ({layer}, {expert})"))
+        })?;
+        let mut out = vec![0u8; bytes as usize];
+        self.read_expert_blob_into(layer, expert, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn read_expert_blob_into(
+        &self,
+        layer: usize,
+        expert: usize,
+        dst: &mut [u8],
+    ) -> Result<usize, FormatError> {
+        let path = self.path.as_deref().ok_or_else(|| {
+            FormatError::Invalid("Exl3ExpertMirrorFile has no backing path".into())
+        })?;
+        let (off, bytes) = self.mirror_span(layer, expert).ok_or_else(|| {
+            FormatError::Invalid(format!("EXL3 mirror does not contain ({layer}, {expert})"))
+        })?;
+        let need = bytes as usize;
+        if dst.len() < need {
+            return Err(FormatError::Invalid(format!(
+                "EXL3 mirror dst len {} < blob bytes {need}",
+                dst.len()
+            )));
+        }
+        let mut f = File::open(path)?;
+        f.seek(SeekFrom::Start(off))?;
+        f.read_exact(&mut dst[..need])?;
+        Ok(need)
+    }
+}
+
+pub struct Exl3SidecarConfig<'a> {
+    pub meta: &'a DeepSeek41GgufMeta,
+    pub exl3_pack: &'a Exl3PackFile,
+    pub exl3_mirror: Option<&'a Exl3ExpertMirrorFile>,
+    pub dspark_gguf: Option<&'a DSparkGgufMeta>,
+    pub dspark_exl3: Option<&'a DSparkExl3File>,
+    pub rank_pairs: Option<&'a [(usize, usize)]>,
+    pub dense_lora: Option<&'a DenseLoraFile>,
+    pub mmproj_gguf: Option<&'a GgufFile>,
+}
+
+impl<'a> Exl3SidecarConfig<'a> {
+    pub fn validate(&self) -> Result<(), FormatError> {
+        let m = self.meta;
+        let eh = &self.exl3_pack.header;
+        if eh.n_layers != m.num_layers
+            || eh.n_experts != m.num_experts
+            || eh.n_embd != m.hidden_size
+            || eh.n_ff != m.moe_intermediate_size
+            || eh.top_k != m.num_experts_per_tok
+        {
+            return Err(FormatError::Invalid(format!(
+                "EXL3 pack geometry ({}, {}, {}, {}, top_k={}) != GGUF meta ({}, {}, {}, {}, top_k={})",
+                eh.n_layers,
+                eh.n_experts,
+                eh.n_embd,
+                eh.n_ff,
+                eh.top_k,
+                m.num_layers,
+                m.num_experts,
+                m.hidden_size,
+                m.moe_intermediate_size,
+                m.num_experts_per_tok
+            )));
+        }
+        if eh.swiglu_limit.is_finite()
+            && m.swiglu_limit.is_finite()
+            && (eh.swiglu_limit - m.swiglu_limit as f32).abs() > 1e-4
+        {
+            return Err(FormatError::Invalid(format!(
+                "EXL3 pack swiglu_limit {} != GGUF meta {}",
+                eh.swiglu_limit, m.swiglu_limit
+            )));
+        }
+
+        if let Some(mirror) = self.exl3_mirror
+            && (mirror.n_layers() != eh.n_layers
+                || mirror.n_experts() != eh.n_experts
+                || mirror.mirrored_count() == 0)
+        {
+            return Err(FormatError::Invalid(
+                "EXL3 mirror geometry or mirrored count incompatible with primary EXL3 pack".into(),
+            ));
+        }
+
+        if let Some(dspark_meta) = self.dspark_gguf {
+            dspark_meta.validate_against_target(m)?;
+        }
+
+        if let Some(dspark_exl3) = self.dspark_exl3 {
+            let dh = &dspark_exl3.header;
+            if dh.n_embd != m.hidden_size || dh.n_ff != m.moe_intermediate_size {
+                return Err(FormatError::Invalid(format!(
+                    "DSpark EXL3 dims ({}, {}) != GGUF meta ({}, {})",
+                    dh.n_embd, dh.n_ff, m.hidden_size, m.moe_intermediate_size
+                )));
+            }
+            if let Some(dspark_meta) = self.dspark_gguf
+                && (dh.n_blocks != dspark_meta.mtp_blocks.len()
+                    || dh.n_experts != dspark_meta.expert_count)
+            {
+                return Err(FormatError::Invalid(format!(
+                    "DSpark EXL3 (blocks={}, experts={}) != DSpark GGUF ({}, {})",
+                    dh.n_blocks,
+                    dh.n_experts,
+                    dspark_meta.mtp_blocks.len(),
+                    dspark_meta.expert_count
+                )));
+            }
+        }
+
+        if let Some(ranks) = self.rank_pairs {
+            if ranks.is_empty() {
+                return Err(FormatError::Invalid("expert rank table is empty".into()));
+            }
+            let total = m.num_layers * m.num_experts;
+            if ranks.len() > total {
+                return Err(FormatError::Invalid(format!(
+                    "expert rank table len {} exceeds total experts {total}",
+                    ranks.len()
+                )));
+            }
+            let mut seen = BTreeSet::new();
+            for &(l, e) in ranks {
+                if l >= m.num_layers || e >= m.num_experts {
+                    return Err(FormatError::Invalid(format!(
+                        "expert rank entry ({l}, {e}) out of bounds ({}, {})",
+                        m.num_layers, m.num_experts
+                    )));
+                }
+                if !seen.insert((l, e)) {
+                    return Err(FormatError::Invalid(format!(
+                        "duplicate expert rank entry ({l}, {e})"
+                    )));
+                }
+            }
+        }
+
+        if let Some(lora) = self.dense_lora {
+            for layer in &lora.layers {
+                if layer.layer_index >= m.num_layers {
+                    return Err(FormatError::Invalid(format!(
+                        "dense LoRA layer {} >= num_layers {}",
+                        layer.layer_index, m.num_layers
+                    )));
+                }
+                let expected_dims = match layer.target {
+                    DenseLoraTarget::AttnQA => (m.hidden_size, m.q_lora_rank),
+                    DenseLoraTarget::AttnQB => (m.q_lora_rank, m.num_attention_heads * m.head_dim),
+                    DenseLoraTarget::AttnKv => (m.hidden_size, m.head_dim),
+                    DenseLoraTarget::AttnOutB => (m.o_groups * m.o_lora_rank, m.hidden_size),
+                    DenseLoraTarget::ShexpGate | DenseLoraTarget::ShexpUp => {
+                        (m.hidden_size, m.moe_intermediate_size)
+                    }
+                    DenseLoraTarget::ShexpDown => (m.moe_intermediate_size, m.hidden_size),
+                    DenseLoraTarget::IdxQ => (m.q_lora_rank, m.indexer_heads * m.indexer_head_dim),
+                    DenseLoraTarget::IdxKw => (m.hidden_size, m.indexer_heads),
+                    DenseLoraTarget::MtpEhProj => (m.hidden_size * 3, m.hidden_size),
+                    other => {
+                        return Err(FormatError::Invalid(format!(
+                            "unsupported DeepSeek V4.1 dense LoRA target {other:?}"
+                        )));
+                    }
+                };
+                if (layer.in_features, layer.out_features) != expected_dims {
+                    return Err(FormatError::Invalid(format!(
+                        "dense LoRA layer {} {:?} dims ({}, {}) != expected {:?}",
+                        layer.layer_index,
+                        layer.target,
+                        layer.in_features,
+                        layer.out_features,
+                        expected_dims
+                    )));
+                }
+            }
+        }
+
+        if let Some(mmproj) = self.mmproj_gguf {
+            validate_deepseek41_mmproj_gguf(mmproj, m, self.dspark_gguf)?;
+        }
+
+        Ok(())
+    }
+}
+
+fn validate_deepseek41_mmproj_gguf(
+    mmproj: &GgufFile,
+    meta: &DeepSeek41GgufMeta,
+    dspark_gguf: Option<&DSparkGgufMeta>,
+) -> Result<(), FormatError> {
+    let arch = mmproj
+        .architecture()
+        .ok_or_else(|| FormatError::Invalid("mmproj GGUF missing general.architecture".into()))?;
+    if !arch.eq_ignore_ascii_case("clip") {
+        return Err(FormatError::Invalid(format!(
+            "mmproj GGUF expected architecture 'clip', got '{arch}'"
+        )));
+    }
+    if mmproj.meta_bool("clip.has_vision_encoder") != Some(true) {
+        return Err(FormatError::Invalid(
+            "mmproj GGUF missing clip.has_vision_encoder=true".into(),
+        ));
+    }
+    let proj_type = mmproj
+        .meta_str("clip.projector_type")
+        .ok_or_else(|| FormatError::Invalid("mmproj GGUF missing clip.projector_type".into()))?;
+    if !proj_type.eq_ignore_ascii_case("deepseek41v")
+        && !proj_type.eq_ignore_ascii_case("deepseek4v")
+    {
+        return Err(FormatError::Invalid(format!(
+            "mmproj GGUF unsupported clip.projector_type '{proj_type}'"
+        )));
+    }
+    let proj_dim = mmproj
+        .meta_u64("clip.vision.projection_dim")
+        .ok_or_else(|| {
+            FormatError::Invalid("mmproj GGUF missing clip.vision.projection_dim".into())
+        })? as usize;
+    if proj_dim != meta.hidden_size {
+        return Err(FormatError::Invalid(format!(
+            "mmproj projection_dim {proj_dim} != model hidden_size {}",
+            meta.hidden_size
+        )));
+    }
+    let block_count = mmproj
+        .meta_u64("clip.vision.block_count")
+        .ok_or_else(|| FormatError::Invalid("mmproj GGUF missing clip.vision.block_count".into()))?
+        as usize;
+    let v_embd = mmproj
+        .meta_u64("clip.vision.embedding_length")
+        .ok_or_else(|| {
+            FormatError::Invalid("mmproj GGUF missing clip.vision.embedding_length".into())
+        })? as usize;
+    let v_ff = mmproj
+        .meta_u64("clip.vision.feed_forward_length")
+        .ok_or_else(|| {
+            FormatError::Invalid("mmproj GGUF missing clip.vision.feed_forward_length".into())
+        })? as usize;
+    let v_heads = mmproj
+        .meta_u64("clip.vision.attention.head_count")
+        .ok_or_else(|| {
+            FormatError::Invalid("mmproj GGUF missing clip.vision.attention.head_count".into())
+        })? as usize;
+    let v_patch = mmproj
+        .meta_u64("clip.vision.patch_size")
+        .ok_or_else(|| FormatError::Invalid("mmproj GGUF missing clip.vision.patch_size".into()))?
+        as usize;
+    let scale_factor = mmproj
+        .meta_u64("clip.vision.projector.scale_factor")
+        .ok_or_else(|| {
+            FormatError::Invalid("mmproj GGUF missing clip.vision.projector.scale_factor".into())
+        })? as usize;
+    if block_count == 0
+        || v_embd == 0
+        || v_ff == 0
+        || v_heads == 0
+        || v_patch == 0
+        || scale_factor == 0
+    {
+        return Err(FormatError::Invalid(
+            "mmproj GGUF contains zero vision dimension".into(),
+        ));
+    }
+    if let Some(vc) = dspark_gguf.and_then(|d| d.vision_config.as_ref())
+        && (vc.num_hidden_layers != block_count
+            || vc.hidden_size != v_embd
+            || vc.intermediate_size != v_ff
+            || vc.num_attention_heads != v_heads
+            || vc.patch_size != v_patch
+            || vc.downsample_ratio != scale_factor)
+    {
+        return Err(FormatError::Invalid(
+            "mmproj GGUF vision geometry disagrees with DSpark sidecar vision_config".into(),
+        ));
+    }
+    for required in [
+        "v.patch_embd.weight",
+        "v.patch_embd.bias",
+        "v.post_ln.weight",
+        "mm.1.weight",
+        "mm.1.bias",
+        "mm.2.weight",
+        "mm.2.bias",
+        "v.token_embd.img_start",
+        "v.token_embd.img_end",
+        "v.image_newline",
+    ] {
+        if mmproj.tensor_meta(required).is_none() {
+            return Err(FormatError::Invalid(format!(
+                "mmproj GGUF missing required tensor {required}"
+            )));
+        }
+    }
+    for blk in 0..block_count {
+        for suffix in [
+            "attn_qkv.weight",
+            "attn_out.weight",
+            "ffn_gate.weight",
+            "ffn_up.weight",
+            "ffn_down.weight",
+            "ln1.weight",
+            "ln2.weight",
+        ] {
+            let name = format!("v.blk.{blk}.{suffix}");
+            if mmproj.tensor_meta(&name).is_none() {
+                return Err(FormatError::Invalid(format!(
+                    "mmproj GGUF missing vision block tensor {name}"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1470,5 +2063,221 @@ mod tests {
             DSparkExl3File::read_from(&mut Cursor::new(&nan_dsp), nan_dsp.len() as u64, None)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn exl3_mirror_supports_full_pack_and_sparse_s41mirr1() {
+        let mut primary_raw = build_valid_exl3_pack(2, 3, 128, 128, |l, e| {
+            if (l + e) % 2 == 0 { (6, 6) } else { (5, 5) }
+        });
+        let primary_len = primary_raw.len() as u64;
+        let primary_parsed =
+            Exl3PackFile::read_from(&mut Cursor::new(&primary_raw), primary_len, None).unwrap();
+        for (idx, ent) in primary_parsed.entries.iter().enumerate() {
+            let start = ent.off as usize;
+            let len = ent.bytes as usize;
+            primary_raw[start..start + len].fill((idx as u8).wrapping_add(17));
+        }
+
+        let dir = std::env::temp_dir().join(format!("caldera_exl3_mirror_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let primary_path = dir.join("primary.exl3e");
+        let full_mirror_path = dir.join("full_mirror.exl3e");
+        let sparse_mirror_path = dir.join("sparse.mirror");
+        fs::write(&primary_path, &primary_raw).unwrap();
+        fs::write(&full_mirror_path, &primary_raw).unwrap();
+
+        let primary = Exl3PackFile::open(&primary_path).unwrap();
+        let full_mirror =
+            Exl3ExpertMirrorFile::open_with_verify(&full_mirror_path, &primary, 6).unwrap();
+        assert_eq!(full_mirror.format(), Exl3MirrorFormat::FullPack);
+        assert_eq!(full_mirror.mirrored_count(), 6);
+        assert!(full_mirror.contains(1, 2));
+        assert_eq!(
+            full_mirror.read_expert_blob(1, 2).unwrap(),
+            primary.read_expert_blob(1, 2).unwrap()
+        );
+
+        let subset = [(0usize, 1usize), (1usize, 0usize), (1usize, 2usize)];
+        let data_off = 4096u64;
+        let mut cur_off = data_off;
+        let mut sparse_entries = Vec::new();
+        for &(l, e) in &subset {
+            let ent = primary.expert_entry(l, e).unwrap();
+            sparse_entries.push((l as i32, e as i32, cur_off, ent.bytes));
+            cur_off += ((ent.bytes as u64) + 4095) & !4095;
+        }
+        let mut sparse_raw = vec![0u8; cur_off as usize];
+        sparse_raw[0..8].copy_from_slice(&EXL3_MIRROR_MAGIC);
+        sparse_raw[8..16].copy_from_slice(&primary.file_len.to_le_bytes());
+        sparse_raw[16..24].copy_from_slice(&(subset.len() as u64).to_le_bytes());
+        sparse_raw[24..32].copy_from_slice(&data_off.to_le_bytes());
+        for (i, &(l, e, off, bytes)) in sparse_entries.iter().enumerate() {
+            let base = EXL3_MIRROR_HEADER_BYTES + i * EXL3_MIRROR_ENTRY_BYTES;
+            sparse_raw[base..base + 4].copy_from_slice(&l.to_le_bytes());
+            sparse_raw[base + 4..base + 8].copy_from_slice(&e.to_le_bytes());
+            sparse_raw[base + 8..base + 16].copy_from_slice(&off.to_le_bytes());
+            let blob = primary.read_expert_blob(l as usize, e as usize).unwrap();
+            sparse_raw[off as usize..off as usize + bytes as usize].copy_from_slice(&blob);
+        }
+        fs::write(&sparse_mirror_path, &sparse_raw).unwrap();
+
+        let sparse_mirror =
+            Exl3ExpertMirrorFile::open_with_verify(&sparse_mirror_path, &primary, 3).unwrap();
+        assert_eq!(sparse_mirror.format(), Exl3MirrorFormat::SparseMirror);
+        assert_eq!(sparse_mirror.mirrored_count(), 3);
+        assert!(sparse_mirror.contains(0, 1));
+        assert!(!sparse_mirror.contains(0, 0));
+        assert_eq!(
+            sparse_mirror.read_expert_blob(1, 0).unwrap(),
+            primary.read_expert_blob(1, 0).unwrap()
+        );
+
+        let mut corrupted = sparse_raw.clone();
+        corrupted[data_off as usize] ^= 0xFF;
+        let bad_path = dir.join("bad.mirror");
+        fs::write(&bad_path, &corrupted).unwrap();
+        assert!(Exl3ExpertMirrorFile::open_with_verify(&bad_path, &primary, 3).is_err());
+
+        let mismatch_primary_raw = build_valid_exl3_pack(2, 3, 128, 128, |_, _| (4, 4));
+        let mismatch_primary = Exl3PackFile::read_from(
+            &mut Cursor::new(&mismatch_primary_raw),
+            mismatch_primary_raw.len() as u64,
+            None,
+        )
+        .unwrap();
+        assert!(Exl3ExpertMirrorFile::open(&full_mirror_path, &mismatch_primary).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidecar_config_validates_geometry_rank_dspark_and_lora() {
+        let pack_raw = build_valid_exl3_pack(2, 4, 128, 128, |_, _| (6, 6));
+        let pack =
+            Exl3PackFile::read_from(&mut Cursor::new(&pack_raw), pack_raw.len() as u64, None)
+                .unwrap();
+        let dspark_raw = build_valid_dspark_exl3(3, 4, 128, 128);
+        let dspark =
+            DSparkExl3File::read_from(&mut Cursor::new(&dspark_raw), dspark_raw.len() as u64, None)
+                .unwrap();
+        let meta = DeepSeek41GgufMeta {
+            architecture: "deepseek41".into(),
+            hidden_size: 128,
+            num_layers: 2,
+            num_nextn_predict_layers: 3,
+            num_attention_heads: 4,
+            num_kv_heads: 1,
+            head_dim: 64,
+            rope_dim: 64,
+            q_lora_rank: 64,
+            o_lora_rank: 32,
+            o_groups: 2,
+            sliding_window: 128,
+            num_experts: 4,
+            num_experts_per_tok: 4,
+            moe_intermediate_size: 128,
+            num_shared_experts: 1,
+            weights_scale: 1.5,
+            norm_topk_prob: true,
+            scoring_func: "sqrtsoftplus".into(),
+            swiglu_limit: 10.0,
+            hc_count: 4,
+            hc_iters: 20,
+            hc_eps: 1e-6,
+            rms_norm_eps: 1e-6,
+            attn_o_fp8: true,
+            indexer_heads: 4,
+            indexer_head_dim: 32,
+            indexer_topk: 64,
+            candidate_source_layer: None,
+            candidate_topk_blocks: 0,
+            candidate_block_size: 0,
+            yarn: crate::DeepSeek41YarnParams {
+                rope_theta: 10000.0,
+                compress_rope_theta: 160000.0,
+                factor: 16.0,
+                beta_fast: 32.0,
+                beta_slow: 1.0,
+                original_max_position_embeddings: 65536,
+            },
+            vocab_size: 256,
+            max_position_embeddings: 4096,
+            compress_ratios: vec![0, 0],
+            kv_sources: Vec::new(),
+            index_sources: Vec::new(),
+            engram_layers: Vec::new(),
+            engram_rows: Vec::new(),
+            engram_heads: 4,
+            engram_head_dim: 32,
+            engram_max_ngram_size: 3,
+            engram_pad_id: 0,
+            engram_compressed_vocab_size: 32,
+            engram_encoding: String::new(),
+            engram_token_map: Vec::new(),
+            engram_primes: Vec::new(),
+            engram_multipliers: Vec::new(),
+            dspark_target_layers: vec![0, 1],
+            bos_token_id: Some(0),
+            eos_token_id: Some(1),
+            image_token_id: None,
+        };
+        let ranks = [(0usize, 0usize), (1, 3)];
+        let good_lora = DenseLoraFile {
+            path: None,
+            rank: 2,
+            alpha: 2.0,
+            layers: vec![crate::DenseLoraLayer {
+                layer_index: 1,
+                target: DenseLoraTarget::AttnOutB,
+                in_features: 64,
+                out_features: 128,
+                rank: 2,
+                alpha: 2.0,
+                scale: 1.0,
+                lora_a: vec![0.0; 2 * 64],
+                lora_b: vec![0.0; 128 * 2],
+            }],
+        };
+        let cfg = Exl3SidecarConfig {
+            meta: &meta,
+            exl3_pack: &pack,
+            exl3_mirror: None,
+            dspark_gguf: None,
+            dspark_exl3: Some(&dspark),
+            rank_pairs: Some(&ranks),
+            dense_lora: Some(&good_lora),
+            mmproj_gguf: None,
+        };
+        cfg.validate().unwrap();
+
+        let dup_ranks = [(0usize, 0usize), (0, 0)];
+        let bad_rank_cfg = Exl3SidecarConfig {
+            rank_pairs: Some(&dup_ranks),
+            ..cfg
+        };
+        assert!(bad_rank_cfg.validate().is_err());
+
+        let bad_lora = DenseLoraFile {
+            path: None,
+            rank: 2,
+            alpha: 2.0,
+            layers: vec![crate::DenseLoraLayer {
+                layer_index: 0,
+                target: DenseLoraTarget::AttnOutB,
+                in_features: 32,
+                out_features: 128,
+                rank: 2,
+                alpha: 2.0,
+                scale: 1.0,
+                lora_a: vec![0.0; 2 * 32],
+                lora_b: vec![0.0; 128 * 2],
+            }],
+        };
+        let bad_lora_cfg = Exl3SidecarConfig {
+            dense_lora: Some(&bad_lora),
+            ..cfg
+        };
+        assert!(bad_lora_cfg.validate().is_err());
     }
 }

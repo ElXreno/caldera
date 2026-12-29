@@ -1,5 +1,6 @@
 use crate::{
-    DEFAULT_QUEUE_DEPTH, DIRECT_IO_ALIGN, DirectFile, DirectUringReader, IoError, ReadSpan,
+    DEFAULT_QUEUE_DEPTH, DIRECT_IO_ALIGN, DIRECT_STREAM_SQE_BYTES, DirectFile, DirectUringReader,
+    IoError, ReadSpan,
 };
 use caldera_hal::{HardwareCaps, allowed_cpu_set, intersect_cpu_list, pin_current_thread};
 use std::collections::{HashMap, VecDeque};
@@ -106,7 +107,7 @@ fn read_raw_spans(
 
     if ring.fixed_buffers_registered() {
         let staging_bytes = ring.staging_bytes();
-        let max_io_bytes = staging_bytes.min(1 << 30);
+        let max_io_bytes = staging_bytes.min(DIRECT_STREAM_SQE_BYTES);
         let mut pending: VecDeque<StagedSubRead> = VecDeque::with_capacity(raw_spans.len());
         for span in raw_spans {
             if span.len == 0 {
@@ -809,6 +810,39 @@ mod tests {
         let mut miss_reqs = [(0u64, miss_buf.as_mut_slice())];
         let miss_err = shared.read_spans_into_slices(&missing, &mut miss_reqs);
         assert!(matches!(miss_err, Err(IoError::Os(_))));
+
+        drop(shared);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn shared_uring_large_multi_mib_spans_concurrent_subreads() {
+        let path = std::env::temp_dir().join(format!(
+            "caldera_shared_uring_large_spans_{}.bin",
+            std::process::id()
+        ));
+        let file_len = (14 << 20) + 12_345;
+        let data: Vec<u8> = (0..file_len as u32)
+            .map(|i| ((i.wrapping_mul(149) ^ (i >> 7) ^ 0x6d) & 0xff) as u8)
+            .collect();
+        fs::write(&path, &data).unwrap();
+
+        let shared = SharedUringDiskFallback::new_arc().unwrap();
+        let len0 = 6 << 20;
+        let off1 = (6 << 20) + 777;
+        let len1 = (7 << 20) + 3333;
+        let mut dst0 = vec![0u8; len0];
+        let mut dst1 = vec![0u8; len1];
+        {
+            let mut reqs: [(u64, &mut [u8]); 2] = [
+                (4096, dst0.as_mut_slice()),
+                (off1 as u64, dst1.as_mut_slice()),
+            ];
+            let got = shared.read_spans_into_slices(&path, &mut reqs).unwrap();
+            assert_eq!(got, len0 + len1);
+        }
+        assert_eq!(&dst0[..], &data[4096..4096 + len0]);
+        assert_eq!(&dst1[..], &data[off1..off1 + len1]);
 
         drop(shared);
         let _ = fs::remove_file(&path);

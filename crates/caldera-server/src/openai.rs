@@ -136,7 +136,7 @@ pub struct OpenAiChatRequest {
     pub stream_options: Option<OpenAiStreamOptions>,
     #[serde(default)]
     pub response_format: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_optional_effort")]
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub enable_thinking: Option<bool>,
@@ -1955,7 +1955,7 @@ fn parse_openai_tool_choice(raw: Option<&Value>) -> Result<ToolChoice, String> {
     }
 }
 
-fn derive_openai_enable_thinking(req: &OpenAiChatRequest) -> bool {
+fn derive_openai_enable_thinking(req: &OpenAiChatRequest, reasoning_effort: Option<&str>) -> bool {
     let explicit = req.enable_thinking.or_else(|| {
         req.chat_template_kwargs
             .as_ref()
@@ -1964,10 +1964,10 @@ fn derive_openai_enable_thinking(req: &OpenAiChatRequest) -> bool {
     });
     match explicit {
         Some(v) => v,
-        None => req.reasoning_effort.as_deref().is_some_and(|e| {
+        None => reasoning_effort.is_some_and(|e| {
             !matches!(
                 e.trim().to_ascii_lowercase().as_str(),
-                "" | "none" | "off" | "0" | "false"
+                "" | "none" | "off" | "disabled" | "0" | "false"
             )
         }),
     }
@@ -1980,7 +1980,11 @@ fn convert_openai_request(
     request_id: String,
 ) -> Result<GenerationRequest, String> {
     let tool_choice = parse_openai_tool_choice(req.tool_choice.as_ref())?;
-    let enable_thinking = derive_openai_enable_thinking(&req);
+    let reasoning_effort = match req.reasoning_effort.as_deref() {
+        Some(raw) => crate::normalize_and_validate_reasoning_effort(raw)?,
+        None => None,
+    };
+    let enable_thinking = derive_openai_enable_thinking(&req, reasoning_effort.as_deref());
     let mut messages = Vec::with_capacity(req.messages.len());
     let mut all_images: Vec<ImageAttachment> = Vec::new();
     for m in req.messages {
@@ -2124,7 +2128,7 @@ fn convert_openai_request(
         repetition_penalty: req.repetition_penalty,
         stop_sequences,
         enable_thinking,
-        reasoning_effort: req.reasoning_effort,
+        reasoning_effort,
         json_schema,
         stream: req.stream.unwrap_or(false),
         cancel,

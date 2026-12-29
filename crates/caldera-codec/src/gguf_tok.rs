@@ -230,7 +230,7 @@ impl GgufChatCodec {
         let bos_token_id = meta.bos_token_id.filter(|&id| (id as usize) < vocab_len);
         let add_bos_token = meta.add_bos_token.unwrap_or(matches!(
             dialect,
-            ChatDialect::Llama | ChatDialect::MistralTekken
+            ChatDialect::Llama | ChatDialect::MistralTekken | ChatDialect::DeepSeekV41
         ));
 
         let template_source = meta
@@ -490,6 +490,12 @@ fn detect_gguf_dialect(
         special_tokens.iter().any(|t| t == needle)
             || template.is_some_and(|tpl| tpl.contains(needle))
     };
+    if has_token("<\u{ff5c}DSML\u{ff5c} calls>")
+        || (has_token("<\u{ff5c}User\u{ff5c}>") && has_token("<\u{ff5c}Assistant\u{ff5c}>"))
+        || has_token("<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>")
+    {
+        return ChatDialect::DeepSeekV41;
+    }
     if has_token("<atem:function_calls>")
         || (has_token("<|start|>") && has_token("<|message|>") && has_token("<|eom|>"))
     {
@@ -507,6 +513,9 @@ fn detect_gguf_dialect(
     }
     if let Some(a) = arch {
         let lower = a.to_ascii_lowercase();
+        if lower.contains("deepseek41") || lower.contains("deepseek_v41") {
+            return ChatDialect::DeepSeekV41;
+        }
         if lower.contains("llama") {
             return ChatDialect::Llama;
         }
@@ -601,22 +610,27 @@ fn build_byte_level_bpe_tokenizer(
 
     let bpe = BPE::from_config(bpe_cfg).map_err(|e| CodecError::Tokenizer(e.to_string()))?;
 
-    let pattern = select_bpe_pattern(meta);
-    let split = Split::new(
-        SplitPattern::Regex(RegexPattern::new(
-            pattern.to_string(),
-            RegexSyntax::FancyRegex,
-        )),
-        SplitDelimiterBehavior::Isolated,
-        false,
-    )
-    .map_err(|e| CodecError::Tokenizer(e.to_string()))?;
+    let pre_tokenizer = if uses_deepseek_sequential_pre(meta) {
+        crate::deepseek_v41::build_deepseek_v41_pre_tokenizer()?
+    } else {
+        let pattern = select_bpe_pattern(meta);
+        let split = Split::new(
+            SplitPattern::Regex(RegexPattern::new(
+                pattern.to_string(),
+                RegexSyntax::FancyRegex,
+            )),
+            SplitDelimiterBehavior::Isolated,
+            false,
+        )
+        .map_err(|e| CodecError::Tokenizer(e.to_string()))?;
+        PreTokenizer::Split(split)
+    };
 
     Ok(Tokenizer::from_parts(
         added_vocab,
         Vec::new(),
         None,
-        PreTokenizer::Split(split),
+        pre_tokenizer,
         Model::BPE(bpe),
         PostProcessor::default(),
         Some(Decoder::ByteLevel(ByteLevelDecoder::new())),
@@ -624,6 +638,26 @@ fn build_byte_level_bpe_tokenizer(
         None,
         None,
     ))
+}
+
+fn uses_deepseek_sequential_pre(meta: &GgufTokenizerMeta) -> bool {
+    if let Some(ref pre) = meta.pre {
+        let lower = pre.to_ascii_lowercase();
+        if lower == "joyai-llm"
+            || lower == "deepseek-v3"
+            || lower == "deepseek3-llm"
+            || lower == "deepseek-llm"
+        {
+            return true;
+        }
+    }
+    if let Some(ref arch) = meta.architecture {
+        let lower = arch.to_ascii_lowercase();
+        if lower.contains("deepseek41") || lower.contains("deepseek_v41") {
+            return true;
+        }
+    }
+    false
 }
 
 fn build_spm_decoder(add_space_prefix: bool) -> Result<Decoder, CodecError> {

@@ -11,7 +11,10 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 pub use caldera_hal::{LogLevel, log_debug, log_info, log_warn, set_log_level};
-pub use caldera_models::{CapturedTrace, Mistral5ProfileDetail, ModelTopology};
+pub use caldera_models::deepseek_v4::DeepSeekV4PhaseProfile;
+pub use caldera_models::{
+    CapturedTrace, MediaInput, Mistral5ProfileDetail, ModelTopology, PlannedMedia,
+};
 pub use daemon::{
     AUX_PROMOTION_WAIT, BackendMode, DaemonRuntime, DaemonRuntimeConfig, DaemonRuntimeSnapshot,
     GpuQuantumLease, GpuScheduler, GpuSchedulerSnapshot, SchedulerClass, SleepGate,
@@ -26,9 +29,10 @@ pub use engine::{
     ParkedLegacyEntry, ParkedV3Hit, PriorityGate, PriorityLease, RunResult, SeqSlotLease,
     SeqSlotTracker, StepTokenInfo, SuffixLookupStats, TokenStepDecision, V3_CKPT_MAGIC,
     V3_PAGE_MAGIC, V3CheckpointHeader, V3DiskCkpt, V3PagedPrefixStore, V3ParkWriteOp, V3ParkWriter,
-    VerifySessionGuard, VramPressureState, capture_cpu_golden_trace, decode_v3_ckpt_bytes,
-    decode_v3_page_bytes, encode_v3_ckpt_bytes, encode_v3_page_bytes, find_best_parked_v3,
-    park_prefix_v3, poll_vram_pressure_for_model, resolved_kv_dtype_for_policy, restore_prefix_v3,
+    VerifySessionGuard, VramPressureState, capture_cpu_golden_trace,
+    capture_cpu_golden_trace_with_sidecars, decode_v3_ckpt_bytes, decode_v3_page_bytes,
+    encode_v3_ckpt_bytes, encode_v3_page_bytes, find_best_parked_v3, park_prefix_v3,
+    poll_vram_pressure_for_model, resolved_kv_dtype_for_policy, restore_prefix_v3,
     run_generation_generic, run_generation_generic_constrained, sample_logits_constrained,
     sanitize_model_id, v3_ckpt_path, v3_model_root, v3_page_path, vram_exceeds_quota,
 };
@@ -99,6 +103,60 @@ pub fn is_gguf_path(path: &Path) -> bool {
     false
 }
 
+pub fn is_deepseek_v4_arch(arch: &str) -> bool {
+    arch.eq_ignore_ascii_case("deepseek41")
+        || arch.eq_ignore_ascii_case("deepseek_v4")
+        || arch.eq_ignore_ascii_case("deepseek_v41")
+}
+
+pub fn is_deepseek_v4_gguf(gguf: &caldera_formats::GgufFile) -> bool {
+    gguf.architecture().is_some_and(is_deepseek_v4_arch)
+}
+
+pub fn is_deepseek_v4_path(path: &Path) -> bool {
+    is_gguf_path(path)
+        && caldera_formats::GgufFile::open(path)
+            .ok()
+            .is_some_and(|g| is_deepseek_v4_gguf(&g))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DeepSeekV4Sidecars {
+    #[serde(default)]
+    pub exl3_experts: Option<PathBuf>,
+    #[serde(default)]
+    pub exl3_mirror: Option<PathBuf>,
+    #[serde(default)]
+    pub rank: Option<PathBuf>,
+    #[serde(default)]
+    pub engram: Vec<PathBuf>,
+    #[serde(default)]
+    pub dspark: Option<PathBuf>,
+    #[serde(default)]
+    pub dspark_exl3: Option<PathBuf>,
+    #[serde(default)]
+    pub mmproj: Option<PathBuf>,
+    #[serde(default)]
+    pub dense_requant: Option<String>,
+    #[serde(default)]
+    pub route_bias: Option<f32>,
+    #[serde(default)]
+    pub route_bias_file: Option<f32>,
+}
+
+impl DeepSeekV4Sidecars {
+    pub fn resolve_dense_requant_q6k(&self) -> Result<bool, EngineError> {
+        match self.dense_requant.as_deref().map(str::trim) {
+            None | Some("") => Ok(false),
+            Some(s) if s.eq_ignore_ascii_case("none") => Ok(false),
+            Some(s) if s.eq_ignore_ascii_case("q6_k") || s.eq_ignore_ascii_case("q6k") => Ok(true),
+            Some(other) => Err(EngineError::Invalid(format!(
+                "unsupported dense_requant '{other}' (expected q6_k or none)"
+            ))),
+        }
+    }
+}
+
 fn default_max_running() -> usize {
     2
 }
@@ -125,6 +183,8 @@ pub struct PolicyConfig {
     pub idle_unload_secs: u64,
     #[serde(default)]
     pub backend: BackendMode,
+    #[serde(default)]
+    pub deepseek_v4: DeepSeekV4Sidecars,
 }
 
 impl PolicyConfig {
@@ -139,9 +199,10 @@ impl PolicyConfig {
         };
         let is_glimmer = basalt_arch.as_deref() == Some("museglimmer");
         let is_qwen4 = basalt_arch.as_deref() == Some("qwen4exp");
+        let is_deepseek_v4 = !is_basalt && is_deepseek_v4_path(&model_path);
         Self {
             model_path,
-            ctx_size: if is_qwen4 {
+            ctx_size: if is_qwen4 || is_deepseek_v4 {
                 262_144
             } else if is_glimmer {
                 524_288
@@ -152,14 +213,14 @@ impl PolicyConfig {
             },
             kv_dtype: if is_qwen4 {
                 DType::Q8_0
-            } else if is_glimmer {
+            } else if is_glimmer || is_deepseek_v4 {
                 DType::NvFp4
             } else {
                 DType::Fp8E4m3
             },
             abl_proj: None,
             lora: None,
-            loop_breaker: if is_basalt {
+            loop_breaker: if is_basalt || is_deepseek_v4 {
                 LoopBreakerMode::Nudge
             } else {
                 LoopBreakerMode::Observe
@@ -170,18 +231,21 @@ impl PolicyConfig {
                 7
             } else if is_glimmer {
                 15
+            } else if is_deepseek_v4 {
+                5
             } else if is_basalt {
                 3
             } else {
                 0
             },
-            use_mtp: is_basalt,
+            use_mtp: is_basalt || is_deepseek_v4,
             park_dir: None,
             max_ram_gib: None,
             vram_headroom_mib: 1331,
             vram_headroom_explicit: false,
             idle_unload_secs: 0,
             backend: BackendMode::Auto,
+            deepseek_v4: DeepSeekV4Sidecars::default(),
         }
     }
 }

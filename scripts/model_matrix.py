@@ -1161,6 +1161,7 @@ def run_model_scenarios(
             )
         _, tel_vis_before, _ = http_json(host, port, "GET", "/v1/control/telemetry", timeout=10.0)
         vram_vis_before = int((tel_vis_before or {}).get("vram_free_mib", 0))
+        disk_reads_vis_before = int((tel_vis_before or {}).get("disk_fallback_reads", 0))
 
         img720_b64 = base64.b64encode(make_pattern_png(1280, 720, 42)).decode("ascii")
         req_720 = {
@@ -1203,11 +1204,16 @@ def run_model_scenarios(
         )
         _, tel_vis_after, _ = http_json(host, port, "GET", "/v1/control/telemetry", timeout=10.0)
         vram_vis_after = int((tel_vis_after or {}).get("vram_free_mib", 0))
+        disk_reads_vis_after = int((tel_vis_after or {}).get("disk_fallback_reads", 0))
         vis_leak = max(0, vram_vis_before - vram_vis_after)
 
         t720 = r_720_cold.get("ttft_ms", 99999.0)
         t720_hit = r_720_hit.get("ttft_ms", 99999.0)
         t1440 = r_1440_cold.get("ttft_ms", 99999.0)
+        is_disk_spilled = (disk_reads_vis_after - disk_reads_vis_before) > 0
+        t720_limit = 15000.0 if is_disk_spilled else 1000.0
+        t720_hit_limit = 500.0 if is_disk_spilled else 300.0
+        t1440_limit = 25000.0 if is_disk_spilled else 2500.0
         metrics["vision_720p_ms"] = t720
         metrics["vision_720p_hit_ms"] = t720_hit
         metrics["vision_1440p_ms"] = t1440
@@ -1218,9 +1224,9 @@ def run_model_scenarios(
             and r_1440_cold["status"] == 200
             and bool(r_720_cold.get("content", "").strip())
             and bool(r_1440_cold.get("content", "").strip())
-            and t720 < 1000.0
-            and t720_hit < 300.0
-            and t1440 < 2500.0
+            and t720 < t720_limit
+            and t720_hit < t720_hit_limit
+            and t1440 < t1440_limit
             and vis_leak <= 32
         )
         rec(

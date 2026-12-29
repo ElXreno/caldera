@@ -1,4 +1,5 @@
 pub mod bell;
+pub mod exl3;
 pub mod gemm;
 mod kernels;
 pub mod pool;
@@ -17,8 +18,18 @@ pub use bell::{
     BELL_FLAG_SHARED_EXPERT, BELL_STATUS_BYPASSED_GPU, BELL_STATUS_ERROR, BELL_STATUS_EXECUTED_CPU,
     BELL_STATUS_PENDING, BellControlBlock, BellControlSnapshot, BellDispatchSummary,
     BellExpertKind, BellExpertTask, BellLayerStats, BellStats, BellTimingStats,
-    CallbackExpertSource, ExpertWeightSource, ExpertWeights, MAX_BELL_TASKS, MappedBellRegion,
-    MoeBell, OwnedBellRegion, PinnedChunkPtr,
+    CallbackExpertSource, Exl3RateClassBell, ExpertWeightSource, ExpertWeights, MAX_BELL_TASKS,
+    MappedBellRegion, MoeBell, OwnedBellRegion, PinnedChunkPtr,
+};
+pub use exl3::{
+    EXL3_HAD128_SCALE, EXL3_K_BIAS_F16, EXL3_K_INV_F16, EXL3_MAX_BATCH_N, EXL3_MUL1_MULT,
+    Exl3ExpertLayoutDesc, Exl3MatLayoutDesc, Exl3SimdTier, exl3_align256, exl3_clamped_swiglu_f32,
+    exl3_cpu_tier, exl3_expert_gate_up_bands_cpu, exl3_expert_gate_up_bands_with_tier,
+    exl3_expert_swiglu_cpu, exl3_expert_swiglu_cpu_with_tier, exl3_expert_swiglu_scaled_cpu,
+    exl3_k_inv, exl3_k_zero, exl3_mat_layout_desc, exl3_mul1_gemv_bands_cpu,
+    exl3_mul1_gemv_bands_with_tier, exl3_mul1_gemv_cpu, exl3_mul1_gemv_cpu_with_tier,
+    exl3_prepare_input_cpu, exl3_prepare_input_with_tier, exl3_tier_supported, exl3_tile_bytes_k2,
+    exl3_trellis_bytes_k2, had128_scalar, is_valid_exl3_mul1_k2,
 };
 pub use gemm::{
     CpuGemmScratch, CpuWeightFormat, VarlenQuerySpec, cpu_add_inplace_f32,

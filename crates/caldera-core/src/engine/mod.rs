@@ -27,18 +27,20 @@ use crate::engine::vram_pressure::{VramPressureTarget, poll_vram_pressure_target
 
 use crate::daemon::{DaemonEngineHook, DaemonRuntime, SchedulerClass};
 use crate::engine::driver::{
-    CpuDenseGqaHost, DenseGqaHost, HybridMoeHost, Mistral5Host, MuseGlimmerHost, Qwen4Host,
+    CpuDenseGqaHost, DeepSeekV4Host, DenseGqaHost, HybridMoeHost, Mistral5Host, MuseGlimmerHost,
+    Qwen4Host,
 };
 use crate::engine::prefix_store::scan_park_dir;
 use crate::engine::slots::{ActiveRequestGuard, is_cancelled};
 use crate::sampler::SamplingParams;
 use crate::{
-    CascadeUtilityGate, EngineError, PolicyConfig, RequestPriority, is_basalt_path, is_gguf_path,
+    CascadeUtilityGate, DeepSeekV4Sidecars, EngineError, PolicyConfig, RequestPriority,
+    is_basalt_path, is_deepseek_v4_gguf, is_deepseek_v4_path, is_gguf_path,
 };
 use caldera_codec::{GrammarStats, ImageAttachment, LoopAction, Ngram4Index};
 use caldera_cuda::{
-    CudaRuntime, DeviceRuntimeLease, KernelLibrary, NvrtcGemmBackend, Sm89Kernels, Sm89MoeKernels,
-    TwoSidedSuperblockArena, VramBroker,
+    CudaRuntime, DeepSeekV4Kernels, DeviceRuntimeLease, KernelLibrary, NvrtcGemmBackend,
+    Sm89Kernels, Sm89MoeKernels, TwoSidedSuperblockArena, VramBroker,
 };
 use caldera_formats::{Abl4File, BasaltFile, DenseLoraFile, GgufFile, SafetensorsModel};
 use caldera_hal::{
@@ -49,11 +51,12 @@ use caldera_io::{DirectUringReader, MISTRAL5_GDP_CHECKPOINT_BYTES, PrefixParkRea
 use caldera_kv::{BlockHash, ExpertCacheBank, MISTRAL5_SDSA_TOKENS_PER_PAGE};
 use caldera_models::common::adapters::load_abliteration_adapter;
 use caldera_models::{
-    CapturedTrace, CpuDenseGqaBackend, CpuDenseGqaRef, CpuMistral5Ref, CpuMuseGlimmerRef,
-    CpuQwen4Ref, DenseGqaModel, HybridMoeGgufModel, HybridMoeLoadOptions, MemAuditSnapshot,
-    Mistral5LoadOptions, Mistral5Model, Mistral5PhaseProfile, Mistral5ProfileDetail, Model,
-    ModelArch, ModelBackend, ModelConfig, ModelError, ModelTopology, MuseGlimmerLoadOptions,
-    MuseGlimmerModel, Qwen4LoadOptions, Qwen4Model, WarmRamStandby, capture_mem_audit,
+    CapturedTrace, CpuDeepSeekV4Ref, CpuDenseGqaBackend, CpuDenseGqaRef, CpuMistral5Ref,
+    CpuMuseGlimmerRef, CpuQwen4Ref, DeepSeekV4LoadOptions, DeepSeekV4Model, DenseGqaModel,
+    HybridMoeGgufModel, HybridMoeLoadOptions, MediaInput, MemAuditSnapshot, Mistral5LoadOptions,
+    Mistral5Model, Mistral5PhaseProfile, Mistral5ProfileDetail, Model, ModelArch, ModelBackend,
+    ModelConfig, ModelError, ModelTopology, MuseGlimmerLoadOptions, MuseGlimmerModel, PlannedMedia,
+    Qwen4LoadOptions, Qwen4Model, WarmRamStandby, capture_mem_audit,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -147,6 +150,8 @@ pub struct EngineFastPathStats {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EngineProfileDetail {
     pub mistral5_detail: Option<Mistral5ProfileDetail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deepseek_v4_detail: Option<caldera_models::deepseek_v4::DeepSeekV4PhaseProfile>,
     pub mtp: MtpBenchStats,
     pub calib_next_rate: f64,
     pub calib_mean_obs: Option<f64>,
@@ -370,6 +375,11 @@ pub(crate) struct HybridMoeRuntime {
     pub(crate) slots: SlotRuntimeState,
 }
 
+pub(crate) struct DeepSeekV4Runtime {
+    pub(crate) model: DeepSeekV4Model,
+    pub(crate) slots: SlotRuntimeState,
+}
+
 pub(crate) fn build_v3_store_for_backend(
     backend: &mut dyn ModelBackend,
     model_id: &str,
@@ -432,6 +442,7 @@ pub(crate) enum LoadedModel {
     MuseGlimmer(Box<MuseGlimmerRuntime>),
     Qwen4(Box<Qwen4Runtime>),
     HybridMoe(Box<HybridMoeRuntime>),
+    DeepSeekV4(Box<DeepSeekV4Runtime>),
 }
 
 impl LoadedModel {
@@ -443,6 +454,7 @@ impl LoadedModel {
             Self::MuseGlimmer(mg) => &mg.model,
             Self::Qwen4(q4) => &q4.model,
             Self::HybridMoe(hm) => &hm.model,
+            Self::DeepSeekV4(ds) => &ds.model,
         }
     }
 
@@ -458,6 +470,7 @@ impl LoadedModel {
             Self::MuseGlimmer(mg) => &mg.slots,
             Self::Qwen4(q4) => &q4.slots,
             Self::HybridMoe(hm) => &hm.slots,
+            Self::DeepSeekV4(ds) => &ds.slots,
         }
     }
 
@@ -469,6 +482,7 @@ impl LoadedModel {
             Self::MuseGlimmer(mg) => (&mut mg.model, &mut mg.slots),
             Self::Qwen4(q4) => (&mut q4.model, &mut q4.slots),
             Self::HybridMoe(hm) => (&mut hm.model, &mut hm.slots),
+            Self::DeepSeekV4(ds) => (&mut ds.model, &mut ds.slots),
         }
     }
 
@@ -517,6 +531,8 @@ pub(crate) struct GpuContext {
     pub(crate) sm89_kernels: Option<Arc<Sm89Kernels>>,
     #[allow(dead_code)]
     pub(crate) sm89_moe_kernels: Option<Arc<Sm89MoeKernels>>,
+    #[allow(dead_code)]
+    pub(crate) deepseek_v4_kernels: Option<Arc<DeepSeekV4Kernels>>,
     pub(crate) rt: Arc<CudaRuntime>,
     pub(crate) _device_lease: DeviceRuntimeLease,
 }
@@ -967,6 +983,22 @@ pub fn capture_cpu_golden_trace(
     abl_proj: Option<&Path>,
     lora: Option<&Path>,
 ) -> Result<CapturedTrace, EngineError> {
+    capture_cpu_golden_trace_with_sidecars(
+        model_path,
+        tokens,
+        abl_proj,
+        lora,
+        &DeepSeekV4Sidecars::default(),
+    )
+}
+
+pub fn capture_cpu_golden_trace_with_sidecars(
+    model_path: &Path,
+    tokens: &[u32],
+    abl_proj: Option<&Path>,
+    lora: Option<&Path>,
+    deepseek_v4: &DeepSeekV4Sidecars,
+) -> Result<CapturedTrace, EngineError> {
     if is_qwen4_basalt(model_path) {
         let mut cpu = CpuQwen4Ref::open(model_path)?;
         if let Some(ap) = abl_proj {
@@ -999,6 +1031,46 @@ pub fn capture_cpu_golden_trace(
     }
 
     if is_gguf_path(model_path) {
+        let gguf = GgufFile::open(model_path)?;
+        if is_deepseek_v4_gguf(&gguf) {
+            if abl_proj.is_some() {
+                return Err(EngineError::Invalid(
+                    "runtime abl4 projection sidecar is not supported for DeepSeek-V4 models"
+                        .to_string(),
+                ));
+            }
+            let exl3_path = deepseek_v4
+                .exl3_experts
+                .clone()
+                .or_else(|| {
+                    model_path
+                        .parent()
+                        .map(|p| p.join("experts.exl3e"))
+                        .filter(|p| p.is_file())
+                })
+                .ok_or_else(|| {
+                    EngineError::Invalid(
+                        "DeepSeek-V4 CPU reference requires --exl3-experts path".to_string(),
+                    )
+                })?;
+            let dense_requant_q6k = deepseek_v4.resolve_dense_requant_q6k()?;
+            let route_bias = deepseek_v4.route_bias.unwrap_or(0.0);
+            let mut cpu = CpuDeepSeekV4Ref::load(
+                model_path,
+                &exl3_path,
+                deepseek_v4.exl3_mirror.as_deref(),
+                &deepseek_v4.engram,
+                lora,
+                1.0,
+                dense_requant_q6k,
+                route_bias,
+            )?;
+            let model_id = model_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("deepseek-v4");
+            return Ok(cpu.capture_trace(model_id, tokens)?);
+        }
         let mut cpu = CpuDenseGqaBackend::load_gguf(model_path, tokens.len().max(64))?;
         let cfg = cpu.config().clone();
         let logits = cpu.forward_tokens_logits(0, tokens)?;
@@ -1044,6 +1116,12 @@ fn load_cpu_context(
     if is_basalt_path(&policy.model_path) {
         return Err(EngineError::Invalid(
             "CPU backend supports GGUF and Safetensors dense GQA models; .basalt requires CUDA"
+                .to_string(),
+        ));
+    }
+    if is_deepseek_v4_path(&policy.model_path) {
+        return Err(EngineError::Invalid(
+            "CPU backend does not support DeepSeek-V4 EXL3 hybrid models; use CUDA backend"
                 .to_string(),
         ));
     }
@@ -1164,6 +1242,9 @@ pub fn resolved_kv_dtype_for_policy(policy: &PolicyConfig) -> DType {
     if is_qwen4_basalt(&policy.model_path) {
         return DType::Q8_0;
     }
+    if is_deepseek_v4_path(&policy.model_path) {
+        return DType::NvFp4;
+    }
     if is_basalt_path(&policy.model_path) {
         let is_glimmer = BasaltFile::open(&policy.model_path)
             .ok()
@@ -1205,9 +1286,25 @@ fn load_gpu_context(
     } else {
         None
     };
-    let is_hybrid_moe_gguf = preloaded_gguf
-        .as_ref()
-        .is_some_and(HybridMoeGgufModel::is_hybrid_moe_gguf);
+    let is_deepseek_v4_gguf = preloaded_gguf.as_ref().is_some_and(is_deepseek_v4_gguf);
+    let is_hybrid_moe_gguf = !is_deepseek_v4_gguf
+        && preloaded_gguf
+            .as_ref()
+            .is_some_and(HybridMoeGgufModel::is_hybrid_moe_gguf);
+    if is_deepseek_v4_gguf {
+        if policy.deepseek_v4.exl3_experts.is_none() {
+            return Err(EngineError::Model(ModelError::InvalidConfig(
+                "DeepSeek-V4 model requires exl3_experts sidecar path (--exl3-experts)".to_string(),
+            )));
+        }
+        if abl4_state.path.is_some() {
+            return Err(EngineError::Invalid(
+                "runtime abl4 projection sidecar is not supported for DeepSeek-V4 models"
+                    .to_string(),
+            ));
+        }
+        let _ = policy.deepseek_v4.resolve_dense_requant_q6k()?;
+    }
     if is_hybrid_moe_gguf {
         if abl4_state.path.is_some() {
             return Err(EngineError::Invalid(
@@ -1227,19 +1324,28 @@ fn load_gpu_context(
     rt.bind_current_thread()?;
     let device_name = rt.info.name.clone();
     let device_cc = format!("{}.{}", rt.info.cc_major, rt.info.cc_minor);
-    let use_sm89_dense = !is_basalt && !is_qwen4 && !is_hybrid_moe_gguf && !rt.info.is_sm120();
-    let kernels = if use_sm89_dense || is_hybrid_moe_gguf {
+    let use_sm89_dense = !is_basalt
+        && !is_qwen4
+        && !is_hybrid_moe_gguf
+        && !is_deepseek_v4_gguf
+        && !rt.info.is_sm120();
+    let kernels = if use_sm89_dense || is_hybrid_moe_gguf || is_deepseek_v4_gguf {
         None
     } else {
         Some(daemon.device.kernel_library()?)
     };
-    let sm89_kernels = if use_sm89_dense || is_hybrid_moe_gguf {
+    let sm89_kernels = if use_sm89_dense || is_hybrid_moe_gguf || is_deepseek_v4_gguf {
         Some(daemon.device.sm89_kernels()?)
     } else {
         None
     };
     let sm89_moe_kernels = if is_hybrid_moe_gguf {
         Some(daemon.device.sm89_moe_kernels()?)
+    } else {
+        None
+    };
+    let deepseek_v4_kernels = if is_deepseek_v4_gguf {
+        Some(daemon.device.deepseek_v4_kernels()?)
     } else {
         None
     };
@@ -1252,7 +1358,7 @@ fn load_gpu_context(
     } else {
         None
     };
-    let lora_file = if let Some(ref lora_path) = lora_state.path {
+    let lora_file = if !is_deepseek_v4_gguf && let Some(ref lora_path) = lora_state.path {
         Some((DenseLoraFile::open(Path::new(lora_path))?, lora_state.scale))
     } else {
         None
@@ -1420,7 +1526,7 @@ fn load_gpu_context(
             let prof = model.phase_profile();
             let mem = read_mem_snapshot();
             let desired_host_bytes =
-                ram_budget.initial_budget_bytes(&mem, model.estimated_cold_weights_bytes());
+                ram_budget.max_pool_cap_bytes(&mem, model.estimated_cold_weights_bytes());
             let elapsed_ms = t_load.elapsed().as_secs_f64() * 1000.0;
             let l_ms = if prof.load_ms > 0.0 {
                 prof.load_ms
@@ -1487,7 +1593,95 @@ fn load_gpu_context(
     } else if is_gguf {
         let gguf = preloaded_gguf.expect("gguf preloaded");
         let broker = daemon.vram_broker()?;
-        if is_hybrid_moe_gguf {
+        if is_deepseek_v4_gguf {
+            let exl3_experts = policy.deepseek_v4.exl3_experts.clone().ok_or_else(|| {
+                EngineError::Model(ModelError::InvalidConfig(
+                    "DeepSeek-V4 model requires exl3_experts sidecar path (--exl3-experts)"
+                        .to_string(),
+                ))
+            })?;
+            let dense_requant_q6k = policy.deepseek_v4.resolve_dense_requant_q6k()?;
+            let mut opts = DeepSeekV4LoadOptions::new(&policy.model_path, exl3_experts);
+            opts.exl3_mirror = policy.deepseek_v4.exl3_mirror.clone();
+            opts.rank_path = policy.deepseek_v4.rank.clone();
+            opts.engram_paths = policy.deepseek_v4.engram.clone();
+            if policy.use_mtp {
+                opts.dspark_gguf = policy.deepseek_v4.dspark.clone();
+                opts.dspark_exl3 = policy.deepseek_v4.dspark_exl3.clone();
+            }
+            opts.mmproj_path = policy.deepseek_v4.mmproj.clone();
+            opts.lora_path = lora_state.path.as_ref().map(PathBuf::from);
+            opts.lora_scale = lora_state.scale;
+            opts.dense_requant_q6k = dense_requant_q6k;
+            opts.kv_fp4 = policy.kv_dtype == DType::NvFp4;
+            opts.route_bias = policy.deepseek_v4.route_bias.unwrap_or(0.0);
+            opts.route_bias_file = policy.deepseek_v4.route_bias_file.unwrap_or(0.0);
+            opts.max_ram_bytes = policy.max_ram_gib.map(|g| g << 30);
+            opts.max_context_len = policy.ctx_size.max(64);
+            opts.max_slots = policy.max_running.clamp(1, 8);
+            opts.vram_headroom_bytes = (policy.vram_headroom_mib as u64) << 20;
+            opts.vram_broker = Some(broker);
+            opts.shared_bell = Some(Arc::clone(&daemon.shared_bell));
+            opts.shared_uring = Some(Arc::clone(&daemon.shared_uring));
+            opts.host_broker = Some(Arc::clone(&daemon.host_memory_broker));
+            opts.ds41_kernels = Some(Arc::clone(
+                deepseek_v4_kernels
+                    .as_ref()
+                    .expect("deepseek_v4 kernels loaded"),
+            ));
+            opts.sm89_kernels = Some(Arc::clone(
+                sm89_kernels.as_ref().expect("sm89 kernels loaded"),
+            ));
+            opts.gemm = Some(Arc::clone(&gemm));
+            opts.runtime = Some(Arc::clone(&rt));
+
+            drop(gguf);
+            let mut model = DeepSeekV4Model::load(opts)?;
+            let config = model.config().clone();
+            let topology = model.topology().clone();
+            let v3_store = build_v3_store_for_backend(
+                &mut model,
+                &config.model_id,
+                policy.park_dir.clone(),
+                &daemon.host_memory_broker,
+            );
+            let prof = model.phase_profile();
+            let mib = 1u64 << 20;
+            let weights_mib = ((prof.dense_vram_bytes + prof.dspark_vram_bytes) as u64) / mib;
+            let kv_slab_bytes = prof.arena_superblock_bytes.min(prof.arena_mapped_bytes);
+            let experts_mib = (prof.arena_mapped_bytes.saturating_sub(kv_slab_bytes) as u64) / mib;
+            let kv_mib = ((prof.scratch_vram_bytes + kv_slab_bytes) as u64) / mib;
+            let load_bytes = (prof.dense_vram_bytes
+                + prof.dspark_vram_bytes
+                + prof.host_expert_bytes
+                + prof.token_embd_host_bytes
+                + prof.vision_host_bytes) as u64;
+            let load_ms = if prof.load_ms > 0.0 {
+                prof.load_ms
+            } else {
+                t_load.elapsed().as_secs_f64() * 1000.0
+            };
+            let load_gb_s = if load_ms > 0.0 {
+                (load_bytes as f64) / (load_ms * 1e6)
+            } else {
+                0.0
+            };
+            let ds_rt = DeepSeekV4Runtime {
+                model,
+                slots: SlotRuntimeState::new(topology.max_batch_slots, v3_store),
+            };
+            (
+                LoadedModel::DeepSeekV4(Box::new(ds_rt)),
+                config,
+                topology,
+                weights_mib,
+                experts_mib,
+                kv_mib,
+                load_bytes,
+                load_ms,
+                load_gb_s,
+            )
+        } else if is_hybrid_moe_gguf {
             if abl_file.is_some() {
                 return Err(EngineError::Invalid(
                     "runtime abl4 projection sidecar is not supported for HybridMoe GGUF models"
@@ -1637,6 +1831,7 @@ fn load_gpu_context(
         kernels,
         sm89_kernels,
         sm89_moe_kernels,
+        deepseek_v4_kernels,
         rt,
         _device_lease: device_lease,
     };
@@ -1782,6 +1977,7 @@ struct CachedEngineUi {
     is_demoted: bool,
     is_gpu_resident: bool,
     is_cpu_resident: bool,
+    ds41_disk_fallback: Option<Arc<caldera_models::deepseek_v4::loader::Exl3DiskFallback>>,
 }
 
 pub struct CalderaEngine {
@@ -1805,6 +2001,7 @@ pub struct CalderaEngine {
     is_muse_glimmer: bool,
     is_qwen4: bool,
     is_hybrid_moe: bool,
+    is_deepseek_v4: bool,
 }
 
 impl Drop for CalderaEngine {
@@ -1883,6 +2080,10 @@ impl CalderaEngine {
         let is_hybrid_moe = matches!(
             &active,
             ActiveModelContext::Gpu(g) if matches!(g.loaded, LoadedModel::HybridMoe(_))
+        );
+        let is_deepseek_v4 = matches!(
+            &active,
+            ActiveModelContext::Gpu(g) if matches!(g.loaded, LoadedModel::DeepSeekV4(_))
         );
         let vram_resident = Arc::new(AtomicBool::new(!is_cpu_only));
         let unmapped_elastic_vram = Arc::new(AtomicBool::new(false));
@@ -2003,11 +2204,14 @@ impl CalderaEngine {
 
         let is_muse_glimmer = !is_cpu_only && config.arch == ModelArch::MuseGlimmerHybrid;
         let is_m5_only = !is_cpu_only && is_basalt && !is_muse_glimmer && !is_qwen4;
-        let init_startup = inner_arc
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .startup_info
-            .clone();
+        let (init_startup, init_ds41_fb) = {
+            let guard = inner_arc.lock().unwrap_or_else(|e| e.into_inner());
+            let fb = match guard.loaded_ref() {
+                Some(LoadedModel::DeepSeekV4(ds)) => Some(ds.model.disk_fallback_handle()),
+                _ => None,
+            };
+            (guard.startup_info.clone(), fb)
+        };
         let init_ui = EngineUiSnapshot {
             telemetry: EngineTelemetry {
                 active_model: config.model_id.clone(),
@@ -2056,6 +2260,7 @@ impl CalderaEngine {
                 is_demoted: false,
                 is_gpu_resident: !is_cpu_only,
                 is_cpu_resident: is_cpu_only,
+                ds41_disk_fallback: init_ds41_fb,
             }),
             pending_vram,
             epoch,
@@ -2069,6 +2274,7 @@ impl CalderaEngine {
             is_muse_glimmer,
             is_qwen4: !is_cpu_only && is_qwen4,
             is_hybrid_moe,
+            is_deepseek_v4,
         };
         let _ = eng.ui_snapshot();
         Ok(eng)
@@ -2399,6 +2605,10 @@ impl CalderaEngine {
         self.is_hybrid_moe
     }
 
+    pub fn is_deepseek_v4(&self) -> bool {
+        self.is_deepseek_v4
+    }
+
     pub fn kv_allocated_pages(&self) -> usize {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match guard.loaded_ref() {
@@ -2478,6 +2688,14 @@ impl CalderaEngine {
                     .map_or(0, V3PagedPrefixStore::unique_ckpt_count)
                     .max(live)
             }
+            Some(LoadedModel::DeepSeekV4(ds)) => {
+                let live: usize = ds.slots.seq_trackers.iter().map(|t| t.tokens.len()).sum();
+                ds.slots
+                    .v3_store
+                    .as_ref()
+                    .map_or(0, V3PagedPrefixStore::unique_ckpt_count)
+                    .max(live)
+            }
             None => 0,
         }
     }
@@ -2487,6 +2705,7 @@ impl CalderaEngine {
         match guard.loaded_ref() {
             Some(LoadedModel::Mistral5(m5)) => m5.model.host_vmm_mapped_bytes(),
             Some(LoadedModel::HybridMoe(hm)) => hm.model.host_vmm_mapped_bytes(),
+            Some(LoadedModel::DeepSeekV4(ds)) => ds.model.host_vmm_mapped_bytes(),
             _ => 0,
         }
     }
@@ -2496,6 +2715,7 @@ impl CalderaEngine {
         match guard.loaded_ref() {
             Some(LoadedModel::Mistral5(m5)) => m5.model.host_vmm_total_bytes(),
             Some(LoadedModel::HybridMoe(hm)) => hm.model.host_vmm_total_bytes(),
+            Some(LoadedModel::DeepSeekV4(ds)) => ds.model.host_vmm_total_bytes(),
             _ => 0,
         }
     }
@@ -2568,6 +2788,7 @@ impl CalderaEngine {
                 LoadedModel::Mistral5(m5) => m5.model.reset_profile(),
                 LoadedModel::MuseGlimmer(mg) => mg.model.reset_phase_profile(),
                 LoadedModel::HybridMoe(hm) => hm.model.reset_phase_profile(),
+                LoadedModel::DeepSeekV4(ds) => ds.model.reset_phase_profile(),
                 LoadedModel::CpuDenseGqa(_) | LoadedModel::DenseGqa(_) | LoadedModel::Qwen4(_) => {}
             }
         }
@@ -2596,29 +2817,44 @@ impl CalderaEngine {
                 )
             })
             .unwrap_or((0, 0, 0.0));
-        let (mistral5_detail, mut mtp, calib_next_rate, calib_mean_obs, profile_timestamps_enabled) =
-            match inner.loaded_ref() {
-                Some(loaded) => {
-                    let slots = loaded.slot_state();
-                    let (next_r, mean_obs) = slots.chance_calib.summary_stats();
-                    let mean_opt =
-                        (slots.chance_calib.observed_samples() > 0.0).then_some(mean_obs);
-                    let (m5_det, ts_en) = match loaded {
-                        LoadedModel::Mistral5(m5) => (
-                            Some(m5.model.profile_detail()),
-                            m5.model.profile_timestamps_enabled(),
-                        ),
-                        _ => (None, false),
-                    };
-                    (m5_det, slots.mtp_stats.clone(), next_r, mean_opt, ts_en)
-                }
-                None => (None, MtpBenchStats::default(), 0.0, None, false),
-            };
+        let (
+            mistral5_detail,
+            deepseek_v4_detail,
+            mut mtp,
+            calib_next_rate,
+            calib_mean_obs,
+            profile_timestamps_enabled,
+        ) = match inner.loaded_ref() {
+            Some(loaded) => {
+                let slots = loaded.slot_state();
+                let (next_r, mean_obs) = slots.chance_calib.summary_stats();
+                let mean_opt = (slots.chance_calib.observed_samples() > 0.0).then_some(mean_obs);
+                let (m5_det, ds41_det, ts_en) = match loaded {
+                    LoadedModel::Mistral5(m5) => (
+                        Some(m5.model.profile_detail()),
+                        None,
+                        m5.model.profile_timestamps_enabled(),
+                    ),
+                    LoadedModel::DeepSeekV4(ds) => (None, Some(ds.model.phase_profile()), false),
+                    _ => (None, None, false),
+                };
+                (
+                    m5_det,
+                    ds41_det,
+                    slots.mtp_stats.clone(),
+                    next_r,
+                    mean_opt,
+                    ts_en,
+                )
+            }
+            None => (None, None, MtpBenchStats::default(), 0.0, None, false),
+        };
         mtp.utility_ema_accepted = utility_acc;
         mtp.utility_ema_cost_ratio = utility_ratio;
         let decode_wall_ns = mistral5_detail.as_ref().map_or(0, |d| d.decode_wall_ns);
         EngineProfileDetail {
             mistral5_detail,
+            deepseek_v4_detail,
             mtp,
             calib_next_rate,
             calib_mean_obs,
@@ -2638,6 +2874,16 @@ impl CalderaEngine {
             use_mtp: inner.policy.use_mtp,
             profile_timestamps_enabled,
             decode_wall_ns,
+        }
+    }
+
+    pub fn deepseek_v4_phase_profile(
+        &self,
+    ) -> Option<caldera_models::deepseek_v4::DeepSeekV4PhaseProfile> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.loaded_ref() {
+            Some(LoadedModel::DeepSeekV4(ds)) => Some(ds.model.phase_profile()),
+            _ => None,
         }
     }
 
@@ -2771,6 +3017,7 @@ impl CalderaEngine {
             LoadedModel::MuseGlimmer(mg) => mg.model.estimated_kv_bytes_per_token(),
             LoadedModel::Qwen4(q4) => q4.model.estimated_kv_bytes_per_token(),
             LoadedModel::HybridMoe(hm) => hm.model.estimated_kv_bytes_per_token(),
+            LoadedModel::DeepSeekV4(ds) => ds.model.estimated_kv_bytes_per_token(),
             LoadedModel::CpuDenseGqa(_) | LoadedModel::Mistral5(_) => 0,
         };
         let (backend, slots) = loaded.backend_and_slots_mut();
@@ -2958,6 +3205,11 @@ impl CalderaEngine {
                             "ABL4 hot-swap is not supported on HybridMoe GGUF backend".to_string(),
                         ));
                     }
+                    LoadedModel::DeepSeekV4(_) => {
+                        return Err(EngineError::Invalid(
+                            "ABL4 hot-swap is not supported on DeepSeek-V4 backend".to_string(),
+                        ));
+                    }
                 }
                 inner.abl4_state = Abl4State {
                     path: Some(p.display().to_string()),
@@ -2967,7 +3219,9 @@ impl CalderaEngine {
             }
             None => {
                 match gpu.loaded {
-                    LoadedModel::CpuDenseGqa(_) | LoadedModel::HybridMoe(_) => {}
+                    LoadedModel::CpuDenseGqa(_)
+                    | LoadedModel::HybridMoe(_)
+                    | LoadedModel::DeepSeekV4(_) => {}
                     LoadedModel::DenseGqa(ref mut dg) => dg.model.clear_abl4(&rt),
                     LoadedModel::Mistral5(ref mut m5) => m5.model.swap_abl4(None, scale)?,
                     LoadedModel::MuseGlimmer(ref mut mg) => mg.model.swap_abl4(None, scale)?,
@@ -3010,12 +3264,18 @@ impl CalderaEngine {
 
         match path {
             Some(p) => {
-                let lora = DenseLoraFile::open(p)?;
                 match inner.loaded_mut() {
-                    Some(LoadedModel::Mistral5(m5)) => m5.model.swap_lora(Some(&lora), scale)?,
+                    Some(LoadedModel::Mistral5(m5)) => {
+                        let lora = DenseLoraFile::open(p)?;
+                        m5.model.swap_lora(Some(&lora), scale)?;
+                    }
+                    Some(LoadedModel::DeepSeekV4(ds)) => {
+                        ds.model.swap_lora(Some(p), scale)?;
+                    }
                     Some(_) => {
                         return Err(EngineError::Invalid(
-                            "dense LoRA hot-swap requires Mistral5 model".to_string(),
+                            "dense LoRA hot-swap requires Mistral5 or DeepSeek-V4 model"
+                                .to_string(),
                         ));
                     }
                     None => {
@@ -3029,8 +3289,10 @@ impl CalderaEngine {
                 inner.adapter_hash = hash_adapter_key(p, scale);
             }
             None => {
-                if let Some(LoadedModel::Mistral5(m5)) = inner.loaded_mut() {
-                    m5.model.swap_lora(None, scale)?;
+                match inner.loaded_mut() {
+                    Some(LoadedModel::Mistral5(m5)) => m5.model.swap_lora(None, scale)?,
+                    Some(LoadedModel::DeepSeekV4(ds)) => ds.model.swap_lora(None, scale)?,
+                    _ => {}
                 }
                 inner.lora_state = LoraState { path: None, scale };
                 inner.adapter_hash = [0u8; 32];
@@ -3064,25 +3326,40 @@ impl CalderaEngine {
 
     fn telemetry_from_inner(&self, inner: &mut EngineInner) -> EngineTelemetry {
         let last_ram_event = self.daemon.host_memory_broker.snapshot().last_event;
-        let (host_vmm_mapped_mib, host_vmm_total_mib, bell_stats) = match inner.loaded_ref() {
-            Some(LoadedModel::Mistral5(m5)) => (
-                (m5.model.host_vmm_mapped_bytes() as u64) / (1 << 20),
-                (m5.model.host_vmm_total_bytes() as u64) / (1 << 20),
-                m5.model
-                    .bell_stats()
-                    .unwrap_or_else(|| self.daemon.shared_bell.stats()),
-            ),
-            Some(LoadedModel::HybridMoe(hm)) => (
-                (hm.model.host_vmm_mapped_bytes() as u64) / (1 << 20),
-                (hm.model.host_vmm_total_bytes() as u64) / (1 << 20),
-                hm.model
-                    .bell_stats()
-                    .unwrap_or_else(|| self.daemon.shared_bell.stats()),
-            ),
-            _ => (0, 0, self.daemon.shared_bell.stats()),
-        };
-        let disk_fallback_reads = bell_stats.disk_fallbacks;
-        let disk_fallback_ms = (bell_stats.disk_fallback_ns as f64) / 1e6;
+        let (host_vmm_mapped_mib, host_vmm_total_mib, bell_stats, model_fb_reads, model_fb_ns) =
+            match inner.loaded_ref() {
+                Some(LoadedModel::Mistral5(m5)) => (
+                    (m5.model.host_vmm_mapped_bytes() as u64) / (1 << 20),
+                    (m5.model.host_vmm_total_bytes() as u64) / (1 << 20),
+                    m5.model
+                        .bell_stats()
+                        .unwrap_or_else(|| self.daemon.shared_bell.stats()),
+                    0,
+                    0,
+                ),
+                Some(LoadedModel::HybridMoe(hm)) => (
+                    (hm.model.host_vmm_mapped_bytes() as u64) / (1 << 20),
+                    (hm.model.host_vmm_total_bytes() as u64) / (1 << 20),
+                    hm.model
+                        .bell_stats()
+                        .unwrap_or_else(|| self.daemon.shared_bell.stats()),
+                    0,
+                    0,
+                ),
+                Some(LoadedModel::DeepSeekV4(ds)) => {
+                    let (fb_reads, fb_ns) = ds.model.disk_fallback_stats();
+                    (
+                        (ds.model.host_vmm_mapped_bytes() as u64) / (1 << 20),
+                        (ds.model.host_vmm_total_bytes() as u64) / (1 << 20),
+                        self.daemon.shared_bell.stats(),
+                        fb_reads,
+                        fb_ns,
+                    )
+                }
+                _ => (0, 0, self.daemon.shared_bell.stats(), 0, 0),
+            };
+        let disk_fallback_reads = bell_stats.disk_fallbacks.max(model_fb_reads);
+        let disk_fallback_ms = (bell_stats.disk_fallback_ns.max(model_fb_ns) as f64) / 1e6;
         if let Some(ActiveModelContext::Cpu(LoadedModel::CpuDenseGqa(ref cpu))) = inner.active {
             return EngineTelemetry {
                 active_model: cpu.model.config().model_id.clone(),
@@ -3150,7 +3427,7 @@ impl CalderaEngine {
                 dg.model.config().model_id.clone(),
                 inner
                     .ram_budget
-                    .initial_budget_bytes(&mem, dg.model.estimated_cold_weights_bytes())
+                    .max_pool_cap_bytes(&mem, dg.model.estimated_cold_weights_bytes())
                     / (1 << 20),
                 100.0f32,
             ),
@@ -3181,6 +3458,11 @@ impl CalderaEngine {
                 hm.model.config().model_id.clone(),
                 (hm.model.host_ram_used_bytes() as u64) / (1 << 20),
                 hm.model.expert_hit_pct(),
+            ),
+            Some(LoadedModel::DeepSeekV4(ds)) => (
+                ds.model.config().model_id.clone(),
+                (ds.model.host_ram_used_bytes() as u64) / (1 << 20),
+                ds.model.expert_hit_pct(),
             ),
             None => (self.model_config.model_id.clone(), 0, 100.0),
         };
@@ -3272,6 +3554,10 @@ impl CalderaEngine {
             kv_dtype,
             slots,
         };
+        let ds41_fb = match inner.loaded_ref() {
+            Some(LoadedModel::DeepSeekV4(ds)) => Some(ds.model.disk_fallback_handle()),
+            _ => None,
+        };
         if let Ok(mut cached) = self.cached_ui.lock() {
             cached.snapshot = snapshot.clone();
             cached.startup_info = startup_info;
@@ -3280,6 +3566,7 @@ impl CalderaEngine {
             cached.is_demoted = is_demoted;
             cached.is_gpu_resident = is_gpu_resident;
             cached.is_cpu_resident = is_cpu_resident;
+            cached.ds41_disk_fallback = ds41_fb;
         }
         (
             snapshot,
@@ -3291,7 +3578,11 @@ impl CalderaEngine {
         )
     }
 
-    fn overlay_live_nonblocking(&self, snap: &mut EngineUiSnapshot) {
+    fn overlay_live_nonblocking(
+        &self,
+        snap: &mut EngineUiSnapshot,
+        ds41_fb: Option<&Arc<caldera_models::deepseek_v4::loader::Exl3DiskFallback>>,
+    ) {
         let mem = read_mem_snapshot();
         let (slot_owners, in_decode) = self.batch_coord.snapshot_flags();
         snap.ram_total_mib = mem.mem_total_bytes / (1 << 20);
@@ -3308,9 +3599,12 @@ impl CalderaEngine {
             }
         }
         let bell_stats = self.daemon.shared_bell.stats();
-        if bell_stats.disk_fallbacks >= snap.telemetry.disk_fallback_reads {
-            snap.telemetry.disk_fallback_reads = bell_stats.disk_fallbacks;
-            snap.telemetry.disk_fallback_ms = (bell_stats.disk_fallback_ns as f64) / 1e6;
+        let (model_fb_reads, model_fb_ns) = ds41_fb.map_or((0, 0), |fb| fb.stats());
+        let live_reads = bell_stats.disk_fallbacks.max(model_fb_reads);
+        let live_ms = (bell_stats.disk_fallback_ns.max(model_fb_ns) as f64) / 1e6;
+        if live_reads >= snap.telemetry.disk_fallback_reads {
+            snap.telemetry.disk_fallback_reads = live_reads;
+            snap.telemetry.disk_fallback_ms = live_ms.max(snap.telemetry.disk_fallback_ms);
         }
         for s in &mut snap.slots {
             s.busy = slot_owners.get(s.id).is_some_and(Option::is_some);
@@ -3331,8 +3625,9 @@ impl CalderaEngine {
         let demoted = cached.is_demoted;
         let gpu_res = cached.is_gpu_resident;
         let cpu_res = cached.is_cpu_resident;
+        let ds41_fb = cached.ds41_disk_fallback.clone();
         drop(cached);
-        self.overlay_live_nonblocking(&mut snap);
+        self.overlay_live_nonblocking(&mut snap, ds41_fb.as_ref());
         (snap, vram, host_ram, demoted, gpu_res, cpu_res)
     }
 
@@ -3506,6 +3801,28 @@ impl CalderaEngine {
             .is_some()
     }
 
+    pub fn vision_placeholder_token_id(&self) -> Option<u32> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .loaded_mut()
+            .and_then(|m| m.as_backend_mut().as_vision())
+            .map(|v| v.placeholder_token_id())
+    }
+
+    pub fn plan_media(&self, input: &MediaInput) -> Result<PlannedMedia, EngineError> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.active.is_none() {
+            guard.ensure_loaded()?;
+        }
+        let vis = guard
+            .loaded_mut()
+            .and_then(|m| m.as_backend_mut().as_vision())
+            .ok_or_else(|| {
+                EngineError::Invalid("active model does not have a vision encoder".to_string())
+            })?;
+        Ok(vis.plan_media(input)?)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn run_generation_lazy_mask_with_images<A, M, F>(
         &self,
@@ -3663,6 +3980,8 @@ impl CalderaEngine {
 
         let res = if self.is_cpu_only {
             run_with_host!(CpuDenseGqaHost(self))
+        } else if self.is_deepseek_v4 {
+            run_with_host!(DeepSeekV4Host(self))
         } else if self.is_hybrid_moe {
             run_with_host!(HybridMoeHost(self))
         } else if self.is_qwen4 {
