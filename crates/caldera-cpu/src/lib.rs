@@ -14,12 +14,11 @@ use std::thread::{self, JoinHandle};
 use thiserror::Error;
 
 pub use bell::{
-    ActiveWindowGuard, BELL_FLAG_ALLOW_MULTI_BATCH, BELL_FLAG_DOWN_COLMAJOR,
-    BELL_FLAG_SHARED_EXPERT, BELL_STATUS_BYPASSED_GPU, BELL_STATUS_ERROR, BELL_STATUS_EXECUTED_CPU,
-    BELL_STATUS_PENDING, BellControlBlock, BellControlSnapshot, BellDispatchSummary,
-    BellExpertKind, BellExpertTask, BellLayerStats, BellStats, BellTimingStats,
-    CallbackExpertSource, Exl3RateClassBell, ExpertWeightSource, ExpertWeights, MAX_BELL_TASKS,
-    MappedBellRegion, MoeBell, OwnedBellRegion, PinnedChunkPtr,
+    BELL_FLAG_ALLOW_MULTI_BATCH, BELL_FLAG_DOWN_COLMAJOR, BELL_FLAG_SHARED_EXPERT,
+    BELL_STATUS_BYPASSED_GPU, BELL_STATUS_ERROR, BELL_STATUS_EXECUTED_CPU, BELL_STATUS_PENDING,
+    BellControlBlock, BellControlSnapshot, BellDispatchSummary, BellExpertKind, BellExpertTask,
+    BellLayerStats, BellStats, BellTimingStats, Exl3RateClassBell, MAX_BELL_TASKS,
+    MappedBellRegion, OwnedBellRegion,
 };
 pub use exl3::{
     EXL3_HAD128_SCALE, EXL3_K_BIAS_F16, EXL3_K_INV_F16, EXL3_MAX_BATCH_N, EXL3_MUL1_MULT,
@@ -975,6 +974,79 @@ mod tests {
         }
     }
 
+    type TestChunkFn = Box<dyn Fn(usize, &mut dyn FnMut(&[u8])) -> bool + Send + Sync>;
+    type TestFallbackFn =
+        Box<dyn Fn(usize, usize, &mut [u8]) -> Result<usize, CpuError> + Send + Sync>;
+    type TestBatchFallbackFn =
+        Box<dyn Fn(usize, &mut [(usize, &mut [u8])]) -> Result<usize, CpuError> + Send + Sync>;
+
+    struct TestBellHostSource {
+        with_chunk: TestChunkFn,
+        fallback: TestFallbackFn,
+        batch_fallback: Option<TestBatchFallbackFn>,
+    }
+
+    impl TestBellHostSource {
+        fn new<C, F>(with_chunk: C, fallback: F) -> Self
+        where
+            C: Fn(usize, &mut dyn FnMut(&[u8])) -> bool + Send + Sync + 'static,
+            F: Fn(usize, usize, &mut [u8]) -> Result<usize, CpuError> + Send + Sync + 'static,
+        {
+            Self {
+                with_chunk: Box::new(with_chunk),
+                fallback: Box::new(fallback),
+                batch_fallback: None,
+            }
+        }
+
+        fn with_batch<C, F, B>(with_chunk: C, fallback: F, batch_fallback: B) -> Self
+        where
+            C: Fn(usize, &mut dyn FnMut(&[u8])) -> bool + Send + Sync + 'static,
+            F: Fn(usize, usize, &mut [u8]) -> Result<usize, CpuError> + Send + Sync + 'static,
+            B: Fn(usize, &mut [(usize, &mut [u8])]) -> Result<usize, CpuError>
+                + Send
+                + Sync
+                + 'static,
+        {
+            Self {
+                with_chunk: Box::new(with_chunk),
+                fallback: Box::new(fallback),
+                batch_fallback: Some(Box::new(batch_fallback)),
+            }
+        }
+    }
+
+    impl ExpertHostSource for TestBellHostSource {
+        fn with_chunk_bytes(&self, chunk_idx: usize, f: &mut dyn FnMut(&[u8])) -> bool {
+            (self.with_chunk)(chunk_idx, f)
+        }
+
+        fn read_expert_fallback(
+            &self,
+            layer: usize,
+            expert_id: usize,
+            dst: &mut [u8],
+        ) -> Result<usize, CpuError> {
+            (self.fallback)(layer, expert_id, dst)
+        }
+
+        fn read_experts_fallback_batch(
+            &self,
+            layer: usize,
+            reqs: &mut [(usize, &mut [u8])],
+        ) -> Result<usize, CpuError> {
+            if let Some(ref batch_fn) = self.batch_fallback {
+                batch_fn(layer, reqs)
+            } else {
+                let mut total = 0usize;
+                for (expert_id, dst) in reqs.iter_mut() {
+                    total = total.saturating_add((self.fallback)(layer, *expert_id, dst)?);
+                }
+                Ok(total)
+            }
+        }
+    }
+
     #[test]
     fn moebell_zero_copy_pin_disk_fallback_and_be_ge_2_bypass() {
         let caps = HardwareCaps::detect();
@@ -982,6 +1054,8 @@ mod tests {
         let hidden_dim = 256usize;
         let up_bytes = hidden_dim * (latent_dim / MXFP4_BLOCK_ELEMS) * MXFP4_BLOCK_BYTES;
         let down_bytes = latent_dim * (hidden_dim / MXFP4_BLOCK_ELEMS) * MXFP4_BLOCK_BYTES;
+        let blob_bytes = up_bytes + down_bytes;
+        let experts_per_layer = 10usize;
 
         let make_blob = |seed: usize| -> Vec<u8> {
             let mut b = make_mxfp4_matrix(hidden_dim, latent_dim, seed);
@@ -1002,41 +1076,31 @@ mod tests {
         let b2 = Arc::clone(&blob2_unused);
         let pc_pin = Arc::clone(&pin_count_chunk0);
         let pc_max = Arc::clone(&max_pin_seen);
-        let pc_unpin = Arc::clone(&pin_count_chunk0);
         let dr = Arc::clone(&disk_reads);
 
-        let source = Arc::new(CallbackExpertSource::new(
-            move |layer, expert_id| {
+        let source = Arc::new(TestBellHostSource::new(
+            move |chunk_idx, f| {
+                let layer = chunk_idx / experts_per_layer;
+                let expert_id = chunk_idx % experts_per_layer;
                 assert_eq!(layer, 3);
                 if expert_id == 0 {
                     let prev = pc_pin.fetch_add(1, Ordering::AcqRel);
                     pc_max.fetch_max(prev + 1, Ordering::AcqRel);
-                    Some(PinnedChunkPtr {
-                        ptr: b0.as_ptr(),
-                        len: b0.len(),
-                        chunk_id: 7,
-                    })
+                    f(b0.as_slice());
+                    pc_pin.fetch_sub(1, Ordering::AcqRel);
+                    true
                 } else if expert_id == 2 {
-                    Some(PinnedChunkPtr {
-                        ptr: b2.as_ptr(),
-                        len: b2.len(),
-                        chunk_id: 8,
-                    })
+                    f(b2.as_slice());
+                    true
                 } else {
-                    None
+                    false
                 }
             },
-            move |chunk_id| {
-                if chunk_id == 7 {
-                    pc_unpin.fetch_sub(1, Ordering::AcqRel);
-                }
-            },
-            move |layer, expert_id, buf: &mut Vec<u8>| {
+            move |layer, expert_id, dst| {
                 assert_eq!(layer, 3);
                 assert_eq!(expert_id, 1);
                 dr.fetch_add(1, Ordering::Relaxed);
-                buf.clear();
-                buf.extend_from_slice(&b1);
+                dst[..b1.len()].copy_from_slice(&b1);
                 Ok(b1.len())
             },
         ));
@@ -1052,7 +1116,11 @@ mod tests {
         };
         assert!(bad_region.validate().is_err());
 
-        let bell = MoeBell::from_topology(&caps.cpu, region, source).unwrap();
+        let shared = SharedMoeBell::from_topology(&caps.cpu).unwrap();
+        let layout =
+            BellSourceLayout::new(4, experts_per_layer, blob_bytes, blob_bytes).with_region(region);
+        let sid = shared.register_source(source, layout);
+        let bell = shared.client(sid);
         assert_eq!(bell.cores(), caps.cpu.moe_worker_cores().as_slice());
 
         let lat0 = make_input(latent_dim, 41);
@@ -1293,17 +1361,13 @@ mod tests {
         let blob0 = Arc::new(blob0);
         let b0 = Arc::clone(&blob0);
 
-        let source = Arc::new(CallbackExpertSource::new(
-            move |_layer, expert_id| {
-                assert_eq!(expert_id, 0);
-                Some(PinnedChunkPtr {
-                    ptr: b0.as_ptr(),
-                    len: b0.len(),
-                    chunk_id: 0,
-                })
+        let source = Arc::new(TestBellHostSource::new(
+            move |chunk_idx, f| {
+                assert_eq!(chunk_idx, 0);
+                f(b0.as_slice());
+                true
             },
-            |_chunk_id| {},
-            |_layer, _expert_id, _buf: &mut Vec<u8>| {
+            |_layer, _expert_id, _dst| {
                 Err(CpuError::InvalidDimensions(
                     "unexpected disk fallback".into(),
                 ))
@@ -1312,7 +1376,10 @@ mod tests {
 
         let owned = OwnedBellRegion::allocate(4 * latent_dim).unwrap();
         let region = owned.as_mapped();
-        let bell = MoeBell::from_topology(&caps.cpu, region, source).unwrap();
+        let shared = SharedMoeBell::from_topology(&caps.cpu).unwrap();
+        let layout = BellSourceLayout::new(1, 1, blob0.len(), blob0.len()).with_region(region);
+        let sid = shared.register_source(source, layout);
+        let bell = shared.client(sid);
 
         let lat0 = make_input(latent_dim, 61);
         unsafe {
@@ -1394,24 +1461,21 @@ mod tests {
         let blob1 = Arc::new(b1_vec);
         let b0 = Arc::clone(&blob0);
         let b1 = Arc::clone(&blob1);
-        let src = Arc::new(CallbackExpertSource::new(
-            move |_layer, eid| {
-                let s = if eid == 0 { &b0 } else { &b1 };
-                Some(PinnedChunkPtr {
-                    ptr: s.as_ptr(),
-                    len: s.len(),
-                    chunk_id: eid,
-                })
+        let src = Arc::new(TestBellHostSource::new(
+            move |chunk_idx, f| {
+                let s = if chunk_idx == 0 { &b0 } else { &b1 };
+                f(s.as_slice());
+                true
             },
-            |_cid| {},
-            |_l: u32, _e: u32, _buf: &mut Vec<u8>| {
-                Err(CpuError::InvalidDimensions("unexpected fallback".into()))
-            },
+            |_l, _e, _dst| Err(CpuError::InvalidDimensions("unexpected fallback".into())),
         ));
 
         let owned = OwnedBellRegion::allocate(32 * latent_dim).unwrap();
         let region = owned.as_mapped();
-        let bell = MoeBell::with_cores(region, vec![0, 1], MAX_UMWAIT_US, None, src).unwrap();
+        let shared = SharedMoeBell::with_cores(vec![0, 1], MAX_UMWAIT_US, None).unwrap();
+        let layout = BellSourceLayout::new(1, 2, blob0.len(), blob0.len()).with_region(region);
+        let sid = shared.register_source(src, layout);
+        let bell = shared.client(sid);
 
         let batches = [1usize, 2, 3, 4, 5, 7];
         let mut lats = Vec::new();
@@ -1507,25 +1571,23 @@ mod tests {
         b0_vec.extend_from_slice(&make_mxfp4_matrix(latent_dim, hidden_dim, 82));
         let blob0 = Arc::new(b0_vec);
         let b0 = Arc::clone(&blob0);
-        let src = Arc::new(CallbackExpertSource::new(
-            move |_layer, eid| {
-                Some(PinnedChunkPtr {
-                    ptr: b0.as_ptr(),
-                    len: b0.len(),
-                    chunk_id: eid,
-                })
+        let src = Arc::new(TestBellHostSource::new(
+            move |_chunk_idx, f| {
+                f(b0.as_slice());
+                true
             },
-            |_cid| {},
-            |_l: u32, _e: u32, _buf: &mut Vec<u8>| {
-                Err(CpuError::InvalidDimensions("unexpected fallback".into()))
-            },
+            |_l, _e, _dst| Err(CpuError::InvalidDimensions("unexpected fallback".into())),
         ));
 
         let n_experts = 40usize;
         let total_slots = n_experts * 2;
         let owned = OwnedBellRegion::allocate(2 * total_slots * latent_dim).unwrap();
         let region = owned.as_mapped();
-        let bell = MoeBell::with_cores(region, vec![0, 1], MAX_UMWAIT_US, None, src).unwrap();
+        let shared = SharedMoeBell::with_cores(vec![0, 1], MAX_UMWAIT_US, None).unwrap();
+        let layout =
+            BellSourceLayout::new(1, n_experts, blob0.len(), blob0.len()).with_region(region);
+        let sid = shared.register_source(src, layout);
+        let bell = shared.client(sid);
 
         let mut lats = Vec::with_capacity(total_slots);
         for s in 0..total_slots {
@@ -1556,7 +1618,7 @@ mod tests {
         }
         bell.dispatch_host_async(0, latent_dim as u32, hidden_dim as u32, 16.0, tasks, 1)
             .unwrap();
-        bell.wait_done(1);
+        bell.wait_done(1).unwrap();
         for (s, lat) in lats.iter().enumerate() {
             let mut ref_out = vec![0.0f32; latent_dim];
             mxfp4_moe_expert_f32_scalar(
@@ -1604,23 +1666,21 @@ mod tests {
         }
         let blobs = Arc::new(blobs);
         let b_ref = Arc::clone(&blobs);
-        let source = Arc::new(CallbackExpertSource::new(
-            move |_layer, expert_id| {
-                let off = (expert_id as usize % n_experts) * blob_bytes;
-                Some(PinnedChunkPtr {
-                    ptr: unsafe { b_ref.as_ptr().add(off) },
-                    len: blob_bytes,
-                    chunk_id: expert_id,
-                })
+        let source = Arc::new(TestBellHostSource::new(
+            move |chunk_idx, f| {
+                let off = (chunk_idx % n_experts) * blob_bytes;
+                f(&b_ref[off..off + blob_bytes]);
+                true
             },
-            |_cid| {},
-            |_l: u32, _e: u32, _buf: &mut Vec<u8>| {
-                Err(CpuError::InvalidDimensions("unexpected fallback".into()))
-            },
+            |_l, _e, _dst| Err(CpuError::InvalidDimensions("unexpected fallback".into())),
         ));
         let owned = OwnedBellRegion::allocate(64 * MISTRAL5_MOE_LATENT_DIM).unwrap();
         let region = owned.as_mapped();
-        let bell = MoeBell::from_topology(&caps.cpu, region, source).unwrap();
+        let shared = SharedMoeBell::from_topology(&caps.cpu).unwrap();
+        let layout =
+            BellSourceLayout::new(1, n_experts, blob_bytes, blob_bytes).with_region(region);
+        let sid = shared.register_source(source, layout);
+        let bell = shared.client(sid);
         let lat = make_input(MISTRAL5_MOE_LATENT_DIM, 13);
         unsafe {
             let p = std::slice::from_raw_parts_mut(
@@ -1694,18 +1754,12 @@ mod tests {
 
         for iter in 0..40usize {
             let b_ref = Arc::clone(&blob);
-            let source = Arc::new(CallbackExpertSource::new(
-                move |_l, _e| {
-                    Some(PinnedChunkPtr {
-                        ptr: b_ref.as_ptr(),
-                        len: b_ref.len(),
-                        chunk_id: 0,
-                    })
+            let source = Arc::new(TestBellHostSource::new(
+                move |_c, f| {
+                    f(b_ref.as_slice());
+                    true
                 },
-                |_c| {},
-                |_l: u32, _e: u32, _buf: &mut Vec<u8>| {
-                    Err(CpuError::InvalidDimensions("unexpected fallback".into()))
-                },
+                |_l, _e, _dst| Err(CpuError::InvalidDimensions("unexpected fallback".into())),
             ));
             let owned = OwnedBellRegion::allocate(8 * lat_dim).unwrap();
             let region = owned.as_mapped();
@@ -1713,7 +1767,10 @@ mod tests {
                 let p = std::slice::from_raw_parts_mut(region.payload_ptr as *mut f32, 8 * lat_dim);
                 p[..lat_dim].copy_from_slice(&lat);
             }
-            let bell = MoeBell::with_cores(region, vec![0, 1], 5, None, source).unwrap();
+            let shared = SharedMoeBell::with_cores(vec![0, 1], 5, None).unwrap();
+            let layout = BellSourceLayout::new(1, 1, blob.len(), blob.len()).with_region(region);
+            let sid = shared.register_source(source, layout);
+            let bell = shared.client(sid);
             if iter % 2 == 0 {
                 let task = BellExpertTask {
                     expert_id: 0,
@@ -1731,6 +1788,8 @@ mod tests {
                 assert_eq!(sum.executed_cpu, 1);
             }
             drop(bell);
+            shared.unregister_source(sid);
+            drop(shared);
         }
     }
 
@@ -1927,22 +1986,19 @@ mod tests {
         }
 
         let b_ref = Arc::clone(&blob_cm);
-        let src = Arc::new(CallbackExpertSource::new(
-            move |_layer, _eid| {
-                Some(PinnedChunkPtr {
-                    ptr: b_ref.as_ptr(),
-                    len: b_ref.len(),
-                    chunk_id: 0,
-                })
+        let src = Arc::new(TestBellHostSource::new(
+            move |_chunk_idx, f| {
+                f(b_ref.as_slice());
+                true
             },
-            |_cid| {},
-            |_l: u32, _e: u32, _buf: &mut Vec<u8>| {
-                Err(CpuError::InvalidDimensions("unexpected fallback".into()))
-            },
+            |_l, _e, _dst| Err(CpuError::InvalidDimensions("unexpected fallback".into())),
         ));
         let owned = OwnedBellRegion::allocate(32 * latent_dim).unwrap();
         let region = owned.as_mapped();
-        let bell = MoeBell::with_cores(region, vec![0, 1, 2, 3], MAX_UMWAIT_US, None, src).unwrap();
+        let shared = SharedMoeBell::with_cores(vec![0, 1, 2, 3], MAX_UMWAIT_US, None).unwrap();
+        let layout = BellSourceLayout::new(1, 1, blob_cm.len(), blob_cm.len()).with_region(region);
+        let sid = shared.register_source(src, layout);
+        let bell = shared.client(sid);
         bell.set_down_colmajor(true);
         assert!(bell.is_down_colmajor());
 
@@ -2013,21 +2069,19 @@ mod tests {
         let multi_owned = OwnedBellRegion::allocate(64 * latent_dim).unwrap();
         let multi_region = multi_owned.as_mapped();
         let b_ref2 = Arc::clone(&blob_cm);
-        let src2 = Arc::new(CallbackExpertSource::new(
-            move |_layer, eid| {
-                Some(PinnedChunkPtr {
-                    ptr: b_ref2.as_ptr(),
-                    len: b_ref2.len(),
-                    chunk_id: eid,
-                })
+        let src2 = Arc::new(TestBellHostSource::new(
+            move |_chunk_idx, f| {
+                f(b_ref2.as_slice());
+                true
             },
-            |_cid| {},
-            |_l: u32, _e: u32, _buf: &mut Vec<u8>| {
-                Err(CpuError::InvalidDimensions("unexpected fallback".into()))
-            },
+            |_l, _e, _dst| Err(CpuError::InvalidDimensions("unexpected fallback".into())),
         ));
-        let multi_bell =
-            MoeBell::with_cores(multi_region, vec![0, 1, 2, 3], MAX_UMWAIT_US, None, src2).unwrap();
+        let multi_shared =
+            SharedMoeBell::with_cores(vec![0, 1, 2, 3], MAX_UMWAIT_US, None).unwrap();
+        let multi_layout =
+            BellSourceLayout::new(1, 3, blob_cm.len(), blob_cm.len()).with_region(multi_region);
+        let multi_sid = multi_shared.register_source(src2, multi_layout);
+        let multi_bell = multi_shared.client(multi_sid);
         multi_bell.set_down_colmajor(true);
         let multi_lats: Vec<Vec<f32>> = (0..12)
             .map(|t| make_positive_biased_input(latent_dim, 600 + t * 7))
@@ -2184,22 +2238,19 @@ mod tests {
         blob_cm.extend_from_slice(&down_cm);
         let blob_cm = Arc::new(blob_cm);
         let b_ref = Arc::clone(&blob_cm);
-        let src = Arc::new(CallbackExpertSource::new(
-            move |_layer, _eid| {
-                Some(PinnedChunkPtr {
-                    ptr: b_ref.as_ptr(),
-                    len: b_ref.len(),
-                    chunk_id: 0,
-                })
+        let src = Arc::new(TestBellHostSource::new(
+            move |_chunk_idx, f| {
+                f(b_ref.as_slice());
+                true
             },
-            |_cid| {},
-            |_l: u32, _e: u32, _buf: &mut Vec<u8>| {
-                Err(CpuError::InvalidDimensions("unexpected fallback".into()))
-            },
+            |_l, _e, _dst| Err(CpuError::InvalidDimensions("unexpected fallback".into())),
         ));
         let owned = OwnedBellRegion::allocate(8 * latent_dim).unwrap();
         let region = owned.as_mapped();
-        let bell = MoeBell::with_cores(region, vec![0, 1], MAX_UMWAIT_US, None, src).unwrap();
+        let shared = SharedMoeBell::with_cores(vec![0, 1], MAX_UMWAIT_US, None).unwrap();
+        let layout = BellSourceLayout::new(1, 1, blob_cm.len(), blob_cm.len()).with_region(region);
+        let sid = shared.register_source(src, layout);
+        let bell = shared.client(sid);
         assert!(!bell.is_down_colmajor());
         unsafe {
             let p = std::slice::from_raw_parts_mut(
@@ -2240,23 +2291,20 @@ mod tests {
         small_blob.extend_from_slice(&small_down);
         let small_blob = Arc::new(small_blob);
         let sb_ref = Arc::clone(&small_blob);
-        let small_src = Arc::new(CallbackExpertSource::new(
-            move |_layer, _eid| {
-                Some(PinnedChunkPtr {
-                    ptr: sb_ref.as_ptr(),
-                    len: sb_ref.len(),
-                    chunk_id: 0,
-                })
+        let small_src = Arc::new(TestBellHostSource::new(
+            move |_chunk_idx, f| {
+                f(sb_ref.as_slice());
+                true
             },
-            |_cid| {},
-            |_l: u32, _e: u32, _buf: &mut Vec<u8>| {
-                Err(CpuError::InvalidDimensions("unexpected fallback".into()))
-            },
+            |_l, _e, _dst| Err(CpuError::InvalidDimensions("unexpected fallback".into())),
         ));
         let small_owned = OwnedBellRegion::allocate(8 * small_lat).unwrap();
         let small_region = small_owned.as_mapped();
-        let small_bell =
-            MoeBell::with_cores(small_region, vec![0, 1], MAX_UMWAIT_US, None, small_src).unwrap();
+        let small_shared = SharedMoeBell::with_cores(vec![0, 1], MAX_UMWAIT_US, None).unwrap();
+        let small_layout = BellSourceLayout::new(1, 1, small_blob.len(), small_blob.len())
+            .with_region(small_region);
+        let small_sid = small_shared.register_source(small_src, small_layout);
+        let small_bell = small_shared.client(small_sid);
         small_bell.set_down_colmajor(true);
         let sx = make_input(small_lat, 123);
         unsafe {
@@ -2549,23 +2597,21 @@ mod tests {
 
         let blobs = Arc::new(blobs);
         let b_ref = Arc::clone(&blobs);
-        let source = Arc::new(CallbackExpertSource::new(
-            move |_layer, expert_id| {
-                let off = (expert_id as usize % n_experts_pool) * blob_bytes;
-                Some(PinnedChunkPtr {
-                    ptr: unsafe { b_ref.as_ptr().add(off) },
-                    len: blob_bytes,
-                    chunk_id: expert_id,
-                })
+        let source = Arc::new(TestBellHostSource::new(
+            move |chunk_idx, f| {
+                let off = (chunk_idx % n_experts_pool) * blob_bytes;
+                f(&b_ref[off..off + blob_bytes]);
+                true
             },
-            |_cid| {},
-            |_l: u32, _e: u32, _buf: &mut Vec<u8>| {
-                Err(CpuError::InvalidDimensions("unexpected fallback".into()))
-            },
+            |_l, _e, _dst| Err(CpuError::InvalidDimensions("unexpected fallback".into())),
         ));
         let owned = OwnedBellRegion::allocate(128 * MISTRAL5_MOE_LATENT_DIM).unwrap();
         let region = owned.as_mapped();
-        let bell = MoeBell::from_topology(&caps.cpu, region, source).unwrap();
+        let shared = SharedMoeBell::from_topology(&caps.cpu).unwrap();
+        let layout =
+            BellSourceLayout::new(1, n_experts_pool, blob_bytes, blob_bytes).with_region(region);
+        let sid = shared.register_source(source, layout);
+        let bell = shared.client(sid);
         bell.set_down_colmajor(true);
 
         unsafe {
@@ -2771,31 +2817,32 @@ mod tests {
         blob_vec.extend_from_slice(&make_mxfp4_matrix(latent_dim, hidden_dim, 92));
         let blob = Arc::new(blob_vec);
 
+        struct AtomicPinGuard<'a>(&'a AtomicU32);
+        impl Drop for AtomicPinGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
         let pins = Arc::new(AtomicU32::new(0));
         let pins_p = Arc::clone(&pins);
-        let pins_u = Arc::clone(&pins);
         let b_worker = Arc::clone(&blob);
-        let src_worker = Arc::new(CallbackExpertSource::new(
-            move |_layer, eid| {
+        let src_worker = Arc::new(TestBellHostSource::new(
+            move |_chunk_idx, f| {
                 pins_p.fetch_add(1, Ordering::AcqRel);
-                Some(PinnedChunkPtr {
-                    ptr: b_worker.as_ptr(),
-                    len: b_worker.len(),
-                    chunk_id: eid,
-                })
+                let _guard = AtomicPinGuard(&pins_p);
+                f(b_worker.as_slice());
+                true
             },
-            move |_cid| {
-                pins_u.fetch_sub(1, Ordering::AcqRel);
-            },
-            |_l: u32, _e: u32, _buf: &mut Vec<u8>| {
-                Err(CpuError::InvalidDimensions("no disk".into()))
-            },
+            |_l, _e, _dst| Err(CpuError::InvalidDimensions("no disk".into())),
         ));
 
         let owned = OwnedBellRegion::allocate(16 * latent_dim).unwrap();
         let region = owned.as_mapped();
-        let bell =
-            MoeBell::with_cores(region, cores.clone(), MAX_UMWAIT_US, None, src_worker).unwrap();
+        let shared = SharedMoeBell::with_cores(cores.clone(), MAX_UMWAIT_US, None).unwrap();
+        let layout = BellSourceLayout::new(1, 4, blob.len(), blob.len()).with_region(region);
+        let sid = shared.register_source(src_worker, layout);
+        let bell = shared.client(sid);
 
         assert_eq!(bell.active_window_ref_count(), 0);
         let g_outer = bell.enter_active_window();
@@ -2831,7 +2878,7 @@ mod tests {
         assert_eq!(ov_summary.status, BELL_STATUS_ERROR);
         assert_eq!(ov_summary.executed_cpu, 0);
 
-        bell.inject_worker_panic_once();
+        shared.inject_worker_panic_once();
         let mut wave_tasks = Vec::new();
         for e in 0..4u32 {
             wave_tasks.push(BellExpertTask {
@@ -2860,39 +2907,30 @@ mod tests {
         assert_eq!(bell.done_seq(), 2);
         assert_eq!(pins.load(Ordering::Acquire), 0);
         drop(bell);
+        shared.unregister_source(sid);
+        drop(shared);
 
         let pins2 = Arc::new(AtomicU32::new(0));
         let p2_pin = Arc::clone(&pins2);
-        let p2_unpin = Arc::clone(&pins2);
         let b_coord = Arc::clone(&blob);
-        let src_coord_panic = Arc::new(CallbackExpertSource::new(
-            move |_layer, eid| {
-                if eid == 1 {
-                    panic!("injected acquire_expert coordinator panic");
+        let src_coord_panic = Arc::new(TestBellHostSource::new(
+            move |chunk_idx, f| {
+                if chunk_idx == 1 {
+                    panic!("injected with_chunk_bytes coordinator panic");
                 }
                 p2_pin.fetch_add(1, Ordering::AcqRel);
-                Some(PinnedChunkPtr {
-                    ptr: b_coord.as_ptr(),
-                    len: b_coord.len(),
-                    chunk_id: eid,
-                })
+                let _guard = AtomicPinGuard(&p2_pin);
+                f(b_coord.as_slice());
+                true
             },
-            move |_cid| {
-                p2_unpin.fetch_sub(1, Ordering::AcqRel);
-            },
-            |_l: u32, _e: u32, _buf: &mut Vec<u8>| {
-                Err(CpuError::InvalidDimensions("no disk".into()))
-            },
+            |_l, _e, _dst| Err(CpuError::InvalidDimensions("no disk".into())),
         ));
         let owned2 = OwnedBellRegion::allocate(8 * latent_dim).unwrap();
-        let bell2 = MoeBell::with_cores(
-            owned2.as_mapped(),
-            cores,
-            MAX_UMWAIT_US,
-            None,
-            src_coord_panic,
-        )
-        .unwrap();
+        let shared2 = SharedMoeBell::with_cores(cores, MAX_UMWAIT_US, None).unwrap();
+        let layout2 =
+            BellSourceLayout::new(1, 2, blob.len(), blob.len()).with_region(owned2.as_mapped());
+        let sid2 = shared2.register_source(src_coord_panic, layout2);
+        let bell2 = shared2.client(sid2);
         let coord_tasks = [
             BellExpertTask {
                 expert_id: 0,
@@ -2929,6 +2967,8 @@ mod tests {
         assert_eq!(bell2.done_seq(), 1);
         assert_eq!(pins2.load(Ordering::Acquire), 0);
         drop(bell2);
+        shared2.unregister_source(sid2);
+        drop(shared2);
 
         let w_dummy = vec![0u8; 64 * MXFP4_BLOCK_BYTES];
         let mut out_dummy = vec![0.0f32; 64];
@@ -3511,24 +3551,22 @@ mod tests {
         let bc = Arc::clone(&batch_calls);
         let al = Arc::clone(&all_aligned);
 
-        let src = Arc::new(CallbackExpertSource::with_batch(
-            |_layer, _eid| None,
-            |_chunk_id| {},
-            move |_layer, eid, dst: &mut Vec<u8>| {
+        let src = Arc::new(TestBellHostSource::with_batch(
+            |_chunk_idx, _f| false,
+            move |_layer, eid, dst| {
                 sc.fetch_add(1, Ordering::Relaxed);
-                let src_blob = &b_single[eid as usize];
-                dst.resize(src_blob.len(), 0);
-                dst.copy_from_slice(src_blob);
+                let src_blob = &b_single[eid];
+                dst[..src_blob.len()].copy_from_slice(src_blob);
                 Ok(src_blob.len())
             },
-            move |_layer, reqs: &mut [(u32, &mut [u8])]| {
+            move |_layer, reqs| {
                 bc.fetch_add(1, Ordering::Relaxed);
                 let mut total = 0usize;
                 for (eid, dst) in reqs.iter_mut() {
                     if !(dst.as_ptr() as usize).is_multiple_of(4096) {
                         al.store(false, Ordering::Relaxed);
                     }
-                    let src_blob = &b_batch[*eid as usize];
+                    let src_blob = &b_batch[*eid];
                     dst[..src_blob.len()].copy_from_slice(src_blob);
                     total += src_blob.len();
                 }
@@ -3538,7 +3576,10 @@ mod tests {
 
         let mut owned = OwnedBellRegion::allocate(16 * latent_dim).unwrap();
         let region = owned.as_mapped();
-        let bell = MoeBell::with_cores(region, Vec::new(), 0, None, src).unwrap();
+        let shared = SharedMoeBell::with_cores(Vec::new(), 0, None).unwrap();
+        let layout = BellSourceLayout::new(1, 4, blob_bytes, blob_bytes).with_region(region);
+        let sid = shared.register_source(src, layout);
+        let bell = shared.client(sid);
         let x: Vec<f32> = (0..latent_dim)
             .map(|i| ((i % 7) as f32 - 3.0) * 0.25)
             .collect();
@@ -3567,5 +3608,7 @@ mod tests {
         assert_eq!(single_calls.load(Ordering::Relaxed), 0);
         assert!(all_aligned.load(Ordering::Relaxed));
         drop(bell);
+        shared.unregister_source(sid);
+        drop(shared);
     }
 }

@@ -1317,19 +1317,19 @@ fn run_candidates_under_chunk_pins(
             let mut batch_order: Vec<(usize, usize, usize, usize, usize)> =
                 Vec::with_capacity(missing_count);
             let mut batch_reqs: Vec<(usize, &mut [u8])> = Vec::with_capacity(missing_count);
-            let mut expected_batch_total = 0usize;
+            let mut min_batch_total = 0usize;
             for (task_idx, buf) in scratch.fallback_bufs.iter_mut().enumerate() {
                 if let Some((ci, expert_id, cand_fb, cand_need)) = missing_by_task[task_idx] {
                     batch_order.push((ci, task_idx, expert_id, cand_fb, cand_need));
                     batch_reqs.push((expert_id, &mut buf.as_mut_slice()[..cand_fb]));
-                    expected_batch_total = expected_batch_total.saturating_add(cand_fb);
+                    min_batch_total = min_batch_total.saturating_add(cand_need);
                 }
             }
             let batch_ok = match entry
                 .source
                 .read_experts_fallback_batch(layer, &mut batch_reqs)
             {
-                Ok(got) => got == expected_batch_total,
+                Ok(got) => got >= min_batch_total,
                 Err(e) => {
                     caldera_hal::log_warn(
                         "bell",
@@ -2339,6 +2339,10 @@ impl SharedMoeBell {
         self.state.coordinator_tid.load(Ordering::Acquire)
     }
 
+    pub fn is_coordinator_sleeping(&self) -> bool {
+        self.state.coordinator_sleeping.0.load(Ordering::Acquire) > 0
+    }
+
     pub fn wake_if_sleeping(&self) {
         self.state.wake_state.0.fetch_add(1, Ordering::SeqCst);
         if self.state.coordinator_sleeping.0.load(Ordering::SeqCst) > 0 {
@@ -2386,6 +2390,11 @@ impl SharedMoeBell {
         }
     }
 
+    pub fn is_down_colmajor(&self, id: BellSourceId) -> bool {
+        self.find_source(id)
+            .is_ok_and(|entry| entry.down_colmajor.load(Ordering::Acquire))
+    }
+
     pub fn doorbell_seq(&self, id: BellSourceId) -> Option<u32> {
         let entry = self.find_source(id).ok()?;
         Some(unsafe { entry.region.ctrl() }.doorbell_seq())
@@ -2399,6 +2408,11 @@ impl SharedMoeBell {
     pub fn control_snapshot(&self, id: BellSourceId) -> Option<BellControlSnapshot> {
         let entry = self.find_source(id).ok()?;
         Some(unsafe { entry.region.ctrl() }.snapshot())
+    }
+
+    pub fn task_snapshot(&self, id: BellSourceId, task_idx: usize) -> Option<BellExpertTask> {
+        let entry = self.find_source(id).ok()?;
+        unsafe { entry.region.ctrl() }.task(task_idx)
     }
 
     pub fn task_status(&self, id: BellSourceId, task_idx: usize) -> Option<u32> {
@@ -2688,8 +2702,24 @@ impl SharedBellClient {
         &self.bell
     }
 
+    pub fn cores(&self) -> &[usize] {
+        self.bell.cores()
+    }
+
+    pub fn is_coordinator_sleeping(&self) -> bool {
+        self.bell.is_coordinator_sleeping()
+    }
+
+    pub fn active_window_ref_count(&self) -> u32 {
+        self.bell.active_window_ref_count()
+    }
+
     pub fn set_down_colmajor(&self, enabled: bool) -> bool {
         self.bell.set_down_colmajor(self.source_id, enabled)
+    }
+
+    pub fn is_down_colmajor(&self) -> bool {
+        self.bell.is_down_colmajor(self.source_id)
     }
 
     pub fn enter_active_window(&self) -> SharedBellActiveWindowGuard {
@@ -2714,6 +2744,14 @@ impl SharedBellClient {
 
     pub fn control_snapshot(&self) -> Option<BellControlSnapshot> {
         self.bell.control_snapshot(self.source_id)
+    }
+
+    pub fn task_snapshot(&self, task_idx: usize) -> Option<BellExpertTask> {
+        self.bell.task_snapshot(self.source_id, task_idx)
+    }
+
+    pub fn task_status(&self, task_idx: usize) -> Option<u32> {
+        self.bell.task_status(self.source_id, task_idx)
     }
 
     pub fn write_payload_f32(&self, elem_offset: usize, src: &[f32]) -> Result<(), CpuError> {
@@ -2802,6 +2840,10 @@ impl SharedBellClient {
 
     pub fn timing_stats(&self) -> BellTimingStats {
         self.bell.timing_stats()
+    }
+
+    pub fn reset_timing_stats(&self) {
+        self.bell.reset_timing_stats();
     }
 
     pub fn layer_stats(&self) -> Vec<crate::BellLayerStats> {
@@ -4097,8 +4139,8 @@ mod tests {
     }
 
     #[test]
-    fn shared_bell_and_moe_bell_exl3_swiglu_mixed_rates_chunks_and_fallback_parity() {
-        use crate::bell::{CallbackExpertSource, Exl3RateClassBell, MoeBell, PinnedChunkPtr};
+    fn shared_bell_exl3_swiglu_mixed_rates_chunks_and_fallback_parity() {
+        use crate::bell::Exl3RateClassBell;
         use crate::exl3::{Exl3SimdTier, exl3_expert_swiglu_cpu_with_tier};
 
         let real_rc6 = Exl3RateClassBell::from_dims_k2(5120, 2304, [6, 6, 6]).unwrap();
@@ -4307,58 +4349,53 @@ mod tests {
             }
         }
         bell.unregister_source(sid_multi);
+        drop(bell);
 
         let region = OwnedBellRegion::allocate(16_384).unwrap();
-        let blobs_arc = Arc::new(blobs);
-        let b_pin = Arc::clone(&blobs_arc);
-        let b_fb = Arc::clone(&blobs_arc);
-        let src_moe = Arc::new(CallbackExpertSource::new(
-            move |_layer, eid| {
-                if eid == 1 {
-                    None
-                } else {
-                    let b = &b_pin[eid as usize];
-                    Some(PinnedChunkPtr {
-                        ptr: b.as_ptr(),
-                        len: b.len(),
-                        chunk_id: eid,
-                    })
-                }
-            },
-            |_cid| {},
-            move |_layer, eid, dst: &mut Vec<u8>| {
-                let b = &b_fb[eid as usize];
-                dst.resize(b.len(), 0);
-                dst.copy_from_slice(b);
-                Ok(b.len())
-            },
-        ));
-        let moe_bell = MoeBell::with_cores_and_kind(
-            region.as_mapped(),
-            vec![0, 1],
-            MAX_UMWAIT_US,
-            None,
-            src_moe,
-            kind,
-        )
-        .unwrap();
-        moe_bell.write_payload_f32(0, &x).unwrap();
-        let sum_moe = moe_bell
-            .dispatch_and_wait(0, latent_dim as u32, hidden_dim as u32, 0.0, &tasks, 1)
+        let bell_ext = SharedMoeBell::with_cores(vec![0, 1], MAX_UMWAIT_US, None).unwrap();
+        let mut chunks_ext: Vec<Option<Vec<u8>>> = Vec::new();
+        for (eid, blob) in blobs.iter().enumerate() {
+            if eid == 1 {
+                chunks_ext.push(None);
+            } else {
+                let mut c = vec![0u8; chunk_bytes_1];
+                c[..blob.len()].copy_from_slice(blob);
+                chunks_ext.push(Some(c));
+            }
+        }
+        let source_ext = Arc::new(OptionalChunkSource {
+            chunks: chunks_ext,
+            fallback_blobs: blobs.clone(),
+        });
+        let layout_ext = BellSourceLayout::new(1, 4, max_blob_bytes, chunk_bytes_1)
+            .with_region(region.as_mapped())
+            .with_expert_kind(kind);
+        let sid_ext = bell_ext.register_source(source_ext, layout_ext);
+        bell_ext.write_payload_f32(sid_ext, 0, &x).unwrap();
+        let sum_ext = bell_ext
+            .dispatch_and_wait(
+                sid_ext,
+                0,
+                latent_dim as u32,
+                hidden_dim as u32,
+                0.0,
+                &tasks,
+                1,
+            )
             .unwrap();
-        assert_eq!(sum_moe.status, 0);
-        assert_eq!(sum_moe.executed_cpu, 4);
-        assert_eq!(sum_moe.disk_fallbacks, 1);
+        assert_eq!(sum_ext.status, 0);
+        assert_eq!(sum_ext.executed_cpu, 4);
+        assert_eq!(sum_ext.disk_fallbacks, 1);
         for e in 0..4usize {
             let mut got = vec![0.0f32; batch_count * latent_dim];
-            moe_bell
-                .read_payload_f32((e + 1) * batch_count * latent_dim, &mut got)
+            bell_ext
+                .read_payload_f32(sid_ext, (e + 1) * batch_count * latent_dim, &mut got)
                 .unwrap();
             let rc = if buckets[e] == 0 { &rc5 } else { &rc6 };
             let mut expected = vec![0.0f32; batch_count * latent_dim];
             exl3_expert_swiglu_cpu_with_tier(
                 Exl3SimdTier::Scalar,
-                &blobs_arc[e],
+                &blobs[e],
                 &rc.layout,
                 &x,
                 batch_count,
@@ -4370,12 +4407,14 @@ mod tests {
             for i in 0..expected.len() {
                 assert!(
                     (got[i] - expected[i]).abs() < 1e-4,
-                    "MoeBell expert {e} elem {i}: got={} expected={}",
+                    "SharedMoeBell external-region expert {e} elem {i}: got={} expected={}",
                     got[i],
                     expected[i]
                 );
             }
         }
+        bell_ext.unregister_source(sid_ext);
+        drop(bell_ext);
     }
 
     #[test]

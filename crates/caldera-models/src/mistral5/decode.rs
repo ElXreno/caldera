@@ -577,7 +577,7 @@ impl Mistral5Model {
                             let t_bw = Instant::now();
                             if let Some(ref bell) = self.bell {
                                 bell.wake_if_sleeping();
-                                bell.wait_done(expected_seq);
+                                bell.wait_done_checked(expected_seq)?;
                             }
                             self.phase_profile.decode_bell_wait_ns +=
                                 t_bw.elapsed().as_nanos() as u64;
@@ -1197,7 +1197,7 @@ impl Mistral5Model {
                             let t_bw = Instant::now();
                             if let Some(ref bell) = self.bell {
                                 bell.wake_if_sleeping();
-                                bell.wait_done(expected_seq);
+                                bell.wait_done_checked(expected_seq)?;
                             }
                             self.phase_profile.decode_bell_wait_ns +=
                                 t_bw.elapsed().as_nanos() as u64;

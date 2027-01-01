@@ -1,4 +1,4 @@
-use caldera_hal::{futex_wait, futex_wait_timeout};
+use caldera_hal::futex_wait;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -7,7 +7,6 @@ pub const MAX_UMWAIT_US: u64 = 20;
 pub const UMWAIT_CTRL_C02: u32 = 0;
 pub const MWAITX_ECX_TIMER_ENABLE: u32 = 0x2;
 const MWAITX_EAX_HINT_C1: u32 = 0x0;
-const MAX_ACTIVE_FUTEX_TIMEOUT_NS: u64 = 5_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitOutcome {
@@ -323,94 +322,6 @@ pub fn wait_until_ne_umwait_futex(
             }
             #[cfg(target_arch = "x86_64")]
             if let Some(outcome) = try_user_wait(atom, expected, max_umwait_us, umwait_max_tsc) {
-                return outcome;
-            }
-        }
-    }
-    WaitOutcome::Futex
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn wait_until_ne_umwait_futex_active(
-    atom: &AtomicU32,
-    stop: &AtomicU32,
-    expected: u32,
-    sleeping_counter: Option<&AtomicU32>,
-    max_umwait_us: u64,
-    umwait_max_tsc: Option<u32>,
-    wake_state: &AtomicU32,
-    active_window_refs: &AtomicU32,
-    active_futex_timeout_ns: u64,
-) -> WaitOutcome {
-    if atom.load(Ordering::Acquire) != expected || stop.load(Ordering::Acquire) != 0 {
-        return WaitOutcome::Immediate;
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    if let Some(outcome) = try_user_wait(atom, expected, max_umwait_us, umwait_max_tsc) {
-        return outcome;
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = (max_umwait_us, umwait_max_tsc);
-
-    let base_timeout_ns = active_futex_timeout_ns.max(10_000);
-    let mut cur_timeout_ns = base_timeout_ns;
-
-    if let Some(counter) = sleeping_counter {
-        counter.fetch_add(1, Ordering::SeqCst);
-        let _guard = SleepCounterGuard(counter);
-        while atom.load(Ordering::SeqCst) == expected && stop.load(Ordering::SeqCst) == 0 {
-            if active_window_refs.load(Ordering::SeqCst) > 0 {
-                futex_wait_timeout(atom, expected, cur_timeout_ns);
-                cur_timeout_ns = cur_timeout_ns
-                    .saturating_mul(2)
-                    .min(MAX_ACTIVE_FUTEX_TIMEOUT_NS);
-            } else {
-                let ws = wake_state.load(Ordering::SeqCst);
-                if active_window_refs.load(Ordering::SeqCst) > 0 {
-                    continue;
-                }
-                if atom.load(Ordering::SeqCst) != expected || stop.load(Ordering::SeqCst) != 0 {
-                    return WaitOutcome::Futex;
-                }
-                futex_wait(wake_state, ws);
-                cur_timeout_ns = base_timeout_ns;
-            }
-            if atom.load(Ordering::Acquire) != expected || stop.load(Ordering::Acquire) != 0 {
-                return WaitOutcome::Futex;
-            }
-            #[cfg(target_arch = "x86_64")]
-            if cur_timeout_ns <= 160_000
-                && let Some(outcome) = try_user_wait(atom, expected, max_umwait_us, umwait_max_tsc)
-            {
-                return outcome;
-            }
-        }
-    } else {
-        while atom.load(Ordering::Acquire) == expected && stop.load(Ordering::Acquire) == 0 {
-            if active_window_refs.load(Ordering::SeqCst) > 0 {
-                futex_wait_timeout(atom, expected, cur_timeout_ns);
-                cur_timeout_ns = cur_timeout_ns
-                    .saturating_mul(2)
-                    .min(MAX_ACTIVE_FUTEX_TIMEOUT_NS);
-            } else {
-                let ws = wake_state.load(Ordering::SeqCst);
-                if active_window_refs.load(Ordering::SeqCst) > 0 {
-                    continue;
-                }
-                if atom.load(Ordering::SeqCst) != expected || stop.load(Ordering::SeqCst) != 0 {
-                    return WaitOutcome::Futex;
-                }
-                futex_wait(wake_state, ws);
-                cur_timeout_ns = base_timeout_ns;
-            }
-            if atom.load(Ordering::Acquire) != expected || stop.load(Ordering::Acquire) != 0 {
-                return WaitOutcome::Futex;
-            }
-            #[cfg(target_arch = "x86_64")]
-            if cur_timeout_ns <= 160_000
-                && let Some(outcome) = try_user_wait(atom, expected, max_umwait_us, umwait_max_tsc)
-            {
                 return outcome;
             }
         }

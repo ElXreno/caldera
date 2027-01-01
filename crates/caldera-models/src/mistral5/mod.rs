@@ -22,30 +22,24 @@ use crate::backend::{
     VerifyOutcome, VisionBackend, VramShrinkable, WarmRamStandby, compute_argmax_and_pmax,
 };
 use crate::common::adapters::{AdapterIdentityHash, RuntimeAdapterSlots};
-use crate::common::arena_host::{BasaltUringDiskFallback, HostTokenEmbd, VramQuotaReclaimable};
-use crate::common::moe::{
-    DownColmajorGeom, HostBrokerRegistration, InFlightPromotionBatch, SharedBellRegistration,
-    permute_expert_blob_down_colmajor,
-};
+use crate::common::arena_host::{BasaltDiskFallback, HostTokenEmbd, VramQuotaReclaimable};
+use crate::common::moe::{HostBrokerRegistration, InFlightPromotionBatch, SharedBellRegistration};
 use crate::common::spec::{DraftVocabState, PendingVerifyRouting};
 use crate::common::{MatrixWeightPtr, SUPERBLOCK_BYTES, TENSOR_ALIGN, align_up};
 use crate::{
     Mistral5BlockSpec, Mistral5Config, Mistral5ForwardOutput, Model, ModelConfig, ModelError,
 };
 use aux_kernels::AuxKernelLib;
-use caldera_cpu::{
-    ActiveWindowGuard, BellExpertTask, BellLayerStats, BellStats, BellTimingStats, CpuError,
-    MoeBell, SharedBellActiveWindowGuard, SharedMoeBell,
-};
+use caldera_cpu::{BellStats, BellTimingStats, SharedMoeBell};
 use caldera_cuda::{
     ArenaOwnerId, BrokeredVmmArena, ChunkPinLease, CuDevicePtr, CuStream, CudaError, CudaRuntime,
-    EagerDebugTap, GpuBuffer, HostExpertDiskFallback, HostVmmExpertStore, KernelLibrary,
-    LoraSlotDesc, MappedBellBuffer, NvrtcGemmBackend, OwnedCuEvent, OwnedCuStream, PinnedHostMmap,
-    SegmentedCudaGraph, SideStreamForkJoin, TwoSidedSuperblockArena, VramBroker, WarmRamBundle,
+    EagerDebugTap, GpuBuffer, HostVmmExpertStore, KernelLibrary, LoraSlotDesc, MappedBellBuffer,
+    NvrtcGemmBackend, OwnedCuEvent, OwnedCuStream, PinnedHostMmap, SegmentedCudaGraph,
+    SideStreamForkJoin, TwoSidedSuperblockArena, VramBroker, WarmRamBundle,
 };
-use caldera_formats::{Abl4File, DenseLoraFile, ExpertsLayout};
+use caldera_formats::{Abl4File, DenseLoraFile};
 use caldera_hal::{DType, HostMemoryBroker};
-use caldera_io::{SharedUringDiskFallback, SpanPostCallback};
+use caldera_io::SharedUringDiskFallback;
 use caldera_kv::{
     ExpertCacheBank, ExpertCacheTelemetry, GdpCheckpointPool, KvPageHandle, KvPageLayout,
     MISTRAL5_SDSA_TOKENS_PER_PAGE, PagedKvAllocator, PrefixDag,
@@ -71,388 +65,6 @@ pub(super) const MISTRAL5_CUSTOM_SLOT_WEIGHTS: [u32; 29] = [
     141, 141, 141, 127, 135, 129, 100, 97, 109, 82, 88, 82, 91, 85, 100, 74, 97, 79, 106, 100, 94,
     74, 79, 79, 82, 82, 97, 106, 90,
 ];
-
-#[allow(dead_code)]
-pub(super) enum BellActiveGuard {
-    Private(ActiveWindowGuard),
-    Shared(SharedBellActiveWindowGuard),
-}
-
-pub(super) enum Mistral5Bell {
-    Private(Box<MoeBell>),
-    Shared(SharedBellRegistration),
-}
-
-impl Mistral5Bell {
-    pub(super) fn enter_active_window(&self) -> BellActiveGuard {
-        match self {
-            Self::Private(b) => BellActiveGuard::Private(b.enter_active_window()),
-            Self::Shared(s) => BellActiveGuard::Shared(s.enter_active_window()),
-        }
-    }
-
-    pub(super) fn doorbell_seq(&self) -> u32 {
-        match self {
-            Self::Private(b) => b.doorbell_seq(),
-            Self::Shared(s) => s.doorbell_seq(),
-        }
-    }
-
-    pub(super) fn done_seq(&self) -> u32 {
-        match self {
-            Self::Private(b) => b.done_seq(),
-            Self::Shared(s) => s.done_seq(),
-        }
-    }
-
-    pub(super) fn wake_if_sleeping(&self) {
-        match self {
-            Self::Private(b) => b.wake_if_sleeping(),
-            Self::Shared(s) => s.wake_if_sleeping(),
-        }
-    }
-
-    pub(super) fn wait_done(&self, expected_seq: u32) {
-        match self {
-            Self::Private(b) => {
-                let _ = b.wait_done(expected_seq);
-            }
-            Self::Shared(s) => {
-                let _ = s.wait_done(expected_seq);
-            }
-        }
-    }
-
-    pub(super) fn dispatch_host_async(
-        &self,
-        layer: u32,
-        latent_dim: u32,
-        hidden_dim: u32,
-        clamp: f32,
-        tasks: Vec<BellExpertTask>,
-        seq: u32,
-    ) -> Result<(), CpuError> {
-        match self {
-            Self::Private(b) => {
-                b.dispatch_host_async(layer, latent_dim, hidden_dim, clamp, tasks, seq)
-            }
-            Self::Shared(s) => {
-                s.dispatch_host_async(layer, latent_dim, hidden_dim, clamp, tasks, seq)
-            }
-        }
-    }
-
-    pub(super) fn dispatch_async(
-        &self,
-        layer: u32,
-        latent_dim: u32,
-        hidden_dim: u32,
-        clamp: f32,
-        tasks: &[BellExpertTask],
-        seq: u32,
-    ) -> Result<(), CpuError> {
-        match self {
-            Self::Private(b) => b.dispatch_async(layer, latent_dim, hidden_dim, clamp, tasks, seq),
-            Self::Shared(s) => s.dispatch_async(layer, latent_dim, hidden_dim, clamp, tasks, seq),
-        }
-    }
-
-    pub(super) fn stats(&self) -> BellStats {
-        match self {
-            Self::Private(b) => b.stats(),
-            Self::Shared(s) => s.stats(),
-        }
-    }
-
-    pub(super) fn timing_stats(&self) -> BellTimingStats {
-        match self {
-            Self::Private(b) => b.timing_stats(),
-            Self::Shared(s) => s.timing_stats(),
-        }
-    }
-
-    pub(super) fn reset_timing_stats(&self) {
-        match self {
-            Self::Private(b) => b.reset_timing_stats(),
-            Self::Shared(s) => {
-                s.shared_bell().reset_timing_stats();
-                s.reset_layer_stats();
-            }
-        }
-    }
-
-    pub(super) fn layer_stats(&self, num_layers: usize) -> Vec<BellLayerStats> {
-        match self {
-            Self::Private(b) => b.layer_stats(num_layers),
-            Self::Shared(s) => s.layer_stats(),
-        }
-    }
-
-    pub(super) fn reset_layer_stats(&self) {
-        match self {
-            Self::Private(b) => b.reset_layer_stats(),
-            Self::Shared(s) => s.reset_layer_stats(),
-        }
-    }
-}
-
-pub(super) struct SharedBasaltDiskFallback {
-    pub(super) shared: Arc<SharedUringDiskFallback>,
-    pub(super) exp_part_path: PathBuf,
-    pub(super) exp_sec_offset: u64,
-    pub(super) layout: ExpertsLayout,
-    pub(super) experts_per_chunk: usize,
-    pub(super) chunks_per_layer: usize,
-    pub(super) post_permute: Option<SpanPostCallback>,
-}
-
-impl SharedBasaltDiskFallback {
-    pub(super) fn new(
-        shared: Arc<SharedUringDiskFallback>,
-        exp_part_path: PathBuf,
-        exp_sec_offset: u64,
-        layout: ExpertsLayout,
-        experts_per_chunk: usize,
-        chunks_per_layer: usize,
-        down_colmajor_geom: Option<DownColmajorGeom>,
-    ) -> Self {
-        let post_permute = down_colmajor_geom.map(|geom| {
-            Arc::new(move |buf: &mut [u8]| {
-                permute_expert_blob_down_colmajor(buf, geom);
-            }) as SpanPostCallback
-        });
-        Self {
-            shared,
-            exp_part_path,
-            exp_sec_offset,
-            layout,
-            experts_per_chunk,
-            chunks_per_layer,
-            post_permute,
-        }
-    }
-
-    pub(super) fn read_chunk(&self, chunk_idx: usize, dst: &mut [u8]) -> Result<usize, CudaError> {
-        let layer = chunk_idx / self.chunks_per_layer;
-        let chunk_in_layer = chunk_idx % self.chunks_per_layer;
-        let entry = self
-            .layout
-            .entry(layer)
-            .ok_or_else(|| CudaError::InvalidArg(format!("invalid chunk layer {layer}")))?;
-        let e_start = chunk_in_layer * self.experts_per_chunk;
-        let e_end = (e_start + self.experts_per_chunk).min(self.layout.n_expert);
-        let count = e_end.saturating_sub(e_start);
-        let blob_bytes = entry.blob_bytes as usize;
-        let total_bytes = count * blob_bytes;
-        if dst.len() < total_bytes {
-            return Err(CudaError::InvalidArg(
-                "chunk dst buffer smaller than chunk payload".into(),
-            ));
-        }
-        if total_bytes == 0 {
-            return Ok(0);
-        }
-        let base_off = self.exp_sec_offset + entry.offset + (e_start as u64) * entry.blob_bytes;
-        let mut spans: Vec<(u64, &mut [u8])> = dst[..total_bytes]
-            .chunks_exact_mut(blob_bytes)
-            .enumerate()
-            .map(|(i, slice)| (base_off + (i as u64) * entry.blob_bytes, slice))
-            .collect();
-        let got = self.shared.read_spans_into_slices_with_post(
-            &self.exp_part_path,
-            &mut spans,
-            self.post_permute.clone(),
-        )?;
-        if got < total_bytes {
-            return Err(CudaError::InvalidArg(format!(
-                "short shared chunk read: got {got} < {total_bytes}"
-            )));
-        }
-        Ok(total_bytes)
-    }
-}
-
-impl HostExpertDiskFallback for SharedBasaltDiskFallback {
-    fn read_expert(
-        &self,
-        layer: usize,
-        expert_id: usize,
-        dst: &mut [u8],
-    ) -> Result<usize, CudaError> {
-        let entry = self
-            .layout
-            .entry(layer)
-            .ok_or_else(|| CudaError::InvalidArg(format!("invalid expert layer {layer}")))?;
-        if expert_id >= self.layout.n_expert {
-            return Err(CudaError::InvalidArg(format!(
-                "invalid expert_id {expert_id}"
-            )));
-        }
-        let blob_bytes = entry.blob_bytes as usize;
-        if dst.len() < blob_bytes {
-            return Err(CudaError::InvalidArg(
-                "dst buffer smaller than expert blob".into(),
-            ));
-        }
-        let off = self.exp_sec_offset + entry.offset + (expert_id as u64) * entry.blob_bytes;
-        let mut spans = [(off, &mut dst[..blob_bytes])];
-        let got = self.shared.read_spans_into_slices_with_post(
-            &self.exp_part_path,
-            &mut spans,
-            self.post_permute.clone(),
-        )?;
-        if got < blob_bytes {
-            return Err(CudaError::InvalidArg(format!(
-                "short shared expert read: got {got} < {blob_bytes}"
-            )));
-        }
-        Ok(blob_bytes)
-    }
-
-    fn read_experts_batch(
-        &self,
-        layer: usize,
-        reqs: &mut [(usize, &mut [u8])],
-    ) -> Result<usize, CudaError> {
-        if reqs.is_empty() {
-            return Ok(0);
-        }
-        let entry = self
-            .layout
-            .entry(layer)
-            .ok_or_else(|| CudaError::InvalidArg(format!("invalid expert layer {layer}")))?;
-        let blob_bytes = entry.blob_bytes as usize;
-        let expected = reqs
-            .len()
-            .checked_mul(blob_bytes)
-            .ok_or_else(|| CudaError::InvalidArg("expert batch byte count overflow".into()))?;
-        let mut spans: Vec<(u64, &mut [u8])> = Vec::with_capacity(reqs.len());
-        for (expert_id, dst) in reqs.iter_mut() {
-            if *expert_id >= self.layout.n_expert {
-                return Err(CudaError::InvalidArg(format!(
-                    "invalid expert_id {expert_id}"
-                )));
-            }
-            if dst.len() < blob_bytes {
-                return Err(CudaError::InvalidArg(
-                    "dst buffer smaller than expert blob".into(),
-                ));
-            }
-            let off = self.exp_sec_offset + entry.offset + (*expert_id as u64) * entry.blob_bytes;
-            spans.push((off, &mut dst[..blob_bytes]));
-        }
-        let got = self.shared.read_spans_into_slices_with_post(
-            &self.exp_part_path,
-            &mut spans,
-            self.post_permute.clone(),
-        )?;
-        if got < expected {
-            return Err(CudaError::InvalidArg(format!(
-                "short shared expert batch read: got {got} < {expected}"
-            )));
-        }
-        Ok(expected)
-    }
-
-    fn read_experts_multi_layer(
-        &self,
-        reqs: &mut [(usize, usize, &mut [u8])],
-    ) -> Result<usize, CudaError> {
-        if reqs.is_empty() {
-            return Ok(0);
-        }
-        let mut spans: Vec<(u64, &mut [u8])> = Vec::with_capacity(reqs.len());
-        let mut expected = 0usize;
-        for (layer, expert_id, dst) in reqs.iter_mut() {
-            let entry = self
-                .layout
-                .entry(*layer)
-                .ok_or_else(|| CudaError::InvalidArg(format!("invalid expert layer {layer}")))?;
-            if *expert_id >= self.layout.n_expert {
-                return Err(CudaError::InvalidArg(format!(
-                    "invalid expert_id {expert_id}"
-                )));
-            }
-            let blob_bytes = entry.blob_bytes as usize;
-            if dst.len() < blob_bytes {
-                return Err(CudaError::InvalidArg(
-                    "dst buffer smaller than expert blob".into(),
-                ));
-            }
-            let off = self.exp_sec_offset + entry.offset + (*expert_id as u64) * entry.blob_bytes;
-            spans.push((off, &mut dst[..blob_bytes]));
-            expected = expected.saturating_add(blob_bytes);
-        }
-        let got = self.shared.read_spans_into_slices_with_post(
-            &self.exp_part_path,
-            &mut spans,
-            self.post_permute.clone(),
-        )?;
-        if got < expected {
-            return Err(CudaError::InvalidArg(format!(
-                "short shared multi-layer expert read: got {got} < {expected}"
-            )));
-        }
-        Ok(expected)
-    }
-}
-
-#[derive(Clone)]
-pub(super) enum Mistral5DiskFallback {
-    Private(Arc<BasaltUringDiskFallback>),
-    Shared(Arc<SharedBasaltDiskFallback>),
-}
-
-impl Mistral5DiskFallback {
-    pub(super) fn read_chunk(&self, chunk_idx: usize, dst: &mut [u8]) -> Result<usize, CudaError> {
-        match self {
-            Self::Private(p) => p.read_chunk(chunk_idx, dst),
-            Self::Shared(s) => s.read_chunk(chunk_idx, dst),
-        }
-    }
-
-    pub(super) fn as_dyn(&self) -> Arc<dyn HostExpertDiskFallback> {
-        match self {
-            Self::Private(p) => Arc::clone(p) as Arc<dyn HostExpertDiskFallback>,
-            Self::Shared(s) => Arc::clone(s) as Arc<dyn HostExpertDiskFallback>,
-        }
-    }
-}
-
-impl HostExpertDiskFallback for Mistral5DiskFallback {
-    fn read_expert(
-        &self,
-        layer: usize,
-        expert_id: usize,
-        dst: &mut [u8],
-    ) -> Result<usize, CudaError> {
-        match self {
-            Self::Private(p) => p.read_expert(layer, expert_id, dst),
-            Self::Shared(s) => s.read_expert(layer, expert_id, dst),
-        }
-    }
-
-    fn read_experts_batch(
-        &self,
-        layer: usize,
-        reqs: &mut [(usize, &mut [u8])],
-    ) -> Result<usize, CudaError> {
-        match self {
-            Self::Private(p) => p.read_experts_batch(layer, reqs),
-            Self::Shared(s) => s.read_experts_batch(layer, reqs),
-        }
-    }
-
-    fn read_experts_multi_layer(
-        &self,
-        reqs: &mut [(usize, usize, &mut [u8])],
-    ) -> Result<usize, CudaError> {
-        match self {
-            Self::Private(p) => p.read_experts_multi_layer(reqs),
-            Self::Shared(s) => s.read_experts_multi_layer(reqs),
-        }
-    }
-}
 
 #[derive(Clone, Copy)]
 pub(super) struct MoeWeightPtrs {
@@ -1326,14 +938,14 @@ pub(super) struct Mistral5VisionState {
 }
 
 pub struct Mistral5Model {
-    pub(super) bell: Option<Mistral5Bell>,
+    pub(super) bell: Option<SharedBellRegistration>,
     pub(super) bell_ctrl: MappedBellBuffer,
     pub(super) bell_payload: MappedBellBuffer,
     pub(super) bell_bank_tasks: usize,
     pub(super) in_flight_promotions: Vec<InFlightPromotionBatch>,
     pub(super) _host_broker_reg: Option<HostBrokerRegistration>,
     pub(super) expert_store: Arc<HostVmmExpertStore>,
-    pub(super) disk_fallback: Mistral5DiskFallback,
+    pub(super) disk_fallback: Arc<BasaltDiskFallback>,
     pub(super) host_embd: HostTokenEmbd,
     pub(super) embd_gather_host: PinnedHostMmap,
     pub(super) prefill_eids_host: PinnedHostMmap,
@@ -1642,11 +1254,11 @@ impl Mistral5Model {
     }
 
     pub fn bell_stats(&self) -> Option<BellStats> {
-        self.bell.as_ref().map(Mistral5Bell::stats)
+        self.bell.as_ref().map(|b| b.stats())
     }
 
     pub fn bell_timing_stats(&self) -> Option<BellTimingStats> {
-        self.bell.as_ref().map(Mistral5Bell::timing_stats)
+        self.bell.as_ref().map(|b| b.timing_stats())
     }
 
     pub fn set_profile_gpu_phases(&mut self, enabled: bool) {
@@ -2032,7 +1644,7 @@ impl Mistral5Model {
         let bell_layer_stats = self
             .bell
             .as_ref()
-            .map(|b| b.layer_stats(num_exp_layers))
+            .map(|b| b.layer_stats())
             .unwrap_or_default();
         let mut moe_to_block = vec![self.blocks.len(); num_exp_layers];
         for (b_idx, blk) in self.blocks.iter().enumerate() {

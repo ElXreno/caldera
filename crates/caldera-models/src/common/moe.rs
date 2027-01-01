@@ -1,9 +1,9 @@
 use crate::ModelError;
 use crate::common::align_up;
 use caldera_cpu::{
-    BellExpertKind, BellSourceLayout, CallbackExpertSource, CpuError, ExpertHostSource,
-    ExpertWeightSource, FallbackExpertHostSource, MAX_BELL_TASKS, MoeBell, PinnedChunkPtr,
-    SharedBellClient, SharedMoeBell, mxfp4_permute_down_colmajor, mxfp4_sparse_down_fits,
+    BellExpertKind, BellSourceLayout, CpuError, ExpertHostSource, FallbackExpertHostSource,
+    MAX_BELL_TASKS, SharedBellClient, SharedMoeBell, mxfp4_permute_down_colmajor,
+    mxfp4_sparse_down_fits,
 };
 use caldera_cuda::{
     ArenaOwnerId, ChunkPinLease, CuDevicePtr, CuStream, CudaError, CudaRuntime,
@@ -277,82 +277,28 @@ impl Drop for InFlightPromotionBatch {
     }
 }
 
-pub fn build_bell_weight_source(
-    expert_store: Arc<HostVmmExpertStore>,
-    fallback: Arc<dyn HostExpertDiskFallback>,
-    blob_bytes: usize,
-) -> Arc<dyn ExpertWeightSource> {
-    let store_for_pin = Arc::clone(&expert_store);
-    let store_for_unpin = expert_store;
-    let fb_single = Arc::clone(&fallback);
-    let fb_batch = fallback;
-    Arc::new(CallbackExpertSource::with_batch(
-        move |layer: u32, expert_id: u32| -> Option<PinnedChunkPtr> {
-            let coord = store_for_pin
-                .locate(layer as usize, expert_id as usize)
-                .ok()?;
-            let (chunk_addr, chunk_len) = store_for_pin.pin_chunk(coord.chunk_idx)?;
-            let end = coord.offset_in_chunk.checked_add(blob_bytes)?;
-            if end > chunk_len {
-                store_for_pin.unpin_chunk(coord.chunk_idx);
-                return None;
-            }
-            Some(PinnedChunkPtr {
-                ptr: (chunk_addr + coord.offset_in_chunk as u64) as *const u8,
-                len: blob_bytes,
-                chunk_id: coord.chunk_idx as u32,
-            })
-        },
-        move |chunk_id: u32| {
-            store_for_unpin.unpin_chunk(chunk_id as usize);
-        },
-        move |layer: u32, expert_id: u32, fallback_buf: &mut Vec<u8>| -> Result<usize, CpuError> {
-            if fallback_buf.len() < blob_bytes {
-                fallback_buf.resize(blob_bytes, 0);
-            }
-            fb_single
-                .read_expert(
-                    layer as usize,
-                    expert_id as usize,
-                    &mut fallback_buf[..blob_bytes],
-                )
-                .map_err(|e| CpuError::InvalidDimensions(e.to_string()))
-        },
-        move |layer: u32, reqs: &mut [(u32, &mut [u8])]| -> Result<usize, CpuError> {
-            let mut conv: Vec<(usize, &mut [u8])> = reqs
-                .iter_mut()
-                .map(|(eid, dst)| (*eid as usize, &mut **dst))
-                .collect();
-            fb_batch
-                .read_experts_batch(layer as usize, &mut conv)
-                .map_err(|e| CpuError::InvalidDimensions(e.to_string()))
-        },
-    ))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn create_moe_bell_for_store(
-    caps: &HardwareCaps,
-    bell_ctrl: &MappedBellBuffer,
-    bell_payload: &MappedBellBuffer,
-    expert_store: Arc<HostVmmExpertStore>,
-    disk_fallback: Arc<dyn HostExpertDiskFallback>,
-    expert_blob_bytes: usize,
-    worker_cores: Vec<usize>,
-    down_colmajor: bool,
-) -> Result<MoeBell, ModelError> {
-    let bell_region = bell_ctrl.as_bell_region(bell_payload)?;
-    let bell_source = build_bell_weight_source(expert_store, disk_fallback, expert_blob_bytes);
-    let bell = MoeBell::with_cores(
-        bell_region,
-        worker_cores,
-        20,
-        caps.cpu.umwait_max_time,
-        bell_source,
-    )
-    .map_err(|e| ModelError::InvalidConfig(format!("failed to start MoeBell: {e}")))?;
-    bell.set_down_colmajor(down_colmajor);
-    Ok(bell)
+pub fn resolve_or_spawn_shared_bell(
+    shared_bell: Option<&Arc<SharedMoeBell>>,
+    caps: Option<&HardwareCaps>,
+    worker_cores: Option<&[usize]>,
+) -> Result<Arc<SharedMoeBell>, ModelError> {
+    if let Some(bell) = shared_bell {
+        return Ok(Arc::clone(bell));
+    }
+    let detected;
+    let caps = match caps {
+        Some(c) => c,
+        None => {
+            detected = HardwareCaps::detect();
+            &detected
+        }
+    };
+    let cores = match worker_cores {
+        Some(c) if !c.is_empty() => c.to_vec(),
+        _ => caps.cpu.moe_worker_cores(),
+    };
+    SharedMoeBell::with_cores(cores, 20, caps.cpu.umwait_max_time)
+        .map_err(|e| ModelError::InvalidConfig(format!("failed to start SharedMoeBell: {e}")))
 }
 
 pub struct SharedBellRegistration {
@@ -362,6 +308,22 @@ pub struct SharedBellRegistration {
 impl SharedBellRegistration {
     pub fn client(&self) -> &SharedBellClient {
         &self.client
+    }
+
+    pub fn wait_done_checked(&self, expected_seq: u32) -> Result<(), ModelError> {
+        self.client
+            .wait_done(expected_seq)
+            .map_err(|e| ModelError::InvalidConfig(format!("bell wait_done failed: {e}")))?;
+        if self
+            .client
+            .control_snapshot()
+            .is_some_and(|snap| snap.status == caldera_cpu::BELL_STATUS_ERROR)
+        {
+            return Err(ModelError::InvalidConfig(
+                "SharedMoeBell reported BELL_STATUS_ERROR".into(),
+            ));
+        }
+        Ok(())
     }
 }
 

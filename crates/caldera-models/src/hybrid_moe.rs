@@ -9,8 +9,8 @@ use crate::common::graph::ModelGraphCache;
 use crate::common::moe::{
     HostBrokerRegistration, HostExpertStoreEvictor, InFlightPromotionBatch, SharedBellRegistration,
     VramOwnerGuard, WarmShadowEvictor, poll_and_sync_promotions_common,
-    register_store_on_shared_bell_with_kind, schedule_async_promotions_common,
-    seed_expert_cache_to_vram,
+    register_store_on_shared_bell_with_kind, resolve_or_spawn_shared_bell,
+    schedule_async_promotions_common, seed_expert_cache_to_vram,
 };
 use crate::common::prefix_park::{
     PagedKvLayerSpan, decode_parked_running_state, encode_parked_running_state,
@@ -55,9 +55,7 @@ use caldera_formats::{
     BASALT_TYPE_NVFP4_GGML, GgufFile, GgufQwen4ExpPleMeta, GgufValue, GgufValueType, HfModelFamily,
     WeightFormat, fp8_e4m3_to_f32,
 };
-use caldera_hal::{
-    DType, EvictionTier, HardwareCaps, HostMemoryBroker, read_mem_snapshot, system_page_size,
-};
+use caldera_hal::{DType, EvictionTier, HostMemoryBroker, read_mem_snapshot, system_page_size};
 use caldera_io::SharedUringDiskFallback;
 use caldera_kv::{
     CachePhase, ExpertCacheBank, ExpertCacheTelemetry, K_ADMIT_USES, K_VICTIM_HALF_LIFE,
@@ -627,54 +625,51 @@ struct LayerExpertDiskSpec {
 struct GgufExpertDiskFallback {
     layers: Vec<LayerExpertDiskSpec>,
     num_experts: usize,
-    shared_uring: Option<Arc<SharedUringDiskFallback>>,
-    open_files: Mutex<HashMap<PathBuf, Arc<File>>>,
+    shared_uring: Arc<SharedUringDiskFallback>,
 }
 
 impl GgufExpertDiskFallback {
     fn new(
         layers: Vec<LayerExpertDiskSpec>,
         num_experts: usize,
-        shared_uring: Option<Arc<SharedUringDiskFallback>>,
+        shared_uring: Arc<SharedUringDiskFallback>,
     ) -> Self {
         Self {
             layers,
             num_experts,
             shared_uring,
-            open_files: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn is_layer_native(spec: &LayerExpertDiskSpec) -> bool {
+        let native_gate_up = match &spec.gate_up {
+            GateUpDiskSpec::Fused { wf, .. } => {
+                sm89_moe_fmt_matches_wf(spec.stored_gate_up_fmt, *wf)
+            }
+            GateUpDiskSpec::Separate { gate_wf, up_wf, .. } => {
+                sm89_moe_fmt_matches_wf(spec.stored_gate_up_fmt, *gate_wf)
+                    && sm89_moe_fmt_matches_wf(spec.stored_gate_up_fmt, *up_wf)
+            }
+        };
+        native_gate_up && sm89_moe_fmt_matches_wf(spec.stored_down_fmt, spec.down_wf)
     }
 
     fn read_file_exact(&self, path: &Path, offset: u64, dst: &mut [u8]) -> Result<(), CudaError> {
         if dst.is_empty() {
             return Ok(());
         }
-        if let Some(ref uring) = self.shared_uring {
-            let got = uring
-                .read_exact_into(path, offset, dst)
-                .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
-            if got != dst.len() {
-                return Err(CudaError::InvalidArg(format!(
-                    "short uring read from {}: got {got} expected {}",
-                    path.display(),
-                    dst.len()
-                )));
-            }
-            return Ok(());
+        let got = self
+            .shared_uring
+            .read_exact_into(path, offset, dst)
+            .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
+        if got != dst.len() {
+            return Err(CudaError::InvalidArg(format!(
+                "short uring read from {}: got {got} expected {}",
+                path.display(),
+                dst.len()
+            )));
         }
-        let file = {
-            let mut guard = self.open_files.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(f) = guard.get(path) {
-                Arc::clone(f)
-            } else {
-                let opened =
-                    Arc::new(File::open(path).map_err(|e| CudaError::InvalidArg(e.to_string()))?);
-                guard.insert(path.to_path_buf(), Arc::clone(&opened));
-                opened
-            }
-        };
-        file.read_exact_at(dst, offset)
-            .map_err(|e| CudaError::InvalidArg(e.to_string()))
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -708,33 +703,14 @@ impl GgufExpertDiskFallback {
             Ok(())
         }
     }
-}
 
-impl HostExpertDiskFallback for GgufExpertDiskFallback {
-    fn read_expert(
+    fn read_expert_converted(
         &self,
-        layer: usize,
+        spec: &LayerExpertDiskSpec,
         expert_id: usize,
         dst: &mut [u8],
     ) -> Result<usize, CudaError> {
-        let spec = self
-            .layers
-            .get(layer)
-            .ok_or_else(|| CudaError::InvalidArg(format!("invalid moe layer {layer}")))?;
-        if expert_id >= self.num_experts {
-            return Err(CudaError::InvalidArg(format!(
-                "invalid expert_id {expert_id} >= {}",
-                self.num_experts
-            )));
-        }
-        if dst.len() < spec.blob_bytes {
-            return Err(CudaError::InvalidArg(format!(
-                "expert dst len {} < blob_bytes {}",
-                dst.len(),
-                spec.blob_bytes
-            )));
-        }
-        dst[..spec.blob_bytes].fill(0);
+        dst.fill(0);
         match &spec.gate_up {
             GateUpDiskSpec::Fused {
                 path,
@@ -813,6 +789,38 @@ impl HostExpertDiskFallback for GgufExpertDiskFallback {
         )?;
         Ok(spec.blob_bytes)
     }
+}
+
+impl HostExpertDiskFallback for GgufExpertDiskFallback {
+    fn read_expert(
+        &self,
+        layer: usize,
+        expert_id: usize,
+        dst: &mut [u8],
+    ) -> Result<usize, CudaError> {
+        let spec = self
+            .layers
+            .get(layer)
+            .ok_or_else(|| CudaError::InvalidArg(format!("invalid moe layer {layer}")))?;
+        if expert_id >= self.num_experts {
+            return Err(CudaError::InvalidArg(format!(
+                "invalid expert_id {expert_id} >= {}",
+                self.num_experts
+            )));
+        }
+        if dst.len() < spec.blob_bytes {
+            return Err(CudaError::InvalidArg(format!(
+                "expert dst len {} < blob_bytes {}",
+                dst.len(),
+                spec.blob_bytes
+            )));
+        }
+        if Self::is_layer_native(spec) {
+            self.read_experts_batch(layer, &mut [(expert_id, dst)])
+        } else {
+            self.read_expert_converted(spec, expert_id, dst)
+        }
+    }
 
     fn read_experts_batch(
         &self,
@@ -822,40 +830,32 @@ impl HostExpertDiskFallback for GgufExpertDiskFallback {
         if reqs.is_empty() {
             return Ok(0);
         }
-        let spec = self
-            .layers
-            .get(layer)
-            .ok_or_else(|| CudaError::InvalidArg(format!("invalid moe layer {layer}")))?;
-        let native_gate_up = match &spec.gate_up {
-            GateUpDiskSpec::Fused { wf, .. } => {
-                sm89_moe_fmt_matches_wf(spec.stored_gate_up_fmt, *wf)
-            }
-            GateUpDiskSpec::Separate { gate_wf, up_wf, .. } => {
-                sm89_moe_fmt_matches_wf(spec.stored_gate_up_fmt, *gate_wf)
-                    && sm89_moe_fmt_matches_wf(spec.stored_gate_up_fmt, *up_wf)
-            }
-        };
-        let native_down = sm89_moe_fmt_matches_wf(spec.stored_down_fmt, spec.down_wf);
-        let Some(ref uring) = self.shared_uring else {
-            let mut total = 0usize;
-            for (expert_id, dst) in reqs.iter_mut() {
-                total = total.saturating_add(self.read_expert(layer, *expert_id, dst)?);
-            }
-            return Ok(total);
-        };
-        if !native_gate_up || !native_down {
-            let mut total = 0usize;
-            for (expert_id, dst) in reqs.iter_mut() {
-                total = total.saturating_add(self.read_expert(layer, *expert_id, dst)?);
-            }
-            return Ok(total);
+        let mut multi: Vec<(usize, usize, &mut [u8])> = reqs
+            .iter_mut()
+            .map(|(expert_id, dst)| (layer, *expert_id, &mut **dst))
+            .collect();
+        self.read_experts_multi_layer(&mut multi)
+    }
+
+    fn read_experts_multi_layer(
+        &self,
+        reqs: &mut [(usize, usize, &mut [u8])],
+    ) -> Result<usize, CudaError> {
+        if reqs.is_empty() {
+            return Ok(0);
         }
 
         type SpanSlice<'a> = (u64, &'a mut [u8]);
         type PathSpanGroup<'a> = (&'a Path, Vec<SpanSlice<'a>>);
-        let req_count = reqs.len();
-        let mut grouped: Vec<PathSpanGroup<'_>> = Vec::with_capacity(3);
-        for (expert_id, dst) in reqs.iter_mut() {
+        let mut grouped: Vec<PathSpanGroup<'_>> = Vec::with_capacity(4);
+        let mut expected_blobs = 0usize;
+        let mut expected_raw = 0usize;
+
+        for (layer, expert_id, dst) in reqs.iter_mut() {
+            let spec = self
+                .layers
+                .get(*layer)
+                .ok_or_else(|| CudaError::InvalidArg(format!("invalid moe layer {layer}")))?;
             if *expert_id >= self.num_experts {
                 return Err(CudaError::InvalidArg(format!(
                     "invalid expert_id {expert_id} >= {}",
@@ -869,7 +869,17 @@ impl HostExpertDiskFallback for GgufExpertDiskFallback {
                     spec.blob_bytes
                 )));
             }
-            let blob = &mut dst[..spec.blob_bytes];
+            expected_blobs = expected_blobs
+                .checked_add(spec.blob_bytes)
+                .ok_or_else(|| CudaError::InvalidArg("expert batch byte count overflow".into()))?;
+            if !Self::is_layer_native(spec) {
+                let _ = self.read_expert_converted(spec, *expert_id, dst)?;
+                continue;
+            }
+            let (blob, tail) = dst.split_at_mut(spec.blob_bytes);
+            if !tail.is_empty() {
+                tail.fill(0);
+            }
             let (gate_region, rest) = blob.split_at_mut(spec.up_offset);
             let (up_region, down_region) = rest.split_at_mut(spec.down_offset - spec.up_offset);
             if spec.up_offset > spec.gate_bytes_stored {
@@ -886,7 +896,7 @@ impl HostExpertDiskFallback for GgufExpertDiskFallback {
                 &mut up_region[..spec.gate_bytes_stored],
                 &mut down_region[..spec.down_bytes_stored],
             );
-            match &spec.gate_up {
+            let raw_gate_up = match &spec.gate_up {
                 GateUpDiskSpec::Fused {
                     path,
                     base_offset,
@@ -912,6 +922,9 @@ impl HostExpertDiskFallback for GgufExpertDiskFallback {
                             ],
                         ));
                     }
+                    half_src.checked_mul(2).ok_or_else(|| {
+                        CudaError::InvalidArg("expert batch byte count overflow".into())
+                    })?
                 }
                 GateUpDiskSpec::Separate {
                     gate_path,
@@ -940,8 +953,13 @@ impl HostExpertDiskFallback for GgufExpertDiskFallback {
                     } else {
                         grouped.push((up_p, vec![(off_u, &mut up_dst[..*up_expert_bytes])]));
                     }
+                    gate_expert_bytes
+                        .checked_add(*up_expert_bytes)
+                        .ok_or_else(|| {
+                            CudaError::InvalidArg("expert batch byte count overflow".into())
+                        })?
                 }
-            }
+            };
             if down_dst.len() < spec.down_expert_bytes {
                 return Err(CudaError::InvalidArg("expert dst slice too small".into()));
             }
@@ -953,35 +971,21 @@ impl HostExpertDiskFallback for GgufExpertDiskFallback {
             } else {
                 grouped.push((dp, vec![(off_d, &mut down_dst[..spec.down_expert_bytes])]));
             }
+            let raw_exp = raw_gate_up
+                .checked_add(spec.down_expert_bytes)
+                .ok_or_else(|| CudaError::InvalidArg("expert batch byte count overflow".into()))?;
+            expected_raw = expected_raw
+                .checked_add(raw_exp)
+                .ok_or_else(|| CudaError::InvalidArg("expert batch byte count overflow".into()))?;
         }
 
-        let expected_blobs = req_count
-            .checked_mul(spec.blob_bytes)
-            .ok_or_else(|| CudaError::InvalidArg("expert batch byte count overflow".into()))?;
-        let raw_per_expert = match &spec.gate_up {
-            GateUpDiskSpec::Fused { expert_bytes, .. } => (*expert_bytes / 2)
-                .checked_mul(2)
-                .ok_or_else(|| CudaError::InvalidArg("expert batch byte count overflow".into()))?,
-            GateUpDiskSpec::Separate {
-                gate_expert_bytes,
-                up_expert_bytes,
-                ..
-            } => gate_expert_bytes
-                .checked_add(*up_expert_bytes)
-                .ok_or_else(|| CudaError::InvalidArg("expert batch byte count overflow".into()))?,
-        }
-        .checked_add(spec.down_expert_bytes)
-        .ok_or_else(|| CudaError::InvalidArg("expert batch byte count overflow".into()))?;
-        let expected_raw = req_count
-            .checked_mul(raw_per_expert)
-            .ok_or_else(|| CudaError::InvalidArg("expert batch byte count overflow".into()))?;
         let mut total_got = 0usize;
         for (path, mut spans) in grouped {
             let group_expected = spans
                 .iter()
                 .try_fold(0usize, |acc, (_, s)| acc.checked_add(s.len()))
                 .ok_or_else(|| CudaError::InvalidArg("expert batch byte count overflow".into()))?;
-            let got = uring.read_spans_into_slices(path, &mut spans)?;
+            let got = self.shared_uring.read_spans_into_slices(path, &mut spans)?;
             if got < group_expected {
                 return Err(CudaError::Io(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
@@ -2023,10 +2027,9 @@ pub struct HybridMoeGgufModel {
     ple_state: Option<PleRuntimeState>,
     num_moe_layers: usize,
     expert_blob_bytes: usize,
+    bell_groups: Vec<BellGroupRuntime>,
     expert_store: Option<Arc<HostVmmExpertStore>>,
     disk_fallback: Option<Arc<GgufExpertDiskFallback>>,
-    _shared_bell: Option<Arc<SharedMoeBell>>,
-    bell_groups: Vec<BellGroupRuntime>,
     vram_broker: Arc<VramBroker>,
     vram_owner_id: ArenaOwnerId,
     is_shared_vram_broker: bool,
@@ -4212,7 +4215,6 @@ impl HybridMoeGgufModel {
         let (
             expert_store,
             disk_fallback,
-            shared_bell,
             bell_groups,
             expert_vmm,
             expert_sb_bytes,
@@ -4222,10 +4224,16 @@ impl HybridMoeGgufModel {
             elastic_cap_slabs,
             expert_ptrs_buf,
         ) = if num_moe_layers > 0 && meta.num_experts > 0 {
+            let shared_uring = match opts.shared_uring {
+                Some(ref u) => Arc::clone(u),
+                None => SharedUringDiskFallback::new_arc().map_err(|e| {
+                    ModelError::InvalidConfig(format!("SharedUringDiskFallback init: {e}"))
+                })?,
+            };
             let fallback = Arc::new(GgufExpertDiskFallback::new(
                 expert_specs,
                 meta.num_experts,
-                opts.shared_uring.clone(),
+                shared_uring,
             ));
             let page = system_page_size().max(4096) as usize;
             let total_expert_bytes = num_moe_layers
@@ -4286,15 +4294,7 @@ impl HybridMoeGgufModel {
                 total_load_bytes = total_load_bytes.saturating_add(loaded_exp);
             }
 
-            let bell = match opts.shared_bell {
-                Some(b) => b,
-                None => {
-                    let caps = HardwareCaps::detect();
-                    SharedMoeBell::from_topology(&caps.cpu).map_err(|e| {
-                        ModelError::InvalidConfig(format!("SharedMoeBell init: {e}"))
-                    })?
-                }
-            };
+            let bell = resolve_or_spawn_shared_bell(opts.shared_bell.as_ref(), None, None)?;
 
             let payload_elems =
                 (DEFAULT_BELL_MAX_TASKS * 2 * meta.model_config.hidden_size).max(4096);
@@ -4439,7 +4439,6 @@ impl HybridMoeGgufModel {
             (
                 Some(store),
                 Some(fallback),
-                Some(bell),
                 bell_groups,
                 expert_vmm,
                 expert_sb_bytes,
@@ -4457,7 +4456,6 @@ impl HybridMoeGgufModel {
                 TwoSidedSuperblockArena::new(expert_vmm.base_ptr(), 0, expert_sb_bytes);
             let expert_cache = ExpertCacheBank::new(0, 0, 0, K_VICTIM_HALF_LIFE);
             (
-                None,
                 None,
                 None,
                 Vec::new(),
@@ -4579,10 +4577,9 @@ impl HybridMoeGgufModel {
             ple_state,
             num_moe_layers,
             expert_blob_bytes,
+            bell_groups,
             expert_store,
             disk_fallback,
-            _shared_bell: shared_bell,
-            bell_groups,
             vram_broker,
             vram_owner_id,
             is_shared_vram_broker,
@@ -4818,10 +4815,7 @@ impl HybridMoeGgufModel {
     }
 
     pub fn bell_stats(&self) -> Option<BellStats> {
-        self.bell_groups
-            .first()
-            .map(|g| g.reg.stats())
-            .or_else(|| self._shared_bell.as_ref().map(|b| b.stats()))
+        self.bell_groups.first().map(|g| g.reg.stats())
     }
 
     pub fn dense_vram_bytes(&self) -> usize {
@@ -12328,7 +12322,7 @@ mod tests {
     use super::*;
     use crate::backend::EncodedMedia;
     use caldera_cuda::{SharedDeviceRuntime, VramBrokerConfig};
-    use caldera_hal::HostMemoryBrokerConfig;
+    use caldera_hal::{HardwareCaps, HostMemoryBrokerConfig};
     use std::sync::atomic::AtomicU64;
 
     static HYB_UNIT_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -12483,7 +12477,7 @@ mod tests {
             down_wf: WeightFormat::Q8_0,
         };
         let uring = SharedUringDiskFallback::new_arc().unwrap();
-        let fb = GgufExpertDiskFallback::new(vec![spec], n_exp, Some(uring));
+        let fb = GgufExpertDiskFallback::new(vec![spec], n_exp, uring);
 
         let mut single0 = vec![0u8; blob_bytes];
         let mut single2 = vec![0u8; blob_bytes];
@@ -12499,6 +12493,17 @@ mod tests {
         }
         assert_eq!(batch0, single0);
         assert_eq!(batch2, single2);
+
+        let mut multi0 = vec![0x11u8; blob_bytes];
+        let mut multi2 = vec![0x22u8; blob_bytes];
+        {
+            let mut reqs: [(usize, usize, &mut [u8]); 2] =
+                [(0, 0, &mut multi0), (0, 2, &mut multi2)];
+            let got = fb.read_experts_multi_layer(&mut reqs).unwrap();
+            assert_eq!(got, 2 * blob_bytes);
+        }
+        assert_eq!(multi0, single0);
+        assert_eq!(multi2, single2);
 
         std::fs::write(&dn_path, &dn_data[..dn_data.len() - 16]).unwrap();
         let mut short0 = vec![0u8; blob_bytes];

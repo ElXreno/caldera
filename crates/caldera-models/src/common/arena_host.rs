@@ -13,7 +13,8 @@ use caldera_cuda::{
 use caldera_formats::{BasaltFile, BasaltTensorMeta, ExpertsLayout};
 use caldera_hal::{DType, RamBudgetController, log_warn, read_mem_snapshot};
 use caldera_io::{
-    DIRECT_IO_ALIGN, DirectFile, DirectReadPool, DirectUringReader, SpanPostCallback,
+    DIRECT_IO_ALIGN, DirectFile, DirectReadPool, DirectUringReader, SharedUringDiskFallback,
+    SpanPostCallback,
 };
 use caldera_kv::ExpertCacheBank;
 use serde::{Deserialize, Serialize};
@@ -22,7 +23,7 @@ use std::fs::{self, File};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -425,27 +426,52 @@ pub fn upload_dense_slab_from_basalt(
     Ok(dense_disk_bytes)
 }
 
-pub struct BasaltUringDiskFallback {
+pub struct BasaltDiskFallback {
+    shared: Arc<SharedUringDiskFallback>,
     exp_part_path: PathBuf,
     exp_sec_offset: u64,
     layout: ExpertsLayout,
     experts_per_chunk: usize,
     chunks_per_layer: usize,
     post_permute: Option<SpanPostCallback>,
-    direct_pool: OnceLock<Result<Arc<DirectReadPool>, String>>,
 }
 
-impl BasaltUringDiskFallback {
-    pub fn start(
+impl BasaltDiskFallback {
+    pub fn new(
+        shared: Arc<SharedUringDiskFallback>,
+        exp_part_path: PathBuf,
+        exp_sec_offset: u64,
+        layout: ExpertsLayout,
+        experts_per_chunk: usize,
+        chunks_per_layer: usize,
+        down_colmajor_geom: Option<DownColmajorGeom>,
+    ) -> Self {
+        let post_permute = down_colmajor_geom.map(|geom| {
+            Arc::new(move |buf: &mut [u8]| {
+                permute_expert_blob_down_colmajor(buf, geom);
+            }) as SpanPostCallback
+        });
+        Self {
+            shared,
+            exp_part_path,
+            exp_sec_offset,
+            layout,
+            experts_per_chunk,
+            chunks_per_layer,
+            post_permute,
+        }
+    }
+
+    pub fn from_basalt(
+        shared: Arc<SharedUringDiskFallback>,
         basalt: &BasaltFile,
-        _io_core: Option<usize>,
-        _staging_bytes: usize,
+        experts_per_chunk: usize,
+        chunks_per_layer: usize,
         down_colmajor_geom: Option<DownColmajorGeom>,
     ) -> Result<Self, ModelError> {
         let exp_sec = basalt
             .section("experts")
-            .ok_or_else(|| ModelError::InvalidConfig("basalt missing experts section".into()))?
-            .clone();
+            .ok_or_else(|| ModelError::InvalidConfig("basalt missing experts section".into()))?;
         let exp_part_path = basalt
             .part_path(exp_sec.part)
             .ok_or_else(|| ModelError::InvalidConfig("missing experts part".into()))?
@@ -454,36 +480,18 @@ impl BasaltUringDiskFallback {
             .experts_layout
             .clone()
             .ok_or_else(|| ModelError::InvalidConfig("basalt missing experts.layout".into()))?;
-        let experts_per_chunk =
-            usize::try_from(caldera_formats::HOST_VMM_CHUNK_BYTES / layout.entries[0].blob_bytes)
-                .unwrap_or(1)
-                .max(1);
-        let chunks_per_layer = layout.n_expert.div_ceil(experts_per_chunk);
-        let post_permute = down_colmajor_geom.map(|geom| {
-            Arc::new(move |buf: &mut [u8]| {
-                permute_expert_blob_down_colmajor(buf, geom);
-            }) as SpanPostCallback
-        });
-
-        Ok(Self {
+        Ok(Self::new(
+            shared,
             exp_part_path,
-            exp_sec_offset: exp_sec.offset,
+            exp_sec.offset,
             layout,
             experts_per_chunk,
             chunks_per_layer,
-            post_permute,
-            direct_pool: OnceLock::new(),
-        })
+            down_colmajor_geom,
+        ))
     }
 
-    fn pool(&self) -> Result<&Arc<DirectReadPool>, CudaError> {
-        self.direct_pool
-            .get_or_init(|| DirectReadPool::new_arc().map_err(|e| e.to_string()))
-            .as_ref()
-            .map_err(|e| CudaError::InvalidArg(format!("failed to init DirectReadPool: {e}")))
-    }
-
-    fn read_chunk_into_slice(&self, chunk_idx: usize, dst: &mut [u8]) -> Result<usize, CudaError> {
+    pub fn read_chunk(&self, chunk_idx: usize, dst: &mut [u8]) -> Result<usize, CudaError> {
         let layer = chunk_idx / self.chunks_per_layer;
         let chunk_in_layer = chunk_idx % self.chunks_per_layer;
         let entry = self
@@ -503,40 +511,27 @@ impl BasaltUringDiskFallback {
         if total_bytes == 0 {
             return Ok(0);
         }
-        let pool = self.pool()?;
         let base_off = self.exp_sec_offset + entry.offset + (e_start as u64) * entry.blob_bytes;
-        let path = self.exp_part_path.as_path();
-        let mut spans: Vec<(&Path, u64, &mut [u8])> = dst[..total_bytes]
+        let mut spans: Vec<(u64, &mut [u8])> = dst[..total_bytes]
             .chunks_exact_mut(blob_bytes)
             .enumerate()
-            .map(|(i, slice)| (path, base_off + (i as u64) * entry.blob_bytes, slice))
+            .map(|(i, slice)| (base_off + (i as u64) * entry.blob_bytes, slice))
             .collect();
-        let got = pool
-            .read_spans_parallel_with_post(&mut spans, 16, self.post_permute.clone())
-            .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
+        let got = self.shared.read_spans_into_slices_with_post(
+            &self.exp_part_path,
+            &mut spans,
+            self.post_permute.clone(),
+        )?;
         if got < total_bytes {
             return Err(CudaError::InvalidArg(format!(
-                "short chunk read: got {got} < {total_bytes}"
+                "short shared chunk read: got {got} < {total_bytes}"
             )));
         }
         Ok(total_bytes)
     }
-
-    pub fn read_chunk(&self, chunk_idx: usize, dst: &mut [u8]) -> Result<usize, CudaError> {
-        self.read_chunk_into_slice(chunk_idx, dst)
-    }
-
-    pub fn read_chunk_mmap(
-        &self,
-        chunk_idx: usize,
-        mut buf: HostMmapBuffer,
-    ) -> Result<(usize, HostMmapBuffer), CudaError> {
-        let got = self.read_chunk_into_slice(chunk_idx, buf.as_mut_slice())?;
-        Ok((got, buf))
-    }
 }
 
-impl HostExpertDiskFallback for BasaltUringDiskFallback {
+impl HostExpertDiskFallback for BasaltDiskFallback {
     fn read_expert(
         &self,
         layer: usize,
@@ -559,14 +554,15 @@ impl HostExpertDiskFallback for BasaltUringDiskFallback {
             ));
         }
         let off = self.exp_sec_offset + entry.offset + (expert_id as u64) * entry.blob_bytes;
-        let pool = self.pool()?;
-        let mut spans = [(self.exp_part_path.as_path(), off, &mut dst[..blob_bytes])];
-        let got = pool
-            .read_spans_parallel_with_post(&mut spans, 8, self.post_permute.clone())
-            .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
+        let mut spans = [(off, &mut dst[..blob_bytes])];
+        let got = self.shared.read_spans_into_slices_with_post(
+            &self.exp_part_path,
+            &mut spans,
+            self.post_permute.clone(),
+        )?;
         if got < blob_bytes {
             return Err(CudaError::InvalidArg(format!(
-                "short expert read: got {got} < {blob_bytes}"
+                "short shared expert read: got {got} < {blob_bytes}"
             )));
         }
         Ok(blob_bytes)
@@ -589,8 +585,7 @@ impl HostExpertDiskFallback for BasaltUringDiskFallback {
             .len()
             .checked_mul(blob_bytes)
             .ok_or_else(|| CudaError::InvalidArg("expert batch byte count overflow".into()))?;
-        let path = self.exp_part_path.as_path();
-        let mut spans: Vec<(&Path, u64, &mut [u8])> = Vec::with_capacity(reqs.len());
+        let mut spans: Vec<(u64, &mut [u8])> = Vec::with_capacity(reqs.len());
         for (expert_id, dst) in reqs.iter_mut() {
             if *expert_id >= self.layout.n_expert {
                 return Err(CudaError::InvalidArg(format!(
@@ -603,17 +598,16 @@ impl HostExpertDiskFallback for BasaltUringDiskFallback {
                 ));
             }
             let off = self.exp_sec_offset + entry.offset + (*expert_id as u64) * entry.blob_bytes;
-            spans.push((path, off, &mut dst[..blob_bytes]));
+            spans.push((off, &mut dst[..blob_bytes]));
         }
-        spans.sort_unstable_by_key(|s| s.1);
-        let pool = self.pool()?;
-        let target_parts = (spans.len() * 4).clamp(4, 32);
-        let got = pool
-            .read_spans_parallel_with_post(&mut spans, target_parts, self.post_permute.clone())
-            .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
+        let got = self.shared.read_spans_into_slices_with_post(
+            &self.exp_part_path,
+            &mut spans,
+            self.post_permute.clone(),
+        )?;
         if got < expected {
             return Err(CudaError::InvalidArg(format!(
-                "short expert batch read: got {got} < {expected}"
+                "short shared expert batch read: got {got} < {expected}"
             )));
         }
         Ok(expected)
@@ -626,8 +620,7 @@ impl HostExpertDiskFallback for BasaltUringDiskFallback {
         if reqs.is_empty() {
             return Ok(0);
         }
-        let path = self.exp_part_path.as_path();
-        let mut spans: Vec<(&Path, u64, &mut [u8])> = Vec::with_capacity(reqs.len());
+        let mut spans: Vec<(u64, &mut [u8])> = Vec::with_capacity(reqs.len());
         let mut expected = 0usize;
         for (layer, expert_id, dst) in reqs.iter_mut() {
             let entry = self
@@ -646,18 +639,17 @@ impl HostExpertDiskFallback for BasaltUringDiskFallback {
                 ));
             }
             let off = self.exp_sec_offset + entry.offset + (*expert_id as u64) * entry.blob_bytes;
-            spans.push((path, off, &mut dst[..blob_bytes]));
+            spans.push((off, &mut dst[..blob_bytes]));
             expected = expected.saturating_add(blob_bytes);
         }
-        spans.sort_unstable_by_key(|s| s.1);
-        let pool = self.pool()?;
-        let target_parts = (spans.len() * 4).clamp(4, 32);
-        let got = pool
-            .read_spans_parallel_with_post(&mut spans, target_parts, self.post_permute.clone())
-            .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
+        let got = self.shared.read_spans_into_slices_with_post(
+            &self.exp_part_path,
+            &mut spans,
+            self.post_permute.clone(),
+        )?;
         if got < expected {
             return Err(CudaError::InvalidArg(format!(
-                "short multi-layer expert read: got {got} < {expected}"
+                "short shared multi-layer expert read: got {got} < {expected}"
             )));
         }
         Ok(expected)
@@ -668,7 +660,7 @@ pub fn load_host_vmm_experts_from_basalt(
     rt: impl CudaRuntimeRef,
     basalt: &BasaltFile,
     expert_store: &HostVmmExpertStore,
-    disk_fallback: &BasaltUringDiskFallback,
+    disk_fallback: &BasaltDiskFallback,
     initial_chunks: usize,
     down_colmajor_geom: Option<DownColmajorGeom>,
 ) -> Result<u64, ModelError> {

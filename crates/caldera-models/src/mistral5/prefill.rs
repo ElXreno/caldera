@@ -675,7 +675,7 @@ impl Mistral5Model {
         if let Some(ref bell) = self.bell
             && bell.done_seq() != cur_seq
         {
-            bell.wait_done(cur_seq);
+            bell.wait_done_checked(cur_seq)?;
         }
         let bank_elems = 2 * self.bell_bank_tasks * exp_lat;
         let lat_base = bank * bank_elems;
@@ -3322,11 +3322,10 @@ impl Mistral5Model {
         self.draft_vocab.observe_tokens(tokens);
         self.phase_profile.prefill_calls += 1;
         self.phase_profile.prefill_tokens += tokens.len() as u64;
-        let num_exp_layers = self.expert_cache.num_layers();
         let prefill_bell_before = self
             .bell
             .as_ref()
-            .map(|b| b.layer_stats(num_exp_layers))
+            .map(|b| b.layer_stats())
             .unwrap_or_default();
         let sync_phases = self.profile_gpu_phases;
 
@@ -5057,7 +5056,7 @@ impl Mistral5Model {
             let prefill_bell_after = self
                 .bell
                 .as_ref()
-                .map(|b| b.layer_stats(num_exp_layers))
+                .map(|b| b.layer_stats())
                 .unwrap_or_default();
             for (l, dst) in self.prefill_bell_layer_disk_misses.iter_mut().enumerate() {
                 let b = prefill_bell_before.get(l).map_or(0, |s| s.disk_fallbacks);

@@ -1052,7 +1052,7 @@ impl Mistral5Model {
                         self.ring_ev.synchronize()?;
                         if let Some(ref bell) = self.bell {
                             bell.wake_if_sleeping();
-                            bell.wait_done(expected_seq);
+                            bell.wait_done_checked(expected_seq)?;
                         }
                     }
                 }

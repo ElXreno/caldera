@@ -2,16 +2,15 @@ use super::aux_kernels::AuxKernelLib;
 use super::{
     ActivationScratch, BASE_SCRATCH_CHUNK, BELL_PREFILL_BANK_TASKS, BlockWeightPtrs,
     GpuTimestampProfile, MAX_BATCH, MAX_DRAFT_CHAIN_DEPTH, MAX_GRAPH_TOKENS, MAX_LOGITS_BATCH,
-    MAX_PROMPT_CHUNK, MAX_VERIFY_REPLAY, MISTRAL5_CUSTOM_SLOT_WEIGHTS, Mistral5Bell,
-    Mistral5DiskFallback, Mistral5LoadOptions, Mistral5Model, Mistral5PhaseProfile,
-    Mistral5VheadStats, Mistral5VisionState, MoeWeightPtrs, MtpWeightPtrs, SeqRuntimeState,
-    SharedBasaltDiskFallback, StepParamBuffers, SubPhaseTimers, VisionEncoder, VisionEncoderConfig,
-    VisionMediaCache,
+    MAX_PROMPT_CHUNK, MAX_VERIFY_REPLAY, MISTRAL5_CUSTOM_SLOT_WEIGHTS, Mistral5LoadOptions,
+    Mistral5Model, Mistral5PhaseProfile, Mistral5VheadStats, Mistral5VisionState, MoeWeightPtrs,
+    MtpWeightPtrs, SeqRuntimeState, StepParamBuffers, SubPhaseTimers, VisionEncoder,
+    VisionEncoderConfig, VisionMediaCache,
 };
 use crate::backend::{ModelTopology, PosEncodingKind, SideTableSchema};
 use crate::common::adapters::{RuntimeAdapterSlots, compute_adapter_identity_hash};
 use crate::common::arena_host::{
-    BasaltUringDiskFallback, DEFAULT_DEMAND_EMBD_CACHE_ROWS, DensePlanner, HostTokenEmbd,
+    BasaltDiskFallback, DEFAULT_DEMAND_EMBD_CACHE_ROWS, DensePlanner, HostTokenEmbd,
     capture_mem_audit, ensure_two_sided_kv_sbs_mapped, lend_free_sbs_to_experts,
     load_host_vmm_experts_from_basalt_with_fallback, reclaim_expert_sbs,
     two_sided_kv_sbs_need_mapping, upload_dense_slab_from_basalt, usable_live_vmm_slabs,
@@ -19,8 +18,8 @@ use crate::common::arena_host::{
 use crate::common::kv::{PrefixBundleDims, park_prefix_block_common, restore_prefix_block_common};
 use crate::common::moe::{
     HostBrokerRegistration, HostExpertStoreEvictor, VramOwnerGuard, WarmShadowEvictor,
-    adjust_vram_slot_weights_for_host_residency, create_moe_bell_for_store,
-    detect_mxfp4_down_colmajor, poll_and_sync_promotions_common, register_store_on_shared_bell,
+    adjust_vram_slot_weights_for_host_residency, detect_mxfp4_down_colmajor,
+    poll_and_sync_promotions_common, register_store_on_shared_bell, resolve_or_spawn_shared_bell,
     schedule_async_promotions_common, seed_expert_cache_to_vram,
 };
 use crate::common::spec::{DRAFT_VOCAB_DYN_CAP, DraftVocabState, kept_token_count};
@@ -45,6 +44,7 @@ use caldera_formats::{Abl4File, BasaltFile, DenseLoraFile, ExpertLayoutTable, We
 use caldera_hal::{
     DType, EvictionTier, HardwareCaps, RamBudgetController, log_info, read_mem_snapshot,
 };
+use caldera_io::SharedUringDiskFallback;
 use caldera_kv::{
     AsyncPromotionOp, BlockHash, CachePhase, ExpertCacheBank, GdpCheckpointHandle,
     GdpCheckpointPool, K_VICTIM_HALF_LIFE, KvPageHandle, KvPageLayout, KvSlotKind, KvSlotSchema,
@@ -1026,38 +1026,24 @@ impl Mistral5Model {
         load_mem_checkpoints.push(capture_mem_audit("after_host_vmm_va_reserve", Some(&rt)));
 
         let caps = HardwareCaps::detect();
-        let io_core = opts.io_core.or_else(|| caps.cpu.e_cores.first().copied());
-        let worker_cores = opts
-            .moe_worker_cores
-            .clone()
-            .unwrap_or_else(|| caps.cpu.moe_worker_cores());
-
         let down_colmajor_geom = detect_mxfp4_down_colmajor(
             expert_up_bytes,
             m5_config.expert_latent_length,
             m5_config.expert_feed_forward_length,
         );
-        let disk_fallback = if let Some(ref shared_uring) = opts.shared_uring {
-            let exp_sec = basalt.section("experts").ok_or_else(|| {
-                ModelError::InvalidConfig("basalt missing experts section".into())
-            })?;
-            let exp_part_path = basalt
-                .part_path(exp_sec.part)
-                .ok_or_else(|| ModelError::InvalidConfig("missing experts part".into()))?
-                .to_path_buf();
-            Mistral5DiskFallback::Shared(Arc::new(SharedBasaltDiskFallback::new(
-                Arc::clone(shared_uring),
-                exp_part_path,
-                exp_sec.offset,
-                layout.clone(),
-                expert_store.experts_per_chunk(),
-                expert_store.chunks_per_layer(),
-                down_colmajor_geom,
-            )))
-        } else {
-            let fb = BasaltUringDiskFallback::start(&basalt, io_core, 4 << 20, down_colmajor_geom)?;
-            Mistral5DiskFallback::Private(Arc::new(fb))
+        let shared_uring = match opts.shared_uring {
+            Some(ref u) => Arc::clone(u),
+            None => SharedUringDiskFallback::new_arc().map_err(|e| {
+                ModelError::InvalidConfig(format!("SharedUringDiskFallback init: {e}"))
+            })?,
         };
+        let disk_fallback = Arc::new(BasaltDiskFallback::from_basalt(
+            shared_uring,
+            &basalt,
+            expert_store.experts_per_chunk(),
+            expert_store.chunks_per_layer(),
+            down_colmajor_geom,
+        )?);
 
         let active_host_vmm_bytes = expert_store
             .reserved_bytes()
@@ -1942,7 +1928,7 @@ impl Mistral5Model {
             seed_expert_cache_to_vram(
                 &rt,
                 &expert_store,
-                &disk_fallback,
+                disk_fallback.as_ref(),
                 seeded_slots,
                 expert_blob_bytes,
             )?;
@@ -2057,29 +2043,19 @@ impl Mistral5Model {
                 0,
             )?;
 
-            let bell = if let Some(ref shared_bell) = opts.shared_bell {
-                let reg = register_store_on_shared_bell(
-                    shared_bell,
-                    &bell_ctrl,
-                    &bell_payload,
-                    Arc::clone(&expert_store),
-                    disk_fallback.as_dyn(),
-                    down_colmajor_geom.is_some(),
-                )?;
-                Mistral5Bell::Shared(reg)
-            } else {
-                let private_bell = create_moe_bell_for_store(
-                    &caps,
-                    &bell_ctrl,
-                    &bell_payload,
-                    Arc::clone(&expert_store),
-                    disk_fallback.as_dyn(),
-                    expert_blob_bytes,
-                    worker_cores,
-                    down_colmajor_geom.is_some(),
-                )?;
-                Mistral5Bell::Private(Box::new(private_bell))
-            };
+            let shared_bell = resolve_or_spawn_shared_bell(
+                opts.shared_bell.as_ref(),
+                Some(&caps),
+                opts.moe_worker_cores.as_deref(),
+            )?;
+            let bell = register_store_on_shared_bell(
+                &shared_bell,
+                &bell_ctrl,
+                &bell_payload,
+                Arc::clone(&expert_store),
+                Arc::clone(&disk_fallback) as Arc<dyn HostExpertDiskFallback>,
+                down_colmajor_geom.is_some(),
+            )?;
 
             let ring_ev = OwnedCuEvent::new_blocking(&rt)?;
             let mut ring_evs = Vec::with_capacity(n_moe.max(1));
@@ -2398,7 +2374,7 @@ impl Mistral5Model {
                     &format!("{}:experts", model.m5_config.name),
                     Arc::new(HostExpertStoreEvictor::new(
                         Arc::clone(&model.expert_store),
-                        model.disk_fallback.as_dyn(),
+                        Arc::clone(&model.disk_fallback) as Arc<dyn HostExpertDiskFallback>,
                         desired_host_vmm_bytes,
                         Arc::clone(&model.is_demoted),
                         Arc::clone(&alive),
@@ -4182,7 +4158,7 @@ impl Mistral5Model {
             self.promo_stream.raw(),
             &self.promo_comp_ev,
             &self.expert_store,
-            &self.disk_fallback,
+            self.disk_fallback.as_ref(),
             &mut self.expert_cache,
             &mut self.in_flight_promotions,
             self.expert_blob_bytes,
@@ -4863,7 +4839,7 @@ impl Mistral5Model {
         seed_expert_cache_to_vram(
             &self.rt,
             &self.expert_store,
-            &self.disk_fallback,
+            self.disk_fallback.as_ref(),
             seeded_slots,
             expert_blob_bytes,
         )?;

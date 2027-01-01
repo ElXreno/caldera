@@ -4,14 +4,12 @@ use crate::common::arena_host::{
 };
 use crate::common::moe::{
     HostBrokerRegistration, HostExpertStoreEvictor, InFlightPromotionBatch, SharedBellRegistration,
-    WarmShadowEvictor, build_bell_weight_source, register_store_on_shared_bell_with_kind,
+    WarmShadowEvictor, register_store_on_shared_bell_with_kind, resolve_or_spawn_shared_bell,
     seed_expert_cache_to_vram,
 };
 use crate::common::{TENSOR_ALIGN, align_up};
 use crate::deepseek_v4::{DeepSeekV4LoadOptions, DeepSeekV4PhaseProfile};
-use caldera_cpu::{
-    BellControlBlock, BellExpertKind, Exl3RateClassBell, MoeBell, bf16_to_f32, f16_to_f32,
-};
+use caldera_cpu::{BellControlBlock, BellExpertKind, Exl3RateClassBell, bf16_to_f32, f16_to_f32};
 use caldera_cuda::{
     ArenaOwnerId, BrokeredVmmArena, CuDevicePtr, CuStream, CudaError, CudaRuntime,
     DeepSeekV4Kernels, Ds41DenseLoraAddParams, Ds41DenseWeightFormat, Ds41Exl3RateDesc,
@@ -26,7 +24,7 @@ use caldera_formats::{
     Exl3ExpertMirrorFile, Exl3PackFile, FormatError, GgufFile, GgufTensorMeta,
     read_expert_rank_bin_checked,
 };
-use caldera_hal::{DType, EvictionTier, HardwareCaps, RamBudgetController, read_mem_snapshot};
+use caldera_hal::{DType, EvictionTier, RamBudgetController, read_mem_snapshot};
 use caldera_io::{DIRECT_IO_ALIGN, DirectReadPool, SharedUringDiskFallback};
 use caldera_kv::{ExpertCacheBank, K_VICTIM_HALF_LIFE, SeededSlot};
 use std::collections::HashMap;
@@ -649,52 +647,29 @@ impl HostExpertDiskFallback for Exl3DiskFallback {
     }
 }
 
-pub enum Ds41BellDispatcher {
-    Shared {
-        reg: SharedBellRegistration,
-        _ctrl: MappedBellBuffer,
-        _payload: MappedBellBuffer,
-        payload_elems: usize,
-        seq: u32,
-    },
-    Standalone {
-        bell: MoeBell,
-        _ctrl: MappedBellBuffer,
-        _payload: MappedBellBuffer,
-        payload_elems: usize,
-        seq: u32,
-    },
+pub struct Ds41BellDispatcher {
+    reg: SharedBellRegistration,
+    _ctrl: MappedBellBuffer,
+    _payload: MappedBellBuffer,
+    payload_elems: usize,
+    seq: u32,
 }
 
 impl Ds41BellDispatcher {
     pub fn payload_elems(&self) -> usize {
-        match self {
-            Self::Shared { payload_elems, .. } | Self::Standalone { payload_elems, .. } => {
-                *payload_elems
-            }
-        }
+        self.payload_elems
     }
 
     pub fn write_payload_f32(&self, elem_offset: usize, src: &[f32]) -> Result<(), ModelError> {
-        match self {
-            Self::Shared { reg, .. } => reg
-                .write_payload_f32(elem_offset, src)
-                .map_err(|e| ModelError::InvalidConfig(e.to_string())),
-            Self::Standalone { bell, .. } => bell
-                .write_payload_f32(elem_offset, src)
-                .map_err(|e| ModelError::InvalidConfig(e.to_string())),
-        }
+        self.reg
+            .write_payload_f32(elem_offset, src)
+            .map_err(|e| ModelError::InvalidConfig(e.to_string()))
     }
 
     pub fn read_payload_f32(&self, elem_offset: usize, dst: &mut [f32]) -> Result<(), ModelError> {
-        match self {
-            Self::Shared { reg, .. } => reg
-                .read_payload_f32(elem_offset, dst)
-                .map_err(|e| ModelError::InvalidConfig(e.to_string())),
-            Self::Standalone { bell, .. } => bell
-                .read_payload_f32(elem_offset, dst)
-                .map_err(|e| ModelError::InvalidConfig(e.to_string())),
-        }
+        self.reg
+            .read_payload_f32(elem_offset, dst)
+            .map_err(|e| ModelError::InvalidConfig(e.to_string()))
     }
 
     pub fn dispatch_and_wait_host(
@@ -705,44 +680,27 @@ impl Ds41BellDispatcher {
         clamp: f32,
         tasks: Vec<caldera_cpu::BellExpertTask>,
     ) -> Result<(), ModelError> {
-        match self {
-            Self::Shared { reg, seq, .. } => {
-                *seq = seq.wrapping_add(1);
-                if *seq == 0 {
-                    *seq = 1;
-                }
-                let s = *seq;
-                reg.dispatch_host_async(layer, latent_dim, hidden_dim, clamp, tasks, s)
-                    .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
-                reg.wait_done(s)
-                    .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
-                if reg
-                    .control_snapshot()
-                    .is_some_and(|snap| snap.status == caldera_cpu::BELL_STATUS_ERROR)
-                {
-                    return Err(ModelError::InvalidConfig(
-                        "SharedMoeBell reported BELL_STATUS_ERROR on EXL3 dispatch".into(),
-                    ));
-                }
-                Ok(())
-            }
-            Self::Standalone { bell, seq, .. } => {
-                *seq = seq.wrapping_add(1);
-                if *seq == 0 {
-                    *seq = 1;
-                }
-                let s = *seq;
-                bell.dispatch_host_async(layer, latent_dim, hidden_dim, clamp, tasks, s)
-                    .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
-                let _ = bell.wait_done(s);
-                if bell.control_snapshot().status == caldera_cpu::BELL_STATUS_ERROR {
-                    return Err(ModelError::InvalidConfig(
-                        "MoeBell reported BELL_STATUS_ERROR on EXL3 dispatch".into(),
-                    ));
-                }
-                Ok(())
-            }
+        self.seq = self.seq.wrapping_add(1);
+        if self.seq == 0 {
+            self.seq = 1;
         }
+        let s = self.seq;
+        self.reg
+            .dispatch_host_async(layer, latent_dim, hidden_dim, clamp, tasks, s)
+            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+        self.reg
+            .wait_done(s)
+            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+        if self
+            .reg
+            .control_snapshot()
+            .is_some_and(|snap| snap.status == caldera_cpu::BELL_STATUS_ERROR)
+        {
+            return Err(ModelError::InvalidConfig(
+                "SharedMoeBell reported BELL_STATUS_ERROR on EXL3 dispatch".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -2788,48 +2746,22 @@ pub fn init_arena_and_hybrid_experts(
         expert_buckets: Arc::clone(&rate_buckets_host),
         experts_per_layer: meta.num_experts,
     };
-    let bell = if let Some(ref sb) = opts.shared_bell {
-        let reg = register_store_on_shared_bell_with_kind(
-            sb,
-            &bell_ctrl,
-            &bell_payload,
-            Arc::clone(&expert_store),
-            Arc::clone(&disk_fallback) as Arc<dyn HostExpertDiskFallback>,
-            false,
-            bell_kind,
-        )?;
-        Ds41BellDispatcher::Shared {
-            _ctrl: bell_ctrl,
-            _payload: bell_payload,
-            reg,
-            payload_elems,
-            seq: 0,
-        }
-    } else {
-        let caps = HardwareCaps::detect();
-        let region = bell_ctrl.as_bell_region(&bell_payload)?;
-        let source = build_bell_weight_source(
-            Arc::clone(&expert_store),
-            Arc::clone(&disk_fallback) as Arc<dyn HostExpertDiskFallback>,
-            max_blob_bytes,
-        );
-        let cores = caps.cpu.moe_worker_cores();
-        let mb = MoeBell::with_cores_and_kind(
-            region,
-            cores,
-            20,
-            caps.cpu.umwait_max_time,
-            source,
-            bell_kind,
-        )
-        .map_err(|e| ModelError::InvalidConfig(format!("MoeBell Exl3Swiglu init failed: {e}")))?;
-        Ds41BellDispatcher::Standalone {
-            _ctrl: bell_ctrl,
-            _payload: bell_payload,
-            bell: mb,
-            payload_elems,
-            seq: 0,
-        }
+    let shared_bell = resolve_or_spawn_shared_bell(opts.shared_bell.as_ref(), None, None)?;
+    let reg = register_store_on_shared_bell_with_kind(
+        &shared_bell,
+        &bell_ctrl,
+        &bell_payload,
+        Arc::clone(&expert_store),
+        Arc::clone(&disk_fallback) as Arc<dyn HostExpertDiskFallback>,
+        false,
+        bell_kind,
+    )?;
+    let bell = Ds41BellDispatcher {
+        reg,
+        _ctrl: bell_ctrl,
+        _payload: bell_payload,
+        payload_elems,
+        seq: 0,
     };
 
     let rate_descs_gpu = GpuBuffer::alloc(rt, rate_descs_bytes.len().max(256))?;
