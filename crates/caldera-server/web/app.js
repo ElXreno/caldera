@@ -1,6 +1,9 @@
 (function () {
   const MAX_SPARK = 60;
   const MAX_LOGS = 500;
+  const ACTIVE_PREVIEW_CAP = 16384;
+  const UI_FLUSH_MS = 80;
+  const RESYNC_MIN_INTERVAL_MS = 1000;
 
   const appState = {
     decodeSeries: [],
@@ -13,7 +16,72 @@
     autoScrollLogs: true,
     sse: null,
     reconnectTimer: null,
+    dirtyActiveReqs: new Set(),
+    dirtyLogs: false,
+    pendingDecodeVal: null,
+    pendingPrefill: null,
+    flushTimer: null,
+    flushRaf: 0,
+    fetchStateInFlight: false,
+    fetchStateQueued: false,
+    lastResyncAt: 0,
   };
+
+  function isConsoleActive() {
+    const view = document.getElementById("view-console");
+    return !!(view && view.classList.contains("active"));
+  }
+
+  function isConsoleTabActive(tabId) {
+    if (!isConsoleActive()) return false;
+    const pane = document.getElementById(tabId);
+    return !!(pane && pane.classList.contains("active"));
+  }
+
+  function scheduleFlush() {
+    if (document.hidden) return;
+    if (appState.flushTimer || appState.flushRaf) return;
+    appState.flushTimer = setTimeout(() => {
+      appState.flushTimer = null;
+      appState.flushRaf = requestAnimationFrame(() => {
+        appState.flushRaf = 0;
+        flushPendingUi();
+      });
+    }, UI_FLUSH_MS);
+  }
+
+  function flushPendingUi() {
+    if (document.hidden) return;
+    if (appState.pendingDecodeVal != null) {
+      const decEl = document.getElementById("decode-val");
+      if (decEl) decEl.textContent = fmt(appState.pendingDecodeVal, 1);
+      appState.pendingDecodeVal = null;
+    }
+    if (appState.pendingPrefill) {
+      const p = appState.pendingPrefill;
+      appState.pendingPrefill = null;
+      const preVal = document.getElementById("prefill-val");
+      if (preVal) preVal.textContent = fmt(p.aggPre, 1);
+      const preLbl = document.getElementById("prefill-progress-label");
+      if (preLbl) preLbl.textContent = fmtInt(p.done) + " / " + fmtInt(p.total) + " new";
+      const preBar = document.getElementById("prefill-progress-bar");
+      if (preBar) {
+        const pct = p.total > 0 ? Math.min(100, (p.done / p.total) * 100) : 0;
+        preBar.style.width = pct.toFixed(1) + "%";
+      }
+    }
+    if (appState.dirtyActiveReqs.size > 0 && isConsoleTabActive("ctab-active")) {
+      const ids = Array.from(appState.dirtyActiveReqs);
+      appState.dirtyActiveReqs.clear();
+      for (let i = 0; i < ids.length; i++) {
+        updateActiveRequestCard(ids[i]);
+      }
+    }
+    if (appState.dirtyLogs && isConsoleTabActive("ctab-logs")) {
+      appState.dirtyLogs = false;
+      renderLogs();
+    }
+  }
 
   function esc(str) {
     return String(str == null ? "" : str)
@@ -165,7 +233,7 @@
     }
   }
 
-  function renderTelemetry(data) {
+  function renderTelemetry(data, skipPush) {
     const tel = data.telemetry || {};
     const stats = data.stats || {};
     const dec = Number(data.decode_tok_s || 0);
@@ -177,8 +245,13 @@
     const preTotal = Number(data.prefill_total || 0);
     const preCached = Number(data.prefill_cached || 0);
 
-    pushSeries(appState.decodeSeries, dec);
-    pushSeries(appState.prefillSeries, pre);
+    if (!skipPush) {
+      pushSeries(appState.decodeSeries, dec);
+      pushSeries(appState.prefillSeries, pre);
+    }
+    appState.lastTelActiveReqs = Number(tel.active_requests || 0);
+    appState.lastTelemetry = data;
+    if (document.hidden) return;
 
     document.getElementById("decode-val").textContent = fmt(dec, 1);
     const decPeak = renderSparkline("spark-decode", appState.decodeSeries, "#6c92be", 64);
@@ -230,8 +303,11 @@
     }
 
     if (Array.isArray(data.models)) renderModels(data.models);
-    if (Array.isArray(data.slots)) renderSlots(data.slots);
-    if (data.hardware || data.vram_broker || data.host_memory_broker || data.gpu_scheduler || data.telemetry) {
+    if (Array.isArray(data.slots) && isConsoleTabActive("ctab-slots")) renderSlots(data.slots);
+    if (
+      isConsoleTabActive("ctab-hardware") &&
+      (data.hardware || data.vram_broker || data.host_memory_broker || data.gpu_scheduler || data.telemetry)
+    ) {
       renderHardware(
         data.hardware || {},
         data.vram_broker || null,
@@ -240,7 +316,7 @@
         tel
       );
     }
-    if (data.stats) renderStats(data.stats);
+    if (data.stats && isConsoleTabActive("ctab-stats")) renderStats(data.stats);
   }
 
   function renderModels(models) {
@@ -290,49 +366,41 @@
         );
       })
       .join("");
+  }
 
-    body.querySelectorAll("[data-model-load]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const id = btn.getAttribute("data-model-load");
-        btn.disabled = true;
-        try {
-          await fetch("/api/ui/models/" + encodeURIComponent(id) + "/load", { method: "POST" });
-        } finally {
-          fetchState();
-        }
-      });
-    });
-
-    body.querySelectorAll("[data-model-demote]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const id = btn.getAttribute("data-model-demote");
-        btn.disabled = true;
-        try {
-          await fetch("/api/ui/models/" + encodeURIComponent(id) + "/demote", { method: "POST" });
-        } finally {
-          fetchState();
-        }
-      });
-    });
-
-    body.querySelectorAll("[data-model-unload]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const id = btn.getAttribute("data-model-unload");
-        btn.disabled = true;
-        try {
-          await fetch("/api/ui/models/" + encodeURIComponent(id) + "/unload", { method: "POST" });
-        } finally {
-          fetchState();
-        }
-      });
+  function wireModelActions() {
+    const body = document.getElementById("models-tbody");
+    if (!body) return;
+    body.addEventListener("click", async (ev) => {
+      const target = ev.target && ev.target.closest ? ev.target.closest("button") : null;
+      if (!target || target.disabled) return;
+      let action = null;
+      let id = null;
+      if (target.hasAttribute("data-model-load")) {
+        action = "/load";
+        id = target.getAttribute("data-model-load");
+      } else if (target.hasAttribute("data-model-demote")) {
+        action = "/demote";
+        id = target.getAttribute("data-model-demote");
+      } else if (target.hasAttribute("data-model-unload")) {
+        action = "/unload";
+        id = target.getAttribute("data-model-unload");
+      }
+      if (!action || !id) return;
+      target.disabled = true;
+      try {
+        await fetch("/api/ui/models/" + encodeURIComponent(id) + action, { method: "POST" });
+      } finally {
+        fetchState();
+      }
     });
   }
 
   function appendCappedPreview(cur, delta) {
     const next = (cur || "") + delta;
-    if (next.length <= 163840) return next;
-    const cut = next.indexOf("\n", next.length - 131072);
-    return cut >= 0 && cut < next.length - 1 ? next.slice(cut + 1) : next.slice(-131072);
+    if (next.length <= ACTIVE_PREVIEW_CAP + 4096) return next;
+    const cut = next.indexOf("\n", next.length - ACTIVE_PREVIEW_CAP);
+    return cut >= 0 && cut < next.length - 1 ? next.slice(cut + 1) : next.slice(-ACTIVE_PREVIEW_CAP);
   }
 
   function formatActiveReqPreview(r) {
@@ -341,8 +409,12 @@
     if (r.output) parts.push(r.output);
     if (r.tool_args) parts.push("[tool] " + r.tool_args);
     const text = parts.join("\n");
-    if (text) return text;
-    return r.prefill_total > 0 ? "Prefilling prompt..." : "Waiting for first token...";
+    if (!text) {
+      return r.prefill_total > 0 ? "Prefilling prompt..." : "Waiting for first token...";
+    }
+    if (text.length <= ACTIVE_PREVIEW_CAP) return text;
+    const cut = text.indexOf("\n", text.length - ACTIVE_PREVIEW_CAP);
+    return cut >= 0 && cut < text.length - 1 ? text.slice(cut + 1) : text.slice(-ACTIVE_PREVIEW_CAP);
   }
 
   function formatActiveReqRate(r) {
@@ -777,10 +849,16 @@
   function pushLog(entry) {
     appState.logs.push(entry);
     if (appState.logs.length > MAX_LOGS) appState.logs.shift();
-    renderLogs();
+    appState.dirtyLogs = true;
+    scheduleFlush();
   }
 
   async function fetchState() {
+    if (appState.fetchStateInFlight) {
+      appState.fetchStateQueued = true;
+      return;
+    }
+    appState.fetchStateInFlight = true;
     try {
       const resp = await fetch("/api/ui/state");
       if (!resp.ok) return;
@@ -793,13 +871,28 @@
       if (Array.isArray(snap.active_requests)) {
         snap.active_requests.forEach((r) => appState.activeReqs.set(r.id, r));
       }
+      appState.dirtyActiveReqs.clear();
       if (Array.isArray(snap.recent_logs)) {
         appState.logs = snap.recent_logs.slice(-MAX_LOGS);
       }
       renderTelemetry(snap);
       renderActiveRequests();
-      renderLogs();
-    } catch (_) {}
+      if (isConsoleTabActive("ctab-logs")) {
+        appState.dirtyLogs = false;
+        renderLogs();
+      } else {
+        appState.dirtyLogs = true;
+      }
+    } catch (_) {
+    } finally {
+      appState.fetchStateInFlight = false;
+      if (appState.fetchStateQueued) {
+        appState.fetchStateQueued = false;
+        setTimeout(() => {
+          fetchState();
+        }, 250);
+      }
+    }
   }
 
   function connectSse() {
@@ -867,19 +960,25 @@
         if (data.kind === "tool_args" && data.text) cur.tool_args = appendCappedPreview(cur.tool_args, data.text);
         if (data.win_tok_s != null) cur.win_tok_s = Number(data.win_tok_s);
         if (data.output_tokens != null) cur.output_tokens = Number(data.output_tokens);
-        updateActiveRequestCard(data.id);
+        appState.dirtyActiveReqs.add(data.id);
       }
       const aggDec =
         data.aggregate_tok_s != null ? Number(data.aggregate_tok_s) : sumActiveDecodeTokS();
       if (aggDec > 0) {
-        document.getElementById("decode-val").textContent = fmt(aggDec, 1);
+        appState.pendingDecodeVal = aggDec;
       }
+      scheduleFlush();
       window.CalderaMonitor.handleSseEvent("request_delta", data);
     });
 
     bind("resync", () => {
+      const now = Date.now();
+      if (now - appState.lastResyncAt < RESYNC_MIN_INTERVAL_MS) return;
+      appState.lastResyncAt = now;
       fetchState();
-      window.CalderaMonitor.refreshList();
+      if (!isConsoleActive()) {
+        window.CalderaMonitor.refreshList();
+      }
     });
 
     bind("prefill_progress", (data) => {
@@ -891,20 +990,18 @@
         cur.prefill_done = done;
         cur.prefill_total = total;
         cur.prefill_tok_s = tokS;
-        updateActiveRequestCard(data.id);
+        appState.dirtyActiveReqs.add(data.id);
       }
       const aggPre =
         data.aggregate_tok_s != null ? Number(data.aggregate_tok_s) : sumActivePrefillTokS() || tokS;
-      document.getElementById("prefill-val").textContent = fmt(aggPre, 1);
-      document.getElementById("prefill-progress-label").textContent =
-        fmtInt(done) + " / " + fmtInt(total) + " new";
-      const pct = total > 0 ? Math.min(100, (done / total) * 100) : 0;
-      document.getElementById("prefill-progress-bar").style.width = pct.toFixed(1) + "%";
+      appState.pendingPrefill = { aggPre, done, total };
+      scheduleFlush();
       window.CalderaMonitor.handleSseEvent("prefill_progress", data);
     });
 
     bind("request_finish", (data) => {
       appState.activeReqs.delete(data.id);
+      appState.dirtyActiveReqs.delete(data.id);
       renderActiveRequests();
       window.CalderaMonitor.handleSseEvent("request_finish", data);
     });
@@ -946,6 +1043,7 @@
         if (view === "requests") {
           window.CalderaMonitor.refreshList();
         } else if (view === "console") {
+          flushPendingUi();
           restoreActivePreviewScroll();
         }
       });
@@ -960,9 +1058,38 @@
         const target = document.getElementById("ctab-" + tab);
         if (target) target.classList.add("active");
         if (tab === "active") {
+          flushPendingUi();
           restoreActivePreviewScroll();
+        } else if (tab === "logs") {
+          appState.dirtyLogs = false;
+          renderLogs();
+        } else if (appState.lastTelemetry) {
+          const d = appState.lastTelemetry;
+          if (tab === "slots" && Array.isArray(d.slots)) renderSlots(d.slots);
+          if (tab === "stats" && d.stats) renderStats(d.stats);
+          if (tab === "hardware") {
+            renderHardware(
+              d.hardware || {},
+              d.vram_broker || null,
+              d.host_memory_broker || null,
+              d.gpu_scheduler || null,
+              d.telemetry || {}
+            );
+          }
         }
       });
+    });
+
+    wireModelActions();
+
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) {
+        if (appState.lastTelemetry) renderTelemetry(appState.lastTelemetry, true);
+        flushPendingUi();
+        if (isConsoleTabActive("ctab-active")) {
+          restoreActivePreviewScroll();
+        }
+      }
     });
 
     document.querySelectorAll("[data-log-filter]").forEach((btn) => {

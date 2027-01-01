@@ -1281,6 +1281,86 @@ pub async fn get_ui_state<S: InferenceService>(
     with_request_id((StatusCode::OK, Json(payload)).into_response(), &req_id)
 }
 
+struct PendingSseDelta {
+    id: String,
+    kind: String,
+    text: String,
+    win_tok_s: Value,
+    avg_tok_s: Value,
+    aggregate_tok_s: Value,
+    output_tokens: Value,
+}
+
+async fn flush_pending_sse_deltas(
+    pending: &mut Vec<PendingSseDelta>,
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+) -> bool {
+    for d in pending.drain(..) {
+        let payload = json!({
+            "id": d.id,
+            "kind": d.kind,
+            "text": d.text,
+            "win_tok_s": d.win_tok_s,
+            "avg_tok_s": d.avg_tok_s,
+            "aggregate_tok_s": d.aggregate_tok_s,
+            "output_tokens": d.output_tokens,
+        });
+        if let Ok(data) = serde_json::to_string(&payload)
+            && tx
+                .send(Ok(Event::default().event("request_delta").data(data)))
+                .await
+                .is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn push_coalesced_sse_delta(pending: &mut Vec<PendingSseDelta>, raw: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    let Some(id) = val.get("id").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(kind) = val.get("kind").and_then(Value::as_str) else {
+        return false;
+    };
+    if kind == "tool_call" {
+        return false;
+    }
+    let text = val.get("text").and_then(Value::as_str).unwrap_or("");
+    let win_tok_s = val.get("win_tok_s").cloned().unwrap_or(json!(0.0));
+    let avg_tok_s = val.get("avg_tok_s").cloned().unwrap_or(json!(0.0));
+    let aggregate_tok_s = val.get("aggregate_tok_s").cloned().unwrap_or(json!(0.0));
+    let output_tokens = val.get("output_tokens").cloned().unwrap_or(json!(0));
+    if let Some(existing) = pending.iter_mut().find(|p| p.id == id && p.kind == kind) {
+        if !text.is_empty() {
+            cap_field_bytes(&mut existing.text, text, 16 * 1024);
+        }
+        existing.win_tok_s = win_tok_s;
+        existing.avg_tok_s = avg_tok_s;
+        existing.aggregate_tok_s = aggregate_tok_s;
+        existing.output_tokens = output_tokens;
+    } else {
+        let mut buf = String::new();
+        if !text.is_empty() {
+            cap_field_bytes(&mut buf, text, 16 * 1024);
+        }
+        pending.push(PendingSseDelta {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            text: buf,
+            win_tok_s,
+            avg_tok_s,
+            aggregate_tok_s,
+            output_tokens,
+        });
+    }
+    true
+}
+
 pub async fn get_ui_events<S: InferenceService>(
     State(state): State<AppState<S>>,
     headers: HeaderMap,
@@ -1299,6 +1379,9 @@ pub async fn get_ui_events<S: InferenceService>(
         }
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut delta_flush = tokio::time::interval(Duration::from_millis(60));
+        delta_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut pending_deltas: Vec<PendingSseDelta> = Vec::new();
 
         loop {
             tokio::select! {
@@ -1308,6 +1391,16 @@ pub async fn get_ui_events<S: InferenceService>(
                 ev = b_rx.recv() => {
                     match ev {
                         Ok(msg) => {
+                            if msg.event == "request_delta"
+                                && push_coalesced_sse_delta(&mut pending_deltas, &msg.data)
+                            {
+                                continue;
+                            }
+                            if !pending_deltas.is_empty()
+                                && !flush_pending_sse_deltas(&mut pending_deltas, &tx).await
+                            {
+                                return;
+                            }
                             if tx
                                 .send(Ok(Event::default().event(msg.event).data(msg.data)))
                                 .await
@@ -1317,6 +1410,7 @@ pub async fn get_ui_events<S: InferenceService>(
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
+                            pending_deltas.clear();
                             if tx
                                 .send(Ok(Event::default().event("resync").data("{}")))
                                 .await
@@ -1327,6 +1421,11 @@ pub async fn get_ui_events<S: InferenceService>(
                             continue;
                         }
                         Err(broadcast::error::RecvError::Closed) => return,
+                    }
+                }
+                _ = delta_flush.tick(), if !pending_deltas.is_empty() => {
+                    if !flush_pending_sse_deltas(&mut pending_deltas, &tx).await {
+                        return;
                     }
                 }
                 _ = tick.tick() => {
@@ -1832,5 +1931,43 @@ mod tests {
         assert_eq!(rec.timings.cached_tok, 150);
         assert!(mon.active_request_ids().is_empty());
         assert_eq!(mon.list_summaries(None, None, None).len(), 1);
+    }
+
+    #[test]
+    fn sse_delta_coalescing_merges_text_and_bypasses_tool_call() {
+        let mut pending = Vec::new();
+        let d1 = json!({
+            "id": "r1",
+            "kind": "output",
+            "text": "hello ",
+            "win_tok_s": 100.0,
+            "avg_tok_s": 90.0,
+            "aggregate_tok_s": 100.0,
+            "output_tokens": 1
+        })
+        .to_string();
+        let d2 = json!({
+            "id": "r1",
+            "kind": "output",
+            "text": "world",
+            "win_tok_s": 150.0,
+            "avg_tok_s": 120.0,
+            "aggregate_tok_s": 150.0,
+            "output_tokens": 2
+        })
+        .to_string();
+        let tc = json!({
+            "id": "r1",
+            "kind": "tool_call",
+            "tool_call": {"id": "c1", "name": "ls", "arguments": "{}"}
+        })
+        .to_string();
+        assert!(push_coalesced_sse_delta(&mut pending, &d1));
+        assert!(push_coalesced_sse_delta(&mut pending, &d2));
+        assert!(!push_coalesced_sse_delta(&mut pending, &tc));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].text, "hello world");
+        assert_eq!(pending[0].output_tokens, json!(2));
+        assert_eq!(pending[0].win_tok_s, json!(150.0));
     }
 }

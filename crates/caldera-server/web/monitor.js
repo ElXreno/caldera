@@ -1,4 +1,6 @@
 (function () {
+  const FLUSH_MS = 120;
+
   const state = {
     summaries: [],
     selectedId: null,
@@ -6,9 +8,43 @@
     filter: "all",
     search: "",
     activeTab: "output",
+    dirtyList: false,
+    dirtyDetail: false,
+    flushTimer: null,
+    flushRaf: 0,
+    refreshInFlight: false,
   };
 
   const els = {};
+
+  function isRequestsViewActive() {
+    const view = document.getElementById("view-requests");
+    return !!(view && view.classList.contains("active"));
+  }
+
+  function scheduleFlush() {
+    if (document.hidden || !isRequestsViewActive()) return;
+    if (state.flushTimer || state.flushRaf) return;
+    state.flushTimer = setTimeout(() => {
+      state.flushTimer = null;
+      state.flushRaf = requestAnimationFrame(() => {
+        state.flushRaf = 0;
+        flushPending();
+      });
+    }, FLUSH_MS);
+  }
+
+  function flushPending() {
+    if (document.hidden || !isRequestsViewActive()) return;
+    if (state.dirtyList) {
+      state.dirtyList = false;
+      renderList();
+    }
+    if (state.dirtyDetail) {
+      state.dirtyDetail = false;
+      renderDetail();
+    }
+  }
 
   function appendCappedText(cur, delta) {
     const next = cur + delta;
@@ -49,6 +85,21 @@
     els.detPane = document.getElementById("det-pane");
     els.detTimings = document.getElementById("det-timings-body");
     els.navCount = document.getElementById("nav-req-count");
+
+    if (els.list) {
+      els.list.addEventListener("click", (ev) => {
+        const row = ev.target && ev.target.closest ? ev.target.closest("[data-rid]") : null;
+        if (!row) return;
+        const id = row.getAttribute("data-rid");
+        if (id) loadDetail(id);
+      });
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && isRequestsViewActive()) {
+        flushPending();
+      }
+    });
 
     if (els.search) {
       els.search.addEventListener("input", () => {
@@ -117,24 +168,38 @@
   }
 
   async function refreshList() {
+    if (state.refreshInFlight) return;
+    state.refreshInFlight = true;
     try {
       const resp = await fetch("/api/ui/requests");
       if (!resp.ok) return;
       const data = await resp.json();
       state.summaries = Array.isArray(data.requests) ? data.requests : [];
       if (els.navCount) els.navCount.textContent = String(state.summaries.length);
-      renderList();
+      if (isRequestsViewActive()) {
+        state.dirtyList = false;
+        renderList();
+      } else {
+        state.dirtyList = true;
+      }
       if (state.selectedId) {
         const stillExists = state.summaries.some((r) => r.id === state.selectedId);
         if (stillExists) {
-          await loadDetail(state.selectedId);
+          if (isRequestsViewActive()) {
+            await loadDetail(state.selectedId);
+          } else {
+            state.dirtyDetail = true;
+          }
         } else {
           state.selectedId = null;
           state.selectedRecord = null;
-          renderDetail();
+          if (isRequestsViewActive()) renderDetail();
         }
       }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      state.refreshInFlight = false;
+    }
   }
 
   async function loadDetail(id) {
@@ -196,13 +261,6 @@
         );
       })
       .join("");
-
-    els.list.querySelectorAll("[data-rid]").forEach((row) => {
-      row.addEventListener("click", () => {
-        const id = row.getAttribute("data-rid");
-        if (id) loadDetail(id);
-      });
-    });
   }
 
   function getActiveTabText() {
@@ -317,7 +375,8 @@
       };
       state.summaries = [summary].concat(state.summaries.filter((r) => r.id !== payload.id)).slice(0, 100);
       if (els.navCount) els.navCount.textContent = String(state.summaries.length);
-      renderList();
+      state.dirtyList = true;
+      scheduleFlush();
     } else if (kind === "request_delta") {
       const s = state.summaries.find((r) => r.id === payload.id);
       if (s) {
@@ -341,16 +400,18 @@
         state.selectedRecord.timings.avg_tok_s = payload.avg_tok_s || 0;
         state.selectedRecord.timings.decode_tok_s = payload.avg_tok_s || 0;
         state.selectedRecord.timings.completion_tokens = payload.output_tokens || 0;
-        renderDetail();
+        state.dirtyDetail = true;
       }
-      renderList();
+      state.dirtyList = true;
+      scheduleFlush();
     } else if (kind === "prefill_progress") {
       if (state.selectedRecord && state.selectedRecord.id === payload.id) {
         if (!state.selectedRecord.timings) state.selectedRecord.timings = {};
         state.selectedRecord.timings.prefill_done = payload.done || 0;
         state.selectedRecord.timings.prefill_total = payload.total || 0;
         state.selectedRecord.timings.prefill_tok_s = payload.tok_s || 0;
-        renderDetail();
+        state.dirtyDetail = true;
+        scheduleFlush();
       }
     } else if (kind === "request_finish") {
       const s = state.summaries.find((r) => r.id === payload.id);
@@ -366,9 +427,12 @@
         }
         if (payload.duration_ms != null) s.duration_ms = payload.duration_ms;
       }
-      renderList();
-      if (state.selectedId === payload.id) {
+      state.dirtyList = true;
+      scheduleFlush();
+      if (state.selectedId === payload.id && isRequestsViewActive()) {
         loadDetail(payload.id);
+      } else if (state.selectedId === payload.id) {
+        state.dirtyDetail = true;
       }
     }
   }
