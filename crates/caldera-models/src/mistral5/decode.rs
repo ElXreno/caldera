@@ -256,7 +256,7 @@ impl Mistral5Model {
         let h = self.m5_config.hidden_size;
         let top_k = self.m5_config.expert_used_count;
         let vocab = self.m5_config.vocab_size;
-        let enable_pdl = self.rt.info.is_sm120();
+        let enable_pdl = self.rt.caps().pdl;
 
         let mut flat_tokens = [0u32; MAX_GRAPH_TOKENS];
         let mut seq_slots = [0usize; MAX_BATCH];
@@ -1024,7 +1024,7 @@ impl Mistral5Model {
     ) -> Result<Vec<CapturedLayerOutput>, ModelError> {
         let total_t = batch * tokens_per_seq;
         let stream = self.rt.compute_stream;
-        let enable_pdl = self.rt.info.is_sm120();
+        let enable_pdl = self.rt.caps().pdl;
         let h = self.m5_config.hidden_size;
         let s_cnt = self.m5_config.residual_stream_count;
         let top_k = self.m5_config.expert_used_count;
@@ -1387,7 +1387,7 @@ impl Mistral5Model {
                 self.output_weight,
                 src,
                 1,
-                self.rt.info.is_sm120(),
+                self.rt.caps().pdl,
             )?;
         }
         let mut out = vec![0.0f32; vocab];
@@ -1503,7 +1503,7 @@ impl Mistral5Model {
         } else {
             self.rt.compute_stream
         };
-        let enable_pdl = self.rt.info.is_sm120();
+        let enable_pdl = self.rt.caps().pdl;
 
         if self.ckpt_bytes > 0 {
             self.rt.copy_dtod_async(

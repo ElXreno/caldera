@@ -1,4 +1,5 @@
 use crate::cuda_src::{SM120_GENERAL_KERNELS_SRC, SM120_MMA_KERNELS_SRC};
+use crate::deepseek_v4_src::DEEPSEEK_V4_KERNELS_SRC;
 use crate::dflash2_src::SM120_DFLASH2_KERNELS_SRC;
 use crate::farkv_src::SM120_FARKV_KERNELS_SRC;
 use crate::mistral5_src::{MISTRAL5_GENERAL_KERNELS_SRC, MISTRAL5_MMA_KERNELS_SRC};
@@ -2405,12 +2406,14 @@ pub struct KernelLibrary {
     wide_residual_step_fn: CuFunction,
     wide_residual_step_abl4_fn: CuFunction,
     dequant_mxfp8_tile_to_bf16_fn: CuFunction,
+    dequant_mxfp8_pair_tile_to_bf16_fn: CuFunction,
     f32_to_bf16_vec_fn: CuFunction,
     copy_tile_strided_f32_fn: CuFunction,
     copy_tile_strided_bf16_fn: CuFunction,
     mxfp8_decode_gemv_general_fn: CuFunction,
     mxfp4_moe_grouped_gemv_general_fn: CuFunction,
     mxfp4_moe_prefill_grouped_gemm_general_fn: CuFunction,
+    mxfp4_moe_prefill_tc16_general_fn: CuFunction,
     mx_sample_logits_top64_f32_fn: CuFunction,
     gdp_conv_prep_fn: CuFunction,
     gdp_conv_prep_prompt_fn: CuFunction,
@@ -2495,6 +2498,11 @@ pub struct KernelLibrary {
     mxfp8_decode_gemv_q8_1_w16_r8_fn: Option<CuFunction>,
     mxfp8_decode_gemv_q8_1_w32_r16_fn: Option<CuFunction>,
     mxfp8_decode_gemv_q8_1_w32_r8_fn: Option<CuFunction>,
+    mxfp8_decode_gemv_f16tc_w8_r16_fn: Option<CuFunction>,
+    mxfp8_decode_gemv_f16tc_w16_r16_fn: Option<CuFunction>,
+    mxfp8_decode_gemv_f16tc_w16_r8_fn: Option<CuFunction>,
+    mxfp8_decode_gemv_f16tc_w32_r16_fn: Option<CuFunction>,
+    mxfp8_decode_gemv_f16tc_w32_r8_fn: Option<CuFunction>,
     mxfp8_decode_gemv_q8_1_paired_w8_r16_fn: Option<CuFunction>,
     mxfp8_decode_gemv_q8_1_paired_w16_r16_fn: Option<CuFunction>,
     mxfp8_decode_gemv_q8_1_paired_w32_r16_fn: Option<CuFunction>,
@@ -2655,7 +2663,7 @@ impl KernelLibrary {
         let eff_cache = cache_dir.or(default_cache.as_deref());
         let arch_family = rt.info.arch_family();
         let arch_acc = rt.info.arch_accelerated();
-        let is_sm120 = rt.info.is_sm120();
+        let is_sm120 = rt.caps().mxfp_block_tc;
         let drv_ver = rt.info.driver_version;
 
         let (
@@ -3009,6 +3017,11 @@ impl KernelLibrary {
                 load_module_fn(rt, mistral5_general_module, "wide_residual_step_abl4")?;
             let dequant_mxfp8_tile_to_bf16_fn =
                 load_module_fn(rt, mistral5_general_module, "dequant_mxfp8_tile_to_bf16")?;
+            let dequant_mxfp8_pair_tile_to_bf16_fn = load_module_fn(
+                rt,
+                mistral5_general_module,
+                "dequant_mxfp8_pair_tile_to_bf16",
+            )?;
             let f32_to_bf16_vec_fn =
                 load_module_fn(rt, mistral5_general_module, "f32_to_bf16_vec")?;
             let copy_tile_strided_f32_fn =
@@ -3026,6 +3039,11 @@ impl KernelLibrary {
                 rt,
                 mistral5_general_module,
                 "mxfp4_moe_prefill_grouped_gemm_general",
+            )?;
+            let mxfp4_moe_prefill_tc16_general_fn = load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mxfp4_moe_prefill_tc16_general",
             )?;
             let mx_sample_logits_top64_f32_fn =
                 load_module_fn(rt, mistral5_general_module, "mx_sample_logits_top64_f32")?;
@@ -3182,6 +3200,144 @@ impl KernelLibrary {
             let gdp_commit_2d_fn =
                 load_module_fn(rt, mistral5_general_module, "gdp_commit_2d_kernel")?;
 
+            let sdsa_idx_scores_qmma_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "sdsa_idx_scores_qmma",
+            )?);
+            let sdsa_idx_scores_decode_qmma_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "sdsa_idx_scores_decode_qmma",
+            )?);
+            let sdsa_idx_key_panels_slice_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "sdsa_idx_key_panels_slice",
+            )?);
+            let sdsa_idx_query_panels_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "sdsa_idx_query_panels",
+            )?);
+            let sdsa_idx_panel_scores_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "sdsa_idx_panel_scores",
+            )?);
+            let sdsa_idx_topk_running_sampled_fn = {
+                let f =
+                    load_module_fn(rt, mistral5_general_module, "sdsa_idx_topk_running_sampled")?;
+                if rt
+                    .set_func_max_dynamic_smem(f, SDSA_TOPK_RUNNING_SAMPLED_SMEM_BYTES as usize)
+                    .is_ok()
+                {
+                    unsafe {
+                        let _ = (rt.api.cu_func_set_attribute)(f, 9, 100);
+                    }
+                    Some(f)
+                } else {
+                    None
+                }
+            };
+            let sdsa_attend_flash16_fn = {
+                let f = load_module_fn(rt, mistral5_general_module, "sdsa_attend_flash16")?;
+                unsafe {
+                    let _ = (rt.api.cu_func_set_attribute)(f, 9, 100);
+                }
+                Some(f)
+            };
+            let gdp_gram_tf32_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "gdp_gram_tf32",
+            )?);
+            let gdp_scan_prompt_tf32_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "gdp_scan_prompt_tf32",
+            )?);
+            let mxfp8_decode_gemv_q8_1_w8_r16_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mxfp8_decode_gemv_q8_1_w8_r16",
+            )?);
+            let mxfp8_decode_gemv_f16tc_w8_r16_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mxfp8_decode_gemv_f16tc_w8_r16",
+            )?);
+            let mxfp8_decode_gemv_f16tc_w16_r16_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mxfp8_decode_gemv_f16tc_w16_r16",
+            )?);
+            let mxfp8_decode_gemv_f16tc_w16_r8_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mxfp8_decode_gemv_f16tc_w16_r8",
+            )?);
+            let mxfp8_decode_gemv_f16tc_w32_r16_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mxfp8_decode_gemv_f16tc_w32_r16",
+            )?);
+            let mxfp8_decode_gemv_f16tc_w32_r8_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mxfp8_decode_gemv_f16tc_w32_r8",
+            )?);
+            let mxfp8_decode_gemv_q8_1_w16_r16_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mxfp8_decode_gemv_q8_1_w16_r16",
+            )?);
+            let mxfp8_decode_gemv_q8_1_w16_r8_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mxfp8_decode_gemv_q8_1_w16_r8",
+            )?);
+            let mxfp8_decode_gemv_q8_1_w32_r16_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mxfp8_decode_gemv_q8_1_w32_r16",
+            )?);
+            let mxfp8_decode_gemv_q8_1_w32_r8_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mxfp8_decode_gemv_q8_1_w32_r8",
+            )?);
+            let mxfp8_decode_gemv_q8_1_paired_w8_r16_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mxfp8_decode_gemv_q8_1_paired_w8_r16",
+            )?);
+            let mxfp8_decode_gemv_q8_1_paired_w16_r16_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mxfp8_decode_gemv_q8_1_paired_w16_r16",
+            )?);
+            let mxfp8_decode_gemv_q8_1_paired_w32_r16_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mxfp8_decode_gemv_q8_1_paired_w32_r16",
+            )?);
+            let mxfp8_decode_gemv_q8_1_relu2_q8_1_w8_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mxfp8_decode_gemv_q8_1_relu2_q8_1_w8",
+            )?);
+            let mxfp8_decode_gemv_q8_1_relu2_q8_1_w16_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mxfp8_decode_gemv_q8_1_relu2_q8_1_w16",
+            )?);
+            let mxfp8_pair_down_q8_1_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mxfp8_pair_down_q8_1_kernel",
+            )?);
+
             let (
                 mxfp8_quantize_x_2term_fn,
                 mxfp8_quantize_x_2term_relu2_fn,
@@ -3209,15 +3365,6 @@ impl KernelLibrary {
                 mxfp4_moe_prefill_gemm_pq_128x64_fn,
                 mxfp4_moe_prefill_gemm_pq_64x64_fn,
                 mxfp4_moe_prefill_gemm_pq_64x32_fn,
-                sdsa_idx_scores_qmma_fn,
-                sdsa_idx_scores_decode_qmma_fn,
-                sdsa_idx_key_panels_slice_fn,
-                sdsa_idx_query_panels_fn,
-                sdsa_idx_panel_scores_fn,
-                sdsa_idx_topk_running_sampled_fn,
-                sdsa_attend_flash16_fn,
-                gdp_gram_tf32_fn,
-                gdp_scan_prompt_tf32_fn,
             ) = if let Some(m) = mistral5_mma_module {
                 (
                     Some(load_module_fn(rt, m, "mxfp8_quantize_x_2term")?),
@@ -3286,95 +3433,11 @@ impl KernelLibrary {
                     Some(load_module_fn(rt, m, "mxfp4_moe_prefill_gemm_pq_128x64")?),
                     Some(load_module_fn(rt, m, "mxfp4_moe_prefill_gemm_pq_64x64")?),
                     Some(load_module_fn(rt, m, "mxfp4_moe_prefill_gemm_pq_64x32")?),
-                    Some(load_module_fn(rt, m, "sdsa_idx_scores_qmma")?),
-                    Some(load_module_fn(rt, m, "sdsa_idx_scores_decode_qmma")?),
-                    Some(load_module_fn(rt, m, "sdsa_idx_key_panels_slice")?),
-                    Some(load_module_fn(rt, m, "sdsa_idx_query_panels")?),
-                    Some(load_module_fn(rt, m, "sdsa_idx_panel_scores")?),
-                    {
-                        let f = load_module_fn(rt, m, "sdsa_idx_topk_running_sampled")?;
-                        if rt
-                            .set_func_max_dynamic_smem(
-                                f,
-                                SDSA_TOPK_RUNNING_SAMPLED_SMEM_BYTES as usize,
-                            )
-                            .is_ok()
-                        {
-                            unsafe {
-                                let _ = (rt.api.cu_func_set_attribute)(f, 9, 100);
-                            }
-                            Some(f)
-                        } else {
-                            None
-                        }
-                    },
-                    {
-                        let f = load_module_fn(rt, m, "sdsa_attend_flash16")?;
-                        unsafe {
-                            let _ = (rt.api.cu_func_set_attribute)(f, 9, 100);
-                        }
-                        Some(f)
-                    },
-                    Some(load_module_fn(rt, m, "gdp_gram_tf32")?),
-                    Some(load_module_fn(rt, m, "gdp_scan_prompt_tf32")?),
                 )
             } else {
                 (
                     None, None, None, None, None, None, None, None, None, None, None, None, None,
                     None, None, None, None, None, None, None, None, None, None, None, None, None,
-                    None, None, None, None, None, None, None, None, None,
-                )
-            };
-
-            let (
-                mxfp8_decode_gemv_q8_1_w8_r16_fn,
-                mxfp8_decode_gemv_q8_1_w16_r16_fn,
-                mxfp8_decode_gemv_q8_1_w16_r8_fn,
-                mxfp8_decode_gemv_q8_1_w32_r16_fn,
-                mxfp8_decode_gemv_q8_1_w32_r8_fn,
-                mxfp8_decode_gemv_q8_1_paired_w8_r16_fn,
-                mxfp8_decode_gemv_q8_1_paired_w16_r16_fn,
-                mxfp8_decode_gemv_q8_1_paired_w32_r16_fn,
-                mxfp8_decode_gemv_q8_1_relu2_q8_1_w8_fn,
-                mxfp8_decode_gemv_q8_1_relu2_q8_1_w16_fn,
-                mxfp8_pair_down_q8_1_fn,
-            ) = if let Some(m) = mistral5_mma_module {
-                (
-                    Some(load_module_fn(rt, m, "mxfp8_decode_gemv_q8_1_w8_r16")?),
-                    Some(load_module_fn(rt, m, "mxfp8_decode_gemv_q8_1_w16_r16")?),
-                    Some(load_module_fn(rt, m, "mxfp8_decode_gemv_q8_1_w16_r8")?),
-                    Some(load_module_fn(rt, m, "mxfp8_decode_gemv_q8_1_w32_r16")?),
-                    Some(load_module_fn(rt, m, "mxfp8_decode_gemv_q8_1_w32_r8")?),
-                    Some(load_module_fn(
-                        rt,
-                        m,
-                        "mxfp8_decode_gemv_q8_1_paired_w8_r16",
-                    )?),
-                    Some(load_module_fn(
-                        rt,
-                        m,
-                        "mxfp8_decode_gemv_q8_1_paired_w16_r16",
-                    )?),
-                    Some(load_module_fn(
-                        rt,
-                        m,
-                        "mxfp8_decode_gemv_q8_1_paired_w32_r16",
-                    )?),
-                    Some(load_module_fn(
-                        rt,
-                        m,
-                        "mxfp8_decode_gemv_q8_1_relu2_q8_1_w8",
-                    )?),
-                    Some(load_module_fn(
-                        rt,
-                        m,
-                        "mxfp8_decode_gemv_q8_1_relu2_q8_1_w16",
-                    )?),
-                    Some(load_module_fn(rt, m, "mxfp8_pair_down_q8_1_kernel")?),
-                )
-            } else {
-                (
-                    None, None, None, None, None, None, None, None, None, None, None,
                 )
             };
 
@@ -3753,12 +3816,14 @@ impl KernelLibrary {
                 wide_residual_step_fn,
                 wide_residual_step_abl4_fn,
                 dequant_mxfp8_tile_to_bf16_fn,
+                dequant_mxfp8_pair_tile_to_bf16_fn,
                 f32_to_bf16_vec_fn,
                 copy_tile_strided_f32_fn,
                 copy_tile_strided_bf16_fn,
                 mxfp8_decode_gemv_general_fn,
                 mxfp4_moe_grouped_gemv_general_fn,
                 mxfp4_moe_prefill_grouped_gemm_general_fn,
+                mxfp4_moe_prefill_tc16_general_fn,
                 mx_sample_logits_top64_f32_fn,
                 gdp_conv_prep_fn,
                 gdp_conv_prep_prompt_fn,
@@ -3843,6 +3908,11 @@ impl KernelLibrary {
                 mxfp8_decode_gemv_q8_1_w16_r8_fn,
                 mxfp8_decode_gemv_q8_1_w32_r16_fn,
                 mxfp8_decode_gemv_q8_1_w32_r8_fn,
+                mxfp8_decode_gemv_f16tc_w8_r16_fn,
+                mxfp8_decode_gemv_f16tc_w16_r16_fn,
+                mxfp8_decode_gemv_f16tc_w16_r8_fn,
+                mxfp8_decode_gemv_f16tc_w32_r16_fn,
+                mxfp8_decode_gemv_f16tc_w32_r8_fn,
                 mxfp8_decode_gemv_q8_1_paired_w8_r16_fn,
                 mxfp8_decode_gemv_q8_1_paired_w16_r16_fn,
                 mxfp8_decode_gemv_q8_1_paired_w32_r16_fn,
@@ -4029,6 +4099,10 @@ impl KernelLibrary {
                 "dequant_mxfp8_tile_to_bf16",
                 Some(self.dequant_mxfp8_tile_to_bf16_fn),
             ),
+            (
+                "dequant_mxfp8_pair_tile_to_bf16",
+                Some(self.dequant_mxfp8_pair_tile_to_bf16_fn),
+            ),
             ("f32_to_bf16_vec", Some(self.f32_to_bf16_vec_fn)),
             ("copy_tile_strided_f32", Some(self.copy_tile_strided_f32_fn)),
             (
@@ -4046,6 +4120,10 @@ impl KernelLibrary {
             (
                 "mxfp4_moe_prefill_grouped_gemm_general",
                 Some(self.mxfp4_moe_prefill_grouped_gemm_general_fn),
+            ),
+            (
+                "mxfp4_moe_prefill_tc16_general",
+                Some(self.mxfp4_moe_prefill_tc16_general_fn),
             ),
             (
                 "mx_sample_logits_top64_f32",
@@ -4238,6 +4316,26 @@ impl KernelLibrary {
             (
                 "mxfp8_decode_gemv_q8_1_w8_r16",
                 self.mxfp8_decode_gemv_q8_1_w8_r16_fn,
+            ),
+            (
+                "mxfp8_decode_gemv_f16tc_w8_r16",
+                self.mxfp8_decode_gemv_f16tc_w8_r16_fn,
+            ),
+            (
+                "mxfp8_decode_gemv_f16tc_w16_r16",
+                self.mxfp8_decode_gemv_f16tc_w16_r16_fn,
+            ),
+            (
+                "mxfp8_decode_gemv_f16tc_w16_r8",
+                self.mxfp8_decode_gemv_f16tc_w16_r8_fn,
+            ),
+            (
+                "mxfp8_decode_gemv_f16tc_w32_r16",
+                self.mxfp8_decode_gemv_f16tc_w32_r16_fn,
+            ),
+            (
+                "mxfp8_decode_gemv_f16tc_w32_r8",
+                self.mxfp8_decode_gemv_f16tc_w32_r8_fn,
             ),
             (
                 "mxfp8_decode_gemv_q8_1_w16_r16",
@@ -5256,7 +5354,46 @@ impl KernelLibrary {
                 p.m, p.k
             )));
         }
-        let mut pdl = u32::from(p.enable_pdl);
+        let mut pdl = self.rt.pdl_arg(p.enable_pdl);
+        if self.rt.caps().fp8_tc && p.m <= 8 && p.n.is_multiple_of(16) {
+            let nb = p.k / 32;
+            let row_blocks = p.n / 16;
+            let sms = (self.rt.info.sm_count as u32).max(1);
+            let narrow_32w = nb >= 128 && row_blocks <= sms / 4;
+            let wide_32w = nb >= 128 && row_blocks <= sms;
+            let mid_16w = (row_blocks <= 2 * sms && nb >= 48)
+                || nb >= 96
+                || (row_blocks <= 3 * sms && p.n == 3072 && p.k == 1536);
+            let (func_opt, grid_x, threads) = if narrow_32w {
+                (self.mxfp8_decode_gemv_f16tc_w32_r8_fn, p.n / 8, 1024u32)
+            } else if wide_32w {
+                (self.mxfp8_decode_gemv_f16tc_w32_r16_fn, row_blocks, 1024u32)
+            } else if mid_16w
+                && p.n == 3072
+                && (p.k == 12288 || ((p.k == 4096 || p.k == 6144) && p.m <= 4))
+            {
+                (self.mxfp8_decode_gemv_f16tc_w16_r8_fn, p.n / 8, 512u32)
+            } else if mid_16w {
+                (self.mxfp8_decode_gemv_f16tc_w16_r16_fn, row_blocks, 512u32)
+            } else {
+                (self.mxfp8_decode_gemv_f16tc_w8_r16_fn, row_blocks, 256u32)
+            };
+            if let Some(func) = func_opt {
+                let mut ld_y = p.n as u64;
+                let mut args: [*mut c_void; 8] = [
+                    &mut p.w as *mut CuDevicePtr as *mut c_void,
+                    &mut p.x as *mut CuDevicePtr as *mut c_void,
+                    &mut p.y as *mut CuDevicePtr as *mut c_void,
+                    &mut ld_y as *mut u64 as *mut c_void,
+                    &mut p.m as *mut u32 as *mut c_void,
+                    &mut p.n as *mut u32 as *mut c_void,
+                    &mut p.k as *mut u32 as *mut c_void,
+                    &mut pdl as *mut u32 as *mut c_void,
+                ];
+                let cfg = PdlLaunchConfig::new([grid_x, 1, 1], [threads, 1, 1], 0, p.enable_pdl);
+                return unsafe { cfg.launch(&self.rt, func, stream, &mut args) };
+            }
+        }
         let grid_x = p.n.div_ceil(4);
         let grid_y = p.m.div_ceil(4);
         let mut args: [*mut c_void; 7] = [
@@ -5287,7 +5424,7 @@ impl KernelLibrary {
         if p.m == 0 || p.n == 0 || p.k == 0 {
             return Ok(());
         }
-        if p.m > 4 || !p.k.is_multiple_of(128) {
+        if !p.k.is_multiple_of(128) {
             return Err(CudaError::InvalidArg(format!(
                 "invalid mxfp8_decode_gemv args m={} k={}",
                 p.m, p.k
@@ -5296,6 +5433,9 @@ impl KernelLibrary {
         let Some(func) = self.mxfp8_decode_gemv_fn else {
             return self.mxfp8_decode_gemv_general(stream, p);
         };
+        if p.m > 4 {
+            return self.mxfp8_decode_gemv_general(stream, p);
+        }
         let mut pdl = u32::from(p.enable_pdl);
         let grid_x = p.n.div_ceil(16);
         let block_x: u32 = if p.n <= 8192 && p.k >= 1024 { 256 } else { 128 };
@@ -5484,6 +5624,46 @@ impl KernelLibrary {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn dequant_mxfp8_pair_tile_to_bf16(
+        &self,
+        stream: CuStream,
+        mut w: CuDevicePtr,
+        mut out_bf16: CuDevicePtr,
+        mut n_start: u32,
+        mut cur_n: u32,
+        mut k: u32,
+        enable_pdl: bool,
+    ) -> Result<(), CudaError> {
+        if cur_n == 0 || k == 0 {
+            return Ok(());
+        }
+        if !k.is_multiple_of(128) || !n_start.is_multiple_of(16) || !cur_n.is_multiple_of(16) {
+            return Err(CudaError::InvalidArg(format!(
+                "dequant_mxfp8_pair_tile_to_bf16 invalid n_start={n_start} cur_n={cur_n} k={k}"
+            )));
+        }
+        let mut pdl = self.rt.pdl_arg(enable_pdl);
+        let nb = k / 32;
+        let mut args: [*mut c_void; 6] = [
+            &mut w as *mut CuDevicePtr as *mut c_void,
+            &mut out_bf16 as *mut CuDevicePtr as *mut c_void,
+            &mut n_start as *mut u32 as *mut c_void,
+            &mut cur_n as *mut u32 as *mut c_void,
+            &mut k as *mut u32 as *mut c_void,
+            &mut pdl as *mut u32 as *mut c_void,
+        ];
+        let cfg = PdlLaunchConfig::new([nb.div_ceil(8), cur_n / 16, 1], [256, 1, 1], 0, enable_pdl);
+        unsafe {
+            cfg.launch(
+                &self.rt,
+                self.dequant_mxfp8_pair_tile_to_bf16_fn,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn dequant_mxfp8_tile_to_bf16(
         &self,
         stream: CuStream,
@@ -5612,6 +5792,25 @@ impl KernelLibrary {
         gemm: &NvrtcGemmBackend,
         p: MxFp8PrefillGemmParams,
     ) -> Result<(), CudaError> {
+        self.mxfp8_prefill_gemm_bf16_fallback_inner(stream, gemm, p, false)
+    }
+
+    pub fn mxfp8_prefill_gemm_paired_bf16_fallback(
+        &self,
+        stream: CuStream,
+        gemm: &NvrtcGemmBackend,
+        p: MxFp8PrefillGemmParams,
+    ) -> Result<(), CudaError> {
+        self.mxfp8_prefill_gemm_bf16_fallback_inner(stream, gemm, p, true)
+    }
+
+    fn mxfp8_prefill_gemm_bf16_fallback_inner(
+        &self,
+        stream: CuStream,
+        gemm: &NvrtcGemmBackend,
+        p: MxFp8PrefillGemmParams,
+        paired: bool,
+    ) -> Result<(), CudaError> {
         if p.m == 0 || p.n == 0 || p.k == 0 {
             return Ok(());
         }
@@ -5721,15 +5920,27 @@ impl KernelLibrary {
             let mut n_start = 0usize;
             while n_start < n_usize {
                 let cur_n = (n_usize - n_start).min(tile_n);
-                self.dequant_mxfp8_tile_to_bf16(
-                    stream,
-                    p.w,
-                    w_bf16_ptr,
-                    n_start as u32,
-                    cur_n as u32,
-                    p.k,
-                    p.enable_pdl,
-                )?;
+                if paired {
+                    self.dequant_mxfp8_pair_tile_to_bf16(
+                        stream,
+                        p.w,
+                        w_bf16_ptr,
+                        n_start as u32,
+                        cur_n as u32,
+                        p.k,
+                        p.enable_pdl,
+                    )?;
+                } else {
+                    self.dequant_mxfp8_tile_to_bf16(
+                        stream,
+                        p.w,
+                        w_bf16_ptr,
+                        n_start as u32,
+                        cur_n as u32,
+                        p.k,
+                        p.enable_pdl,
+                    )?;
+                }
                 let out_ptr = if needs_y_tile { y_tile_ptr } else { y_dst };
                 gemm.matmul_ex(
                     stream,
@@ -5796,6 +6007,19 @@ impl KernelLibrary {
             self.mxfp8_prefill_gemm_native(stream, p)
         } else {
             self.mxfp8_prefill_gemm_bf16_fallback(stream, gemm, p)
+        }
+    }
+
+    pub fn mxfp8_prefill_gemm_paired_with_fallback(
+        &self,
+        stream: CuStream,
+        gemm: &NvrtcGemmBackend,
+        p: MxFp8PrefillGemmParams,
+    ) -> Result<(), CudaError> {
+        if self.sm120_prefill_module.is_some() {
+            self.mxfp8_prefill_gemm_native_paired(stream, p)
+        } else {
+            self.mxfp8_prefill_gemm_paired_bf16_fallback(stream, gemm, p)
         }
     }
 
@@ -6684,7 +6908,7 @@ impl KernelLibrary {
         mut idx: u32,
         enable_pdl: bool,
     ) -> Result<(), CudaError> {
-        let mut pdl = u32::from(enable_pdl && self.rt.info.is_sm120());
+        let mut pdl = self.rt.pdl_arg(enable_pdl);
         let mut args: [*mut c_void; 3] = [
             &mut dst as *mut CuDevicePtr as *mut c_void,
             &mut idx as *mut u32 as *mut c_void,
@@ -7109,6 +7333,62 @@ impl KernelLibrary {
         unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
+    pub fn mxfp4_moe_prefill_tc16_general(
+        &self,
+        stream: CuStream,
+        mut p: MxFp4MoePrefillGroupedGemmParams,
+    ) -> Result<(), CudaError> {
+        if p.num_tasks == 0 || p.n == 0 || p.k == 0 {
+            return Ok(());
+        }
+        if !p.k.is_multiple_of(32) {
+            return Err(CudaError::InvalidArg(format!(
+                "mxfp4_moe_prefill_tc16_general K={} must be multiple of 32",
+                p.k
+            )));
+        }
+        let mut zero_missing = u32::from(p.zero_missing);
+        let mut pdl = self.rt.pdl_arg(p.enable_pdl);
+        let grid_x = p.n.div_ceil(64);
+        let (grid_y, grid_z) = if p.group_offsets != 0 && p.group_expert_ids != 0 {
+            if p.num_groups == 0 {
+                return Ok(());
+            }
+            (p.num_groups, p.max_group_len.max(1).div_ceil(16))
+        } else {
+            (p.num_tasks, 1)
+        };
+        let mut args: [*mut c_void; 18] = [
+            &mut p.x as *mut CuDevicePtr as *mut c_void,
+            &mut p.expert_table as *mut CuDevicePtr as *mut c_void,
+            &mut p.task_expert_ids as *mut CuDevicePtr as *mut c_void,
+            &mut p.task_token_ids as *mut CuDevicePtr as *mut c_void,
+            &mut p.task_weights as *mut CuDevicePtr as *mut c_void,
+            &mut p.group_expert_ids as *mut CuDevicePtr as *mut c_void,
+            &mut p.group_offsets as *mut CuDevicePtr as *mut c_void,
+            &mut p.sorted_task_ids as *mut CuDevicePtr as *mut c_void,
+            &mut p.y as *mut CuDevicePtr as *mut c_void,
+            &mut p.blob_offset_bytes as *mut u64 as *mut c_void,
+            &mut p.num_groups as *mut u32 as *mut c_void,
+            &mut p.num_tasks as *mut u32 as *mut c_void,
+            &mut p.num_experts as *mut u32 as *mut c_void,
+            &mut p.n as *mut u32 as *mut c_void,
+            &mut p.k as *mut u32 as *mut c_void,
+            &mut p.relu2_clamp as *mut f32 as *mut c_void,
+            &mut zero_missing as *mut u32 as *mut c_void,
+            &mut pdl as *mut u32 as *mut c_void,
+        ];
+        let cfg = PdlLaunchConfig::new([grid_x, grid_y, grid_z], [128, 1, 1], 0, p.enable_pdl);
+        unsafe {
+            cfg.launch(
+                &self.rt,
+                self.mxfp4_moe_prefill_tc16_general_fn,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
     pub fn mxfp4_moe_prefill_grouped_gemm_general(
         &self,
         stream: CuStream,
@@ -7123,8 +7403,15 @@ impl KernelLibrary {
                 p.k
             )));
         }
+        if p.group_offsets != 0
+            && p.group_expert_ids != 0
+            && p.max_group_len >= 6
+            && self.rt.caps().tc_sm80
+        {
+            return self.mxfp4_moe_prefill_tc16_general(stream, p);
+        }
         let mut zero_missing = u32::from(p.zero_missing);
-        let mut pdl = u32::from(p.enable_pdl);
+        let mut pdl = self.rt.pdl_arg(p.enable_pdl);
         let grid_x = p.n.div_ceil(4);
         let (grid_y, grid_z) = if p.group_offsets != 0 && p.group_expert_ids != 0 {
             if p.num_groups == 0 {
@@ -7559,8 +7846,8 @@ impl KernelLibrary {
         }
         let func = self
             .gdp_gram_tf32_fn
-            .ok_or_else(|| CudaError::Unsupported("gdp_gram_tf32 requires SM120".to_string()))?;
-        let mut pdl = u32::from(p.enable_pdl);
+            .ok_or_else(|| CudaError::Unsupported("gdp_gram_tf32 unavailable".to_string()))?;
+        let mut pdl = self.rt.pdl_arg(p.enable_pdl);
         let n_chunks = p.tokens_per_seq.div_ceil(16);
         let mut args: [*mut c_void; 19] = [
             &mut p.conv_y as *mut CuDevicePtr as *mut c_void,
@@ -7603,9 +7890,9 @@ impl KernelLibrary {
             )));
         }
         let func = self.gdp_scan_prompt_tf32_fn.ok_or_else(|| {
-            CudaError::Unsupported("gdp_scan_prompt_tf32 requires SM120".to_string())
+            CudaError::Unsupported("gdp_scan_prompt_tf32 unavailable".to_string())
         })?;
-        let mut pdl = u32::from(p.enable_pdl);
+        let mut pdl = self.rt.pdl_arg(p.enable_pdl);
         let mut args: [*mut c_void; 16] = [
             &mut p.q_normed as *mut CuDevicePtr as *mut c_void,
             &mut p.k_normed as *mut CuDevicePtr as *mut c_void,
@@ -8045,9 +8332,9 @@ impl KernelLibrary {
             ));
         }
         let func = self.sdsa_idx_key_panels_slice_fn.ok_or_else(|| {
-            CudaError::Unsupported("sdsa_idx_key_panels_slice requires SM120".to_string())
+            CudaError::Unsupported("sdsa_idx_key_panels_slice unavailable".to_string())
         })?;
-        let mut pdl = u32::from(p.enable_pdl);
+        let mut pdl = self.rt.pdl_arg(p.enable_pdl);
         let mut args: [*mut c_void; 12] = [
             &mut p.kv_pages as *mut CuDevicePtr as *mut c_void,
             &mut p.block_tables as *mut CuDevicePtr as *mut c_void,
@@ -8081,9 +8368,9 @@ impl KernelLibrary {
             ));
         }
         let func = self.sdsa_idx_query_panels_fn.ok_or_else(|| {
-            CudaError::Unsupported("sdsa_idx_query_panels requires SM120".to_string())
+            CudaError::Unsupported("sdsa_idx_query_panels unavailable".to_string())
         })?;
-        let mut pdl = u32::from(p.enable_pdl);
+        let mut pdl = self.rt.pdl_arg(p.enable_pdl);
         let mut args: [*mut c_void; 4] = [
             &mut p.qf as *mut CuDevicePtr as *mut c_void,
             &mut p.q_panels_out as *mut CuDevicePtr as *mut c_void,
@@ -8115,11 +8402,11 @@ impl KernelLibrary {
             )));
         }
         let func = self.sdsa_idx_panel_scores_fn.ok_or_else(|| {
-            CudaError::Unsupported("sdsa_idx_panel_scores requires SM120".to_string())
+            CudaError::Unsupported("sdsa_idx_panel_scores unavailable".to_string())
         })?;
         let mut causal = u32::from(p.causal);
         let mut stream_stores = u32::from(p.stream_stores);
-        let mut pdl = u32::from(p.enable_pdl);
+        let mut pdl = self.rt.pdl_arg(p.enable_pdl);
         let mut args: [*mut c_void; 15] = [
             &mut p.q_panels as *mut CuDevicePtr as *mut c_void,
             &mut p.qw as *mut CuDevicePtr as *mut c_void,
@@ -8158,13 +8445,13 @@ impl KernelLibrary {
             )));
         }
         let func = self.sdsa_idx_topk_running_sampled_fn.ok_or_else(|| {
-            CudaError::Unsupported("sdsa_idx_topk_running_sampled requires SM120".to_string())
+            CudaError::Unsupported("sdsa_idx_topk_running_sampled unavailable".to_string())
         })?;
         let mut causal = u32::from(p.causal);
         let mut is_first = u32::from(p.is_first_slice);
         let mut is_last = u32::from(p.is_last_slice);
         let mut reverse_slices = u32::from(p.reverse_slices);
-        let mut pdl = u32::from(p.enable_pdl);
+        let mut pdl = self.rt.pdl_arg(p.enable_pdl);
         let mut args: [*mut c_void; 19] = [
             &mut p.scores as *mut CuDevicePtr as *mut c_void,
             &mut p.kv_lens as *mut CuDevicePtr as *mut c_void,
@@ -12956,7 +13243,7 @@ impl KernelLibrary {
             return Ok(());
         }
         let mut bytes_u64 = bytes as u64;
-        let mut pdl = u32::from(enable_pdl && self.rt.info.is_sm120());
+        let mut pdl = self.rt.pdl_arg(enable_pdl);
         let lines = (bytes / 128) as u32;
         let grid_x = lines.div_ceil(256).clamp(1, 32);
         let mut args: [*mut c_void; 3] = [
@@ -12992,7 +13279,7 @@ impl KernelLibrary {
             ));
         }
         let n_blocks = cols / 32;
-        let mut pdl = u32::from(enable_pdl && self.rt.info.is_sm120());
+        let mut pdl = self.rt.pdl_arg(enable_pdl);
         let mut args: [*mut c_void; 5] = [
             &mut x_f32 as *mut CuDevicePtr as *mut c_void,
             &mut out_q8_1 as *mut CuDevicePtr as *mut c_void,
@@ -13028,7 +13315,7 @@ impl KernelLibrary {
                 "mxfp8_decode_gemv_q8_1 null weight or output pointer".to_string(),
             ));
         }
-        if !self.rt.info.is_sm120() && p.paired_weights && p.x_f32 != 0 {
+        if !self.rt.caps().fp8_tc && p.paired_weights && p.x_f32 != 0 {
             return self.mxfp8_pair_decode_gemv_f32(
                 stream,
                 p.x_f32,
@@ -13101,10 +13388,11 @@ impl KernelLibrary {
             (self.mxfp8_decode_gemv_q8_1_w8_r16_fn, row_blocks, 256u32)
         };
         let func = func_opt.ok_or_else(|| {
-            CudaError::Unsupported("mxfp8_decode_gemv_q8_1 requires SM120".to_string())
+            CudaError::Unsupported("mxfp8_decode_gemv_q8_1 unavailable".to_string())
         })?;
-        let mut pdl = u32::from(p.enable_pdl)
-            | (if p.enable_pdl && p.early_pdl_trigger {
+        let use_pdl = p.enable_pdl && self.rt.caps().pdl;
+        let mut pdl = u32::from(use_pdl)
+            | (if use_pdl && p.early_pdl_trigger {
                 2u32
             } else {
                 0u32
@@ -13164,9 +13452,9 @@ impl KernelLibrary {
             (self.mxfp8_decode_gemv_q8_1_relu2_q8_1_w8_fn, 512u32)
         };
         let func = func_opt.ok_or_else(|| {
-            CudaError::Unsupported("mxfp8_decode_gemv_q8_1_relu2_q8_1 requires SM120".to_string())
+            CudaError::Unsupported("mxfp8_decode_gemv_q8_1_relu2_q8_1 unavailable".to_string())
         })?;
-        let mut pdl = u32::from(p.enable_pdl);
+        let mut pdl = self.rt.pdl_arg(p.enable_pdl);
         let mut args: [*mut c_void; 9] = [
             &mut p.w as *mut CuDevicePtr as *mut c_void,
             &mut x_q8 as *mut CuDevicePtr as *mut c_void,
@@ -13204,7 +13492,7 @@ impl KernelLibrary {
         if p.invalid_flag != 0 {
             self.rt.memset_async(p.invalid_flag, 0, 4, stream)?;
         }
-        let mut pdl = u32::from(p.enable_pdl && self.rt.info.is_sm120());
+        let mut pdl = self.rt.pdl_arg(p.enable_pdl);
         let nb = p.k / 32;
         let mut args: [*mut c_void; 6] = [
             &mut p.src as *mut CuDevicePtr as *mut c_void,
@@ -13238,10 +13526,10 @@ impl KernelLibrary {
             ));
         }
         let func = self.mxfp8_pair_down_q8_1_fn.ok_or_else(|| {
-            CudaError::Unsupported("mxfp8_pair_down_q8_1 requires SM120".to_string())
+            CudaError::Unsupported("mxfp8_pair_down_q8_1 unavailable".to_string())
         })?;
         let mut ld_y = if p.ld_y == 0 { p.n as u64 } else { p.ld_y };
-        let mut pdl = u32::from(p.enable_pdl);
+        let mut pdl = self.rt.pdl_arg(p.enable_pdl);
         let mut args: [*mut c_void; 8] = [
             &mut p.w_paired as *mut CuDevicePtr as *mut c_void,
             &mut p.x_q8_1 as *mut CuDevicePtr as *mut c_void,
@@ -13288,7 +13576,7 @@ impl KernelLibrary {
             ));
         }
         let mut ld_dst = if ld_y == 0 { n as u64 } else { ld_y };
-        let mut pdl = u32::from(enable_pdl && self.rt.info.is_sm120());
+        let mut pdl = self.rt.pdl_arg(enable_pdl);
         let mut args: [*mut c_void; 8] = [
             &mut x_f32 as *mut CuDevicePtr as *mut c_void,
             &mut w_paired as *mut CuDevicePtr as *mut c_void,
@@ -13474,7 +13762,7 @@ impl KernelLibrary {
                 p.k, p.n
             )));
         }
-        if !self.rt.info.is_sm120() && p.x_dtype == DType::F32 && p.y_dtype == DType::F32 {
+        if !self.rt.caps().mxfp_block_tc && p.x_dtype == DType::F32 && p.y_dtype == DType::F32 {
             return self.mxfp8_pair_decode_gemv_f32(
                 stream,
                 p.x,
@@ -13582,7 +13870,7 @@ impl KernelLibrary {
                 "moe_router_early_bf16 null pointer".to_string(),
             ));
         }
-        let mut pdl = u32::from(p.enable_pdl && self.rt.info.is_sm120());
+        let mut pdl = self.rt.pdl_arg(p.enable_pdl);
         if p.hidden_size == 3072
             && p.num_experts.is_multiple_of(2)
             && (p.x & 15) == 0
@@ -13655,7 +13943,7 @@ impl KernelLibrary {
                 "moe_router_latent_top10 null pointer".to_string(),
             ));
         }
-        let mut pdl = u32::from(p.enable_pdl && self.rt.info.is_sm120());
+        let mut pdl = self.rt.pdl_arg(p.enable_pdl);
         if p.hidden_size == 3072 && (p.x & 15) == 0 && (p.w_lat_bf16 & 7) == 0 {
             let lat_ctas = p.latent_dim.div_ceil(4);
             let mut args: [*mut c_void; 13] = [
@@ -13725,7 +14013,7 @@ impl KernelLibrary {
                 p.latent_dim, p.total_tasks
             )));
         }
-        let mut pdl = u32::from(p.enable_pdl && self.rt.info.is_sm120());
+        let mut pdl = self.rt.pdl_arg(p.enable_pdl);
         let mut args: [*mut c_void; 13] = [
             &mut p.lat_f32 as *mut CuDevicePtr as *mut c_void,
             &mut p.out_lat_q8_1 as *mut CuDevicePtr as *mut c_void,
@@ -13771,7 +14059,7 @@ impl KernelLibrary {
             ));
         }
         let mut out_by_pos = u32::from(p.out_indexed_by_pos);
-        let mut pdl = u32::from(p.enable_pdl && self.rt.info.is_sm120());
+        let mut pdl = self.rt.pdl_arg(p.enable_pdl);
         let mut args: [*mut c_void; 18] = [
             &mut p.lat_q8_1 as *mut CuDevicePtr as *mut c_void,
             &mut p.expert_table as *mut CuDevicePtr as *mut c_void,
@@ -13842,7 +14130,7 @@ impl KernelLibrary {
             }
             inline_layers[..(p.n_gdp as usize)].copy_from_slice(&p.layers[..(p.n_gdp as usize)]);
         }
-        let pdl = u32::from(p.enable_pdl && self.rt.info.is_sm120());
+        let pdl = self.rt.pdl_arg(p.enable_pdl);
         let mut kern_args = GdpCommit2dKernelArgs {
             saved_proj_base: p.saved_proj_base,
             saved_ab_base: p.saved_ab_base,
@@ -13880,12 +14168,24 @@ impl KernelLibrary {
 
 pub fn verify_sm89_general_compilation() -> Result<(), CudaError> {
     let nvrtc = NvrtcApi::load()?;
-    let p1 = nvrtc.compile_cached(SM120_GENERAL_KERNELS_SRC, "compute_89", None)?;
-    let p2 = nvrtc.compile_cached(MISTRAL5_GENERAL_KERNELS_SRC, "compute_89", None)?;
-    let c2 = nvrtc.compile_cached_with_driver(MISTRAL5_GENERAL_KERNELS_SRC, "sm_89", 0, None)?;
-    if p1.is_empty() || p2.is_empty() || !c2.is_cubin || c2.image.is_empty() {
+    for (name, src) in [
+        ("core_general", SM120_GENERAL_KERNELS_SRC),
+        ("mistral5_general", MISTRAL5_GENERAL_KERNELS_SRC),
+        ("dflash2", SM120_DFLASH2_KERNELS_SRC),
+        ("deepseek_v4", DEEPSEEK_V4_KERNELS_SRC),
+    ] {
+        let ptx = nvrtc.compile_cached(src, "compute_89", None)?;
+        let cubin = nvrtc.compile_cached_with_driver(src, "sm_89", 0, None)?;
+        if ptx.is_empty() || !cubin.is_cubin || cubin.image.is_empty() {
+            return Err(CudaError::InvalidArg(format!(
+                "empty sm_89 NVRTC output for {name}"
+            )));
+        }
+    }
+    let gemm_cubin = NvrtcGemmBackend::compile_sm89_gemm_cubin(&nvrtc)?;
+    if gemm_cubin.is_empty() {
         return Err(CudaError::InvalidArg(
-            "empty sm_89 NVRTC output".to_string(),
+            "empty sm_89 NVRTC output for nvrtc_gemm".to_string(),
         ));
     }
     Ok(())

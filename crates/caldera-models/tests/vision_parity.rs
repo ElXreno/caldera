@@ -1629,3 +1629,44 @@ fn synthetic_mistral5_vision_backend_trait_and_broker_transient() {
         "ModelBackend::prefill_chunk media span cos={cos}"
     );
 }
+
+#[test]
+fn synthetic_mistral5_vision_on_demand_streaming_matches_pinned_exact() {
+    let cache = shared_nvrtc_cache_dir();
+    let gpu = GpuCtx::new(Some(&cache));
+    let (rt, _, gemm) = gpu.refs();
+    let tmp = TempDir::new("vision_m5_on_demand_stream");
+    let path = tmp.path.join("m5_vis_stream.basalt");
+    write_synthetic_mistral5_with_vision(&path, 3, 256, 512, 2, 14, 2, 280);
+
+    let basalt = BasaltFile::open(&path).unwrap();
+    let m5_cfg = caldera_models::Mistral5Config::from_basalt(&basalt).unwrap();
+    let v_cfg = VisionEncoderConfig::from_pack_meta(
+        m5_cfg.vision.as_ref().unwrap(),
+        m5_cfg.hidden_size,
+        m5_cfg.rms_eps,
+    )
+    .unwrap();
+
+    let pinned = VisionEncoder::load_from_basalt(&rt, &basalt, v_cfg, Some(&cache)).unwrap();
+    let on_demand =
+        VisionEncoder::open_on_demand(&rt, &basalt, &path, v_cfg, Some(&cache)).unwrap();
+    assert!(!pinned.is_on_demand());
+    assert!(pinned.host_weights_bytes() > 0);
+    assert!(on_demand.is_on_demand());
+    assert_eq!(on_demand.host_weights_bytes(), 0);
+    assert_eq!(on_demand.disk_bytes(), 0);
+
+    let broker = VramBroker::with_budget(&rt, 512 << 20, 0).unwrap();
+    let png = make_high_contrast_png(56, 56, false);
+    let out_pinned = pinned
+        .encode_image_with_broker(&broker, &gemm, &png)
+        .unwrap();
+    let out_stream = on_demand
+        .encode_image_with_broker(&broker, &gemm, &png)
+        .unwrap();
+    assert_eq!(on_demand.host_weights_bytes(), 0);
+    assert_eq!(out_pinned.token_count, out_stream.token_count);
+    assert_eq!(out_pinned.hidden_size, out_stream.hidden_size);
+    assert_eq!(out_pinned.embeddings_f32, out_stream.embeddings_f32);
+}

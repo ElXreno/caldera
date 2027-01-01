@@ -374,12 +374,34 @@ pub trait ExpertWeightSource: Send + Sync {
     ) -> Result<ExpertWeights<'_>, CpuError>;
 
     fn unpin_chunk(&self, chunk_id: u32);
+
+    fn supports_batch_fallback(&self) -> bool {
+        false
+    }
+
+    fn try_pin_expert(&self, _layer: u32, _expert_id: u32) -> Option<PinnedChunkPtr> {
+        None
+    }
+
+    fn read_experts_fallback_batch(
+        &self,
+        _layer: u32,
+        _reqs: &mut [(u32, &mut [u8])],
+    ) -> Result<usize, CpuError> {
+        Err(CpuError::InvalidDimensions(
+            "batch fallback not supported".into(),
+        ))
+    }
 }
+
+type BellBatchFallbackFn =
+    Box<dyn Fn(u32, &mut [(u32, &mut [u8])]) -> Result<usize, CpuError> + Send + Sync>;
 
 pub struct CallbackExpertSource<P, U, D> {
     try_pin: P,
     unpin: U,
     disk_fallback: D,
+    batch_fallback: Option<BellBatchFallbackFn>,
 }
 
 impl<P, U, D> CallbackExpertSource<P, U, D> {
@@ -388,6 +410,19 @@ impl<P, U, D> CallbackExpertSource<P, U, D> {
             try_pin,
             unpin,
             disk_fallback,
+            batch_fallback: None,
+        }
+    }
+
+    pub fn with_batch<B>(try_pin: P, unpin: U, disk_fallback: D, batch_fallback: B) -> Self
+    where
+        B: Fn(u32, &mut [(u32, &mut [u8])]) -> Result<usize, CpuError> + Send + Sync + 'static,
+    {
+        Self {
+            try_pin,
+            unpin,
+            disk_fallback,
+            batch_fallback: Some(Box::new(batch_fallback)),
         }
     }
 }
@@ -417,6 +452,27 @@ where
 
     fn unpin_chunk(&self, chunk_id: u32) {
         (self.unpin)(chunk_id);
+    }
+
+    fn supports_batch_fallback(&self) -> bool {
+        self.batch_fallback.is_some()
+    }
+
+    fn try_pin_expert(&self, layer: u32, expert_id: u32) -> Option<PinnedChunkPtr> {
+        (self.try_pin)(layer, expert_id)
+    }
+
+    fn read_experts_fallback_batch(
+        &self,
+        layer: u32,
+        reqs: &mut [(u32, &mut [u8])],
+    ) -> Result<usize, CpuError> {
+        let Some(ref batch_fn) = self.batch_fallback else {
+            return Err(CpuError::InvalidDimensions(
+                "batch fallback not supported".into(),
+            ));
+        };
+        batch_fn(layer, reqs)
     }
 }
 
@@ -1485,8 +1541,100 @@ fn dispatch_workers_fused(st: &BellSharedState, n_spawned: usize, total_tasks: u
     wait_for_enrolled_workers_exit(st);
 }
 
+const FALLBACK_BUF_ALIGN: usize = 4096;
+
+pub(crate) struct AlignedFallbackBuf {
+    ptr: *mut u8,
+    len: usize,
+    cap: usize,
+}
+
+unsafe impl Send for AlignedFallbackBuf {}
+unsafe impl Sync for AlignedFallbackBuf {}
+
+impl AlignedFallbackBuf {
+    pub(crate) const fn new() -> Self {
+        Self {
+            ptr: std::ptr::null_mut(),
+            len: 0,
+            cap: 0,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn as_ptr(&self) -> *const u8 {
+        if self.ptr.is_null() {
+            std::ptr::NonNull::<u8>::dangling().as_ptr()
+        } else {
+            self.ptr
+        }
+    }
+
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        if self.len == 0 || self.ptr.is_null() {
+            &mut []
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+        }
+    }
+
+    pub(crate) fn resize(&mut self, new_len: usize, val: u8) {
+        if new_len > self.cap {
+            let new_cap = new_len
+                .div_ceil(FALLBACK_BUF_ALIGN)
+                .checked_mul(FALLBACK_BUF_ALIGN)
+                .expect("AlignedFallbackBuf capacity overflow");
+            let new_layout = std::alloc::Layout::from_size_align(new_cap, FALLBACK_BUF_ALIGN)
+                .expect("invalid AlignedFallbackBuf layout");
+            let new_ptr = unsafe { std::alloc::alloc(new_layout) };
+            if new_ptr.is_null() {
+                std::alloc::handle_alloc_error(new_layout);
+            }
+            if !self.ptr.is_null() {
+                if self.len > 0 {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(self.ptr, new_ptr, self.len);
+                    }
+                }
+                let old_layout = std::alloc::Layout::from_size_align(self.cap, FALLBACK_BUF_ALIGN)
+                    .expect("invalid old AlignedFallbackBuf layout");
+                unsafe {
+                    std::alloc::dealloc(self.ptr, old_layout);
+                }
+            }
+            self.ptr = new_ptr;
+            self.cap = new_cap;
+        }
+        if new_len > self.len && !self.ptr.is_null() {
+            unsafe {
+                std::ptr::write_bytes(self.ptr.add(self.len), val, new_len - self.len);
+            }
+        }
+        self.len = new_len;
+    }
+}
+
+impl Drop for AlignedFallbackBuf {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.cap > 0 {
+            let layout = std::alloc::Layout::from_size_align(self.cap, FALLBACK_BUF_ALIGN)
+                .expect("invalid AlignedFallbackBuf layout");
+            unsafe {
+                std::alloc::dealloc(self.ptr, layout);
+            }
+            self.ptr = std::ptr::null_mut();
+            self.len = 0;
+            self.cap = 0;
+        }
+    }
+}
+
 pub(crate) struct CoordinatorScratch {
-    pub(crate) fallback_bufs: Vec<Vec<u8>>,
+    pub(crate) fallback_bufs: Vec<AlignedFallbackBuf>,
+    pub(crate) legacy_fallback_bufs: Vec<Vec<u8>>,
     pub(crate) hidden_bufs: Vec<Vec<f32>>,
     pub(crate) group_masks_bufs: Vec<Vec<u32>>,
     pub(crate) active_cgs_bufs: Vec<Vec<u16>>,
@@ -1511,7 +1659,10 @@ pub(crate) struct CoordinatorScratch {
 impl CoordinatorScratch {
     pub(crate) fn new() -> Self {
         Self {
-            fallback_bufs: (0..MAX_BELL_TASKS).map(|_| Vec::new()).collect(),
+            fallback_bufs: (0..MAX_BELL_TASKS)
+                .map(|_| AlignedFallbackBuf::new())
+                .collect(),
+            legacy_fallback_bufs: (0..MAX_BELL_TASKS).map(|_| Vec::new()).collect(),
             hidden_bufs: (0..MAX_BELL_TASKS).map(|_| Vec::new()).collect(),
             group_masks_bufs: (0..MAX_BELL_TASKS).map(|_| Vec::new()).collect(),
             active_cgs_bufs: (0..MAX_BELL_TASKS).map(|_| Vec::new()).collect(),
@@ -2060,7 +2211,248 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
             let mut pack_ns = 0u64;
             let mut phase1_ns = 0u64;
 
+            struct PendingBellCand {
+                task_idx: usize,
+                expert_id: u32,
+                batch_count: usize,
+                lat_offset_elems: usize,
+                out_offset_elems: usize,
+                need_hidden: usize,
+                task_need_bytes: usize,
+                exl3_layout: Option<Exl3ExpertLayoutDesc>,
+                use_colmajor: bool,
+                weight: f32,
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            fn acquire_candidates_into_active(
+                st: &BellSharedState,
+                layer: u32,
+                latent_dim: usize,
+                hidden_dim: usize,
+                n_groups: usize,
+                up_off: usize,
+                down_off: usize,
+                cands: &[PendingBellCand],
+                ctrl_tasks_ptr: Option<*mut BellExpertTask>,
+                pin_guard: &mut ChunkPinGuard<'_>,
+                scratch: &mut CoordinatorScratch,
+                disk_fallbacks: &mut u32,
+                disk_fallback_ns: &mut u64,
+                any_error: &mut bool,
+            ) {
+                if cands.is_empty() {
+                    return;
+                }
+                let mut blob_ptrs: [Option<*const u8>; MAX_BELL_TASKS] = [None; MAX_BELL_TASKS];
+                if st.source.supports_batch_fallback() {
+                    let mut missing_by_task: [Option<(usize, u32, usize)>; MAX_BELL_TASKS] =
+                        [None; MAX_BELL_TASKS];
+                    let mut missing_count = 0usize;
+                    for (ci, cand) in cands.iter().enumerate() {
+                        let idx = cand.task_idx;
+                        if let Some(pinned) = st.source.try_pin_expert(layer, cand.expert_id) {
+                            pin_guard.chunk_ids.push(pinned.chunk_id);
+                            if pinned.len < cand.task_need_bytes {
+                                if let Some(tp) = ctrl_tasks_ptr {
+                                    unsafe { (*tp.add(idx)).status = BELL_STATUS_ERROR };
+                                }
+                                *any_error = true;
+                                continue;
+                            }
+                            blob_ptrs[ci] = Some(pinned.ptr);
+                        } else {
+                            if scratch.fallback_bufs[idx].len() < cand.task_need_bytes {
+                                scratch.fallback_bufs[idx].resize(cand.task_need_bytes, 0);
+                            }
+                            missing_by_task[idx] = Some((ci, cand.expert_id, cand.task_need_bytes));
+                            missing_count += 1;
+                        }
+                    }
+                    if missing_count > 0 {
+                        let t_fb = std::time::Instant::now();
+                        let mut batch_order: Vec<(usize, usize, u32, usize)> =
+                            Vec::with_capacity(missing_count);
+                        let mut batch_reqs: Vec<(u32, &mut [u8])> =
+                            Vec::with_capacity(missing_count);
+                        let mut expected_total = 0usize;
+                        for (task_idx, buf) in scratch.fallback_bufs.iter_mut().enumerate() {
+                            if let Some((ci, eid, need)) = missing_by_task[task_idx] {
+                                batch_order.push((ci, task_idx, eid, need));
+                                batch_reqs.push((eid, &mut buf.as_mut_slice()[..need]));
+                                expected_total = expected_total.saturating_add(need);
+                            }
+                        }
+                        let batch_ok = match st
+                            .source
+                            .read_experts_fallback_batch(layer, &mut batch_reqs)
+                        {
+                            Ok(got) => got == expected_total,
+                            Err(_) => false,
+                        };
+                        drop(batch_reqs);
+                        if batch_ok {
+                            *disk_fallbacks += missing_count as u32;
+                            for &(ci, task_idx, _, _) in &batch_order {
+                                blob_ptrs[ci] = Some(scratch.fallback_bufs[task_idx].as_ptr());
+                            }
+                        } else {
+                            for &(ci, task_idx, eid, need) in &batch_order {
+                                match st.source.acquire_expert(
+                                    layer,
+                                    eid,
+                                    &mut scratch.legacy_fallback_bufs[task_idx],
+                                ) {
+                                    Ok(ExpertWeights::PinnedChunk { bytes, chunk_id }) => {
+                                        pin_guard.chunk_ids.push(chunk_id);
+                                        if bytes.len() >= need {
+                                            blob_ptrs[ci] = Some(bytes.as_ptr());
+                                        } else {
+                                            if let Some(tp) = ctrl_tasks_ptr {
+                                                unsafe {
+                                                    (*tp.add(task_idx)).status = BELL_STATUS_ERROR
+                                                };
+                                            }
+                                            *any_error = true;
+                                        }
+                                    }
+                                    Ok(ExpertWeights::DiskFallback { len })
+                                        if len >= need
+                                            && scratch.legacy_fallback_bufs[task_idx].len()
+                                                >= need =>
+                                    {
+                                        *disk_fallbacks += 1;
+                                        blob_ptrs[ci] =
+                                            Some(scratch.legacy_fallback_bufs[task_idx].as_ptr());
+                                    }
+                                    _ => {
+                                        if let Some(tp) = ctrl_tasks_ptr {
+                                            unsafe {
+                                                (*tp.add(task_idx)).status = BELL_STATUS_ERROR
+                                            };
+                                        }
+                                        *any_error = true;
+                                    }
+                                }
+                            }
+                        }
+                        *disk_fallback_ns += t_fb.elapsed().as_nanos() as u64;
+                    }
+                } else {
+                    for (ci, cand) in cands.iter().enumerate() {
+                        let idx = cand.task_idx;
+                        let t_fb = std::time::Instant::now();
+                        match st.source.acquire_expert(
+                            layer,
+                            cand.expert_id,
+                            &mut scratch.legacy_fallback_bufs[idx],
+                        ) {
+                            Ok(ExpertWeights::PinnedChunk { bytes, chunk_id }) => {
+                                pin_guard.chunk_ids.push(chunk_id);
+                                if bytes.len() < cand.task_need_bytes {
+                                    if let Some(tp) = ctrl_tasks_ptr {
+                                        unsafe { (*tp.add(idx)).status = BELL_STATUS_ERROR };
+                                    }
+                                    *any_error = true;
+                                    continue;
+                                }
+                                blob_ptrs[ci] = Some(bytes.as_ptr());
+                            }
+                            Ok(ExpertWeights::DiskFallback { len }) => {
+                                *disk_fallbacks += 1;
+                                *disk_fallback_ns += t_fb.elapsed().as_nanos() as u64;
+                                if len < cand.task_need_bytes
+                                    || scratch.legacy_fallback_bufs[idx].len()
+                                        < cand.task_need_bytes
+                                {
+                                    if let Some(tp) = ctrl_tasks_ptr {
+                                        unsafe { (*tp.add(idx)).status = BELL_STATUS_ERROR };
+                                    }
+                                    *any_error = true;
+                                    continue;
+                                }
+                                blob_ptrs[ci] = Some(scratch.legacy_fallback_bufs[idx].as_ptr());
+                            }
+                            Err(_) => {
+                                if let Some(tp) = ctrl_tasks_ptr {
+                                    unsafe { (*tp.add(idx)).status = BELL_STATUS_ERROR };
+                                }
+                                *any_error = true;
+                            }
+                        }
+                    }
+                }
+
+                let payload_f32 = st.region.payload_ptr as *mut f32;
+                for (ci, cand) in cands.iter().enumerate() {
+                    let Some(blob_ptr) = blob_ptrs[ci] else {
+                        continue;
+                    };
+                    let idx = cand.task_idx;
+                    if scratch.hidden_bufs[idx].len() < cand.need_hidden {
+                        scratch.hidden_bufs[idx].resize(cand.need_hidden, 0.0);
+                    }
+                    if cand.use_colmajor {
+                        if scratch.group_masks_bufs[idx].len() < n_groups {
+                            scratch.group_masks_bufs[idx].resize(n_groups, 0);
+                        }
+                        if scratch.active_cgs_bufs[idx].len() < n_groups {
+                            scratch.active_cgs_bufs[idx].resize(n_groups, 0);
+                        }
+                        if scratch.active_masks_bufs[idx].len() < n_groups {
+                            scratch.active_masks_bufs[idx].resize(n_groups, 0);
+                        }
+                    }
+                    if cand.exl3_layout.is_some() {
+                        scratch.ensure_exl3_buffers(idx, cand.batch_count, latent_dim, hidden_dim);
+                    }
+                    let lat_ptr = unsafe { payload_f32.add(cand.lat_offset_elems) as *const f32 };
+                    let out_ptr = unsafe { payload_f32.add(cand.out_offset_elems) };
+                    let (gate_ptr, up_ptr, down_ptr) = match &st.expert_kind {
+                        BellExpertKind::MxFp4Relu2 => (std::ptr::null(), blob_ptr, unsafe {
+                            blob_ptr.add(down_off)
+                        }),
+                        BellExpertKind::SwigluQuant { .. } => {
+                            (blob_ptr, unsafe { blob_ptr.add(up_off) }, unsafe {
+                                blob_ptr.add(down_off)
+                            })
+                        }
+                        BellExpertKind::Exl3Swiglu { .. } => {
+                            (blob_ptr, std::ptr::null(), std::ptr::null())
+                        }
+                    };
+                    scratch.active_tasks.push(ActiveBellTask {
+                        task_idx: idx,
+                        batch_count: cand.batch_count,
+                        gate_ptr,
+                        up_ptr,
+                        down_ptr,
+                        lat_ptr,
+                        out_ptr,
+                        hidden_ptr: scratch.hidden_bufs[idx].as_mut_ptr(),
+                        group_masks_ptr: scratch.group_masks_bufs[idx].as_mut_ptr(),
+                        active_cgs_ptr: scratch.active_cgs_bufs[idx].as_mut_ptr(),
+                        active_masks_ptr: scratch.active_masks_bufs[idx].as_mut_ptr(),
+                        q8_m4_ptr: std::ptr::null(),
+                        q8_offset: 0,
+                        q8_m4_slot: usize::MAX,
+                        all_finite: true,
+                        use_colmajor: cand.use_colmajor,
+                        weight: cand.weight,
+                        exl3_blob_len: cand.task_need_bytes,
+                        exl3_layout: cand.exl3_layout,
+                        exl3_xh_gate_ptr: scratch.exl3_xh_gate_bufs[idx].as_mut_ptr(),
+                        exl3_xsums_gate_ptr: scratch.exl3_xsums_gate_bufs[idx].as_mut_ptr(),
+                        exl3_xh_up_ptr: scratch.exl3_xh_up_bufs[idx].as_mut_ptr(),
+                        exl3_xsums_up_ptr: scratch.exl3_xsums_up_bufs[idx].as_mut_ptr(),
+                        exl3_xh_down_ptr: scratch.exl3_xh_down_bufs[idx].as_mut_ptr(),
+                        exl3_xsums_down_ptr: scratch.exl3_xsums_down_bufs[idx].as_mut_ptr(),
+                    });
+                }
+            }
+
             if let Some(tasks_vec) = host_batch {
+                let mut wave_cands: Vec<PendingBellCand> = Vec::with_capacity(MAX_BELL_TASKS);
                 for wave in tasks_vec.chunks(MAX_BELL_TASKS) {
                     if any_error {
                         break;
@@ -2068,7 +2460,8 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
                     let t_w_acq = std::time::Instant::now();
                     chunk_ids_scratch.clear();
                     scratch.active_tasks.clear();
-                    let pin_guard = ChunkPinGuard {
+                    wave_cands.clear();
+                    let mut pin_guard = ChunkPinGuard {
                         source: st.source.as_ref(),
                         chunk_ids: &mut chunk_ids_scratch,
                     };
@@ -2114,102 +2507,37 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
                             }
                             _ => (need_blob_bytes, None),
                         };
-                        let t_fb = std::time::Instant::now();
-                        let acquired = st.source.acquire_expert(
-                            layer,
-                            task.expert_id,
-                            &mut scratch.fallback_bufs[idx],
-                        );
-                        let blob_ptr = match acquired {
-                            Ok(ExpertWeights::PinnedChunk { bytes, chunk_id }) => {
-                                pin_guard.chunk_ids.push(chunk_id);
-                                if bytes.len() < task_need_bytes {
-                                    any_error = true;
-                                    continue;
-                                }
-                                bytes.as_ptr()
-                            }
-                            Ok(ExpertWeights::DiskFallback { len }) => {
-                                disk_fallbacks += 1;
-                                disk_fallback_ns += t_fb.elapsed().as_nanos() as u64;
-                                if len < task_need_bytes
-                                    || scratch.fallback_bufs[idx].len() < task_need_bytes
-                                {
-                                    any_error = true;
-                                    continue;
-                                }
-                                scratch.fallback_bufs[idx].as_ptr()
-                            }
-                            Err(_) => {
-                                any_error = true;
-                                continue;
-                            }
-                        };
-                        if scratch.hidden_bufs[idx].len() < need_hidden {
-                            scratch.hidden_bufs[idx].resize(need_hidden, 0.0);
-                        }
                         let use_colmajor = colmajor_fits
                             && (bell_colmajor || (task.flags & BELL_FLAG_DOWN_COLMAJOR) != 0);
-                        if use_colmajor {
-                            if scratch.group_masks_bufs[idx].len() < n_groups {
-                                scratch.group_masks_bufs[idx].resize(n_groups, 0);
-                            }
-                            if scratch.active_cgs_bufs[idx].len() < n_groups {
-                                scratch.active_cgs_bufs[idx].resize(n_groups, 0);
-                            }
-                            if scratch.active_masks_bufs[idx].len() < n_groups {
-                                scratch.active_masks_bufs[idx].resize(n_groups, 0);
-                            }
-                        }
-                        if exl3_layout.is_some() {
-                            scratch.ensure_exl3_buffers(idx, bc, latent_dim, hidden_dim);
-                        }
-                        let payload_f32 = st.region.payload_ptr as *mut f32;
-                        let lat_ptr = unsafe {
-                            payload_f32.add(task.lat_offset_elems as usize) as *const f32
-                        };
-                        let out_ptr = unsafe { payload_f32.add(task.out_offset_elems as usize) };
-                        let (gate_ptr, up_ptr, down_ptr) = match &st.expert_kind {
-                            BellExpertKind::MxFp4Relu2 => (std::ptr::null(), blob_ptr, unsafe {
-                                blob_ptr.add(down_off)
-                            }),
-                            BellExpertKind::SwigluQuant { .. } => {
-                                (blob_ptr, unsafe { blob_ptr.add(up_off) }, unsafe {
-                                    blob_ptr.add(down_off)
-                                })
-                            }
-                            BellExpertKind::Exl3Swiglu { .. } => {
-                                (blob_ptr, std::ptr::null(), std::ptr::null())
-                            }
-                        };
-                        scratch.active_tasks.push(ActiveBellTask {
+                        wave_cands.push(PendingBellCand {
                             task_idx: idx,
+                            expert_id: task.expert_id,
                             batch_count: bc,
-                            gate_ptr,
-                            up_ptr,
-                            down_ptr,
-                            lat_ptr,
-                            out_ptr,
-                            hidden_ptr: scratch.hidden_bufs[idx].as_mut_ptr(),
-                            group_masks_ptr: scratch.group_masks_bufs[idx].as_mut_ptr(),
-                            active_cgs_ptr: scratch.active_cgs_bufs[idx].as_mut_ptr(),
-                            active_masks_ptr: scratch.active_masks_bufs[idx].as_mut_ptr(),
-                            q8_m4_ptr: std::ptr::null(),
-                            q8_offset: 0,
-                            q8_m4_slot: usize::MAX,
-                            all_finite: true,
+                            lat_offset_elems: task.lat_offset_elems as usize,
+                            out_offset_elems: task.out_offset_elems as usize,
+                            need_hidden,
+                            task_need_bytes,
+                            exl3_layout,
                             use_colmajor,
                             weight: task.weight,
-                            exl3_blob_len: task_need_bytes,
-                            exl3_layout,
-                            exl3_xh_gate_ptr: scratch.exl3_xh_gate_bufs[idx].as_mut_ptr(),
-                            exl3_xsums_gate_ptr: scratch.exl3_xsums_gate_bufs[idx].as_mut_ptr(),
-                            exl3_xh_up_ptr: scratch.exl3_xh_up_bufs[idx].as_mut_ptr(),
-                            exl3_xsums_up_ptr: scratch.exl3_xsums_up_bufs[idx].as_mut_ptr(),
-                            exl3_xh_down_ptr: scratch.exl3_xh_down_bufs[idx].as_mut_ptr(),
-                            exl3_xsums_down_ptr: scratch.exl3_xsums_down_bufs[idx].as_mut_ptr(),
                         });
                     }
+                    acquire_candidates_into_active(
+                        st,
+                        layer,
+                        latent_dim,
+                        hidden_dim,
+                        n_groups,
+                        up_off,
+                        down_off,
+                        &wave_cands,
+                        None,
+                        &mut pin_guard,
+                        &mut scratch,
+                        &mut disk_fallbacks,
+                        &mut disk_fallback_ns,
+                        &mut any_error,
+                    );
                     acquire_ns += t_w_acq.elapsed().as_nanos() as u64;
                     let wave_exec = scratch.active_tasks.len() as u32;
                     if wave_exec > 0 {
@@ -2261,7 +2589,8 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
                 let t_w_acq = std::time::Instant::now();
                 chunk_ids_scratch.clear();
                 scratch.active_tasks.clear();
-                let pin_guard = ChunkPinGuard {
+                let mut wave_cands: Vec<PendingBellCand> = Vec::with_capacity(num_tasks);
+                let mut pin_guard = ChunkPinGuard {
                     source: st.source.as_ref(),
                     chunk_ids: &mut chunk_ids_scratch,
                 };
@@ -2333,106 +2662,37 @@ fn run_coordinator_loop(st: &BellSharedState, coord_core: Option<usize>, n_spawn
                         }
                         _ => (need_blob_bytes, None),
                     };
-
-                    let t_fb = std::time::Instant::now();
-                    let acquired = st.source.acquire_expert(
-                        layer,
-                        task.expert_id,
-                        &mut scratch.fallback_bufs[idx],
-                    );
-                    let blob_ptr = match acquired {
-                        Ok(ExpertWeights::PinnedChunk { bytes, chunk_id }) => {
-                            pin_guard.chunk_ids.push(chunk_id);
-                            if bytes.len() < task_need_bytes {
-                                task.status = BELL_STATUS_ERROR;
-                                any_error = true;
-                                continue;
-                            }
-                            bytes.as_ptr()
-                        }
-                        Ok(ExpertWeights::DiskFallback { len }) => {
-                            disk_fallbacks += 1;
-                            disk_fallback_ns += t_fb.elapsed().as_nanos() as u64;
-                            if len < task_need_bytes
-                                || scratch.fallback_bufs[idx].len() < task_need_bytes
-                            {
-                                task.status = BELL_STATUS_ERROR;
-                                any_error = true;
-                                continue;
-                            }
-                            scratch.fallback_bufs[idx].as_ptr()
-                        }
-                        Err(_) => {
-                            task.status = BELL_STATUS_ERROR;
-                            any_error = true;
-                            continue;
-                        }
-                    };
-
-                    if scratch.hidden_bufs[idx].len() < need_hidden {
-                        scratch.hidden_bufs[idx].resize(need_hidden, 0.0);
-                    }
                     let use_colmajor = colmajor_fits
                         && (bell_colmajor || (task.flags & BELL_FLAG_DOWN_COLMAJOR) != 0);
-                    if use_colmajor {
-                        if scratch.group_masks_bufs[idx].len() < n_groups {
-                            scratch.group_masks_bufs[idx].resize(n_groups, 0);
-                        }
-                        if scratch.active_cgs_bufs[idx].len() < n_groups {
-                            scratch.active_cgs_bufs[idx].resize(n_groups, 0);
-                        }
-                        if scratch.active_masks_bufs[idx].len() < n_groups {
-                            scratch.active_masks_bufs[idx].resize(n_groups, 0);
-                        }
-                    }
-                    if exl3_layout.is_some() {
-                        scratch.ensure_exl3_buffers(idx, bc, latent_dim, hidden_dim);
-                    }
-                    let payload_f32 = st.region.payload_ptr as *mut f32;
-                    let lat_ptr =
-                        unsafe { payload_f32.add(task.lat_offset_elems as usize) as *const f32 };
-                    let out_ptr = unsafe { payload_f32.add(task.out_offset_elems as usize) };
-                    let (gate_ptr, up_ptr, down_ptr) = match &st.expert_kind {
-                        BellExpertKind::MxFp4Relu2 => (std::ptr::null(), blob_ptr, unsafe {
-                            blob_ptr.add(down_off)
-                        }),
-                        BellExpertKind::SwigluQuant { .. } => {
-                            (blob_ptr, unsafe { blob_ptr.add(up_off) }, unsafe {
-                                blob_ptr.add(down_off)
-                            })
-                        }
-                        BellExpertKind::Exl3Swiglu { .. } => {
-                            (blob_ptr, std::ptr::null(), std::ptr::null())
-                        }
-                    };
-                    scratch.active_tasks.push(ActiveBellTask {
+                    wave_cands.push(PendingBellCand {
                         task_idx: idx,
+                        expert_id: task.expert_id,
                         batch_count: bc,
-                        gate_ptr,
-                        up_ptr,
-                        down_ptr,
-                        lat_ptr,
-                        out_ptr,
-                        hidden_ptr: scratch.hidden_bufs[idx].as_mut_ptr(),
-                        group_masks_ptr: scratch.group_masks_bufs[idx].as_mut_ptr(),
-                        active_cgs_ptr: scratch.active_cgs_bufs[idx].as_mut_ptr(),
-                        active_masks_ptr: scratch.active_masks_bufs[idx].as_mut_ptr(),
-                        q8_m4_ptr: std::ptr::null(),
-                        q8_offset: 0,
-                        q8_m4_slot: usize::MAX,
-                        all_finite: true,
+                        lat_offset_elems: task.lat_offset_elems as usize,
+                        out_offset_elems: task.out_offset_elems as usize,
+                        need_hidden,
+                        task_need_bytes,
+                        exl3_layout,
                         use_colmajor,
                         weight: task.weight,
-                        exl3_blob_len: task_need_bytes,
-                        exl3_layout,
-                        exl3_xh_gate_ptr: scratch.exl3_xh_gate_bufs[idx].as_mut_ptr(),
-                        exl3_xsums_gate_ptr: scratch.exl3_xsums_gate_bufs[idx].as_mut_ptr(),
-                        exl3_xh_up_ptr: scratch.exl3_xh_up_bufs[idx].as_mut_ptr(),
-                        exl3_xsums_up_ptr: scratch.exl3_xsums_up_bufs[idx].as_mut_ptr(),
-                        exl3_xh_down_ptr: scratch.exl3_xh_down_bufs[idx].as_mut_ptr(),
-                        exl3_xsums_down_ptr: scratch.exl3_xsums_down_bufs[idx].as_mut_ptr(),
                     });
                 }
+                acquire_candidates_into_active(
+                    st,
+                    layer,
+                    latent_dim,
+                    hidden_dim,
+                    n_groups,
+                    up_off,
+                    down_off,
+                    &wave_cands,
+                    Some(ctrl.tasks.as_mut_ptr()),
+                    &mut pin_guard,
+                    &mut scratch,
+                    &mut disk_fallbacks,
+                    &mut disk_fallback_ns,
+                    &mut any_error,
+                );
                 acquire_ns = t_w_acq.elapsed().as_nanos() as u64;
 
                 let candidate_exec = scratch.active_tasks.len() as u32;

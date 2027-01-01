@@ -314,7 +314,7 @@ fn test_stage_f_mxfp8_decode_gemv_q8_1_parity() {
     let Ok(rt) = CudaRuntime::new(0) else {
         return;
     };
-    if !rt.info.is_sm120() {
+    if !rt.caps().fp8_tc {
         return;
     }
     let lib = KernelLibrary::load(Arc::clone(&rt), None).unwrap();
@@ -510,7 +510,7 @@ fn test_stage_f_fused_relu2_q8_1_and_pair_pack_and_pair_down_sparse() {
         }
     }
 
-    if !rt.info.is_sm120() {
+    if !rt.caps().fp8_tc {
         return;
     }
 

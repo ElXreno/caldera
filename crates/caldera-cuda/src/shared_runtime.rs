@@ -238,7 +238,8 @@ impl KernelPackRegistry {
     fn compile_builtin_pack(&self, id: KernelPackId) -> Result<KernelPack, CudaError> {
         let arch_family_opt = format!("--gpu-architecture={}", self.rt.info.arch_family());
         let arch_acc_opt = format!("--gpu-architecture={}", self.rt.info.arch_accelerated());
-        let is_sm120 = self.rt.info.is_sm120();
+        let caps = self.rt.caps();
+        let is_sm120 = caps.mxfp_block_tc;
         let cache = self.cache_dir.as_deref();
         let mut modules = Vec::new();
 

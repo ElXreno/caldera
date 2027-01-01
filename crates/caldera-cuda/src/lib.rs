@@ -971,6 +971,16 @@ impl NvrtcApi {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuCaps {
+    pub tc_sm80: bool,
+    pub fp8_tc: bool,
+    pub pdl: bool,
+    pub tma: bool,
+    pub l2_hints: bool,
+    pub mxfp_block_tc: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct CudaDeviceInfo {
     pub name: String,
@@ -994,6 +1004,18 @@ impl CudaDeviceInfo {
             return 0.0;
         }
         2.0 * (self.mem_clock_khz as f64 * 1e3) * (self.mem_bus_width_bits as f64 / 8.0) / 1e9
+    }
+
+    pub fn caps(&self) -> GpuCaps {
+        let cc = (self.cc_major, self.cc_minor);
+        GpuCaps {
+            tc_sm80: self.cc_major >= 8,
+            fp8_tc: cc >= (8, 9),
+            pdl: self.cc_major >= 9,
+            tma: self.cc_major >= 9,
+            l2_hints: self.cc_major >= 9,
+            mxfp_block_tc: self.is_sm120(),
+        }
     }
 
     pub fn is_sm120(&self) -> bool {
@@ -1035,6 +1057,14 @@ unsafe impl Send for CudaRuntime {}
 unsafe impl Sync for CudaRuntime {}
 
 impl CudaRuntime {
+    pub fn caps(&self) -> GpuCaps {
+        self.info.caps()
+    }
+
+    pub fn pdl_arg(&self, enable_pdl: bool) -> u32 {
+        u32::from(enable_pdl && self.info.caps().pdl)
+    }
+
     pub fn new(device_id: i32) -> Result<Arc<Self>, CudaError> {
         let ordinal = device_id;
         let api = CudaApi::load()?;
@@ -2568,6 +2598,7 @@ struct HostExpertChunk {
 struct HostVmmExpertStoreInner {
     rt: Arc<CudaRuntime>,
     reserved_bytes: usize,
+    page_size: usize,
     num_layers: usize,
     experts_per_layer: usize,
     expert_blob_bytes: usize,
@@ -2892,7 +2923,28 @@ impl HostVmmExpertStore {
         let total_chunks = num_layers.checked_mul(chunks_per_layer).ok_or_else(|| {
             CudaError::InvalidArg("HostVmmExpertStore chunk count overflow".to_string())
         })?;
-        let reserved_bytes = total_chunks.checked_mul(chunk_bytes).ok_or_else(|| {
+        let full_chunk_alloc = experts_per_chunk
+            .checked_mul(expert_blob_bytes)
+            .and_then(|b| b.div_ceil(page).checked_mul(page))
+            .ok_or_else(|| {
+                CudaError::InvalidArg("HostVmmExpertStore chunk byte overflow".to_string())
+            })?
+            .min(chunk_bytes);
+        let tail_count = experts_per_layer - (chunks_per_layer - 1) * experts_per_chunk;
+        let tail_chunk_alloc = tail_count
+            .checked_mul(expert_blob_bytes)
+            .and_then(|b| b.div_ceil(page).checked_mul(page))
+            .ok_or_else(|| {
+                CudaError::InvalidArg("HostVmmExpertStore tail chunk byte overflow".to_string())
+            })?
+            .min(chunk_bytes);
+        let per_layer_bytes = (chunks_per_layer - 1)
+            .checked_mul(full_chunk_alloc)
+            .and_then(|b| b.checked_add(tail_chunk_alloc))
+            .ok_or_else(|| {
+                CudaError::InvalidArg("HostVmmExpertStore layer byte overflow".to_string())
+            })?;
+        let reserved_bytes = num_layers.checked_mul(per_layer_bytes).ok_or_else(|| {
             CudaError::InvalidArg("HostVmmExpertStore byte reservation overflow".to_string())
         })?;
 
@@ -2911,6 +2963,7 @@ impl HostVmmExpertStore {
             inner: Arc::new(HostVmmExpertStoreInner {
                 rt,
                 reserved_bytes,
+                page_size: page,
                 num_layers,
                 experts_per_layer,
                 expert_blob_bytes,
@@ -2921,6 +2974,18 @@ impl HostVmmExpertStore {
                 chunks,
             }),
         })
+    }
+
+    pub fn layer_mapped_chunks(&self, layer: usize) -> usize {
+        if layer >= self.inner.num_layers {
+            return 0;
+        }
+        let start = layer * self.inner.chunks_per_layer;
+        let end = (start + self.inner.chunks_per_layer).min(self.inner.chunks.len());
+        self.inner.chunks[start..end]
+            .iter()
+            .filter(|c| c.state.load(Ordering::Acquire) == ChunkState::Mapped as u8)
+            .count()
     }
 
     pub fn runtime(&self) -> &Arc<CudaRuntime> {
@@ -2941,6 +3006,40 @@ impl HostVmmExpertStore {
 
     pub fn chunk_bytes(&self) -> usize {
         self.inner.chunk_bytes
+    }
+
+    pub fn chunk_expert_count(&self, chunk_idx: usize) -> usize {
+        if chunk_idx >= self.inner.chunks.len() {
+            return 0;
+        }
+        let chunk_in_layer = chunk_idx % self.inner.chunks_per_layer;
+        let e_start = chunk_in_layer * self.inner.experts_per_chunk;
+        self.inner
+            .experts_per_layer
+            .saturating_sub(e_start)
+            .min(self.inner.experts_per_chunk)
+    }
+
+    pub fn chunk_alloc_bytes(&self, chunk_idx: usize) -> usize {
+        let count = self.chunk_expert_count(chunk_idx);
+        if count == 0 {
+            return 0;
+        }
+        let payload = count.saturating_mul(self.inner.expert_blob_bytes);
+        let page = self.inner.page_size;
+        payload
+            .div_ceil(page)
+            .saturating_mul(page)
+            .min(self.inner.chunk_bytes)
+    }
+
+    pub fn layer_reserved_bytes(&self, layer: usize) -> usize {
+        if layer >= self.inner.num_layers {
+            return 0;
+        }
+        let start = layer * self.inner.chunks_per_layer;
+        let end = (start + self.inner.chunks_per_layer).min(self.inner.chunks.len());
+        (start..end).map(|idx| self.chunk_alloc_bytes(idx)).sum()
     }
 
     pub fn experts_per_chunk(&self) -> usize {
@@ -3033,11 +3132,17 @@ impl HostVmmExpertStore {
     }
 
     pub fn mapped_bytes(&self) -> usize {
-        self.mapped_chunks() * self.inner.chunk_bytes
+        self.inner
+            .chunks
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.state.load(Ordering::Acquire) == ChunkState::Mapped as u8)
+            .map(|(idx, _)| self.chunk_alloc_bytes(idx))
+            .sum()
     }
 
     pub fn ensure_chunk_mapped(&self, chunk_idx: usize) -> Result<CuDevicePtr, CudaError> {
-        self.ensure_chunk_mapped_for_remaining(chunk_idx, self.inner.chunk_bytes)
+        self.ensure_chunk_mapped_for_remaining(chunk_idx, self.chunk_alloc_bytes(chunk_idx))
     }
 
     pub fn ensure_chunk_mapped_for_remaining(
@@ -3062,7 +3167,8 @@ impl HostVmmExpertStore {
                 return Ok(m.ptr as CuDevicePtr);
             }
         }
-        let buf = HostMmapBuffer::alloc(self.inner.chunk_bytes, remaining_needed_bytes)?;
+        let alloc_bytes = self.chunk_alloc_bytes(chunk_idx);
+        let buf = HostMmapBuffer::alloc(alloc_bytes, remaining_needed_bytes)?;
         let _ = self.register_and_install_chunk(chunk_idx, buf)?;
         let guard = chunk.mapping.lock().unwrap_or_else(|e| e.into_inner());
         if chunk.state.load(Ordering::Acquire) == ChunkState::Mapped as u8
@@ -3083,11 +3189,12 @@ impl HostVmmExpertStore {
             .chunks
             .get(chunk_idx)
             .ok_or(CudaError::OutOfArena)?;
-        if buf.len() != self.inner.chunk_bytes {
+        let expected_bytes = self.chunk_alloc_bytes(chunk_idx);
+        if buf.len() != expected_bytes {
             return Err(CudaError::InvalidArg(format!(
                 "chunk buffer len {} != expected {}",
                 buf.len(),
-                self.inner.chunk_bytes
+                expected_bytes
             )));
         }
         if chunk.state.load(Ordering::Acquire) != ChunkState::Unmapped as u8 {
@@ -3161,15 +3268,19 @@ impl HostVmmExpertStore {
             if added >= target_add_bytes {
                 break;
             }
+            let alloc_bytes = self.chunk_alloc_bytes(chunk_idx);
+            if alloc_bytes == 0 || alloc_bytes > target_add_bytes.saturating_sub(added) {
+                continue;
+            }
             if self.chunk_state(chunk_idx) == ChunkState::Unmapped {
                 let remaining = target_add_bytes.saturating_sub(added);
-                let mut buf = HostMmapBuffer::alloc(self.inner.chunk_bytes, remaining)?;
-                if self.inner.chunk_bytes >= (8 << 20) {
+                let mut buf = HostMmapBuffer::alloc(alloc_bytes, remaining)?;
+                if alloc_bytes >= (8 << 20) {
                     buf.prefault_write_parallel(4);
                 }
                 fill(chunk_idx, buf.as_mut_slice())?;
                 if self.register_and_install_chunk(chunk_idx, buf)? {
-                    added += self.inner.chunk_bytes;
+                    added += alloc_bytes;
                 }
             }
         }
@@ -3216,7 +3327,7 @@ impl HostVmmExpertStore {
             chunk
                 .state
                 .store(ChunkState::Evicting as u8, Ordering::Release);
-            planned_bytes += self.inner.chunk_bytes;
+            planned_bytes += m.len;
             taken.push((chunk_idx, m));
         }
 
@@ -3272,7 +3383,7 @@ impl HostVmmExpertStore {
                 let _g = c.mapping.lock().unwrap_or_else(|e| e.into_inner());
                 c.state.store(ChunkState::Unmapped as u8, Ordering::Release);
             }
-            released += self.inner.chunk_bytes;
+            released += m.len;
         }
         Ok(released)
     }
@@ -3929,6 +4040,7 @@ mod tests {
         assert!(CoarseVmmPool::new_vram(&rt, 256 << 20, 4096).is_err());
 
         let store = HostVmmExpertStore::new(&rt, 1, 2, 4096, 65536).unwrap();
+        assert_eq!(store.chunk_alloc_bytes(0), 8192);
         assert!(!store.unpin_chunk(0));
         assert_eq!(store.pin_count(0), 0);
         assert!(!store.unpin_chunk(99));
@@ -3939,7 +4051,7 @@ mod tests {
         assert_eq!(store.pin_count(0), 0);
         assert!(!store.unpin_chunk(0));
         assert_eq!(store.pin_count(0), 0);
-        assert_eq!(store.shrink_unpinned(65536).unwrap(), 65536);
+        assert_eq!(store.shrink_unpinned(65536).unwrap(), 8192);
 
         let ev_guard = OwnedCuEvent::new_disable_timing(&rt).unwrap();
         ev_guard.record(rt.compute_stream).unwrap();
@@ -4020,6 +4132,8 @@ mod tests {
         };
         let chunk_bytes = 65536usize;
         let store = HostVmmExpertStore::with_chunk_bytes(&rt, 4, 1, 4096, chunk_bytes).unwrap();
+        let alloc_bytes = store.chunk_alloc_bytes(0);
+        assert_eq!(alloc_bytes, 4096);
         assert_eq!(store.total_chunks(), 4);
         for c in 0..4 {
             store.ensure_chunk_mapped(c).unwrap();
@@ -4041,8 +4155,8 @@ mod tests {
         assert_eq!(store.chunk_access_stats(1).unwrap().0, 3);
         assert_eq!(store.chunk_access_stats(3).unwrap().0, 5);
 
-        let freed = store.shrink_unpinned(2 * chunk_bytes).unwrap();
-        assert_eq!(freed, 2 * chunk_bytes);
+        let freed = store.shrink_unpinned(2 * alloc_bytes).unwrap();
+        assert_eq!(freed, 2 * alloc_bytes);
         assert_eq!(store.chunk_state(2), ChunkState::Unmapped);
         assert_eq!(store.chunk_state(0), ChunkState::Unmapped);
         assert_eq!(store.chunk_state(1), ChunkState::Mapped);
@@ -4056,28 +4170,45 @@ mod tests {
 
         let mut regrown_ids = Vec::new();
         let added = store
-            .regrow_chunks(chunk_bytes, |cidx, slice| {
+            .regrow_chunks(alloc_bytes, |cidx, slice| {
                 regrown_ids.push(cidx);
                 slice.fill(0xab);
                 Ok(())
             })
             .unwrap();
-        assert_eq!(added, chunk_bytes);
+        assert_eq!(added, alloc_bytes);
         assert_eq!(regrown_ids, vec![2]);
         assert_eq!(store.chunk_state(2), ChunkState::Mapped);
         assert_eq!(store.chunk_state(0), ChunkState::Unmapped);
 
         let mut regrown_ids2 = Vec::new();
         let added2 = store
-            .regrow_chunks(chunk_bytes, |cidx, slice| {
+            .regrow_chunks(alloc_bytes, |cidx, slice| {
                 regrown_ids2.push(cidx);
                 slice.fill(0xcd);
                 Ok(())
             })
             .unwrap();
-        assert_eq!(added2, chunk_bytes);
+        assert_eq!(added2, alloc_bytes);
         assert_eq!(regrown_ids2, vec![0]);
         assert_eq!(store.mapped_chunks(), 4);
+    }
+
+    #[test]
+    fn host_vmm_layer_mapped_chunks_reports_per_layer_residency() {
+        let Ok(rt) = CudaRuntime::new(0) else {
+            return;
+        };
+        let chunk_bytes = 65536usize;
+        let store = HostVmmExpertStore::with_chunk_bytes(&rt, 3, 4, 32768, chunk_bytes).unwrap();
+        assert_eq!(store.chunks_per_layer(), 2);
+        for c in 0..5 {
+            store.ensure_chunk_mapped(c).unwrap();
+        }
+        assert_eq!(store.layer_mapped_chunks(0), 2);
+        assert_eq!(store.layer_mapped_chunks(1), 2);
+        assert_eq!(store.layer_mapped_chunks(2), 1);
+        assert_eq!(store.layer_mapped_chunks(3), 0);
     }
 
     #[test]
@@ -4087,10 +4218,12 @@ mod tests {
         };
         let chunk_bytes = 65536usize;
         let store = HostVmmExpertStore::with_chunk_bytes(&rt, 3, 1, 4096, chunk_bytes).unwrap();
+        let alloc_bytes = store.chunk_alloc_bytes(0);
+        assert_eq!(alloc_bytes, 4096);
 
-        let buf0 = HostMmapBuffer::alloc(chunk_bytes, chunk_bytes).unwrap();
+        let buf0 = HostMmapBuffer::alloc(alloc_bytes, alloc_bytes).unwrap();
         assert!(store.register_and_install_chunk(0, buf0).unwrap());
-        let dup_buf0 = HostMmapBuffer::alloc(chunk_bytes, chunk_bytes).unwrap();
+        let dup_buf0 = HostMmapBuffer::alloc(alloc_bytes, alloc_bytes).unwrap();
         assert!(!store.register_and_install_chunk(0, dup_buf0).unwrap());
         assert_eq!(store.chunk_state(0), ChunkState::Mapped);
 
@@ -4106,18 +4239,18 @@ mod tests {
             store.ensure_chunk_mapped(1),
             Err(CudaError::OutOfArena)
         ));
-        let evict_buf = HostMmapBuffer::alloc(chunk_bytes, chunk_bytes).unwrap();
+        let evict_buf = HostMmapBuffer::alloc(alloc_bytes, alloc_bytes).unwrap();
         assert!(!store.register_and_install_chunk(1, evict_buf).unwrap());
         assert_eq!(store.chunk_state(1), ChunkState::Evicting);
 
         let added = store
-            .regrow_chunks(2 * chunk_bytes, |cidx, slice| {
+            .regrow_chunks(2 * alloc_bytes, |cidx, slice| {
                 assert_ne!(cidx, 1);
                 slice.fill(0x55);
                 Ok(())
             })
             .unwrap();
-        assert_eq!(added, chunk_bytes);
+        assert_eq!(added, alloc_bytes);
         assert_eq!(store.chunk_state(1), ChunkState::Evicting);
         assert_eq!(store.chunk_state(2), ChunkState::Mapped);
 
@@ -4128,7 +4261,7 @@ mod tests {
                 .store(ChunkState::Unmapped as u8, Ordering::Release);
         }
         let added_race = store
-            .regrow_chunks(chunk_bytes, |cidx, slice| {
+            .regrow_chunks(alloc_bytes, |cidx, slice| {
                 slice.fill(0x77);
                 store.ensure_chunk_mapped(cidx)?;
                 Ok(())
@@ -4138,10 +4271,51 @@ mod tests {
         assert_eq!(store.chunk_state(1), ChunkState::Mapped);
         assert_eq!(store.mapped_chunks(), 3);
         assert_eq!(
-            store.shrink_unpinned(3 * chunk_bytes).unwrap(),
-            3 * chunk_bytes
+            store.shrink_unpinned(3 * alloc_bytes).unwrap(),
+            3 * alloc_bytes
         );
         assert_eq!(store.mapped_chunks(), 0);
+    }
+
+    #[test]
+    fn host_vmm_exact_tail_chunk_sizing_saves_padding() {
+        let Ok(rt) = CudaRuntime::new(0) else {
+            return;
+        };
+        let store = HostVmmExpertStore::with_chunk_bytes(&rt, 2, 10, 8192, 65536).unwrap();
+        assert_eq!(store.experts_per_chunk(), 8);
+        assert_eq!(store.chunks_per_layer(), 2);
+        assert_eq!(store.chunk_alloc_bytes(0), 65536);
+        assert_eq!(store.chunk_alloc_bytes(1), 16384);
+        assert_eq!(store.chunk_alloc_bytes(2), 65536);
+        assert_eq!(store.chunk_alloc_bytes(3), 16384);
+        assert_eq!(store.layer_reserved_bytes(0), 81920);
+        assert_eq!(store.reserved_bytes(), 163840);
+
+        let payload: Vec<u8> = (0..8192).map(|i| ((i * 3 + 7) & 0xff) as u8).collect();
+        store.write_expert_bytes(0, 9, &payload).unwrap();
+        assert_eq!(store.mapped_bytes(), 16384);
+        let pin = store.try_pin_expert(0, 9).unwrap().unwrap();
+        assert_eq!(pin.as_slice(), payload.as_slice());
+        drop(pin);
+
+        for c in 0..4 {
+            store.ensure_chunk_mapped(c).unwrap();
+        }
+        assert_eq!(store.mapped_bytes(), 163840);
+        assert_eq!(store.shrink_unpinned(16384).unwrap(), 16384);
+        assert_eq!(store.mapped_bytes(), 163840 - 16384);
+        assert_eq!(
+            store
+                .regrow_chunks(16384, |_cidx, slice| {
+                    assert_eq!(slice.len(), 16384);
+                    slice.fill(0x42);
+                    Ok(())
+                })
+                .unwrap(),
+            16384
+        );
+        assert_eq!(store.mapped_bytes(), 163840);
     }
 
     #[test]

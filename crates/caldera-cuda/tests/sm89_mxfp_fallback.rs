@@ -1,9 +1,10 @@
 use caldera_cuda::{
     CudaRuntime, GpuBuffer, KernelLibrary, MoeGroupHotSmallParams, MxFp4MoeGroupedGemvParams,
-    MxFp4MoePrefillGroupedGemmParams, MxFp8DecodeGemvParams, MxFp8PrefillGemmParams,
-    MxHeadProxyPackParams, MxHeadProxyPackSubsetParams, MxSampleLogitsTop64Params,
-    MxScreenTop1SubsetParams, MxVheadWithPmaxParams, NvrtcGemmBackend, mx_head_proxy_bytes,
-    verify_sm89_general_compilation,
+    MxFp4MoePrefillGroupedGemmParams, MxFp8DecodeGemvParams, MxFp8DecodeGemvQ81Params,
+    MxFp8DecodeGemvRelu2Q81Params, MxFp8PairDownQ81Params, MxFp8PairPackParams,
+    MxFp8PrefillGemmParams, MxHeadProxyPackParams, MxHeadProxyPackSubsetParams,
+    MxSampleLogitsTop64Params, MxScreenTop1SubsetParams, MxVheadWithPmaxParams, NvrtcGemmBackend,
+    mx_head_proxy_bytes, mxfp8_q8_1_bytes, verify_sm89_general_compilation,
 };
 use caldera_hal::DType;
 
@@ -174,6 +175,43 @@ fn round_bf16(v: f32) -> f32 {
     f32::from_bits(rounded)
 }
 
+fn round_f16(v: f32) -> f32 {
+    let bits = v.to_bits();
+    let sign = (bits >> 31) & 1;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127;
+    let mant = bits & 0x7f_ffff;
+    if exp < -24 {
+        return f32::from_bits(sign << 31);
+    }
+    if exp > 15 {
+        return if sign != 0 { -65504.0 } else { 65504.0 };
+    }
+    let h_bits: u16 = if exp < -14 {
+        let shift = (-14 - exp) as u32;
+        let full = 0x80_0000 | mant;
+        let round_bit = 1u32 << (shift + 12);
+        let m = (full + round_bit) >> (shift + 13);
+        ((sign << 15) | m) as u16
+    } else {
+        let r = mant + 0x1000;
+        let (e, m) = if r >= 0x80_0000 {
+            (exp + 1, 0)
+        } else {
+            (exp, r >> 13)
+        };
+        (((sign as i32) << 15) | ((e + 15) << 10) | (m as i32)) as u16
+    };
+    let hs = ((h_bits >> 15) & 1) as u32;
+    let he = ((h_bits >> 10) & 0x1f) as i32;
+    let hm = (h_bits & 0x3ff) as u32;
+    let val = if he == 0 {
+        (hm as f32) * 2.0f32.powi(-24)
+    } else {
+        (1.0 + (hm as f32) / 1024.0) * 2.0f32.powi(he - 15)
+    };
+    if hs != 0 { -val } else { val }
+}
+
 fn bytes_to_f32_vec(b: &[u8]) -> Vec<f32> {
     b.as_chunks::<4>()
         .0
@@ -202,11 +240,22 @@ fn sm89_general_pack_compiles_cubin_and_has_zero_local_spills() {
         "mxfp8_decode_gemv_general",
         "mxfp4_moe_grouped_gemv_general",
         "mxfp4_moe_prefill_grouped_gemm_general",
+        "mxfp4_moe_prefill_tc16_general",
+        "dequant_mxfp8_pair_tile_to_bf16",
         "mx_sample_logits_top64_f32",
         "mx_head_proxy_pack",
         "mx_vhead_score_2bit_w8",
         "mx_vhead_rescore_exact",
         "mx_screen_p0_m1_w8",
+        "sdsa_idx_scores_qmma",
+        "sdsa_idx_scores_decode_qmma",
+        "sdsa_idx_panel_scores",
+        "sdsa_idx_topk_running_sampled",
+        "sdsa_attend_flash16",
+        "gdp_gram_tf32",
+        "gdp_scan_prompt_tf32",
+        "mxfp8_decode_gemv_q8_1_relu2_q8_1_w8",
+        "mxfp8_pair_down_q8_1_kernel",
         "f32_to_bf16_vec",
         "copy_tile_strided_f32",
         "copy_tile_strided_bf16",
@@ -220,6 +269,12 @@ fn sm89_general_pack_compiles_cubin_and_has_zero_local_spills() {
             entry.2, 0,
             "kernel {name} spilled {} local bytes (regs={}, smem={})",
             entry.2, entry.1, entry.3
+        );
+    }
+    for (name, regs, local, smem) in &stats {
+        assert_eq!(
+            *local, 0,
+            "kernel {name} spilled {local} local bytes (regs={regs}, smem={smem})"
         );
     }
 }
@@ -531,29 +586,35 @@ fn sm89_mxfp4_moe_decode_and_prefill_fallback_parity() {
             let tok = task_toks[ti] as usize;
             let wt = if use_weights { task_wts[ti] } else { 1.0 };
             for r in 0..n {
-                let exp = if exp_ptrs[eid] == 0 {
-                    0.0
+                let (exp, exp_f16) = if exp_ptrs[eid] == 0 {
+                    (0.0, 0.0)
                 } else {
                     let mut acc = 0.0f64;
+                    let mut acc_f16 = 0.0f64;
                     for i in 0..k {
                         acc += (x[tok * k + i] as f64) * (exp_dq[eid][r * k + i] as f64);
+                        acc_f16 +=
+                            (round_f16(x[tok * k + i]) as f64) * (exp_dq[eid][r * k + i] as f64);
                     }
                     let mut v = acc as f32;
+                    let mut vf = acc_f16 as f32;
                     if clamp > 0.0 {
                         v = relu2_clamped(v, clamp);
+                        vf = relu2_clamped(vf, clamp);
                     }
-                    v * wt
+                    (v * wt, vf * wt)
                 };
                 let idx = ti * n + r;
                 let tol = 1e-3 + 1e-3 * exp.abs();
+                let tol_f16 = 1e-3 + 1e-3 * exp_f16.abs();
                 assert!(
                     (got_gemv[idx] - exp).abs() <= tol,
                     "gemv mismatch clamp={clamp} ti={ti} r={r}: got={} exp={exp}",
                     got_gemv[idx]
                 );
                 assert!(
-                    (got_grp[idx] - exp).abs() <= tol,
-                    "grp mismatch clamp={clamp} ti={ti} r={r}: got={} exp={exp}",
+                    (got_grp[idx] - exp_f16).abs() <= tol_f16,
+                    "grp mismatch clamp={clamp} ti={ti} r={r}: got={} exp_f16={exp_f16}",
                     got_grp[idx]
                 );
                 assert!(
@@ -616,6 +677,251 @@ fn sm89_general_sampler_greedy_and_stochastic_smoke() {
     assert_eq!(bytes_to_u32_vec(&raw_tok)[0], 317);
     let pmax = bytes_to_f32_vec(&raw_pmax)[0];
     assert!(pmax > 0.6 && pmax < 0.65, "unexpected pmax={pmax}");
+}
+
+#[test]
+fn sm89_mxfp8_paired_prefill_bf16_fallback_parity() {
+    let Ok(rt) = CudaRuntime::new(0) else {
+        return;
+    };
+    let kernels = KernelLibrary::load(&rt, None).expect("KernelLibrary::load");
+    let gemm = NvrtcGemmBackend::new(&rt, None).expect("NvrtcGemmBackend::new");
+    let stream = rt.compute_stream;
+    let mut rng = 0x7711_aabb_u64;
+    let (m, n, k) = (17usize, 64usize, 512usize);
+
+    let x: Vec<f32> = (0..m * k).map(|_| lcg_f32(&mut rng) * 1.2).collect();
+    let w_raw: Vec<f32> = (0..n * k).map(|_| lcg_f32(&mut rng) * 1.4).collect();
+    let (w_mxfp8, w_dq) = encode_mxfp8_matrix(&w_raw, n, k);
+
+    let mut expected_bf16 = vec![0.0f32; m * n];
+    for r in 0..m {
+        for c in 0..n {
+            let mut acc = 0.0f64;
+            for i in 0..k {
+                acc += (round_bf16(x[r * k + i]) as f64) * (round_bf16(w_dq[c * k + i]) as f64);
+            }
+            expected_bf16[r * n + c] = acc as f32;
+        }
+    }
+
+    let d_x = GpuBuffer::alloc(&rt, x.len() * 4).unwrap();
+    let d_w = GpuBuffer::alloc(&rt, w_mxfp8.len()).unwrap();
+    let d_w_pair = GpuBuffer::alloc(&rt, w_mxfp8.len()).unwrap();
+    let d_flag = GpuBuffer::alloc_zeroed(&rt, 4, stream).unwrap();
+    let d_y = GpuBuffer::alloc(&rt, m * n * 4).unwrap();
+    let d_scratch = GpuBuffer::alloc(&rt, 1 << 20).unwrap();
+    rt.copy_htod_sync(d_x.dev_ptr(), &f32_slice_to_bytes(&x))
+        .unwrap();
+    rt.copy_htod_sync(d_w.dev_ptr(), &w_mxfp8).unwrap();
+
+    kernels
+        .mxfp8_pair_layout_pack(
+            stream,
+            MxFp8PairPackParams {
+                src: d_w.dev_ptr(),
+                dst: d_w_pair.dev_ptr(),
+                invalid_flag: d_flag.dev_ptr(),
+                n: n as u32,
+                k: k as u32,
+                enable_pdl: true,
+            },
+        )
+        .unwrap();
+    kernels
+        .mxfp8_prefill_gemm_paired_bf16_fallback(
+            stream,
+            &gemm,
+            MxFp8PrefillGemmParams {
+                x: d_x.dev_ptr(),
+                x_dtype: DType::F32,
+                w: d_w_pair.dev_ptr(),
+                y: d_y.dev_ptr(),
+                y_dtype: DType::F32,
+                scratch: d_scratch.dev_ptr(),
+                scratch_bytes: 1 << 20,
+                m: m as u32,
+                n: n as u32,
+                k: k as u32,
+                tile_n: 32,
+                enable_pdl: true,
+            },
+        )
+        .unwrap();
+    rt.blocking_sync_stream(stream).unwrap();
+
+    let mut flag = vec![0u8; 4];
+    rt.copy_dtoh_sync(&mut flag, d_flag.dev_ptr()).unwrap();
+    assert_eq!(bytes_to_u32_vec(&flag)[0], 0);
+    let mut raw_y = vec![0u8; m * n * 4];
+    rt.copy_dtoh_sync(&mut raw_y, d_y.dev_ptr()).unwrap();
+    let got = bytes_to_f32_vec(&raw_y);
+    for i in 0..expected_bf16.len() {
+        let err = (got[i] - expected_bf16[i]).abs();
+        let tol = 2e-3 + 2e-3 * expected_bf16[i].abs();
+        assert!(
+            err <= tol,
+            "paired prefill mismatch idx={i}: got={} exp={}",
+            got[i],
+            expected_bf16[i]
+        );
+    }
+}
+
+#[test]
+fn sm89_mxfp8_q8_1_decode_and_fused_pair_parity() {
+    let Ok(rt) = CudaRuntime::new(0) else {
+        return;
+    };
+    if !rt.caps().fp8_tc {
+        return;
+    }
+    let kernels = KernelLibrary::load(&rt, None).expect("KernelLibrary::load");
+    let stream = rt.compute_stream;
+    let mut rng = 0x55aa_1357_u64;
+    let (m, k_in, mid, n_out) = (4usize, 256usize, 512usize, 64usize);
+    let clamp = 64.0f32;
+
+    let x: Vec<f32> = (0..m * k_in).map(|_| lcg_f32(&mut rng) * 1.1).collect();
+    let w_up_raw: Vec<f32> = (0..mid * k_in).map(|_| lcg_f32(&mut rng) * 0.7).collect();
+    let w_dn_raw: Vec<f32> = (0..n_out * mid).map(|_| lcg_f32(&mut rng) * 0.7).collect();
+    let (w_up_mx, w_up_dq) = encode_mxfp8_matrix(&w_up_raw, mid, k_in);
+    let (w_dn_mx, w_dn_dq) = encode_mxfp8_matrix(&w_dn_raw, n_out, mid);
+
+    let mut expected_up = vec![0.0f32; m * mid];
+    let mut expected_act = vec![0.0f32; m * mid];
+    for r in 0..m {
+        for c in 0..mid {
+            let mut acc = 0.0f64;
+            for i in 0..k_in {
+                acc += (x[r * k_in + i] as f64) * (w_up_dq[c * k_in + i] as f64);
+            }
+            let v = acc as f32;
+            expected_up[r * mid + c] = v;
+            expected_act[r * mid + c] = if v > 0.0 && clamp > 0.0 {
+                let t = (clamp * (v / clamp).tanh()).max(0.0);
+                t * t
+            } else {
+                0.0
+            };
+        }
+    }
+    let mut expected_out = vec![0.0f32; m * n_out];
+    for r in 0..m {
+        for c in 0..n_out {
+            let mut acc = 0.0f64;
+            for i in 0..mid {
+                acc += (expected_act[r * mid + i] as f64) * (w_dn_dq[c * mid + i] as f64);
+            }
+            expected_out[r * n_out + c] = acc as f32;
+        }
+    }
+
+    let d_x = GpuBuffer::alloc(&rt, x.len() * 4).unwrap();
+    let d_w_up = GpuBuffer::alloc(&rt, w_up_mx.len()).unwrap();
+    let d_w_dn = GpuBuffer::alloc(&rt, w_dn_mx.len()).unwrap();
+    let d_w_dn_pair = GpuBuffer::alloc(&rt, w_dn_mx.len()).unwrap();
+    let d_flag = GpuBuffer::alloc_zeroed(&rt, 4, stream).unwrap();
+    let d_y_up = GpuBuffer::alloc(&rt, m * mid * 4).unwrap();
+    let d_y_out = GpuBuffer::alloc(&rt, m * n_out * 4).unwrap();
+    let x_q8_bytes = mxfp8_q8_1_bytes(m as u32, k_in as u32).next_multiple_of(256);
+    let mid_q8_bytes = mxfp8_q8_1_bytes(m as u32, mid as u32).next_multiple_of(256);
+    let d_q8 = GpuBuffer::alloc(&rt, x_q8_bytes + mid_q8_bytes).unwrap();
+    rt.copy_htod_sync(d_x.dev_ptr(), &f32_slice_to_bytes(&x))
+        .unwrap();
+    rt.copy_htod_sync(d_w_up.dev_ptr(), &w_up_mx).unwrap();
+    rt.copy_htod_sync(d_w_dn.dev_ptr(), &w_dn_mx).unwrap();
+
+    kernels
+        .mxfp8_pair_layout_pack(
+            stream,
+            MxFp8PairPackParams {
+                src: d_w_dn.dev_ptr(),
+                dst: d_w_dn_pair.dev_ptr(),
+                invalid_flag: d_flag.dev_ptr(),
+                n: n_out as u32,
+                k: mid as u32,
+                enable_pdl: true,
+            },
+        )
+        .unwrap();
+    kernels
+        .mxfp8_decode_gemv_q8_1(
+            stream,
+            MxFp8DecodeGemvQ81Params {
+                x_f32: d_x.dev_ptr(),
+                x_q8_1: 0,
+                q8_scratch: d_q8.dev_ptr(),
+                w: d_w_up.dev_ptr(),
+                y: d_y_up.dev_ptr(),
+                ld_y: mid as u64,
+                m: m as u32,
+                n: mid as u32,
+                k: k_in as u32,
+                paired_weights: false,
+                early_pdl_trigger: false,
+                enable_pdl: true,
+            },
+        )
+        .unwrap();
+    kernels
+        .mxfp8_decode_gemv_q8_1_relu2_q8_1(
+            stream,
+            MxFp8DecodeGemvRelu2Q81Params {
+                x_f32: 0,
+                x_q8_1: d_q8.dev_ptr(),
+                q8_scratch: 0,
+                w: d_w_up.dev_ptr(),
+                out_q8_1: d_q8.dev_ptr() + x_q8_bytes as u64,
+                out_f32: 0,
+                m: m as u32,
+                n: mid as u32,
+                k: k_in as u32,
+                clamp,
+                enable_pdl: true,
+            },
+        )
+        .unwrap();
+    kernels
+        .mxfp8_pair_down_q8_1(
+            stream,
+            MxFp8PairDownQ81Params {
+                w_paired: d_w_dn_pair.dev_ptr(),
+                x_q8_1: d_q8.dev_ptr() + x_q8_bytes as u64,
+                y: d_y_out.dev_ptr(),
+                ld_y: n_out as u64,
+                m: m as u32,
+                n: n_out as u32,
+                k: mid as u32,
+                discard_x_q8: true,
+                enable_pdl: true,
+            },
+        )
+        .unwrap();
+    rt.blocking_sync_stream(stream).unwrap();
+
+    let mut raw_up = vec![0u8; m * mid * 4];
+    let mut raw_out = vec![0u8; m * n_out * 4];
+    rt.copy_dtoh_sync(&mut raw_up, d_y_up.dev_ptr()).unwrap();
+    rt.copy_dtoh_sync(&mut raw_out, d_y_out.dev_ptr()).unwrap();
+    let got_up = bytes_to_f32_vec(&raw_up);
+    let got_out = bytes_to_f32_vec(&raw_out);
+
+    let cos = |a: &[f32], b: &[f32]| -> f64 {
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            dot += (x as f64) * (y as f64);
+            na += (x as f64) * (x as f64);
+            nb += (y as f64) * (y as f64);
+        }
+        dot / (na.sqrt() * nb.sqrt())
+    };
+    let cos_up = cos(&got_up, &expected_up);
+    let cos_out = cos(&got_out, &expected_out);
+    assert!(cos_up >= 0.9995, "q8_1 non-paired decode cos={cos_up}");
+    assert!(cos_out >= 0.999, "q8_1 fused pair MLP cos={cos_out}");
 }
 
 #[test]

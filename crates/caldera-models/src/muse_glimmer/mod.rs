@@ -3146,7 +3146,7 @@ pub(crate) fn load_glimmer_fn(
 impl GlimmerKernels {
     pub fn load(rt: impl CudaRuntimeRef, cache_dir: Option<&Path>) -> Result<Self, ModelError> {
         let rt = rt.into_runtime_arc();
-        let arch_opt = if rt.info.cc_major == 12 && rt.info.cc_minor == 0 {
+        let arch_opt = if rt.caps().mxfp_block_tc {
             "--gpu-architecture=sm_120a".to_string()
         } else {
             format!(

@@ -64,6 +64,10 @@
           echo "external url detected in web assets" >&2
           exit 1
         fi
+        if rg -n 'is_sm120\(|cc_major\s*[!=]=\s*12' "$src/crates/caldera-models/src" "$src/crates/caldera-core/src" "$src/crates/caldera-cuda/src/kernels.rs" "$src/crates/caldera-cuda/src/graph.rs" "$src/crates/caldera-cuda/src/raii.rs" "$src/crates/caldera-cuda/src/shared_runtime.rs"; then
+          echo "raw SM120 architecture branch detected outside caldera-cuda cap layer; use GpuCaps instead" >&2
+          exit 1
+        fi
         touch "$out"
       '';
       fmtCheck = pkgs.runCommand "caldera-fmt" {

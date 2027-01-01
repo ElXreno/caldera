@@ -1,15 +1,17 @@
 use crate::{
-    DEFAULT_QUEUE_DEPTH, DIRECT_IO_ALIGN, DIRECT_STREAM_SQE_BYTES, DirectFile, DirectUringReader,
-    IoError, ReadSpan,
+    DEFAULT_QUEUE_DEPTH, DIRECT_IO_ALIGN, DIRECT_STREAM_SQE_BYTES, DirectFile, DirectReadPool,
+    DirectUringReader, IoError, ReadSpan, SpanPostCallback,
 };
 use caldera_hal::{HardwareCaps, allowed_cpu_set, intersect_cpu_list, pin_current_thread};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 pub const DEFAULT_SHARED_URING_STAGING_BYTES: usize = 16 << 20;
+const DIRECT_POOL_THRESHOLD_BYTES: usize = 512 << 10;
+const DIRECT_POOL_MULTI_THRESHOLD_BYTES: usize = 256 << 10;
 const MAX_CACHED_OPEN_FILES: usize = 64;
 const MAX_COALESCED_BATCH: usize = 32;
 const IDLE_FILE_CACHE_DROP_MS: u64 = 30_000;
@@ -389,6 +391,7 @@ pub struct SharedUringDiskFallback {
     worker: Option<JoinHandle<()>>,
     pinned_cpu: usize,
     worker_tid: i32,
+    direct_pool: OnceLock<Result<Arc<DirectReadPool>, String>>,
 }
 
 impl SharedUringDiskFallback {
@@ -508,6 +511,7 @@ impl SharedUringDiskFallback {
                 worker: Some(worker),
                 pinned_cpu,
                 worker_tid,
+                direct_pool: OnceLock::new(),
             }),
             Ok(Err(e)) => {
                 let _ = worker.join();
@@ -534,12 +538,31 @@ impl SharedUringDiskFallback {
         if let Some(ref tx) = self.tx {
             let _ = tx.send(FallbackCmd::ClearFileCache);
         }
+        if let Some(Ok(pool)) = self.direct_pool.get() {
+            pool.clear_file_cache();
+        }
+    }
+
+    fn get_direct_pool(&self) -> Option<&Arc<DirectReadPool>> {
+        self.direct_pool
+            .get_or_init(|| DirectReadPool::new_arc().map_err(|e| e.to_string()))
+            .as_ref()
+            .ok()
     }
 
     pub fn read_spans_into_slices(
         &self,
         path: impl AsRef<Path>,
         spans: &mut [(u64, &mut [u8])],
+    ) -> Result<usize, IoError> {
+        self.read_spans_into_slices_with_post(path, spans, None)
+    }
+
+    pub fn read_spans_into_slices_with_post(
+        &self,
+        path: impl AsRef<Path>,
+        spans: &mut [(u64, &mut [u8])],
+        post_span: Option<SpanPostCallback>,
     ) -> Result<usize, IoError> {
         if spans.is_empty() {
             return Ok(0);
@@ -549,9 +572,8 @@ impl SharedUringDiskFallback {
                 "SharedUringDiskFallback already shut down".into(),
             ));
         };
-        let mut raw_spans = Vec::with_capacity(spans.len());
         let mut total = 0usize;
-        for (file_offset, slice) in spans.iter_mut() {
+        for (file_offset, slice) in spans.iter() {
             let len = slice.len();
             file_offset
                 .checked_add(len as u64)
@@ -559,10 +581,29 @@ impl SharedUringDiskFallback {
             total = total
                 .checked_add(len)
                 .ok_or_else(|| IoError::InvalidArg("read_spans byte length overflow".into()))?;
+        }
+        let use_direct_pool = total >= DIRECT_POOL_THRESHOLD_BYTES
+            || (spans.len() > 1 && total >= DIRECT_POOL_MULTI_THRESHOLD_BYTES);
+        if use_direct_pool && let Some(pool) = self.get_direct_pool() {
+            let p = path.as_ref();
+            let mut reqs: Vec<(&Path, u64, &mut [u8])> = spans
+                .iter_mut()
+                .map(|(off, dst)| (p, *off, &mut **dst))
+                .collect();
+            reqs.sort_unstable_by_key(|r| r.1);
+            let target_parts = (reqs.len() * 4).clamp(4, 32);
+            let got = pool.read_spans_parallel_with_post(&mut reqs, target_parts, post_span)?;
+            if got != total {
+                return Err(IoError::UnexpectedEof);
+            }
+            return Ok(got);
+        }
+        let mut raw_spans = Vec::with_capacity(spans.len());
+        for (file_offset, slice) in spans.iter_mut() {
             raw_spans.push(RawSliceSpan {
                 file_offset: *file_offset,
                 dst_ptr: SendMutPtr(slice.as_mut_ptr()),
-                len,
+                len: slice.len(),
             });
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -579,6 +620,11 @@ impl SharedUringDiskFallback {
         })??;
         if got != total {
             return Err(IoError::UnexpectedEof);
+        }
+        if let Some(ref post) = post_span {
+            for (_, slice) in spans.iter_mut() {
+                post(slice);
+            }
         }
         Ok(got)
     }

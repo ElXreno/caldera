@@ -1749,7 +1749,7 @@ mod tests {
         let Ok(rt) = CudaRuntime::new(0) else {
             return;
         };
-        if rt.info.cc_major != 12 {
+        if !rt.caps().mxfp_block_tc {
             return;
         }
         let dir =

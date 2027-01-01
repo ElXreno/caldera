@@ -10,8 +10,11 @@ pub const DEFAULT_DIRECT_POOL_WORKERS: usize = 16;
 pub const MAX_DIRECT_POOL_WORKERS: usize = 32;
 const MAX_CACHED_OPEN_FILES: usize = 64;
 const MIN_SPLIT_SPAN_BYTES: usize = 1 << 20;
+const SPLIT_RECORD_ALIGN_BYTES: u64 = 128 << 10;
 const MAX_TARGET_TOTAL_PARTS: usize = 32;
 const MAX_PREAD_CHUNK_BYTES: usize = 64 << 20;
+
+pub type SpanPostCallback = Arc<dyn Fn(&mut [u8]) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct DirectRawSpan {
@@ -93,6 +96,16 @@ impl Drop for DirectReadHandle {
     }
 }
 
+struct SpanPostState {
+    remaining: AtomicUsize,
+    dst_ptr: *mut u8,
+    len: usize,
+    post: SpanPostCallback,
+}
+
+unsafe impl Send for SpanPostState {}
+unsafe impl Sync for SpanPostState {}
+
 struct PartTask {
     df: Arc<DirectFile>,
     file_len: u64,
@@ -101,6 +114,7 @@ struct PartTask {
     dst_capacity: usize,
     len: usize,
     completion: Arc<BatchCompletion>,
+    span_post: Option<Arc<SpanPostState>>,
 }
 
 unsafe impl Send for PartTask {}
@@ -314,10 +328,21 @@ fn worker_loop(state: Arc<PoolSharedState>) {
             completion: &task.completion,
             armed: true,
         };
-        if !task.completion.has_err.load(Ordering::Acquire)
-            && let Err(e) = execute_part(&task, &mut bounce_slot)
-        {
-            task.completion.record_error(e);
+        if !task.completion.has_err.load(Ordering::Acquire) {
+            match execute_part(&task, &mut bounce_slot) {
+                Ok(()) => {
+                    if let Some(ref sp) = task.span_post
+                        && sp.remaining.fetch_sub(1, Ordering::AcqRel) == 1
+                        && !task.completion.has_err.load(Ordering::Acquire)
+                    {
+                        let slice = unsafe { std::slice::from_raw_parts_mut(sp.dst_ptr, sp.len) };
+                        (sp.post)(slice);
+                    }
+                }
+                Err(e) => {
+                    task.completion.record_error(e);
+                }
+            }
         }
         guard.armed = false;
         task.completion.finish_one();
@@ -511,6 +536,15 @@ impl DirectReadPool {
         reqs: &mut [(&Path, u64, &mut [u8])],
         target_total_parts: usize,
     ) -> Result<usize, IoError> {
+        self.read_spans_parallel_with_post(reqs, target_total_parts, None)
+    }
+
+    pub fn read_spans_parallel_with_post(
+        &self,
+        reqs: &mut [(&Path, u64, &mut [u8])],
+        target_total_parts: usize,
+        post_span: Option<SpanPostCallback>,
+    ) -> Result<usize, IoError> {
         if reqs.is_empty() {
             return Ok(0);
         }
@@ -525,7 +559,9 @@ impl DirectReadPool {
                 len,
             });
         }
-        let handle = unsafe { self.start_raw_spans_async(raw_spans, target_total_parts)? };
+        let handle = unsafe {
+            self.start_raw_spans_async_with_post(raw_spans, target_total_parts, post_span)?
+        };
         handle.wait()
     }
 
@@ -560,6 +596,16 @@ impl DirectReadPool {
         &self,
         spans: Vec<DirectRawSpan>,
         target_total_parts: usize,
+    ) -> Result<DirectReadHandle, IoError> {
+        unsafe { self.start_raw_spans_async_with_post(spans, target_total_parts, None) }
+    }
+
+    #[allow(clippy::missing_safety_doc)]
+    pub unsafe fn start_raw_spans_async_with_post(
+        &self,
+        spans: Vec<DirectRawSpan>,
+        target_total_parts: usize,
+        post_span: Option<SpanPostCallback>,
     ) -> Result<DirectReadHandle, IoError> {
         if spans.is_empty() {
             return Ok(DirectReadHandle {
@@ -643,48 +689,82 @@ impl DirectReadPool {
 
         let lengths: Vec<usize> = resolved.iter().map(|s| s.len).collect();
         let part_counts = compute_span_part_counts(&lengths, target_total_parts);
-        let num_parts: usize = part_counts.iter().sum();
-        let completion = Arc::new(BatchCompletion::new(num_parts));
-
-        let mut tasks = Vec::with_capacity(num_parts);
+        let mut planned_parts: Vec<(ResolvedSpan, Vec<(usize, usize)>)> =
+            Vec::with_capacity(resolved.len());
+        let mut num_parts = 0usize;
         for (s, &k) in resolved.into_iter().zip(part_counts.iter()) {
+            let mut ranges = Vec::with_capacity(k.max(1));
             if k <= 1 {
-                tasks.push(PartTask {
-                    df: s.df,
-                    file_len: s.file_len,
-                    file_offset: s.file_offset,
-                    dst_ptr: s.dst_ptr,
-                    dst_capacity: s.dst_capacity,
-                    len: s.len,
-                    completion: Arc::clone(&completion),
-                });
+                ranges.push((0usize, s.len));
             } else {
                 let total_blocks = s.len.div_ceil(DIRECT_IO_ALIGN);
+                let align_record = s.len >= MIN_SPLIT_SPAN_BYTES
+                    && s.len / k >= SPLIT_RECORD_ALIGN_BYTES as usize
+                    && s.file_offset.is_multiple_of(DIRECT_IO_ALIGN as u64);
+                let mut prev = 0usize;
                 for p in 0..k {
-                    let b0 = (p * total_blocks) / k;
-                    let b1 = ((p + 1) * total_blocks) / k;
-                    let rel_start = b0 * DIRECT_IO_ALIGN;
-                    let rel_end = if p + 1 == k {
+                    let raw_end = if p + 1 == k {
                         s.len
                     } else {
-                        (b1 * DIRECT_IO_ALIGN).min(s.len)
+                        let b1 = ((p + 1) * total_blocks) / k;
+                        let ideal = (b1 * DIRECT_IO_ALIGN).min(s.len);
+                        if align_record {
+                            let abs_ideal = s.file_offset + ideal as u64;
+                            let abs_snapped = (abs_ideal + (SPLIT_RECORD_ALIGN_BYTES / 2))
+                                & !(SPLIT_RECORD_ALIGN_BYTES - 1);
+                            if abs_snapped > s.file_offset + prev as u64
+                                && abs_snapped < s.file_offset + s.len as u64
+                            {
+                                (abs_snapped - s.file_offset) as usize
+                            } else {
+                                ideal
+                            }
+                        } else {
+                            ideal
+                        }
                     };
-                    let part_len = rel_end - rel_start;
-                    let part_cap = if p + 1 == k {
-                        s.dst_capacity - rel_start
-                    } else {
-                        part_len
-                    };
-                    tasks.push(PartTask {
-                        df: Arc::clone(&s.df),
-                        file_len: s.file_len,
-                        file_offset: s.file_offset + rel_start as u64,
-                        dst_ptr: unsafe { s.dst_ptr.add(rel_start) },
-                        dst_capacity: part_cap,
-                        len: part_len,
-                        completion: Arc::clone(&completion),
-                    });
+                    if raw_end > prev {
+                        ranges.push((prev, raw_end));
+                        prev = raw_end;
+                    }
                 }
+                if prev < s.len {
+                    ranges.push((prev, s.len));
+                }
+            }
+            num_parts += ranges.len();
+            planned_parts.push((s, ranges));
+        }
+
+        let completion = Arc::new(BatchCompletion::new(num_parts));
+        let mut tasks = Vec::with_capacity(num_parts);
+        for (s, ranges) in planned_parts {
+            let span_post = post_span.as_ref().map(|cb| {
+                Arc::new(SpanPostState {
+                    remaining: AtomicUsize::new(ranges.len()),
+                    dst_ptr: s.dst_ptr,
+                    len: s.len,
+                    post: Arc::clone(cb),
+                })
+            });
+            let last_idx = ranges.len().saturating_sub(1);
+            for (idx, (rel_start, rel_end)) in ranges.into_iter().enumerate() {
+                let part_len = rel_end - rel_start;
+                let part_cap = if idx == last_idx {
+                    s.dst_capacity - rel_start
+                } else {
+                    part_len
+                };
+                tasks.push(PartTask {
+                    df: Arc::clone(&s.df),
+                    file_len: s.file_len,
+                    file_offset: s.file_offset + rel_start as u64,
+                    dst_ptr: unsafe { s.dst_ptr.add(rel_start) },
+                    dst_capacity: part_cap,
+                    len: part_len,
+                    completion: Arc::clone(&completion),
+                    span_post: span_post.clone(),
+                });
             }
         }
 
@@ -986,5 +1066,53 @@ mod tests {
         drop(pool);
         let _ = fs::remove_file(&path_a);
         let _ = fs::remove_file(&path_b);
+    }
+
+    #[test]
+    fn direct_pool_post_span_runs_once_per_span_after_all_parts() {
+        let path = std::env::temp_dir().join(format!(
+            "caldera_direct_pool_post_{}.bin",
+            std::process::id()
+        ));
+        let blob = 3_342_336usize;
+        let data: Vec<u8> = (0..(blob * 3) as u32)
+            .map(|i| ((i.wrapping_mul(131) ^ (i >> 5)) & 0xff) as u8)
+            .collect();
+        fs::write(&path, &data).unwrap();
+
+        let pool = DirectReadPool::with_workers_arc(8).unwrap();
+        let mut m0 = HostMmapBuffer::alloc(blob, 0).unwrap();
+        let mut m1 = HostMmapBuffer::alloc(blob, 0).unwrap();
+        let mut m2 = HostMmapBuffer::alloc(blob, 0).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+        let post: SpanPostCallback = Arc::new(move |buf: &mut [u8]| {
+            calls_c.fetch_add(1, Ordering::Relaxed);
+            for b in buf.iter_mut() {
+                *b ^= 0x5a;
+            }
+        });
+        {
+            let mut reqs: [(&Path, u64, &mut [u8]); 3] = [
+                (&path, 0, &mut m0.as_mut_slice()[..blob]),
+                (&path, blob as u64, &mut m1.as_mut_slice()[..blob]),
+                (&path, (blob * 2) as u64, &mut m2.as_mut_slice()[..blob]),
+            ];
+            let got = pool
+                .read_spans_parallel_with_post(&mut reqs, 16, Some(post))
+                .unwrap();
+            assert_eq!(got, blob * 3);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        for (idx, m) in [&m0, &m1, &m2].iter().enumerate() {
+            let expected: Vec<u8> = data[idx * blob..(idx + 1) * blob]
+                .iter()
+                .map(|&b| b ^ 0x5a)
+                .collect();
+            assert_eq!(&m.as_slice()[..blob], &expected[..]);
+        }
+
+        drop(pool);
+        let _ = fs::remove_file(&path);
     }
 }

@@ -1321,7 +1321,7 @@ fn run_candidates_under_chunk_pins(
             for (task_idx, buf) in scratch.fallback_bufs.iter_mut().enumerate() {
                 if let Some((ci, expert_id, cand_fb, cand_need)) = missing_by_task[task_idx] {
                     batch_order.push((ci, task_idx, expert_id, cand_fb, cand_need));
-                    batch_reqs.push((expert_id, &mut buf[..cand_fb]));
+                    batch_reqs.push((expert_id, &mut buf.as_mut_slice()[..cand_fb]));
                     expected_batch_total = expected_batch_total.saturating_add(cand_fb);
                 }
             }
@@ -1351,7 +1351,7 @@ fn run_candidates_under_chunk_pins(
                     match entry.source.read_expert_fallback(
                         layer,
                         expert_id,
-                        &mut scratch.fallback_bufs[task_idx][..cand_fb],
+                        &mut scratch.fallback_bufs[task_idx].as_mut_slice()[..cand_fb],
                     ) {
                         Ok(got) if got >= cand_need => {
                             *disk_fallbacks += 1;

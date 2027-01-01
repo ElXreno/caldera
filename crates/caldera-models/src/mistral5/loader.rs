@@ -11,16 +11,17 @@ use super::{
 use crate::backend::{ModelTopology, PosEncodingKind, SideTableSchema};
 use crate::common::adapters::{RuntimeAdapterSlots, compute_adapter_identity_hash};
 use crate::common::arena_host::{
-    BasaltUringDiskFallback, DensePlanner, HostTokenEmbd, capture_mem_audit,
-    ensure_two_sided_kv_sbs_mapped, lend_free_sbs_to_experts,
+    BasaltUringDiskFallback, DEFAULT_DEMAND_EMBD_CACHE_ROWS, DensePlanner, HostTokenEmbd,
+    capture_mem_audit, ensure_two_sided_kv_sbs_mapped, lend_free_sbs_to_experts,
     load_host_vmm_experts_from_basalt_with_fallback, reclaim_expert_sbs,
     two_sided_kv_sbs_need_mapping, upload_dense_slab_from_basalt, usable_live_vmm_slabs,
 };
 use crate::common::kv::{PrefixBundleDims, park_prefix_block_common, restore_prefix_block_common};
 use crate::common::moe::{
     HostBrokerRegistration, HostExpertStoreEvictor, VramOwnerGuard, WarmShadowEvictor,
-    create_moe_bell_for_store, detect_mxfp4_down_colmajor, poll_and_sync_promotions_common,
-    register_store_on_shared_bell, schedule_async_promotions_common, seed_expert_cache_to_vram,
+    adjust_vram_slot_weights_for_host_residency, create_moe_bell_for_store,
+    detect_mxfp4_down_colmajor, poll_and_sync_promotions_common, register_store_on_shared_bell,
+    schedule_async_promotions_common, seed_expert_cache_to_vram,
 };
 use crate::common::spec::{DRAFT_VOCAB_DYN_CAP, DraftVocabState, kept_token_count};
 use crate::common::vision::{PinnedVisionWeights, VisionPinGate};
@@ -41,7 +42,9 @@ use caldera_cuda::{
     TwoSidedSuperblockArena, VramBroker, WarmGpuSlice, WarmRamBundle, mx_head_proxy_bytes,
 };
 use caldera_formats::{Abl4File, BasaltFile, DenseLoraFile, ExpertLayoutTable, WeightFormat};
-use caldera_hal::{DType, EvictionTier, HardwareCaps, RamBudgetController, read_mem_snapshot};
+use caldera_hal::{
+    DType, EvictionTier, HardwareCaps, RamBudgetController, log_info, read_mem_snapshot,
+};
 use caldera_kv::{
     AsyncPromotionOp, BlockHash, CachePhase, ExpertCacheBank, GdpCheckpointHandle,
     GdpCheckpointPool, K_VICTIM_HALF_LIFE, KvPageHandle, KvPageLayout, KvSlotKind, KvSlotSchema,
@@ -61,7 +64,7 @@ fn pack_paired_down_weights(
     blocks: &mut [BlockWeightPtrs],
     mtp_weights: &mut Option<MtpWeightPtrs>,
 ) -> Result<(), ModelError> {
-    if !rt.info.is_sm120() {
+    if !rt.caps().fp8_tc {
         return Ok(());
     }
     let eligible = |w: MatrixWeightPtr| -> Option<usize> {
@@ -535,6 +538,27 @@ impl Mistral5Model {
         let expert_blob_bytes = layout.entries[0].blob_bytes as usize;
         let expert_up_bytes = expert_blob_bytes / 2;
         let cold_weights_bytes = layout.total_bytes;
+        let vision_cfg = if let Some(ref v_meta) = m5_config.vision
+            && basalt.tensor("v.patch_embd").is_some()
+        {
+            Some(VisionEncoderConfig::from_pack_meta(
+                v_meta,
+                m5_config.hidden_size,
+                m5_config.rms_eps,
+            )?)
+        } else {
+            None
+        };
+        let vision_host_est = vision_cfg
+            .as_ref()
+            .map(PinnedVisionWeights::estimated_host_bytes)
+            .unwrap_or(0) as u64;
+        let inactive_layer = (!opts.use_mtp && n_expert_layers > m5_config.expert_layer_count)
+            .then_some(n_expert_layers - 1);
+        let inactive_layer_bytes = inactive_layer
+            .and_then(|l| layout.entry(l))
+            .map_or(0u64, |e| e.blob_bytes.saturating_mul(expert_count as u64));
+        let active_cold_bytes = cold_weights_bytes.saturating_sub(inactive_layer_bytes);
 
         let mut load_mem_checkpoints = Vec::with_capacity(5);
         load_mem_checkpoints.push(capture_mem_audit("before_embd", Some(&rt)));
@@ -545,14 +569,68 @@ impl Mistral5Model {
             .ok_or_else(|| ModelError::MissingTensor("token_embd".into()))?
             .clone();
         let embd_bytes = m5_config.vocab_size * m5_config.hidden_size * 2;
-        let host_embd = HostTokenEmbd::load_from_basalt(
-            &rt,
-            &basalt,
-            &token_embd_meta,
-            m5_config.vocab_size,
-            m5_config.hidden_size,
-            embd_bytes.saturating_add(cold_weights_bytes as usize),
-        )?;
+        let pre_embd_snap = read_mem_snapshot();
+        let pre_embd_budget = RamBudgetController::new(opts.max_ram_bytes);
+        let base_load_reserve = pre_embd_budget
+            .load_reserve_bytes(&pre_embd_snap)
+            .max(pre_embd_budget.soft_free_bytes.saturating_add(512 << 20));
+        let need_with_vision = active_cold_bytes
+            .saturating_add(embd_bytes as u64)
+            .saturating_add(vision_host_est)
+            .saturating_add(base_load_reserve);
+        let vision_on_demand = vision_cfg.is_some()
+            && vision_host_est >= (256 << 20)
+            && ((pre_embd_snap.mem_total_bytes > 0
+                && pre_embd_snap.effective_available_bytes() < need_with_vision)
+                || opts.max_ram_bytes.is_some_and(|cap| {
+                    cap < active_cold_bytes
+                        .saturating_add(embd_bytes as u64)
+                        .saturating_add(vision_host_est)
+                }));
+        let vision_eager_est = if vision_on_demand { 0 } else { vision_host_est };
+        let embd_load_reserve = base_load_reserve.max(
+            pre_embd_budget
+                .soft_free_bytes
+                .saturating_add(512 << 20)
+                .saturating_add(vision_eager_est),
+        );
+        let need_with_pinned_embd = active_cold_bytes
+            .saturating_add(embd_bytes as u64)
+            .saturating_add(vision_eager_est)
+            .saturating_add(embd_load_reserve);
+        let tight_for_pinned_embd = embd_bytes >= (256 << 20)
+            && ((pre_embd_snap.mem_total_bytes > 0
+                && pre_embd_snap.effective_available_bytes() < need_with_pinned_embd)
+                || opts.max_ram_bytes.is_some_and(|cap| {
+                    cap < active_cold_bytes
+                        .saturating_add(embd_bytes as u64)
+                        .saturating_add(vision_eager_est)
+                }));
+        let host_embd = if tight_for_pinned_embd {
+            let embd = HostTokenEmbd::open_demand_lru_from_basalt(
+                &basalt,
+                &token_embd_meta,
+                m5_config.vocab_size,
+                m5_config.hidden_size,
+                DEFAULT_DEMAND_EMBD_CACHE_ROWS,
+            )?;
+            let cache_mib = embd.host_bytes() >> 20;
+            let saved_mib = embd_bytes.saturating_sub(embd.host_bytes()) >> 20;
+            log_info(
+                "ram",
+                &format!("using demand-LRU token_embd cache_mib={cache_mib} saved_mib={saved_mib}"),
+            );
+            embd
+        } else {
+            HostTokenEmbd::load_from_basalt(
+                &rt,
+                &basalt,
+                &token_embd_meta,
+                m5_config.vocab_size,
+                m5_config.hidden_size,
+                embd_bytes.saturating_add(active_cold_bytes as usize),
+            )?
+        };
         let load_embd_ms = embd_t0.elapsed().as_secs_f64() * 1000.0;
         let max_prompt_chunk = if m5_config.hidden_size >= 1024 {
             MAX_PROMPT_CHUNK
@@ -903,8 +981,7 @@ impl Mistral5Model {
             build_gdp_commit_weights_buf(&rt, &blocks, m5_config.num_gdp_layers())?;
         let gdp_commit_weights_dev = gdp_commit_weights_buf.dev_ptr();
 
-        let supports_head_proxy =
-            rt.info.cc_major > 8 || (rt.info.cc_major == 8 && rt.info.cc_minor >= 9);
+        let supports_head_proxy = rt.caps().fp8_tc;
         let head_proxy_buf = if supports_head_proxy
             && m5_config.vocab_size > 32_768
             && output_weight.dtype == DType::MxFp8
@@ -920,7 +997,7 @@ impl Mistral5Model {
                     proxy_buf: buf.dev_ptr(),
                     vocab: m5_config.vocab_size as u32,
                     k: m5_config.hidden_size as u32,
-                    enable_pdl: rt.info.is_sm120(),
+                    enable_pdl: rt.caps().pdl,
                 },
             )?;
             buf
@@ -956,7 +1033,6 @@ impl Mistral5Model {
             .unwrap_or_else(|| caps.cpu.moe_worker_cores());
 
         let down_colmajor_geom = detect_mxfp4_down_colmajor(
-            rt.info.is_sm120(),
             expert_up_bytes,
             m5_config.expert_latent_length,
             m5_config.expert_feed_forward_length,
@@ -969,67 +1045,83 @@ impl Mistral5Model {
                 .part_path(exp_sec.part)
                 .ok_or_else(|| ModelError::InvalidConfig("missing experts part".into()))?
                 .to_path_buf();
-            Mistral5DiskFallback::Shared(Arc::new(SharedBasaltDiskFallback {
-                shared: Arc::clone(shared_uring),
+            Mistral5DiskFallback::Shared(Arc::new(SharedBasaltDiskFallback::new(
+                Arc::clone(shared_uring),
                 exp_part_path,
-                exp_sec_offset: exp_sec.offset,
-                layout: layout.clone(),
-                experts_per_chunk: expert_store.experts_per_chunk(),
-                chunks_per_layer: expert_store.chunks_per_layer(),
+                exp_sec.offset,
+                layout.clone(),
+                expert_store.experts_per_chunk(),
+                expert_store.chunks_per_layer(),
                 down_colmajor_geom,
-            }))
+            )))
         } else {
             let fb = BasaltUringDiskFallback::start(&basalt, io_core, 4 << 20, down_colmajor_geom)?;
             Mistral5DiskFallback::Private(Arc::new(fb))
         };
 
-        let host_vmm_full_bytes = expert_store.reserved_bytes() as u64;
+        let active_host_vmm_bytes = expert_store
+            .reserved_bytes()
+            .saturating_sub(inactive_layer.map_or(0, |l| expert_store.layer_reserved_bytes(l)));
+        if let Some(skip) = inactive_layer {
+            let saved_mib = expert_store.layer_reserved_bytes(skip) >> 20;
+            log_info(
+                "ram",
+                &format!("skipping inactive expert layer={skip} saved_mib={saved_mib}"),
+            );
+        }
+        let host_vmm_full_bytes = active_host_vmm_bytes as u64;
         if let Some(ref hmb) = opts.host_memory_broker {
             hmb.notify_model_load_burst(Duration::from_secs(5));
         }
         let snap = read_mem_snapshot();
         let budget = RamBudgetController::new(opts.max_ram_bytes);
-        let initial_ram_budget = budget.initial_budget_bytes(&snap, host_vmm_full_bytes);
+        let min_load_reserve = budget.load_reserve_bytes(&snap).max(
+            budget
+                .soft_free_bytes
+                .saturating_add(512 << 20)
+                .saturating_add(vision_eager_est),
+        );
+        let initial_ram_budget = budget.initial_budget_bytes(&snap, host_vmm_full_bytes).min(
+            snap.effective_available_bytes()
+                .saturating_sub(min_load_reserve),
+        );
         let desired_host_vmm_bytes = match opts.max_ram_bytes {
             Some(0) => 0,
-            Some(cap) => {
-                let capped = usize::try_from(cap)
-                    .unwrap_or(usize::MAX)
-                    .min(expert_store.reserved_bytes());
-                (capped / host_chunk_bytes) * host_chunk_bytes
+            Some(cap) => usize::try_from(cap)
+                .unwrap_or(usize::MAX)
+                .min(active_host_vmm_bytes),
+            None => active_host_vmm_bytes,
+        };
+        let mut initial_chunks = 0usize;
+        if opts.max_ram_bytes != Some(0) && initial_ram_budget > 0 {
+            let mut planned_bytes = 0u64;
+            let chunks_per_layer = expert_store.chunks_per_layer();
+            for cidx in 0..expert_store.total_chunks() {
+                if inactive_layer.is_some_and(|skip| cidx / chunks_per_layer == skip) {
+                    continue;
+                }
+                let cb = expert_store.chunk_alloc_bytes(cidx) as u64;
+                if planned_bytes.saturating_add(cb) > initial_ram_budget {
+                    break;
+                }
+                planned_bytes = planned_bytes.saturating_add(cb);
+                initial_chunks += 1;
             }
-            None => expert_store.reserved_bytes(),
-        };
-        let initial_chunks = if opts.max_ram_bytes == Some(0) || initial_ram_budget == 0 {
-            0
-        } else if initial_ram_budget >= host_vmm_full_bytes {
-            expert_store.total_chunks()
-        } else {
-            ((initial_ram_budget as usize) / host_chunk_bytes).min(expert_store.total_chunks())
-        };
+        }
         let experts_t0 = Instant::now();
         let experts_disk_bytes = load_host_vmm_experts_from_basalt_with_fallback(
             &rt,
             &basalt,
             &expert_store,
             initial_chunks,
+            min_load_reserve,
+            inactive_layer,
             down_colmajor_geom,
             |chunk_idx, slice| disk_fallback.read_chunk(chunk_idx, slice),
         )?;
         let load_experts_ms = experts_t0.elapsed().as_secs_f64() * 1000.0;
         load_mem_checkpoints.push(capture_mem_audit("after_host_vmm_experts", Some(&rt)));
 
-        let vision_cfg = if let Some(ref v_meta) = m5_config.vision
-            && basalt.tensor("v.patch_embd").is_some()
-        {
-            Some(VisionEncoderConfig::from_pack_meta(
-                v_meta,
-                m5_config.hidden_size,
-                m5_config.rms_eps,
-            )?)
-        } else {
-            None
-        };
         let vision_pin_gate = VisionPinGate::new();
         struct CancelVisionGateOnDrop<'g>(&'g VisionPinGate);
         impl Drop for CancelVisionGateOnDrop<'_> {
@@ -1041,18 +1133,22 @@ impl Mistral5Model {
         std::thread::scope(|scope| {
             let _cancel_vision = CancelVisionGateOnDrop(&vision_pin_gate);
             let rt_ref = &rt;
-            let vision_weights_handle = vision_cfg.map(|v_cfg| {
-                let basalt_ref = &basalt;
-                let gate_ref = &vision_pin_gate;
-                scope.spawn(move || {
-                    PinnedVisionWeights::load_from_basalt_gated(
-                        rt_ref,
-                        basalt_ref,
-                        v_cfg,
-                        Some(gate_ref),
-                    )
+            let vision_weights_handle = if vision_on_demand {
+                None
+            } else {
+                vision_cfg.map(|v_cfg| {
+                    let basalt_ref = &basalt;
+                    let gate_ref = &vision_pin_gate;
+                    scope.spawn(move || {
+                        PinnedVisionWeights::load_from_basalt_gated(
+                            rt_ref,
+                            basalt_ref,
+                            v_cfg,
+                            Some(gate_ref),
+                        )
+                    })
                 })
-            });
+            };
 
             let adapters =
                 RuntimeAdapterSlots::alloc(&rt, m5_config.block_count, m5_config.hidden_size)?;
@@ -1299,7 +1395,7 @@ impl Mistral5Model {
             let off_gdp_vn = u_res(&mut u_cur, base_scratch_chunk * gdp_h * gdp_hh * gdp_v * 4);
             let off_gdp_dec = u_res(&mut u_cur, base_scratch_chunk * gdp_h * 4);
             let off_gdp_beta = u_res(&mut u_cur, base_scratch_chunk * gdp_h * gdp_hh * 4);
-            let gkk_elems = if rt.info.is_sm120() && gdp_k == 128 && gdp_v == 64 {
+            let gkk_elems = if rt.caps().tc_sm80 && gdp_k == 128 && gdp_v == 64 {
                 6 * 256
             } else {
                 48 * 48
@@ -1327,7 +1423,7 @@ impl Mistral5Model {
             let off_sdsa_idx_kw = u_res(&mut u_cur, base_scratch_chunk * idx_kw_rows * 4);
             let mut sdsa_phase_end = u_cur;
 
-            let can_base_kslice = rt.info.is_sm120()
+            let can_base_kslice = rt.caps().fp8_tc
                 && idx_h == 4
                 && idx_d == 128
                 && m5_config.idx_top_k <= SDSA_TOPK_RUNNING_SAMPLED_MAX_TOP_K
@@ -1640,7 +1736,7 @@ impl Mistral5Model {
                         total_rows: draft_vocab.v_sub() as u32,
                         full_vocab: m5_config.vocab_size as u32,
                         k: m5_config.hidden_size as u32,
-                        enable_pdl: rt.info.is_sm120(),
+                        enable_pdl: rt.caps().pdl,
                     },
                 )?;
                 buf
@@ -1783,11 +1879,16 @@ impl Mistral5Model {
             let allow_dynamic_lending = opts.expert_cache_slots.is_none()
                 && max_total_experts > 32
                 && mapped_sbs > kv_headroom_sbs;
-            let expert_slot_weights = if n_expert_layers == 29 && expert_count == 512 {
+            let base_slot_weights = if n_expert_layers == 29 && expert_count == 512 {
                 MISTRAL5_CUSTOM_SLOT_WEIGHTS.to_vec()
             } else {
                 vec![10u32; n_expert_layers]
             };
+            let expert_slot_weights = adjust_vram_slot_weights_for_host_residency(
+                &base_slot_weights,
+                &expert_store,
+                inactive_layer,
+            );
             let total_expert_slots = if let Some(s) = opts.expert_cache_slots {
                 s.min(max_total_experts)
             } else if max_total_experts <= 32 {
@@ -1801,10 +1902,9 @@ impl Mistral5Model {
             };
 
             let mut expert_cache = if n_expert_layers == 29 && expert_count == 512 {
-                ExpertCacheBank::for_mistral5(
-                    total_expert_slots,
-                    Some(&MISTRAL5_CUSTOM_SLOT_WEIGHTS),
-                )
+                let mut w_arr = MISTRAL5_CUSTOM_SLOT_WEIGHTS;
+                w_arr.copy_from_slice(&expert_slot_weights[..29]);
+                ExpertCacheBank::for_mistral5(total_expert_slots, Some(&w_arr))
             } else {
                 let per_layer = caldera_kv::allocate_weighted_slots(
                     total_expert_slots,
@@ -2035,6 +2135,32 @@ impl Mistral5Model {
                     splice_ev,
                     splice_in_use: false,
                 })
+            } else if let Some(v_cfg) = vision_cfg {
+                let encoder = VisionEncoder::open_on_demand(
+                    &rt,
+                    &basalt,
+                    &basalt_path,
+                    v_cfg,
+                    opts.nvrtc_cache_dir.as_deref(),
+                )?;
+                let saved_mib = vision_host_est >> 20;
+                log_info(
+                    "ram",
+                    &format!("using on-demand streaming vision encoder saved_mib={saved_mib}"),
+                );
+                let splice_src_host =
+                    MappedBellBuffer::allocate(&rt, (max_prompt_chunk * 4).max(256))?;
+                let splice_dst_host =
+                    MappedBellBuffer::allocate(&rt, (max_prompt_chunk * 4).max(256))?;
+                let splice_ev = OwnedCuEvent::new_blocking(&rt)?;
+                Some(Mistral5VisionState {
+                    encoder,
+                    cache: VisionMediaCache::default(),
+                    splice_src_host,
+                    splice_dst_host,
+                    splice_ev,
+                    splice_in_use: false,
+                })
             } else {
                 None
             };
@@ -2042,7 +2168,8 @@ impl Mistral5Model {
 
             rt.blocking_sync_compute()?;
             let load_ms = load_t0.elapsed().as_secs_f64() * 1000.0;
-            let load_bytes = (embd_bytes as u64)
+            let load_bytes = host_embd
+                .loaded_disk_bytes()
                 .saturating_add(dense_disk_bytes)
                 .saturating_add(experts_disk_bytes)
                 .saturating_add(vision_disk_bytes);
@@ -2158,6 +2285,7 @@ impl Mistral5Model {
                 arena,
                 expert_cache,
                 expert_slot_weights,
+                use_mtp: opts.use_mtp,
                 initial_expert_cache_slots: opts.expert_cache_slots,
                 kv_headroom_sbs,
                 allow_dynamic_lending,
@@ -3678,12 +3806,11 @@ impl Mistral5Model {
         let mut batch_dsts: Vec<CuDevicePtr> = Vec::with_capacity(planned.len().min(256));
         let mut batch_srcs: Vec<*const c_void> = Vec::with_capacity(planned.len().min(256));
         let mut batch_sizes: Vec<usize> = Vec::with_capacity(planned.len().min(256));
-        let mut fb_pinned: Option<PinnedHostMmap> = None;
+        let mut disk_slots: Vec<usize> = Vec::new();
 
         let copy_res: Result<(), ModelError> = (|| {
             for (idx, slot) in planned.iter().enumerate() {
                 if slot.dst_device_ptr == 0 {
-                    completed_idx = idx + 1;
                     continue;
                 }
                 let coord = self.expert_store.locate(slot.layer, slot.expert_id)?;
@@ -3708,42 +3835,7 @@ impl Mistral5Model {
                     batch_sizes.push(blob_bytes);
                     self.mtp_promo_leases.push(lease);
                 } else {
-                    if !batch_dsts.is_empty() {
-                        self.rt.memcpy_htod_batch_async(
-                            &batch_dsts,
-                            &batch_srcs,
-                            &batch_sizes,
-                            self.rt.copy_stream,
-                        )?;
-                        self.rt.blocking_sync_copy()?;
-                        batch_dsts.clear();
-                        batch_srcs.clear();
-                        batch_sizes.clear();
-                        self.mtp_promo_leases.clear();
-                        completed_idx = idx;
-                    }
-                    if fb_pinned.is_none() {
-                        fb_pinned = Some(PinnedHostMmap::alloc_and_register(
-                            &self.rt,
-                            blob_bytes.max(4096),
-                            0,
-                        )?);
-                    }
-                    let stage = fb_pinned.as_mut().expect("allocated above");
-                    self.disk_fallback.read_expert(
-                        slot.layer,
-                        slot.expert_id,
-                        &mut stage.as_bytes_mut()[..blob_bytes],
-                    )?;
-                    self.rt.copy_htod_pinned_async(
-                        slot.dst_device_ptr,
-                        stage,
-                        0,
-                        blob_bytes,
-                        self.rt.copy_stream,
-                    )?;
-                    self.rt.blocking_sync_copy()?;
-                    completed_idx = idx + 1;
+                    disk_slots.push(idx);
                 }
             }
             if !batch_dsts.is_empty() {
@@ -3753,11 +3845,50 @@ impl Mistral5Model {
                     &batch_sizes,
                     self.rt.copy_stream,
                 )?;
-                self.mtp_promo_ev.record(self.rt.copy_stream)?;
-                self.mtp_promo_in_use = true;
-                self.mtp_promo_ev.stream_wait(self.rt.compute_stream)?;
-                completed_idx = planned.len();
+                if disk_slots.is_empty() {
+                    self.mtp_promo_ev.record(self.rt.copy_stream)?;
+                    self.mtp_promo_in_use = true;
+                    self.mtp_promo_ev.stream_wait(self.rt.compute_stream)?;
+                    completed_idx = planned.len();
+                    return Ok(());
+                }
+                self.rt.blocking_sync_copy()?;
+                batch_dsts.clear();
+                batch_srcs.clear();
+                batch_sizes.clear();
+                self.mtp_promo_leases.clear();
             }
+            if !disk_slots.is_empty() {
+                let slot_stride = align_up(blob_bytes.max(1), 4096);
+                let batch_n = disk_slots.len().min(16);
+                let mut stage =
+                    PinnedHostMmap::alloc_and_register(&self.rt, batch_n * slot_stride, 0)?;
+                for chunk in disk_slots.chunks(batch_n) {
+                    {
+                        let stage_bytes = &mut stage.as_bytes_mut()[..chunk.len() * slot_stride];
+                        let mut reqs: Vec<(usize, usize, &mut [u8])> = chunk
+                            .iter()
+                            .zip(stage_bytes.chunks_exact_mut(slot_stride))
+                            .map(|(&sidx, dst)| {
+                                let slot = &planned[sidx];
+                                (slot.layer, slot.expert_id, &mut dst[..blob_bytes])
+                            })
+                            .collect();
+                        let _ = self.disk_fallback.read_experts_multi_layer(&mut reqs)?;
+                    }
+                    for (i, &sidx) in chunk.iter().enumerate() {
+                        self.rt.copy_htod_pinned_async(
+                            planned[sidx].dst_device_ptr,
+                            &stage,
+                            i * slot_stride,
+                            blob_bytes,
+                            self.rt.copy_stream,
+                        )?;
+                    }
+                    self.rt.blocking_sync_copy()?;
+                }
+            }
+            completed_idx = planned.len();
             Ok(())
         })();
 
@@ -4220,7 +4351,7 @@ impl Mistral5Model {
                         proxy_buf: new_head_proxy,
                         vocab: self.m5_config.vocab_size as u32,
                         k: self.m5_config.hidden_size as u32,
-                        enable_pdl: self.rt.info.is_sm120(),
+                        enable_pdl: self.rt.caps().pdl,
                     },
                 )?;
             }
@@ -4578,7 +4709,7 @@ impl Mistral5Model {
                     total_rows: self.draft_vocab.v_sub() as u32,
                     full_vocab: self.m5_config.vocab_size as u32,
                     k: self.m5_config.hidden_size as u32,
-                    enable_pdl: self.rt.info.is_sm120(),
+                    enable_pdl: self.rt.caps().pdl,
                 },
             )?;
             self.draft_head_proxy_buf = new_draft_head_proxy_buf;
@@ -4682,8 +4813,22 @@ impl Mistral5Model {
             let budget_sbs = (mapped_sbs * 60) / 100;
             (budget_sbs * slots_per_sb.max(1)).min(max_total_experts)
         };
+        let base_slot_weights = if n_expert_layers == 29 && expert_count == 512 {
+            MISTRAL5_CUSTOM_SLOT_WEIGHTS.to_vec()
+        } else {
+            vec![10u32; n_expert_layers]
+        };
+        let inactive_layer = (!self.use_mtp && n_expert_layers > self.m5_config.expert_layer_count)
+            .then_some(n_expert_layers - 1);
+        self.expert_slot_weights = adjust_vram_slot_weights_for_host_residency(
+            &base_slot_weights,
+            &self.expert_store,
+            inactive_layer,
+        );
         let mut expert_cache = if n_expert_layers == 29 && expert_count == 512 {
-            ExpertCacheBank::for_mistral5(total_expert_slots, Some(&MISTRAL5_CUSTOM_SLOT_WEIGHTS))
+            let mut w_arr = MISTRAL5_CUSTOM_SLOT_WEIGHTS;
+            w_arr.copy_from_slice(&self.expert_slot_weights[..29]);
+            ExpertCacheBank::for_mistral5(total_expert_slots, Some(&w_arr))
         } else {
             let per_layer = caldera_kv::allocate_weighted_slots(
                 total_expert_slots,

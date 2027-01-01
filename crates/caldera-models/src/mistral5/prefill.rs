@@ -15,7 +15,7 @@ use caldera_cpu::{
 };
 use caldera_cuda::{
     Abl4FullRxrRowsParams, CU_STREAM_WAIT_VALUE_EQ, CuDevicePtr, CuEvent, CuStream, CudaError,
-    EagerDebugTap, HostExpertDiskFallback, MXFP4_QUANT3_BLOCK_BYTES,
+    EagerDebugTap, HostExpertDiskFallback, HostMmapBuffer, MXFP4_QUANT3_BLOCK_BYTES,
     MxFp4MoePrefillGroupedGemmParams, MxFp4MoePrefillGroupedGemmPrequantParams, MxFp4MoeW4A8Params,
     MxFp4QuantizeXParams, MxFp4W4A8PlanBlocksParams, MxFp8DensePlanesParams, MxFp8DenseRelu2Params,
     MxFp8QuantizePlanesParams, MxVheadWithPmaxParams, Relu2Q81Params, SDSA_KEY_PANEL_BYTES,
@@ -159,10 +159,10 @@ impl Mistral5Model {
         }
 
         let stage_res = (|| -> Result<_, ModelError> {
-            let mut fallback_tmp: Vec<u8> = Vec::new();
             let mut batch_dsts: Vec<CuDevicePtr> = Vec::with_capacity(cold_chunk.len());
             let mut batch_srcs: Vec<*const c_void> = Vec::with_capacity(cold_chunk.len());
             let mut batch_sizes: Vec<usize> = Vec::with_capacity(cold_chunk.len());
+            let mut disk_missing: Vec<(CuDevicePtr, usize)> = Vec::new();
             for (slot_i, (eid, _)) in cold_chunk.iter().enumerate() {
                 let dst = self.staging_slots[bank_idx * bank_cap + slot_i];
                 self.prefill_tab_host[bank_idx].as_mut_slice::<u64>()[*eid] = dst;
@@ -185,37 +185,7 @@ impl Mistral5Model {
                     batch_sizes.push(self.expert_blob_bytes);
                     self.prefill_bank_leases[bank_idx].push(lease);
                 } else {
-                    if !batch_dsts.is_empty() {
-                        self.rt.memcpy_htod_batch_async(
-                            &batch_dsts,
-                            &batch_srcs,
-                            &batch_sizes,
-                            self.rt.copy_stream,
-                        )?;
-                        batch_dsts.clear();
-                        batch_srcs.clear();
-                        batch_sizes.clear();
-                    }
-                    if fallback_tmp.len() < self.expert_blob_bytes {
-                        fallback_tmp.resize(self.expert_blob_bytes, 0);
-                    }
-                    self.disk_fallback
-                        .read_expert(moe_idx, *eid, &mut fallback_tmp)?;
-                    let disk_vec = if is_decode {
-                        &mut self.decode_staging_layer_disk_misses
-                    } else {
-                        &mut self.prefill_layer_disk_misses
-                    };
-                    if let Some(cnt) = disk_vec.get_mut(moe_idx) {
-                        *cnt += 1;
-                    }
-                    self.rt.copy_htod_slice_async(
-                        dst,
-                        &fallback_tmp[..self.expert_blob_bytes],
-                        self.rt.copy_stream,
-                    )?;
-                    self.rt.blocking_sync_copy()?;
-                    self.phase_profile.prefill_h2d_syncs += 1;
+                    disk_missing.push((dst, *eid));
                 }
                 self.phase_profile.prefill_cold_experts_staged += 1;
             }
@@ -226,6 +196,40 @@ impl Mistral5Model {
                     &batch_sizes,
                     self.rt.copy_stream,
                 )?;
+            }
+            if !disk_missing.is_empty() {
+                let slot_stride = align_up(self.expert_blob_bytes.max(1), 4096);
+                let mut disk_stage = HostMmapBuffer::alloc(disk_missing.len() * slot_stride, 0)
+                    .map_err(CudaError::from)?;
+                {
+                    let stage_bytes =
+                        &mut disk_stage.as_mut_slice()[..disk_missing.len() * slot_stride];
+                    let mut reqs: Vec<(usize, &mut [u8])> = disk_missing
+                        .iter()
+                        .zip(stage_bytes.chunks_exact_mut(slot_stride))
+                        .map(|(&(_, eid), slice)| (eid, &mut slice[..self.expert_blob_bytes]))
+                        .collect();
+                    let _ = self.disk_fallback.read_experts_batch(moe_idx, &mut reqs)?;
+                }
+                let disk_vec = if is_decode {
+                    &mut self.decode_staging_layer_disk_misses
+                } else {
+                    &mut self.prefill_layer_disk_misses
+                };
+                if let Some(cnt) = disk_vec.get_mut(moe_idx) {
+                    *cnt += disk_missing.len() as u64;
+                }
+                let stage_ro = disk_stage.as_slice();
+                for (i, &(dst, _)) in disk_missing.iter().enumerate() {
+                    let off = i * slot_stride;
+                    self.rt.copy_htod_slice_async(
+                        dst,
+                        &stage_ro[off..off + self.expert_blob_bytes],
+                        self.rt.copy_stream,
+                    )?;
+                }
+                self.rt.blocking_sync_copy()?;
+                self.phase_profile.prefill_h2d_syncs += 1;
             }
 
             self.rt.copy_htod_pinned_async(
@@ -434,7 +438,7 @@ impl Mistral5Model {
                 enable_pdl,
             )?;
             let use_smem_down = max_glen <= 8
-                && self.rt.info.is_sm120()
+                && self.rt.caps().mxfp_block_tc
                 && exp_ff >= 2048
                 && exp_ff.is_multiple_of(256)
                 && self.expert_up_bytes.is_multiple_of(4)
@@ -513,6 +517,55 @@ impl Mistral5Model {
                 enable_pdl,
             },
         )?;
+        if self.down_colmajor
+            && mxfp4_sparse_down_fits(exp_lat, exp_ff)
+            && self.expert_up_bytes.is_multiple_of(16)
+        {
+            let ng = exp_ff / 32;
+            let q8_bytes = align_up(sub_tasks * ng * 36, 256);
+            let mask_bytes = align_up(sub_tasks * ng * 4, 256);
+            if q8_bytes + mask_bytes > self.scratch.mxfp8_scratch_bytes {
+                return Err(ModelError::InvalidConfig(format!(
+                    "mxfp8_scratch {} < needed {} for prefill sparse down",
+                    self.scratch.mxfp8_scratch_bytes,
+                    q8_bytes + mask_bytes
+                )));
+            }
+            let q8_ptr = self.scratch.mxfp8_scratch;
+            let mask_ptr = q8_ptr + q8_bytes as u64;
+            self.aux.relu2_q8_1_mask(
+                stream,
+                self.scratch.moe_exp_h,
+                q8_ptr,
+                mask_ptr,
+                self.scratch.prefill_sorted_tids[meta_slot],
+                sub_tasks as u32,
+                exp_ff as u32,
+                enable_pdl,
+            )?;
+            self.aux.mxfp4_moe_down_colmajor_sparse(
+                stream,
+                q8_ptr,
+                mask_ptr,
+                exp_tab,
+                self.scratch.moe_expert_ids,
+                self.scratch.moe_expert_weights,
+                self.scratch.prefill_group_eids[meta_slot],
+                self.scratch.prefill_group_offs[meta_slot],
+                self.scratch.prefill_sorted_tids[meta_slot],
+                self.scratch.moe_gpu_out,
+                self.expert_up_bytes as u64,
+                num_groups as u32,
+                total_tasks as u32,
+                self.expert_count as u32,
+                exp_lat as u32,
+                exp_ff as u32,
+                true,
+                zero_missing,
+                enable_pdl,
+            )?;
+            return Ok(());
+        }
         self.kernels.mxfp4_moe_prefill_grouped_gemm(
             stream,
             MxFp4MoePrefillGroupedGemmParams {
@@ -882,7 +935,7 @@ impl Mistral5Model {
         }
 
         let can_w4a8 = chunk_len > 8
-            && self.rt.info.is_sm120()
+            && self.rt.caps().mxfp_block_tc
             && exp_lat.is_multiple_of(128)
             && exp_ff.is_multiple_of(128)
             && self.expert_count <= 512
@@ -913,7 +966,7 @@ impl Mistral5Model {
         let q_lat_bytes = align_up(chunk_len * (exp_lat / 32) * MXFP4_QUANT3_BLOCK_BYTES, 256);
         let q_exp_bytes = num_tasks * (exp_ff / 32) * MXFP4_QUANT3_BLOCK_BYTES;
         let qx_pair = if w4a8_lat.is_none()
-            && self.rt.info.is_sm120()
+            && self.rt.caps().mxfp_block_tc
             && exp_lat.is_multiple_of(32)
             && exp_ff.is_multiple_of(32)
             && q_lat_bytes + q_exp_bytes <= self.scratch.mxfp8_scratch_bytes
@@ -1065,7 +1118,7 @@ impl Mistral5Model {
             let q_exp_bytes = num_tasks * (exp_ff / 32) * MXFP4_QUANT3_BLOCK_BYTES;
             let qx_pair = if (2..=MAX_GRAPH_TOKENS).contains(&total_t)
                 && num_tasks <= 80
-                && self.rt.info.is_sm120()
+                && self.rt.caps().mxfp_block_tc
                 && exp_lat.is_multiple_of(32)
                 && exp_ff.is_multiple_of(32)
                 && q_lat_bytes + q_exp_bytes <= self.scratch.decode_moe_q_scratch_bytes
@@ -1100,7 +1153,7 @@ impl Mistral5Model {
                 let (ng, max_glen, sub_tasks) = chunk_metas[ci];
                 self.prefill_bank_copy_ev[bank_idx].stream_wait(stream)?;
                 let w4a8_lat = if total_t > 8
-                    && self.rt.info.is_sm120()
+                    && self.rt.caps().mxfp_block_tc
                     && exp_lat.is_multiple_of(128)
                     && exp_ff.is_multiple_of(128)
                     && self.expert_count <= 512
@@ -2157,7 +2210,7 @@ impl Mistral5Model {
         let idx_h = self.m5_config.idx_head_count;
         let idx_d = self.m5_config.idx_head_dim;
 
-        let can_w4a8 = self.rt.info.is_sm120()
+        let can_w4a8 = self.rt.caps().mxfp_block_tc
             && exp_lat.is_multiple_of(128)
             && exp_ff.is_multiple_of(128)
             && self.expert_count <= 512;
@@ -2230,7 +2283,7 @@ impl Mistral5Model {
         let off_gdp_vn = u_res(&mut u_cur, chunk_cap * gdp_h * gdp_hh * gdp_v * 4);
         let off_gdp_dec = u_res(&mut u_cur, chunk_cap * gdp_h * 4);
         let off_gdp_beta = u_res(&mut u_cur, chunk_cap * gdp_h * gdp_hh * 4);
-        let gkk_elems = if self.rt.info.is_sm120() && gdp_k == 128 && gdp_v == 64 {
+        let gkk_elems = if self.rt.caps().tc_sm80 && gdp_k == 128 && gdp_v == 64 {
             6 * 256
         } else {
             48 * 48
@@ -2257,7 +2310,7 @@ impl Mistral5Model {
         u_cur = sdsa_phase_base;
         let wide_sdsa_scores_elems = (16 * 1_048_576usize).max(self.scratch.sdsa_scores_cap_elems);
         let off_sdsa_scores = u_res(&mut u_cur, wide_sdsa_scores_elems * 4);
-        let can_wide_kslice = self.rt.info.is_sm120()
+        let can_wide_kslice = self.rt.caps().fp8_tc
             && idx_h == 4
             && idx_d == 128
             && self.m5_config.idx_top_k <= SDSA_TOPK_RUNNING_SAMPLED_MAX_TOP_K;
@@ -2683,10 +2736,10 @@ impl Mistral5Model {
         }
 
         let stage_res: Result<(), ModelError> = (|| {
-            let mut fallback_tmp: Vec<u8> = Vec::new();
             let mut batch_dsts: Vec<CuDevicePtr> = Vec::with_capacity(cold_eids.len());
             let mut batch_srcs: Vec<*const c_void> = Vec::with_capacity(cold_eids.len());
             let mut batch_sizes: Vec<usize> = Vec::with_capacity(cold_eids.len());
+            let mut disk_missing: Vec<(CuDevicePtr, usize)> = Vec::new();
             for (slot_i, &eid) in cold_eids.iter().enumerate() {
                 let dst = self.staging_slots[bank_idx * bank_cap + slot_i];
                 self.prefill_tab_host[bank_idx].as_mut_slice::<u64>()[tab_u64_off + eid] = dst;
@@ -2709,32 +2762,7 @@ impl Mistral5Model {
                     batch_sizes.push(self.expert_blob_bytes);
                     self.prefill_bank_leases[bank_idx].push(lease);
                 } else {
-                    if !batch_dsts.is_empty() {
-                        self.rt.memcpy_htod_batch_async(
-                            &batch_dsts,
-                            &batch_srcs,
-                            &batch_sizes,
-                            self.rt.copy_stream,
-                        )?;
-                        batch_dsts.clear();
-                        batch_srcs.clear();
-                        batch_sizes.clear();
-                    }
-                    if fallback_tmp.len() < self.expert_blob_bytes {
-                        fallback_tmp.resize(self.expert_blob_bytes, 0);
-                    }
-                    self.disk_fallback
-                        .read_expert(moe_idx, eid, &mut fallback_tmp)?;
-                    if let Some(cnt) = self.prefill_layer_disk_misses.get_mut(moe_idx) {
-                        *cnt += 1;
-                    }
-                    self.rt.copy_htod_slice_async(
-                        dst,
-                        &fallback_tmp[..self.expert_blob_bytes],
-                        self.rt.copy_stream,
-                    )?;
-                    self.rt.blocking_sync_copy()?;
-                    self.phase_profile.prefill_h2d_syncs += 1;
+                    disk_missing.push((dst, eid));
                 }
                 self.phase_profile.prefill_cold_experts_staged += 1;
             }
@@ -2745,6 +2773,35 @@ impl Mistral5Model {
                     &batch_sizes,
                     self.rt.copy_stream,
                 )?;
+            }
+            if !disk_missing.is_empty() {
+                let slot_stride = align_up(self.expert_blob_bytes.max(1), 4096);
+                let mut disk_stage = HostMmapBuffer::alloc(disk_missing.len() * slot_stride, 0)
+                    .map_err(CudaError::from)?;
+                {
+                    let stage_bytes =
+                        &mut disk_stage.as_mut_slice()[..disk_missing.len() * slot_stride];
+                    let mut reqs: Vec<(usize, &mut [u8])> = disk_missing
+                        .iter()
+                        .zip(stage_bytes.chunks_exact_mut(slot_stride))
+                        .map(|(&(_, eid), slice)| (eid, &mut slice[..self.expert_blob_bytes]))
+                        .collect();
+                    let _ = self.disk_fallback.read_experts_batch(moe_idx, &mut reqs)?;
+                }
+                if let Some(cnt) = self.prefill_layer_disk_misses.get_mut(moe_idx) {
+                    *cnt += disk_missing.len() as u64;
+                }
+                let stage_ro = disk_stage.as_slice();
+                for (i, &(dst, _)) in disk_missing.iter().enumerate() {
+                    let off = i * slot_stride;
+                    self.rt.copy_htod_slice_async(
+                        dst,
+                        &stage_ro[off..off + self.expert_blob_bytes],
+                        self.rt.copy_stream,
+                    )?;
+                }
+                self.rt.blocking_sync_copy()?;
+                self.phase_profile.prefill_h2d_syncs += 1;
             }
 
             self.rt.copy_htod_pinned_async(
@@ -2790,7 +2847,7 @@ impl Mistral5Model {
         let clamp = self.m5_config.activation_clamp as f32;
         let bank_idx = moe_idx & 1;
 
-        let can_w4a8 = self.rt.info.is_sm120()
+        let can_w4a8 = self.rt.caps().mxfp_block_tc
             && exp_lat.is_multiple_of(128)
             && exp_ff.is_multiple_of(128)
             && self.expert_count <= 512
@@ -2963,7 +3020,7 @@ impl Mistral5Model {
 
         let q_lat_bytes = align_up(chunk_len * (exp_lat / 32) * MXFP4_QUANT3_BLOCK_BYTES, 256);
         let q_exp_bytes = num_tasks * (exp_ff / 32) * MXFP4_QUANT3_BLOCK_BYTES;
-        let qx_pair = if self.rt.info.is_sm120()
+        let qx_pair = if self.rt.caps().mxfp_block_tc
             && exp_lat.is_multiple_of(32)
             && exp_ff.is_multiple_of(32)
             && q_lat_bytes + q_exp_bytes <= self.scratch.mxfp8_scratch_bytes
@@ -3274,7 +3331,7 @@ impl Mistral5Model {
         let sync_phases = self.profile_gpu_phases;
 
         let stream = self.rt.compute_stream;
-        let enable_pdl = self.rt.info.is_sm120();
+        let enable_pdl = self.rt.caps().pdl;
         let h = self.m5_config.hidden_size;
         let s_cnt = self.m5_config.residual_stream_count;
         let top_k = self.m5_config.expert_used_count;
@@ -3330,7 +3387,7 @@ impl Mistral5Model {
         let mut chunk_layer_experts: Vec<Vec<usize>> =
             (0..self.n_moe).map(|_| Vec::new()).collect();
         let full_layer_w4a8 = full_layer_staging
-            && self.rt.info.is_sm120()
+            && self.rt.caps().mxfp_block_tc
             && self.m5_config.expert_latent_length.is_multiple_of(128)
             && self
                 .m5_config
@@ -4286,7 +4343,7 @@ impl Mistral5Model {
                         } => {
                             let t_mlp = Instant::now();
                             let use_fused_mlp = chunk_len > 8
-                                && self.rt.info.is_sm120()
+                                && self.rt.caps().mxfp_block_tc
                                 && !self.adapters.lora_active
                                 && !self.adapters.force_adapter_nodes
                                 && ffn_up.dtype == DType::MxFp8

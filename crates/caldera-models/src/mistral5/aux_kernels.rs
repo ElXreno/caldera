@@ -2870,7 +2870,7 @@ mod tests {
         }
 
         let cases = [(64usize, 256usize, 2usize, false), (768, 4096, 4, true)];
-        let enable_pdl = rt.info.is_sm120();
+        let enable_pdl = rt.caps().pdl;
         for (n_embd, n_ff, num_tasks, grouped) in cases {
             let n_groups = n_ff / 32;
             let row_bytes = n_groups * 17;
@@ -2998,7 +2998,7 @@ mod tests {
             return;
         };
         let aux = AuxKernelLib::load(&rt, None).expect("aux kernels");
-        let enable_pdl = rt.info.is_sm120();
+        let enable_pdl = rt.caps().pdl;
         let batch = 2usize;
         let top_k = 2usize;
         let lat_dim = 64usize;
@@ -3213,7 +3213,7 @@ mod tests {
             d_stids.dev_ptr(),
             num_tasks as u32,
             num_experts as u32,
-            rt.info.is_sm120(),
+            rt.caps().pdl,
         )
         .unwrap();
         rt.blocking_sync_compute().unwrap();

@@ -9,15 +9,23 @@ typedef long long i64;
 #define INFINITY (__uint_as_float(0x7f800000u))
 
 __device__ __forceinline__ void pdl_wait(u32 enable_pdl) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     if (enable_pdl) {
         asm volatile("griddepcontrol.wait;" ::: "memory");
     }
+#else
+    (void)enable_pdl;
+#endif
 }
 
 __device__ __forceinline__ void pdl_launch_dependents(u32 enable_pdl) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     if (enable_pdl) {
         asm volatile("griddepcontrol.launch_dependents;" :::);
     }
+#else
+    (void)enable_pdl;
+#endif
 }
 
 __device__ __forceinline__ u32 smem_u32(const void* ptr) {
@@ -67,9 +75,17 @@ __device__ __forceinline__ float e4m3_to_f32(u8 b) {
 }
 
 __device__ __forceinline__ void e2m1x2_to_f32x2(u8 code_byte, float& lo, float& hi) {
-    u16 c = (u16)code_byte;
     u32 h2;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    u16 c = (u16)code_byte;
     asm("{ .reg .b8 t, pad; mov.b16 {t, pad}, %1; cvt.rn.f16x2.e2m1x2 %0, t; }" : "=r"(h2) : "h"(c));
+#else
+    u32 c = (u32)code_byte;
+    u32 sel = (c & 7u) | ((c & 0x70u));
+    u32 hb = __byte_perm(0x3e3c3800u, 0x46444240u, sel);
+    hb |= ((c & 8u) << 4) | ((c & 0x80u) << 8);
+    h2 = __byte_perm(hb, 0u, 0x1404u);
+#endif
     lo = f16_to_f32((u16)(h2 & 0xffffu));
     hi = f16_to_f32((u16)(h2 >> 16));
 }

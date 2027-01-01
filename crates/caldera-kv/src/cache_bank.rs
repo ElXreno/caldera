@@ -541,6 +541,10 @@ impl ExpertCacheBank {
 
         let n_layers = self.layers.len();
         for ptr in new_ptrs {
+            let any_pos_room = (0..n_layers).any(|l| {
+                self.layers[l].num_slots() < self.num_experts
+                    && weights.get(l).copied().unwrap_or(1) > 0
+            });
             let mut best_layer: Option<usize> = None;
             let mut best_w = 0u128;
             let mut best_den = 1u128;
@@ -549,7 +553,11 @@ impl ExpertCacheBank {
                 if cur >= self.num_experts {
                     continue;
                 }
-                let w = weights.get(l).copied().unwrap_or(1).max(1) as u128;
+                let raw_w = weights.get(l).copied().unwrap_or(1);
+                if any_pos_room && raw_w == 0 {
+                    continue;
+                }
+                let w = raw_w.max(1) as u128;
                 let den = (cur as u128) + 1;
                 let better = match best_layer {
                     None => true,

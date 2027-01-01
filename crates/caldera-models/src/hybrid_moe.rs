@@ -4257,7 +4257,7 @@ impl HybridMoeGgufModel {
                 }
             };
             let target_host_bytes = ram_remaining.min(store.reserved_bytes());
-            if target_host_bytes >= chunk_bytes {
+            if target_host_bytes >= store.chunk_alloc_bytes(0) {
                 let experts_per_chunk = store.experts_per_chunk();
                 let chunks_per_layer = store.chunks_per_layer();
                 let n_exp = meta.num_experts;

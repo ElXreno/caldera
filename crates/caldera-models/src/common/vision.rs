@@ -15,7 +15,7 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Cursor, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 
@@ -1105,7 +1105,194 @@ pub struct PinnedVisionWeights {
     disk_bytes: u64,
 }
 
+fn read_exact_basalt_tensor(
+    basalt: &BasaltFile,
+    name: &str,
+    expected_dtype: DType,
+    expected_bytes: usize,
+) -> Result<Vec<u8>, ModelError> {
+    let meta = basalt
+        .tensor(name)
+        .ok_or_else(|| ModelError::MissingTensor(name.to_string()))?;
+    if meta.dtype != expected_dtype || meta.bytes as usize != expected_bytes {
+        return Err(ModelError::ShapeMismatch(format!(
+            "{name}: expected {expected_dtype:?} {expected_bytes}B, got {:?} {}B",
+            meta.dtype, meta.bytes
+        )));
+    }
+    Ok(basalt.read_tensor_bytes(name)?)
+}
+
+fn load_vision_globals_host(
+    basalt: &BasaltFile,
+    cfg: &VisionEncoderConfig,
+    globals: &GlobalSlices,
+    remaining_needed_bytes: usize,
+) -> Result<(HostMmapBuffer, u64), ModelError> {
+    let w = cfg.width;
+    let e = cfg.text_hidden_size;
+    let pp = 3 * cfg.patch_size * cfg.patch_size;
+    let mut globals_host = HostMmapBuffer::alloc(
+        globals.total_bytes.max(DIRECT_IO_ALIGN),
+        remaining_needed_bytes,
+    )
+    .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+    let mut disk_bytes = 0u64;
+    let patch_bf16 = read_exact_basalt_tensor(basalt, "v.patch_embd", DType::Bf16, w * pp * 2)?;
+    disk_bytes += patch_bf16.len() as u64;
+    let g_slice = globals_host.as_mut_slice();
+    for (i, &c) in patch_bf16.as_chunks::<2>().0.iter().enumerate() {
+        let val = bf16_to_f32(u16::from_le_bytes(c));
+        let off = globals.patch_embd_f32 + i * 4;
+        g_slice[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    }
+    let global_copies: [(&str, DType, usize, usize); 5] = [
+        ("v.ln_pre", DType::F32, w * 4, globals.ln_pre),
+        ("v.pre_proj_norm", DType::F32, w * 4, globals.pre_proj_norm),
+        ("v.merger", DType::Bf16, w * w * 4 * 2, globals.merger),
+        ("v.adapter_in", DType::Bf16, e * w * 2, globals.adapter_in),
+        ("v.adapter_out", DType::Bf16, e * e * 2, globals.adapter_out),
+    ];
+    for (name, dt, len, off) in global_copies {
+        let raw = read_exact_basalt_tensor(basalt, name, dt, len)?;
+        disk_bytes += raw.len() as u64;
+        g_slice[off..off + len].copy_from_slice(&raw);
+    }
+    Ok((globals_host, disk_bytes))
+}
+
+fn read_vision_layer_into_slice(
+    basalt: &BasaltFile,
+    cfg: &VisionEncoderConfig,
+    layer_slices: &LayerSlices,
+    l: usize,
+    dst: &mut [u8],
+) -> Result<(), ModelError> {
+    let w = cfg.width;
+    let f = cfg.ff_dim;
+    let pfx = format!("v.blk.{l}.");
+    let copies: [(&str, DType, usize, usize); 6] = [
+        ("attn_norm", DType::F32, w * 4, layer_slices.attn_norm),
+        ("ffn_norm", DType::F32, w * 4, layer_slices.ffn_norm),
+        (
+            "attn_qkv",
+            DType::Bf16,
+            3 * w * w * 2,
+            layer_slices.attn_qkv,
+        ),
+        ("attn_out", DType::Bf16, w * w * 2, layer_slices.attn_out),
+        (
+            "ffn_gate_up",
+            DType::Bf16,
+            2 * f * w * 2,
+            layer_slices.ffn_gate_up,
+        ),
+        ("ffn_down", DType::Bf16, w * f * 2, layer_slices.ffn_down),
+    ];
+    for (suffix, dt, len, off) in copies {
+        let tname = format!("{pfx}{suffix}");
+        let raw = read_exact_basalt_tensor(basalt, &tname, dt, len)?;
+        dst[off..off + len].copy_from_slice(&raw);
+    }
+    Ok(())
+}
+
+type ContiguousVisionLayers = (PathBuf, Vec<(u64, usize)>);
+
+fn validate_vision_layers(
+    basalt: &BasaltFile,
+    cfg: &VisionEncoderConfig,
+    layer_slices: &LayerSlices,
+) -> Result<(Option<ContiguousVisionLayers>, u64), ModelError> {
+    let w = cfg.width;
+    let f = cfg.ff_dim;
+    let mut layer_specs: Vec<(u64, usize)> = Vec::with_capacity(cfg.layers);
+    let mut all_contiguous_aligned = cfg.layers > 0;
+    let mut shared_part: Option<u8> = None;
+    let mut disk_bytes = 0u64;
+
+    for l in 0..cfg.layers {
+        let pfx = format!("v.blk.{l}.");
+        let expected: [(&str, DType, usize, usize); 6] = [
+            ("attn_norm", DType::F32, w * 4, layer_slices.attn_norm),
+            ("ffn_norm", DType::F32, w * 4, layer_slices.ffn_norm),
+            (
+                "attn_qkv",
+                DType::Bf16,
+                3 * w * w * 2,
+                layer_slices.attn_qkv,
+            ),
+            ("attn_out", DType::Bf16, w * w * 2, layer_slices.attn_out),
+            (
+                "ffn_gate_up",
+                DType::Bf16,
+                2 * f * w * 2,
+                layer_slices.ffn_gate_up,
+            ),
+            ("ffn_down", DType::Bf16, w * f * 2, layer_slices.ffn_down),
+        ];
+        let mut base_off: Option<u64> = None;
+        let mut layer_ok = true;
+        for (suffix, dt, len, rel_off) in expected {
+            let tname = format!("{pfx}{suffix}");
+            let loc = basalt.tensor_disk_location(&tname)?;
+            if loc.dtype != dt || loc.byte_len as usize != len {
+                return Err(ModelError::ShapeMismatch(format!(
+                    "{tname}: expected {dt:?} {len}B, got {:?} {}B",
+                    loc.dtype, loc.byte_len
+                )));
+            }
+            disk_bytes += loc.byte_len;
+            if let Some(sp) = shared_part {
+                if loc.part != sp {
+                    layer_ok = false;
+                }
+            } else {
+                shared_part = Some(loc.part);
+            }
+            match base_off {
+                None => {
+                    if !loc.file_offset.is_multiple_of(DIRECT_IO_ALIGN as u64) {
+                        layer_ok = false;
+                    }
+                    base_off = Some(loc.file_offset);
+                }
+                Some(bo) => {
+                    if loc.file_offset != bo + rel_off as u64 {
+                        layer_ok = false;
+                    }
+                }
+            }
+        }
+        if !layer_ok || !layer_slices.total_bytes.is_multiple_of(DIRECT_IO_ALIGN) {
+            all_contiguous_aligned = false;
+        }
+        if let Some(bo) = base_off {
+            layer_specs.push((bo, layer_slices.total_bytes));
+        }
+    }
+    let contiguous = if all_contiguous_aligned
+        && layer_specs.len() == cfg.layers
+        && let Some(part) = shared_part
+    {
+        let part_path = basalt
+            .part_path(part)
+            .ok_or_else(|| ModelError::InvalidConfig("missing basalt part path".to_string()))?
+            .to_path_buf();
+        Some((part_path, layer_specs))
+    } else {
+        None
+    };
+    Ok((contiguous, disk_bytes))
+}
+
 impl PinnedVisionWeights {
+    pub fn estimated_host_bytes(cfg: &VisionEncoderConfig) -> usize {
+        let globals = GlobalSlices::for_cfg(cfg);
+        let layer_slices = LayerSlices::for_cfg(cfg);
+        globals.total_bytes + cfg.layers * layer_slices.total_bytes
+    }
+
     pub fn load_from_basalt(
         rt: impl CudaRuntimeRef,
         basalt: &BasaltFile,
@@ -1123,129 +1310,17 @@ impl PinnedVisionWeights {
         let rt = rt.into_runtime_arc();
         let globals = GlobalSlices::for_cfg(&cfg);
         let layer_slices = LayerSlices::for_cfg(&cfg);
-        let w = cfg.width;
-        let f = cfg.ff_dim;
-        let e = cfg.text_hidden_size;
-        let pp = 3 * cfg.patch_size * cfg.patch_size;
-
-        let read_exact_tensor = |name: &str,
-                                 expected_dtype: DType,
-                                 expected_bytes: usize|
-         -> Result<Vec<u8>, ModelError> {
-            let meta = basalt
-                .tensor(name)
-                .ok_or_else(|| ModelError::MissingTensor(name.to_string()))?;
-            if meta.dtype != expected_dtype || meta.bytes as usize != expected_bytes {
-                return Err(ModelError::ShapeMismatch(format!(
-                    "{name}: expected {expected_dtype:?} {expected_bytes}B, got {:?} {}B",
-                    meta.dtype, meta.bytes
-                )));
-            }
-            Ok(basalt.read_tensor_bytes(name)?)
-        };
 
         let total_host_est = globals.total_bytes + cfg.layers * layer_slices.total_bytes;
-        let mut globals_host =
-            HostMmapBuffer::alloc(globals.total_bytes.max(DIRECT_IO_ALIGN), total_host_est)
-                .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
-        let mut disk_bytes = 0u64;
-
-        {
-            let patch_bf16 = read_exact_tensor("v.patch_embd", DType::Bf16, w * pp * 2)?;
-            disk_bytes += patch_bf16.len() as u64;
-            let g_slice = globals_host.as_mut_slice();
-            for (i, &c) in patch_bf16.as_chunks::<2>().0.iter().enumerate() {
-                let val = bf16_to_f32(u16::from_le_bytes(c));
-                let off = globals.patch_embd_f32 + i * 4;
-                g_slice[off..off + 4].copy_from_slice(&val.to_le_bytes());
-            }
-
-            let global_copies: [(&str, DType, usize, usize); 5] = [
-                ("v.ln_pre", DType::F32, w * 4, globals.ln_pre),
-                ("v.pre_proj_norm", DType::F32, w * 4, globals.pre_proj_norm),
-                ("v.merger", DType::Bf16, w * w * 4 * 2, globals.merger),
-                ("v.adapter_in", DType::Bf16, e * w * 2, globals.adapter_in),
-                ("v.adapter_out", DType::Bf16, e * e * 2, globals.adapter_out),
-            ];
-            for (name, dt, len, off) in global_copies {
-                let raw = read_exact_tensor(name, dt, len)?;
-                disk_bytes += raw.len() as u64;
-                g_slice[off..off + len].copy_from_slice(&raw);
-            }
-        }
-
-        let mut layer_specs: Vec<(u8, u64, usize)> = Vec::with_capacity(cfg.layers);
-        let mut all_contiguous_aligned = cfg.layers > 0;
-        let mut shared_part: Option<u8> = None;
-
-        for l in 0..cfg.layers {
-            let pfx = format!("v.blk.{l}.");
-            let expected: [(&str, DType, usize, usize); 6] = [
-                ("attn_norm", DType::F32, w * 4, layer_slices.attn_norm),
-                ("ffn_norm", DType::F32, w * 4, layer_slices.ffn_norm),
-                (
-                    "attn_qkv",
-                    DType::Bf16,
-                    3 * w * w * 2,
-                    layer_slices.attn_qkv,
-                ),
-                ("attn_out", DType::Bf16, w * w * 2, layer_slices.attn_out),
-                (
-                    "ffn_gate_up",
-                    DType::Bf16,
-                    2 * f * w * 2,
-                    layer_slices.ffn_gate_up,
-                ),
-                ("ffn_down", DType::Bf16, w * f * 2, layer_slices.ffn_down),
-            ];
-            let mut base_off: Option<u64> = None;
-            let mut layer_ok = true;
-            for (suffix, dt, len, rel_off) in expected {
-                let tname = format!("{pfx}{suffix}");
-                let loc = basalt.tensor_disk_location(&tname)?;
-                if loc.dtype != dt || loc.byte_len as usize != len {
-                    return Err(ModelError::ShapeMismatch(format!(
-                        "{tname}: expected {dt:?} {len}B, got {:?} {}B",
-                        loc.dtype, loc.byte_len
-                    )));
-                }
-                disk_bytes += loc.byte_len;
-                if let Some(sp) = shared_part {
-                    if loc.part != sp {
-                        layer_ok = false;
-                    }
-                } else {
-                    shared_part = Some(loc.part);
-                }
-                match base_off {
-                    None => {
-                        if !loc.file_offset.is_multiple_of(DIRECT_IO_ALIGN as u64) {
-                            layer_ok = false;
-                        }
-                        base_off = Some(loc.file_offset);
-                    }
-                    Some(bo) => {
-                        if loc.file_offset != bo + rel_off as u64 {
-                            layer_ok = false;
-                        }
-                    }
-                }
-            }
-            if !layer_ok || !layer_slices.total_bytes.is_multiple_of(DIRECT_IO_ALIGN) {
-                all_contiguous_aligned = false;
-            }
-            if let (Some(part), Some(bo)) = (shared_part, base_off) {
-                layer_specs.push((part, bo, layer_slices.total_bytes));
-            }
-        }
+        let (globals_host, globals_disk_bytes) =
+            load_vision_globals_host(basalt, &cfg, &globals, total_host_est)?;
+        let (contiguous, layers_disk_bytes) = validate_vision_layers(basalt, &cfg, &layer_slices)?;
+        let disk_bytes = globals_disk_bytes + layers_disk_bytes;
 
         let globals_buf: PinnedHostMmap;
         let mut layer_bufs: Vec<PinnedHostMmap> = Vec::with_capacity(cfg.layers);
-        if all_contiguous_aligned && let Some(part) = shared_part {
-            let part_path = basalt
-                .part_path(part)
-                .ok_or_else(|| ModelError::InvalidConfig("missing basalt part path".to_string()))?;
-            let direct_file = DirectFile::open_readonly(part_path)
+        if let Some((part_path, layer_specs)) = contiguous {
+            let direct_file = DirectFile::open_readonly(&part_path)
                 .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
             let mut ring = DirectUringReader::new(32, 64 << 10)
                 .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
@@ -1314,7 +1389,7 @@ impl PinnedVisionWeights {
                 });
 
                 let io_res = (|| -> Result<(), ModelError> {
-                    for (l, &(_, file_off, len)) in layer_specs.iter().enumerate().take(n_layers) {
+                    for (l, &(file_off, len)) in layer_specs.iter().enumerate().take(n_layers) {
                         let (got_l, mut buf) = prep_rxs[l % n_prep]
                             .recv()
                             .map_err(|_| {
@@ -1374,31 +1449,7 @@ impl PinnedVisionWeights {
                 let mut host =
                     HostMmapBuffer::alloc(layer_slices.total_bytes.max(DIRECT_IO_ALIGN), rem)
                         .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
-                let dst = host.as_mut_slice();
-                let pfx = format!("v.blk.{l}.");
-                let copies: [(&str, DType, usize, usize); 6] = [
-                    ("attn_norm", DType::F32, w * 4, layer_slices.attn_norm),
-                    ("ffn_norm", DType::F32, w * 4, layer_slices.ffn_norm),
-                    (
-                        "attn_qkv",
-                        DType::Bf16,
-                        3 * w * w * 2,
-                        layer_slices.attn_qkv,
-                    ),
-                    ("attn_out", DType::Bf16, w * w * 2, layer_slices.attn_out),
-                    (
-                        "ffn_gate_up",
-                        DType::Bf16,
-                        2 * f * w * 2,
-                        layer_slices.ffn_gate_up,
-                    ),
-                    ("ffn_down", DType::Bf16, w * f * 2, layer_slices.ffn_down),
-                ];
-                for (suffix, dt, len, off) in copies {
-                    let tname = format!("{pfx}{suffix}");
-                    let raw = read_exact_tensor(&tname, dt, len)?;
-                    dst[off..off + len].copy_from_slice(&raw);
-                }
+                read_vision_layer_into_slice(basalt, &cfg, &layer_slices, l, host.as_mut_slice())?;
                 layer_hosts.push(host);
             }
             if let Some(g) = pin_gate
@@ -1795,9 +1846,18 @@ struct VisionWorkspaceLayout {
     total_bytes: usize,
 }
 
+struct OnDemandVisionSource {
+    basalt_path: PathBuf,
+    contiguous_layers: Option<ContiguousVisionLayers>,
+}
+
 pub struct VisionEncoder {
     rt: Arc<CudaRuntime>,
-    weights: PinnedVisionWeights,
+    cfg: VisionEncoderConfig,
+    globals: GlobalSlices,
+    layer_slices: LayerSlices,
+    weights: Option<PinnedVisionWeights>,
+    on_demand: Option<OnDemandVisionSource>,
     kernels: VisionKernelLib,
     ready_evs: [OwnedCuEvent; 2],
     freed_evs: [OwnedCuEvent; 2],
@@ -1816,12 +1876,39 @@ impl VisionEncoder {
         Self::from_weights(rt, weights, nvrtc_cache_dir)
     }
 
-    pub fn from_weights(
+    pub fn open_on_demand(
         rt: impl CudaRuntimeRef,
-        weights: PinnedVisionWeights,
+        basalt: &BasaltFile,
+        basalt_path: impl AsRef<Path>,
+        cfg: VisionEncoderConfig,
         nvrtc_cache_dir: Option<&Path>,
     ) -> Result<Self, ModelError> {
         let rt = rt.into_runtime_arc();
+        let globals = GlobalSlices::for_cfg(&cfg);
+        let layer_slices = LayerSlices::for_cfg(&cfg);
+        let w = cfg.width;
+        let e = cfg.text_hidden_size;
+        let pp = 3 * cfg.patch_size * cfg.patch_size;
+        let required_globals: [(&str, DType, usize); 6] = [
+            ("v.patch_embd", DType::Bf16, w * pp * 2),
+            ("v.ln_pre", DType::F32, w * 4),
+            ("v.pre_proj_norm", DType::F32, w * 4),
+            ("v.merger", DType::Bf16, w * w * 4 * 2),
+            ("v.adapter_in", DType::Bf16, e * w * 2),
+            ("v.adapter_out", DType::Bf16, e * e * 2),
+        ];
+        for (name, expected_dtype, expected_bytes) in required_globals {
+            let meta = basalt
+                .tensor(name)
+                .ok_or_else(|| ModelError::MissingTensor(name.to_string()))?;
+            if meta.dtype != expected_dtype || meta.bytes as usize != expected_bytes {
+                return Err(ModelError::ShapeMismatch(format!(
+                    "{name}: expected {expected_dtype:?} {expected_bytes}B, got {:?} {}B",
+                    meta.dtype, meta.bytes
+                )));
+            }
+        }
+        let (contiguous_layers, _) = validate_vision_layers(basalt, &cfg, &layer_slices)?;
         let kernels = VisionKernelLib::load(&rt, nvrtc_cache_dir)?;
         let ready_evs = [
             OwnedCuEvent::new_blocking(&rt)?,
@@ -1834,7 +1921,47 @@ impl VisionEncoder {
         let done_ev = OwnedCuEvent::new_blocking(&rt)?;
         Ok(Self {
             rt,
-            weights,
+            cfg,
+            globals,
+            layer_slices,
+            weights: None,
+            on_demand: Some(OnDemandVisionSource {
+                basalt_path: basalt_path.as_ref().to_path_buf(),
+                contiguous_layers,
+            }),
+            kernels,
+            ready_evs,
+            freed_evs,
+            done_ev,
+        })
+    }
+
+    pub fn from_weights(
+        rt: impl CudaRuntimeRef,
+        weights: PinnedVisionWeights,
+        nvrtc_cache_dir: Option<&Path>,
+    ) -> Result<Self, ModelError> {
+        let rt = rt.into_runtime_arc();
+        let cfg = weights.cfg;
+        let globals = weights.globals;
+        let layer_slices = weights.layer_slices;
+        let kernels = VisionKernelLib::load(&rt, nvrtc_cache_dir)?;
+        let ready_evs = [
+            OwnedCuEvent::new_blocking(&rt)?,
+            OwnedCuEvent::new_blocking(&rt)?,
+        ];
+        let freed_evs = [
+            OwnedCuEvent::new_blocking(&rt)?,
+            OwnedCuEvent::new_blocking(&rt)?,
+        ];
+        let done_ev = OwnedCuEvent::new_blocking(&rt)?;
+        Ok(Self {
+            rt,
+            cfg,
+            globals,
+            layer_slices,
+            weights: Some(weights),
+            on_demand: None,
             kernels,
             ready_evs,
             freed_evs,
@@ -1847,19 +1974,27 @@ impl VisionEncoder {
     }
 
     pub fn config(&self) -> &VisionEncoderConfig {
-        self.weights.config()
+        &self.cfg
     }
 
     pub fn kernels(&self) -> &VisionKernelLib {
         &self.kernels
     }
 
+    pub fn is_on_demand(&self) -> bool {
+        self.weights.is_none() && self.on_demand.is_some()
+    }
+
     pub fn host_weights_bytes(&self) -> usize {
-        self.weights.host_bytes()
+        self.weights
+            .as_ref()
+            .map_or(0, PinnedVisionWeights::host_bytes)
     }
 
     pub fn disk_bytes(&self) -> u64 {
-        self.weights.disk_bytes()
+        self.weights
+            .as_ref()
+            .map_or(0, PinnedVisionWeights::disk_bytes)
     }
 
     pub fn done_event(&self) -> CuEvent {
@@ -1871,7 +2006,7 @@ impl VisionEncoder {
     }
 
     fn carve_workspace(&self, base: CuDevicePtr, n: usize) -> VisionWorkspaceLayout {
-        let cfg = &self.weights.cfg;
+        let cfg = &self.cfg;
         let w = cfg.width;
         let f = cfg.ff_dim;
         let e = cfg.text_hidden_size;
@@ -1901,9 +2036,9 @@ impl VisionEncoder {
         let adapter_need = align_up(nm * e * 4, TENSOR_ALIGN) + align_up(nm * e * 2, TENSOR_ALIGN);
         let big_bytes = patch_need.max(qkv_need).max(ffn_need).max(adapter_need);
         let big = take(big_bytes);
-        let globals = take(self.weights.globals.total_bytes);
-        let layer0 = take(self.weights.layer_slices.total_bytes);
-        let layer1 = take(self.weights.layer_slices.total_bytes);
+        let globals = take(self.globals.total_bytes);
+        let layer0 = take(self.layer_slices.total_bytes);
+        let layer1 = take(self.layer_slices.total_bytes);
         let total_bytes = align_up(o, TENSOR_ALIGN);
         VisionWorkspaceLayout {
             x,
@@ -1925,7 +2060,7 @@ impl VisionEncoder {
 
     pub fn output_bytes_for_plan(&self, plan: ImagePlan) -> usize {
         align_up(
-            plan.merged_count() * self.weights.cfg.text_hidden_size * 4,
+            plan.merged_count() * self.cfg.text_hidden_size * 4,
             TENSOR_ALIGN,
         )
     }
@@ -1954,7 +2089,7 @@ impl VisionEncoder {
             plan,
             out_dev_ptr,
         )?;
-        let elem_count = plan.merged_count() * self.weights.cfg.text_hidden_size;
+        let elem_count = plan.merged_count() * self.cfg.text_hidden_size;
         let mut out = vec![0.0f32; elem_count];
         self.rt.copy_dtoh_sync(&mut out, out_dev_ptr)?;
         Ok(out)
@@ -1990,7 +2125,111 @@ impl VisionEncoder {
         plan: ImagePlan,
         out_dev_ptr: CuDevicePtr,
     ) -> Result<CuEvent, ModelError> {
-        let cfg = &self.weights.cfg;
+        let cs = self.rt.copy_stream;
+        let ls = self.layer_slices;
+        if let Some(ref w) = self.weights {
+            let mut fetch_layer = |l: usize, dst_dev: CuDevicePtr| -> Result<(), ModelError> {
+                let b = l & 1;
+                if l >= 2 {
+                    self.freed_evs[b].stream_wait(cs)?;
+                }
+                self.rt
+                    .copy_htod_pinned_async(dst_dev, &w.layer_bufs[l], 0, ls.total_bytes, cs)?;
+                self.ready_evs[b].record(cs)?;
+                Ok(())
+            };
+            return self.encode_planar_core(
+                gemm,
+                work_base,
+                work_bytes,
+                planar,
+                plan,
+                out_dev_ptr,
+                &w.globals_buf,
+                &mut fetch_layer,
+            );
+        }
+        let src = self
+            .on_demand
+            .as_ref()
+            .ok_or_else(|| ModelError::InvalidConfig("vision encoder missing weights".into()))?;
+        let basalt = BasaltFile::open(&src.basalt_path)?;
+        let (globals_host, _) = load_vision_globals_host(&basalt, &self.cfg, &self.globals, 0)?;
+        let globals_buf = PinnedHostMmap::register_existing(&self.rt, globals_host)?;
+        let stage_len = ls.total_bytes.max(DIRECT_IO_ALIGN);
+        let mut stage_bufs = [
+            PinnedHostMmap::alloc_and_register(&self.rt, stage_len, 0)?,
+            PinnedHostMmap::alloc_and_register(&self.rt, stage_len, 0)?,
+        ];
+        let mut direct_reader = if let Some((ref part_path, ref specs)) = src.contiguous_layers {
+            let df = DirectFile::open_readonly(part_path)
+                .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+            let ring = DirectUringReader::new(32, 64 << 10)
+                .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+            Some((df, ring, specs.as_slice()))
+        } else {
+            None
+        };
+        let mut fetch_layer = |l: usize, dst_dev: CuDevicePtr| -> Result<(), ModelError> {
+            let b = l & 1;
+            if l >= 2 {
+                self.freed_evs[b].synchronize()?;
+            }
+            if let Some((ref df, ref mut ring, specs)) = direct_reader {
+                let (file_off, len) = specs[l];
+                let got = stage_bufs[b].read_from_uring(ring, df, file_off, 0, len)?;
+                if got != len {
+                    return Err(ModelError::InvalidConfig(format!(
+                        "short on-demand vision layer {l} read: got {got} expected {len}"
+                    )));
+                }
+            } else {
+                read_vision_layer_into_slice(
+                    &basalt,
+                    &self.cfg,
+                    &ls,
+                    l,
+                    stage_bufs[b].as_bytes_mut(),
+                )?;
+            }
+            self.rt
+                .copy_htod_pinned_async(dst_dev, &stage_bufs[b], 0, ls.total_bytes, cs)?;
+            self.ready_evs[b].record(cs)?;
+            Ok(())
+        };
+        let res = self.encode_planar_core(
+            gemm,
+            work_base,
+            work_bytes,
+            planar,
+            plan,
+            out_dev_ptr,
+            &globals_buf,
+            &mut fetch_layer,
+        );
+        let _ = self.rt.blocking_sync_copy();
+        let _ = self.rt.blocking_sync_compute();
+        drop(stage_bufs);
+        drop(globals_buf);
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_planar_core<F>(
+        &self,
+        gemm: &NvrtcGemmBackend,
+        work_base: CuDevicePtr,
+        work_bytes: usize,
+        planar: &[f32],
+        plan: ImagePlan,
+        out_dev_ptr: CuDevicePtr,
+        globals_buf: &PinnedHostMmap,
+        fetch_layer: &mut F,
+    ) -> Result<CuEvent, ModelError>
+    where
+        F: FnMut(usize, CuDevicePtr) -> Result<(), ModelError>,
+    {
+        let cfg = &self.cfg;
         let gx = plan.grid_x();
         let gy = plan.grid_y();
         let n = plan.patch_count();
@@ -2019,9 +2258,8 @@ impl VisionEncoder {
         }
 
         let s = self.rt.compute_stream;
-        let cs = self.rt.copy_stream;
-        let gs = self.weights.globals;
-        let ls = self.weights.layer_slices;
+        let gs = self.globals;
+        let ls = self.layer_slices;
 
         let planar_bytes = planar.len() * 4;
         let planar_dev = ws.big;
@@ -2034,35 +2272,14 @@ impl VisionEncoder {
         planar_pinned.as_f32_mut()[..planar.len()].copy_from_slice(planar);
 
         let run_res: Result<CuEvent, ModelError> = (|| {
-            self.rt.copy_htod_pinned_async(
-                ws.globals,
-                &self.weights.globals_buf,
-                0,
-                gs.total_bytes,
-                s,
-            )?;
-
-            let fetch_layer = |l: usize| -> Result<(), ModelError> {
-                let b = l & 1;
-                if l >= 2 {
-                    self.freed_evs[b].stream_wait(cs)?;
-                }
-                self.rt.copy_htod_pinned_async(
-                    ws.layer[b],
-                    &self.weights.layer_bufs[l],
-                    0,
-                    ls.total_bytes,
-                    cs,
-                )?;
-                self.ready_evs[b].record(cs)?;
-                Ok(())
-            };
+            self.rt
+                .copy_htod_pinned_async(ws.globals, globals_buf, 0, gs.total_bytes, s)?;
 
             if cfg.layers > 0 {
-                fetch_layer(0)?;
+                fetch_layer(0, ws.layer[0])?;
             }
             if cfg.layers > 1 {
-                fetch_layer(1)?;
+                fetch_layer(1, ws.layer[1])?;
             }
 
             self.rt
@@ -2280,7 +2497,7 @@ impl VisionEncoder {
 
                 self.freed_evs[b].record(s)?;
                 if l + 2 < cfg.layers {
-                    fetch_layer(l + 2)?;
+                    fetch_layer(l + 2, ws.layer[b])?;
                 }
             }
 

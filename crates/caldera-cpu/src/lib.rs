@@ -3484,4 +3484,88 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn moe_bell_batches_disk_fallbacks_with_page_aligned_buffers() {
+        let latent_dim = 64usize;
+        let hidden_dim = 64usize;
+        let up_rb = (latent_dim / MXFP4_BLOCK_ELEMS) * MXFP4_BLOCK_BYTES;
+        let down_rb = (hidden_dim / MXFP4_BLOCK_ELEMS) * MXFP4_BLOCK_BYTES;
+        let blob_bytes = hidden_dim * up_rb + latent_dim * down_rb;
+
+        let mut blobs: Vec<Vec<u8>> = Vec::new();
+        for e in 0..4usize {
+            let mut b = make_mxfp4_matrix(hidden_dim, latent_dim, 100 + e);
+            b.extend_from_slice(&make_mxfp4_matrix(latent_dim, hidden_dim, 200 + e));
+            assert_eq!(b.len(), blob_bytes);
+            blobs.push(b);
+        }
+        let blobs_arc = Arc::new(blobs);
+        let batch_calls = Arc::new(AtomicUsize::new(0));
+        let single_calls = Arc::new(AtomicUsize::new(0));
+        let all_aligned = Arc::new(AtomicBool::new(true));
+
+        let b_single = Arc::clone(&blobs_arc);
+        let b_batch = Arc::clone(&blobs_arc);
+        let sc = Arc::clone(&single_calls);
+        let bc = Arc::clone(&batch_calls);
+        let al = Arc::clone(&all_aligned);
+
+        let src = Arc::new(CallbackExpertSource::with_batch(
+            |_layer, _eid| None,
+            |_chunk_id| {},
+            move |_layer, eid, dst: &mut Vec<u8>| {
+                sc.fetch_add(1, Ordering::Relaxed);
+                let src_blob = &b_single[eid as usize];
+                dst.resize(src_blob.len(), 0);
+                dst.copy_from_slice(src_blob);
+                Ok(src_blob.len())
+            },
+            move |_layer, reqs: &mut [(u32, &mut [u8])]| {
+                bc.fetch_add(1, Ordering::Relaxed);
+                let mut total = 0usize;
+                for (eid, dst) in reqs.iter_mut() {
+                    if !(dst.as_ptr() as usize).is_multiple_of(4096) {
+                        al.store(false, Ordering::Relaxed);
+                    }
+                    let src_blob = &b_batch[*eid as usize];
+                    dst[..src_blob.len()].copy_from_slice(src_blob);
+                    total += src_blob.len();
+                }
+                Ok(total)
+            },
+        ));
+
+        let mut owned = OwnedBellRegion::allocate(16 * latent_dim).unwrap();
+        let region = owned.as_mapped();
+        let bell = MoeBell::with_cores(region, Vec::new(), 0, None, src).unwrap();
+        let x: Vec<f32> = (0..latent_dim)
+            .map(|i| ((i % 7) as f32 - 3.0) * 0.25)
+            .collect();
+        for t in 0..4usize {
+            owned.payload_mut_slice()[t * latent_dim..(t + 1) * latent_dim].copy_from_slice(&x);
+        }
+        let tasks: Vec<BellExpertTask> = (0..4u32)
+            .map(|e| BellExpertTask {
+                expert_id: e,
+                batch_count: 1,
+                lat_offset_elems: e * latent_dim as u32,
+                out_offset_elems: (4 + e) * latent_dim as u32,
+                weight: 1.0,
+                flags: 0,
+                status: BELL_STATUS_PENDING,
+                reserved: 0,
+            })
+            .collect();
+        let summary = bell
+            .dispatch_and_wait(0, latent_dim as u32, hidden_dim as u32, 16.0, &tasks, 1)
+            .unwrap();
+        assert_eq!(summary.status, 0);
+        assert_eq!(summary.executed_cpu, 4);
+        assert_eq!(summary.disk_fallbacks, 4);
+        assert_eq!(batch_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(single_calls.load(Ordering::Relaxed), 0);
+        assert!(all_aligned.load(Ordering::Relaxed));
+        drop(bell);
+    }
 }

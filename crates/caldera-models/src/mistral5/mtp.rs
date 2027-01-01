@@ -331,7 +331,7 @@ impl Mistral5Model {
             ));
         }
         let stream = self.rt.compute_stream;
-        let enable_pdl = self.rt.info.is_sm120();
+        let enable_pdl = self.rt.caps().pdl;
         let e = self.m5_config.hidden_size;
         let eps = self.m5_config.rms_eps as f32;
         let exp_lat = self.m5_config.expert_latent_length;
@@ -546,7 +546,7 @@ impl Mistral5Model {
                     !use_proxy_screen_subset && self.head_proxy != 0 && proxy_scratch_ok;
                 let use_subset_lm_head = !use_proxy_screen_subset
                     && !use_proxy_screen_head
-                    && self.rt.info.is_sm120()
+                    && self.rt.caps().mxfp_block_tc
                     && self.output_weight.dtype == DType::MxFp8
                     && self.output_weight.cols.is_multiple_of(128)
                     && batch <= 8
@@ -649,6 +649,15 @@ impl Mistral5Model {
                 done += step_depth;
             }
         } else {
+            let mtp_all_on_card =
+                self.all_on_card || self.expert_cache.is_layer_all_resident(mtp_expert_layer);
+            let use_bell = !mtp_all_on_card && self.bell.is_some();
+            let use_stream_wait = use_bell && self.rt.can_stream_mem_ops();
+            let _mtp_bell_window = if use_bell && !external_bell_window {
+                self.bell.as_ref().map(|b| b.enter_active_window())
+            } else {
+                None
+            };
             for _ in 0..depth {
                 self.phase_profile.mtp_draft_steps += 1;
                 let t_mtp_step = Instant::now();
@@ -668,10 +677,6 @@ impl Mistral5Model {
                     scalars[8 + bi] = new_kv_len as u32;
                     max_new_kv = max_new_kv.max(new_kv_len);
                 }
-                let mtp_all_on_card =
-                    self.all_on_card || self.expert_cache.is_layer_all_resident(mtp_expert_layer);
-                let use_bell = !gpu_only_mtp && !mtp_all_on_card && self.bell.is_some();
-                let use_stream_wait = use_bell && self.rt.can_stream_mem_ops();
 
                 {
                     let gather_slice =
@@ -930,7 +935,7 @@ impl Mistral5Model {
                     expected_seq = self.bell_seq;
                 }
 
-                if gpu_only_mtp && !mtp_all_on_card {
+                if !use_bell && !mtp_all_on_card {
                     self.rt.memset_async(
                         self.scratch.moe_gpu_out,
                         0,
@@ -1291,7 +1296,7 @@ impl Mistral5Model {
         }
         let e = self.m5_config.hidden_size;
         let stream = self.rt.compute_stream;
-        let enable_pdl = self.rt.info.is_sm120();
+        let enable_pdl = self.rt.caps().pdl;
         let eps = self.m5_config.rms_eps as f32;
         let n_heads = self.m5_config.attn_head_count;
         let hd = self.m5_config.attn_head_dim;
@@ -1478,7 +1483,7 @@ impl Mistral5Model {
         };
         let reuse_kw = qkv_mat.dtype == DType::MxFp8
             && mtp.idx_kw.dtype == DType::MxFp8
-            && self.rt.info.is_sm120()
+            && self.rt.caps().mxfp_block_tc
             && qkv_mat.cols == mtp.idx_kw.cols
             && qkv_mat.cols.is_multiple_of(128)
             && self.can_use_mxfp8_q8_1_decode(1, qkv_mat)
@@ -1590,7 +1595,7 @@ impl Mistral5Model {
         }
         let e = self.m5_config.hidden_size;
         let stream = self.rt.compute_stream;
-        let enable_pdl = self.rt.info.is_sm120();
+        let enable_pdl = self.rt.caps().pdl;
         let eps = self.m5_config.rms_eps as f32;
         let n_heads = self.m5_config.attn_head_count;
         let hd = self.m5_config.attn_head_dim;
@@ -1782,7 +1787,7 @@ impl Mistral5Model {
             };
             let reuse_kw = qkv_mat.dtype == DType::MxFp8
                 && mtp.idx_kw.dtype == DType::MxFp8
-                && self.rt.info.is_sm120()
+                && self.rt.caps().mxfp_block_tc
                 && qkv_mat.cols == mtp.idx_kw.cols
                 && qkv_mat.cols.is_multiple_of(128)
                 && self.can_use_mxfp8_q8_1_decode(b, qkv_mat)

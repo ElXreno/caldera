@@ -57,7 +57,7 @@ impl Mistral5Model {
         let single_graph_bell = key.single_graph_bell;
         let use_vhead = key.use_vhead;
         let prof_ts = key.profile_timestamps;
-        let enable_pdl = self.rt.info.is_sm120();
+        let enable_pdl = self.rt.caps().pdl;
         let h = self.m5_config.hidden_size;
         let top_k = self.m5_config.expert_used_count;
         let exp_lat = self.m5_config.expert_latent_length;
@@ -645,7 +645,7 @@ impl Mistral5Model {
                 self.draft_chain_graphs.remove(&k);
             }
         }
-        let enable_pdl = self.rt.info.is_sm120();
+        let enable_pdl = self.rt.caps().pdl;
         let e = self.m5_config.hidden_size;
         let eps = self.m5_config.rms_eps as f32;
         let exp_lat = self.m5_config.expert_latent_length;
@@ -661,7 +661,7 @@ impl Mistral5Model {
         let use_proxy_screen = !use_proxy_screen_subset && self.head_proxy != 0 && proxy_scratch_ok;
         let use_subset_lm = !use_proxy_screen_subset
             && !use_proxy_screen
-            && self.rt.info.is_sm120()
+            && self.rt.caps().mxfp_block_tc
             && self.output_weight.dtype == DType::MxFp8
             && self.output_weight.cols.is_multiple_of(128)
             && batch <= 8

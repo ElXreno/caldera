@@ -463,7 +463,8 @@ impl OwnedKernelFn {
             heap_ptrs.as_mut_slice()
         };
 
-        let mut attr = CuLaunchAttribute::programmatic_stream_serialization(enable_pdl);
+        let use_pdl = enable_pdl && self.module.rt.caps().pdl;
+        let mut attr = CuLaunchAttribute::programmatic_stream_serialization(use_pdl);
         let cfg = CuLaunchConfig {
             grid_dim_x: grid.0,
             grid_dim_y: grid.1,
@@ -473,12 +474,12 @@ impl OwnedKernelFn {
             block_dim_z: block.2,
             shared_mem_bytes: smem_bytes,
             h_stream: stream,
-            attrs: if enable_pdl {
+            attrs: if use_pdl {
                 &mut attr as *mut CuLaunchAttribute
             } else {
                 std::ptr::null_mut()
             },
-            num_attrs: if enable_pdl { 1 } else { 0 },
+            num_attrs: if use_pdl { 1 } else { 0 },
         };
 
         let params_ptr = if param_ptrs.is_empty() {

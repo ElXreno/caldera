@@ -79,7 +79,8 @@ impl PdlLaunchConfig {
         stream: CuStream,
         params: &mut [*mut c_void],
     ) -> Result<(), CudaError> {
-        let mut attr = CuLaunchAttribute::programmatic_stream_serialization(self.enable_pdl);
+        let use_pdl = self.enable_pdl && rt.info.caps().pdl;
+        let mut attr = CuLaunchAttribute::programmatic_stream_serialization(use_pdl);
         let cfg = CuLaunchConfig {
             grid_dim_x: self.grid[0],
             grid_dim_y: self.grid[1],
@@ -89,12 +90,12 @@ impl PdlLaunchConfig {
             block_dim_z: self.block[2],
             shared_mem_bytes: self.shared_mem_bytes,
             h_stream: stream,
-            attrs: if self.enable_pdl {
+            attrs: if use_pdl {
                 &mut attr as *mut CuLaunchAttribute
             } else {
                 std::ptr::null_mut()
             },
-            num_attrs: if self.enable_pdl { 1 } else { 0 },
+            num_attrs: if use_pdl { 1 } else { 0 },
         };
         unsafe {
             cu_ok((rt.api.cu_launch_kernel_ex)(

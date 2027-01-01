@@ -25,7 +25,7 @@ use crate::common::adapters::{AdapterIdentityHash, RuntimeAdapterSlots};
 use crate::common::arena_host::{BasaltUringDiskFallback, HostTokenEmbd, VramQuotaReclaimable};
 use crate::common::moe::{
     DownColmajorGeom, HostBrokerRegistration, InFlightPromotionBatch, SharedBellRegistration,
-    permute_expert_blob_down_colmajor, permute_expert_chunk_down_colmajor,
+    permute_expert_blob_down_colmajor,
 };
 use crate::common::spec::{DraftVocabState, PendingVerifyRouting};
 use crate::common::{MatrixWeightPtr, SUPERBLOCK_BYTES, TENSOR_ALIGN, align_up};
@@ -45,7 +45,7 @@ use caldera_cuda::{
 };
 use caldera_formats::{Abl4File, DenseLoraFile, ExpertsLayout};
 use caldera_hal::{DType, HostMemoryBroker};
-use caldera_io::SharedUringDiskFallback;
+use caldera_io::{SharedUringDiskFallback, SpanPostCallback};
 use caldera_kv::{
     ExpertCacheBank, ExpertCacheTelemetry, GdpCheckpointPool, KvPageHandle, KvPageLayout,
     MISTRAL5_SDSA_TOKENS_PER_PAGE, PagedKvAllocator, PrefixDag,
@@ -203,10 +203,35 @@ pub(super) struct SharedBasaltDiskFallback {
     pub(super) layout: ExpertsLayout,
     pub(super) experts_per_chunk: usize,
     pub(super) chunks_per_layer: usize,
-    pub(super) down_colmajor_geom: Option<DownColmajorGeom>,
+    pub(super) post_permute: Option<SpanPostCallback>,
 }
 
 impl SharedBasaltDiskFallback {
+    pub(super) fn new(
+        shared: Arc<SharedUringDiskFallback>,
+        exp_part_path: PathBuf,
+        exp_sec_offset: u64,
+        layout: ExpertsLayout,
+        experts_per_chunk: usize,
+        chunks_per_layer: usize,
+        down_colmajor_geom: Option<DownColmajorGeom>,
+    ) -> Self {
+        let post_permute = down_colmajor_geom.map(|geom| {
+            Arc::new(move |buf: &mut [u8]| {
+                permute_expert_blob_down_colmajor(buf, geom);
+            }) as SpanPostCallback
+        });
+        Self {
+            shared,
+            exp_part_path,
+            exp_sec_offset,
+            layout,
+            experts_per_chunk,
+            chunks_per_layer,
+            post_permute,
+        }
+    }
+
     pub(super) fn read_chunk(&self, chunk_idx: usize, dst: &mut [u8]) -> Result<usize, CudaError> {
         let layer = chunk_idx / self.chunks_per_layer;
         let chunk_in_layer = chunk_idx % self.chunks_per_layer;
@@ -227,17 +252,21 @@ impl SharedBasaltDiskFallback {
         if total_bytes == 0 {
             return Ok(0);
         }
-        let off = self.exp_sec_offset + entry.offset + (e_start as u64) * entry.blob_bytes;
-        let got = self
-            .shared
-            .read_exact_into(&self.exp_part_path, off, &mut dst[..total_bytes])?;
+        let base_off = self.exp_sec_offset + entry.offset + (e_start as u64) * entry.blob_bytes;
+        let mut spans: Vec<(u64, &mut [u8])> = dst[..total_bytes]
+            .chunks_exact_mut(blob_bytes)
+            .enumerate()
+            .map(|(i, slice)| (base_off + (i as u64) * entry.blob_bytes, slice))
+            .collect();
+        let got = self.shared.read_spans_into_slices_with_post(
+            &self.exp_part_path,
+            &mut spans,
+            self.post_permute.clone(),
+        )?;
         if got < total_bytes {
             return Err(CudaError::InvalidArg(format!(
                 "short shared chunk read: got {got} < {total_bytes}"
             )));
-        }
-        if let Some(geom) = self.down_colmajor_geom {
-            permute_expert_chunk_down_colmajor(&mut dst[..total_bytes], blob_bytes, count, geom);
         }
         Ok(total_bytes)
     }
@@ -266,16 +295,16 @@ impl HostExpertDiskFallback for SharedBasaltDiskFallback {
             ));
         }
         let off = self.exp_sec_offset + entry.offset + (expert_id as u64) * entry.blob_bytes;
-        let got = self
-            .shared
-            .read_exact_into(&self.exp_part_path, off, &mut dst[..blob_bytes])?;
+        let mut spans = [(off, &mut dst[..blob_bytes])];
+        let got = self.shared.read_spans_into_slices_with_post(
+            &self.exp_part_path,
+            &mut spans,
+            self.post_permute.clone(),
+        )?;
         if got < blob_bytes {
             return Err(CudaError::InvalidArg(format!(
                 "short shared expert read: got {got} < {blob_bytes}"
             )));
-        }
-        if let Some(geom) = self.down_colmajor_geom {
-            permute_expert_blob_down_colmajor(&mut dst[..blob_bytes], geom);
         }
         Ok(blob_bytes)
     }
@@ -297,36 +326,72 @@ impl HostExpertDiskFallback for SharedBasaltDiskFallback {
             .len()
             .checked_mul(blob_bytes)
             .ok_or_else(|| CudaError::InvalidArg("expert batch byte count overflow".into()))?;
-        {
-            let mut spans: Vec<(u64, &mut [u8])> = Vec::with_capacity(reqs.len());
-            for (expert_id, dst) in reqs.iter_mut() {
-                if *expert_id >= self.layout.n_expert {
-                    return Err(CudaError::InvalidArg(format!(
-                        "invalid expert_id {expert_id}"
-                    )));
-                }
-                if dst.len() < blob_bytes {
-                    return Err(CudaError::InvalidArg(
-                        "dst buffer smaller than expert blob".into(),
-                    ));
-                }
-                let off =
-                    self.exp_sec_offset + entry.offset + (*expert_id as u64) * entry.blob_bytes;
-                spans.push((off, &mut dst[..blob_bytes]));
-            }
-            let got = self
-                .shared
-                .read_spans_into_slices(&self.exp_part_path, &mut spans)?;
-            if got < expected {
+        let mut spans: Vec<(u64, &mut [u8])> = Vec::with_capacity(reqs.len());
+        for (expert_id, dst) in reqs.iter_mut() {
+            if *expert_id >= self.layout.n_expert {
                 return Err(CudaError::InvalidArg(format!(
-                    "short shared expert batch read: got {got} < {expected}"
+                    "invalid expert_id {expert_id}"
                 )));
             }
-        }
-        if let Some(geom) = self.down_colmajor_geom {
-            for (_, dst) in reqs.iter_mut() {
-                permute_expert_blob_down_colmajor(&mut dst[..blob_bytes], geom);
+            if dst.len() < blob_bytes {
+                return Err(CudaError::InvalidArg(
+                    "dst buffer smaller than expert blob".into(),
+                ));
             }
+            let off = self.exp_sec_offset + entry.offset + (*expert_id as u64) * entry.blob_bytes;
+            spans.push((off, &mut dst[..blob_bytes]));
+        }
+        let got = self.shared.read_spans_into_slices_with_post(
+            &self.exp_part_path,
+            &mut spans,
+            self.post_permute.clone(),
+        )?;
+        if got < expected {
+            return Err(CudaError::InvalidArg(format!(
+                "short shared expert batch read: got {got} < {expected}"
+            )));
+        }
+        Ok(expected)
+    }
+
+    fn read_experts_multi_layer(
+        &self,
+        reqs: &mut [(usize, usize, &mut [u8])],
+    ) -> Result<usize, CudaError> {
+        if reqs.is_empty() {
+            return Ok(0);
+        }
+        let mut spans: Vec<(u64, &mut [u8])> = Vec::with_capacity(reqs.len());
+        let mut expected = 0usize;
+        for (layer, expert_id, dst) in reqs.iter_mut() {
+            let entry = self
+                .layout
+                .entry(*layer)
+                .ok_or_else(|| CudaError::InvalidArg(format!("invalid expert layer {layer}")))?;
+            if *expert_id >= self.layout.n_expert {
+                return Err(CudaError::InvalidArg(format!(
+                    "invalid expert_id {expert_id}"
+                )));
+            }
+            let blob_bytes = entry.blob_bytes as usize;
+            if dst.len() < blob_bytes {
+                return Err(CudaError::InvalidArg(
+                    "dst buffer smaller than expert blob".into(),
+                ));
+            }
+            let off = self.exp_sec_offset + entry.offset + (*expert_id as u64) * entry.blob_bytes;
+            spans.push((off, &mut dst[..blob_bytes]));
+            expected = expected.saturating_add(blob_bytes);
+        }
+        let got = self.shared.read_spans_into_slices_with_post(
+            &self.exp_part_path,
+            &mut spans,
+            self.post_permute.clone(),
+        )?;
+        if got < expected {
+            return Err(CudaError::InvalidArg(format!(
+                "short shared multi-layer expert read: got {got} < {expected}"
+            )));
         }
         Ok(expected)
     }
@@ -375,6 +440,16 @@ impl HostExpertDiskFallback for Mistral5DiskFallback {
         match self {
             Self::Private(p) => p.read_experts_batch(layer, reqs),
             Self::Shared(s) => s.read_experts_batch(layer, reqs),
+        }
+    }
+
+    fn read_experts_multi_layer(
+        &self,
+        reqs: &mut [(usize, usize, &mut [u8])],
+    ) -> Result<usize, CudaError> {
+        match self {
+            Self::Private(p) => p.read_experts_multi_layer(reqs),
+            Self::Shared(s) => s.read_experts_multi_layer(reqs),
         }
     }
 }
@@ -731,6 +806,7 @@ pub struct Mistral5LoadOptions {
     pub expert_cache_slots: Option<usize>,
     pub nvrtc_cache_dir: Option<PathBuf>,
     pub verify_section_checksums: bool,
+    pub use_mtp: bool,
     pub abl4: Option<(Abl4File, f32)>,
     pub lora: Option<(DenseLoraFile, f32)>,
     pub moe_worker_cores: Option<Vec<usize>>,
@@ -750,6 +826,7 @@ impl fmt::Debug for Mistral5LoadOptions {
             .field("expert_cache_slots", &self.expert_cache_slots)
             .field("nvrtc_cache_dir", &self.nvrtc_cache_dir)
             .field("verify_section_checksums", &self.verify_section_checksums)
+            .field("use_mtp", &self.use_mtp)
             .field("has_abl4", &self.abl4.is_some())
             .field("has_lora", &self.lora.is_some())
             .field("moe_worker_cores", &self.moe_worker_cores)
@@ -771,6 +848,7 @@ impl Default for Mistral5LoadOptions {
             expert_cache_slots: None,
             nvrtc_cache_dir: None,
             verify_section_checksums: false,
+            use_mtp: true,
             abl4: None,
             lora: None,
             moe_worker_cores: None,
@@ -1311,6 +1389,7 @@ pub struct Mistral5Model {
     pub(super) arena: TwoSidedSuperblockArena,
     pub(super) expert_cache: ExpertCacheBank,
     pub(super) expert_slot_weights: Vec<u32>,
+    pub(super) use_mtp: bool,
     pub(super) initial_expert_cache_slots: Option<usize>,
     pub(super) kv_headroom_sbs: usize,
     pub(super) allow_dynamic_lending: bool,
@@ -1908,7 +1987,7 @@ impl Mistral5Model {
                 "mx_screen_top1_subset".to_string()
             } else if self.head_proxy != 0 {
                 "mx_screen_top1".to_string()
-            } else if self.rt.info.is_sm120() && self.output_weight.dtype == DType::MxFp8 {
+            } else if self.rt.caps().mxfp_block_tc && self.output_weight.dtype == DType::MxFp8 {
                 "subset_mxfp8".to_string()
             } else {
                 "full_mxfp8".to_string()

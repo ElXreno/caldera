@@ -1025,7 +1025,7 @@ fn parity_gdp_conv_scan_gram_prompt_gate_norm() {
     );
     assert!(e_par_vs_ref < 1e-6, "prompt vs cpu err={e_par_vs_ref}");
 
-    if rt.info.is_sm120() {
+    if rt.caps().tc_sm80 {
         let d_gkk_tf32 = DevBuf::alloc(&rt, batch * n_heads * n_chunks * 48 * 48 * 4);
         let d_gkq_tf32 = DevBuf::alloc(&rt, batch * n_heads * n_chunks * 48 * 16 * 4);
         lib.gdp_gram_tf32(
@@ -2270,6 +2270,10 @@ fn host_vmm_expert_store_elastic_pin_and_async_promote() {
     );
     assert_eq!(mistral5_store.chunks_per_layer(), MISTRAL5_CHUNKS_PER_LAYER);
     assert_eq!(mistral5_store.total_chunks(), MISTRAL5_TOTAL_CHUNKS);
+    assert_eq!(
+        mistral5_store.reserved_bytes(),
+        MISTRAL5_EXPERT_LAYERS * MISTRAL5_EXPERTS_PER_LAYER * MISTRAL5_EXPERT_BLOB_BYTES
+    );
     assert_eq!(mistral5_store.mapped_bytes(), 0);
     let c0 = mistral5_store.locate(0, 0).unwrap();
     assert_eq!((c0.chunk_idx, c0.offset_in_chunk), (0, 0));
@@ -2290,6 +2294,8 @@ fn host_vmm_expert_store_elastic_pin_and_async_promote() {
     let chunk_bytes = 128 << 20;
     let store =
         HostVmmExpertStore::new(&rt, 2, 40, MISTRAL5_EXPERT_BLOB_BYTES, chunk_bytes).unwrap();
+    let chunk_alloc = store.chunk_alloc_bytes(0);
+    assert_eq!(chunk_alloc, 40 * MISTRAL5_EXPERT_BLOB_BYTES);
     assert_eq!(store.total_chunks(), 2);
 
     let exp0_data: Vec<u8> = (0..MISTRAL5_EXPERT_BLOB_BYTES)
@@ -2302,7 +2308,7 @@ fn host_vmm_expert_store_elastic_pin_and_async_promote() {
     store.write_expert_bytes(1, 2, &exp1_data).unwrap();
     assert_eq!(store.chunk_state(0), ChunkState::Mapped);
     assert_eq!(store.chunk_state(1), ChunkState::Mapped);
-    assert_eq!(store.mapped_bytes(), 2 * chunk_bytes);
+    assert_eq!(store.mapped_bytes(), 2 * chunk_alloc);
 
     let mut blobs = HashMap::new();
     blobs.insert((0, 5), exp0_data.clone());
@@ -2319,8 +2325,8 @@ fn host_vmm_expert_store_elastic_pin_and_async_promote() {
     store.unpin_chunk(1);
     assert_eq!(pin1.as_slice(), exp1_data.as_slice());
 
-    let freed = store.shrink_unpinned(2 * chunk_bytes).unwrap();
-    assert_eq!(freed, chunk_bytes);
+    let freed = store.shrink_unpinned(2 * chunk_alloc).unwrap();
+    assert_eq!(freed, chunk_alloc);
     assert_eq!(store.chunk_state(0), ChunkState::Unmapped);
     assert_eq!(store.chunk_state(1), ChunkState::Mapped);
     drop(pin1);
@@ -2357,14 +2363,14 @@ fn host_vmm_expert_store_elastic_pin_and_async_promote() {
     assert_eq!(promoted_fb, exp0_data);
 
     let added = store
-        .regrow_chunks(chunk_bytes, |chunk_idx, slice| {
+        .regrow_chunks(chunk_alloc, |chunk_idx, slice| {
             assert_eq!(chunk_idx, 0);
             let off = 5 * MISTRAL5_EXPERT_BLOB_BYTES;
             slice[off..off + MISTRAL5_EXPERT_BLOB_BYTES].copy_from_slice(&exp0_data);
             Ok(())
         })
         .unwrap();
-    assert_eq!(added, chunk_bytes);
+    assert_eq!(added, chunk_alloc);
     assert_eq!(store.chunk_state(0), ChunkState::Mapped);
     assert!(
         store
@@ -5945,7 +5951,7 @@ fn cpu_exact_topk_sorted_asc(row: &[f32], top_k: usize) -> Vec<u32> {
 fn parity_sdsa_kslice_panel_and_running_topk_exact() {
     let rt = CudaRuntime::new(0).expect("live GPU required");
     let lib = KernelLibrary::load(&rt, None).unwrap();
-    if !rt.info.is_sm120() {
+    if !rt.caps().fp8_tc {
         return;
     }
     assert!(lib.has_sdsa_kslice_panel());
@@ -6249,7 +6255,7 @@ fn parity_sdsa_kslice_panel_and_running_topk_exact() {
 fn parity_sdsa_topk_running_sampled_adversarial() {
     let rt = CudaRuntime::new(0).expect("live GPU required");
     let lib = KernelLibrary::load(&rt, None).unwrap();
-    if !rt.info.is_sm120() {
+    if !rt.caps().fp8_tc {
         return;
     }
 

@@ -54,7 +54,7 @@ impl Mistral5Model {
         let x_q8_bytes = align_up(mxfp8_q8_1_bytes(num_tokens as u32, up.cols as u32), 256);
         let mid_q8_bytes = align_up(mxfp8_q8_1_bytes(num_tokens as u32, mid_dim as u32), 256);
         num_tokens <= 8
-            && self.rt.info.is_sm120()
+            && self.rt.caps().fp8_tc
             && !lora_blocked
             && up.dtype == DType::MxFp8
             && down.dtype == DType::MxFp8
@@ -71,7 +71,7 @@ impl Mistral5Model {
     pub(super) fn can_use_mxfp8_q8_1_decode(&self, m: usize, w: MatrixWeightPtr) -> bool {
         w.paired
             && m <= 8
-            && self.rt.info.is_sm120()
+            && self.rt.caps().fp8_tc
             && w.dtype == DType::MxFp8
             && w.ptr != self.output_weight.ptr
             && w.cols.is_multiple_of(128)
@@ -121,7 +121,7 @@ impl Mistral5Model {
         let q_bytes = m * (w.cols / 32) * MXFP8_QUANT2_BLOCK_BYTES;
         if m <= 8
             && !w.paired
-            && self.rt.info.is_sm120()
+            && self.rt.caps().mxfp_block_tc
             && w.cols.is_multiple_of(128)
             && self.scratch.mxfp8_scratch_bytes >= q_bytes
         {
@@ -150,8 +150,10 @@ impl Mistral5Model {
                     enable_pdl,
                 },
             )?;
-        } else if m <= 4 && w.cols.is_multiple_of(128) {
-            if w.paired && self.rt.info.is_sm120() {
+        } else if (m <= 4 || (!self.rt.caps().mxfp_block_tc && m <= 8))
+            && w.cols.is_multiple_of(128)
+        {
+            if w.paired {
                 self.kernels.mxfp8_pair_decode_gemv_f32(
                     stream,
                     x,
@@ -178,7 +180,7 @@ impl Mistral5Model {
                 )?;
             }
         } else {
-            let can_planes = self.rt.info.is_sm120()
+            let can_planes = self.rt.caps().mxfp_block_tc
                 && w.cols.is_multiple_of(128)
                 && mxfp8_planes_bytes(m as u32, w.cols as u32) <= self.scratch.mxfp8_scratch_bytes;
             if can_planes {
@@ -233,9 +235,12 @@ impl Mistral5Model {
                     tile_n: 4096,
                     enable_pdl,
                 };
-                if w.paired && self.rt.info.is_sm120() {
-                    self.kernels
-                        .mxfp8_prefill_gemm_native_paired(stream, prefill_params)?;
+                if w.paired {
+                    self.kernels.mxfp8_prefill_gemm_paired_with_fallback(
+                        stream,
+                        &self.gemm,
+                        prefill_params,
+                    )?;
                 } else {
                     self.kernels.mxfp8_prefill_gemm_with_fallback(
                         stream,
@@ -592,7 +597,7 @@ impl Mistral5Model {
                         },
                     )?;
                 } else {
-                    let use_tf32_gdp = self.rt.info.is_sm120()
+                    let use_tf32_gdp = self.rt.caps().tc_sm80
                         && self.m5_config.gdp_key_dim == 128
                         && self.m5_config.gdp_value_dim == 64;
                     let t_gr = if sync_sub { Some(Instant::now()) } else { None };
@@ -683,7 +688,7 @@ impl Mistral5Model {
 
         let t_lin1 = if sync_sub { Some(Instant::now()) } else { None };
         let fuse_gn_q2 = total_t <= 8
-            && self.rt.info.is_sm120()
+            && self.rt.caps().mxfp_block_tc
             && gdp_out.dtype == DType::MxFp8
             && !self.can_use_mxfp8_q8_1_decode(total_t, gdp_out)
             && self.m5_config.gdp_value_dim == 64
@@ -725,7 +730,7 @@ impl Mistral5Model {
                 enable_pdl,
             )?;
         } else if total_t > 8
-            && self.rt.info.is_sm120()
+            && self.rt.caps().mxfp_block_tc
             && gdp_out.dtype == DType::MxFp8
             && self.m5_config.gdp_value_dim == 64
             && self.m5_config.gdp_head_count.is_multiple_of(2)
@@ -1045,7 +1050,7 @@ impl Mistral5Model {
             .unwrap_or(0);
         let can_kslice_panel = !skip_idx_q
             && seq_ids_ptr == 0
-            && self.rt.info.is_sm120()
+            && self.rt.caps().fp8_tc
             && num_tokens >= 16
             && idx_h == 4
             && idx_d == 128
@@ -1375,7 +1380,7 @@ impl Mistral5Model {
         let exp_ff = self.m5_config.expert_feed_forward_length;
         let clamp = self.m5_config.activation_clamp as f32;
         let use_fused = num_tokens > 8
-            && self.rt.info.is_sm120()
+            && self.rt.caps().mxfp_block_tc
             && !self.adapters.lora_active
             && !self.adapters.force_adapter_nodes
             && shexp_up.dtype == DType::MxFp8
@@ -1498,7 +1503,7 @@ impl Mistral5Model {
         )?;
         let q_bytes = num_tokens * (exp_ff / 32) * MXFP8_QUANT2_BLOCK_BYTES;
         let can_fused_relu2_q = num_tokens <= 8
-            && self.rt.info.is_sm120()
+            && self.rt.caps().mxfp_block_tc
             && shexp_down.dtype == DType::MxFp8
             && !self.can_use_mxfp8_q8_1_decode(num_tokens, shexp_down)
             && shexp_down.cols == exp_ff
@@ -1729,7 +1734,7 @@ impl Mistral5Model {
 
         let q_lat_bytes = align_up(batch * (exp_lat / 32) * MXFP4_QUANT3_BLOCK_BYTES, 256);
         let q_exp_bytes = num_tasks * (exp_ff / 32) * MXFP4_QUANT3_BLOCK_BYTES;
-        let can_smem_down = self.rt.info.is_sm120()
+        let can_smem_down = self.rt.caps().mxfp_block_tc
             && exp_ff >= 2048
             && exp_ff.is_multiple_of(256)
             && self.expert_up_bytes.is_multiple_of(4)
@@ -1737,7 +1742,7 @@ impl Mistral5Model {
         if (2..=MAX_GRAPH_TOKENS).contains(&batch)
             && num_tasks <= 80
             && (self.all_on_card || self.bell.is_some())
-            && self.rt.info.is_sm120()
+            && self.rt.caps().mxfp_block_tc
             && exp_lat.is_multiple_of(32)
             && exp_ff.is_multiple_of(32)
             && q_lat_bytes + q_exp_bytes <= self.scratch.decode_moe_q_scratch_bytes
@@ -1896,7 +1901,7 @@ impl Mistral5Model {
                     },
                 )?;
             }
-        } else if !self.rt.info.is_sm120()
+        } else if !self.rt.caps().mxfp_block_tc
             && (2..=MAX_GRAPH_TOKENS).contains(&batch)
             && num_tasks <= 80
             && (self.all_on_card || self.bell.is_some())
@@ -1941,31 +1946,80 @@ impl Mistral5Model {
                     enable_pdl,
                 },
             )?;
-            self.kernels.mxfp4_moe_prefill_grouped_gemm(
-                stream,
-                caldera_cuda::MxFp4MoePrefillGroupedGemmParams {
-                    x: self.scratch.decode_moe_exp_h,
-                    expert_table: exp_tab,
-                    task_expert_ids: self.scratch.moe_expert_ids,
-                    task_token_ids: 0,
-                    task_weights: self.scratch.moe_expert_weights,
-                    group_expert_ids: self.scratch.prefill_group_eids[0],
-                    group_offsets: self.scratch.prefill_group_offs[0],
-                    sorted_task_ids: self.scratch.prefill_sorted_tids[0],
-                    y: self.scratch.moe_gpu_out,
-                    blob_offset_bytes: self.expert_up_bytes as u64,
-                    num_groups: num_tasks as u32,
-                    max_group_len: batch as u32,
-                    num_tasks: num_tasks as u32,
-                    num_experts: self.expert_count as u32,
-                    n: exp_lat as u32,
-                    k: exp_ff as u32,
-                    relu2_clamp: 0.0,
-                    zero_missing: false,
+            if self.down_colmajor
+                && mxfp4_sparse_down_fits(exp_lat, exp_ff)
+                && self.expert_up_bytes.is_multiple_of(16)
+            {
+                let ng = exp_ff / 32;
+                let q8_bytes = align_up(num_tasks * ng * 36, 256);
+                let mask_bytes = align_up(num_tasks * ng * 4, 256);
+                if q8_bytes + mask_bytes > self.scratch.decode_moe_q_scratch_bytes {
+                    return Err(ModelError::InvalidConfig(format!(
+                        "decode_moe_q_scratch {} < needed {} for sparse down",
+                        self.scratch.decode_moe_q_scratch_bytes,
+                        q8_bytes + mask_bytes
+                    )));
+                }
+                let q8_ptr = self.scratch.decode_moe_q_scratch;
+                let mask_ptr = q8_ptr + q8_bytes as u64;
+                self.aux.relu2_q8_1_mask(
+                    stream,
+                    self.scratch.decode_moe_exp_h,
+                    q8_ptr,
+                    mask_ptr,
+                    self.scratch.prefill_sorted_tids[0],
+                    num_tasks as u32,
+                    exp_ff as u32,
                     enable_pdl,
-                },
-            )?;
-        } else if self.rt.info.is_sm120()
+                )?;
+                self.aux.mxfp4_moe_down_colmajor_sparse(
+                    stream,
+                    q8_ptr,
+                    mask_ptr,
+                    exp_tab,
+                    self.scratch.moe_expert_ids,
+                    self.scratch.moe_expert_weights,
+                    0,
+                    0,
+                    self.scratch.prefill_sorted_tids[0],
+                    self.scratch.moe_gpu_out,
+                    self.expert_up_bytes as u64,
+                    num_tasks as u32,
+                    num_tasks as u32,
+                    self.expert_count as u32,
+                    exp_lat as u32,
+                    exp_ff as u32,
+                    true,
+                    false,
+                    enable_pdl,
+                )?;
+            } else {
+                self.kernels.mxfp4_moe_prefill_grouped_gemm(
+                    stream,
+                    caldera_cuda::MxFp4MoePrefillGroupedGemmParams {
+                        x: self.scratch.decode_moe_exp_h,
+                        expert_table: exp_tab,
+                        task_expert_ids: self.scratch.moe_expert_ids,
+                        task_token_ids: 0,
+                        task_weights: self.scratch.moe_expert_weights,
+                        group_expert_ids: self.scratch.prefill_group_eids[0],
+                        group_offsets: self.scratch.prefill_group_offs[0],
+                        sorted_task_ids: self.scratch.prefill_sorted_tids[0],
+                        y: self.scratch.moe_gpu_out,
+                        blob_offset_bytes: self.expert_up_bytes as u64,
+                        num_groups: num_tasks as u32,
+                        max_group_len: batch as u32,
+                        num_tasks: num_tasks as u32,
+                        num_experts: self.expert_count as u32,
+                        n: exp_lat as u32,
+                        k: exp_ff as u32,
+                        relu2_clamp: 0.0,
+                        zero_missing: false,
+                        enable_pdl,
+                    },
+                )?;
+            }
+        } else if self.rt.caps().mxfp_block_tc
             && exp_lat.is_multiple_of(32)
             && exp_ff.is_multiple_of(32)
             && self.scratch.decode_moe_q_scratch_bytes >= q_lat_bytes.max(q_exp_bytes)
@@ -2090,25 +2144,74 @@ impl Mistral5Model {
                 },
             )?;
 
-            self.kernels.mxfp4_moe_grouped_gemv(
-                stream,
-                MxFp4MoeGroupedGemvParams {
-                    x: self.scratch.decode_moe_exp_h,
-                    expert_table: exp_tab,
-                    task_expert_ids: self.scratch.moe_expert_ids,
-                    task_token_ids: 0,
-                    task_weights: self.scratch.moe_expert_weights,
-                    y: self.scratch.moe_gpu_out,
-                    blob_offset_bytes: self.expert_up_bytes as u64,
-                    num_tasks: num_tasks as u32,
-                    num_experts: self.expert_count as u32,
-                    n: exp_lat as u32,
-                    k: exp_ff as u32,
-                    relu2_clamp: 0.0,
-                    zero_missing: true,
+            if self.down_colmajor
+                && mxfp4_sparse_down_fits(exp_lat, exp_ff)
+                && self.expert_up_bytes.is_multiple_of(16)
+            {
+                let ng = exp_ff / 32;
+                let q8_bytes = align_up(num_tasks * ng * 36, 256);
+                let mask_bytes = align_up(num_tasks * ng * 4, 256);
+                if q8_bytes + mask_bytes > self.scratch.decode_moe_q_scratch_bytes {
+                    return Err(ModelError::InvalidConfig(format!(
+                        "decode_moe_q_scratch {} < needed {} for sparse down",
+                        self.scratch.decode_moe_q_scratch_bytes,
+                        q8_bytes + mask_bytes
+                    )));
+                }
+                let q8_ptr = self.scratch.decode_moe_q_scratch;
+                let mask_ptr = q8_ptr + q8_bytes as u64;
+                self.aux.relu2_q8_1_mask(
+                    stream,
+                    self.scratch.decode_moe_exp_h,
+                    q8_ptr,
+                    mask_ptr,
+                    0,
+                    num_tasks as u32,
+                    exp_ff as u32,
                     enable_pdl,
-                },
-            )?;
+                )?;
+                self.aux.mxfp4_moe_down_colmajor_sparse(
+                    stream,
+                    q8_ptr,
+                    mask_ptr,
+                    exp_tab,
+                    self.scratch.moe_expert_ids,
+                    self.scratch.moe_expert_weights,
+                    0,
+                    0,
+                    0,
+                    self.scratch.moe_gpu_out,
+                    self.expert_up_bytes as u64,
+                    num_tasks as u32,
+                    num_tasks as u32,
+                    self.expert_count as u32,
+                    exp_lat as u32,
+                    exp_ff as u32,
+                    false,
+                    true,
+                    enable_pdl,
+                )?;
+            } else {
+                self.kernels.mxfp4_moe_grouped_gemv(
+                    stream,
+                    MxFp4MoeGroupedGemvParams {
+                        x: self.scratch.decode_moe_exp_h,
+                        expert_table: exp_tab,
+                        task_expert_ids: self.scratch.moe_expert_ids,
+                        task_token_ids: 0,
+                        task_weights: self.scratch.moe_expert_weights,
+                        y: self.scratch.moe_gpu_out,
+                        blob_offset_bytes: self.expert_up_bytes as u64,
+                        num_tasks: num_tasks as u32,
+                        num_experts: self.expert_count as u32,
+                        n: exp_lat as u32,
+                        k: exp_ff as u32,
+                        relu2_clamp: 0.0,
+                        zero_missing: true,
+                        enable_pdl,
+                    },
+                )?;
+            }
         }
         Ok(())
     }
@@ -2377,7 +2480,7 @@ impl Mistral5Model {
     pub(super) fn can_fuse_wide_res_q2term(&self, batch: usize, w: MatrixWeightPtr) -> bool {
         let h = self.m5_config.hidden_size;
         batch <= 8
-            && self.rt.info.is_sm120()
+            && self.rt.caps().mxfp_block_tc
             && h <= 4096
             && h.is_multiple_of(128)
             && w.dtype == DType::MxFp8
@@ -3090,7 +3193,7 @@ impl Mistral5Model {
                     )?;
                     let q_bytes = total_t * (ff / 32) * MXFP8_QUANT2_BLOCK_BYTES;
                     let can_fused_relu2_q = total_t <= 8
-                        && self.rt.info.is_sm120()
+                        && self.rt.caps().mxfp_block_tc
                         && ffn_down.dtype == DType::MxFp8
                         && !self.can_use_mxfp8_q8_1_decode(total_t, *ffn_down)
                         && ffn_down.cols == ff

@@ -7,21 +7,23 @@ use crate::common::{
 };
 use caldera_cuda::{
     ArenaOwnerId, BrokeredVmmArena, CoarseVmmPool, CuDevicePtr, CudaError, CudaRuntime,
-    CudaRuntimeRef, HostExpertDiskFallback, HostMmapBuffer, HostVmmExpertStore,
-    MISTRAL5_HOST_CHUNK_BYTES, OwnedCuEvent, PinnedHostMmap, TwoSidedSuperblockArena, VramBroker,
+    CudaRuntimeRef, HostExpertDiskFallback, HostMmapBuffer, HostVmmExpertStore, OwnedCuEvent,
+    PinnedHostMmap, TwoSidedSuperblockArena, VramBroker,
 };
-use caldera_formats::{BasaltFile, BasaltTensorMeta};
+use caldera_formats::{BasaltFile, BasaltTensorMeta, ExpertsLayout};
 use caldera_hal::{DType, RamBudgetController, log_warn, read_mem_snapshot};
-use caldera_io::{DIRECT_IO_ALIGN, DirectFile, DirectUringReader, ReadSpan};
+use caldera_io::{
+    DIRECT_IO_ALIGN, DirectFile, DirectReadPool, DirectUringReader, SpanPostCallback,
+};
 use caldera_kv::ExpertCacheBank;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::thread;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MemAuditSnapshot {
@@ -423,42 +425,31 @@ pub fn upload_dense_slab_from_basalt(
     Ok(dense_disk_bytes)
 }
 
-enum IoFallbackMsg {
-    ReadExpert {
-        layer: usize,
-        expert_id: usize,
-        reply: mpsc::SyncSender<Result<Vec<u8>, CudaError>>,
-    },
-    ReadChunkVec {
-        chunk_idx: usize,
-        dst_len: usize,
-        reply: mpsc::SyncSender<Result<Vec<u8>, CudaError>>,
-    },
-    ReadChunkMmap {
-        chunk_idx: usize,
-        buf: HostMmapBuffer,
-        reply: mpsc::SyncSender<Result<(usize, HostMmapBuffer), CudaError>>,
-    },
-    Stop,
-}
-
 pub struct BasaltUringDiskFallback {
-    tx: mpsc::SyncSender<IoFallbackMsg>,
-    worker: Option<JoinHandle<()>>,
+    exp_part_path: PathBuf,
+    exp_sec_offset: u64,
+    layout: ExpertsLayout,
+    experts_per_chunk: usize,
+    chunks_per_layer: usize,
+    post_permute: Option<SpanPostCallback>,
+    direct_pool: OnceLock<Result<Arc<DirectReadPool>, String>>,
 }
 
 impl BasaltUringDiskFallback {
     pub fn start(
         basalt: &BasaltFile,
-        io_core: Option<usize>,
-        staging_bytes: usize,
+        _io_core: Option<usize>,
+        _staging_bytes: usize,
         down_colmajor_geom: Option<DownColmajorGeom>,
     ) -> Result<Self, ModelError> {
-        let part_paths = basalt.part_paths.clone();
         let exp_sec = basalt
             .section("experts")
             .ok_or_else(|| ModelError::InvalidConfig("basalt missing experts section".into()))?
             .clone();
+        let exp_part_path = basalt
+            .part_path(exp_sec.part)
+            .ok_or_else(|| ModelError::InvalidConfig("missing experts part".into()))?
+            .to_path_buf();
         let layout = basalt
             .experts_layout
             .clone()
@@ -468,248 +459,80 @@ impl BasaltUringDiskFallback {
                 .unwrap_or(1)
                 .max(1);
         let chunks_per_layer = layout.n_expert.div_ceil(experts_per_chunk);
-        let max_blob = layout
-            .entries
-            .iter()
-            .map(|e| e.blob_bytes as usize)
-            .max()
-            .unwrap_or(DIRECT_IO_ALIGN)
-            .max(DIRECT_IO_ALIGN);
-
-        let (tx, rx) = mpsc::sync_channel::<IoFallbackMsg>(64);
-        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
-
-        let worker = thread::spawn(move || {
-            if let Some(cpu) = io_core {
-                let _ = caldera_hal::pin_current_thread(&[cpu]);
-            }
-            let mut ring = match DirectUringReader::new(32, staging_bytes) {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = init_tx.send(Err(e.to_string()));
-                    return;
-                }
-            };
-            let mut stage_expert = match HostMmapBuffer::alloc(max_blob, 0) {
-                Ok(b) => b,
-                Err(e) => {
-                    let _ = init_tx.send(Err(e.to_string()));
-                    return;
-                }
-            };
-            let mut files = Vec::with_capacity(part_paths.len());
-            for p in &part_paths {
-                match DirectFile::open_readonly(p) {
-                    Ok(f) => files.push(f),
-                    Err(e) => {
-                        let _ = init_tx.send(Err(e.to_string()));
-                        return;
-                    }
-                }
-            }
-            let _ = init_tx.send(Ok(()));
-
-            let exp_file = &files[exp_sec.part as usize];
-            while let Ok(msg) = rx.recv() {
-                match msg {
-                    IoFallbackMsg::Stop => break,
-                    IoFallbackMsg::ReadExpert {
-                        layer,
-                        expert_id,
-                        reply,
-                    } => {
-                        let res = (|| -> Result<Vec<u8>, CudaError> {
-                            let entry = layout.entry(layer).ok_or_else(|| {
-                                CudaError::InvalidArg(format!("invalid expert layer {layer}"))
-                            })?;
-                            if expert_id >= layout.n_expert {
-                                return Err(CudaError::InvalidArg(format!(
-                                    "invalid expert_id {expert_id}"
-                                )));
-                            }
-                            let blob_bytes = entry.blob_bytes as usize;
-                            let off = exp_sec.offset
-                                + entry.offset
-                                + (expert_id as u64) * entry.blob_bytes;
-                            if stage_expert.len() < blob_bytes {
-                                stage_expert =
-                                    HostMmapBuffer::alloc(blob_bytes.max(DIRECT_IO_ALIGN), 0)?;
-                            }
-                            let got = ring
-                                .read_into_mmap(exp_file, off, &mut stage_expert, 0, blob_bytes)
-                                .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
-                            if got < blob_bytes {
-                                return Err(CudaError::InvalidArg(format!(
-                                    "short expert read: got {got} < {blob_bytes}"
-                                )));
-                            }
-                            let mut out = stage_expert.as_slice()[..blob_bytes].to_vec();
-                            if let Some(geom) = down_colmajor_geom {
-                                permute_expert_blob_down_colmajor(&mut out, geom);
-                            }
-                            Ok(out)
-                        })();
-                        let _ = reply.send(res);
-                    }
-                    IoFallbackMsg::ReadChunkVec {
-                        chunk_idx,
-                        dst_len,
-                        reply,
-                    } => {
-                        let res = (|| -> Result<Vec<u8>, CudaError> {
-                            let layer = chunk_idx / chunks_per_layer;
-                            let chunk_in_layer = chunk_idx % chunks_per_layer;
-                            let entry = layout.entry(layer).ok_or_else(|| {
-                                CudaError::InvalidArg(format!("invalid chunk layer {layer}"))
-                            })?;
-                            let e_start = chunk_in_layer * experts_per_chunk;
-                            let e_end = (e_start + experts_per_chunk).min(layout.n_expert);
-                            let count = e_end.saturating_sub(e_start);
-                            let total_bytes = count * (entry.blob_bytes as usize);
-                            if dst_len < total_bytes {
-                                return Err(CudaError::InvalidArg(
-                                    "chunk buffer smaller than chunk payload".into(),
-                                ));
-                            }
-                            if total_bytes == 0 {
-                                return Ok(Vec::new());
-                            }
-                            let off =
-                                exp_sec.offset + entry.offset + (e_start as u64) * entry.blob_bytes;
-                            let mut out = vec![0u8; total_bytes];
-                            let got = ring
-                                .read_fd_spans_into_buffer(
-                                    exp_file,
-                                    &[ReadSpan {
-                                        file_offset: off,
-                                        len: total_bytes,
-                                        dst_offset: 0,
-                                    }],
-                                    &mut out,
-                                )
-                                .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
-                            if got < total_bytes {
-                                return Err(CudaError::InvalidArg(format!(
-                                    "short chunk read: got {got} < {total_bytes}"
-                                )));
-                            }
-                            if let Some(geom) = down_colmajor_geom {
-                                permute_expert_chunk_down_colmajor(
-                                    &mut out,
-                                    entry.blob_bytes as usize,
-                                    count,
-                                    geom,
-                                );
-                            }
-                            Ok(out)
-                        })();
-                        let _ = reply.send(res);
-                    }
-                    IoFallbackMsg::ReadChunkMmap {
-                        chunk_idx,
-                        mut buf,
-                        reply,
-                    } => {
-                        let res = (|| -> Result<(usize, HostMmapBuffer), CudaError> {
-                            let layer = chunk_idx / chunks_per_layer;
-                            let chunk_in_layer = chunk_idx % chunks_per_layer;
-                            let entry = layout.entry(layer).ok_or_else(|| {
-                                CudaError::InvalidArg(format!("invalid chunk layer {layer}"))
-                            })?;
-                            let e_start = chunk_in_layer * experts_per_chunk;
-                            let e_end = (e_start + experts_per_chunk).min(layout.n_expert);
-                            let count = e_end.saturating_sub(e_start);
-                            let total_bytes = count * (entry.blob_bytes as usize);
-                            if buf.len() < total_bytes {
-                                return Err(CudaError::InvalidArg(
-                                    "chunk mmap buffer smaller than chunk payload".into(),
-                                ));
-                            }
-                            if total_bytes == 0 {
-                                return Ok((0, buf));
-                            }
-                            let off =
-                                exp_sec.offset + entry.offset + (e_start as u64) * entry.blob_bytes;
-                            let got = ring
-                                .read_into_mmap(exp_file, off, &mut buf, 0, total_bytes)
-                                .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
-                            if got < total_bytes {
-                                return Err(CudaError::InvalidArg(format!(
-                                    "short chunk mmap read: got {got} < {total_bytes}"
-                                )));
-                            }
-                            if let Some(geom) = down_colmajor_geom {
-                                permute_expert_chunk_down_colmajor(
-                                    &mut buf.as_mut_slice()[..total_bytes],
-                                    entry.blob_bytes as usize,
-                                    count,
-                                    geom,
-                                );
-                            }
-                            Ok((got, buf))
-                        })();
-                        let _ = reply.send(res);
-                    }
-                }
-            }
+        let post_permute = down_colmajor_geom.map(|geom| {
+            Arc::new(move |buf: &mut [u8]| {
+                permute_expert_blob_down_colmajor(buf, geom);
+            }) as SpanPostCallback
         });
 
-        match init_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
-                tx,
-                worker: Some(worker),
-            }),
-            Ok(Err(e)) => {
-                let _ = worker.join();
-                Err(ModelError::InvalidConfig(format!(
-                    "failed to init BasaltUringDiskFallback: {e}"
-                )))
-            }
-            Err(_) => {
-                let _ = worker.join();
-                Err(ModelError::InvalidConfig(
-                    "BasaltUringDiskFallback worker exited during init".into(),
-                ))
-            }
+        Ok(Self {
+            exp_part_path,
+            exp_sec_offset: exp_sec.offset,
+            layout,
+            experts_per_chunk,
+            chunks_per_layer,
+            post_permute,
+            direct_pool: OnceLock::new(),
+        })
+    }
+
+    fn pool(&self) -> Result<&Arc<DirectReadPool>, CudaError> {
+        self.direct_pool
+            .get_or_init(|| DirectReadPool::new_arc().map_err(|e| e.to_string()))
+            .as_ref()
+            .map_err(|e| CudaError::InvalidArg(format!("failed to init DirectReadPool: {e}")))
+    }
+
+    fn read_chunk_into_slice(&self, chunk_idx: usize, dst: &mut [u8]) -> Result<usize, CudaError> {
+        let layer = chunk_idx / self.chunks_per_layer;
+        let chunk_in_layer = chunk_idx % self.chunks_per_layer;
+        let entry = self
+            .layout
+            .entry(layer)
+            .ok_or_else(|| CudaError::InvalidArg(format!("invalid chunk layer {layer}")))?;
+        let e_start = chunk_in_layer * self.experts_per_chunk;
+        let e_end = (e_start + self.experts_per_chunk).min(self.layout.n_expert);
+        let count = e_end.saturating_sub(e_start);
+        let blob_bytes = entry.blob_bytes as usize;
+        let total_bytes = count * blob_bytes;
+        if dst.len() < total_bytes {
+            return Err(CudaError::InvalidArg(
+                "chunk dst buffer smaller than chunk payload".into(),
+            ));
         }
+        if total_bytes == 0 {
+            return Ok(0);
+        }
+        let pool = self.pool()?;
+        let base_off = self.exp_sec_offset + entry.offset + (e_start as u64) * entry.blob_bytes;
+        let path = self.exp_part_path.as_path();
+        let mut spans: Vec<(&Path, u64, &mut [u8])> = dst[..total_bytes]
+            .chunks_exact_mut(blob_bytes)
+            .enumerate()
+            .map(|(i, slice)| (path, base_off + (i as u64) * entry.blob_bytes, slice))
+            .collect();
+        let got = pool
+            .read_spans_parallel_with_post(&mut spans, 16, self.post_permute.clone())
+            .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
+        if got < total_bytes {
+            return Err(CudaError::InvalidArg(format!(
+                "short chunk read: got {got} < {total_bytes}"
+            )));
+        }
+        Ok(total_bytes)
     }
 
     pub fn read_chunk(&self, chunk_idx: usize, dst: &mut [u8]) -> Result<usize, CudaError> {
-        let (reply, rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(IoFallbackMsg::ReadChunkVec {
-                chunk_idx,
-                dst_len: dst.len(),
-                reply,
-            })
-            .map_err(|_| CudaError::InvalidArg("io fallback worker stopped".into()))?;
-        let data = rx
-            .recv()
-            .map_err(|_| CudaError::InvalidArg("io fallback worker dropped reply".into()))??;
-        if dst.len() < data.len() {
-            return Err(CudaError::InvalidArg(
-                "chunk dst buffer smaller than read payload".into(),
-            ));
-        }
-        dst[..data.len()].copy_from_slice(&data);
-        Ok(data.len())
+        self.read_chunk_into_slice(chunk_idx, dst)
     }
 
     pub fn read_chunk_mmap(
         &self,
         chunk_idx: usize,
-        buf: HostMmapBuffer,
+        mut buf: HostMmapBuffer,
     ) -> Result<(usize, HostMmapBuffer), CudaError> {
-        let (reply, rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(IoFallbackMsg::ReadChunkMmap {
-                chunk_idx,
-                buf,
-                reply,
-            })
-            .map_err(|_| CudaError::InvalidArg("io fallback worker stopped".into()))?;
-        rx.recv()
-            .map_err(|_| CudaError::InvalidArg("io fallback worker dropped reply".into()))?
+        let got = self.read_chunk_into_slice(chunk_idx, buf.as_mut_slice())?;
+        Ok((got, buf))
     }
 }
 
@@ -720,33 +543,124 @@ impl HostExpertDiskFallback for BasaltUringDiskFallback {
         expert_id: usize,
         dst: &mut [u8],
     ) -> Result<usize, CudaError> {
-        let (reply, rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(IoFallbackMsg::ReadExpert {
-                layer,
-                expert_id,
-                reply,
-            })
-            .map_err(|_| CudaError::InvalidArg("io fallback worker stopped".into()))?;
-        let data = rx
-            .recv()
-            .map_err(|_| CudaError::InvalidArg("io fallback worker dropped reply".into()))??;
-        if dst.len() < data.len() {
+        let entry = self
+            .layout
+            .entry(layer)
+            .ok_or_else(|| CudaError::InvalidArg(format!("invalid expert layer {layer}")))?;
+        if expert_id >= self.layout.n_expert {
+            return Err(CudaError::InvalidArg(format!(
+                "invalid expert_id {expert_id}"
+            )));
+        }
+        let blob_bytes = entry.blob_bytes as usize;
+        if dst.len() < blob_bytes {
             return Err(CudaError::InvalidArg(
                 "dst buffer smaller than expert blob".into(),
             ));
         }
-        dst[..data.len()].copy_from_slice(&data);
-        Ok(data.len())
-    }
-}
-
-impl Drop for BasaltUringDiskFallback {
-    fn drop(&mut self) {
-        let _ = self.tx.send(IoFallbackMsg::Stop);
-        if let Some(h) = self.worker.take() {
-            let _ = h.join();
+        let off = self.exp_sec_offset + entry.offset + (expert_id as u64) * entry.blob_bytes;
+        let pool = self.pool()?;
+        let mut spans = [(self.exp_part_path.as_path(), off, &mut dst[..blob_bytes])];
+        let got = pool
+            .read_spans_parallel_with_post(&mut spans, 8, self.post_permute.clone())
+            .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
+        if got < blob_bytes {
+            return Err(CudaError::InvalidArg(format!(
+                "short expert read: got {got} < {blob_bytes}"
+            )));
         }
+        Ok(blob_bytes)
+    }
+
+    fn read_experts_batch(
+        &self,
+        layer: usize,
+        reqs: &mut [(usize, &mut [u8])],
+    ) -> Result<usize, CudaError> {
+        if reqs.is_empty() {
+            return Ok(0);
+        }
+        let entry = self
+            .layout
+            .entry(layer)
+            .ok_or_else(|| CudaError::InvalidArg(format!("invalid expert layer {layer}")))?;
+        let blob_bytes = entry.blob_bytes as usize;
+        let expected = reqs
+            .len()
+            .checked_mul(blob_bytes)
+            .ok_or_else(|| CudaError::InvalidArg("expert batch byte count overflow".into()))?;
+        let path = self.exp_part_path.as_path();
+        let mut spans: Vec<(&Path, u64, &mut [u8])> = Vec::with_capacity(reqs.len());
+        for (expert_id, dst) in reqs.iter_mut() {
+            if *expert_id >= self.layout.n_expert {
+                return Err(CudaError::InvalidArg(format!(
+                    "invalid expert_id {expert_id}"
+                )));
+            }
+            if dst.len() < blob_bytes {
+                return Err(CudaError::InvalidArg(
+                    "dst buffer smaller than expert blob".into(),
+                ));
+            }
+            let off = self.exp_sec_offset + entry.offset + (*expert_id as u64) * entry.blob_bytes;
+            spans.push((path, off, &mut dst[..blob_bytes]));
+        }
+        spans.sort_unstable_by_key(|s| s.1);
+        let pool = self.pool()?;
+        let target_parts = (spans.len() * 4).clamp(4, 32);
+        let got = pool
+            .read_spans_parallel_with_post(&mut spans, target_parts, self.post_permute.clone())
+            .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
+        if got < expected {
+            return Err(CudaError::InvalidArg(format!(
+                "short expert batch read: got {got} < {expected}"
+            )));
+        }
+        Ok(expected)
+    }
+
+    fn read_experts_multi_layer(
+        &self,
+        reqs: &mut [(usize, usize, &mut [u8])],
+    ) -> Result<usize, CudaError> {
+        if reqs.is_empty() {
+            return Ok(0);
+        }
+        let path = self.exp_part_path.as_path();
+        let mut spans: Vec<(&Path, u64, &mut [u8])> = Vec::with_capacity(reqs.len());
+        let mut expected = 0usize;
+        for (layer, expert_id, dst) in reqs.iter_mut() {
+            let entry = self
+                .layout
+                .entry(*layer)
+                .ok_or_else(|| CudaError::InvalidArg(format!("invalid expert layer {layer}")))?;
+            if *expert_id >= self.layout.n_expert {
+                return Err(CudaError::InvalidArg(format!(
+                    "invalid expert_id {expert_id}"
+                )));
+            }
+            let blob_bytes = entry.blob_bytes as usize;
+            if dst.len() < blob_bytes {
+                return Err(CudaError::InvalidArg(
+                    "dst buffer smaller than expert blob".into(),
+                ));
+            }
+            let off = self.exp_sec_offset + entry.offset + (*expert_id as u64) * entry.blob_bytes;
+            spans.push((path, off, &mut dst[..blob_bytes]));
+            expected = expected.saturating_add(blob_bytes);
+        }
+        spans.sort_unstable_by_key(|s| s.1);
+        let pool = self.pool()?;
+        let target_parts = (spans.len() * 4).clamp(4, 32);
+        let got = pool
+            .read_spans_parallel_with_post(&mut spans, target_parts, self.post_permute.clone())
+            .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
+        if got < expected {
+            return Err(CudaError::InvalidArg(format!(
+                "short multi-layer expert read: got {got} < {expected}"
+            )));
+        }
+        Ok(expected)
     }
 }
 
@@ -763,16 +677,21 @@ pub fn load_host_vmm_experts_from_basalt(
         basalt,
         expert_store,
         initial_chunks,
+        0,
+        None,
         down_colmajor_geom,
         |chunk_idx, slice| disk_fallback.read_chunk(chunk_idx, slice),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn load_host_vmm_experts_from_basalt_with_fallback<F>(
     rt: impl CudaRuntimeRef,
     basalt: &BasaltFile,
     expert_store: &HostVmmExpertStore,
     initial_chunks: usize,
+    min_reserve_bytes: u64,
+    skip_layer: Option<usize>,
     down_colmajor_geom: Option<DownColmajorGeom>,
     mut read_chunk_fallback: F,
 ) -> Result<u64, ModelError>
@@ -796,7 +715,13 @@ where
     let expert_blob_bytes = layout.entries[0].blob_bytes as usize;
     let experts_per_chunk = expert_store.experts_per_chunk();
     let chunks_per_layer = expert_store.chunks_per_layer();
-    let chunk_bytes = expert_store.chunk_bytes();
+    let target_chunks: Vec<usize> = (0..expert_store.total_chunks())
+        .filter(|&cidx| skip_layer.is_none_or(|skip| cidx / chunks_per_layer != skip))
+        .take(initial_chunks)
+        .collect();
+    if target_chunks.is_empty() {
+        return Ok(0);
+    }
 
     let chunk_spec = |chunk_idx: usize| -> Result<(u64, usize), ModelError> {
         let layer = chunk_idx / chunks_per_layer;
@@ -816,13 +741,17 @@ where
     let load_ctrl = RamBudgetController::new(None);
     let start_snap = read_mem_snapshot();
     let baseline_swap_free = start_snap.swap_free_bytes;
-    let load_reserve = load_ctrl.load_reserve_bytes(&start_snap);
+    let load_reserve = load_ctrl
+        .load_reserve_bytes(&start_snap)
+        .max(min_reserve_bytes);
     let stop_load = AtomicBool::new(false);
     let mut all_aligned = true;
-    for cidx in 0..initial_chunks {
+    for &cidx in &target_chunks {
         let (disk_off, payload_bytes) = chunk_spec(cidx)?;
         let aligned_need = payload_bytes.div_ceil(DIRECT_IO_ALIGN) * DIRECT_IO_ALIGN;
-        if !disk_off.is_multiple_of(DIRECT_IO_ALIGN as u64) || aligned_need > chunk_bytes {
+        if !disk_off.is_multiple_of(DIRECT_IO_ALIGN as u64)
+            || aligned_need > expert_store.chunk_alloc_bytes(cidx)
+        {
             all_aligned = false;
         }
     }
@@ -833,11 +762,12 @@ where
         let mut ring = DirectUringReader::new(32, 64 << 10)
             .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
         let (reg_tx, reg_rx) = mpsc::sync_channel::<(usize, HostMmapBuffer)>(4);
+        let total_target = target_chunks.len();
         let n_prep = std::thread::available_parallelism()
             .map(|n| n.get().saturating_sub(2))
             .unwrap_or(4)
             .clamp(1, 6)
-            .min(initial_chunks);
+            .min(total_target);
         let mut prep_txs = Vec::with_capacity(n_prep);
         let mut prep_rxs = Vec::with_capacity(n_prep);
         for _ in 0..n_prep {
@@ -845,29 +775,38 @@ where
             prep_txs.push(tx);
             prep_rxs.push(rx);
         }
+        let mut suffix_bytes = vec![0usize; total_target + 1];
+        for i in (0..total_target).rev() {
+            suffix_bytes[i] = suffix_bytes[i + 1]
+                .saturating_add(expert_store.chunk_alloc_bytes(target_chunks[i]));
+        }
 
         thread::scope(|scope| {
             let mut prep_handles = Vec::with_capacity(n_prep);
+            let target_ref = &target_chunks;
+            let suffix_ref = &suffix_bytes;
             for (w, tx) in prep_txs.into_iter().enumerate() {
                 let stop_ref = &stop_load;
                 prep_handles.push(scope.spawn(move || {
-                    let mut cidx = w;
-                    while cidx < initial_chunks {
+                    let mut pos = w;
+                    while pos < total_target {
                         if stop_ref.load(Ordering::Acquire) {
                             break;
                         }
-                        let remaining_bytes = (initial_chunks - cidx).saturating_mul(chunk_bytes);
-                        let res = HostMmapBuffer::alloc(chunk_bytes, remaining_bytes)
+                        let cidx = target_ref[pos];
+                        let alloc_bytes = expert_store.chunk_alloc_bytes(cidx);
+                        let remaining_bytes = suffix_ref[pos];
+                        let res = HostMmapBuffer::alloc(alloc_bytes, remaining_bytes)
                             .map(|mut buf| {
                                 buf.prefault_write();
-                                (cidx, buf)
+                                (pos, buf)
                             })
                             .map_err(|e| e.to_string());
                         let is_err = res.is_err();
                         if tx.send(res).is_err() || is_err {
                             break;
                         }
-                        cidx += n_prep;
+                        pos += n_prep;
                     }
                 }));
             }
@@ -886,7 +825,7 @@ where
                     .map(|n| n.get().saturating_sub(2))
                     .unwrap_or(4)
                     .clamp(2, 6)
-                    .min(initial_chunks)
+                    .min(total_target)
             } else {
                 1
             };
@@ -926,9 +865,9 @@ where
             drop(reg_tx);
 
             let io_res = (|| -> Result<(), ModelError> {
-                for cidx in 0..initial_chunks {
-                    if cidx > 0
-                        && cidx.is_multiple_of(8)
+                for (pos, &cidx) in target_chunks.iter().enumerate() {
+                    if pos > 0
+                        && pos.is_multiple_of(8)
                         && let Some(reason) = load_ctrl.load_pressure_stop(
                             &read_mem_snapshot(),
                             baseline_swap_free,
@@ -939,21 +878,21 @@ where
                         log_warn(
                             "ram",
                             &format!(
-                                "stopped basalt host expert load early: reason={reason} loaded_chunks={cidx}/{initial_chunks}"
+                                "stopped basalt host expert load early: reason={reason} loaded_chunks={pos}/{total_target}"
                             ),
                         );
                         break;
                     }
                     let (disk_off, payload_bytes) = chunk_spec(cidx)?;
-                    let (got_idx, mut buf) = prep_rxs[cidx % n_prep]
+                    let (got_pos, mut buf) = prep_rxs[pos % n_prep]
                         .recv()
                         .map_err(|_| {
                             ModelError::InvalidConfig("chunk prep worker exited early".into())
                         })?
                         .map_err(ModelError::InvalidConfig)?;
-                    if got_idx != cidx {
+                    if got_pos != pos {
                         return Err(ModelError::InvalidConfig(format!(
-                            "chunk prep out of order: got {got_idx} expected {cidx}"
+                            "chunk prep out of order: got {got_pos} expected {pos}"
                         )));
                     }
                     if payload_bytes > 0 {
@@ -992,15 +931,40 @@ where
             Ok::<(), ModelError>(())
         })?;
     } else {
-        for cidx in 0..initial_chunks {
+        let mut rem_bytes: usize = target_chunks
+            .iter()
+            .map(|&cidx| expert_store.chunk_alloc_bytes(cidx))
+            .sum();
+        for (pos, &cidx) in target_chunks.iter().enumerate() {
+            if pos > 0
+                && pos.is_multiple_of(8)
+                && let Some(reason) = load_ctrl.load_pressure_stop(
+                    &read_mem_snapshot(),
+                    baseline_swap_free,
+                    load_reserve,
+                )
+            {
+                log_warn(
+                    "ram",
+                    &format!(
+                        "stopped basalt host expert load early: reason={reason} loaded_chunks={pos}/{}",
+                        target_chunks.len()
+                    ),
+                );
+                break;
+            }
+            let alloc_bytes = expert_store.chunk_alloc_bytes(cidx);
             let (_, payload_bytes) = chunk_spec(cidx)?;
+            let mut buf = HostMmapBuffer::alloc(alloc_bytes, rem_bytes)
+                .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+            if alloc_bytes >= (8 << 20) {
+                buf.prefault_write_parallel(4);
+            }
+            read_chunk_fallback(cidx, buf.as_mut_slice())?;
+            expert_store.register_and_install_chunk(cidx, buf)?;
             experts_disk_bytes = experts_disk_bytes.saturating_add(payload_bytes as u64);
+            rem_bytes = rem_bytes.saturating_sub(alloc_bytes);
         }
-        let target_bytes = initial_chunks * MISTRAL5_HOST_CHUNK_BYTES;
-        expert_store.regrow_chunks(target_bytes, |chunk_idx, slice| {
-            read_chunk_fallback(chunk_idx, slice)?;
-            Ok(())
-        })?;
     }
     Ok(experts_disk_bytes)
 }
@@ -1074,6 +1038,7 @@ pub fn load_host_vmm_direct_spans(
         let wave_stopped = thread::scope(|scope| -> Result<bool, ModelError> {
             let mut prep_handles = Vec::with_capacity(n_prep);
             let remaining_after_wave = spans.len().saturating_sub(loaded_total);
+            let wave_ref = &wave;
             for (w, tx) in prep_txs.into_iter().enumerate() {
                 let stop_ref = &stop_wave;
                 prep_handles.push(scope.spawn(move || {
@@ -1082,10 +1047,11 @@ pub fn load_host_vmm_direct_spans(
                         if stop_ref.load(Ordering::Acquire) {
                             break;
                         }
+                        let alloc_bytes = expert_store.chunk_alloc_bytes(wave_ref[idx].chunk_idx);
                         let rem = remaining_after_wave
                             .saturating_sub(idx)
                             .saturating_mul(chunk_bytes);
-                        let res = HostMmapBuffer::alloc(chunk_bytes, rem)
+                        let res = HostMmapBuffer::alloc(alloc_bytes, rem)
                             .map(|mut buf| {
                                 buf.prefault_write();
                                 (idx, buf)
@@ -1204,8 +1170,169 @@ pub fn load_host_vmm_direct_spans(
     Ok(total_bytes)
 }
 
+pub const DEFAULT_DEMAND_EMBD_CACHE_ROWS: usize = 4096;
+
+struct DemandEmbdLru {
+    path: PathBuf,
+    file_offset: u64,
+    row_bytes: usize,
+    vocab_size: usize,
+    cap_rows: usize,
+    storage: Vec<u8>,
+    token_to_slot: HashMap<u32, usize>,
+    slot_to_token: Vec<u32>,
+    ref_bits: Vec<bool>,
+    clock_hand: usize,
+    direct_pool: Arc<DirectReadPool>,
+}
+
+impl DemandEmbdLru {
+    fn open(
+        path: &Path,
+        file_offset: u64,
+        vocab_size: usize,
+        row_bytes: usize,
+        cache_rows: usize,
+    ) -> Result<Self, ModelError> {
+        let total_bytes = (vocab_size as u64)
+            .checked_mul(row_bytes as u64)
+            .ok_or_else(|| ModelError::InvalidConfig("token_embd byte size overflow".into()))?;
+        let end_off = file_offset
+            .checked_add(total_bytes)
+            .ok_or_else(|| ModelError::InvalidConfig("token_embd offset overflow".into()))?;
+        let file_len = fs::metadata(path)
+            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?
+            .len();
+        if end_off > file_len {
+            return Err(ModelError::InvalidConfig(format!(
+                "token_embd span {file_offset}..{end_off} exceeds file length {file_len}"
+            )));
+        }
+        let cap_rows = cache_rows.clamp(1, vocab_size.max(1));
+        let storage_bytes = cap_rows.checked_mul(row_bytes).ok_or_else(|| {
+            ModelError::InvalidConfig("token_embd LRU cache size overflow".into())
+        })?;
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 8);
+        let direct_pool = DirectReadPool::with_workers_arc(workers)
+            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            file_offset,
+            row_bytes,
+            vocab_size,
+            cap_rows,
+            storage: vec![0u8; storage_bytes],
+            token_to_slot: HashMap::with_capacity(cap_rows),
+            slot_to_token: vec![0u32; cap_rows],
+            ref_bits: vec![false; cap_rows],
+            clock_hand: 0,
+            direct_pool,
+        })
+    }
+
+    fn insert(&mut self, tok: u32, row: &[u8]) {
+        if self.cap_rows == 0 {
+            return;
+        }
+        if let Some(&slot) = self.token_to_slot.get(&tok) {
+            self.ref_bits[slot] = true;
+            return;
+        }
+        let slot = if self.token_to_slot.len() < self.cap_rows {
+            let s = self.token_to_slot.len();
+            self.slot_to_token[s] = tok;
+            self.ref_bits[s] = true;
+            self.token_to_slot.insert(tok, s);
+            s
+        } else {
+            loop {
+                let s = self.clock_hand;
+                self.clock_hand = (self.clock_hand + 1) % self.cap_rows;
+                if self.ref_bits[s] {
+                    self.ref_bits[s] = false;
+                } else {
+                    let old_tok = self.slot_to_token[s];
+                    self.token_to_slot.remove(&old_tok);
+                    self.slot_to_token[s] = tok;
+                    self.ref_bits[s] = true;
+                    self.token_to_slot.insert(tok, s);
+                    break s;
+                }
+            }
+        };
+        let off = slot * self.row_bytes;
+        self.storage[off..off + self.row_bytes].copy_from_slice(row);
+    }
+
+    fn gather_rows_into(&mut self, tokens: &[u32], dst: &mut [u8]) {
+        let row_bytes = self.row_bytes;
+        let mut misses: Vec<(usize, u32)> = Vec::new();
+        let mut unique_toks: Vec<u32> = Vec::new();
+        for (i, &tok) in tokens.iter().enumerate() {
+            let out = &mut dst[i * row_bytes..(i + 1) * row_bytes];
+            if (tok as usize) >= self.vocab_size {
+                out.fill(0);
+                continue;
+            }
+            if let Some(&slot) = self.token_to_slot.get(&tok) {
+                self.ref_bits[slot] = true;
+                let off = slot * row_bytes;
+                out.copy_from_slice(&self.storage[off..off + row_bytes]);
+            } else {
+                misses.push((i, tok));
+                unique_toks.push(tok);
+            }
+        }
+        if unique_toks.is_empty() {
+            return;
+        }
+        unique_toks.sort_unstable();
+        unique_toks.dedup();
+        let mut miss_buf = vec![0u8; unique_toks.len() * row_bytes];
+        let path = self.path.as_path();
+        let base_off = self.file_offset;
+        let row_u64 = row_bytes as u64;
+        let mut spans: Vec<(&Path, u64, &mut [u8])> = miss_buf
+            .chunks_exact_mut(row_bytes)
+            .enumerate()
+            .map(|(idx, slice)| (path, base_off + (unique_toks[idx] as u64) * row_u64, slice))
+            .collect();
+        let target_parts = spans.len().clamp(1, 32);
+        if let Err(e) = self
+            .direct_pool
+            .read_spans_parallel(&mut spans, target_parts)
+        {
+            log_warn("ram", &format!("demand-LRU token_embd read failed: {e}"));
+            for (dst_idx, _) in misses {
+                dst[dst_idx * row_bytes..(dst_idx + 1) * row_bytes].fill(0);
+            }
+            return;
+        }
+        for (dst_idx, tok) in misses {
+            let pos = unique_toks
+                .binary_search(&tok)
+                .expect("missed token present in unique_toks");
+            let row = &miss_buf[pos * row_bytes..(pos + 1) * row_bytes];
+            dst[dst_idx * row_bytes..(dst_idx + 1) * row_bytes].copy_from_slice(row);
+        }
+        let insert_start = unique_toks.len().saturating_sub(self.cap_rows);
+        for (pos, &tok) in unique_toks.iter().enumerate().skip(insert_start) {
+            let row = &miss_buf[pos * row_bytes..(pos + 1) * row_bytes];
+            self.insert(tok, row);
+        }
+    }
+}
+
+enum TokenEmbdBacking {
+    Pinned(PinnedHostMmap),
+    DemandLru(Mutex<DemandEmbdLru>),
+}
+
 pub struct HostTokenEmbd {
-    backing: PinnedHostMmap,
+    backing: TokenEmbdBacking,
     row_bytes: usize,
     vocab_size: usize,
 }
@@ -1234,6 +1361,44 @@ impl HostTokenEmbd {
             hidden_size * 2,
             remaining_needed_bytes,
         )
+    }
+
+    pub fn open_demand_lru_from_basalt(
+        basalt: &BasaltFile,
+        meta: &BasaltTensorMeta,
+        vocab_size: usize,
+        hidden_size: usize,
+        cache_rows: usize,
+    ) -> Result<Self, ModelError> {
+        if meta.dtype != DType::Bf16 {
+            return Err(ModelError::InvalidConfig(format!(
+                "expected BF16 token_embd, got {:?}",
+                meta.dtype
+            )));
+        }
+        let loc = basalt.tensor_disk_location("token_embd")?;
+        Self::open_demand_lru_from_file_span(
+            &loc.part_path,
+            loc.file_offset,
+            vocab_size,
+            hidden_size * 2,
+            cache_rows,
+        )
+    }
+
+    pub fn open_demand_lru_from_file_span(
+        path: &Path,
+        file_offset: u64,
+        vocab_size: usize,
+        row_bytes: usize,
+        cache_rows: usize,
+    ) -> Result<Self, ModelError> {
+        let lru = DemandEmbdLru::open(path, file_offset, vocab_size, row_bytes, cache_rows)?;
+        Ok(Self {
+            backing: TokenEmbdBacking::DemandLru(Mutex::new(lru)),
+            row_bytes,
+            vocab_size,
+        })
     }
 
     pub fn load_from_file_span(
@@ -1275,14 +1440,28 @@ impl HostTokenEmbd {
         }
         let backing = PinnedHostMmap::register_existing_mapped(rt, backing)?;
         Ok(Self {
-            backing,
+            backing: TokenEmbdBacking::Pinned(backing),
             row_bytes,
             vocab_size,
         })
     }
 
     pub fn dev_ptr(&self) -> Option<CuDevicePtr> {
-        self.backing.dev_ptr()
+        match &self.backing {
+            TokenEmbdBacking::Pinned(b) => b.dev_ptr(),
+            TokenEmbdBacking::DemandLru(_) => None,
+        }
+    }
+
+    pub fn is_demand_paged(&self) -> bool {
+        matches!(self.backing, TokenEmbdBacking::DemandLru(_))
+    }
+
+    pub fn loaded_disk_bytes(&self) -> u64 {
+        match &self.backing {
+            TokenEmbdBacking::Pinned(_) => (self.vocab_size as u64) * (self.row_bytes as u64),
+            TokenEmbdBacking::DemandLru(_) => 0,
+        }
     }
 
     pub fn row_bytes(&self) -> usize {
@@ -1294,23 +1473,40 @@ impl HostTokenEmbd {
     }
 
     pub fn host_bytes(&self) -> usize {
-        self.backing.len()
+        match &self.backing {
+            TokenEmbdBacking::Pinned(b) => b.len(),
+            TokenEmbdBacking::DemandLru(m) => {
+                let guard = m.lock().unwrap_or_else(|e| e.into_inner());
+                guard.storage.len()
+            }
+        }
     }
 
-    pub fn as_bytes(&self) -> &[u8] {
-        self.backing.as_bytes()
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match &self.backing {
+            TokenEmbdBacking::Pinned(b) => Some(b.as_bytes()),
+            TokenEmbdBacking::DemandLru(_) => None,
+        }
     }
 
     pub fn gather_rows_into(&self, tokens: &[u32], dst: &mut [u8]) {
-        let bytes = self.backing.as_bytes();
-        for (i, &tok) in tokens.iter().enumerate() {
-            let out = &mut dst[i * self.row_bytes..(i + 1) * self.row_bytes];
-            let t = tok as usize;
-            if t < self.vocab_size {
-                let start = t * self.row_bytes;
-                out.copy_from_slice(&bytes[start..start + self.row_bytes]);
-            } else {
-                out.fill(0);
+        match &self.backing {
+            TokenEmbdBacking::Pinned(b) => {
+                let bytes = b.as_bytes();
+                for (i, &tok) in tokens.iter().enumerate() {
+                    let out = &mut dst[i * self.row_bytes..(i + 1) * self.row_bytes];
+                    let t = tok as usize;
+                    if t < self.vocab_size {
+                        let start = t * self.row_bytes;
+                        out.copy_from_slice(&bytes[start..start + self.row_bytes]);
+                    } else {
+                        out.fill(0);
+                    }
+                }
+            }
+            TokenEmbdBacking::DemandLru(m) => {
+                let mut guard = m.lock().unwrap_or_else(|e| e.into_inner());
+                guard.gather_rows_into(tokens, dst);
             }
         }
     }
@@ -1603,5 +1799,54 @@ mod tests {
         assert!(granted.shrunk_experts);
         assert_eq!(granted.block_count, 6);
         release_arena_short_lease(&mut arena, granted);
+    }
+
+    #[test]
+    fn host_token_embd_demand_lru_matches_file_across_hits_misses_and_evictions() {
+        let vocab_size = 16usize;
+        let row_bytes = 512usize;
+        let header_pad = 128u64;
+        let mut file_bytes = vec![0xeeu8; header_pad as usize + vocab_size * row_bytes];
+        for tok in 0..vocab_size {
+            let start = header_pad as usize + tok * row_bytes;
+            for b in 0..row_bytes {
+                file_bytes[start + b] = ((tok * 31 + b * 7 + 5) & 0xff) as u8;
+            }
+        }
+        let path = std::env::temp_dir().join(format!(
+            "caldera_demand_embd_test_{}.bin",
+            std::process::id()
+        ));
+        fs::write(&path, &file_bytes).unwrap();
+
+        let embd = HostTokenEmbd::open_demand_lru_from_file_span(
+            &path, header_pad, vocab_size, row_bytes, 4,
+        )
+        .unwrap();
+        assert!(embd.is_demand_paged());
+        assert!(embd.dev_ptr().is_none());
+        assert!(embd.as_bytes().is_none());
+        assert_eq!(embd.loaded_disk_bytes(), 0);
+        assert_eq!(embd.host_bytes(), 4 * row_bytes);
+
+        let check_batch = |toks: &[u32]| {
+            let mut got = vec![0xaau8; toks.len() * row_bytes];
+            embd.gather_rows_into(toks, &mut got);
+            for (i, &tok) in toks.iter().enumerate() {
+                let got_row = &got[i * row_bytes..(i + 1) * row_bytes];
+                if (tok as usize) < vocab_size {
+                    let start = header_pad as usize + (tok as usize) * row_bytes;
+                    assert_eq!(got_row, &file_bytes[start..start + row_bytes]);
+                } else {
+                    assert!(got_row.iter().all(|&v| v == 0));
+                }
+            }
+        };
+
+        check_batch(&[3, 1, 3, 15, 99]);
+        check_batch(&[1, 3, 2, 0, 4, 5, 6, 7, 8, 9, 10, 11]);
+        check_batch(&[11, 10, 0, 3, 15, 16, 11]);
+
+        let _ = fs::remove_file(&path);
     }
 }

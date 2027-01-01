@@ -1328,7 +1328,7 @@ fn load_gpu_context(
         && !is_qwen4
         && !is_hybrid_moe_gguf
         && !is_deepseek_v4_gguf
-        && !rt.info.is_sm120();
+        && !rt.caps().mxfp_block_tc;
     let kernels = if use_sm89_dense || is_hybrid_moe_gguf || is_deepseek_v4_gguf {
         None
     } else {
@@ -1504,6 +1504,7 @@ fn load_gpu_context(
                 expert_cache_slots: None,
                 nvrtc_cache_dir: cache_dir,
                 verify_section_checksums: false,
+                use_mtp: policy.use_mtp,
                 abl4: abl_file,
                 lora: lora_file,
                 moe_worker_cores: None,
@@ -4331,7 +4332,7 @@ mod tests {
             eprintln!("skipping co-resident synthetic daemon test: no CUDA runtime");
             return;
         };
-        if probe_rt.info.cc_major != 12 {
+        if !probe_rt.caps().mxfp_block_tc {
             eprintln!(
                 "skipping co-resident synthetic daemon test: requires SM120, found {}.{}",
                 probe_rt.info.cc_major, probe_rt.info.cc_minor
@@ -5382,7 +5383,7 @@ mod tests {
         let Ok(probe_rt) = CudaRuntime::new(0) else {
             return;
         };
-        if !probe_rt.info.is_sm120() {
+        if !probe_rt.caps().fp8_tc {
             return;
         }
         drop(probe_rt);

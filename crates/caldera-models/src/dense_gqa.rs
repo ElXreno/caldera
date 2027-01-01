@@ -1023,7 +1023,7 @@ impl DenseGqaModel {
         config: ModelConfig,
     ) -> Result<Self, ModelError> {
         let rt = rt.into_runtime_arc();
-        let force_bf16 = !rt.info.is_sm120();
+        let force_bf16 = !rt.caps().mxfp_block_tc;
         Self::load_safetensors_inner(rt, st, config, force_bf16)
     }
 
@@ -1298,7 +1298,7 @@ impl DenseGqaModel {
         ctx_size: usize,
     ) -> Result<Self, ModelError> {
         let rt = rt.into_runtime_arc();
-        let for_sm89 = !rt.info.is_sm120();
+        let for_sm89 = !rt.caps().mxfp_block_tc;
         Self::load_gguf_inner(rt, gguf, ctx_size, for_sm89, None)
     }
 
@@ -1872,7 +1872,7 @@ impl DenseGqaModel {
     }
 
     fn ensure_backend_ready(&mut self) -> Result<(), ModelError> {
-        if !self.rt.info.is_sm120() {
+        if !self.rt.caps().mxfp_block_tc {
             if self.sm89_kernels.is_none() {
                 self.sm89_kernels = Some(Sm89Kernels::load(&self.rt, None)?);
             }
@@ -2252,7 +2252,7 @@ impl DenseGqaModel {
         let eps = self.config.rms_norm_eps as f32;
         let rope_theta = self.config.rope_theta as f32;
         let attn_scale = 1.0f32 / (self.config.head_dim as f32).sqrt();
-        let enable_pdl = rt.info.is_sm120();
+        let enable_pdl = rt.caps().pdl;
 
         if tap.is_enabled() {
             tap.clear();

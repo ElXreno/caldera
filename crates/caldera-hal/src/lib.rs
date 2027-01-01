@@ -1077,9 +1077,12 @@ impl RamBudgetController {
         if let Some(ov) = self.max_ram_override {
             safe_cap = safe_cap.min(ov);
         }
-        let raw = cold_weights_bytes.min(safe_cap);
-        let step_unit = self.chunk_bytes.max(1);
-        (raw / step_unit) * step_unit
+        if cold_weights_bytes <= safe_cap {
+            cold_weights_bytes
+        } else {
+            let step_unit = self.chunk_bytes.max(1);
+            (safe_cap / step_unit) * step_unit
+        }
     }
 
     pub fn initial_budget_bytes(&self, snap: &MemSnapshot, cold_weights_bytes: u64) -> u64 {
@@ -1089,8 +1092,12 @@ impl RamBudgetController {
         if eff_avail > 0 || snap.mem_total_bytes > 0 {
             safe_cap = safe_cap.min(eff_avail.saturating_sub(reserve));
         }
-        let step_unit = self.chunk_bytes.max(1);
-        (safe_cap / step_unit) * step_unit
+        if safe_cap >= cold_weights_bytes {
+            cold_weights_bytes
+        } else {
+            let step_unit = self.chunk_bytes.max(1);
+            (safe_cap / step_unit) * step_unit
+        }
     }
 
     pub fn load_pressure_stop(
@@ -1712,6 +1719,11 @@ mod tests {
         };
         let init = ctrl.initial_budget_bytes(&snap, 46 << 30);
         assert_eq!(init, 46 << 30);
+        let exact_non_chunk_multiple = 47_328u64 << 20;
+        assert_eq!(
+            ctrl.initial_budget_bytes(&snap, exact_non_chunk_multiple),
+            exact_non_chunk_multiple
+        );
 
         let tight_snap = MemSnapshot {
             mem_total_bytes: 93 << 30,

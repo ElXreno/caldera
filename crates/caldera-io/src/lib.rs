@@ -45,7 +45,7 @@ pub enum IoError {
 
 pub use direct_pool::{
     DEFAULT_DIRECT_POOL_WORKERS, DirectRawSpan, DirectReadHandle, DirectReadPool,
-    MAX_DIRECT_POOL_WORKERS,
+    MAX_DIRECT_POOL_WORKERS, SpanPostCallback,
 };
 pub use flatcake::{
     FLATCAKE_DEFAULT_EXTENT_ALIGN, FLATCAKE_MAGIC, FLATCAKE_MIN_EXTENT_ALIGN, FLATCAKE_VERSION,
