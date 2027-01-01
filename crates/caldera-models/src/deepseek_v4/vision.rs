@@ -13,15 +13,15 @@ use caldera_cuda::deepseek_v4::{
 use caldera_cuda::{
     CuDevicePtr, CuStream, CudaRuntime, DeepSeekV4Kernels, Ds41ClampedSwigluParams,
     Ds41Vision2dRopeParams, Ds41VisionDownsampleConcatParams, Ds41VisionFlashAttnHd64Params,
-    Ds41VisionLayerNormParams, GemmExOp, NvrtcGemmBackend, Sm89Kernels, TransientVramLease,
-    VramBroker, ds41_cpu_clamped_swiglu_f32, ds41_cpu_vision_2d_rope_f32,
+    Ds41VisionLayerNormParams, GemmExOp, HostMmapBuffer, NvrtcGemmBackend, Sm89Kernels,
+    TransientVramLease, VramBroker, ds41_cpu_clamped_swiglu_f32, ds41_cpu_vision_2d_rope_f32,
     ds41_cpu_vision_downsample_concat_f32, ds41_cpu_vision_flash_attn_hd64_f32,
     ds41_cpu_vision_layernorm_f32,
 };
 use caldera_formats::{GgufFile, GgufValue};
 use caldera_hal::DType;
-use caldera_io::SharedUringDiskFallback;
-use std::path::Path;
+use caldera_io::{DIRECT_IO_ALIGN, SharedUringDiskFallback};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -70,6 +70,34 @@ struct Ds41VisionBlockDesc {
     ffn_down_w: Ds41GpuMatrix,
 }
 
+struct Ds41LoadedVisionWeights {
+    host_weights: HostMmapBuffer,
+    weights_bytes: usize,
+    patch_w: Ds41GpuMatrix,
+    patch_b_off: usize,
+    blocks: Vec<Ds41VisionBlockDesc>,
+    post_ln_w_off: usize,
+    post_ln_b_off: Option<usize>,
+    mm1_w: Ds41GpuMatrix,
+    mm1_b_off: usize,
+    mm2_w: Ds41GpuMatrix,
+    mm2_b_off: usize,
+    img_start: Vec<f32>,
+    img_end: Vec<f32>,
+    img_newline: Vec<f32>,
+}
+
+struct Ds41OnDemandVisionSource {
+    mmproj_path: PathBuf,
+    shared_uring: Option<Arc<SharedUringDiskFallback>>,
+    weights_bytes: usize,
+}
+
+enum Ds41VisionBacking {
+    Eager(Box<Ds41LoadedVisionWeights>),
+    OnDemand(Ds41OnDemandVisionSource),
+}
+
 #[derive(Debug, Clone)]
 pub struct CpuVisionBlockWeights {
     pub ln1_w: Vec<f32>,
@@ -104,21 +132,8 @@ pub struct Ds41CpuVisionRef {
 
 pub struct Ds41VisionEncoder {
     pub cfg: Ds41VisionConfig,
-    host_weights: Vec<u8>,
-    patch_w: Ds41GpuMatrix,
-    patch_b_off: usize,
-    blocks: Vec<Ds41VisionBlockDesc>,
-    post_ln_w_off: usize,
-    post_ln_b_off: Option<usize>,
-    mm1_w: Ds41GpuMatrix,
-    mm1_b_off: usize,
-    mm2_w: Ds41GpuMatrix,
-    mm2_b_off: usize,
-    img_start: Vec<f32>,
-    img_end: Vec<f32>,
-    img_newline: Vec<f32>,
+    backing: Ds41VisionBacking,
     pub cache: VisionEmbeddingCache,
-    cpu_ref: Ds41CpuVisionRef,
 }
 
 fn gguf_meta_usize(gguf: &GgufFile, key: &str) -> Option<usize> {
@@ -136,6 +151,71 @@ fn gguf_meta_f32(gguf: &GgufFile, key: &str) -> Option<f32> {
             .map(|u| u as f32)
             .or_else(|| other.as_i64().map(|i| i as f32)),
     }
+}
+
+fn parse_ds41_vision_config(
+    gguf: &GgufFile,
+    llm_hidden_size: usize,
+    image_token_id: u32,
+) -> Result<Ds41VisionConfig, ModelError> {
+    let arch = gguf.architecture().unwrap_or("");
+    if arch.eq_ignore_ascii_case("clip") {
+        let proj = gguf.meta_str("clip.projector_type").unwrap_or("");
+        if proj != "deepseek41v" && proj != "deepseek4v" {
+            return Err(ModelError::UnsupportedArch(format!(
+                "unsupported clip.projector_type '{proj}', expected deepseek41v or deepseek4v"
+            )));
+        }
+    }
+
+    let num_layers = gguf_meta_usize(gguf, "clip.vision.block_count").ok_or_else(|| {
+        ModelError::InvalidConfig("mmproj missing clip.vision.block_count".into())
+    })?;
+    let hidden_size = gguf_meta_usize(gguf, "clip.vision.embedding_length").ok_or_else(|| {
+        ModelError::InvalidConfig("mmproj missing clip.vision.embedding_length".into())
+    })?;
+    let ffn_size = gguf_meta_usize(gguf, "clip.vision.feed_forward_length").ok_or_else(|| {
+        ModelError::InvalidConfig("mmproj missing clip.vision.feed_forward_length".into())
+    })?;
+    let num_heads = gguf_meta_usize(gguf, "clip.vision.attention.head_count").ok_or_else(|| {
+        ModelError::InvalidConfig("mmproj missing clip.vision.attention.head_count".into())
+    })?;
+    if num_heads == 0 || !hidden_size.is_multiple_of(num_heads) {
+        return Err(ModelError::InvalidConfig(format!(
+            "invalid vision hidden_size={hidden_size} num_heads={num_heads}"
+        )));
+    }
+    let head_dim = hidden_size / num_heads;
+    if head_dim != 64 {
+        return Err(ModelError::UnsupportedArch(format!(
+            "DeepSeek-V4.1 ViT requires head_dim == 64, got {head_dim}"
+        )));
+    }
+    let patch_size = gguf_meta_usize(gguf, "clip.vision.patch_size").unwrap_or(14);
+    let scale_factor = gguf_meta_usize(gguf, "clip.vision.projector.scale_factor").unwrap_or(3);
+    let image_size = gguf_meta_usize(gguf, "clip.vision.image_size").unwrap_or(672);
+    let min_pixels = gguf_meta_usize(gguf, "clip.vision.image_min_pixels").unwrap_or(295_936);
+    let max_image_tokens = gguf_meta_usize(gguf, "clip.vision.max_image_tokens").unwrap_or(1024);
+    let norm_eps =
+        gguf_meta_f32(gguf, "clip.vision.attention.layer_norm_epsilon").unwrap_or(1.0e-6);
+    let rope_theta = gguf_meta_f32(gguf, "clip.vision.rope.freq_base").unwrap_or(10_000.0);
+
+    Ok(Ds41VisionConfig {
+        num_layers,
+        hidden_size,
+        ffn_size,
+        num_heads,
+        head_dim,
+        patch_size,
+        scale_factor,
+        image_size,
+        min_pixels,
+        max_image_tokens,
+        rope_theta,
+        norm_eps,
+        llm_hidden_size,
+        image_token_id,
+    })
 }
 
 pub fn plan_ds41_image(
@@ -308,6 +388,219 @@ fn cpu_linear_f32(
 }
 
 impl Ds41CpuVisionRef {
+    pub fn load(
+        mmproj_path: &Path,
+        llm_hidden_size: usize,
+        image_token_id: u32,
+        shared_uring: Option<&Arc<SharedUringDiskFallback>>,
+    ) -> Result<Self, ModelError> {
+        let gguf = GgufFile::open(mmproj_path)?;
+        let cfg = parse_ds41_vision_config(&gguf, llm_hidden_size, image_token_id)?;
+        let hidden_size = cfg.hidden_size;
+        let ffn_size = cfg.ffn_size;
+        let patch_dim = 3 * cfg.patch_size * cfg.patch_size;
+
+        let read_vec = |cands: &[&str], len: usize| -> Result<Vec<f32>, ModelError> {
+            let info = find_tensor(&gguf, cands)?;
+            read_gguf_vec_f32(&gguf, mmproj_path, info, len, shared_uring)
+        };
+        let read_vec_opt = |cands: &[&str], len: usize| -> Result<Option<Vec<f32>>, ModelError> {
+            let Some(info) = find_tensor_opt(&gguf, cands) else {
+                return Ok(None);
+            };
+            Ok(Some(read_gguf_vec_f32(
+                &gguf,
+                mmproj_path,
+                info,
+                len,
+                shared_uring,
+            )?))
+        };
+        let read_mat_f32 =
+            |cands: &[&str], in_dim: usize, out_dim: usize| -> Result<Vec<f32>, ModelError> {
+                let info = find_tensor(&gguf, cands)?;
+                let total_elems: usize = info.shape.iter().copied().product();
+                if total_elems != in_dim * out_dim {
+                    return Err(ModelError::ShapeMismatch(format!(
+                        "{} expected {} elems ({in_dim}x{out_dim}), got {} ({:?})",
+                        info.name,
+                        in_dim * out_dim,
+                        total_elems,
+                        info.shape
+                    )));
+                }
+                let dt = Ds41MatrixDType::from_gguf_type(info.ggml_type)?;
+                let row_b = dt.row_bytes(in_dim)?;
+                let total_b = row_b * out_dim;
+                let (shard_path, file_off, _) = gguf.tensor_file_location(&info.name)?;
+                let mut raw = vec![0u8; total_b];
+                read_file_span_into(shard_path, file_off, &mut raw, shared_uring)?;
+                let mut f32_vals = vec![0.0f32; in_dim * out_dim];
+                for r in 0..out_dim {
+                    dequant_dense_row_to_f32(
+                        &raw[r * row_b..(r + 1) * row_b],
+                        dt,
+                        in_dim,
+                        &mut f32_vals[r * in_dim..(r + 1) * in_dim],
+                    )?;
+                }
+                Ok(f32_vals)
+            };
+
+        let patch_w = read_mat_f32(
+            &["v.patch_embd.weight", "vision.patch_embed.proj.weight"],
+            patch_dim,
+            hidden_size,
+        )?;
+        let patch_b = read_vec(
+            &["v.patch_embd.bias", "vision.patch_embed.proj.bias"],
+            hidden_size,
+        )?;
+
+        let mut blocks = Vec::with_capacity(cfg.num_layers);
+        for l in 0..cfg.num_layers {
+            let ln1_w = read_vec(
+                &[
+                    &format!("v.blk.{l}.ln1.weight"),
+                    &format!("vision.blocks.{l}.norm1.weight"),
+                ],
+                hidden_size,
+            )?;
+            let ln1_b = read_vec_opt(
+                &[
+                    &format!("v.blk.{l}.ln1.bias"),
+                    &format!("vision.blocks.{l}.norm1.bias"),
+                ],
+                hidden_size,
+            )?;
+            let qkv_w = read_mat_f32(
+                &[
+                    &format!("v.blk.{l}.attn_qkv.weight"),
+                    &format!("vision.blocks.{l}.attn.wqkv.weight"),
+                ],
+                hidden_size,
+                3 * hidden_size,
+            )?;
+            let qkv_b = read_vec(
+                &[
+                    &format!("v.blk.{l}.attn_qkv.bias"),
+                    &format!("vision.blocks.{l}.attn.wqkv.bias"),
+                ],
+                3 * hidden_size,
+            )?;
+            let out_w = read_mat_f32(
+                &[
+                    &format!("v.blk.{l}.attn_out.weight"),
+                    &format!("vision.blocks.{l}.attn.wo.weight"),
+                ],
+                hidden_size,
+                hidden_size,
+            )?;
+            let out_b = read_vec(
+                &[
+                    &format!("v.blk.{l}.attn_out.bias"),
+                    &format!("vision.blocks.{l}.attn.wo.bias"),
+                ],
+                hidden_size,
+            )?;
+            let ln2_w = read_vec(
+                &[
+                    &format!("v.blk.{l}.ln2.weight"),
+                    &format!("vision.blocks.{l}.norm2.weight"),
+                ],
+                hidden_size,
+            )?;
+            let ln2_b = read_vec_opt(
+                &[
+                    &format!("v.blk.{l}.ln2.bias"),
+                    &format!("vision.blocks.{l}.norm2.bias"),
+                ],
+                hidden_size,
+            )?;
+            let (ffn_gate_w, ffn_up_w) =
+                if find_tensor_opt(&gguf, &[&format!("v.blk.{l}.ffn_gate.weight")]).is_some() {
+                    (
+                        read_mat_f32(
+                            &[&format!("v.blk.{l}.ffn_gate.weight")],
+                            hidden_size,
+                            ffn_size,
+                        )?,
+                        read_mat_f32(
+                            &[&format!("v.blk.{l}.ffn_up.weight")],
+                            hidden_size,
+                            ffn_size,
+                        )?,
+                    )
+                } else {
+                    let gu_f32 = read_mat_f32(
+                        &[&format!("vision.blocks.{l}.mlp.w1.weight")],
+                        hidden_size,
+                        2 * ffn_size,
+                    )?;
+                    (
+                        gu_f32[..ffn_size * hidden_size].to_vec(),
+                        gu_f32[ffn_size * hidden_size..].to_vec(),
+                    )
+                };
+            let ffn_down_w = read_mat_f32(
+                &[
+                    &format!("v.blk.{l}.ffn_down.weight"),
+                    &format!("vision.blocks.{l}.mlp.w2.weight"),
+                ],
+                ffn_size,
+                hidden_size,
+            )?;
+            blocks.push(CpuVisionBlockWeights {
+                ln1_w,
+                ln1_b,
+                qkv_w,
+                qkv_b,
+                out_w,
+                out_b,
+                ln2_w,
+                ln2_b,
+                ffn_gate_w,
+                ffn_up_w,
+                ffn_down_w,
+            });
+        }
+
+        let post_ln_w = read_vec(&["v.post_ln.weight", "vision.norm.weight"], hidden_size)?;
+        let post_ln_b = read_vec_opt(&["v.post_ln.bias", "vision.norm.bias"], hidden_size)?;
+        let in_mm1 = hidden_size * cfg.scale_factor * cfg.scale_factor;
+        let mm1_w = read_mat_f32(
+            &["mm.1.weight", "aligner.w1.weight"],
+            in_mm1,
+            llm_hidden_size,
+        )?;
+        let mm1_b = read_vec(&["mm.1.bias", "aligner.w1.bias"], llm_hidden_size)?;
+        let mm2_w = read_mat_f32(
+            &["mm.2.weight", "aligner.w2.weight"],
+            llm_hidden_size,
+            llm_hidden_size,
+        )?;
+        let mm2_b = read_vec(&["mm.2.bias", "aligner.w2.bias"], llm_hidden_size)?;
+        let img_start = read_vec(&["v.token_embd.img_start", "image_start"], llm_hidden_size)?;
+        let img_end = read_vec(&["v.token_embd.img_end", "image_end"], llm_hidden_size)?;
+        let img_newline = read_vec(&["v.image_newline", "image_newline"], llm_hidden_size)?;
+
+        Ok(Self {
+            cfg,
+            patch_w,
+            patch_b,
+            blocks,
+            post_ln_w,
+            post_ln_b,
+            mm1_w,
+            mm1_b,
+            mm2_w,
+            mm2_b,
+            img_start,
+            img_end,
+            img_newline,
+        })
+    }
+
     pub fn forward_patches(&self, patches: &[f32], plan: Ds41ImageGridPlan) -> Vec<f32> {
         let cfg = &self.cfg;
         let n_patches = plan.h_patches * plan.w_patches;
@@ -521,6 +814,576 @@ fn launch_vision_linear_f32(
     launch_dense_linear_f32(stream, ds41, sm89, gemm, x_f32, w, y_f32, num_tokens, None)
 }
 
+enum PlannedCopyOp {
+    Matrix {
+        tensor_name: String,
+        dst_off: usize,
+        src_dtype: Ds41MatrixDType,
+        dst_dtype: Ds41MatrixDType,
+        in_dim: usize,
+        out_dim: usize,
+        src_row_bytes: usize,
+    },
+    SplitGateUpF32 {
+        tensor_name: String,
+        gate_off: usize,
+        up_off: usize,
+        src_dtype: Ds41MatrixDType,
+        in_dim: usize,
+        ffn_size: usize,
+        src_row_bytes: usize,
+    },
+    VecF32 {
+        tensor_name: String,
+        dst_off: usize,
+        len: usize,
+    },
+    SplitQkvBiasF32 {
+        tensor_name: String,
+        q_off: usize,
+        k_off: usize,
+        v_off: usize,
+        hidden_size: usize,
+    },
+}
+
+struct Ds41VisionLayoutPlan {
+    weights_bytes: usize,
+    patch_w: Ds41GpuMatrix,
+    patch_b_off: usize,
+    blocks: Vec<Ds41VisionBlockDesc>,
+    post_ln_w_off: usize,
+    post_ln_b_off: Option<usize>,
+    mm1_w: Ds41GpuMatrix,
+    mm1_b_off: usize,
+    mm2_w: Ds41GpuMatrix,
+    mm2_b_off: usize,
+    img_start_name: String,
+    img_end_name: String,
+    img_newline_name: String,
+    ops: Vec<PlannedCopyOp>,
+}
+
+struct Ds41LayoutBuilder<'a> {
+    gguf: &'a GgufFile,
+    cursor: usize,
+    ops: Vec<PlannedCopyOp>,
+}
+
+impl<'a> Ds41LayoutBuilder<'a> {
+    fn new(gguf: &'a GgufFile) -> Self {
+        Self {
+            gguf,
+            cursor: 0,
+            ops: Vec::new(),
+        }
+    }
+
+    fn alloc(&mut self, bytes: usize) -> usize {
+        let off = align_up(self.cursor, TENSOR_ALIGN);
+        self.cursor = align_up(off + bytes.max(4), TENSOR_ALIGN);
+        off
+    }
+
+    fn plan_vec(&mut self, cands: &[&str], len: usize) -> Result<usize, ModelError> {
+        let info = find_tensor(self.gguf, cands)?;
+        let total_elems: usize = info.shape.iter().copied().product();
+        if total_elems != len {
+            return Err(ModelError::ShapeMismatch(format!(
+                "{} expected {len} elems, got {total_elems} ({:?})",
+                info.name, info.shape
+            )));
+        }
+        let off = self.alloc(len * 4);
+        self.ops.push(PlannedCopyOp::VecF32 {
+            tensor_name: info.name.clone(),
+            dst_off: off,
+            len,
+        });
+        Ok(off)
+    }
+
+    fn plan_vec_opt(&mut self, cands: &[&str], len: usize) -> Result<Option<usize>, ModelError> {
+        let Some(info) = find_tensor_opt(self.gguf, cands) else {
+            return Ok(None);
+        };
+        let total_elems: usize = info.shape.iter().copied().product();
+        if total_elems != len {
+            return Err(ModelError::ShapeMismatch(format!(
+                "{} expected {len} elems, got {total_elems} ({:?})",
+                info.name, info.shape
+            )));
+        }
+        let off = self.alloc(len * 4);
+        self.ops.push(PlannedCopyOp::VecF32 {
+            tensor_name: info.name.clone(),
+            dst_off: off,
+            len,
+        });
+        Ok(Some(off))
+    }
+
+    fn plan_mat(
+        &mut self,
+        cands: &[&str],
+        in_dim: usize,
+        out_dim: usize,
+        force_f32_gpu: bool,
+    ) -> Result<Ds41GpuMatrix, ModelError> {
+        let info = find_tensor(self.gguf, cands)?;
+        let total_elems: usize = info.shape.iter().copied().product();
+        if total_elems != in_dim * out_dim {
+            return Err(ModelError::ShapeMismatch(format!(
+                "{} expected {} elems ({in_dim}x{out_dim}), got {} ({:?})",
+                info.name,
+                in_dim * out_dim,
+                total_elems,
+                info.shape
+            )));
+        }
+        let dt = Ds41MatrixDType::from_gguf_type(info.ggml_type)?;
+        let row_b = dt.row_bytes(in_dim)?;
+        let to_f32 = force_f32_gpu || !in_dim.is_multiple_of(32);
+        let (dst_dtype, byte_len) = if to_f32 {
+            (Ds41MatrixDType::F32, in_dim * out_dim * 4)
+        } else {
+            (dt, row_b * out_dim)
+        };
+        let off = self.alloc(byte_len);
+        self.ops.push(PlannedCopyOp::Matrix {
+            tensor_name: info.name.clone(),
+            dst_off: off,
+            src_dtype: dt,
+            dst_dtype,
+            in_dim,
+            out_dim,
+            src_row_bytes: row_b,
+        });
+        Ok(Ds41GpuMatrix {
+            ptr: off as u64,
+            offset: off,
+            byte_len,
+            dtype: dst_dtype,
+            in_dim,
+            out_dim,
+        })
+    }
+}
+
+fn plan_ds41_vision_layout(
+    gguf: &GgufFile,
+    cfg: &Ds41VisionConfig,
+) -> Result<Ds41VisionLayoutPlan, ModelError> {
+    let hidden_size = cfg.hidden_size;
+    let ffn_size = cfg.ffn_size;
+    let llm_hidden_size = cfg.llm_hidden_size;
+    let patch_dim = 3 * cfg.patch_size * cfg.patch_size;
+
+    let mut b = Ds41LayoutBuilder::new(gguf);
+
+    let patch_w = b.plan_mat(
+        &["v.patch_embd.weight", "vision.patch_embed.proj.weight"],
+        patch_dim,
+        hidden_size,
+        true,
+    )?;
+    let patch_b_off = b.plan_vec(
+        &["v.patch_embd.bias", "vision.patch_embed.proj.bias"],
+        hidden_size,
+    )?;
+
+    let mut blocks = Vec::with_capacity(cfg.num_layers);
+    for l in 0..cfg.num_layers {
+        let ln1_w_off = b.plan_vec(
+            &[
+                &format!("v.blk.{l}.ln1.weight"),
+                &format!("vision.blocks.{l}.norm1.weight"),
+            ],
+            hidden_size,
+        )?;
+        let ln1_b_off = b.plan_vec_opt(
+            &[
+                &format!("v.blk.{l}.ln1.bias"),
+                &format!("vision.blocks.{l}.norm1.bias"),
+            ],
+            hidden_size,
+        )?;
+
+        let qkv_w = b.plan_mat(
+            &[
+                &format!("v.blk.{l}.attn_qkv.weight"),
+                &format!("vision.blocks.{l}.attn.wqkv.weight"),
+            ],
+            hidden_size,
+            3 * hidden_size,
+            false,
+        )?;
+        let qkv_b_info = find_tensor(
+            gguf,
+            &[
+                &format!("v.blk.{l}.attn_qkv.bias"),
+                &format!("vision.blocks.{l}.attn.wqkv.bias"),
+            ],
+        )?;
+        let qkv_b_elems: usize = qkv_b_info.shape.iter().copied().product();
+        if qkv_b_elems != 3 * hidden_size {
+            return Err(ModelError::ShapeMismatch(format!(
+                "{} expected {} elems, got {qkv_b_elems} ({:?})",
+                qkv_b_info.name,
+                3 * hidden_size,
+                qkv_b_info.shape
+            )));
+        }
+        let q_bias_off = b.alloc(hidden_size * 4);
+        let k_bias_off = b.alloc(hidden_size * 4);
+        let v_bias_off = b.alloc(hidden_size * 4);
+        b.ops.push(PlannedCopyOp::SplitQkvBiasF32 {
+            tensor_name: qkv_b_info.name.clone(),
+            q_off: q_bias_off,
+            k_off: k_bias_off,
+            v_off: v_bias_off,
+            hidden_size,
+        });
+
+        let out_w = b.plan_mat(
+            &[
+                &format!("v.blk.{l}.attn_out.weight"),
+                &format!("vision.blocks.{l}.attn.wo.weight"),
+            ],
+            hidden_size,
+            hidden_size,
+            false,
+        )?;
+        let out_b_off = b.plan_vec(
+            &[
+                &format!("v.blk.{l}.attn_out.bias"),
+                &format!("vision.blocks.{l}.attn.wo.bias"),
+            ],
+            hidden_size,
+        )?;
+
+        let ln2_w_off = b.plan_vec(
+            &[
+                &format!("v.blk.{l}.ln2.weight"),
+                &format!("vision.blocks.{l}.norm2.weight"),
+            ],
+            hidden_size,
+        )?;
+        let ln2_b_off = b.plan_vec_opt(
+            &[
+                &format!("v.blk.{l}.ln2.bias"),
+                &format!("vision.blocks.{l}.norm2.bias"),
+            ],
+            hidden_size,
+        )?;
+
+        let (ffn_gate_w, ffn_up_w) =
+            if find_tensor_opt(gguf, &[&format!("v.blk.{l}.ffn_gate.weight")]).is_some() {
+                let gw = b.plan_mat(
+                    &[&format!("v.blk.{l}.ffn_gate.weight")],
+                    hidden_size,
+                    ffn_size,
+                    false,
+                )?;
+                let uw = b.plan_mat(
+                    &[&format!("v.blk.{l}.ffn_up.weight")],
+                    hidden_size,
+                    ffn_size,
+                    false,
+                )?;
+                (gw, uw)
+            } else {
+                let info = find_tensor(gguf, &[&format!("vision.blocks.{l}.mlp.w1.weight")])?;
+                let total_elems: usize = info.shape.iter().copied().product();
+                if total_elems != hidden_size * 2 * ffn_size {
+                    return Err(ModelError::ShapeMismatch(format!(
+                        "{} expected {} elems, got {total_elems} ({:?})",
+                        info.name,
+                        hidden_size * 2 * ffn_size,
+                        info.shape
+                    )));
+                }
+                let dt = Ds41MatrixDType::from_gguf_type(info.ggml_type)?;
+                let row_b = dt.row_bytes(hidden_size)?;
+                let half_bytes = ffn_size * hidden_size * 4;
+                let g_off = b.alloc(half_bytes);
+                let u_off = b.alloc(half_bytes);
+                b.ops.push(PlannedCopyOp::SplitGateUpF32 {
+                    tensor_name: info.name.clone(),
+                    gate_off: g_off,
+                    up_off: u_off,
+                    src_dtype: dt,
+                    in_dim: hidden_size,
+                    ffn_size,
+                    src_row_bytes: row_b,
+                });
+                (
+                    Ds41GpuMatrix {
+                        ptr: g_off as u64,
+                        offset: g_off,
+                        byte_len: half_bytes,
+                        dtype: Ds41MatrixDType::F32,
+                        in_dim: hidden_size,
+                        out_dim: ffn_size,
+                    },
+                    Ds41GpuMatrix {
+                        ptr: u_off as u64,
+                        offset: u_off,
+                        byte_len: half_bytes,
+                        dtype: Ds41MatrixDType::F32,
+                        in_dim: hidden_size,
+                        out_dim: ffn_size,
+                    },
+                )
+            };
+
+        let ffn_down_w = b.plan_mat(
+            &[
+                &format!("v.blk.{l}.ffn_down.weight"),
+                &format!("vision.blocks.{l}.mlp.w2.weight"),
+            ],
+            ffn_size,
+            hidden_size,
+            false,
+        )?;
+
+        blocks.push(Ds41VisionBlockDesc {
+            ln1_w_off,
+            ln1_b_off,
+            qkv_w,
+            q_bias_off,
+            k_bias_off,
+            v_bias_off,
+            out_w,
+            out_b_off,
+            ln2_w_off,
+            ln2_b_off,
+            ffn_gate_w,
+            ffn_up_w,
+            ffn_down_w,
+        });
+    }
+
+    let post_ln_w_off = b.plan_vec(&["v.post_ln.weight", "vision.norm.weight"], hidden_size)?;
+    let post_ln_b_off = b.plan_vec_opt(&["v.post_ln.bias", "vision.norm.bias"], hidden_size)?;
+
+    let in_mm1 = hidden_size * cfg.scale_factor * cfg.scale_factor;
+    let mm1_w = b.plan_mat(
+        &["mm.1.weight", "aligner.w1.weight"],
+        in_mm1,
+        llm_hidden_size,
+        false,
+    )?;
+    let mm1_b_off = b.plan_vec(&["mm.1.bias", "aligner.w1.bias"], llm_hidden_size)?;
+
+    let mm2_w = b.plan_mat(
+        &["mm.2.weight", "aligner.w2.weight"],
+        llm_hidden_size,
+        llm_hidden_size,
+        false,
+    )?;
+    let mm2_b_off = b.plan_vec(&["mm.2.bias", "aligner.w2.bias"], llm_hidden_size)?;
+
+    let check_special = |cands: &[&str]| -> Result<String, ModelError> {
+        let info = find_tensor(gguf, cands)?;
+        let total_elems: usize = info.shape.iter().copied().product();
+        if total_elems != llm_hidden_size {
+            return Err(ModelError::ShapeMismatch(format!(
+                "{} expected {llm_hidden_size} elems, got {total_elems} ({:?})",
+                info.name, info.shape
+            )));
+        }
+        Ok(info.name.clone())
+    };
+    let img_start_name = check_special(&["v.token_embd.img_start", "image_start"])?;
+    let img_end_name = check_special(&["v.token_embd.img_end", "image_end"])?;
+    let img_newline_name = check_special(&["v.image_newline", "image_newline"])?;
+
+    Ok(Ds41VisionLayoutPlan {
+        weights_bytes: b.cursor,
+        patch_w,
+        patch_b_off,
+        blocks,
+        post_ln_w_off,
+        post_ln_b_off,
+        mm1_w,
+        mm1_b_off,
+        mm2_w,
+        mm2_b_off,
+        img_start_name,
+        img_end_name,
+        img_newline_name,
+        ops: b.ops,
+    })
+}
+
+fn load_ds41_vision_weights(
+    mmproj_path: &Path,
+    llm_hidden_size: usize,
+    image_token_id: u32,
+    shared_uring: Option<&Arc<SharedUringDiskFallback>>,
+) -> Result<(Ds41VisionConfig, Ds41LoadedVisionWeights), ModelError> {
+    let gguf = GgufFile::open(mmproj_path)?;
+    let cfg = parse_ds41_vision_config(&gguf, llm_hidden_size, image_token_id)?;
+    let plan = plan_ds41_vision_layout(&gguf, &cfg)?;
+
+    let mut host_weights = HostMmapBuffer::alloc(plan.weights_bytes.max(DIRECT_IO_ALIGN), 0)
+        .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+    let dst_all = host_weights.as_mut_slice();
+    let mut tmp_raw: Vec<u8> = Vec::new();
+    let mut tmp_row_f32: Vec<f32> = Vec::new();
+
+    for op in &plan.ops {
+        match op {
+            PlannedCopyOp::Matrix {
+                tensor_name,
+                dst_off,
+                src_dtype,
+                dst_dtype,
+                in_dim,
+                out_dim,
+                src_row_bytes,
+            } => {
+                let (shard_path, file_off, _) = gguf.tensor_file_location(tensor_name)?;
+                let src_total = src_row_bytes * out_dim;
+                if src_dtype == dst_dtype {
+                    read_file_span_into(
+                        shard_path,
+                        file_off,
+                        &mut dst_all[*dst_off..*dst_off + src_total],
+                        shared_uring,
+                    )?;
+                } else {
+                    tmp_raw.resize(src_total, 0);
+                    read_file_span_into(shard_path, file_off, &mut tmp_raw, shared_uring)?;
+                    tmp_row_f32.resize(*in_dim, 0.0);
+                    let row_f32_bytes = in_dim * 4;
+                    for r in 0..*out_dim {
+                        dequant_dense_row_to_f32(
+                            &tmp_raw[r * src_row_bytes..(r + 1) * src_row_bytes],
+                            *src_dtype,
+                            *in_dim,
+                            &mut tmp_row_f32,
+                        )?;
+                        let out_start = *dst_off + r * row_f32_bytes;
+                        write_f32_le(
+                            &tmp_row_f32,
+                            &mut dst_all[out_start..out_start + row_f32_bytes],
+                        );
+                    }
+                }
+            }
+            PlannedCopyOp::SplitGateUpF32 {
+                tensor_name,
+                gate_off,
+                up_off,
+                src_dtype,
+                in_dim,
+                ffn_size,
+                src_row_bytes,
+            } => {
+                let (shard_path, file_off, _) = gguf.tensor_file_location(tensor_name)?;
+                let src_total = src_row_bytes * (2 * ffn_size);
+                tmp_raw.resize(src_total, 0);
+                read_file_span_into(shard_path, file_off, &mut tmp_raw, shared_uring)?;
+                tmp_row_f32.resize(*in_dim, 0.0);
+                let row_f32_bytes = in_dim * 4;
+                for r in 0..*ffn_size {
+                    dequant_dense_row_to_f32(
+                        &tmp_raw[r * src_row_bytes..(r + 1) * src_row_bytes],
+                        *src_dtype,
+                        *in_dim,
+                        &mut tmp_row_f32,
+                    )?;
+                    let out_start = *gate_off + r * row_f32_bytes;
+                    write_f32_le(
+                        &tmp_row_f32,
+                        &mut dst_all[out_start..out_start + row_f32_bytes],
+                    );
+                }
+                for r in 0..*ffn_size {
+                    let sr = *ffn_size + r;
+                    dequant_dense_row_to_f32(
+                        &tmp_raw[sr * src_row_bytes..(sr + 1) * src_row_bytes],
+                        *src_dtype,
+                        *in_dim,
+                        &mut tmp_row_f32,
+                    )?;
+                    let out_start = *up_off + r * row_f32_bytes;
+                    write_f32_le(
+                        &tmp_row_f32,
+                        &mut dst_all[out_start..out_start + row_f32_bytes],
+                    );
+                }
+            }
+            PlannedCopyOp::VecF32 {
+                tensor_name,
+                dst_off,
+                len,
+            } => {
+                let info = gguf
+                    .tensor_meta(tensor_name)
+                    .ok_or_else(|| ModelError::MissingTensor(tensor_name.clone()))?;
+                let vals = read_gguf_vec_f32(&gguf, mmproj_path, info, *len, shared_uring)?;
+                write_f32_le(&vals, &mut dst_all[*dst_off..*dst_off + len * 4]);
+            }
+            PlannedCopyOp::SplitQkvBiasF32 {
+                tensor_name,
+                q_off,
+                k_off,
+                v_off,
+                hidden_size,
+            } => {
+                let info = gguf
+                    .tensor_meta(tensor_name)
+                    .ok_or_else(|| ModelError::MissingTensor(tensor_name.clone()))?;
+                let vals =
+                    read_gguf_vec_f32(&gguf, mmproj_path, info, 3 * hidden_size, shared_uring)?;
+                let b_len = hidden_size * 4;
+                write_f32_le(&vals[0..*hidden_size], &mut dst_all[*q_off..*q_off + b_len]);
+                write_f32_le(
+                    &vals[*hidden_size..2 * hidden_size],
+                    &mut dst_all[*k_off..*k_off + b_len],
+                );
+                write_f32_le(
+                    &vals[2 * hidden_size..3 * hidden_size],
+                    &mut dst_all[*v_off..*v_off + b_len],
+                );
+            }
+        }
+    }
+
+    let read_special = |name: &str| -> Result<Vec<f32>, ModelError> {
+        let info = gguf
+            .tensor_meta(name)
+            .ok_or_else(|| ModelError::MissingTensor(name.to_string()))?;
+        read_gguf_vec_f32(&gguf, mmproj_path, info, llm_hidden_size, shared_uring)
+    };
+    let img_start = read_special(&plan.img_start_name)?;
+    let img_end = read_special(&plan.img_end_name)?;
+    let img_newline = read_special(&plan.img_newline_name)?;
+
+    Ok((
+        cfg,
+        Ds41LoadedVisionWeights {
+            host_weights,
+            weights_bytes: plan.weights_bytes,
+            patch_w: plan.patch_w,
+            patch_b_off: plan.patch_b_off,
+            blocks: plan.blocks,
+            post_ln_w_off: plan.post_ln_w_off,
+            post_ln_b_off: plan.post_ln_b_off,
+            mm1_w: plan.mm1_w,
+            mm1_b_off: plan.mm1_b_off,
+            mm2_w: plan.mm2_w,
+            mm2_b_off: plan.mm2_b_off,
+            img_start,
+            img_end,
+            img_newline,
+        },
+    ))
+}
+
 impl Ds41VisionEncoder {
     pub fn load(
         mmproj_path: &Path,
@@ -528,416 +1391,52 @@ impl Ds41VisionEncoder {
         image_token_id: u32,
         shared_uring: Option<&Arc<SharedUringDiskFallback>>,
     ) -> Result<Self, ModelError> {
-        let gguf = GgufFile::open(mmproj_path)?;
-        let arch = gguf.architecture().unwrap_or("");
-        if arch.eq_ignore_ascii_case("clip") {
-            let proj = gguf.meta_str("clip.projector_type").unwrap_or("");
-            if proj != "deepseek41v" && proj != "deepseek4v" {
-                return Err(ModelError::UnsupportedArch(format!(
-                    "unsupported clip.projector_type '{proj}', expected deepseek41v or deepseek4v"
-                )));
-            }
-        }
-
-        let num_layers = gguf_meta_usize(&gguf, "clip.vision.block_count").ok_or_else(|| {
-            ModelError::InvalidConfig("mmproj missing clip.vision.block_count".into())
-        })?;
-        let hidden_size =
-            gguf_meta_usize(&gguf, "clip.vision.embedding_length").ok_or_else(|| {
-                ModelError::InvalidConfig("mmproj missing clip.vision.embedding_length".into())
-            })?;
-        let ffn_size =
-            gguf_meta_usize(&gguf, "clip.vision.feed_forward_length").ok_or_else(|| {
-                ModelError::InvalidConfig("mmproj missing clip.vision.feed_forward_length".into())
-            })?;
-        let num_heads =
-            gguf_meta_usize(&gguf, "clip.vision.attention.head_count").ok_or_else(|| {
-                ModelError::InvalidConfig("mmproj missing clip.vision.attention.head_count".into())
-            })?;
-        if num_heads == 0 || !hidden_size.is_multiple_of(num_heads) {
-            return Err(ModelError::InvalidConfig(format!(
-                "invalid vision hidden_size={hidden_size} num_heads={num_heads}"
-            )));
-        }
-        let head_dim = hidden_size / num_heads;
-        if head_dim != 64 {
-            return Err(ModelError::UnsupportedArch(format!(
-                "DeepSeek-V4.1 ViT requires head_dim == 64, got {head_dim}"
-            )));
-        }
-        let patch_size = gguf_meta_usize(&gguf, "clip.vision.patch_size").unwrap_or(14);
-        let scale_factor =
-            gguf_meta_usize(&gguf, "clip.vision.projector.scale_factor").unwrap_or(3);
-        let image_size = gguf_meta_usize(&gguf, "clip.vision.image_size").unwrap_or(672);
-        let min_pixels = gguf_meta_usize(&gguf, "clip.vision.image_min_pixels").unwrap_or(295_936);
-        let max_image_tokens =
-            gguf_meta_usize(&gguf, "clip.vision.max_image_tokens").unwrap_or(1024);
-        let norm_eps =
-            gguf_meta_f32(&gguf, "clip.vision.attention.layer_norm_epsilon").unwrap_or(1.0e-6);
-        let rope_theta = gguf_meta_f32(&gguf, "clip.vision.rope.freq_base").unwrap_or(10_000.0);
-
-        let cfg = Ds41VisionConfig {
-            num_layers,
-            hidden_size,
-            ffn_size,
-            num_heads,
-            head_dim,
-            patch_size,
-            scale_factor,
-            image_size,
-            min_pixels,
-            max_image_tokens,
-            rope_theta,
-            norm_eps,
-            llm_hidden_size,
-            image_token_id,
-        };
-
-        let mut host_weights: Vec<u8> = Vec::new();
-        let push_bytes = |stash: &mut Vec<u8>, raw: &[u8]| -> usize {
-            let off = align_up(stash.len(), TENSOR_ALIGN);
-            stash.resize(align_up(off + raw.len().max(4), TENSOR_ALIGN), 0);
-            stash[off..off + raw.len()].copy_from_slice(raw);
-            off
-        };
-        let push_f32 = |stash: &mut Vec<u8>, vals: &[f32]| -> usize {
-            let mut raw = vec![0u8; vals.len() * 4];
-            write_f32_le(vals, &mut raw);
-            push_bytes(stash, &raw)
-        };
-
-        let read_vec = |cands: &[&str], len: usize| -> Result<Vec<f32>, ModelError> {
-            let info = find_tensor(&gguf, cands)?;
-            read_gguf_vec_f32(&gguf, mmproj_path, info, len, shared_uring)
-        };
-        let read_vec_opt = |cands: &[&str], len: usize| -> Result<Option<Vec<f32>>, ModelError> {
-            let Some(info) = find_tensor_opt(&gguf, cands) else {
-                return Ok(None);
-            };
-            Ok(Some(read_gguf_vec_f32(
-                &gguf,
-                mmproj_path,
-                info,
-                len,
-                shared_uring,
-            )?))
-        };
-        let read_mat_and_f32 = |stash: &mut Vec<u8>,
-                                cands: &[&str],
-                                in_dim: usize,
-                                out_dim: usize,
-                                force_f32_gpu: bool|
-         -> Result<(Ds41GpuMatrix, Vec<f32>), ModelError> {
-            let info = find_tensor(&gguf, cands)?;
-            let total_elems: usize = info.shape.iter().copied().product();
-            if total_elems != in_dim * out_dim {
-                return Err(ModelError::ShapeMismatch(format!(
-                    "{} expected {} elems ({in_dim}x{out_dim}), got {} ({:?})",
-                    info.name,
-                    in_dim * out_dim,
-                    total_elems,
-                    info.shape
-                )));
-            }
-            let dt = Ds41MatrixDType::from_gguf_type(info.ggml_type)?;
-            let row_b = dt.row_bytes(in_dim)?;
-            let total_b = row_b * out_dim;
-            let (shard_path, file_off, _) = gguf.tensor_file_location(&info.name)?;
-            let mut raw = vec![0u8; total_b];
-            read_file_span_into(shard_path, file_off, &mut raw, shared_uring)?;
-            let mut f32_vals = vec![0.0f32; in_dim * out_dim];
-            for r in 0..out_dim {
-                dequant_dense_row_to_f32(
-                    &raw[r * row_b..(r + 1) * row_b],
-                    dt,
-                    in_dim,
-                    &mut f32_vals[r * in_dim..(r + 1) * in_dim],
-                )?;
-            }
-            if force_f32_gpu || !in_dim.is_multiple_of(32) {
-                let off = push_f32(stash, &f32_vals);
-                Ok((
-                    Ds41GpuMatrix {
-                        ptr: off as u64,
-                        offset: off,
-                        byte_len: f32_vals.len() * 4,
-                        dtype: Ds41MatrixDType::F32,
-                        in_dim,
-                        out_dim,
-                    },
-                    f32_vals,
-                ))
-            } else {
-                let off = push_bytes(stash, &raw);
-                Ok((
-                    Ds41GpuMatrix {
-                        ptr: off as u64,
-                        offset: off,
-                        byte_len: total_b,
-                        dtype: dt,
-                        in_dim,
-                        out_dim,
-                    },
-                    f32_vals,
-                ))
-            }
-        };
-
-        let patch_dim = 3 * patch_size * patch_size;
-        let (patch_w, patch_w_f32) = read_mat_and_f32(
-            &mut host_weights,
-            &["v.patch_embd.weight", "vision.patch_embed.proj.weight"],
-            patch_dim,
-            hidden_size,
-            true,
-        )?;
-        let patch_b_f32 = read_vec(
-            &["v.patch_embd.bias", "vision.patch_embed.proj.bias"],
-            hidden_size,
-        )?;
-        let patch_b_off = push_f32(&mut host_weights, &patch_b_f32);
-
-        let mut blocks = Vec::with_capacity(num_layers);
-        let mut cpu_blocks = Vec::with_capacity(num_layers);
-        for l in 0..num_layers {
-            let ln1_w = read_vec(
-                &[
-                    &format!("v.blk.{l}.ln1.weight"),
-                    &format!("vision.blocks.{l}.norm1.weight"),
-                ],
-                hidden_size,
-            )?;
-            let ln1_b = read_vec_opt(
-                &[
-                    &format!("v.blk.{l}.ln1.bias"),
-                    &format!("vision.blocks.{l}.norm1.bias"),
-                ],
-                hidden_size,
-            )?;
-            let ln1_w_off = push_f32(&mut host_weights, &ln1_w);
-            let ln1_b_off = ln1_b.as_ref().map(|b| push_f32(&mut host_weights, b));
-
-            let (qkv_w, qkv_w_f32) = read_mat_and_f32(
-                &mut host_weights,
-                &[
-                    &format!("v.blk.{l}.attn_qkv.weight"),
-                    &format!("vision.blocks.{l}.attn.wqkv.weight"),
-                ],
-                hidden_size,
-                3 * hidden_size,
-                false,
-            )?;
-            let qkv_b = read_vec(
-                &[
-                    &format!("v.blk.{l}.attn_qkv.bias"),
-                    &format!("vision.blocks.{l}.attn.wqkv.bias"),
-                ],
-                3 * hidden_size,
-            )?;
-            let q_bias_off = push_f32(&mut host_weights, &qkv_b[0..hidden_size]);
-            let k_bias_off = push_f32(&mut host_weights, &qkv_b[hidden_size..2 * hidden_size]);
-            let v_bias_off = push_f32(&mut host_weights, &qkv_b[2 * hidden_size..3 * hidden_size]);
-
-            let (out_w, out_w_f32) = read_mat_and_f32(
-                &mut host_weights,
-                &[
-                    &format!("v.blk.{l}.attn_out.weight"),
-                    &format!("vision.blocks.{l}.attn.wo.weight"),
-                ],
-                hidden_size,
-                hidden_size,
-                false,
-            )?;
-            let out_b = read_vec(
-                &[
-                    &format!("v.blk.{l}.attn_out.bias"),
-                    &format!("vision.blocks.{l}.attn.wo.bias"),
-                ],
-                hidden_size,
-            )?;
-            let out_b_off = push_f32(&mut host_weights, &out_b);
-
-            let ln2_w = read_vec(
-                &[
-                    &format!("v.blk.{l}.ln2.weight"),
-                    &format!("vision.blocks.{l}.norm2.weight"),
-                ],
-                hidden_size,
-            )?;
-            let ln2_b = read_vec_opt(
-                &[
-                    &format!("v.blk.{l}.ln2.bias"),
-                    &format!("vision.blocks.{l}.norm2.bias"),
-                ],
-                hidden_size,
-            )?;
-            let ln2_w_off = push_f32(&mut host_weights, &ln2_w);
-            let ln2_b_off = ln2_b.as_ref().map(|b| push_f32(&mut host_weights, b));
-
-            let (ffn_gate_w, ffn_gate_f32, ffn_up_w, ffn_up_f32) =
-                if find_tensor_opt(&gguf, &[&format!("v.blk.{l}.ffn_gate.weight")]).is_some() {
-                    let (gw, gf) = read_mat_and_f32(
-                        &mut host_weights,
-                        &[&format!("v.blk.{l}.ffn_gate.weight")],
-                        hidden_size,
-                        ffn_size,
-                        false,
-                    )?;
-                    let (uw, uf) = read_mat_and_f32(
-                        &mut host_weights,
-                        &[&format!("v.blk.{l}.ffn_up.weight")],
-                        hidden_size,
-                        ffn_size,
-                        false,
-                    )?;
-                    (gw, gf, uw, uf)
-                } else {
-                    let (_, gu_f32) = read_mat_and_f32(
-                        &mut host_weights,
-                        &[&format!("vision.blocks.{l}.mlp.w1.weight")],
-                        hidden_size,
-                        2 * ffn_size,
-                        true,
-                    )?;
-                    let gf = gu_f32[..ffn_size * hidden_size].to_vec();
-                    let uf = gu_f32[ffn_size * hidden_size..].to_vec();
-                    let g_off = push_f32(&mut host_weights, &gf);
-                    let u_off = push_f32(&mut host_weights, &uf);
-                    (
-                        Ds41GpuMatrix {
-                            ptr: g_off as u64,
-                            offset: g_off,
-                            byte_len: gf.len() * 4,
-                            dtype: Ds41MatrixDType::F32,
-                            in_dim: hidden_size,
-                            out_dim: ffn_size,
-                        },
-                        gf,
-                        Ds41GpuMatrix {
-                            ptr: u_off as u64,
-                            offset: u_off,
-                            byte_len: uf.len() * 4,
-                            dtype: Ds41MatrixDType::F32,
-                            in_dim: hidden_size,
-                            out_dim: ffn_size,
-                        },
-                        uf,
-                    )
-                };
-
-            let (ffn_down_w, ffn_down_f32) = read_mat_and_f32(
-                &mut host_weights,
-                &[
-                    &format!("v.blk.{l}.ffn_down.weight"),
-                    &format!("vision.blocks.{l}.mlp.w2.weight"),
-                ],
-                ffn_size,
-                hidden_size,
-                false,
-            )?;
-
-            blocks.push(Ds41VisionBlockDesc {
-                ln1_w_off,
-                ln1_b_off,
-                qkv_w,
-                q_bias_off,
-                k_bias_off,
-                v_bias_off,
-                out_w,
-                out_b_off,
-                ln2_w_off,
-                ln2_b_off,
-                ffn_gate_w,
-                ffn_up_w,
-                ffn_down_w,
-            });
-            cpu_blocks.push(CpuVisionBlockWeights {
-                ln1_w,
-                ln1_b,
-                qkv_w: qkv_w_f32,
-                qkv_b,
-                out_w: out_w_f32,
-                out_b,
-                ln2_w,
-                ln2_b,
-                ffn_gate_w: ffn_gate_f32,
-                ffn_up_w: ffn_up_f32,
-                ffn_down_w: ffn_down_f32,
-            });
-        }
-
-        let post_ln_w = read_vec(&["v.post_ln.weight", "vision.norm.weight"], hidden_size)?;
-        let post_ln_b = read_vec_opt(&["v.post_ln.bias", "vision.norm.bias"], hidden_size)?;
-        let post_ln_w_off = push_f32(&mut host_weights, &post_ln_w);
-        let post_ln_b_off = post_ln_b.as_ref().map(|b| push_f32(&mut host_weights, b));
-
-        let in_mm1 = hidden_size * scale_factor * scale_factor;
-        let (mm1_w, mm1_w_f32) = read_mat_and_f32(
-            &mut host_weights,
-            &["mm.1.weight", "aligner.w1.weight"],
-            in_mm1,
-            llm_hidden_size,
-            false,
-        )?;
-        let mm1_b = read_vec(&["mm.1.bias", "aligner.w1.bias"], llm_hidden_size)?;
-        let mm1_b_off = push_f32(&mut host_weights, &mm1_b);
-
-        let (mm2_w, mm2_w_f32) = read_mat_and_f32(
-            &mut host_weights,
-            &["mm.2.weight", "aligner.w2.weight"],
-            llm_hidden_size,
-            llm_hidden_size,
-            false,
-        )?;
-        let mm2_b = read_vec(&["mm.2.bias", "aligner.w2.bias"], llm_hidden_size)?;
-        let mm2_b_off = push_f32(&mut host_weights, &mm2_b);
-
-        let img_start = read_vec(&["v.token_embd.img_start", "image_start"], llm_hidden_size)?;
-        let img_end = read_vec(&["v.token_embd.img_end", "image_end"], llm_hidden_size)?;
-        let img_newline = read_vec(&["v.image_newline", "image_newline"], llm_hidden_size)?;
-
-        let cpu_ref = Ds41CpuVisionRef {
-            cfg,
-            patch_w: patch_w_f32,
-            patch_b: patch_b_f32,
-            blocks: cpu_blocks,
-            post_ln_w,
-            post_ln_b,
-            mm1_w: mm1_w_f32,
-            mm1_b,
-            mm2_w: mm2_w_f32,
-            mm2_b,
-            img_start: img_start.clone(),
-            img_end: img_end.clone(),
-            img_newline: img_newline.clone(),
-        };
-
+        let (cfg, loaded) =
+            load_ds41_vision_weights(mmproj_path, llm_hidden_size, image_token_id, shared_uring)?;
         Ok(Self {
             cfg,
-            host_weights,
-            patch_w,
-            patch_b_off,
-            blocks,
-            post_ln_w_off,
-            post_ln_b_off,
-            mm1_w,
-            mm1_b_off,
-            mm2_w,
-            mm2_b_off,
-            img_start,
-            img_end,
-            img_newline,
+            backing: Ds41VisionBacking::Eager(Box::new(loaded)),
             cache: VisionEmbeddingCache::new(32, 256 << 20),
-            cpu_ref,
         })
     }
 
-    pub fn host_bytes(&self) -> usize {
-        self.host_weights.len() + self.cache.byte_len()
+    pub fn open_on_demand(
+        mmproj_path: &Path,
+        llm_hidden_size: usize,
+        image_token_id: u32,
+        shared_uring: Option<&Arc<SharedUringDiskFallback>>,
+    ) -> Result<Self, ModelError> {
+        let gguf = GgufFile::open(mmproj_path)?;
+        let cfg = parse_ds41_vision_config(&gguf, llm_hidden_size, image_token_id)?;
+        let plan = plan_ds41_vision_layout(&gguf, &cfg)?;
+        Ok(Self {
+            cfg,
+            backing: Ds41VisionBacking::OnDemand(Ds41OnDemandVisionSource {
+                mmproj_path: mmproj_path.to_path_buf(),
+                shared_uring: shared_uring.cloned(),
+                weights_bytes: plan.weights_bytes,
+            }),
+            cache: VisionEmbeddingCache::new(32, 256 << 20),
+        })
     }
 
-    pub fn cpu_reference(&self) -> &Ds41CpuVisionRef {
-        &self.cpu_ref
+    pub fn is_on_demand(&self) -> bool {
+        matches!(self.backing, Ds41VisionBacking::OnDemand(_))
+    }
+
+    pub fn host_bytes(&self) -> usize {
+        let weights_host = match &self.backing {
+            Ds41VisionBacking::Eager(w) => w.host_weights.len(),
+            Ds41VisionBacking::OnDemand(_) => 0,
+        };
+        weights_host + self.cache.byte_len()
+    }
+
+    fn weights_bytes(&self) -> usize {
+        match &self.backing {
+            Ds41VisionBacking::Eager(w) => w.weights_bytes,
+            Ds41VisionBacking::OnDemand(s) => s.weights_bytes,
+        }
     }
 
     pub fn plan_media(&self, input: &MediaInput) -> Result<PlannedMedia, ModelError> {
@@ -969,7 +1468,7 @@ impl Ds41VisionEncoder {
         let d_llm = self.cfg.llm_hidden_size;
         let x_bf16_bytes = n_patches.max(n_merged) * in_mm1.max(f).max(d_llm).max(w) * 2;
 
-        let mut total = align_up(self.host_weights.len(), TENSOR_ALIGN);
+        let mut total = align_up(self.weights_bytes(), TENSOR_ALIGN);
         let mut add = |b: usize| {
             total = align_up(total + b.max(TENSOR_ALIGN), TENSOR_ALIGN);
         };
@@ -1047,6 +1546,43 @@ impl Ds41VisionEncoder {
         patches: &[f32],
         plan: Ds41ImageGridPlan,
     ) -> Result<Vec<f32>, ModelError> {
+        match &self.backing {
+            Ds41VisionBacking::Eager(weights) => {
+                let res = self.run_gpu_pipeline_with_weights(
+                    rt, ds41, sm89, gemm, lease, weights, patches, plan,
+                );
+                let _ = rt.blocking_sync_compute();
+                res
+            }
+            Ds41VisionBacking::OnDemand(src) => {
+                let (_, transient) = load_ds41_vision_weights(
+                    &src.mmproj_path,
+                    self.cfg.llm_hidden_size,
+                    self.cfg.image_token_id,
+                    src.shared_uring.as_ref(),
+                )?;
+                let res = self.run_gpu_pipeline_with_weights(
+                    rt, ds41, sm89, gemm, lease, &transient, patches, plan,
+                );
+                let _ = rt.blocking_sync_compute();
+                drop(transient);
+                res
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_gpu_pipeline_with_weights(
+        &self,
+        rt: &Arc<CudaRuntime>,
+        ds41: &DeepSeekV4Kernels,
+        sm89: &Sm89Kernels,
+        gemm: &NvrtcGemmBackend,
+        lease: &TransientVramLease,
+        weights: &Ds41LoadedVisionWeights,
+        patches: &[f32],
+        plan: Ds41ImageGridPlan,
+    ) -> Result<Vec<f32>, ModelError> {
         let base = lease.dev_ptr();
         let n_patches = plan.h_patches * plan.w_patches;
         let n_merged = plan.n_llm_h * plan.n_llm_w;
@@ -1059,9 +1595,12 @@ impl Ds41VisionEncoder {
         let d_llm = self.cfg.llm_hidden_size;
         let x_bf16_bytes = n_patches.max(n_merged).max(1) * in_mm1.max(f).max(d_llm).max(w) * 2;
 
-        rt.copy_htod_sync(base, &self.host_weights)?;
+        rt.copy_htod_sync(
+            base,
+            &weights.host_weights.as_slice()[..weights.weights_bytes],
+        )?;
 
-        let mut cur = base + align_up(self.host_weights.len(), TENSOR_ALIGN) as u64;
+        let mut cur = base + align_up(weights.weights_bytes, TENSOR_ALIGN) as u64;
         let mut alloc = |b: usize| -> CuDevicePtr {
             let p = cur;
             cur += align_up(b.max(TENSOR_ALIGN), TENSOR_ALIGN) as u64;
@@ -1097,7 +1636,7 @@ impl Ds41VisionEncoder {
             sm89,
             gemm,
             d_patches,
-            reb(self.patch_w),
+            reb(weights.patch_w),
             d_x,
             n_patches,
             d_x_bf16,
@@ -1107,13 +1646,13 @@ impl Ds41VisionEncoder {
             s,
             Ds41AddBiasRowsParams {
                 mat: d_x,
-                bias: base + self.patch_b_off as u64,
+                bias: base + weights.patch_b_off as u64,
                 rows: n_patches as u32,
                 cols: w as u32,
             },
         )?;
 
-        for blk in &self.blocks {
+        for blk in &weights.blocks {
             ds41.launch_vision_layernorm_f32(
                 s,
                 Ds41VisionLayerNormParams {
@@ -1308,13 +1847,13 @@ impl Ds41VisionEncoder {
             s,
             Ds41VisionLayerNormParams {
                 x: d_x,
-                weight: Some(base + self.post_ln_w_off as u64),
-                bias: self.post_ln_b_off.map(|o| base + o as u64),
+                weight: Some(base + weights.post_ln_w_off as u64),
+                bias: weights.post_ln_b_off.map(|o| base + o as u64),
                 out: d_xn,
                 rows: n_patches as u32,
                 hidden_size: w as u32,
                 eps: self.cfg.norm_eps,
-                subtract_mean: self.post_ln_b_off.is_some(),
+                subtract_mean: weights.post_ln_b_off.is_some(),
             },
         )?;
         ds41.launch_vision_downsample_concat_f32(
@@ -1334,7 +1873,7 @@ impl Ds41VisionEncoder {
             sm89,
             gemm,
             d_merged,
-            reb(self.mm1_w),
+            reb(weights.mm1_w),
             d_mid,
             n_merged,
             d_x_bf16,
@@ -1344,7 +1883,7 @@ impl Ds41VisionEncoder {
             s,
             Ds41AddBiasRowsParams {
                 mat: d_mid,
-                bias: base + self.mm1_b_off as u64,
+                bias: base + weights.mm1_b_off as u64,
                 rows: n_merged as u32,
                 cols: d_llm as u32,
             },
@@ -1362,7 +1901,7 @@ impl Ds41VisionEncoder {
             sm89,
             gemm,
             d_mid,
-            reb(self.mm2_w),
+            reb(weights.mm2_w),
             d_aligned,
             n_merged,
             d_x_bf16,
@@ -1372,7 +1911,7 @@ impl Ds41VisionEncoder {
             s,
             Ds41AddBiasRowsParams {
                 mat: d_aligned,
-                bias: base + self.mm2_b_off as u64,
+                bias: base + weights.mm2_b_off as u64,
                 rows: n_merged as u32,
                 cols: d_llm as u32,
             },
@@ -1383,9 +1922,9 @@ impl Ds41VisionEncoder {
 
         Ok(assemble_ds41_vision_span(
             &aligned_f32,
-            &self.img_start,
-            &self.img_newline,
-            &self.img_end,
+            &weights.img_start,
+            &weights.img_newline,
+            &weights.img_end,
             plan.n_llm_h,
             plan.n_llm_w,
             d_llm,

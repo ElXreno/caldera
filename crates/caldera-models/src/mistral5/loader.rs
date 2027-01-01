@@ -11,8 +11,8 @@ use crate::backend::{ModelTopology, PosEncodingKind, SideTableSchema};
 use crate::common::adapters::{RuntimeAdapterSlots, compute_adapter_identity_hash};
 use crate::common::arena_host::{
     BasaltDiskFallback, DEFAULT_DEMAND_EMBD_CACHE_ROWS, DensePlanner, HostTokenEmbd,
-    capture_mem_audit, ensure_two_sided_kv_sbs_mapped, lend_free_sbs_to_experts,
-    load_host_vmm_experts_from_basalt_with_fallback, reclaim_expert_sbs,
+    capture_mem_audit, decide_host_load_tightness, ensure_two_sided_kv_sbs_mapped,
+    lend_free_sbs_to_experts, load_host_vmm_experts_from_basalt_with_fallback, reclaim_expert_sbs,
     two_sided_kv_sbs_need_mapping, upload_dense_slab_from_basalt, usable_live_vmm_slabs,
 };
 use crate::common::kv::{PrefixBundleDims, park_prefix_block_common, restore_prefix_block_common};
@@ -569,43 +569,33 @@ impl Mistral5Model {
             .ok_or_else(|| ModelError::MissingTensor("token_embd".into()))?
             .clone();
         let embd_bytes = m5_config.vocab_size * m5_config.hidden_size * 2;
-        let pre_embd_snap = read_mem_snapshot();
-        let pre_embd_budget = RamBudgetController::new(opts.max_ram_bytes);
-        let base_load_reserve = pre_embd_budget
-            .load_reserve_bytes(&pre_embd_snap)
-            .max(pre_embd_budget.soft_free_bytes.saturating_add(512 << 20));
-        let need_with_vision = active_cold_bytes
-            .saturating_add(embd_bytes as u64)
-            .saturating_add(vision_host_est)
-            .saturating_add(base_load_reserve);
-        let vision_on_demand = vision_cfg.is_some()
-            && vision_host_est >= (256 << 20)
-            && ((pre_embd_snap.mem_total_bytes > 0
-                && pre_embd_snap.effective_available_bytes() < need_with_vision)
-                || opts.max_ram_bytes.is_some_and(|cap| {
-                    cap < active_cold_bytes
-                        .saturating_add(embd_bytes as u64)
-                        .saturating_add(vision_host_est)
-                }));
-        let vision_eager_est = if vision_on_demand { 0 } else { vision_host_est };
-        let embd_load_reserve = base_load_reserve.max(
-            pre_embd_budget
-                .soft_free_bytes
-                .saturating_add(512 << 20)
-                .saturating_add(vision_eager_est),
+        let (existing_broker_bytes, broker_max_ram) = if let Some(ref hb) = opts.host_memory_broker
+        {
+            (
+                hb.snapshot().total_tracked_bytes() as u64,
+                hb.max_ram_override(),
+            )
+        } else {
+            (0u64, None)
+        };
+        let eff_max_ram = match (opts.max_ram_bytes, broker_max_ram) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let tightness = decide_host_load_tightness(
+            eff_max_ram,
+            existing_broker_bytes,
+            active_cold_bytes,
+            embd_bytes as u64,
+            if vision_cfg.is_some() {
+                vision_host_est
+            } else {
+                0
+            },
         );
-        let need_with_pinned_embd = active_cold_bytes
-            .saturating_add(embd_bytes as u64)
-            .saturating_add(vision_eager_est)
-            .saturating_add(embd_load_reserve);
-        let tight_for_pinned_embd = embd_bytes >= (256 << 20)
-            && ((pre_embd_snap.mem_total_bytes > 0
-                && pre_embd_snap.effective_available_bytes() < need_with_pinned_embd)
-                || opts.max_ram_bytes.is_some_and(|cap| {
-                    cap < active_cold_bytes
-                        .saturating_add(embd_bytes as u64)
-                        .saturating_add(vision_eager_est)
-                }));
+        let vision_on_demand = vision_cfg.is_some() && tightness.vision_on_demand;
+        let vision_eager_est = if vision_on_demand { 0 } else { vision_host_est };
+        let tight_for_pinned_embd = tightness.embd_demand_lru;
         let host_embd = if tight_for_pinned_embd {
             let embd = HostTokenEmbd::open_demand_lru_from_basalt(
                 &basalt,

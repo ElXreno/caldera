@@ -14,7 +14,9 @@ use crate::backend::{
     PrefixParkable, SideTableSchema, SpeculativeBackend, StepBatchItem, VerifyOutcome,
     VisionBackend, VramShrinkable, WarmRamStandby, compute_argmax_and_pmax,
 };
-use crate::common::arena_host::{reclaim_expert_sbs, usable_live_vmm_slabs};
+use crate::common::arena_host::{
+    HostTokenEmbd, decide_host_load_tightness, reclaim_expert_sbs, usable_live_vmm_slabs,
+};
 use crate::common::moe::{
     HostBrokerRegistration, poll_and_sync_promotions_common, seed_expert_cache_to_vram,
 };
@@ -29,8 +31,9 @@ use crate::deepseek_v4::kv::{
     build_ds41_kv_slots, build_ds41_running_state_schema,
 };
 use crate::deepseek_v4::loader::{
-    Ds41GpuLoraSet, Ds41HostTokenEmbd, Ds41HybridExperts, Ds41TrunkDenseGpu, Exl3DiskFallback,
-    init_arena_and_hybrid_experts, load_trunk_dense_gpu, open_engram_if_configured,
+    Ds41GpuLoraSet, Ds41HybridExperts, Ds41MatrixDType, Ds41TrunkDenseGpu, Exl3DiskFallback,
+    init_arena_and_hybrid_experts, inspect_ds41_token_embd, load_ds41_token_embd,
+    load_trunk_dense_gpu, open_engram_if_configured,
 };
 use crate::deepseek_v4::vision::{Ds41VisionEncoder, plan_ds41_image};
 use crate::{CapturedLayerOutput, CapturedTrace, Model, ModelConfig, ModelError};
@@ -41,7 +44,7 @@ use caldera_cuda::{
     WarmRamBundle,
 };
 use caldera_formats::{DeepSeek41EngramReader, DeepSeek41GgufMeta, DenseLoraFile, GgufFile};
-use caldera_hal::{DType, HostMemoryBroker, log_warn, read_mem_snapshot};
+use caldera_hal::{DType, HostMemoryBroker, log_info, log_warn, read_mem_snapshot};
 use caldera_io::{DirectReadPool, SharedUringDiskFallback};
 use caldera_kv::{ExpertCacheBank, K_VICTIM_HALF_LIFE};
 use serde::{Deserialize, Serialize};
@@ -286,7 +289,8 @@ pub struct DeepSeekV4Model {
     lora: Ds41GpuLoraSet,
     lora_file: Option<DenseLoraFile>,
     lora_scale: f32,
-    token_embd: Ds41HostTokenEmbd,
+    token_embd: HostTokenEmbd,
+    token_embd_dtype: Ds41MatrixDType,
     warm_dense_bundle: Arc<WarmRamBundle>,
     warm_slot_snaps: Vec<Ds41WarmSlotSnapshot>,
     is_demoted: Arc<AtomicBool>,
@@ -365,18 +369,67 @@ impl DeepSeekV4Model {
         }
 
         let direct_pool = DirectReadPool::with_workers_arc(16).map_err(CudaError::from)?;
+        let pack = Arc::new(caldera_formats::Exl3PackFile::open(&opts.exl3_experts)?);
+        let active_cold_bytes = pack
+            .entries
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(u64::from(e.bytes)));
+        let token_embd_spec = inspect_ds41_token_embd(&gguf, meta.hidden_size, meta.vocab_size)?;
+        let vision_host_est = opts
+            .mmproj_path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+            .unwrap_or(0);
+        let (existing_broker_bytes, broker_max_ram) = if let Some(ref hb) = opts.host_broker {
+            (
+                hb.snapshot().total_tracked_bytes() as u64,
+                hb.max_ram_override(),
+            )
+        } else {
+            (0u64, None)
+        };
+        let eff_max_ram = match (opts.max_ram_bytes, broker_max_ram) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let tightness = decide_host_load_tightness(
+            eff_max_ram,
+            existing_broker_bytes,
+            active_cold_bytes,
+            token_embd_spec.total_bytes as u64,
+            vision_host_est,
+        );
 
-        let token_embd = Ds41HostTokenEmbd::load(
+        let token_embd_dtype = token_embd_spec.dtype;
+        let token_embd = load_ds41_token_embd(
             &rt,
-            &gguf,
-            &opts.gguf_path,
-            meta.hidden_size,
+            &token_embd_spec,
             meta.vocab_size,
+            token_embd_spec
+                .total_bytes
+                .saturating_add(usize::try_from(active_cold_bytes).unwrap_or(usize::MAX)),
             &direct_pool,
+            tightness.embd_demand_lru,
         )?;
 
         let image_token_id = meta.image_token_id.unwrap_or(128_798);
         let vision = match opts.mmproj_path {
+            Some(ref mp) if tightness.vision_on_demand => {
+                let enc = Ds41VisionEncoder::open_on_demand(
+                    mp,
+                    meta.hidden_size,
+                    image_token_id,
+                    opts.shared_uring.as_ref(),
+                )?;
+                log_info(
+                    "ram",
+                    &format!(
+                        "using on-demand DeepSeek-V4 vision encoder saved_mib={}",
+                        vision_host_est >> 20
+                    ),
+                );
+                Some(enc)
+            }
             Some(ref mp) => Some(Ds41VisionEncoder::load(
                 mp,
                 meta.hidden_size,
@@ -423,7 +476,6 @@ impl DeepSeekV4Model {
             }
         };
 
-        let pack = Arc::new(caldera_formats::Exl3PackFile::open(&opts.exl3_experts)?);
         let max_blob_bytes = pack
             .rate_classes
             .iter()
@@ -547,6 +599,7 @@ impl DeepSeekV4Model {
             dspark_calls: 0,
             dspark_drafted_tokens: 0,
             token_embd,
+            token_embd_dtype,
             dense,
             lora,
             lora_file,
@@ -756,6 +809,7 @@ impl DeepSeekV4Model {
             &self.meta,
             &self.dense,
             &self.token_embd,
+            self.token_embd_dtype,
             &self.lora,
             &mut self.vram_vmm,
             &mut self.arena,
@@ -993,6 +1047,7 @@ impl DeepSeekV4Model {
                     &self.gemm,
                     &self.meta,
                     &self.token_embd,
+                    self.token_embd_dtype,
                     self.dense.output_weight,
                     slot_a,
                     pos_a,
@@ -1018,6 +1073,7 @@ impl DeepSeekV4Model {
                     &self.gemm,
                     &self.meta,
                     &self.token_embd,
+                    self.token_embd_dtype,
                     self.dense.output_weight,
                     slot_b,
                     pos_b,
@@ -1058,6 +1114,7 @@ impl DeepSeekV4Model {
             &self.meta,
             &self.dense,
             &self.token_embd,
+            self.token_embd_dtype,
             &self.lora,
             &mut self.vram_vmm,
             &mut self.arena,
@@ -1453,6 +1510,7 @@ impl ModelBackend for DeepSeekV4Model {
             &self.meta,
             &self.dense,
             &self.token_embd,
+            self.token_embd_dtype,
             &self.lora,
             &mut self.vram_vmm,
             &mut self.arena,
@@ -1511,6 +1569,7 @@ impl ModelBackend for DeepSeekV4Model {
             &self.meta,
             &self.dense,
             &self.token_embd,
+            self.token_embd_dtype,
             &self.lora,
             &mut self.vram_vmm,
             &mut self.arena,
@@ -1597,6 +1656,7 @@ impl ModelBackend for DeepSeekV4Model {
                     &self.meta,
                     &self.dense,
                     &self.token_embd,
+                    self.token_embd_dtype,
                     &self.lora,
                     &mut self.vram_vmm,
                     &mut self.arena,
@@ -1769,6 +1829,7 @@ impl SpeculativeBackend for DeepSeekV4Model {
             &self.gemm,
             &self.meta,
             &self.token_embd,
+            self.token_embd_dtype,
             self.dense.output_weight,
             seq_slot,
             seq_len,
@@ -1833,6 +1894,7 @@ impl SpeculativeBackend for DeepSeekV4Model {
             &self.meta,
             &self.dense,
             &self.token_embd,
+            self.token_embd_dtype,
             &self.lora,
             &mut self.vram_vmm,
             &mut self.arena,

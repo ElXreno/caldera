@@ -1,6 +1,7 @@
 use crate::ModelError;
 use crate::common::arena_host::{
-    DirectExpertSpan, load_host_vmm_direct_spans, usable_live_vmm_slabs,
+    DEFAULT_DEMAND_EMBD_CACHE_ROWS, DirectExpertSpan, HostTokenEmbd, load_host_vmm_direct_spans,
+    usable_live_vmm_slabs,
 };
 use crate::common::moe::{
     HostBrokerRegistration, HostExpertStoreEvictor, InFlightPromotionBatch, SharedBellRegistration,
@@ -24,7 +25,7 @@ use caldera_formats::{
     Exl3ExpertMirrorFile, Exl3PackFile, FormatError, GgufFile, GgufTensorMeta,
     read_expert_rank_bin_checked,
 };
-use caldera_hal::{DType, EvictionTier, RamBudgetController, read_mem_snapshot};
+use caldera_hal::{DType, EvictionTier, RamBudgetController, log_info, read_mem_snapshot};
 use caldera_io::{DIRECT_IO_ALIGN, DirectReadPool, SharedUringDiskFallback};
 use caldera_kv::{ExpertCacheBank, K_VICTIM_HALF_LIFE, SeededSlot};
 use std::collections::HashMap;
@@ -237,90 +238,167 @@ impl Ds41TrunkDenseGpu {
     }
 }
 
-pub struct Ds41HostTokenEmbd {
-    pub backing: PinnedHostMmap,
+pub struct Ds41TokenEmbdSpec {
+    pub shard_path: PathBuf,
+    pub file_offset: u64,
     pub dtype: Ds41MatrixDType,
-    pub hidden_size: usize,
-    pub vocab_size: usize,
     pub row_bytes: usize,
+    pub total_bytes: usize,
 }
 
-impl Ds41HostTokenEmbd {
-    pub fn load(
-        rt: &Arc<CudaRuntime>,
-        gguf: &GgufFile,
-        gguf_path: &Path,
-        hidden_size: usize,
-        vocab_size: usize,
-        direct_pool: &DirectReadPool,
-    ) -> Result<Self, ModelError> {
-        let info = find_tensor(gguf, &["token_embd.weight", "model.embed_tokens.weight"])?;
-        let dtype = Ds41MatrixDType::from_gguf_type(info.ggml_type)?;
-        if info.shape.len() != 2 || info.shape[0] != hidden_size || info.shape[1] != vocab_size {
-            return Err(ModelError::ShapeMismatch(format!(
-                "token_embd.weight expected [{hidden_size}, {vocab_size}], got {:?}",
-                info.shape
-            )));
-        }
-        let row_bytes = dtype.row_bytes(hidden_size)?;
-        let total_bytes = row_bytes
-            .checked_mul(vocab_size)
-            .ok_or_else(|| ModelError::InvalidConfig("token_embd byte size overflow".into()))?;
-        let (shard_path, file_off, _) = gguf.tensor_file_location(&info.name)?;
-        let _ = gguf_path;
-        let mut host = HostMmapBuffer::alloc(total_bytes.max(DIRECT_IO_ALIGN), 0)
-            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
-        if total_bytes >= (8 << 20) {
-            host.prefault_write_parallel(4);
-        }
-        let got = direct_pool
-            .read_spans_parallel(
-                &mut [(
-                    shard_path,
-                    file_off,
-                    &mut host.as_mut_slice()[..total_bytes],
-                )],
-                16,
-            )
-            .map_err(CudaError::from)?;
-        if got != total_bytes {
+pub fn inspect_ds41_token_embd(
+    gguf: &GgufFile,
+    hidden_size: usize,
+    vocab_size: usize,
+) -> Result<Ds41TokenEmbdSpec, ModelError> {
+    let info = find_tensor(gguf, &["token_embd.weight", "model.embed_tokens.weight"])?;
+    let dtype = Ds41MatrixDType::from_gguf_type(info.ggml_type)?;
+    if info.shape.len() != 2 || info.shape[0] != hidden_size || info.shape[1] != vocab_size {
+        return Err(ModelError::ShapeMismatch(format!(
+            "token_embd.weight expected [{hidden_size}, {vocab_size}], got {:?}",
+            info.shape
+        )));
+    }
+    let row_bytes = dtype.row_bytes(hidden_size)?;
+    let total_bytes = row_bytes
+        .checked_mul(vocab_size)
+        .ok_or_else(|| ModelError::InvalidConfig("token_embd byte size overflow".into()))?;
+    let (shard_path, file_offset, _) = gguf.tensor_file_location(&info.name)?;
+    Ok(Ds41TokenEmbdSpec {
+        shard_path: shard_path.to_path_buf(),
+        file_offset,
+        dtype,
+        row_bytes,
+        total_bytes,
+    })
+}
+
+pub fn load_ds41_token_embd(
+    rt: &Arc<CudaRuntime>,
+    spec: &Ds41TokenEmbdSpec,
+    vocab_size: usize,
+    remaining_needed_bytes: usize,
+    direct_pool: &Arc<DirectReadPool>,
+    use_demand_lru: bool,
+) -> Result<HostTokenEmbd, ModelError> {
+    if use_demand_lru {
+        let embd = HostTokenEmbd::open_demand_lru_from_file_span_with_pool(
+            &spec.shard_path,
+            spec.file_offset,
+            vocab_size,
+            spec.row_bytes,
+            DEFAULT_DEMAND_EMBD_CACHE_ROWS,
+            Arc::clone(direct_pool),
+        )?;
+        let cache_mib = embd.host_bytes() >> 20;
+        let saved_mib = spec.total_bytes.saturating_sub(embd.host_bytes()) >> 20;
+        log_info(
+            "ram",
+            &format!("using demand-LRU token_embd cache_mib={cache_mib} saved_mib={saved_mib}"),
+        );
+        Ok(embd)
+    } else {
+        HostTokenEmbd::load_from_file_span_with_pool(
+            rt,
+            &spec.shard_path,
+            spec.file_offset,
+            vocab_size,
+            spec.row_bytes,
+            remaining_needed_bytes,
+            direct_pool,
+        )
+    }
+}
+
+pub fn decode_ds41_token_embd_row(
+    embd: &HostTokenEmbd,
+    dtype: Ds41MatrixDType,
+    hidden_size: usize,
+    token_id: u32,
+    dst: &mut [f32],
+) -> Result<(), ModelError> {
+    let tid = token_id as usize;
+    if tid >= embd.vocab_size() {
+        return Err(ModelError::InvalidConfig(format!(
+            "token_id {token_id} >= vocab_size {}",
+            embd.vocab_size()
+        )));
+    }
+    if dst.len() != hidden_size {
+        return Err(ModelError::ShapeMismatch(format!(
+            "token_embd dst len {} != hidden_size {}",
+            dst.len(),
+            hidden_size
+        )));
+    }
+    let row_bytes = embd.row_bytes();
+    if let Some(bytes) = embd.as_bytes() {
+        let raw = &bytes[tid * row_bytes..(tid + 1) * row_bytes];
+        return dequant_dense_row_to_f32(raw, dtype, hidden_size, dst);
+    }
+    let mut raw = vec![0u8; row_bytes];
+    embd.gather_rows_into(&[token_id], &mut raw)?;
+    dequant_dense_row_to_f32(&raw, dtype, hidden_size, dst)
+}
+
+pub fn decode_ds41_token_embd_rows(
+    embd: &HostTokenEmbd,
+    dtype: Ds41MatrixDType,
+    hidden_size: usize,
+    tokens: &[u32],
+    dst: &mut [f32],
+) -> Result<(), ModelError> {
+    let expected = tokens
+        .len()
+        .checked_mul(hidden_size)
+        .ok_or_else(|| ModelError::InvalidConfig("token_embd batch size overflow".into()))?;
+    if dst.len() != expected {
+        return Err(ModelError::ShapeMismatch(format!(
+            "token_embd dst len {} != expected {}",
+            dst.len(),
+            expected
+        )));
+    }
+    for &tok in tokens {
+        if (tok as usize) >= embd.vocab_size() {
             return Err(ModelError::InvalidConfig(format!(
-                "short token_embd read from {}: got {got} expected {total_bytes}",
-                shard_path.display()
+                "token_id {tok} >= vocab_size {}",
+                embd.vocab_size()
             )));
         }
-        let backing = PinnedHostMmap::register_existing(rt, host)?;
-        Ok(Self {
-            backing,
+    }
+    if tokens.is_empty() {
+        return Ok(());
+    }
+    let row_bytes = embd.row_bytes();
+    if let Some(bytes) = embd.as_bytes() {
+        for (i, &tok) in tokens.iter().enumerate() {
+            let tid = tok as usize;
+            let raw = &bytes[tid * row_bytes..(tid + 1) * row_bytes];
+            dequant_dense_row_to_f32(
+                raw,
+                dtype,
+                hidden_size,
+                &mut dst[i * hidden_size..(i + 1) * hidden_size],
+            )?;
+        }
+        return Ok(());
+    }
+    let raw_bytes = tokens
+        .len()
+        .checked_mul(row_bytes)
+        .ok_or_else(|| ModelError::InvalidConfig("token_embd raw batch size overflow".into()))?;
+    let mut raw = vec![0u8; raw_bytes];
+    embd.gather_rows_into(tokens, &mut raw)?;
+    for i in 0..tokens.len() {
+        dequant_dense_row_to_f32(
+            &raw[i * row_bytes..(i + 1) * row_bytes],
             dtype,
             hidden_size,
-            vocab_size,
-            row_bytes,
-        })
+            &mut dst[i * hidden_size..(i + 1) * hidden_size],
+        )?;
     }
-
-    pub fn host_bytes(&self) -> usize {
-        self.backing.len()
-    }
-
-    pub fn decode_row_into(&self, token_id: u32, dst: &mut [f32]) -> Result<(), ModelError> {
-        let tid = token_id as usize;
-        if tid >= self.vocab_size {
-            return Err(ModelError::InvalidConfig(format!(
-                "token_id {token_id} >= vocab_size {}",
-                self.vocab_size
-            )));
-        }
-        if dst.len() != self.hidden_size {
-            return Err(ModelError::ShapeMismatch(format!(
-                "token_embd dst len {} != hidden_size {}",
-                dst.len(),
-                self.hidden_size
-            )));
-        }
-        let raw = &self.backing.as_bytes()[tid * self.row_bytes..(tid + 1) * self.row_bytes];
-        dequant_dense_row_to_f32(raw, self.dtype, self.hidden_size, dst)
-    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2894,4 +2972,219 @@ pub fn open_engram_if_configured(
     )
     .map_err(|e: FormatError| ModelError::Format(e))?;
     Ok(Some(reader))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use caldera_cpu::{f32_to_bf16, f32_to_f16};
+    use std::fs;
+
+    fn pack_q8_0_row(vals: &[f32]) -> Vec<u8> {
+        assert!(vals.len().is_multiple_of(32));
+        let mut out = Vec::with_capacity((vals.len() / 32) * 34);
+        for blk in vals.as_chunks::<32>().0 {
+            let max_abs = blk.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let d = if max_abs > 0.0 { max_abs / 127.0 } else { 0.0 };
+            let d16 = f32_to_f16(d);
+            let d_real = f16_to_f32(d16);
+            out.extend_from_slice(&d16.to_le_bytes());
+            for &v in blk {
+                let q = if d_real > 0.0 {
+                    (v / d_real).round().clamp(-127.0, 127.0) as i8
+                } else {
+                    0i8
+                };
+                out.push(q as u8);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn host_token_embd_demand_lru_matches_pinned_across_f16_q8_0_and_q6k() {
+        let rt = CudaRuntime::new(0).expect("cuda runtime");
+        let direct_pool = DirectReadPool::with_workers_arc(4).expect("direct pool");
+        let vocab_size = 24usize;
+        let hidden_size = 256usize;
+        let header_pad = 137u64;
+
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_f = || -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((seed >> 40) as f32) / 16777216.0) * 2.0 - 1.0
+        };
+
+        let mut rows_f32 = vec![0.0f32; vocab_size * hidden_size];
+        for v in &mut rows_f32 {
+            *v = next_f() * 1.5;
+        }
+
+        let cases: [(Ds41MatrixDType, Vec<u8>); 4] = [
+            (Ds41MatrixDType::F16, {
+                let mut b = Vec::with_capacity(vocab_size * hidden_size * 2);
+                for &v in &rows_f32 {
+                    b.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+                }
+                b
+            }),
+            (Ds41MatrixDType::Bf16, {
+                let mut b = Vec::with_capacity(vocab_size * hidden_size * 2);
+                for &v in &rows_f32 {
+                    b.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+                }
+                b
+            }),
+            (Ds41MatrixDType::Q8_0, {
+                let mut b = Vec::new();
+                for r in 0..vocab_size {
+                    b.extend_from_slice(&pack_q8_0_row(
+                        &rows_f32[r * hidden_size..(r + 1) * hidden_size],
+                    ));
+                }
+                b
+            }),
+            (Ds41MatrixDType::Q6K, {
+                let mut b = Vec::new();
+                for r in 0..vocab_size {
+                    b.extend_from_slice(&ds41_cpu_quantize_q6_k_row(
+                        &rows_f32[r * hidden_size..(r + 1) * hidden_size],
+                    ));
+                }
+                b
+            }),
+        ];
+
+        let query_batches: [&[u32]; 3] = [
+            &[0, 5, 19, 5, 23, 1],
+            &[2, 3, 4, 6, 7, 8, 9, 10, 11, 12],
+            &[23, 19, 0, 12, 5, 15, 20, 2],
+        ];
+
+        for (ci, (dtype, payload)) in cases.into_iter().enumerate() {
+            let row_bytes = dtype.row_bytes(hidden_size).expect("row_bytes");
+            assert_eq!(payload.len(), vocab_size * row_bytes);
+            let mut file_bytes = vec![0x5au8; header_pad as usize + payload.len() + 19];
+            file_bytes[header_pad as usize..header_pad as usize + payload.len()]
+                .copy_from_slice(&payload);
+            let path = std::env::temp_dir().join(format!(
+                "caldera_ds41_embd_parity_{}_{}.bin",
+                std::process::id(),
+                ci
+            ));
+            fs::write(&path, &file_bytes).expect("write test embd");
+
+            let pinned_uring = HostTokenEmbd::load_from_file_span(
+                &rt, &path, header_pad, vocab_size, row_bytes, 0,
+            )
+            .expect("load pinned via uring");
+            let pinned_pool = HostTokenEmbd::load_from_file_span_with_pool(
+                &rt,
+                &path,
+                header_pad,
+                vocab_size,
+                row_bytes,
+                0,
+                &direct_pool,
+            )
+            .expect("load pinned via pool");
+            let demand = HostTokenEmbd::open_demand_lru_from_file_span_with_pool(
+                &path,
+                header_pad,
+                vocab_size,
+                row_bytes,
+                4,
+                Arc::clone(&direct_pool),
+            )
+            .expect("open demand lru");
+            assert!(!pinned_uring.is_demand_paged());
+            assert!(!pinned_pool.is_demand_paged());
+            assert!(demand.is_demand_paged());
+            assert_eq!(demand.host_bytes(), 4 * row_bytes);
+
+            for batch in query_batches {
+                let mut ref_batch = vec![0.0f32; batch.len() * hidden_size];
+                let mut pool_batch = vec![0.0f32; batch.len() * hidden_size];
+                let mut demand_batch = vec![0.0f32; batch.len() * hidden_size];
+                decode_ds41_token_embd_rows(
+                    &pinned_uring,
+                    dtype,
+                    hidden_size,
+                    batch,
+                    &mut ref_batch,
+                )
+                .expect("decode pinned uring batch");
+                decode_ds41_token_embd_rows(
+                    &pinned_pool,
+                    dtype,
+                    hidden_size,
+                    batch,
+                    &mut pool_batch,
+                )
+                .expect("decode pinned pool batch");
+                decode_ds41_token_embd_rows(&demand, dtype, hidden_size, batch, &mut demand_batch)
+                    .expect("decode demand batch");
+                assert_eq!(pool_batch, ref_batch, "dtype={dtype:?} pool vs uring");
+                assert_eq!(demand_batch, ref_batch, "dtype={dtype:?} demand vs pinned");
+
+                for (i, &tok) in batch.iter().enumerate() {
+                    let mut single_pinned = vec![0.0f32; hidden_size];
+                    let mut single_demand = vec![0.0f32; hidden_size];
+                    decode_ds41_token_embd_row(
+                        &pinned_pool,
+                        dtype,
+                        hidden_size,
+                        tok,
+                        &mut single_pinned,
+                    )
+                    .expect("single pinned");
+                    decode_ds41_token_embd_row(
+                        &demand,
+                        dtype,
+                        hidden_size,
+                        tok,
+                        &mut single_demand,
+                    )
+                    .expect("single demand");
+                    assert_eq!(single_demand, single_pinned);
+                    assert_eq!(
+                        single_demand.as_slice(),
+                        &ref_batch[i * hidden_size..(i + 1) * hidden_size]
+                    );
+                }
+            }
+
+            let mut oob = vec![0.0f32; hidden_size];
+            assert!(
+                decode_ds41_token_embd_row(
+                    &demand,
+                    dtype,
+                    hidden_size,
+                    vocab_size as u32,
+                    &mut oob
+                )
+                .is_err()
+            );
+            assert!(
+                HostTokenEmbd::load_from_file_span(&rt, &path, header_pad, vocab_size, 0, 0)
+                    .is_err()
+            );
+            assert!(
+                HostTokenEmbd::load_from_file_span_with_pool(
+                    &rt,
+                    &path,
+                    header_pad,
+                    vocab_size,
+                    0,
+                    0,
+                    &direct_pool,
+                )
+                .is_err()
+            );
+
+            let _ = fs::remove_file(&path);
+        }
+    }
 }

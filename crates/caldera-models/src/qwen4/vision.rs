@@ -935,4 +935,134 @@ mod tests {
         let next_text_token_idx = 5 + (n as i32);
         assert_eq!(next_text_token_idx + delta, 8);
     }
+
+    #[test]
+    fn qwen3vl_vision_open_on_demand_matches_eager_bit_for_bit() {
+        let rt = CudaRuntime::new(0).unwrap();
+        let gemm = NvrtcGemmBackend::new(&rt, None).unwrap();
+        let broker = VramBroker::new(
+            &rt,
+            caldera_cuda::VramBrokerConfig {
+                budget_bytes: Some(64 << 20),
+                headroom_bytes: 0,
+                slab_bytes: 2 << 20,
+                enforce_live_headroom: false,
+            },
+        )
+        .unwrap();
+
+        let cfg = Qwen4VisionConfig {
+            image_size: 128,
+            patch_size: 8,
+            merge_size: 2,
+            e_dim: 64,
+            heads: 4,
+            hd: 16,
+            f_dim: 128,
+            eps: 1e-6,
+            pos_grid: 4,
+            num_layers: 2,
+            target_hidden: 96,
+        };
+        let mmproj = build_synthetic_mmproj(cfg);
+        let gguf_path = std::env::temp_dir().join(format!(
+            "caldera_qwen3vl_ondemand_{}.gguf",
+            std::process::id()
+        ));
+        std::fs::write(&gguf_path, &mmproj).unwrap();
+
+        let span_off = 517u64;
+        let mut container = vec![0xabu8; span_off as usize + mmproj.len() + 33];
+        container[span_off as usize..span_off as usize + mmproj.len()].copy_from_slice(&mmproj);
+        let container_path = std::env::temp_dir().join(format!(
+            "caldera_qwen3vl_ondemand_span_{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&container_path, &container).unwrap();
+
+        let params_path = read_mmproj_plan_params_from_path(&gguf_path).unwrap();
+        let params_span =
+            read_mmproj_plan_params_from_span(&container_path, span_off, mmproj.len()).unwrap();
+        assert_eq!(
+            params_path,
+            (cfg.image_size, cfg.patch_size, cfg.merge_size)
+        );
+        assert_eq!(params_span, params_path);
+
+        let mut eager_path =
+            Qwen4VisionEncoder::load_from_gguf_path(&rt, &gguf_path, cfg.target_hidden, None)
+                .unwrap();
+        let mut eager_span = Qwen4VisionEncoder::load_from_span(
+            &rt,
+            &container_path,
+            span_off,
+            mmproj.len(),
+            cfg.target_hidden,
+            None,
+        )
+        .unwrap();
+        let mut od_path = Qwen4VisionEncoder::open_on_demand_from_gguf_path(
+            &rt,
+            &gguf_path,
+            cfg.target_hidden,
+            None,
+        )
+        .unwrap();
+        let mut od_span = Qwen4VisionEncoder::open_on_demand_from_span(
+            &rt,
+            &container_path,
+            span_off,
+            mmproj.len(),
+            cfg.target_hidden,
+            None,
+        )
+        .unwrap();
+
+        assert!(!eager_path.is_on_demand());
+        assert!(!eager_span.is_on_demand());
+        assert!(eager_path.host_pinned_bytes() > 0);
+        assert!(eager_span.host_pinned_bytes() > 0);
+        assert!(od_path.is_on_demand());
+        assert!(od_span.is_on_demand());
+        assert_eq!(od_path.host_pinned_bytes(), 0);
+        assert_eq!(od_span.host_pinned_bytes(), 0);
+
+        let img = synthetic_image(64, 48);
+        let plan = plan_image(
+            img.width,
+            img.height,
+            cfg.image_size,
+            cfg.patch_size,
+            cfg.merge_size,
+        )
+        .unwrap();
+
+        let out_eager_path = eager_path.encode_decoded(&gemm, &img, plan, None).unwrap();
+        let out_eager_span = eager_span.encode_decoded(&gemm, &img, plan, None).unwrap();
+        let out_od_path = od_path.encode_decoded(&gemm, &img, plan, None).unwrap();
+        let out_od_span = od_span
+            .encode_decoded_with_broker(&broker, &gemm, &img, plan)
+            .unwrap();
+
+        assert_eq!(od_path.host_pinned_bytes(), 0);
+        assert_eq!(od_span.host_pinned_bytes(), 0);
+        assert_eq!(broker.snapshot().transient_slabs, 0);
+
+        let assert_exact = |label: &str, got: &[f32], expected: &[f32]| {
+            assert_eq!(got.len(), expected.len(), "{label}: length mismatch");
+            for (i, (&a, &b)) in got.iter().zip(expected.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "{label}: bit mismatch at {i}: got={a} expected={b}"
+                );
+            }
+        };
+        assert_exact("eager_span vs eager_path", &out_eager_span, &out_eager_path);
+        assert_exact("od_path vs eager_path", &out_od_path, &out_eager_path);
+        assert_exact("od_span vs eager_path", &out_od_span, &out_eager_path);
+
+        let _ = std::fs::remove_file(&gguf_path);
+        let _ = std::fs::remove_file(&container_path);
+    }
 }

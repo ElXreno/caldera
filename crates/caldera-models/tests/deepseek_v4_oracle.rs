@@ -21,7 +21,7 @@ use caldera_models::backend::{
 use caldera_models::common::vision::decode_image_bytes;
 use caldera_models::deepseek_v4::dspark::DSPARK_DEFAULT_NOISE_TOKEN_ID;
 use caldera_models::deepseek_v4::vision::{
-    Ds41VisionConfig, plan_ds41_image, preprocess_ds41_patches,
+    Ds41CpuVisionRef, Ds41VisionConfig, Ds41VisionEncoder, plan_ds41_image, preprocess_ds41_patches,
 };
 use caldera_models::{CpuDeepSeekV4Ref, DeepSeekV4LoadOptions, DeepSeekV4Model, ModelError};
 use image::{ImageFormat, RgbImage};
@@ -2002,7 +2002,9 @@ fn oracle_vision_plan_encode_cpu_parity_vl_routing_engram_dead_and_zero_idle_vra
     let grid_plan =
         plan_ds41_image(decoded_img.width, decoded_img.height, &enc_ref.cfg).expect("grid plan");
     let patches = preprocess_ds41_patches(&decoded_img, grid_plan, enc_ref.cfg.patch_size);
-    let cpu_vis = enc_ref.cpu_reference().forward_patches(&patches, grid_plan);
+    let cpu_vis_ref = Ds41CpuVisionRef::load(&bundle.mmproj_path, 256, bundle.image_token_id, None)
+        .expect("load cpu vision ref");
+    let cpu_vis = cpu_vis_ref.forward_patches(&patches, grid_plan);
     let vis_cos = cosine_similarity(&encoded.embeddings_f32, &cpu_vis);
     assert!(
         vis_cos >= 0.9999,
@@ -2064,6 +2066,64 @@ fn oracle_vision_plan_encode_cpu_parity_vl_routing_engram_dead_and_zero_idle_vra
     let (g_top, _) = compute_argmax_and_pmax(&gpu_mm.logits[last_off..last_off + v], &[]);
     let (c_top, _) = compute_argmax_and_pmax(&cpu_mm.logits[last_off..last_off + v], &[]);
     assert_eq!(g_top, c_top);
+}
+
+#[test]
+fn deepseek_v4_vision_on_demand_matches_eager_bit_for_bit() {
+    let bundle = build_synthetic_ds41_bundle("vision_on_demand");
+    let rt = CudaRuntime::new(0).expect("cuda runtime");
+    let ds41 = DeepSeekV4Kernels::load(&rt, None).expect("ds41 kernels");
+    let sm89 = Sm89Kernels::load(&rt, None).expect("sm89 kernels");
+    let gemm = NvrtcGemmBackend::new(&rt, None).expect("gemm");
+    let broker = VramBroker::new(
+        &rt,
+        VramBrokerConfig {
+            budget_bytes: Some(4 * VRAM_BROKER_SLAB_BYTES),
+            headroom_bytes: 0,
+            slab_bytes: VRAM_BROKER_SLAB_BYTES,
+            enforce_live_headroom: false,
+        },
+    )
+    .expect("vram broker");
+
+    let eager = Ds41VisionEncoder::load(&bundle.mmproj_path, 256, bundle.image_token_id, None)
+        .expect("load eager ds41 vision");
+    let on_demand =
+        Ds41VisionEncoder::open_on_demand(&bundle.mmproj_path, 256, bundle.image_token_id, None)
+            .expect("open on-demand ds41 vision");
+
+    assert!(!eager.is_on_demand());
+    assert!(eager.host_bytes() > 0);
+    assert!(on_demand.is_on_demand());
+    assert_eq!(on_demand.host_bytes(), 0);
+    assert_eq!(on_demand.cfg, eager.cfg);
+
+    let png = build_synthetic_png(84, 84);
+    let decoded = decode_image_bytes(&png).expect("decode png");
+    let plan = plan_ds41_image(decoded.width, decoded.height, &eager.cfg).expect("plan");
+    assert_eq!(
+        on_demand.required_transient_bytes(plan),
+        eager.required_transient_bytes(plan)
+    );
+    let patches = preprocess_ds41_patches(&decoded, plan, eager.cfg.patch_size);
+
+    let out_eager = eager
+        .encode_patches_with_broker(&rt, &ds41, &sm89, &gemm, &broker, &patches, plan)
+        .expect("eager encode");
+    let out_on_demand = on_demand
+        .encode_patches_with_broker(&rt, &ds41, &sm89, &gemm, &broker, &patches, plan)
+        .expect("on-demand encode");
+
+    assert_eq!(on_demand.host_bytes(), 0);
+    assert_eq!(broker.snapshot().transient_slabs, 0);
+    assert_eq!(out_on_demand.len(), out_eager.len());
+    for (i, (&a, &b)) in out_on_demand.iter().zip(out_eager.iter()).enumerate() {
+        assert_eq!(
+            a.to_bits(),
+            b.to_bits(),
+            "bit mismatch at index {i}: on_demand={a} eager={b}"
+        );
+    }
 }
 
 #[test]

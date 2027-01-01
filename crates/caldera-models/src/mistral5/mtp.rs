@@ -682,7 +682,7 @@ impl Mistral5Model {
                     let gather_slice =
                         &mut self.mtp_draft_embd_host.as_bytes_mut()[..batch * e * 2];
                     self.host_embd
-                        .gather_rows_into(&cur_toks[..batch], gather_slice);
+                        .gather_rows_into(&cur_toks[..batch], gather_slice)?;
                 }
                 self.rt.copy_htod_pinned_async(
                     self.scratch.embd_bf16,
@@ -1331,7 +1331,7 @@ impl Mistral5Model {
         {
             let gather_slice =
                 &mut self.embd_gather_host.as_bytes_mut()[embd_off..embd_off + e * 2];
-            self.host_embd.gather_rows_into(&[tok], gather_slice);
+            self.host_embd.gather_rows_into(&[tok], gather_slice)?;
         }
         self.rt.copy_htod_pinned_async(
             self.scratch.embd_bf16,
@@ -1654,7 +1654,7 @@ impl Mistral5Model {
                 {
                     let gather_slice = &mut self.mtp_draft_embd_host.as_bytes_mut()[..b * e * 2];
                     self.host_embd
-                        .gather_rows_into(&tokens[off..off + b], gather_slice);
+                        .gather_rows_into(&tokens[off..off + b], gather_slice)?;
                 }
                 self.rt.copy_htod_pinned_async(
                     self.scratch.embd_bf16,
@@ -1667,7 +1667,7 @@ impl Mistral5Model {
                 {
                     let gather_slice = &mut self.embd_gather_host.as_bytes_mut()[..b * e * 2];
                     self.host_embd
-                        .gather_rows_into(&tokens[off..off + b], gather_slice);
+                        .gather_rows_into(&tokens[off..off + b], gather_slice)?;
                 }
                 self.rt.copy_htod_pinned_async(
                     self.scratch.embd_bf16,

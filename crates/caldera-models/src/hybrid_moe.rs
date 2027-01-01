@@ -4,6 +4,7 @@ use crate::backend::{
     SideTableSchema, SpeculativeBackend, VerifyOutcome, VisionBackend, VramShrinkable,
     WarmRamStandby, compute_argmax_and_pmax,
 };
+use crate::common::arena_host::decide_host_load_tightness;
 use crate::common::dflash2::tree_primary_chain;
 use crate::common::graph::ModelGraphCache;
 use crate::common::moe::{
@@ -55,7 +56,9 @@ use caldera_formats::{
     BASALT_TYPE_NVFP4_GGML, GgufFile, GgufQwen4ExpPleMeta, GgufValue, GgufValueType, HfModelFamily,
     WeightFormat, fp8_e4m3_to_f32,
 };
-use caldera_hal::{DType, EvictionTier, HostMemoryBroker, read_mem_snapshot, system_page_size};
+use caldera_hal::{
+    DType, EvictionTier, HostMemoryBroker, log_info, read_mem_snapshot, system_page_size,
+};
 use caldera_io::SharedUringDiskFallback;
 use caldera_kv::{
     CachePhase, ExpertCacheBank, ExpertCacheTelemetry, K_ADMIT_USES, K_VICTIM_HALF_LIFE,
@@ -4152,18 +4155,60 @@ impl HybridMoeGgufModel {
                 let resolved_mmproj = resolve_mmproj_path(req_mmproj)?;
                 let mmproj_len = std::fs::metadata(&resolved_mmproj).map_or(0, |m| m.len());
                 let plan_params = read_mmproj_plan_params_from_path(&resolved_mmproj)?;
-                let enc = Qwen3VlVisionEncoder::load_from_gguf_path(
-                    &rt,
-                    &resolved_mmproj,
-                    meta.model_config.hidden_size,
-                    None,
-                )?;
+                let expert_blob_est = expert_specs.iter().map(|s| s.blob_bytes).max().unwrap_or(0);
+                let cold_experts_est = (expert_specs.len() as u64)
+                    .saturating_mul(meta.num_experts as u64)
+                    .saturating_mul(expert_blob_est as u64);
+                let (broker_tracked, broker_max_ram) = if let Some(ref hb) = opts.host_memory_broker
+                {
+                    (
+                        hb.snapshot().total_tracked_bytes() as u64,
+                        hb.max_ram_override(),
+                    )
+                } else {
+                    (0u64, None)
+                };
+                let eff_max_ram = match (opts.max_ram_bytes.map(|b| b as u64), broker_max_ram) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                let tightness = decide_host_load_tightness(
+                    eff_max_ram,
+                    broker_tracked.saturating_add(ple_host_bytes as u64),
+                    cold_experts_est,
+                    0,
+                    mmproj_len,
+                );
+                let (enc, load_b) = if tightness.vision_on_demand {
+                    let e = Qwen3VlVisionEncoder::open_on_demand_from_gguf_path(
+                        &rt,
+                        &resolved_mmproj,
+                        meta.model_config.hidden_size,
+                        None,
+                    )?;
+                    log_info(
+                        "ram",
+                        &format!(
+                            "using on-demand Qwen3-VL vision encoder saved_mib={}",
+                            mmproj_len >> 20
+                        ),
+                    );
+                    (e, 0u64)
+                } else {
+                    let e = Qwen3VlVisionEncoder::load_from_gguf_path(
+                        &rt,
+                        &resolved_mmproj,
+                        meta.model_config.hidden_size,
+                        None,
+                    )?;
+                    (e, mmproj_len)
+                };
                 let pinned_bytes = enc.host_pinned_bytes();
                 (
                     Some(Arc::new(Mutex::new(enc))),
                     Some(plan_params),
                     pinned_bytes,
-                    mmproj_len,
+                    load_b,
                 )
             } else {
                 (None, None, 0usize, 0u64)

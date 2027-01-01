@@ -11,7 +11,7 @@ use caldera_cuda::{
     PinnedHostMmap, TwoSidedSuperblockArena, VramBroker,
 };
 use caldera_formats::{BasaltFile, BasaltTensorMeta, ExpertsLayout};
-use caldera_hal::{DType, RamBudgetController, log_warn, read_mem_snapshot};
+use caldera_hal::{DType, MemSnapshot, RamBudgetController, log_warn, read_mem_snapshot};
 use caldera_io::{
     DIRECT_IO_ALIGN, DirectFile, DirectReadPool, DirectUringReader, SharedUringDiskFallback,
     SpanPostCallback,
@@ -1162,6 +1162,71 @@ pub fn load_host_vmm_direct_spans(
     Ok(total_bytes)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostLoadTightness {
+    pub vision_on_demand: bool,
+    pub embd_demand_lru: bool,
+}
+
+pub fn decide_host_load_tightness_with_snap(
+    snap: &MemSnapshot,
+    max_ram_bytes: Option<u64>,
+    already_allocated_bytes: u64,
+    remaining_cold_bytes: u64,
+    embd_bytes: u64,
+    vision_host_est: u64,
+) -> HostLoadTightness {
+    let budget = RamBudgetController::new(max_ram_bytes);
+    let base_load_reserve = budget
+        .load_reserve_bytes(snap)
+        .max(budget.soft_free_bytes.saturating_add(512 << 20));
+    let need_with_vision = remaining_cold_bytes
+        .saturating_add(embd_bytes)
+        .saturating_add(vision_host_est)
+        .saturating_add(base_load_reserve);
+    let cap_need_with_vision = already_allocated_bytes
+        .saturating_add(remaining_cold_bytes)
+        .saturating_add(embd_bytes)
+        .saturating_add(vision_host_est);
+    let vision_on_demand = vision_host_est >= (256 << 20)
+        && ((snap.mem_total_bytes > 0 && snap.effective_available_bytes() < need_with_vision)
+            || max_ram_bytes.is_some_and(|cap| cap < cap_need_with_vision));
+    let vision_eager_est = if vision_on_demand { 0 } else { vision_host_est };
+    let need_with_pinned_embd = remaining_cold_bytes
+        .saturating_add(embd_bytes)
+        .saturating_add(vision_eager_est)
+        .saturating_add(base_load_reserve);
+    let cap_need_with_pinned_embd = already_allocated_bytes
+        .saturating_add(remaining_cold_bytes)
+        .saturating_add(embd_bytes)
+        .saturating_add(vision_eager_est);
+    let embd_demand_lru = embd_bytes >= (256 << 20)
+        && ((snap.mem_total_bytes > 0 && snap.effective_available_bytes() < need_with_pinned_embd)
+            || max_ram_bytes.is_some_and(|cap| cap < cap_need_with_pinned_embd));
+    HostLoadTightness {
+        vision_on_demand,
+        embd_demand_lru,
+    }
+}
+
+pub fn decide_host_load_tightness(
+    max_ram_bytes: Option<u64>,
+    already_allocated_bytes: u64,
+    remaining_cold_bytes: u64,
+    embd_bytes: u64,
+    vision_host_est: u64,
+) -> HostLoadTightness {
+    let snap = read_mem_snapshot();
+    decide_host_load_tightness_with_snap(
+        &snap,
+        max_ram_bytes,
+        already_allocated_bytes,
+        remaining_cold_bytes,
+        embd_bytes,
+        vision_host_est,
+    )
+}
+
 pub const DEFAULT_DEMAND_EMBD_CACHE_ROWS: usize = 4096;
 
 struct DemandEmbdLru {
@@ -1186,6 +1251,35 @@ impl DemandEmbdLru {
         row_bytes: usize,
         cache_rows: usize,
     ) -> Result<Self, ModelError> {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 8);
+        let direct_pool = DirectReadPool::with_workers_arc(workers)
+            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+        Self::open_with_pool(
+            path,
+            file_offset,
+            vocab_size,
+            row_bytes,
+            cache_rows,
+            direct_pool,
+        )
+    }
+
+    fn open_with_pool(
+        path: &Path,
+        file_offset: u64,
+        vocab_size: usize,
+        row_bytes: usize,
+        cache_rows: usize,
+        direct_pool: Arc<DirectReadPool>,
+    ) -> Result<Self, ModelError> {
+        if row_bytes == 0 {
+            return Err(ModelError::InvalidConfig(
+                "token_embd row_bytes must be non-zero".into(),
+            ));
+        }
         let total_bytes = (vocab_size as u64)
             .checked_mul(row_bytes as u64)
             .ok_or_else(|| ModelError::InvalidConfig("token_embd byte size overflow".into()))?;
@@ -1204,12 +1298,6 @@ impl DemandEmbdLru {
         let storage_bytes = cap_rows.checked_mul(row_bytes).ok_or_else(|| {
             ModelError::InvalidConfig("token_embd LRU cache size overflow".into())
         })?;
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(2, 8);
-        let direct_pool = DirectReadPool::with_workers_arc(workers)
-            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
         Ok(Self {
             path: path.to_path_buf(),
             file_offset,
@@ -1259,8 +1347,17 @@ impl DemandEmbdLru {
         self.storage[off..off + self.row_bytes].copy_from_slice(row);
     }
 
-    fn gather_rows_into(&mut self, tokens: &[u32], dst: &mut [u8]) {
+    fn gather_rows_into(&mut self, tokens: &[u32], dst: &mut [u8]) -> Result<(), ModelError> {
         let row_bytes = self.row_bytes;
+        let needed = tokens.len().checked_mul(row_bytes).ok_or_else(|| {
+            ModelError::InvalidConfig("token_embd gather byte count overflow".into())
+        })?;
+        if dst.len() < needed {
+            return Err(ModelError::ShapeMismatch(format!(
+                "token_embd gather dst len {} < needed {needed}",
+                dst.len()
+            )));
+        }
         let mut misses: Vec<(usize, u32)> = Vec::new();
         let mut unique_toks: Vec<u32> = Vec::new();
         for (i, &tok) in tokens.iter().enumerate() {
@@ -1279,11 +1376,14 @@ impl DemandEmbdLru {
             }
         }
         if unique_toks.is_empty() {
-            return;
+            return Ok(());
         }
         unique_toks.sort_unstable();
         unique_toks.dedup();
-        let mut miss_buf = vec![0u8; unique_toks.len() * row_bytes];
+        let expected_bytes = unique_toks.len().checked_mul(row_bytes).ok_or_else(|| {
+            ModelError::InvalidConfig("token_embd miss buffer byte count overflow".into())
+        })?;
+        let mut miss_buf = vec![0u8; expected_bytes];
         let path = self.path.as_path();
         let base_off = self.file_offset;
         let row_u64 = row_bytes as u64;
@@ -1293,15 +1393,23 @@ impl DemandEmbdLru {
             .map(|(idx, slice)| (path, base_off + (unique_toks[idx] as u64) * row_u64, slice))
             .collect();
         let target_parts = spans.len().clamp(1, 32);
-        if let Err(e) = self
+        let got = match self
             .direct_pool
             .read_spans_parallel(&mut spans, target_parts)
         {
-            log_warn("ram", &format!("demand-LRU token_embd read failed: {e}"));
-            for (dst_idx, _) in misses {
-                dst[dst_idx * row_bytes..(dst_idx + 1) * row_bytes].fill(0);
+            Ok(n) => n,
+            Err(e) => {
+                log_warn("ram", &format!("demand-LRU token_embd read failed: {e}"));
+                return Err(ModelError::InvalidConfig(format!(
+                    "demand-LRU token_embd read failed: {e}"
+                )));
             }
-            return;
+        };
+        if got != expected_bytes {
+            let msg =
+                format!("short demand-LRU token_embd read: got {got} expected {expected_bytes}");
+            log_warn("ram", &msg);
+            return Err(ModelError::InvalidConfig(msg));
         }
         for (dst_idx, tok) in misses {
             let pos = unique_toks
@@ -1315,6 +1423,7 @@ impl DemandEmbdLru {
             let row = &miss_buf[pos * row_bytes..(pos + 1) * row_bytes];
             self.insert(tok, row);
         }
+        Ok(())
     }
 }
 
@@ -1393,6 +1502,29 @@ impl HostTokenEmbd {
         })
     }
 
+    pub fn open_demand_lru_from_file_span_with_pool(
+        path: &Path,
+        file_offset: u64,
+        vocab_size: usize,
+        row_bytes: usize,
+        cache_rows: usize,
+        direct_pool: Arc<DirectReadPool>,
+    ) -> Result<Self, ModelError> {
+        let lru = DemandEmbdLru::open_with_pool(
+            path,
+            file_offset,
+            vocab_size,
+            row_bytes,
+            cache_rows,
+            direct_pool,
+        )?;
+        Ok(Self {
+            backing: TokenEmbdBacking::DemandLru(Mutex::new(lru)),
+            row_bytes,
+            vocab_size,
+        })
+    }
+
     pub fn load_from_file_span(
         rt: impl CudaRuntimeRef,
         path: &Path,
@@ -1401,34 +1533,97 @@ impl HostTokenEmbd {
         row_bytes: usize,
         remaining_needed_bytes: usize,
     ) -> Result<Self, ModelError> {
+        if row_bytes == 0 {
+            return Err(ModelError::InvalidConfig(
+                "token_embd row_bytes must be non-zero".into(),
+            ));
+        }
         let rt = rt.into_runtime_arc();
-        let total_bytes = vocab_size * row_bytes;
+        let total_bytes = vocab_size
+            .checked_mul(row_bytes)
+            .ok_or_else(|| ModelError::InvalidConfig("token_embd byte size overflow".into()))?;
         let mut backing =
             HostMmapBuffer::alloc(total_bytes.max(DIRECT_IO_ALIGN), remaining_needed_bytes)
                 .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
-        let file = DirectFile::open_readonly(path)
-            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
-        if total_bytes >= (8 << 20) {
-            let n_threads = std::thread::available_parallelism()
-                .map(|n| n.get().saturating_sub(1))
-                .unwrap_or(4)
-                .clamp(1, 6);
-            backing.prefault_write_parallel(n_threads);
+        if total_bytes > 0 {
+            let file = DirectFile::open_readonly(path)
+                .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+            if total_bytes >= (8 << 20) {
+                let n_threads = std::thread::available_parallelism()
+                    .map(|n| n.get().saturating_sub(1))
+                    .unwrap_or(4)
+                    .clamp(1, 6);
+                backing.prefault_write_parallel(n_threads);
+            }
+            let staging_cap = if file_offset.is_multiple_of(DIRECT_IO_ALIGN as u64) {
+                64 << 10
+            } else {
+                4 << 20
+            };
+            let mut ring = DirectUringReader::new(32, staging_cap)
+                .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+            let got = ring
+                .read_into_mmap(&file, file_offset, &mut backing, 0, total_bytes)
+                .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+            if got != total_bytes {
+                return Err(ModelError::InvalidConfig(
+                    "short read loading token_embd".into(),
+                ));
+            }
         }
-        let staging_cap = if file_offset.is_multiple_of(DIRECT_IO_ALIGN as u64) {
-            64 << 10
-        } else {
-            4 << 20
-        };
-        let mut ring = DirectUringReader::new(32, staging_cap)
-            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
-        let got = ring
-            .read_into_mmap(&file, file_offset, &mut backing, 0, total_bytes)
-            .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
-        if got != total_bytes {
+        let backing = PinnedHostMmap::register_existing_mapped(rt, backing)?;
+        Ok(Self {
+            backing: TokenEmbdBacking::Pinned(backing),
+            row_bytes,
+            vocab_size,
+        })
+    }
+
+    pub fn load_from_file_span_with_pool(
+        rt: impl CudaRuntimeRef,
+        path: &Path,
+        file_offset: u64,
+        vocab_size: usize,
+        row_bytes: usize,
+        remaining_needed_bytes: usize,
+        direct_pool: &DirectReadPool,
+    ) -> Result<Self, ModelError> {
+        if row_bytes == 0 {
             return Err(ModelError::InvalidConfig(
-                "short read loading token_embd".into(),
+                "token_embd row_bytes must be non-zero".into(),
             ));
+        }
+        let rt = rt.into_runtime_arc();
+        let total_bytes = vocab_size
+            .checked_mul(row_bytes)
+            .ok_or_else(|| ModelError::InvalidConfig("token_embd byte size overflow".into()))?;
+        let mut backing =
+            HostMmapBuffer::alloc(total_bytes.max(DIRECT_IO_ALIGN), remaining_needed_bytes)
+                .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+        if total_bytes > 0 {
+            if total_bytes >= (8 << 20) {
+                let n_threads = std::thread::available_parallelism()
+                    .map(|n| n.get().saturating_sub(1))
+                    .unwrap_or(4)
+                    .clamp(1, 6);
+                backing.prefault_write_parallel(n_threads);
+            }
+            let got = direct_pool
+                .read_spans_parallel(
+                    &mut [(
+                        path,
+                        file_offset,
+                        &mut backing.as_mut_slice()[..total_bytes],
+                    )],
+                    16,
+                )
+                .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
+            if got != total_bytes {
+                return Err(ModelError::InvalidConfig(format!(
+                    "short token_embd read from {}: got {got} expected {total_bytes}",
+                    path.display()
+                )));
+            }
         }
         let backing = PinnedHostMmap::register_existing_mapped(rt, backing)?;
         Ok(Self {
@@ -1481,7 +1676,16 @@ impl HostTokenEmbd {
         }
     }
 
-    pub fn gather_rows_into(&self, tokens: &[u32], dst: &mut [u8]) {
+    pub fn gather_rows_into(&self, tokens: &[u32], dst: &mut [u8]) -> Result<(), ModelError> {
+        let needed = tokens.len().checked_mul(self.row_bytes).ok_or_else(|| {
+            ModelError::InvalidConfig("token_embd gather byte count overflow".into())
+        })?;
+        if dst.len() < needed {
+            return Err(ModelError::ShapeMismatch(format!(
+                "token_embd gather dst len {} < needed {needed}",
+                dst.len()
+            )));
+        }
         match &self.backing {
             TokenEmbdBacking::Pinned(b) => {
                 let bytes = b.as_bytes();
@@ -1495,10 +1699,11 @@ impl HostTokenEmbd {
                         out.fill(0);
                     }
                 }
+                Ok(())
             }
             TokenEmbdBacking::DemandLru(m) => {
                 let mut guard = m.lock().unwrap_or_else(|e| e.into_inner());
-                guard.gather_rows_into(tokens, dst);
+                guard.gather_rows_into(tokens, dst)
             }
         }
     }
@@ -1823,7 +2028,7 @@ mod tests {
 
         let check_batch = |toks: &[u32]| {
             let mut got = vec![0xaau8; toks.len() * row_bytes];
-            embd.gather_rows_into(toks, &mut got);
+            embd.gather_rows_into(toks, &mut got).unwrap();
             for (i, &tok) in toks.iter().enumerate() {
                 let got_row = &got[i * row_bytes..(i + 1) * row_bytes];
                 if (tok as usize) < vocab_size {
@@ -1839,6 +2044,150 @@ mod tests {
         check_batch(&[1, 3, 2, 0, 4, 5, 6, 7, 8, 9, 10, 11]);
         check_batch(&[11, 10, 0, 3, 15, 16, 11]);
 
+        let mut short_dst = vec![0u8; row_bytes - 1];
+        assert!(matches!(
+            embd.gather_rows_into(&[0], &mut short_dst),
+            Err(ModelError::ShapeMismatch(_))
+        ));
+
+        assert!(
+            HostTokenEmbd::open_demand_lru_from_file_span(&path, header_pad, vocab_size, 0, 4)
+                .is_err()
+        );
+
+        let truncated_path = std::env::temp_dir().join(format!(
+            "caldera_demand_embd_trunc_{}.bin",
+            std::process::id()
+        ));
+        fs::write(&truncated_path, &file_bytes).unwrap();
+        let embd_trunc = HostTokenEmbd::open_demand_lru_from_file_span(
+            &truncated_path,
+            header_pad,
+            vocab_size,
+            row_bytes,
+            4,
+        )
+        .unwrap();
+        fs::write(&truncated_path, &file_bytes[..header_pad as usize]).unwrap();
+        let mut trunc_dst = vec![0x77u8; row_bytes];
+        assert!(embd_trunc.gather_rows_into(&[2], &mut trunc_dst).is_err());
+
+        let _ = fs::remove_file(&truncated_path);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn host_load_tightness_selects_eager_when_ample_and_demand_when_tight() {
+        let ample_snap = MemSnapshot {
+            mem_total_bytes: 96 << 30,
+            mem_available_bytes: 84 << 30,
+            ..Default::default()
+        };
+        let ample = decide_host_load_tightness_with_snap(
+            &ample_snap,
+            None,
+            0,
+            58 << 30,
+            1500 << 20,
+            928 << 20,
+        );
+        assert!(!ample.vision_on_demand);
+        assert!(!ample.embd_demand_lru);
+
+        let cold = 40u64 << 30;
+        let embd = 1500u64 << 20;
+        let vision = 2u64 << 30;
+        let probe_snap = MemSnapshot {
+            mem_total_bytes: 64 << 30,
+            mem_available_bytes: 55 << 30,
+            ..Default::default()
+        };
+        let ctrl = RamBudgetController::new(None);
+        let base_reserve = ctrl
+            .load_reserve_bytes(&probe_snap)
+            .max(ctrl.soft_free_bytes.saturating_add(512 << 20));
+        let exact_both_eager = cold + embd + vision + base_reserve;
+        let boundary_both_eager = decide_host_load_tightness_with_snap(
+            &MemSnapshot {
+                mem_total_bytes: 64 << 30,
+                mem_available_bytes: exact_both_eager,
+                ..Default::default()
+            },
+            None,
+            0,
+            cold,
+            embd,
+            vision,
+        );
+        assert!(!boundary_both_eager.vision_on_demand);
+        assert!(!boundary_both_eager.embd_demand_lru);
+
+        let boundary_vision_only = decide_host_load_tightness_with_snap(
+            &MemSnapshot {
+                mem_total_bytes: 64 << 30,
+                mem_available_bytes: exact_both_eager - 1,
+                ..Default::default()
+            },
+            None,
+            0,
+            cold,
+            embd,
+            vision,
+        );
+        assert!(boundary_vision_only.vision_on_demand);
+        assert!(!boundary_vision_only.embd_demand_lru);
+
+        let boundary_both_demand = decide_host_load_tightness_with_snap(
+            &MemSnapshot {
+                mem_total_bytes: 64 << 30,
+                mem_available_bytes: cold + embd + base_reserve - 1,
+                ..Default::default()
+            },
+            None,
+            0,
+            cold,
+            embd,
+            vision,
+        );
+        assert!(boundary_both_demand.vision_on_demand);
+        assert!(boundary_both_demand.embd_demand_lru);
+
+        let tight_snap = MemSnapshot {
+            mem_total_bytes: 32 << 30,
+            mem_available_bytes: 24 << 30,
+            ..Default::default()
+        };
+        let tight = decide_host_load_tightness_with_snap(
+            &tight_snap,
+            None,
+            0,
+            58 << 30,
+            1500 << 20,
+            928 << 20,
+        );
+        assert!(tight.vision_on_demand);
+        assert!(tight.embd_demand_lru);
+
+        let capped = decide_host_load_tightness_with_snap(
+            &ample_snap,
+            Some(40 << 30),
+            0,
+            39 << 30,
+            1500 << 20,
+            928 << 20,
+        );
+        assert!(capped.vision_on_demand);
+        assert!(capped.embd_demand_lru);
+
+        let small_fixture = decide_host_load_tightness_with_snap(
+            &tight_snap,
+            Some(1 << 20),
+            0,
+            4 << 20,
+            1 << 20,
+            1 << 20,
+        );
+        assert!(!small_fixture.vision_on_demand);
+        assert!(!small_fixture.embd_demand_lru);
     }
 }

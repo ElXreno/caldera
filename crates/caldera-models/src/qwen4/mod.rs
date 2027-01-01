@@ -13,6 +13,7 @@ use crate::backend::{
 };
 use crate::common::TENSOR_ALIGN;
 use crate::common::adapters::compute_adapter_identity_hash;
+use crate::common::arena_host::decide_host_load_tightness;
 use crate::common::dflash2::tree_primary_chain;
 use crate::common::vision::{
     CachedVisionEmbedding, DecodedImage, ImagePlan, Qwen3VlVisionEncoder, VisionEmbeddingCache,
@@ -24,7 +25,7 @@ use caldera_cuda::{
     CudaRuntime, CudaRuntimeRef, KernelLibrary, NvrtcGemmBackend, hybrid_kv_cell_bytes,
 };
 use caldera_formats::{Abl4File, BasaltFile, ExpertLayoutTable, WeightFormat};
-use caldera_hal::DType;
+use caldera_hal::{DType, log_info};
 use caldera_kv::{KvSlotKind, KvSlotSchema, RunningStateRegion, RunningStateSchema};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -250,6 +251,7 @@ fn parse_running_state_header(
 pub struct Qwen4Model {
     basalt_path: PathBuf,
     nvrtc_cache_dir: Option<PathBuf>,
+    max_ram_bytes: Option<u64>,
     vision_loc: Option<(PathBuf, u64, usize)>,
     vision_plan_params: Option<(usize, usize, usize)>,
     vision_encoder: Option<Qwen3VlVisionEncoder>,
@@ -325,6 +327,7 @@ impl Qwen4Model {
         Ok(Self {
             basalt_path: path,
             nvrtc_cache_dir: opts.nvrtc_cache_dir.clone(),
+            max_ram_bytes: opts.max_ram_bytes,
             vision_loc,
             vision_plan_params,
             vision_encoder: None,
@@ -681,6 +684,26 @@ impl Qwen4Model {
         Ok((img, plan))
     }
 
+    fn should_use_on_demand_vision(&self, mmproj_bytes: usize) -> bool {
+        let broker_max = self
+            .storage
+            .host_memory_broker
+            .as_ref()
+            .and_then(|hb| hb.max_ram_override());
+        let eff_max_ram = match (self.max_ram_bytes, broker_max) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let existing = self
+            .storage
+            .host_memory_broker
+            .as_ref()
+            .map_or(0u64, |hb| hb.snapshot().total_tracked_bytes() as u64)
+            .max(self.host_ram_used_bytes() as u64);
+        decide_host_load_tightness(eff_max_ram, existing, 0, 0, mmproj_bytes as u64)
+            .vision_on_demand
+    }
+
     pub fn encode_vision_image_cached(
         &mut self,
         image_bytes: &[u8],
@@ -690,17 +713,36 @@ impl Qwen4Model {
             return Ok(hit);
         }
         if self.vision_encoder.is_none() {
-            let (part_path, sec_off, sec_len) = self.vision_loc.as_ref().ok_or_else(|| {
+            let (part_path, sec_off, sec_len) = self.vision_loc.clone().ok_or_else(|| {
                 ModelError::InvalidConfig("model has no vision mmproj section".into())
             })?;
-            let enc = Qwen3VlVisionEncoder::load_from_span(
-                &self.storage.rt,
-                part_path,
-                *sec_off,
-                *sec_len,
-                self.qwen4_cfg.hidden_size,
-                self.nvrtc_cache_dir.as_deref(),
-            )?;
+            let enc = if self.should_use_on_demand_vision(sec_len) {
+                let e = Qwen3VlVisionEncoder::open_on_demand_from_span(
+                    &self.storage.rt,
+                    &part_path,
+                    sec_off,
+                    sec_len,
+                    self.qwen4_cfg.hidden_size,
+                    self.nvrtc_cache_dir.as_deref(),
+                )?;
+                log_info(
+                    "ram",
+                    &format!(
+                        "using on-demand Qwen3-VL vision encoder saved_mib={}",
+                        sec_len >> 20
+                    ),
+                );
+                e
+            } else {
+                Qwen3VlVisionEncoder::load_from_span(
+                    &self.storage.rt,
+                    &part_path,
+                    sec_off,
+                    sec_len,
+                    self.qwen4_cfg.hidden_size,
+                    self.nvrtc_cache_dir.as_deref(),
+                )?
+            };
             let c = enc.config();
             self.vision_plan_params = Some((c.image_size, c.patch_size, c.merge_size));
             self.vision_encoder = Some(enc);

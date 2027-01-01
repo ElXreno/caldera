@@ -3432,7 +3432,7 @@ impl Mistral5Model {
                 {
                     let gather_slice =
                         &mut self.embd_gather_host.as_bytes_mut()[..chunk_len * h * 2];
-                    self.host_embd.gather_rows_into(chunk, gather_slice);
+                    self.host_embd.gather_rows_into(chunk, gather_slice)?;
                 }
                 self.rt.copy_htod_pinned_async(
                     self.scratch.embd_bf16,

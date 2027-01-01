@@ -1,9 +1,10 @@
 use crate::ModelError;
+use crate::common::arena_host::HostTokenEmbd;
 use crate::common::{TENSOR_ALIGN, align_up};
 use crate::deepseek_v4::kv::{DS41_DSPARK_STAGES, DS41_DSPARK_SWA_WIN, DS41_SWA_SLACK};
 use crate::deepseek_v4::loader::{
-    Ds41GpuLoraSet, Ds41GpuMatrix, Ds41GpuVecF32, Ds41HostTokenEmbd, Ds41MatrixDType,
-    apply_lora_if_present, dequant_dense_row_to_f32, launch_dense_linear_f32,
+    Ds41GpuLoraSet, Ds41GpuMatrix, Ds41GpuVecF32, Ds41MatrixDType, apply_lora_if_present,
+    decode_ds41_token_embd_rows, dequant_dense_row_to_f32, launch_dense_linear_f32,
     rate_desc_from_layout, serialize_rate_descs_le, write_f32_le,
 };
 use caldera_cuda::{
@@ -1524,7 +1525,8 @@ impl Ds41DSparkDrafter {
         sm89: &Sm89Kernels,
         gemm: &NvrtcGemmBackend,
         trunk_meta: &DeepSeek41GgufMeta,
-        token_embd: &Ds41HostTokenEmbd,
+        token_embd: &HostTokenEmbd,
+        token_embd_dtype: Ds41MatrixDType,
         trunk_output_weight: Ds41GpuMatrix,
         seq_slot: usize,
         seq_len: usize,
@@ -1609,15 +1611,20 @@ impl Ds41DSparkDrafter {
         let out_toks_buf = alloc(bs * 4);
         let out_confs_buf = alloc(bs * 4);
 
-        let mut emb_bonus = vec![0.0f32; d];
-        token_embd.decode_row_into(last_token, &mut emb_bonus)?;
         let mask_id = if (self.mask_token_id as usize) < vocab {
             self.mask_token_id
         } else {
             0
         };
-        let mut emb_mask = vec![0.0f32; d];
-        token_embd.decode_row_into(mask_id, &mut emb_mask)?;
+        let mut emb_pair = vec![0.0f32; 2 * d];
+        decode_ds41_token_embd_rows(
+            token_embd,
+            token_embd_dtype,
+            d,
+            &[last_token, mask_id],
+            &mut emb_pair,
+        )?;
+        let (emb_bonus, emb_mask) = emb_pair.split_at(d);
 
         let ly_st = self.draft_stage_layout;
         let x_bytes = bs * hc * d * 4;
@@ -1626,7 +1633,7 @@ impl Ds41DSparkDrafter {
             let stage_bytes = self.draft_stage_host.as_bytes_mut();
             let x_dst = &mut stage_bytes[ly_st.init_x_off..ly_st.init_x_off + x_bytes];
             for t in 0..bs {
-                let src_row = if t == 0 { &emb_bonus } else { &emb_mask };
+                let src_row = if t == 0 { emb_bonus } else { emb_mask };
                 for s_idx in 0..hc {
                     let row_off = (t * hc + s_idx) * d * 4;
                     write_f32_le(src_row, &mut x_dst[row_off..row_off + d * 4]);

@@ -1,10 +1,11 @@
 use crate::backend::{EncodedMediaSpan, ForwardStepOutput, compute_argmax_and_pmax};
+use crate::common::arena_host::HostTokenEmbd;
 use crate::common::{TENSOR_ALIGN, align_up};
 use crate::deepseek_v4::dspark::Ds41DSparkDrafter;
 use crate::deepseek_v4::kv::Ds41PagedKvManager;
 use crate::deepseek_v4::loader::{
-    Ds41GpuLoraSet, Ds41HostTokenEmbd, Ds41HybridExperts, Ds41TrunkDenseGpu, apply_lora_if_present,
-    launch_dense_linear_f32, write_f32_le,
+    Ds41GpuLoraSet, Ds41HybridExperts, Ds41MatrixDType, Ds41TrunkDenseGpu, apply_lora_if_present,
+    decode_ds41_token_embd_rows, launch_dense_linear_f32, write_f32_le,
 };
 use crate::deepseek_v4::moe::{Ds41MoeRuntimeScratch, execute_layer_shared_and_hybrid_moe};
 use crate::{CapturedLayerOutput, ModelError};
@@ -357,7 +358,8 @@ pub fn run_contiguous_forward(
     gemm: &NvrtcGemmBackend,
     meta: &DeepSeek41GgufMeta,
     dense: &Ds41TrunkDenseGpu,
-    token_embd: &Ds41HostTokenEmbd,
+    token_embd: &HostTokenEmbd,
+    token_embd_dtype: Ds41MatrixDType,
     lora: &Ds41GpuLoraSet,
     vram_vmm: &mut BrokeredVmmArena,
     arena: &mut TwoSidedSuperblockArena,
@@ -443,6 +445,7 @@ pub fn run_contiguous_forward(
                 meta,
                 dense,
                 token_embd,
+                token_embd_dtype,
                 lora,
                 experts,
                 kv_mgr,
@@ -529,7 +532,8 @@ fn execute_single_chunk(
     gemm: &NvrtcGemmBackend,
     meta: &DeepSeek41GgufMeta,
     dense: &Ds41TrunkDenseGpu,
-    token_embd: &Ds41HostTokenEmbd,
+    token_embd: &HostTokenEmbd,
+    token_embd_dtype: Ds41MatrixDType,
     lora: &Ds41GpuLoraSet,
     experts: &mut Ds41HybridExperts,
     kv_mgr: &mut Ds41PagedKvManager,
@@ -577,9 +581,7 @@ fn execute_single_chunk(
 
     let mut emb_rows = vec![0.0f32; n * d];
     let mut is_img = vec![0u8; n];
-    for (t, &tok) in tokens.iter().enumerate() {
-        token_embd.decode_row_into(tok, &mut emb_rows[t * d..(t + 1) * d])?;
-    }
+    decode_ds41_token_embd_rows(token_embd, token_embd_dtype, d, tokens, &mut emb_rows)?;
     for span in media {
         if span.media.hidden_size != d {
             return Err(ModelError::ShapeMismatch(format!(
@@ -1879,7 +1881,8 @@ pub fn run_multi_slot_decode_forward(
     gemm: &NvrtcGemmBackend,
     meta: &DeepSeek41GgufMeta,
     dense: &Ds41TrunkDenseGpu,
-    token_embd: &Ds41HostTokenEmbd,
+    token_embd: &HostTokenEmbd,
+    token_embd_dtype: Ds41MatrixDType,
     lora: &Ds41GpuLoraSet,
     vram_vmm: &mut BrokeredVmmArena,
     arena: &mut TwoSidedSuperblockArena,
@@ -1984,10 +1987,15 @@ pub fn run_multi_slot_decode_forward(
         let mut nvis_r2 = Vec::with_capacity(n);
         let mut engram_slots_and_pos: Vec<(usize, usize)> = Vec::with_capacity(n);
 
-        for (&(slot, toks), &(_, off, _, pos0)) in spans.iter().zip(span_meta.iter()) {
-            for (t, &tok) in toks.iter().enumerate() {
-                let row_i = off + t;
-                token_embd.decode_row_into(tok, &mut emb_rows[row_i * d..(row_i + 1) * d])?;
+        let mut flat_tokens = Vec::with_capacity(n);
+        for &(slot, toks) in spans {
+            let _ = slot;
+            flat_tokens.extend_from_slice(toks);
+        }
+        decode_ds41_token_embd_rows(token_embd, token_embd_dtype, d, &flat_tokens, &mut emb_rows)?;
+
+        for (&(slot, toks), &(_, _, _, pos0)) in spans.iter().zip(span_meta.iter()) {
+            for (t, _) in toks.iter().enumerate() {
                 let p = pos0 + t;
                 positions.push(p as i32);
                 cpos_r1.push(p as i32);
