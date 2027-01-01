@@ -6944,6 +6944,878 @@ extern "C" __global__ __launch_bounds__(256, 2) void gdp_commit_2d_kernel(const 
     }
     pdl_launch_dependents(a.pdl);
 }
+
+__device__ __forceinline__ float e2m1_nib_to_f32(u32 nib) {
+    u32 mag = nib & 7u;
+    float v = (mag <= 4u)
+        ? ((float)mag * 0.5f)
+        : ((mag == 5u) ? 3.0f : ((mag == 6u) ? 4.0f : 6.0f));
+    return __int_as_float(__float_as_int(v) | ((nib & 8u) << 28));
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void mxfp8_decode_gemv_general(
+    const float* __restrict__ x,
+    const u8* __restrict__ w,
+    float* __restrict__ y,
+    u32 m,
+    u32 n,
+    u32 k,
+    u32 pdl
+) {
+    pdl_wait(pdl);
+    u32 warp_id = threadIdx.x >> 5;
+    u32 lane = threadIdx.x & 31u;
+    u32 row = blockIdx.x * 4u + warp_id;
+    u32 tok = blockIdx.y;
+    if (row >= n || tok >= m) {
+        pdl_launch_dependents(pdl);
+        return;
+    }
+
+    u32 n_chunks = k >> 7;
+    u32 g = lane >> 3;
+    const float* x_row = x + (u64)tok * (u64)k;
+    const u8* w_row = w + (u64)row * (u64)n_chunks * 132ull;
+    bool x_al = (((u64)x_row & 15ull) == 0ull);
+    bool w_al = (((u64)w_row & 3ull) == 0ull);
+
+    float acc = 0.0f;
+    for (u32 ch = 0u; ch < n_chunks; ++ch) {
+        const u8* blk = w_row + (u64)ch * 132ull;
+        float scale = e8m0_to_f32(blk[g]);
+        const u8* bp = blk + 4u + lane * 4u;
+        u32 packed;
+        if (w_al) {
+            packed = *((const u32*)bp);
+        } else {
+            packed = (u32)bp[0]
+                | ((u32)bp[1] << 8)
+                | ((u32)bp[2] << 16)
+                | ((u32)bp[3] << 24);
+        }
+        float f0, f1, f2, f3;
+        fp8x2_to_f32x2((u16)(packed & 0xffffu), f0, f1);
+        fp8x2_to_f32x2((u16)(packed >> 16), f2, f3);
+        const float* xp = x_row + (u64)ch * 128ull + lane * 4u;
+        float x0, x1, x2, x3;
+        if (x_al) {
+            float4 xv = *((const float4*)xp);
+            x0 = xv.x;
+            x1 = xv.y;
+            x2 = xv.z;
+            x3 = xv.w;
+        } else {
+            x0 = xp[0];
+            x1 = xp[1];
+            x2 = xp[2];
+            x3 = xp[3];
+        }
+        acc += scale * (f0 * x0 + f1 * x1 + f2 * x2 + f3 * x3);
+    }
+
+    acc = warp_reduce_sum(acc);
+    if (lane == 0u) {
+        y[(u64)tok * (u64)n + row] = acc;
+    }
+    pdl_launch_dependents(pdl);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void mxfp4_moe_grouped_gemv_general(
+    const float* __restrict__ x,
+    const u64* __restrict__ expert_table,
+    const u32* __restrict__ task_expert_ids,
+    const u32* __restrict__ task_token_ids,
+    const float* __restrict__ task_weights,
+    float* __restrict__ y,
+    u64 blob_offset_bytes,
+    u32 num_tasks,
+    u32 num_experts,
+    u32 n,
+    u32 k,
+    float relu2_clamp,
+    u32 zero_missing,
+    u32 pdl
+) {
+    pdl_wait(pdl);
+    u32 task_idx = blockIdx.y;
+    u32 warp_id = threadIdx.x >> 5;
+    u32 lane = threadIdx.x & 31u;
+    u32 row = blockIdx.x * 4u + warp_id;
+    if (task_idx >= num_tasks || row >= n) {
+        pdl_launch_dependents(pdl);
+        return;
+    }
+
+    u32 eid = task_expert_ids[task_idx];
+    u64 base_ptr = (eid < num_experts) ? expert_table[eid] : 0ull;
+    if (base_ptr == 0ull) {
+        if (zero_missing && lane == 0u) {
+            y[(u64)task_idx * (u64)n + row] = 0.0f;
+        }
+        pdl_launch_dependents(pdl);
+        return;
+    }
+
+    u32 n_blocks = k >> 5;
+    const u8* w_row = (const u8*)(base_ptr + blob_offset_bytes) + (u64)row * (u64)n_blocks * 17ull;
+    u32 tok_id = task_token_ids ? task_token_ids[task_idx] : task_idx;
+    float weight = task_weights ? task_weights[task_idx] : 1.0f;
+    const float* x_row = x + (u64)tok_id * (u64)k;
+
+    float acc = 0.0f;
+    u32 byte_idx = 1u + (lane & 15u);
+    bool hi_nib = (lane >= 16u);
+    for (u32 blk = 0u; blk < n_blocks; ++blk) {
+        const u8* src = w_row + (u64)blk * 17ull;
+        float scale = e8m0_to_f32(src[0]);
+        u8 packed = src[byte_idx];
+        u32 nib = hi_nib ? ((u32)packed >> 4) : ((u32)packed & 0x0fu);
+        float wv = e2m1_nib_to_f32(nib) * scale;
+        float xv = x_row[(u64)blk * 32ull + lane];
+        acc += wv * xv;
+    }
+
+    acc = warp_reduce_sum(acc);
+    if (lane == 0u) {
+        if (relu2_clamp > 0.0f) {
+            acc = relu2_clamped_f(acc, relu2_clamp);
+        }
+        y[(u64)task_idx * (u64)n + row] = acc * weight;
+    }
+    pdl_launch_dependents(pdl);
+}
+
+extern "C" __global__ __launch_bounds__(128, 2) void mxfp4_moe_prefill_grouped_gemm_general(
+    const float* __restrict__ x,
+    const u64* __restrict__ expert_table,
+    const u32* __restrict__ task_expert_ids,
+    const u32* __restrict__ task_token_ids,
+    const float* __restrict__ task_weights,
+    const u32* __restrict__ group_expert_ids,
+    const u32* __restrict__ group_offsets,
+    const u32* __restrict__ sorted_task_ids,
+    float* __restrict__ y,
+    u64 blob_offset_bytes,
+    u32 num_groups,
+    u32 num_tasks,
+    u32 num_experts,
+    u32 n,
+    u32 k,
+    float relu2_clamp,
+    u32 zero_missing,
+    u32 pdl
+) {
+    pdl_wait(pdl);
+    u32 n_base = blockIdx.x * 4u;
+    u32 g = blockIdx.y;
+    u32 m_tile = blockIdx.z;
+    if (n_base >= n) {
+        pdl_launch_dependents(pdl);
+        return;
+    }
+
+    u32 start;
+    u32 end;
+    u32 eid;
+    if (group_offsets && group_expert_ids) {
+        if (g >= num_groups) {
+            pdl_launch_dependents(pdl);
+            return;
+        }
+        start = group_offsets[g];
+        end = group_offsets[g + 1u];
+        eid = group_expert_ids[g];
+    } else {
+        if (g >= num_tasks || m_tile > 0u) {
+            pdl_launch_dependents(pdl);
+            return;
+        }
+        start = g;
+        end = g + 1u;
+        eid = task_expert_ids[g];
+    }
+
+    u32 tile_start = start + m_tile * 8u;
+    if (tile_start >= end) {
+        pdl_launch_dependents(pdl);
+        return;
+    }
+    u32 tile_len = (end - tile_start < 8u) ? (end - tile_start) : 8u;
+
+    u32 warp_id = threadIdx.x >> 5;
+    u32 lane = threadIdx.x & 31u;
+    u32 row = n_base + warp_id;
+
+    u64 base_ptr = (eid < num_experts) ? expert_table[eid] : 0ull;
+    if (base_ptr == 0ull) {
+        if (zero_missing && row < n && lane < tile_len) {
+            u32 ti = sorted_task_ids ? sorted_task_ids[tile_start + lane] : (tile_start + lane);
+            y[(u64)ti * (u64)n + row] = 0.0f;
+        }
+        pdl_launch_dependents(pdl);
+        return;
+    }
+
+    __shared__ u32 s_tid[8];
+    __shared__ u32 s_tok[8];
+    __shared__ float s_wt[8];
+    __shared__ float s_x[8][32];
+    __shared__ float s_acc[4][8];
+
+    if (threadIdx.x < tile_len) {
+        u32 ti = sorted_task_ids ? sorted_task_ids[tile_start + threadIdx.x] : (tile_start + threadIdx.x);
+        s_tid[threadIdx.x] = ti;
+        s_tok[threadIdx.x] = task_token_ids ? task_token_ids[ti] : ti;
+        s_wt[threadIdx.x] = task_weights ? task_weights[ti] : 1.0f;
+    }
+    __syncthreads();
+
+    u32 n_blocks = k >> 5;
+    const u8* w_row = (const u8*)(base_ptr + blob_offset_bytes) + (u64)row * (u64)n_blocks * 17ull;
+    u32 byte_idx = 1u + (lane & 15u);
+    bool hi_nib = (lane >= 16u);
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+
+    for (u32 blk = 0u; blk < n_blocks; ++blk) {
+        u32 k_off = blk * 32u + lane;
+        if (warp_id < tile_len) {
+            s_x[warp_id][lane] = x[(u64)s_tok[warp_id] * (u64)k + k_off];
+        }
+        if (warp_id + 4u < tile_len) {
+            s_x[warp_id + 4u][lane] = x[(u64)s_tok[warp_id + 4u] * (u64)k + k_off];
+        }
+        __syncthreads();
+
+        if (row < n) {
+            const u8* src = w_row + (u64)blk * 17ull;
+            float scale = e8m0_to_f32(src[0]);
+            u8 packed = src[byte_idx];
+            u32 nib = hi_nib ? ((u32)packed >> 4) : ((u32)packed & 0x0fu);
+            float wv = e2m1_nib_to_f32(nib) * scale;
+            a0 += wv * s_x[0][lane];
+            if (tile_len > 1u) a1 += wv * s_x[1][lane];
+            if (tile_len > 2u) a2 += wv * s_x[2][lane];
+            if (tile_len > 3u) a3 += wv * s_x[3][lane];
+            if (tile_len > 4u) a4 += wv * s_x[4][lane];
+            if (tile_len > 5u) a5 += wv * s_x[5][lane];
+            if (tile_len > 6u) a6 += wv * s_x[6][lane];
+            if (tile_len > 7u) a7 += wv * s_x[7][lane];
+        }
+        __syncthreads();
+    }
+
+    if (row < n) {
+        a0 = warp_reduce_sum(a0);
+        if (tile_len > 1u) a1 = warp_reduce_sum(a1);
+        if (tile_len > 2u) a2 = warp_reduce_sum(a2);
+        if (tile_len > 3u) a3 = warp_reduce_sum(a3);
+        if (tile_len > 4u) a4 = warp_reduce_sum(a4);
+        if (tile_len > 5u) a5 = warp_reduce_sum(a5);
+        if (tile_len > 6u) a6 = warp_reduce_sum(a6);
+        if (tile_len > 7u) a7 = warp_reduce_sum(a7);
+
+        if (lane == 0u) {
+            s_acc[warp_id][0] = a0;
+            s_acc[warp_id][1] = a1;
+            s_acc[warp_id][2] = a2;
+            s_acc[warp_id][3] = a3;
+            s_acc[warp_id][4] = a4;
+            s_acc[warp_id][5] = a5;
+            s_acc[warp_id][6] = a6;
+            s_acc[warp_id][7] = a7;
+        }
+        __syncwarp();
+        if (lane < tile_len) {
+            float v = s_acc[warp_id][lane];
+            if (relu2_clamp > 0.0f) {
+                v = relu2_clamped_f(v, relu2_clamp);
+            }
+            y[(u64)s_tid[lane] * (u64)n + row] = v * s_wt[lane];
+        }
+    }
+    pdl_launch_dependents(pdl);
+}
+
+union VHeadLseUnion {
+    struct {
+        double s[8][168];
+        float m[8][168];
+        u32 _pad[64];
+    } score;
+    struct {
+        double ap_s[8][128];
+        float ex_m[8][128];
+        float ex_s[8][128];
+    } rescore;
+};
+
+static_assert(sizeof(VHeadLseUnion) == 16384, "VHeadLseUnion must be 16384 bytes");
+
+struct VHeadScratch {
+    u32 hist_pair[8][512];
+    VHeadLseUnion lse;
+    float thr[8];
+    float col_max[8];
+    float col_min[8];
+    u64 exact_best_packed[8];
+    float max_abs_err[8];
+    float sum_sq_err[8];
+    float col_x_hat_sq[8];
+    float col_dx_sq[8];
+    float col_xs_err_sq[8];
+    float max_row_s_sq;
+    u32 rescored_cnt[8];
+    u32 uncertain_mask;
+    u32 done_score;
+    u32 done_rescore;
+    double approx_sum[8];
+    float approx_ref[8];
+    u32 _pad[12];
+};
+
+static_assert(sizeof(VHeadScratch) == 33280, "VHeadScratch size must be 33280");
+
+__device__ __forceinline__ double shfl_xor_f64_dev(double v, i32 off) {
+    u32 lo = __double2loint(v);
+    u32 hi = __double2hiint(v);
+    lo = __shfl_xor_sync(0xffffffffu, lo, off);
+    hi = __shfl_xor_sync(0xffffffffu, hi, off);
+    return __hiloint2double(hi, lo);
+}
+
+__device__ __forceinline__ double splitmix64_f64_dev(u64 seed, u64 step) {
+    u64 z = seed + step * 0x9e3779b97f4a7c15ull + 0x9e3779b97f4a7c15ull;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    z ^= (z >> 31);
+    return (double)(z >> 11) * (1.0 / (double)(1ull << 53));
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void mx_sample_logits_top64_f32(
+    const float* __restrict__ y,
+    const VHeadScratch* __restrict__ vs,
+    u32* __restrict__ out_token_ids,
+    float* __restrict__ out_pmax,
+    u32 n_rows,
+    u32 m,
+    u64 ld_y,
+    float temperature,
+    float top_p,
+    u32 top_k,
+    float min_p,
+    u64 seed,
+    u64 base_step,
+    u32 pdl
+) {
+    constexpr u32 CAP = 1024u;
+    pdl_wait(pdl);
+    u32 col = blockIdx.x;
+    if (col >= m) {
+        pdl_launch_dependents(pdl);
+        return;
+    }
+    u32 tid = threadIdx.x;
+    u32 warp = tid >> 5;
+    u32 lane = tid & 31u;
+    if (n_rows == 0u) {
+        if (tid == 0u) {
+            out_token_ids[col] = 0xffffffffu;
+            if (out_pmax != nullptr) out_pmax[col] = 0.0f;
+        }
+        pdl_launch_dependents(pdl);
+        return;
+    }
+
+    __shared__ double c_p[CAP];
+    __shared__ float c_val[CAP];
+    __shared__ u32 c_id[CAP];
+    __shared__ float s_f[8];
+    __shared__ u32 s_u[8];
+    __shared__ double s_d0[8];
+    __shared__ double s_d1[8];
+    __shared__ double s_d2[8];
+    __shared__ double s_d3[8];
+    __shared__ float s_best_val;
+    __shared__ u32 s_best_idx;
+    __shared__ u32 s_n_finite;
+    __shared__ u32 s_total_cand;
+    __shared__ float s_tot_raw;
+    __shared__ double s_prob_sum;
+    __shared__ double s_fast_sum;
+    __shared__ double s_exact_sum;
+    __shared__ double s_tail_hi;
+
+    const float* row_y = y + (u64)col * ld_y;
+    bool aligned4 = (((u64)row_y & 15ull) == 0ull);
+    u32 n4 = aligned4 ? (n_rows >> 2) : 0u;
+    const float4* row_y4 = (const float4*)row_y;
+
+    float bv = __int_as_float(0xff800000);
+    u32 bi = 0xffffffffu;
+    u32 local_nan = 0u;
+    u32 local_fin = 0u;
+
+    for (u32 i = tid; i < n4; i += 256u) {
+        float4 v = row_y4[i];
+        u32 base = i << 2;
+        if (isnan(v.x) || isnan(v.y) || isnan(v.z) || isnan(v.w)) local_nan = 1u;
+        if (isfinite(v.x)) local_fin += 1u;
+        if (isfinite(v.y)) local_fin += 1u;
+        if (isfinite(v.z)) local_fin += 1u;
+        if (isfinite(v.w)) local_fin += 1u;
+        if (v.x > bv || (v.x == bv && base < bi)) { bv = v.x; bi = base; }
+        if (v.y > bv || (v.y == bv && base + 1u < bi)) { bv = v.y; bi = base + 1u; }
+        if (v.z > bv || (v.z == bv && base + 2u < bi)) { bv = v.z; bi = base + 2u; }
+        if (v.w > bv || (v.w == bv && base + 3u < bi)) { bv = v.w; bi = base + 3u; }
+    }
+    for (u32 i = (n4 << 2) + tid; i < n_rows; i += 256u) {
+        float v = row_y[i];
+        if (isnan(v)) local_nan = 1u;
+        if (isfinite(v)) local_fin += 1u;
+        if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+    }
+
+#pragma unroll
+    for (i32 o = 16; o > 0; o >>= 1) {
+        float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        u32 oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+        local_fin += __shfl_xor_sync(0xffffffffu, local_fin, o);
+    }
+    if (lane == 0u) {
+        s_f[warp] = bv;
+        s_u[warp] = bi;
+        s_d0[warp] = (double)local_fin;
+    }
+    bool any_nan = (__syncthreads_or(local_nan != 0u) != 0);
+    if (warp == 0u) {
+        float rv = (lane < 8u) ? s_f[lane] : __int_as_float(0xff800000);
+        u32 ri = (lane < 8u) ? s_u[lane] : 0xffffffffu;
+        u32 rf = (lane < 8u) ? (u32)s_d0[lane] : 0u;
+#pragma unroll
+        for (i32 o = 4; o > 0; o >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, rv, o);
+            u32 oi = __shfl_xor_sync(0xffffffffu, ri, o);
+            if (ov > rv || (ov == rv && oi < ri)) {
+                rv = ov;
+                ri = oi;
+            }
+            rf += __shfl_xor_sync(0xffffffffu, rf, o);
+        }
+        if (lane == 0u) {
+            s_best_val = rv;
+            s_best_idx = ri;
+            s_n_finite = rf;
+            s_total_cand = 0u;
+        }
+    }
+    __syncthreads();
+
+    float best_val = s_best_val;
+    u32 best_idx = s_best_idx;
+    u32 n_finite = s_n_finite;
+    if (any_nan || !isfinite(best_val) || best_idx == 0xffffffffu) {
+        if (tid == 0u) {
+            out_token_ids[col] = 0xffffffffu;
+            if (out_pmax != nullptr) out_pmax[col] = 0.0f;
+        }
+        pdl_launch_dependents(pdl);
+        return;
+    }
+
+    bool vh_active = (vs != nullptr) && ((__ldcg(&vs->uncertain_mask) & (1u << col)) == 0u);
+    u32 vh_rc = vh_active ? __ldcg(&vs->rescored_cnt[col]) : n_rows;
+    bool vh_partial = vh_active && (vh_rc < n_rows);
+    float vh_thr = __int_as_float(0xff800000);
+    float vh_err_bound = 0.0f;
+    float vh_safe_thr = __int_as_float(0xff800000);
+    if (vh_partial) {
+        float th = __ldcg(&vs->thr[col]);
+        float merr = __ldcg(&vs->max_abs_err[col]);
+        float max_row_s_sq = __ldcg(&vs->max_row_s_sq);
+        float xh_sq = __ldcg(&vs->col_x_hat_sq[col]);
+        float dx_sq = __ldcg(&vs->col_dx_sq[col]);
+        float xs_sq = __ldcg(&vs->col_xs_err_sq[col]);
+        float sum_sq = __ldcg(&vs->sum_sq_err[col]);
+        float cs_bound = sqrtf(fmaxf(0.0f, max_row_s_sq)) * (
+            sqrtf(12.01f * fmaxf(0.0f, xh_sq))
+            + sqrtf(96.01f * fmaxf(0.0f, dx_sq))
+            + sqrtf(fmaxf(0.0f, xs_sq))
+        );
+        float sigma_sq = (vh_rc > 0u) ? (sum_sq / (float)vh_rc) : 0.0f;
+        float sigma_err = sqrtf(fmaxf(0.0f, sigma_sq));
+        float emp_bound = fmaxf(1.5f * merr, 5.5f * sigma_err);
+        bool emp_valid = (vh_rc >= 64u) && (merr > 0.0f) && (sigma_err > 0.0f) && isfinite(emp_bound);
+        float err_bound = emp_valid ? fminf(cs_bound, emp_bound) : cs_bound;
+        bool bound_ok = isfinite(th) && isfinite(cs_bound) && isfinite(err_bound) && (err_bound >= 0.0f);
+        vh_thr = bound_ok ? th : __int_as_float(0x7f800000);
+        vh_err_bound = bound_ok ? err_bound : __int_as_float(0x7f800000);
+        vh_safe_thr = bound_ok ? (th + err_bound) : __int_as_float(0x7f800000);
+    }
+
+    if (temperature <= 0.0f) {
+        if (vh_partial && best_val <= vh_safe_thr) {
+            if (tid == 0u) {
+                out_token_ids[col] = 0xffffffffu;
+                if (out_pmax != nullptr) out_pmax[col] = 0.0f;
+            }
+            pdl_launch_dependents(pdl);
+            return;
+        }
+        float cut = best_val - 20.0f;
+        float rsum = 0.0f;
+        for (u32 i = tid; i < n4; i += 256u) {
+            float4 v = row_y4[i];
+            if (v.x > cut) rsum += expf(v.x - best_val);
+            if (v.y > cut) rsum += expf(v.y - best_val);
+            if (v.z > cut) rsum += expf(v.z - best_val);
+            if (v.w > cut) rsum += expf(v.w - best_val);
+        }
+        for (u32 i = (n4 << 2) + tid; i < n_rows; i += 256u) {
+            float v = row_y[i];
+            if (v > cut) rsum += expf(v - best_val);
+        }
+#pragma unroll
+        for (i32 o = 16; o > 0; o >>= 1) rsum += __shfl_xor_sync(0xffffffffu, rsum, o);
+        if (lane == 0u) s_f[warp] = rsum;
+        __syncthreads();
+        if (warp == 0u) {
+            float tr = (lane < 8u) ? s_f[lane] : 0.0f;
+#pragma unroll
+            for (i32 o = 4; o > 0; o >>= 1) tr += __shfl_xor_sync(0xffffffffu, tr, o);
+            if (lane == 0u) {
+                float p_max = (tr > 0.0f) ? (1.0f / tr) : 1.0f;
+                out_token_ids[col] = best_idx;
+                if (out_pmax != nullptr) out_pmax[col] = p_max;
+            }
+        }
+        pdl_launch_dependents(pdl);
+        return;
+    }
+
+    double inv_t = 1.0 / fmax((double)temperature, 1.0e-6);
+    double scaled_max = (double)best_val * inv_t;
+    double mp = fmin(fmax((double)min_p, 0.0), 1.0);
+    double tp = fmin(fmax((double)top_p, 0.0), 1.0);
+    double min_p_cut = (mp > 0.0) ? (log(mp) - 1.0e-9) : -1.0e300;
+    double fast_cut = (mp > 0.0) ? fmax(min_p_cut, -30.0) : -14.0;
+    double tail_shift = (vh_partial && isfinite(vh_err_bound)) ? (double)vh_err_bound : 0.0;
+    double raw_cut_pmax = (double)best_val - 20.5;
+    double raw_cut_prob = (double)best_val - 31.0 / inv_t - tail_shift;
+    double raw_cut_any = fmin(raw_cut_pmax, raw_cut_prob);
+
+    float rsum = 0.0f;
+    double psum = 0.0;
+    double fsum = 0.0;
+    double esum = 0.0;
+    double thi_sum = 0.0;
+
+    auto visit_val = [&](u32 idx, float v) {
+        if ((double)v > raw_cut_any && isfinite(v)) {
+            float d_raw = v - best_val;
+            if (d_raw > -20.0f) {
+                rsum += expf(d_raw);
+            }
+            double d_t = (double)v * inv_t - scaled_max;
+            if (d_t > -30.0) {
+                double p = exp(d_t);
+                psum += p;
+                if (!vh_partial || v >= vh_thr) {
+                    esum += p;
+                }
+                if (d_t >= fast_cut) {
+                    fsum += p;
+                    u32 slot = atomicAdd(&s_total_cand, 1u);
+                    if (slot < CAP) {
+                        c_id[slot] = idx;
+                        c_val[slot] = v;
+                        c_p[slot] = p;
+                    }
+                }
+            }
+            if (vh_partial && v < vh_thr && isfinite(vh_safe_thr)) {
+                double v_hi = (double)v + tail_shift;
+                double d_hi = v_hi * inv_t - scaled_max;
+                if (d_hi > -30.0) {
+                    thi_sum += exp(d_hi);
+                }
+            }
+        }
+    };
+
+    for (u32 i = tid; i < n4; i += 256u) {
+        float4 v = row_y4[i];
+        u32 base = i << 2;
+        visit_val(base + 0u, v.x);
+        visit_val(base + 1u, v.y);
+        visit_val(base + 2u, v.z);
+        visit_val(base + 3u, v.w);
+    }
+    for (u32 i = (n4 << 2) + tid; i < n_rows; i += 256u) {
+        visit_val(i, row_y[i]);
+    }
+
+#pragma unroll
+    for (i32 o = 16; o > 0; o >>= 1) {
+        rsum += __shfl_xor_sync(0xffffffffu, rsum, o);
+        psum += shfl_xor_f64_dev(psum, o);
+        fsum += shfl_xor_f64_dev(fsum, o);
+        esum += shfl_xor_f64_dev(esum, o);
+        thi_sum += shfl_xor_f64_dev(thi_sum, o);
+    }
+    if (lane == 0u) {
+        s_f[warp] = rsum;
+        s_d0[warp] = psum;
+        s_d1[warp] = fsum;
+        s_d2[warp] = esum;
+        s_d3[warp] = thi_sum;
+    }
+    __syncthreads();
+
+    if (warp == 0u) {
+        float tr = (lane < 8u) ? s_f[lane] : 0.0f;
+        double tp_sum = (lane < 8u) ? s_d0[lane] : 0.0;
+        double tf_sum = (lane < 8u) ? s_d1[lane] : 0.0;
+        double te_sum = (lane < 8u) ? s_d2[lane] : 0.0;
+        double tt_sum = (lane < 8u) ? s_d3[lane] : 0.0;
+#pragma unroll
+        for (i32 o = 4; o > 0; o >>= 1) {
+            tr += __shfl_xor_sync(0xffffffffu, tr, o);
+            tp_sum += shfl_xor_f64_dev(tp_sum, o);
+            tf_sum += shfl_xor_f64_dev(tf_sum, o);
+            te_sum += shfl_xor_f64_dev(te_sum, o);
+            tt_sum += shfl_xor_f64_dev(tt_sum, o);
+        }
+        if (lane == 0u) {
+            s_tot_raw = tr;
+            s_prob_sum = tp_sum;
+            s_fast_sum = tf_sum;
+            s_exact_sum = te_sum;
+            s_tail_hi = tt_sum;
+        }
+    }
+    __syncthreads();
+
+    float p_max = (s_tot_raw > 0.0f) ? (1.0f / s_tot_raw) : 1.0f;
+    u32 total_cand = s_total_cand;
+    double prob_sum = s_prob_sum;
+    double fast_sum = s_fast_sum;
+    double u_unit = splitmix64_f64_dev(seed, base_step + (u64)col);
+
+    u32 req_k = (top_k < n_finite) ? top_k : n_finite;
+    bool top_k_ok = (top_k == 0u) || (total_cand >= req_k);
+    bool fast_sufficient = false;
+    if (mp > 0.0) {
+        fast_sufficient = (fast_cut <= min_p_cut) && (total_cand > 0u);
+    } else if (tp < 1.0) {
+        fast_sufficient = (fast_sum >= (tp + 1.0e-12) * prob_sum) && (total_cand > 0u);
+    } else if (top_k == 0u) {
+        fast_sufficient = (fast_sum >= (u_unit + 1.0e-12) * prob_sum) && (total_cand > 0u);
+    } else {
+        fast_sufficient = top_k_ok && (total_cand > 0u);
+    }
+
+    if (total_cand == 0u || total_cand > CAP || !(prob_sum > 0.0) || !isfinite(prob_sum) || !fast_sufficient) {
+        if (tid == 0u) {
+            out_token_ids[col] = 0xffffffffu;
+            if (out_pmax != nullptr) out_pmax[col] = p_max;
+        }
+        pdl_launch_dependents(pdl);
+        return;
+    }
+
+    u32 pad_n = 2u;
+    while (pad_n < total_cand) pad_n <<= 1;
+
+    double inv_sum = 1.0 / prob_sum;
+    for (u32 i = tid; i < total_cand; i += 256u) {
+        c_p[i] *= inv_sum;
+    }
+    for (u32 i = total_cand + tid; i < pad_n; i += 256u) {
+        c_p[i] = -1.0;
+        c_val[i] = __int_as_float(0xff800000);
+        c_id[i] = 0xffffffffu;
+    }
+    __syncthreads();
+
+    for (u32 sz = 2u; sz <= pad_n; sz <<= 1) {
+        for (u32 stride = sz >> 1; stride > 0u; stride >>= 1) {
+            for (u32 pair_idx = tid; pair_idx < (pad_n >> 1); pair_idx += 256u) {
+                u32 lo = ((pair_idx & ~(stride - 1u)) << 1) | (pair_idx & (stride - 1u));
+                u32 hi = lo + stride;
+                bool asc_dir = ((lo & sz) != 0u);
+                double plo = c_p[lo];
+                double phi = c_p[hi];
+                u32 ilo = c_id[lo];
+                u32 ihi = c_id[hi];
+                bool hi_better = (phi > plo) || (phi == plo && ihi < ilo);
+                if (hi_better != asc_dir) {
+                    c_p[lo] = phi;
+                    c_p[hi] = plo;
+                    c_id[lo] = ihi;
+                    c_id[hi] = ilo;
+                    float vlo = c_val[lo];
+                    c_val[lo] = c_val[hi];
+                    c_val[hi] = vlo;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0u) {
+        u32 keep = total_cand;
+        if (top_k > 0u && keep > top_k) {
+            keep = top_k;
+        }
+        u32 keep_after_tk = keep;
+        double top_prob = c_p[0];
+        if (mp > 0.0) {
+            double thresh = top_prob * mp;
+            u32 k_mp = keep;
+            for (u32 i = 0u; i < keep; ++i) {
+                if (c_p[i] < thresh) {
+                    k_mp = i;
+                    break;
+                }
+            }
+            keep = (k_mp > 1u) ? k_mp : 1u;
+        }
+        u32 keep_after_mp = keep;
+        if (tp < 1.0) {
+            double cum = 0.0;
+            u32 k_tp = keep;
+            for (u32 i = 0u; i < keep; ++i) {
+                cum += c_p[i];
+                if (cum >= tp) {
+                    k_tp = i + 1u;
+                    break;
+                }
+            }
+            keep = (k_tp > 1u) ? k_tp : 1u;
+        }
+        bool vh_ok = true;
+        bool pure_temp_done = false;
+        u32 pure_temp_tok = 0xffffffffu;
+        if (vh_partial) {
+            double exact_sum = s_exact_sum;
+            double tail_hi = s_tail_hi;
+            double psum_lo = exact_sum;
+            double psum_hi = exact_sum + tail_hi + (double)n_rows * 1.0e-13;
+            if (!isfinite(vh_thr) || !isfinite(vh_safe_thr) || !(psum_lo > 0.0) || !isfinite(psum_hi)) {
+                vh_ok = false;
+            }
+            if (vh_ok && !(top_k == 0u && mp <= 0.0 && tp >= 1.0)) {
+                float min_kept_val = c_val[0];
+                for (u32 i = 1u; i < keep; ++i) {
+                    min_kept_val = fminf(min_kept_val, c_val[i]);
+                }
+                if (min_kept_val <= vh_safe_thr) {
+                    vh_ok = false;
+                }
+            }
+            if (vh_ok && mp > 0.0) {
+                double mp_logit_thr = (double)best_val + log(mp) / inv_t;
+                bool tk_capped = (top_k > 0u) && (keep_after_mp == keep_after_tk)
+                    && (keep_after_tk == top_k) && (c_val[keep_after_mp - 1u] > vh_safe_thr);
+                if (!tk_capped && mp_logit_thr <= (double)vh_safe_thr) {
+                    vh_ok = false;
+                }
+            }
+            if (vh_ok && tp < 1.0) {
+                double target_lo = tp * psum_lo;
+                double target_hi = tp * psum_hi;
+                double w_cum = 0.0;
+                u32 k_lo = keep_after_mp;
+                u32 k_hi = keep_after_mp;
+                bool hit_lo = false;
+                bool hit_hi = false;
+                for (u32 i = 0u; i < keep_after_mp; ++i) {
+                    if (c_val[i] <= vh_safe_thr) {
+                        vh_ok = false;
+                        break;
+                    }
+                    w_cum += c_p[i] * prob_sum;
+                    if (!hit_lo && w_cum >= target_lo) {
+                        k_lo = (i + 1u > 1u) ? (i + 1u) : 1u;
+                        hit_lo = true;
+                    }
+                    if (!hit_hi && w_cum >= target_hi) {
+                        k_hi = (i + 1u > 1u) ? (i + 1u) : 1u;
+                        hit_hi = true;
+                        break;
+                    }
+                }
+                if (vh_ok) {
+                    if (k_lo != k_hi || k_lo != keep) {
+                        vh_ok = false;
+                    } else if (!hit_hi && mp <= 0.0 && (top_k == 0u || !top_k_ok)) {
+                        vh_ok = false;
+                    }
+                }
+            }
+            if (vh_ok && top_k == 0u && mp <= 0.0 && tp >= 1.0) {
+                double u_lo = u_unit * psum_lo;
+                double u_hi = u_unit * psum_hi;
+                double w_acc = 0.0;
+                u32 pick_lo = 0xffffffffu;
+                u32 pick_hi = 0xffffffffu;
+                for (u32 i = 0u; i < keep; ++i) {
+                    if (c_val[i] <= vh_safe_thr) {
+                        break;
+                    }
+                    w_acc += c_p[i] * prob_sum;
+                    if (pick_lo == 0xffffffffu && w_acc >= u_lo) {
+                        pick_lo = c_id[i];
+                    }
+                    if (pick_hi == 0xffffffffu && w_acc >= u_hi) {
+                        pick_hi = c_id[i];
+                        break;
+                    }
+                }
+                if (pick_lo == 0xffffffffu || pick_lo != pick_hi) {
+                    vh_ok = false;
+                } else {
+                    pure_temp_done = true;
+                    pure_temp_tok = pick_lo;
+                }
+            }
+        }
+        if (!vh_ok) {
+            out_token_ids[col] = 0xffffffffu;
+            if (out_pmax != nullptr) out_pmax[col] = p_max;
+        } else if (pure_temp_done) {
+            out_token_ids[col] = pure_temp_tok;
+            if (out_pmax != nullptr) out_pmax[col] = p_max;
+        } else {
+            double kept_sum = 1.0;
+            if (!(top_k == 0u && mp <= 0.0 && tp >= 1.0)) {
+                kept_sum = 0.0;
+                for (u32 i = 0u; i < keep; ++i) {
+                    kept_sum += c_p[i];
+                }
+            }
+            double u = u_unit * kept_sum;
+            double acc = 0.0;
+            u32 picked = (keep > 0u) ? c_id[keep - 1u] : best_idx;
+            for (u32 i = 0u; i < keep; ++i) {
+                acc += c_p[i];
+                if (acc >= u) {
+                    picked = c_id[i];
+                    break;
+                }
+            }
+            out_token_ids[col] = picked;
+            if (out_pmax != nullptr) out_pmax[col] = p_max;
+        }
+    }
+    pdl_launch_dependents(pdl);
+}
 "#;
 
 pub const MISTRAL5_MMA_KERNELS_SRC: &str = r#"

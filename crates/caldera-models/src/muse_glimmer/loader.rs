@@ -958,6 +958,12 @@ impl MuseGlimmerModel {
         let path = path.as_ref();
         let t0 = Instant::now();
         rt.bind_current_thread()?;
+        if !rt.info.is_sm120() {
+            return Err(ModelError::InvalidConfig(format!(
+                "Muse-Glimmer NVFP4 basalt model requires an NVIDIA SM120 GPU; detected sm_{}{}",
+                rt.info.cc_major, rt.info.cc_minor
+            )));
+        }
         let basalt = BasaltFile::open(path)?;
         let cfg = MuseGlimmerConfig::from_basalt(path, &basalt)?;
         let max_supported_vocab = GLIMMER_MAX_LOGPROB_CHUNKS * GLIMMER_LOGPROB_CHUNK;

@@ -3,6 +3,7 @@ use crate::dflash2_src::SM120_DFLASH2_KERNELS_SRC;
 use crate::farkv_src::SM120_FARKV_KERNELS_SRC;
 use crate::mistral5_src::{MISTRAL5_GENERAL_KERNELS_SRC, MISTRAL5_MMA_KERNELS_SRC};
 use crate::nvfp4_src::SM120_NVFP4_KERNELS_SRC;
+use crate::nvrtc_gemm::NvrtcGemmBackend;
 use crate::qwen4_stq_src::SM120_QWEN4_STQ_KERNELS_SRC;
 use crate::sm120_prefill_src::SM120_PREFILL_KERNELS_SRC;
 use crate::{
@@ -10,7 +11,7 @@ use crate::{
     CU_TENSOR_MAP_DATA_TYPE_UINT16, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
     CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_SWIZZLE_128B,
     CU_TENSOR_MAP_SWIZZLE_NONE, CuDevicePtr, CuFunction, CuModule, CuStream, CuTensorMap,
-    CudaError, CudaRuntime, CudaRuntimeRef, NvrtcApi, PdlLaunchConfig, cu_ok,
+    CudaError, CudaRuntime, CudaRuntimeRef, GemmExOp, NvrtcApi, PdlLaunchConfig, cu_ok,
 };
 use caldera_hal::DType;
 use std::ffi::{CString, c_void};
@@ -2404,6 +2405,13 @@ pub struct KernelLibrary {
     wide_residual_step_fn: CuFunction,
     wide_residual_step_abl4_fn: CuFunction,
     dequant_mxfp8_tile_to_bf16_fn: CuFunction,
+    f32_to_bf16_vec_fn: CuFunction,
+    copy_tile_strided_f32_fn: CuFunction,
+    copy_tile_strided_bf16_fn: CuFunction,
+    mxfp8_decode_gemv_general_fn: CuFunction,
+    mxfp4_moe_grouped_gemv_general_fn: CuFunction,
+    mxfp4_moe_prefill_grouped_gemm_general_fn: CuFunction,
+    mx_sample_logits_top64_f32_fn: CuFunction,
     gdp_conv_prep_fn: CuFunction,
     gdp_conv_prep_prompt_fn: CuFunction,
     gdp_conv_state_update_fn: CuFunction,
@@ -2525,7 +2533,6 @@ pub struct KernelLibrary {
     mx_vhead_rescore_exact_fn: Option<CuFunction>,
     mx_vhead_exact_fallback_fn: Option<CuFunction>,
     mx_vhead_argmax_cols_fn: Option<CuFunction>,
-    mx_sample_logits_top64_f32_fn: Option<CuFunction>,
     nvfp4_blocks_to_planes_fn: Option<CuFunction>,
     nvfp4_quantize_act_decode_fn: Option<CuFunction>,
     nvfp4_decode_gemv_m1_fused_fn: Option<CuFunction>,
@@ -3002,6 +3009,26 @@ impl KernelLibrary {
                 load_module_fn(rt, mistral5_general_module, "wide_residual_step_abl4")?;
             let dequant_mxfp8_tile_to_bf16_fn =
                 load_module_fn(rt, mistral5_general_module, "dequant_mxfp8_tile_to_bf16")?;
+            let f32_to_bf16_vec_fn =
+                load_module_fn(rt, mistral5_general_module, "f32_to_bf16_vec")?;
+            let copy_tile_strided_f32_fn =
+                load_module_fn(rt, mistral5_general_module, "copy_tile_strided_f32")?;
+            let copy_tile_strided_bf16_fn =
+                load_module_fn(rt, mistral5_general_module, "copy_tile_strided_bf16")?;
+            let mxfp8_decode_gemv_general_fn =
+                load_module_fn(rt, mistral5_general_module, "mxfp8_decode_gemv_general")?;
+            let mxfp4_moe_grouped_gemv_general_fn = load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mxfp4_moe_grouped_gemv_general",
+            )?;
+            let mxfp4_moe_prefill_grouped_gemm_general_fn = load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mxfp4_moe_prefill_grouped_gemm_general",
+            )?;
+            let mx_sample_logits_top64_f32_fn =
+                load_module_fn(rt, mistral5_general_module, "mx_sample_logits_top64_f32")?;
             let gdp_conv_prep_fn = load_module_fn(rt, mistral5_general_module, "gdp_conv_prep")?;
             let gdp_conv_prep_prompt_fn =
                 load_module_fn(rt, mistral5_general_module, "gdp_conv_prep_prompt")?;
@@ -3314,7 +3341,6 @@ impl KernelLibrary {
                 mx_vhead_rescore_exact_fn,
                 mx_vhead_exact_fallback_fn,
                 mx_vhead_argmax_cols_fn,
-                mx_sample_logits_top64_f32_fn,
             ) = if let Some(m) = sm120_prefill_module {
                 let tma = load_module_fn(rt, m, "mx8_dense_tma")?;
                 let tma_p = load_module_fn(rt, m, "mx8_dense_tma_paired")?;
@@ -3383,13 +3409,12 @@ impl KernelLibrary {
                     Some(load_module_fn(rt, m, "mx_vhead_rescore_exact")?),
                     Some(load_module_fn(rt, m, "mx_vhead_exact_fallback")?),
                     Some(load_module_fn(rt, m, "mx_vhead_argmax_cols")?),
-                    Some(load_module_fn(rt, m, "mx_sample_logits_top64_f32")?),
                 )
             } else {
                 (
                     None, None, None, None, None, None, None, None, None, None, None, None, None,
                     None, None, None, None, None, None, None, None, None, None, None, None, None,
-                    None, None, None, None, None, None, None,
+                    None, None, None, None, None, None,
                 )
             };
 
@@ -3687,6 +3712,13 @@ impl KernelLibrary {
                 wide_residual_step_fn,
                 wide_residual_step_abl4_fn,
                 dequant_mxfp8_tile_to_bf16_fn,
+                f32_to_bf16_vec_fn,
+                copy_tile_strided_f32_fn,
+                copy_tile_strided_bf16_fn,
+                mxfp8_decode_gemv_general_fn,
+                mxfp4_moe_grouped_gemv_general_fn,
+                mxfp4_moe_prefill_grouped_gemm_general_fn,
+                mx_sample_logits_top64_f32_fn,
                 gdp_conv_prep_fn,
                 gdp_conv_prep_prompt_fn,
                 gdp_conv_state_update_fn,
@@ -3808,7 +3840,6 @@ impl KernelLibrary {
                 mx_vhead_rescore_exact_fn,
                 mx_vhead_exact_fallback_fn,
                 mx_vhead_argmax_cols_fn,
-                mx_sample_logits_top64_f32_fn,
                 nvfp4_blocks_to_planes_fn,
                 nvfp4_quantize_act_decode_fn,
                 nvfp4_decode_gemv_m1_fused_fn,
@@ -3956,6 +3987,28 @@ impl KernelLibrary {
             (
                 "dequant_mxfp8_tile_to_bf16",
                 Some(self.dequant_mxfp8_tile_to_bf16_fn),
+            ),
+            ("f32_to_bf16_vec", Some(self.f32_to_bf16_vec_fn)),
+            ("copy_tile_strided_f32", Some(self.copy_tile_strided_f32_fn)),
+            (
+                "copy_tile_strided_bf16",
+                Some(self.copy_tile_strided_bf16_fn),
+            ),
+            (
+                "mxfp8_decode_gemv_general",
+                Some(self.mxfp8_decode_gemv_general_fn),
+            ),
+            (
+                "mxfp4_moe_grouped_gemv_general",
+                Some(self.mxfp4_moe_grouped_gemv_general_fn),
+            ),
+            (
+                "mxfp4_moe_prefill_grouped_gemm_general",
+                Some(self.mxfp4_moe_prefill_grouped_gemm_general_fn),
+            ),
+            (
+                "mx_sample_logits_top64_f32",
+                Some(self.mx_sample_logits_top64_f32_fn),
             ),
             ("embed_gather_dev_bf16", Some(self.embed_gather_dev_bf16_fn)),
             (
@@ -4235,10 +4288,6 @@ impl KernelLibrary {
             ("mx_vhead_rescore_exact", self.mx_vhead_rescore_exact_fn),
             ("mx_vhead_exact_fallback", self.mx_vhead_exact_fallback_fn),
             ("mx_vhead_argmax_cols", self.mx_vhead_argmax_cols_fn),
-            (
-                "mx_sample_logits_top64_f32",
-                self.mx_sample_logits_top64_f32_fn,
-            ),
             ("nvfp4_blocks_to_planes", self.nvfp4_blocks_to_planes_fn),
             (
                 "nvfp4_quantize_act_decode",
@@ -5152,6 +5201,42 @@ impl KernelLibrary {
         unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
+    pub fn mxfp8_decode_gemv_general(
+        &self,
+        stream: CuStream,
+        mut p: MxFp8DecodeGemvParams,
+    ) -> Result<(), CudaError> {
+        if p.m == 0 || p.n == 0 || p.k == 0 {
+            return Ok(());
+        }
+        if !p.k.is_multiple_of(128) {
+            return Err(CudaError::InvalidArg(format!(
+                "invalid mxfp8_decode_gemv_general args m={} k={}",
+                p.m, p.k
+            )));
+        }
+        let mut pdl = u32::from(p.enable_pdl);
+        let grid_x = p.n.div_ceil(4);
+        let mut args: [*mut c_void; 7] = [
+            &mut p.x as *mut CuDevicePtr as *mut c_void,
+            &mut p.w as *mut CuDevicePtr as *mut c_void,
+            &mut p.y as *mut CuDevicePtr as *mut c_void,
+            &mut p.m as *mut u32 as *mut c_void,
+            &mut p.n as *mut u32 as *mut c_void,
+            &mut p.k as *mut u32 as *mut c_void,
+            &mut pdl as *mut u32 as *mut c_void,
+        ];
+        let cfg = PdlLaunchConfig::new([grid_x, p.m, 1], [128, 1, 1], 0, p.enable_pdl);
+        unsafe {
+            cfg.launch(
+                &self.rt,
+                self.mxfp8_decode_gemv_general_fn,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
     pub fn mxfp8_decode_gemv(
         &self,
         stream: CuStream,
@@ -5166,9 +5251,9 @@ impl KernelLibrary {
                 p.m, p.k
             )));
         }
-        let func = self.mxfp8_decode_gemv_fn.ok_or_else(|| {
-            CudaError::Unsupported("MXFP8 QMMA.SF.16832.F32 requires SM120".to_string())
-        })?;
+        let Some(func) = self.mxfp8_decode_gemv_fn else {
+            return self.mxfp8_decode_gemv_general(stream, p);
+        };
         let mut pdl = u32::from(p.enable_pdl);
         let grid_x = p.n.div_ceil(16);
         let block_x: u32 = if p.n <= 8192 && p.k >= 1024 { 256 } else { 128 };
@@ -5395,6 +5480,280 @@ impl KernelLibrary {
                 stream,
                 &mut args,
             )
+        }
+    }
+
+    pub fn f32_to_bf16_vec(
+        &self,
+        stream: CuStream,
+        mut src: CuDevicePtr,
+        mut dst: CuDevicePtr,
+        mut count: u64,
+        enable_pdl: bool,
+    ) -> Result<(), CudaError> {
+        if count == 0 {
+            return Ok(());
+        }
+        let mut pdl = u32::from(enable_pdl);
+        let mut args: [*mut c_void; 4] = [
+            &mut src as *mut CuDevicePtr as *mut c_void,
+            &mut dst as *mut CuDevicePtr as *mut c_void,
+            &mut count as *mut u64 as *mut c_void,
+            &mut pdl as *mut u32 as *mut c_void,
+        ];
+        let grid_x = count.div_ceil(256).clamp(1, 65535) as u32;
+        let cfg = PdlLaunchConfig::new([grid_x, 1, 1], [256, 1, 1], 0, enable_pdl);
+        unsafe { cfg.launch(&self.rt, self.f32_to_bf16_vec_fn, stream, &mut args) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_tile_strided_f32(
+        &self,
+        stream: CuStream,
+        mut tile: CuDevicePtr,
+        mut dst: CuDevicePtr,
+        mut m: u32,
+        mut cur_n: u32,
+        mut n_start: u32,
+        mut full_n: u32,
+        enable_pdl: bool,
+    ) -> Result<(), CudaError> {
+        if m == 0 || cur_n == 0 {
+            return Ok(());
+        }
+        let mut pdl = u32::from(enable_pdl);
+        let mut args: [*mut c_void; 7] = [
+            &mut tile as *mut CuDevicePtr as *mut c_void,
+            &mut dst as *mut CuDevicePtr as *mut c_void,
+            &mut m as *mut u32 as *mut c_void,
+            &mut cur_n as *mut u32 as *mut c_void,
+            &mut n_start as *mut u32 as *mut c_void,
+            &mut full_n as *mut u32 as *mut c_void,
+            &mut pdl as *mut u32 as *mut c_void,
+        ];
+        let cfg = PdlLaunchConfig::new([cur_n.div_ceil(256), m, 1], [256, 1, 1], 0, enable_pdl);
+        unsafe { cfg.launch(&self.rt, self.copy_tile_strided_f32_fn, stream, &mut args) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_tile_strided_bf16(
+        &self,
+        stream: CuStream,
+        mut tile: CuDevicePtr,
+        mut dst: CuDevicePtr,
+        mut m: u32,
+        mut cur_n: u32,
+        mut n_start: u32,
+        mut full_n: u32,
+        enable_pdl: bool,
+    ) -> Result<(), CudaError> {
+        if m == 0 || cur_n == 0 {
+            return Ok(());
+        }
+        let mut pdl = u32::from(enable_pdl);
+        let mut args: [*mut c_void; 7] = [
+            &mut tile as *mut CuDevicePtr as *mut c_void,
+            &mut dst as *mut CuDevicePtr as *mut c_void,
+            &mut m as *mut u32 as *mut c_void,
+            &mut cur_n as *mut u32 as *mut c_void,
+            &mut n_start as *mut u32 as *mut c_void,
+            &mut full_n as *mut u32 as *mut c_void,
+            &mut pdl as *mut u32 as *mut c_void,
+        ];
+        let cfg = PdlLaunchConfig::new([cur_n.div_ceil(256), m, 1], [256, 1, 1], 0, enable_pdl);
+        unsafe { cfg.launch(&self.rt, self.copy_tile_strided_bf16_fn, stream, &mut args) }
+    }
+
+    pub fn mxfp8_prefill_gemm_bf16_fallback(
+        &self,
+        stream: CuStream,
+        gemm: &NvrtcGemmBackend,
+        p: MxFp8PrefillGemmParams,
+    ) -> Result<(), CudaError> {
+        if p.m == 0 || p.n == 0 || p.k == 0 {
+            return Ok(());
+        }
+        if !p.k.is_multiple_of(128) {
+            return Err(CudaError::InvalidArg(format!(
+                "mxfp8_prefill_gemm_bf16_fallback K={} must be multiple of 128",
+                p.k
+            )));
+        }
+        let x_elem_bytes: usize = match p.x_dtype {
+            DType::F32 => 4,
+            DType::Bf16 => 2,
+            other => {
+                return Err(CudaError::Unsupported(format!(
+                    "mxfp8_prefill_gemm_bf16_fallback unsupported x_dtype {other:?}"
+                )));
+            }
+        };
+        let y_elem_bytes: usize = match p.y_dtype {
+            DType::F32 => 4,
+            DType::Bf16 => 2,
+            other => {
+                return Err(CudaError::Unsupported(format!(
+                    "mxfp8_prefill_gemm_bf16_fallback unsupported y_dtype {other:?}"
+                )));
+            }
+        };
+        let align256 = |v: usize| (v + 255) & !255;
+        let m_usize = p.m as usize;
+        let n_usize = p.n as usize;
+        let k_usize = p.k as usize;
+        let needs_x_conv = p.x_dtype == DType::F32;
+
+        let mut max_m = if needs_x_conv {
+            let x_budget = (p.scratch_bytes / 4).max(align256(k_usize * 2));
+            (x_budget / (k_usize * 2)).clamp(1, m_usize)
+        } else {
+            m_usize
+        };
+
+        let (tile_n, needs_y_tile) = loop {
+            let x_bytes = if needs_x_conv {
+                align256(max_m * k_usize * 2)
+            } else {
+                0
+            };
+            let rem = p.scratch_bytes.saturating_sub(x_bytes);
+            if align256(n_usize * k_usize * 2) <= rem {
+                break (n_usize, false);
+            }
+            let per_n = k_usize * 2 + max_m * y_elem_bytes;
+            let raw_tn = rem.saturating_sub(512) / per_n.max(1);
+            let capped = raw_tn.min(p.tile_n.max(64) as usize).min(n_usize);
+            let aligned = if capped >= 16 { capped & !15 } else { capped };
+            if aligned > 0
+                && x_bytes
+                    + align256(aligned * k_usize * 2)
+                    + align256(max_m * aligned * y_elem_bytes)
+                    <= p.scratch_bytes
+            {
+                break (aligned, true);
+            }
+            if max_m > 1 {
+                max_m = (max_m / 2).max(1);
+            } else {
+                return Err(CudaError::InvalidArg(format!(
+                    "mxfp8_prefill_gemm_bf16_fallback scratch {} too small for m={} n={} k={}",
+                    p.scratch_bytes, p.m, p.n, p.k
+                )));
+            }
+        };
+
+        if p.scratch == 0 {
+            return Err(CudaError::InvalidArg(
+                "mxfp8_prefill_gemm_bf16_fallback scratch pointer is null".to_string(),
+            ));
+        }
+
+        let x_bytes = if needs_x_conv {
+            align256(max_m * k_usize * 2)
+        } else {
+            0
+        };
+        let w_bytes = align256(tile_n * k_usize * 2);
+        let x_bf16_ptr = p.scratch;
+        let w_bf16_ptr = p.scratch + x_bytes as u64;
+        let y_tile_ptr = w_bf16_ptr + w_bytes as u64;
+
+        let mut m_start = 0usize;
+        while m_start < m_usize {
+            let cur_m = (m_usize - m_start).min(max_m);
+            let x_src = p.x + (m_start * k_usize * x_elem_bytes) as u64;
+            let y_dst = p.y + (m_start * n_usize * y_elem_bytes) as u64;
+            let a_ptr = if needs_x_conv {
+                self.f32_to_bf16_vec(
+                    stream,
+                    x_src,
+                    x_bf16_ptr,
+                    (cur_m * k_usize) as u64,
+                    p.enable_pdl,
+                )?;
+                x_bf16_ptr
+            } else {
+                x_src
+            };
+
+            let mut n_start = 0usize;
+            while n_start < n_usize {
+                let cur_n = (n_usize - n_start).min(tile_n);
+                self.dequant_mxfp8_tile_to_bf16(
+                    stream,
+                    p.w,
+                    w_bf16_ptr,
+                    n_start as u32,
+                    cur_n as u32,
+                    p.k,
+                    p.enable_pdl,
+                )?;
+                let out_ptr = if needs_y_tile { y_tile_ptr } else { y_dst };
+                gemm.matmul_ex(
+                    stream,
+                    GemmExOp {
+                        m: cur_m,
+                        n: cur_n,
+                        k: k_usize,
+                        a: a_ptr,
+                        b: w_bf16_ptr,
+                        c: out_ptr,
+                        d: out_ptr,
+                        a_dtype: DType::Bf16,
+                        b_dtype: DType::Bf16,
+                        c_dtype: p.y_dtype,
+                        d_dtype: p.y_dtype,
+                        trans_a: false,
+                        trans_b: true,
+                        alpha: 1.0,
+                        beta: 0.0,
+                        a_scale: None,
+                        b_scale: None,
+                        d_scale: None,
+                    },
+                )?;
+                if needs_y_tile {
+                    match p.y_dtype {
+                        DType::F32 => self.copy_tile_strided_f32(
+                            stream,
+                            y_tile_ptr,
+                            y_dst,
+                            cur_m as u32,
+                            cur_n as u32,
+                            n_start as u32,
+                            p.n,
+                            p.enable_pdl,
+                        )?,
+                        DType::Bf16 => self.copy_tile_strided_bf16(
+                            stream,
+                            y_tile_ptr,
+                            y_dst,
+                            cur_m as u32,
+                            cur_n as u32,
+                            n_start as u32,
+                            p.n,
+                            p.enable_pdl,
+                        )?,
+                        _ => unreachable!(),
+                    }
+                }
+                n_start += cur_n;
+            }
+            m_start += cur_m;
+        }
+        Ok(())
+    }
+
+    pub fn mxfp8_prefill_gemm_with_fallback(
+        &self,
+        stream: CuStream,
+        gemm: &NvrtcGemmBackend,
+        p: MxFp8PrefillGemmParams,
+    ) -> Result<(), CudaError> {
+        if self.sm120_prefill_module.is_some() {
+            self.mxfp8_prefill_gemm_native(stream, p)
+        } else {
+            self.mxfp8_prefill_gemm_bf16_fallback(stream, gemm, p)
         }
     }
 
@@ -6484,9 +6843,7 @@ impl KernelLibrary {
                 p.m
             )));
         }
-        let func = self.mx_sample_logits_top64_f32_fn.ok_or_else(|| {
-            CudaError::Unsupported("mx_sample_logits_top64_f32 requires SM120".to_string())
-        })?;
+        let func = self.mx_sample_logits_top64_f32_fn;
         let mut ld_y = if p.ld_y == 0 { p.vocab as u64 } else { p.ld_y };
         let mut pdl = u32::from(p.enable_pdl);
         let mut args: [*mut c_void; 14] = [
@@ -6540,6 +6897,50 @@ impl KernelLibrary {
         unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
+    pub fn mxfp4_moe_grouped_gemv_general(
+        &self,
+        stream: CuStream,
+        mut p: MxFp4MoeGroupedGemvParams,
+    ) -> Result<(), CudaError> {
+        if p.num_tasks == 0 || p.n == 0 || p.k == 0 {
+            return Ok(());
+        }
+        if !p.k.is_multiple_of(32) {
+            return Err(CudaError::InvalidArg(format!(
+                "mxfp4_moe_grouped_gemv_general K={} must be multiple of 32",
+                p.k
+            )));
+        }
+        let mut zero_missing = u32::from(p.zero_missing);
+        let mut pdl = u32::from(p.enable_pdl);
+        let grid_x = p.n.div_ceil(4);
+        let mut args: [*mut c_void; 14] = [
+            &mut p.x as *mut CuDevicePtr as *mut c_void,
+            &mut p.expert_table as *mut CuDevicePtr as *mut c_void,
+            &mut p.task_expert_ids as *mut CuDevicePtr as *mut c_void,
+            &mut p.task_token_ids as *mut CuDevicePtr as *mut c_void,
+            &mut p.task_weights as *mut CuDevicePtr as *mut c_void,
+            &mut p.y as *mut CuDevicePtr as *mut c_void,
+            &mut p.blob_offset_bytes as *mut u64 as *mut c_void,
+            &mut p.num_tasks as *mut u32 as *mut c_void,
+            &mut p.num_experts as *mut u32 as *mut c_void,
+            &mut p.n as *mut u32 as *mut c_void,
+            &mut p.k as *mut u32 as *mut c_void,
+            &mut p.relu2_clamp as *mut f32 as *mut c_void,
+            &mut zero_missing as *mut u32 as *mut c_void,
+            &mut pdl as *mut u32 as *mut c_void,
+        ];
+        let cfg = PdlLaunchConfig::new([grid_x, p.num_tasks, 1], [128, 1, 1], 0, p.enable_pdl);
+        unsafe {
+            cfg.launch(
+                &self.rt,
+                self.mxfp4_moe_grouped_gemv_general_fn,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
     pub fn mxfp4_moe_grouped_gemv(
         &self,
         stream: CuStream,
@@ -6554,9 +6955,9 @@ impl KernelLibrary {
                 p.k
             )));
         }
-        let func = self.mxfp4_moe_grouped_gemv_fn.ok_or_else(|| {
-            CudaError::Unsupported("MXFP4 m16n8k64.mxf4 requires SM120".to_string())
-        })?;
+        let Some(func) = self.mxfp4_moe_grouped_gemv_fn else {
+            return self.mxfp4_moe_grouped_gemv_general(stream, p);
+        };
         let mut zero_missing = u32::from(p.zero_missing);
         let mut pdl = u32::from(p.enable_pdl);
         let grid_x = p.n.div_ceil(32);
@@ -6666,6 +7067,62 @@ impl KernelLibrary {
         unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
+    pub fn mxfp4_moe_prefill_grouped_gemm_general(
+        &self,
+        stream: CuStream,
+        mut p: MxFp4MoePrefillGroupedGemmParams,
+    ) -> Result<(), CudaError> {
+        if p.num_tasks == 0 || p.n == 0 || p.k == 0 {
+            return Ok(());
+        }
+        if !p.k.is_multiple_of(32) {
+            return Err(CudaError::InvalidArg(format!(
+                "mxfp4_moe_prefill_grouped_gemm_general K={} must be multiple of 32",
+                p.k
+            )));
+        }
+        let mut zero_missing = u32::from(p.zero_missing);
+        let mut pdl = u32::from(p.enable_pdl);
+        let grid_x = p.n.div_ceil(4);
+        let (grid_y, grid_z) = if p.group_offsets != 0 && p.group_expert_ids != 0 {
+            if p.num_groups == 0 {
+                return Ok(());
+            }
+            (p.num_groups, p.max_group_len.max(1).div_ceil(8))
+        } else {
+            (p.num_tasks, 1)
+        };
+        let mut args: [*mut c_void; 18] = [
+            &mut p.x as *mut CuDevicePtr as *mut c_void,
+            &mut p.expert_table as *mut CuDevicePtr as *mut c_void,
+            &mut p.task_expert_ids as *mut CuDevicePtr as *mut c_void,
+            &mut p.task_token_ids as *mut CuDevicePtr as *mut c_void,
+            &mut p.task_weights as *mut CuDevicePtr as *mut c_void,
+            &mut p.group_expert_ids as *mut CuDevicePtr as *mut c_void,
+            &mut p.group_offsets as *mut CuDevicePtr as *mut c_void,
+            &mut p.sorted_task_ids as *mut CuDevicePtr as *mut c_void,
+            &mut p.y as *mut CuDevicePtr as *mut c_void,
+            &mut p.blob_offset_bytes as *mut u64 as *mut c_void,
+            &mut p.num_groups as *mut u32 as *mut c_void,
+            &mut p.num_tasks as *mut u32 as *mut c_void,
+            &mut p.num_experts as *mut u32 as *mut c_void,
+            &mut p.n as *mut u32 as *mut c_void,
+            &mut p.k as *mut u32 as *mut c_void,
+            &mut p.relu2_clamp as *mut f32 as *mut c_void,
+            &mut zero_missing as *mut u32 as *mut c_void,
+            &mut pdl as *mut u32 as *mut c_void,
+        ];
+        let cfg = PdlLaunchConfig::new([grid_x, grid_y, grid_z], [128, 1, 1], 0, p.enable_pdl);
+        unsafe {
+            cfg.launch(
+                &self.rt,
+                self.mxfp4_moe_prefill_grouped_gemm_general_fn,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
     pub fn mxfp4_moe_prefill_grouped_gemm(
         &self,
         stream: CuStream,
@@ -6680,9 +7137,9 @@ impl KernelLibrary {
                 p.k
             )));
         }
-        let func = self.mxfp4_moe_prefill_grouped_gemm_fn.ok_or_else(|| {
-            CudaError::Unsupported("MXFP4 m16n8k64.mxf4 requires SM120".to_string())
-        })?;
+        let Some(func) = self.mxfp4_moe_prefill_grouped_gemm_fn else {
+            return self.mxfp4_moe_prefill_grouped_gemm_general(stream, p);
+        };
         let mut zero_missing = u32::from(p.zero_missing);
         let mut pdl = u32::from(p.enable_pdl);
         let grid_x = p.n.div_ceil(128);
@@ -13383,9 +13840,10 @@ pub fn verify_sm89_general_compilation() -> Result<(), CudaError> {
     let nvrtc = NvrtcApi::load()?;
     let p1 = nvrtc.compile_cached(SM120_GENERAL_KERNELS_SRC, "compute_89", None)?;
     let p2 = nvrtc.compile_cached(MISTRAL5_GENERAL_KERNELS_SRC, "compute_89", None)?;
-    if p1.is_empty() || p2.is_empty() {
+    let c2 = nvrtc.compile_cached_with_driver(MISTRAL5_GENERAL_KERNELS_SRC, "sm_89", 0, None)?;
+    if p1.is_empty() || p2.is_empty() || !c2.is_cubin || c2.image.is_empty() {
         return Err(CudaError::InvalidArg(
-            "empty compute_89 NVRTC output".to_string(),
+            "empty sm_89 NVRTC output".to_string(),
         ));
     }
     Ok(())

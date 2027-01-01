@@ -779,6 +779,12 @@ pub fn load_qwen4_storage(
 ) -> Result<Qwen4LoadedStorage, ModelError> {
     let rt = rt.into_runtime_arc();
     rt.bind_current_thread()?;
+    if !rt.info.is_sm120() {
+        return Err(ModelError::InvalidConfig(format!(
+            "Qwen4 STQ basalt model requires an NVIDIA SM120 GPU; detected sm_{}{}",
+            rt.info.cc_major, rt.info.cc_minor
+        )));
+    }
     let t0 = Instant::now();
 
     if opts.verify_section_checksums {

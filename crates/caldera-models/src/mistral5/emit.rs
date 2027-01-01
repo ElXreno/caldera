@@ -150,8 +150,8 @@ impl Mistral5Model {
                     enable_pdl,
                 },
             )?;
-        } else if m <= 4 && self.rt.info.is_sm120() && w.cols.is_multiple_of(128) {
-            if w.paired {
+        } else if m <= 4 && w.cols.is_multiple_of(128) {
+            if w.paired && self.rt.info.is_sm120() {
                 self.kernels.mxfp8_pair_decode_gemv_f32(
                     stream,
                     x,
@@ -233,11 +233,15 @@ impl Mistral5Model {
                     tile_n: 4096,
                     enable_pdl,
                 };
-                if w.paired {
+                if w.paired && self.rt.info.is_sm120() {
                     self.kernels
                         .mxfp8_prefill_gemm_native_paired(stream, prefill_params)?;
                 } else {
-                    self.kernels.mxfp8_prefill_gemm(stream, prefill_params)?;
+                    self.kernels.mxfp8_prefill_gemm_with_fallback(
+                        stream,
+                        &self.gemm,
+                        prefill_params,
+                    )?;
                 }
             }
         }
