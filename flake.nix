@@ -21,66 +21,9 @@
         };
       };
       inherit (pkgs) lib;
-      cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
       nvrtcLib = "${pkgs.cudaPackages.cuda_nvrtc.lib}/lib";
       gitHash = self.shortRev or self.dirtyShortRev or "unknown";
-      caldera = pkgs.rustPlatform.buildRustPackage {
-        pname = "caldera";
-        version = cargoToml.workspace.package.version;
-        src = lib.fileset.toSource {
-          root = ./.;
-          fileset = lib.fileset.unions [
-            ./Cargo.toml
-            ./Cargo.lock
-            ./LICENSE
-            ./crates
-          ];
-        };
-        cargoLock.lockFile = ./Cargo.lock;
-        cargoBuildFlags = [
-          "-p"
-          "caldera-cli"
-          "--bin"
-          "caldera"
-        ];
-        CALDERA_GIT_HASH = gitHash;
-        nativeBuildInputs = [
-          pkgs.makeBinaryWrapper
-          pkgs.pkg-config
-        ];
-        buildInputs = [
-          pkgs.rust-jemalloc-sys
-        ];
-        doCheck = true;
-        cargoTestFlags = [
-          "--workspace"
-          "--lib"
-        ];
-        checkFlags = [
-          "--test-threads=1"
-        ];
-        postCheck = ''
-          cargo test --release --offline -p caldera-cli --test host_allocator -- --test-threads=1
-        '';
-        postFixup = ''
-          wrapProgram "$out/bin/caldera" \
-            --prefix LD_LIBRARY_PATH : "${nvrtcLib}:/run/opengl-driver/lib" \
-            --set-default CALDERA_NVRTC_LIB_DIR "${nvrtcLib}" \
-            --set-default CALDERA_CUDA_LIB_DIR "/run/opengl-driver/lib"
-        '';
-        meta = {
-          description = "Single-process pure-Rust LLM inference engine for NVIDIA SM120/SM89 and AVX-512 CPU";
-          license = {
-            fullName = "MIT + No Capture License (MITNC-1.1)";
-            spdxId = "LicenseRef-MITNC-1.1";
-            url = "https://github.com/the-shop/mitnc";
-            free = false;
-            redistributable = true;
-          };
-          platforms = [ "x86_64-linux" ];
-          mainProgram = "caldera";
-        };
-      };
+      caldera = pkgs.callPackage ./nix/package.nix { inherit gitHash; };
       hygieneCheck = pkgs.runCommand "caldera-hygiene" {
         nativeBuildInputs = [ pkgs.ripgrep ];
       } ''
@@ -89,6 +32,7 @@
           fileset = lib.fileset.unions [
             ./Cargo.toml
             ./flake.nix
+            ./nix
             ./AGENTS.md
             ./README.md
             ./crates
@@ -96,7 +40,7 @@
             (lib.fileset.maybeMissing ./docs)
           ];
         }}
-        if rg -n "/mnt/""models|/""home/[a-zA-Z0-9_-]+/|STRAT""A_|\b(SM""OK|KUR""WA|BIM""BA|GRA""TE|smok-rtx""5090m)\b" "$src/crates" "$src/scripts" "$src/AGENTS.md" "$src/README.md" "$src/Cargo.toml" "$src/flake.nix" $(test -d "$src/docs" && echo "$src/docs"); then
+        if rg -n "/mnt/""models|/""home/[a-zA-Z0-9_-]+/|STRAT""A_|\b(SM""OK|KUR""WA|BIM""BA|GRA""TE|smok-rtx""5090m)\b" "$src/crates" "$src/scripts" "$src/AGENTS.md" "$src/README.md" "$src/Cargo.toml" "$src/flake.nix" "$src/nix" $(test -d "$src/docs" && echo "$src/docs"); then
           echo "privacy leak detected" >&2
           exit 1
         fi
@@ -104,15 +48,15 @@
           echo "code comments detected in rust sources" >&2
           exit 1
         fi
-        if rg -n '^\s*#|/\*' "$src/flake.nix"; then
-          echo "code comments detected in flake.nix" >&2
+        if rg -n '^\s*#|/\*' "$src/flake.nix" "$src/nix"; then
+          echo "code comments detected in nix sources" >&2
           exit 1
         fi
-        if rg -i "cublas""lt" "$src/crates" "$src/scripts" "$src/Cargo.toml" "$src/flake.nix" "$src/AGENTS.md" "$src/README.md" $(test -d "$src/docs" && echo "$src/docs"); then
+        if rg -i "cublas""lt" "$src/crates" "$src/scripts" "$src/Cargo.toml" "$src/flake.nix" "$src/nix" "$src/AGENTS.md" "$src/README.md" $(test -d "$src/docs" && echo "$src/docs"); then
           echo "forbidden blas reference detected" >&2
           exit 1
         fi
-        if rg -Pn '[\x{2014}\x{2013}\x{2026}\x{2018}\x{2019}\x{201c}\x{201d}\x{00a0}]' "$src/crates" "$src/scripts" "$src/AGENTS.md" "$src/README.md" "$src/flake.nix" $(test -d "$src/docs" && echo "$src/docs"); then
+        if rg -Pn '[\x{2014}\x{2013}\x{2026}\x{2018}\x{2019}\x{201c}\x{201d}\x{00a0}]' "$src/crates" "$src/scripts" "$src/AGENTS.md" "$src/README.md" "$src/flake.nix" "$src/nix" $(test -d "$src/docs" && echo "$src/docs"); then
           echo "disallowed unicode typography detected" >&2
           exit 1
         fi
@@ -154,6 +98,92 @@
         '';
         postFixup = "";
       });
+      nixosModuleCheck =
+        let
+          evalMode =
+            moduleCfg:
+            (nixpkgs.lib.nixosSystem {
+              inherit system;
+              modules = [
+                self.nixosModules.default
+                {
+                  system.stateVersion = "25.05";
+                  fileSystems."/" = {
+                    device = "none";
+                    fsType = "tmpfs";
+                  };
+                  boot.loader.grub.enable = false;
+                  services.caldera = moduleCfg // {
+                    enable = true;
+                    package = pkgs.emptyDirectory;
+                  };
+                }
+              ];
+            }).config;
+          directCfg = evalMode {
+            host = "0.0.0.0";
+            port = 8090;
+            defaultModel = "demo";
+            maxRunning = 2;
+            models.demo = {
+              id = "demo-model";
+              aliases = [ "demo" ];
+              model = "/var/lib/caldera/demo.basalt";
+              ctxSize = 65536;
+              kvDtype = "fp8";
+              extraConfig.custom_flag = true;
+            };
+          };
+          socketCfg = evalMode {
+            backend = "cpu";
+            host = "0.0.0.0";
+            port = 8090;
+            backendPort = 18091;
+            idleTimeout = "30min";
+            idleUnloadSecs = 0;
+            cpuThreads = 8;
+            memoryMax = "4G";
+            embedModel = "/var/lib/caldera/embed.gguf";
+            openFirewall = true;
+          };
+          directExec = directCfg.systemd.services.caldera.serviceConfig.ExecStart;
+          socketRunner = socketCfg.systemd.services.caldera-backend.serviceConfig.ExecStart;
+        in
+        pkgs.runCommand "caldera-nixos-module-check" {
+          nativeBuildInputs = [ pkgs.jq ];
+        } ''
+          directJson=$(printf '%s' ${lib.escapeShellArg directExec} | sed 's/.*--config //')
+          jq -e '
+            .host == "0.0.0.0"
+            and .port == 8090
+            and .backend == "auto"
+            and .default_model == "demo"
+            and .max_running == 2
+            and .models[0].id == "demo-model"
+            and .models[0].aliases == ["demo"]
+            and .models[0].ctx_size == 65536
+            and .models[0].kv_dtype == "fp8"
+            and .models[0].park_dir == "/var/lib/caldera/cache/demo/park"
+            and .models[0].custom_flag == true
+          ' "$directJson" >/dev/null
+          test ${lib.escapeShellArg (builtins.toString (builtins.elem "multi-user.target" directCfg.systemd.services.caldera.wantedBy))} = "1"
+          test ${lib.escapeShellArg (builtins.toString (builtins.elem 8090 directCfg.networking.firewall.allowedTCPPorts))} = ""
+          test -n ${lib.escapeShellArg (builtins.head directCfg.systemd.services.caldera-cache-dir.serviceConfig.ExecStart)}
+
+          socketJson=$(grep -o '/nix/store/[^ ]*caldera-registry.json' ${lib.escapeShellArg (toString socketRunner)})
+          jq -e '
+            .host == "127.0.0.1"
+            and .port == 18091
+            and .backend == "cpu"
+            and .idle_unload_secs == 0
+            and .embed_model == "/var/lib/caldera/embed.gguf"
+          ' "$socketJson" >/dev/null
+          test ${lib.escapeShellArg (builtins.head socketCfg.systemd.sockets.caldera.listenStreams)} = "0.0.0.0:8090"
+          test ${lib.escapeShellArg socketCfg.systemd.services.caldera-backend.environment.CALDERA_CPU_THREADS} = "8"
+          test ${lib.escapeShellArg socketCfg.systemd.services.caldera-backend.serviceConfig.MemoryMax} = "4G"
+          test ${lib.escapeShellArg (builtins.toString (builtins.elem 8090 socketCfg.networking.firewall.allowedTCPPorts))} = "1"
+          touch "$out"
+        '';
     in
     {
       packages.${system} = {
@@ -161,11 +191,23 @@
         default = caldera;
       };
 
+      overlays.default =
+        _final: prev:
+        prev.lib.optionalAttrs (prev.stdenv.hostPlatform.system == "x86_64-linux") {
+          inherit (self.packages.${prev.stdenv.hostPlatform.system}) caldera;
+        };
+
+      nixosModules = {
+        default = import ./nix/module.nix self;
+        caldera = self.nixosModules.default;
+      };
+
       checks.${system} = {
         inherit caldera;
         hygiene = hygieneCheck;
         fmt = fmtCheck;
         clippy = clippyCheck;
+        nixos-module = nixosModuleCheck;
       };
 
       devShells.${system}.default = pkgs.mkShell {
