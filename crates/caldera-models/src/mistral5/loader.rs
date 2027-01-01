@@ -903,7 +903,9 @@ impl Mistral5Model {
             build_gdp_commit_weights_buf(&rt, &blocks, m5_config.num_gdp_layers())?;
         let gdp_commit_weights_dev = gdp_commit_weights_buf.dev_ptr();
 
-        let head_proxy_buf = if rt.info.is_sm120()
+        let supports_head_proxy =
+            rt.info.cc_major > 8 || (rt.info.cc_major == 8 && rt.info.cc_minor >= 9);
+        let head_proxy_buf = if supports_head_proxy
             && m5_config.vocab_size > 32_768
             && output_weight.dtype == DType::MxFp8
             && output_weight.cols.is_multiple_of(128)
@@ -918,7 +920,7 @@ impl Mistral5Model {
                     proxy_buf: buf.dev_ptr(),
                     vocab: m5_config.vocab_size as u32,
                     k: m5_config.hidden_size as u32,
-                    enable_pdl: true,
+                    enable_pdl: rt.info.is_sm120(),
                 },
             )?;
             buf
@@ -1619,7 +1621,6 @@ impl Mistral5Model {
                 rt.compute_stream,
             )?;
             let draft_head_proxy_buf = if head_proxy != 0
-                && rt.info.is_sm120()
                 && output_weight.dtype == DType::MxFp8
                 && output_weight.cols.is_multiple_of(128)
                 && draft_vocab.v_sub() > 0
@@ -1639,7 +1640,7 @@ impl Mistral5Model {
                         total_rows: draft_vocab.v_sub() as u32,
                         full_vocab: m5_config.vocab_size as u32,
                         k: m5_config.hidden_size as u32,
-                        enable_pdl: true,
+                        enable_pdl: rt.info.is_sm120(),
                     },
                 )?;
                 buf
@@ -4219,7 +4220,7 @@ impl Mistral5Model {
                         proxy_buf: new_head_proxy,
                         vocab: self.m5_config.vocab_size as u32,
                         k: self.m5_config.hidden_size as u32,
-                        enable_pdl: true,
+                        enable_pdl: self.rt.info.is_sm120(),
                     },
                 )?;
             }
@@ -4577,7 +4578,7 @@ impl Mistral5Model {
                     total_rows: self.draft_vocab.v_sub() as u32,
                     full_vocab: self.m5_config.vocab_size as u32,
                     k: self.m5_config.hidden_size as u32,
-                    enable_pdl: true,
+                    enable_pdl: self.rt.info.is_sm120(),
                 },
             )?;
             self.draft_head_proxy_buf = new_draft_head_proxy_buf;

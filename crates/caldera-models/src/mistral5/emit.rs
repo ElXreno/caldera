@@ -1896,6 +1896,75 @@ impl Mistral5Model {
                     },
                 )?;
             }
+        } else if !self.rt.info.is_sm120()
+            && (2..=MAX_GRAPH_TOKENS).contains(&batch)
+            && num_tasks <= 80
+            && (self.all_on_card || self.bell.is_some())
+            && exp_lat.is_multiple_of(32)
+            && exp_ff.is_multiple_of(32)
+        {
+            self.kernels.moe_group_hot_small(
+                stream,
+                MoeGroupHotSmallParams {
+                    expert_ids: self.scratch.moe_expert_ids,
+                    expert_table: exp_tab,
+                    group_eids: self.scratch.prefill_group_eids[0],
+                    group_offs: self.scratch.prefill_group_offs[0],
+                    sorted_tids: self.scratch.prefill_sorted_tids[0],
+                    total_tasks: num_tasks as u32,
+                    num_experts: self.expert_count as u32,
+                    max_groups: num_tasks as u32,
+                    enable_pdl,
+                },
+            )?;
+            self.kernels.mxfp4_moe_prefill_grouped_gemm(
+                stream,
+                caldera_cuda::MxFp4MoePrefillGroupedGemmParams {
+                    x: self.scratch.moe_lat,
+                    expert_table: exp_tab,
+                    task_expert_ids: self.scratch.moe_expert_ids,
+                    task_token_ids: task_tok_ids,
+                    task_weights: 0,
+                    group_expert_ids: self.scratch.prefill_group_eids[0],
+                    group_offsets: self.scratch.prefill_group_offs[0],
+                    sorted_task_ids: self.scratch.prefill_sorted_tids[0],
+                    y: self.scratch.decode_moe_exp_h,
+                    blob_offset_bytes: 0,
+                    num_groups: num_tasks as u32,
+                    max_group_len: batch as u32,
+                    num_tasks: num_tasks as u32,
+                    num_experts: self.expert_count as u32,
+                    n: exp_ff as u32,
+                    k: exp_lat as u32,
+                    relu2_clamp: clamp,
+                    zero_missing: false,
+                    enable_pdl,
+                },
+            )?;
+            self.kernels.mxfp4_moe_prefill_grouped_gemm(
+                stream,
+                caldera_cuda::MxFp4MoePrefillGroupedGemmParams {
+                    x: self.scratch.decode_moe_exp_h,
+                    expert_table: exp_tab,
+                    task_expert_ids: self.scratch.moe_expert_ids,
+                    task_token_ids: 0,
+                    task_weights: self.scratch.moe_expert_weights,
+                    group_expert_ids: self.scratch.prefill_group_eids[0],
+                    group_offsets: self.scratch.prefill_group_offs[0],
+                    sorted_task_ids: self.scratch.prefill_sorted_tids[0],
+                    y: self.scratch.moe_gpu_out,
+                    blob_offset_bytes: self.expert_up_bytes as u64,
+                    num_groups: num_tasks as u32,
+                    max_group_len: batch as u32,
+                    num_tasks: num_tasks as u32,
+                    num_experts: self.expert_count as u32,
+                    n: exp_lat as u32,
+                    k: exp_ff as u32,
+                    relu2_clamp: 0.0,
+                    zero_missing: false,
+                    enable_pdl,
+                },
+            )?;
         } else if self.rt.info.is_sm120()
             && exp_lat.is_multiple_of(32)
             && exp_ff.is_multiple_of(32)

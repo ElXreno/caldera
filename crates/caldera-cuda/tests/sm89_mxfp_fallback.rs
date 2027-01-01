@@ -1,7 +1,9 @@
 use caldera_cuda::{
-    CudaRuntime, GpuBuffer, KernelLibrary, MxFp4MoeGroupedGemvParams,
+    CudaRuntime, GpuBuffer, KernelLibrary, MoeGroupHotSmallParams, MxFp4MoeGroupedGemvParams,
     MxFp4MoePrefillGroupedGemmParams, MxFp8DecodeGemvParams, MxFp8PrefillGemmParams,
-    MxSampleLogitsTop64Params, NvrtcGemmBackend, verify_sm89_general_compilation,
+    MxHeadProxyPackParams, MxHeadProxyPackSubsetParams, MxSampleLogitsTop64Params,
+    MxScreenTop1SubsetParams, MxVheadWithPmaxParams, NvrtcGemmBackend, mx_head_proxy_bytes,
+    verify_sm89_general_compilation,
 };
 use caldera_hal::DType;
 
@@ -201,6 +203,10 @@ fn sm89_general_pack_compiles_cubin_and_has_zero_local_spills() {
         "mxfp4_moe_grouped_gemv_general",
         "mxfp4_moe_prefill_grouped_gemm_general",
         "mx_sample_logits_top64_f32",
+        "mx_head_proxy_pack",
+        "mx_vhead_score_2bit_w8",
+        "mx_vhead_rescore_exact",
+        "mx_screen_p0_m1_w8",
         "f32_to_bf16_vec",
         "copy_tile_strided_f32",
         "copy_tile_strided_bf16",
@@ -610,4 +616,607 @@ fn sm89_general_sampler_greedy_and_stochastic_smoke() {
     assert_eq!(bytes_to_u32_vec(&raw_tok)[0], 317);
     let pmax = bytes_to_f32_vec(&raw_pmax)[0];
     assert!(pmax > 0.6 && pmax < 0.65, "unexpected pmax={pmax}");
+}
+
+#[test]
+#[ignore]
+fn sm89_mistral5_real_dims_bench() {
+    let rt = CudaRuntime::new(0).expect("CudaRuntime::new");
+    let kernels = KernelLibrary::load(&rt, None).expect("KernelLibrary::load");
+    let gemm = NvrtcGemmBackend::new(&rt, None).expect("NvrtcGemmBackend::new");
+    let kernels_ref = &kernels;
+    let gemm_ref = &gemm;
+    let stream = rt.compute_stream;
+    eprintln!(
+        "GPU: {} (sm_{}{}, {} SMs)",
+        rt.info.name, rt.info.cc_major, rt.info.cc_minor, rt.info.sm_count
+    );
+    for (name, regs, local, smem) in kernels.kernel_resource_stats() {
+        if matches!(
+            name,
+            "mxfp8_decode_gemv_general"
+                | "mxfp4_moe_grouped_gemv_general"
+                | "mxfp4_moe_prefill_grouped_gemm_general"
+                | "mx_vhead_score_2bit_w8"
+                | "mx_screen_p0_m1_w8"
+        ) {
+            eprintln!("  res {name:<40} regs={regs} local={local}B smem={smem}B");
+        }
+    }
+
+    let bench = |name: &str, bytes_moved: f64, iters: usize, mut f: Box<dyn FnMut() + '_>| {
+        for _ in 0..3 {
+            f();
+        }
+        rt.blocking_sync_stream(stream).unwrap();
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            f();
+        }
+        rt.blocking_sync_stream(stream).unwrap();
+        let us = (t0.elapsed().as_secs_f64() * 1e6) / (iters as f64);
+        let gbps = (bytes_moved / 1e9) / (us / 1e6);
+        eprintln!("  {name:<42} {us:8.1} us  ({gbps:6.1} GB/s)");
+    };
+
+    let k = 3072usize;
+    let d_x = GpuBuffer::alloc(&rt, 256 * k * 4).unwrap();
+    let d_y = GpuBuffer::alloc(&rt, 4 * 262_144 * 4).unwrap();
+    let d_scratch = GpuBuffer::alloc(&rt, 64 << 20).unwrap();
+
+    for &(label, n) in &[
+        ("mxfp8_dense_3072x3072", 3072usize),
+        ("mxfp8_mlp_12288x3072", 12288usize),
+        ("mxfp8_lm_head_262144x3072", 262_144usize),
+    ] {
+        let w_bytes = n * (k / 128) * 132;
+        let d_w = GpuBuffer::alloc(&rt, w_bytes).unwrap();
+        let iters = if n > 100_000 { 10 } else { 40 };
+        for &m in &[1u32, 4u32] {
+            let tag = format!("{label}_m{m}");
+            let x_ptr = d_x.dev_ptr();
+            let w_ptr = d_w.dev_ptr();
+            let y_ptr = d_y.dev_ptr();
+            bench(
+                &tag,
+                w_bytes as f64,
+                iters,
+                Box::new(move || {
+                    kernels_ref
+                        .mxfp8_decode_gemv_general(
+                            stream,
+                            MxFp8DecodeGemvParams {
+                                x: x_ptr,
+                                w: w_ptr,
+                                y: y_ptr,
+                                m,
+                                n: n as u32,
+                                k: k as u32,
+                                enable_pdl: false,
+                            },
+                        )
+                        .unwrap();
+                }),
+            );
+        }
+        if n <= 12288 {
+            let tag = format!("{label}_prefill_m256");
+            let x_ptr = d_x.dev_ptr();
+            let w_ptr = d_w.dev_ptr();
+            let y_ptr = d_y.dev_ptr();
+            let s_ptr = d_scratch.dev_ptr();
+            bench(
+                &tag,
+                w_bytes as f64,
+                15,
+                Box::new(move || {
+                    kernels_ref
+                        .mxfp8_prefill_gemm_bf16_fallback(
+                            stream,
+                            gemm_ref,
+                            MxFp8PrefillGemmParams {
+                                x: x_ptr,
+                                x_dtype: DType::F32,
+                                w: w_ptr,
+                                y: y_ptr,
+                                y_dtype: DType::F32,
+                                scratch: s_ptr,
+                                scratch_bytes: 64 << 20,
+                                m: 256,
+                                n: n as u32,
+                                k: k as u32,
+                                tile_n: 4096,
+                                enable_pdl: false,
+                            },
+                        )
+                        .unwrap();
+                }),
+            );
+        }
+    }
+
+    {
+        let vocab = 262_144u32;
+        let sub_vocab = 33_280u32;
+        let w_bytes = (vocab as usize) * (k / 128) * 132;
+        let d_w = GpuBuffer::alloc(&rt, w_bytes).unwrap();
+        let mut rng = 0xfeed_babe_u64;
+        let x_host: Vec<f32> = (0..4 * k).map(|_| lcg_f32(&mut rng) * 1.5).collect();
+        rt.copy_htod_sync(d_x.dev_ptr(), &f32_slice_to_bytes(&x_host))
+            .unwrap();
+        let tile_rows = 2048usize;
+        let w_tile_raw: Vec<f32> = (0..tile_rows * k)
+            .map(|_| lcg_f32(&mut rng) * 0.25)
+            .collect();
+        let (mut w_tile_mx, _) = encode_mxfp8_matrix(&w_tile_raw, tile_rows, k);
+        let row_bytes = (k / 128) * 132;
+        let mut hot_rows = vec![0.0f32; 4 * k];
+        for t in 0..4 {
+            for i in 0..k {
+                hot_rows[t * k + i] = x_host[t * k + i] * 3.0;
+            }
+        }
+        let (hot_mx, _) = encode_mxfp8_matrix(&hot_rows, 4, k);
+        let tile_bytes = w_tile_mx.len();
+        for blk_i in 0..(vocab as usize / tile_rows) {
+            if blk_i == 0 {
+                w_tile_mx[0..4 * row_bytes].copy_from_slice(&hot_mx);
+            } else if blk_i == 1 {
+                let (r04, _) = encode_mxfp8_matrix(&w_tile_raw[0..4 * k], 4, k);
+                w_tile_mx[0..4 * row_bytes].copy_from_slice(&r04);
+            }
+            rt.copy_htod_sync(d_w.dev_ptr() + (blk_i * tile_bytes) as u64, &w_tile_mx)
+                .unwrap();
+        }
+        let d_proxy = GpuBuffer::alloc(&rt, mx_head_proxy_bytes(vocab, k as u32)).unwrap();
+        let d_sub_proxy = GpuBuffer::alloc(&rt, mx_head_proxy_bytes(sub_vocab, k as u32)).unwrap();
+        let d_vids = GpuBuffer::alloc(&rt, (sub_vocab as usize) * 4).unwrap();
+        let vids: Vec<u32> = (0..sub_vocab).collect();
+        rt.copy_htod_sync(d_vids.dev_ptr(), &u32_slice_to_bytes(&vids))
+            .unwrap();
+        let sc_bytes = KernelLibrary::mx_vhead_scratch_bytes(4, k as u32)
+            .max(KernelLibrary::mx_screen_top1_scratch_bytes(4, k as u32));
+        let d_ps = GpuBuffer::alloc(&rt, sc_bytes).unwrap();
+        let d_tok = GpuBuffer::alloc(&rt, 16).unwrap();
+        let d_pm = GpuBuffer::alloc(&rt, 16).unwrap();
+        kernels
+            .mx_head_proxy_pack(
+                stream,
+                MxHeadProxyPackParams {
+                    head_mxfp8: d_w.dev_ptr(),
+                    proxy_buf: d_proxy.dev_ptr(),
+                    vocab,
+                    k: k as u32,
+                    enable_pdl: false,
+                },
+            )
+            .unwrap();
+        kernels
+            .mx_head_proxy_pack_subset(
+                stream,
+                MxHeadProxyPackSubsetParams {
+                    head_mxfp8: d_w.dev_ptr(),
+                    vocab_ids: d_vids.dev_ptr(),
+                    proxy_buf: d_sub_proxy.dev_ptr(),
+                    row_offset: 0,
+                    row_count: sub_vocab,
+                    total_rows: sub_vocab,
+                    full_vocab: vocab,
+                    k: k as u32,
+                    enable_pdl: false,
+                },
+            )
+            .unwrap();
+        rt.blocking_sync_stream(stream).unwrap();
+
+        let w_ptr = d_w.dev_ptr();
+        let p_ptr = d_proxy.dev_ptr();
+        let sp_ptr = d_sub_proxy.dev_ptr();
+        let v_ptr = d_vids.dev_ptr();
+        let x_ptr = d_x.dev_ptr();
+        let y_ptr = d_y.dev_ptr();
+        let ps_ptr = d_ps.dev_ptr();
+        let t_ptr = d_tok.dev_ptr();
+        let pm_ptr = d_pm.dev_ptr();
+        bench(
+            "mx_vhead_262144x3072_m4",
+            mx_head_proxy_bytes(vocab, k as u32) as f64,
+            15,
+            Box::new(move || {
+                kernels_ref
+                    .mx_vhead_with_pmax(
+                        stream,
+                        MxVheadWithPmaxParams {
+                            w_mxfp8: w_ptr,
+                            proxy_buf: p_ptr,
+                            x: x_ptr,
+                            y: y_ptr,
+                            ld_y: vocab as u64,
+                            scratch: ps_ptr,
+                            scratch_bytes: sc_bytes,
+                            out_token_ids: t_ptr,
+                            out_pmax: pm_ptr,
+                            m: 4,
+                            vocab,
+                            k: k as u32,
+                            enable_pdl: false,
+                        },
+                    )
+                    .unwrap();
+            }),
+        );
+        bench(
+            "mx_screen_subset_33280x3072_m1",
+            mx_head_proxy_bytes(sub_vocab, k as u32) as f64,
+            30,
+            Box::new(move || {
+                kernels_ref
+                    .mx_screen_top1_subset(
+                        stream,
+                        MxScreenTop1SubsetParams {
+                            w_mxfp8: w_ptr,
+                            proxy_buf: sp_ptr,
+                            vocab_ids: v_ptr,
+                            x: x_ptr,
+                            scratch: ps_ptr,
+                            scratch_bytes: sc_bytes,
+                            out_token_ids: t_ptr,
+                            out_values: 0,
+                            out_probs: pm_ptr,
+                            m: 1,
+                            vocab: sub_vocab,
+                            full_vocab: vocab,
+                            k: k as u32,
+                            enable_pdl: false,
+                        },
+                    )
+                    .unwrap();
+            }),
+        );
+    }
+
+    let exp_lat = 768usize;
+    let exp_ff = 4096usize;
+    let up_bytes = exp_ff * (exp_lat / 32) * 17;
+    let down_bytes = exp_lat * (exp_ff / 32) * 17;
+    let blob_bytes = up_bytes + down_bytes;
+    let num_experts = 16usize;
+    let mut exp_bufs = Vec::new();
+    let mut exp_ptrs = vec![0u64; num_experts];
+    let mut rng_e = 0x1234_5678_u64;
+    let dummy_blob: Vec<u8> = (0..blob_bytes)
+        .map(|i| {
+            if i % 17 == 0 {
+                127u8
+            } else {
+                rng_e = rng_e.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (rng_e >> 56) as u8
+            }
+        })
+        .collect();
+    for ptr in &mut exp_ptrs {
+        let b = GpuBuffer::alloc(&rt, blob_bytes).unwrap();
+        rt.copy_htod_sync(b.dev_ptr(), &dummy_blob).unwrap();
+        *ptr = b.dev_ptr();
+        exp_bufs.push(b);
+    }
+    let d_etab = GpuBuffer::alloc(&rt, num_experts * 8).unwrap();
+    rt.copy_htod_sync(d_etab.dev_ptr(), &u64_slice_to_bytes(&exp_ptrs))
+        .unwrap();
+    let d_mx = GpuBuffer::alloc(&rt, 128 * exp_lat * 4).unwrap();
+    let d_mh = GpuBuffer::alloc(&rt, 1280 * exp_ff * 4).unwrap();
+    let d_my = GpuBuffer::alloc(&rt, 1280 * exp_lat * 4).unwrap();
+    let mx_init = vec![0.125f32; 128 * exp_lat];
+    rt.copy_htod_sync(d_mx.dev_ptr(), &f32_slice_to_bytes(&mx_init))
+        .unwrap();
+
+    for &(tasks, label) in &[
+        (10usize, "mxfp4_moe_m1_10tasks"),
+        (40usize, "mxfp4_moe_m4_40tasks"),
+    ] {
+        let eids: Vec<u32> = (0..tasks).map(|i| (i % num_experts) as u32).collect();
+        let toks: Vec<u32> = (0..tasks).map(|i| (i / 10) as u32).collect();
+        let d_eids = GpuBuffer::alloc(&rt, tasks * 4).unwrap();
+        let d_toks = GpuBuffer::alloc(&rt, tasks * 4).unwrap();
+        rt.copy_htod_sync(d_eids.dev_ptr(), &u32_slice_to_bytes(&eids))
+            .unwrap();
+        rt.copy_htod_sync(d_toks.dev_ptr(), &u32_slice_to_bytes(&toks))
+            .unwrap();
+        let x_ptr = d_mx.dev_ptr();
+        let h_ptr = d_mh.dev_ptr();
+        let y_ptr = d_my.dev_ptr();
+        let etab_ptr = d_etab.dev_ptr();
+        let eids_ptr = d_eids.dev_ptr();
+        let toks_ptr = d_toks.dev_ptr();
+        let unique_e = tasks.min(num_experts);
+        bench(
+            label,
+            (unique_e * blob_bytes) as f64,
+            25,
+            Box::new(move || {
+                kernels_ref
+                    .mxfp4_moe_grouped_gemv_general(
+                        stream,
+                        MxFp4MoeGroupedGemvParams {
+                            x: x_ptr,
+                            expert_table: etab_ptr,
+                            task_expert_ids: eids_ptr,
+                            task_token_ids: toks_ptr,
+                            task_weights: 0,
+                            y: h_ptr,
+                            blob_offset_bytes: 0,
+                            num_tasks: tasks as u32,
+                            num_experts: num_experts as u32,
+                            n: exp_ff as u32,
+                            k: exp_lat as u32,
+                            relu2_clamp: 7.0,
+                            zero_missing: true,
+                            enable_pdl: false,
+                        },
+                    )
+                    .unwrap();
+                kernels_ref
+                    .mxfp4_moe_grouped_gemv_general(
+                        stream,
+                        MxFp4MoeGroupedGemvParams {
+                            x: h_ptr,
+                            expert_table: etab_ptr,
+                            task_expert_ids: eids_ptr,
+                            task_token_ids: 0,
+                            task_weights: 0,
+                            y: y_ptr,
+                            blob_offset_bytes: up_bytes as u64,
+                            num_tasks: tasks as u32,
+                            num_experts: num_experts as u32,
+                            n: exp_lat as u32,
+                            k: exp_ff as u32,
+                            relu2_clamp: 0.0,
+                            zero_missing: true,
+                            enable_pdl: false,
+                        },
+                    )
+                    .unwrap();
+            }),
+        );
+    }
+    {
+        let tasks = 40usize;
+        let eids: Vec<u32> = (0..tasks).map(|i| (i % num_experts) as u32).collect();
+        let toks: Vec<u32> = (0..tasks).map(|i| (i / 10) as u32).collect();
+        let d_eids = GpuBuffer::alloc(&rt, tasks * 4).unwrap();
+        let d_toks = GpuBuffer::alloc(&rt, tasks * 4).unwrap();
+        let d_geids = GpuBuffer::alloc(&rt, tasks * 4).unwrap();
+        let d_goffs = GpuBuffer::alloc(&rt, (tasks + 1) * 4).unwrap();
+        let d_stids = GpuBuffer::alloc(&rt, tasks * 4).unwrap();
+        rt.copy_htod_sync(d_eids.dev_ptr(), &u32_slice_to_bytes(&eids))
+            .unwrap();
+        rt.copy_htod_sync(d_toks.dev_ptr(), &u32_slice_to_bytes(&toks))
+            .unwrap();
+        let x_ptr = d_mx.dev_ptr();
+        let h_ptr = d_mh.dev_ptr();
+        let y_ptr = d_my.dev_ptr();
+        let etab_ptr = d_etab.dev_ptr();
+        let eids_ptr = d_eids.dev_ptr();
+        let toks_ptr = d_toks.dev_ptr();
+        let ge_ptr = d_geids.dev_ptr();
+        let go_ptr = d_goffs.dev_ptr();
+        let st_ptr = d_stids.dev_ptr();
+        bench(
+            "mxfp4_moe_m4_40tasks_grouped_up",
+            (num_experts * up_bytes) as f64,
+            25,
+            Box::new(move || {
+                kernels_ref
+                    .moe_group_hot_small(
+                        stream,
+                        MoeGroupHotSmallParams {
+                            expert_ids: eids_ptr,
+                            expert_table: etab_ptr,
+                            group_eids: ge_ptr,
+                            group_offs: go_ptr,
+                            sorted_tids: st_ptr,
+                            total_tasks: tasks as u32,
+                            num_experts: num_experts as u32,
+                            max_groups: tasks as u32,
+                            enable_pdl: false,
+                        },
+                    )
+                    .unwrap();
+                kernels_ref
+                    .mxfp4_moe_prefill_grouped_gemm_general(
+                        stream,
+                        MxFp4MoePrefillGroupedGemmParams {
+                            x: x_ptr,
+                            expert_table: etab_ptr,
+                            task_expert_ids: eids_ptr,
+                            task_token_ids: toks_ptr,
+                            task_weights: 0,
+                            group_expert_ids: ge_ptr,
+                            group_offsets: go_ptr,
+                            sorted_task_ids: st_ptr,
+                            y: h_ptr,
+                            blob_offset_bytes: 0,
+                            num_groups: tasks as u32,
+                            max_group_len: 4,
+                            num_tasks: tasks as u32,
+                            num_experts: num_experts as u32,
+                            n: exp_ff as u32,
+                            k: exp_lat as u32,
+                            relu2_clamp: 7.0,
+                            zero_missing: false,
+                            enable_pdl: false,
+                        },
+                    )
+                    .unwrap();
+            }),
+        );
+        bench(
+            "mxfp4_moe_m4_40tasks_grouped_down",
+            (num_experts * down_bytes) as f64,
+            25,
+            Box::new(move || {
+                kernels_ref
+                    .mxfp4_moe_prefill_grouped_gemm_general(
+                        stream,
+                        MxFp4MoePrefillGroupedGemmParams {
+                            x: h_ptr,
+                            expert_table: etab_ptr,
+                            task_expert_ids: eids_ptr,
+                            task_token_ids: 0,
+                            task_weights: 0,
+                            group_expert_ids: ge_ptr,
+                            group_offsets: go_ptr,
+                            sorted_task_ids: st_ptr,
+                            y: y_ptr,
+                            blob_offset_bytes: up_bytes as u64,
+                            num_groups: tasks as u32,
+                            max_group_len: 4,
+                            num_tasks: tasks as u32,
+                            num_experts: num_experts as u32,
+                            n: exp_lat as u32,
+                            k: exp_ff as u32,
+                            relu2_clamp: 0.0,
+                            zero_missing: false,
+                            enable_pdl: false,
+                        },
+                    )
+                    .unwrap();
+            }),
+        );
+        bench(
+            "mxfp4_moe_m4_40tasks_grouped_g16",
+            (num_experts * blob_bytes) as f64,
+            25,
+            Box::new(move || {
+                kernels_ref
+                    .mxfp4_moe_prefill_grouped_gemm_general(
+                        stream,
+                        MxFp4MoePrefillGroupedGemmParams {
+                            x: x_ptr,
+                            expert_table: etab_ptr,
+                            task_expert_ids: eids_ptr,
+                            task_token_ids: toks_ptr,
+                            task_weights: 0,
+                            group_expert_ids: ge_ptr,
+                            group_offsets: go_ptr,
+                            sorted_task_ids: st_ptr,
+                            y: h_ptr,
+                            blob_offset_bytes: 0,
+                            num_groups: num_experts as u32,
+                            max_group_len: 4,
+                            num_tasks: tasks as u32,
+                            num_experts: num_experts as u32,
+                            n: exp_ff as u32,
+                            k: exp_lat as u32,
+                            relu2_clamp: 7.0,
+                            zero_missing: false,
+                            enable_pdl: false,
+                        },
+                    )
+                    .unwrap();
+                kernels_ref
+                    .mxfp4_moe_prefill_grouped_gemm_general(
+                        stream,
+                        MxFp4MoePrefillGroupedGemmParams {
+                            x: h_ptr,
+                            expert_table: etab_ptr,
+                            task_expert_ids: eids_ptr,
+                            task_token_ids: 0,
+                            task_weights: 0,
+                            group_expert_ids: ge_ptr,
+                            group_offsets: go_ptr,
+                            sorted_task_ids: st_ptr,
+                            y: y_ptr,
+                            blob_offset_bytes: up_bytes as u64,
+                            num_groups: num_experts as u32,
+                            max_group_len: 4,
+                            num_tasks: tasks as u32,
+                            num_experts: num_experts as u32,
+                            n: exp_lat as u32,
+                            k: exp_ff as u32,
+                            relu2_clamp: 0.0,
+                            zero_missing: false,
+                            enable_pdl: false,
+                        },
+                    )
+                    .unwrap();
+            }),
+        );
+        bench(
+            "mxfp4_moe_m4_40tasks_grouped",
+            (num_experts * blob_bytes) as f64,
+            25,
+            Box::new(move || {
+                kernels_ref
+                    .moe_group_hot_small(
+                        stream,
+                        MoeGroupHotSmallParams {
+                            expert_ids: eids_ptr,
+                            expert_table: etab_ptr,
+                            group_eids: ge_ptr,
+                            group_offs: go_ptr,
+                            sorted_tids: st_ptr,
+                            total_tasks: tasks as u32,
+                            num_experts: num_experts as u32,
+                            max_groups: tasks as u32,
+                            enable_pdl: false,
+                        },
+                    )
+                    .unwrap();
+                kernels_ref
+                    .mxfp4_moe_prefill_grouped_gemm_general(
+                        stream,
+                        MxFp4MoePrefillGroupedGemmParams {
+                            x: x_ptr,
+                            expert_table: etab_ptr,
+                            task_expert_ids: eids_ptr,
+                            task_token_ids: toks_ptr,
+                            task_weights: 0,
+                            group_expert_ids: ge_ptr,
+                            group_offsets: go_ptr,
+                            sorted_task_ids: st_ptr,
+                            y: h_ptr,
+                            blob_offset_bytes: 0,
+                            num_groups: tasks as u32,
+                            max_group_len: 4,
+                            num_tasks: tasks as u32,
+                            num_experts: num_experts as u32,
+                            n: exp_ff as u32,
+                            k: exp_lat as u32,
+                            relu2_clamp: 7.0,
+                            zero_missing: false,
+                            enable_pdl: false,
+                        },
+                    )
+                    .unwrap();
+                kernels_ref
+                    .mxfp4_moe_prefill_grouped_gemm_general(
+                        stream,
+                        MxFp4MoePrefillGroupedGemmParams {
+                            x: h_ptr,
+                            expert_table: etab_ptr,
+                            task_expert_ids: eids_ptr,
+                            task_token_ids: 0,
+                            task_weights: 0,
+                            group_expert_ids: ge_ptr,
+                            group_offsets: go_ptr,
+                            sorted_task_ids: st_ptr,
+                            y: y_ptr,
+                            blob_offset_bytes: up_bytes as u64,
+                            num_groups: tasks as u32,
+                            max_group_len: 4,
+                            num_tasks: tasks as u32,
+                            num_experts: num_experts as u32,
+                            n: exp_lat as u32,
+                            k: exp_ff as u32,
+                            relu2_clamp: 0.0,
+                            zero_missing: false,
+                            enable_pdl: false,
+                        },
+                    )
+                    .unwrap();
+            }),
+        );
+    }
+    drop(exp_bufs);
 }

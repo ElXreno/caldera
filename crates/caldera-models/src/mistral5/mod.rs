@@ -1559,7 +1559,7 @@ impl Mistral5Model {
     }
 
     pub fn supports_gpu_sampling(&self) -> bool {
-        self.rt.info.is_sm120() && self.head_proxy != 0
+        self.head_proxy != 0
     }
 
     pub fn bell_stats(&self) -> Option<BellStats> {

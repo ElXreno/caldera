@@ -405,8 +405,7 @@ impl Mistral5Model {
         let use_single_graph_bell = !self.all_on_card
             && self.bell.is_some()
             && total_t <= MAX_GRAPH_TOKENS
-            && total_t * top_k <= MAX_BELL_TASKS
-            && self.rt.info.is_sm120();
+            && total_t * top_k <= MAX_BELL_TASKS;
         let use_stream_wait = total_t <= MAX_GRAPH_TOKENS
             && !self.all_on_card
             && self.rt.can_stream_mem_ops()

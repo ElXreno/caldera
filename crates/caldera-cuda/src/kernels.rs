@@ -3029,6 +3029,76 @@ impl KernelLibrary {
             )?;
             let mx_sample_logits_top64_f32_fn =
                 load_module_fn(rt, mistral5_general_module, "mx_sample_logits_top64_f32")?;
+            let mx_head_proxy_pack_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mx_head_proxy_pack",
+            )?);
+            let mx_head_proxy_pack_subset_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mx_head_proxy_pack_subset",
+            )?);
+            let mx_quantize_x_q8_1_and_reset_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mx_quantize_x_q8_1_and_reset",
+            )?);
+            let mx_screen_p0_m1_w6_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mx_screen_p0_m1_w6",
+            )?);
+            let mx_screen_p0_m1_w8_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mx_screen_p0_m1_w8",
+            )?);
+            let mx_screen_p0_score_w6_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mx_screen_p0_score_w6",
+            )?);
+            let mx_screen_p0_score_w8_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mx_screen_p0_score_w8",
+            )?);
+            let mx_screen_exact_block_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mx_screen_exact_block",
+            )?);
+            let mx_screen_final_reduce_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mx_screen_final_reduce",
+            )?);
+            let mx_vhead_score_2bit_w6_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mx_vhead_score_2bit_w6",
+            )?);
+            let mx_vhead_score_2bit_w8_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mx_vhead_score_2bit_w8",
+            )?);
+            let mx_vhead_rescore_exact_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mx_vhead_rescore_exact",
+            )?);
+            let mx_vhead_exact_fallback_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mx_vhead_exact_fallback",
+            )?);
+            let mx_vhead_argmax_cols_fn = Some(load_module_fn(
+                rt,
+                mistral5_general_module,
+                "mx_vhead_argmax_cols",
+            )?);
             let gdp_conv_prep_fn = load_module_fn(rt, mistral5_general_module, "gdp_conv_prep")?;
             let gdp_conv_prep_prompt_fn =
                 load_module_fn(rt, mistral5_general_module, "gdp_conv_prep_prompt")?;
@@ -3327,20 +3397,6 @@ impl KernelLibrary {
                 mxfp4_w4a8_moe_96_rm_contig_fn,
                 mxfp4_w4a8_moe_96_cm_gather_fn,
                 mxfp4_w4a8_moe_96_cm_contig_fn,
-                mx_head_proxy_pack_fn,
-                mx_head_proxy_pack_subset_fn,
-                mx_quantize_x_q8_1_and_reset_fn,
-                mx_screen_p0_m1_w6_fn,
-                mx_screen_p0_m1_w8_fn,
-                mx_screen_p0_score_w6_fn,
-                mx_screen_p0_score_w8_fn,
-                mx_screen_exact_block_fn,
-                mx_screen_final_reduce_fn,
-                mx_vhead_score_2bit_w6_fn,
-                mx_vhead_score_2bit_w8_fn,
-                mx_vhead_rescore_exact_fn,
-                mx_vhead_exact_fallback_fn,
-                mx_vhead_argmax_cols_fn,
             ) = if let Some(m) = sm120_prefill_module {
                 let tma = load_module_fn(rt, m, "mx8_dense_tma")?;
                 let tma_p = load_module_fn(rt, m, "mx8_dense_tma_paired")?;
@@ -3395,26 +3451,11 @@ impl KernelLibrary {
                     Some(moe96_rc),
                     Some(moe96_cg),
                     Some(moe96_cc),
-                    Some(load_module_fn(rt, m, "mx_head_proxy_pack")?),
-                    Some(load_module_fn(rt, m, "mx_head_proxy_pack_subset")?),
-                    Some(load_module_fn(rt, m, "mx_quantize_x_q8_1_and_reset")?),
-                    Some(load_module_fn(rt, m, "mx_screen_p0_m1_w6")?),
-                    Some(load_module_fn(rt, m, "mx_screen_p0_m1_w8")?),
-                    Some(load_module_fn(rt, m, "mx_screen_p0_score_w6")?),
-                    Some(load_module_fn(rt, m, "mx_screen_p0_score_w8")?),
-                    Some(load_module_fn(rt, m, "mx_screen_exact_block")?),
-                    Some(load_module_fn(rt, m, "mx_screen_final_reduce")?),
-                    Some(load_module_fn(rt, m, "mx_vhead_score_2bit_w6")?),
-                    Some(load_module_fn(rt, m, "mx_vhead_score_2bit_w8")?),
-                    Some(load_module_fn(rt, m, "mx_vhead_rescore_exact")?),
-                    Some(load_module_fn(rt, m, "mx_vhead_exact_fallback")?),
-                    Some(load_module_fn(rt, m, "mx_vhead_argmax_cols")?),
                 )
             } else {
                 (
                     None, None, None, None, None, None, None, None, None, None, None, None, None,
-                    None, None, None, None, None, None, None, None, None, None, None, None, None,
-                    None, None, None, None, None, None,
+                    None, None, None, None, None,
                 )
             };
 
@@ -5217,6 +5258,7 @@ impl KernelLibrary {
         }
         let mut pdl = u32::from(p.enable_pdl);
         let grid_x = p.n.div_ceil(4);
+        let grid_y = p.m.div_ceil(4);
         let mut args: [*mut c_void; 7] = [
             &mut p.x as *mut CuDevicePtr as *mut c_void,
             &mut p.w as *mut CuDevicePtr as *mut c_void,
@@ -5226,7 +5268,7 @@ impl KernelLibrary {
             &mut p.k as *mut u32 as *mut c_void,
             &mut pdl as *mut u32 as *mut c_void,
         ];
-        let cfg = PdlLaunchConfig::new([grid_x, p.m, 1], [128, 1, 1], 0, p.enable_pdl);
+        let cfg = PdlLaunchConfig::new([grid_x, grid_y, 1], [128, 1, 1], 0, p.enable_pdl);
         unsafe {
             cfg.launch(
                 &self.rt,
@@ -7088,7 +7130,7 @@ impl KernelLibrary {
             if p.num_groups == 0 {
                 return Ok(());
             }
-            (p.num_groups, p.max_group_len.max(1).div_ceil(8))
+            (p.num_groups, p.max_group_len.max(1).div_ceil(4))
         } else {
             (p.num_tasks, 1)
         };
