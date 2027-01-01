@@ -37,7 +37,7 @@ Read the relevant guide before editing kernels, adding architectures, or running
 - **Zero runtime tuning environment variables**: hardware self-configures via `HardwareCaps`; policy flags use `--kebab-case` or JSON config.
 - **Zero external cuBLAS, C++, CMake, or CUTLASS**: all GPU math compiles through `libnvrtc`.
 - **Zero mid-step host syncs and zero busy-spin**: `CU_CTX_SCHED_BLOCKING_SYNC`, `CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING`, `UMWAIT C0.2`/`MWAITX <= 20 us` escalating to `futex`, never `SQPOLL`.
-- **Step 0 roofline and release verification**: every new GPU or CPU kernel must hit its roofline floor, verify `local = 0B` (`CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES = 3`), and pass all 4 CUDA 13.4 `compute-sanitizer` tools (`memcheck`, `racecheck`, `initcheck`, `synccheck`) with 0 errors/hazards before merge.
+- **Step 0 roofline and release verification**: every new GPU or CPU kernel must hit its roofline floor, verify `local = 0B` (`CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES = 3`), and pass all 4 CUDA 13.4 `compute-sanitizer` tools (`memcheck`, `racecheck`, `initcheck`, `synccheck`) with 0 errors/hazards before merge. Always invoke `compute-sanitizer --tool racecheck` per test (`--exact <test>`) on multi-test oracle/model binaries so NVIDIA's `racecheck` shared-memory tracker frees host RAM between tests instead of accumulating tens of GiB in one process.
 - **Public gates**:
   - `nix develop -c cargo fmt --all -- --check`
   - `nix develop -c cargo clippy --workspace --all-targets -- -D warnings`

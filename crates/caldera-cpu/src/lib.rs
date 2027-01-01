@@ -3187,4 +3187,301 @@ mod tests {
             assert!((got - exp).abs() < 1e-3, "row {r}: got={got} exp={exp}");
         }
     }
+
+    #[test]
+    fn up_q8_and_sparse_down_tight_parity_m1_to_m8_edge_cases() {
+        const E2M1_VALS: [f64; 16] = [
+            0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+        ];
+        let ref_up_from_q8 = |weights: &[u8],
+                              row_bytes: usize,
+                              q8s: &[kernels::Q8TokenBuf],
+                              rows: usize,
+                              clamp: f32|
+         -> (Vec<f32>, Vec<u32>) {
+            let batch = q8s.len();
+            let n_blocks = row_bytes / MXFP4_BLOCK_BYTES;
+            let mut hidden = vec![0.0f32; rows * batch];
+            let mut gmasks = vec![0u32; rows / 32];
+            for (cg, gm_slot) in gmasks.iter_mut().enumerate().take(rows / 32) {
+                let mut gm = 0u32;
+                for j in 0..32 {
+                    let r = cg * 32 + j;
+                    let row = &weights[r * row_bytes..(r + 1) * row_bytes];
+                    let mut any_pos = false;
+                    for (t, q8) in q8s.iter().enumerate() {
+                        let mut acc = 0.0f64;
+                        for b in 0..n_blocks {
+                            let base = b * MXFP4_BLOCK_BYTES;
+                            let sc = f64::from(e8m0_to_f32(row[base]));
+                            let blk = &q8.blks[b];
+                            let d = f64::from(blk.scale);
+                            let mut isum = 0.0f64;
+                            for i in 0..16 {
+                                let byte = row[base + 1 + i];
+                                isum += E2M1_VALS[(byte & 0x0f) as usize] * f64::from(blk.q[i]);
+                                isum += E2M1_VALS[(byte >> 4) as usize] * f64::from(blk.q[16 + i]);
+                            }
+                            acc += (sc * d) * isum;
+                        }
+                        let v = relu2_clamped(acc as f32, clamp);
+                        hidden[r * batch + t] = v;
+                        if v > 0.0 {
+                            any_pos = true;
+                        }
+                    }
+                    if any_pos {
+                        gm |= 1u32 << j;
+                    }
+                }
+                *gm_slot = gm;
+            }
+            (hidden, gmasks)
+        };
+
+        let check_tight = |got: &[f32], exp: &[f32], label: &str| {
+            assert_eq!(got.len(), exp.len());
+            let mut max_abs = 0.0f64;
+            let mut max_ref = 1.0f64;
+            let mut err_sq = 0.0f64;
+            let mut ref_sq = 0.0f64;
+            for (&g, &e) in got.iter().zip(exp.iter()) {
+                assert!(g.is_finite(), "{label}: non-finite {g}");
+                let ef = f64::from(e);
+                if ef.abs() > max_ref {
+                    max_ref = ef.abs();
+                }
+                let d = (f64::from(g) - ef).abs();
+                if d > max_abs {
+                    max_abs = d;
+                }
+                err_sq += d * d;
+                ref_sq += ef * ef;
+            }
+            let rel_l2 = if ref_sq > 0.0 {
+                (err_sq / ref_sq).sqrt()
+            } else {
+                err_sq.sqrt()
+            };
+            let abs_limit = 1e-5 * max_ref;
+            assert!(
+                max_abs < abs_limit && rel_l2 < 1e-6,
+                "{label}: max_abs={max_abs:.6e} (limit={abs_limit:.6e}) rel_l2={rel_l2:.6e}"
+            );
+        };
+
+        for &(latent_dim, hidden_dim, clamp) in &[
+            (32usize, 32usize, 16.0f32),
+            (96usize, 64usize, 16.0f32),
+            (160usize, 96usize, 0.75f32),
+            (768usize, 160usize, 16.0f32),
+            (128usize, 64usize, 0.0f32),
+        ] {
+            let up = make_mxfp4_matrix(hidden_dim, latent_dim, 701 + latent_dim + hidden_dim);
+            let row_bytes = (latent_dim / MXFP4_BLOCK_ELEMS) * MXFP4_BLOCK_BYTES;
+            for &batch in &[1usize, 2, 3, 4, 5, 8] {
+                let mut lats = Vec::with_capacity(batch * latent_dim);
+                let mut q8s = vec![kernels::Q8TokenBuf::default(); batch];
+                for (t, q8) in q8s.iter_mut().enumerate().take(batch) {
+                    let xt: Vec<f32> = (0..latent_dim)
+                        .map(|i| (((i * 23 + t * 17 + batch * 7) % 31) as f32 - 12.0) * 0.125)
+                        .collect();
+                    q8.quantize_from(&xt);
+                    lats.extend_from_slice(&xt);
+                }
+                let q8_blks: Vec<*const kernels::Q8Block> =
+                    q8s.iter().map(|b| b.blks.as_ptr()).collect();
+                let x_ptrs: Vec<*const f32> = (0..batch)
+                    .map(|t| unsafe { lats.as_ptr().add(t * latent_dim) })
+                    .collect();
+                let (exp_hid, exp_gm) = ref_up_from_q8(&up, row_bytes, &q8s, hidden_dim, clamp);
+
+                let mut m4_buf = kernels::Q8Batch4Buf::default();
+                let m4_variants: Vec<(*const kernels::Q8Block4, &str)> = if batch == 4 {
+                    m4_buf.quantize_from_ptrs(
+                        [x_ptrs[0], x_ptrs[1], x_ptrs[2], x_ptrs[3]],
+                        latent_dim / MXFP4_BLOCK_ELEMS,
+                    );
+                    vec![(m4_buf.blks.as_ptr(), "m4"), (std::ptr::null(), "blks4")]
+                } else {
+                    vec![(std::ptr::null(), "blks")]
+                };
+
+                for (q8_m4_ptr, tag) in m4_variants {
+                    let mut got_hid = vec![0.0f32; hidden_dim * batch];
+                    let mut got_gm = vec![0u32; hidden_dim / 32];
+                    kernels::mxfp4_up_q8_rows_relu2_masks(
+                        up.as_ptr(),
+                        row_bytes,
+                        &q8_blks,
+                        q8_m4_ptr,
+                        &x_ptrs,
+                        true,
+                        got_hid.as_mut_ptr(),
+                        got_gm.as_mut_ptr(),
+                        0,
+                        hidden_dim,
+                        clamp,
+                    );
+                    assert_eq!(
+                        got_gm, exp_gm,
+                        "dispatch gmask mismatch lat={latent_dim} hid={hidden_dim} b={batch} {tag}"
+                    );
+                    check_tight(
+                        &got_hid,
+                        &exp_hid,
+                        &format!("dispatch lat={latent_dim} hid={hidden_dim} b={batch} {tag}"),
+                    );
+
+                    #[cfg(target_arch = "x86_64")]
+                    if std::arch::is_x86_feature_detected!("avx2")
+                        && std::arch::is_x86_feature_detected!("fma")
+                    {
+                        let mut avx2_hid = vec![0.0f32; hidden_dim * batch];
+                        let mut avx2_gm = vec![0u32; hidden_dim / 32];
+                        unsafe {
+                            kernels::mxfp4_up_q8_rows_avx2(
+                                up.as_ptr(),
+                                row_bytes,
+                                &q8_blks,
+                                q8_m4_ptr,
+                                avx2_hid.as_mut_ptr(),
+                                avx2_gm.as_mut_ptr(),
+                                0,
+                                hidden_dim,
+                                clamp,
+                            );
+                        }
+                        assert_eq!(
+                            avx2_gm, exp_gm,
+                            "avx2 gmask mismatch lat={latent_dim} hid={hidden_dim} b={batch} {tag}"
+                        );
+                        check_tight(
+                            &avx2_hid,
+                            &exp_hid,
+                            &format!("avx2 lat={latent_dim} hid={hidden_dim} b={batch} {tag}"),
+                        );
+                    }
+                }
+            }
+        }
+
+        let latent_dim = 192usize;
+        let hidden_dim = 128usize;
+        let row_bytes = (latent_dim / MXFP4_BLOCK_ELEMS) * MXFP4_BLOCK_BYTES;
+        let mut up_all_pos = vec![0u8; hidden_dim * row_bytes];
+        let mut up_all_neg = vec![0u8; hidden_dim * row_bytes];
+        for r in 0..hidden_dim {
+            for b in 0..(latent_dim / MXFP4_BLOCK_ELEMS) {
+                let base = r * row_bytes + b * MXFP4_BLOCK_BYTES;
+                up_all_pos[base] = 129;
+                up_all_neg[base] = 129;
+                for i in 0..16 {
+                    up_all_pos[base + 1 + i] = 0x77;
+                    up_all_neg[base + 1 + i] = 0xff;
+                }
+            }
+        }
+        let down_rm = make_mxfp4_matrix(latent_dim, hidden_dim, 999);
+        let mut down_cm = down_rm.clone();
+        mxfp4_permute_down_colmajor(&mut down_cm, latent_dim, hidden_dim);
+
+        for &batch in &[1usize, 2, 3, 4, 5, 8] {
+            let lats = vec![1.0f32; batch * latent_dim];
+            let mut q8s = vec![kernels::Q8TokenBuf::default(); batch];
+            for (t, q8) in q8s.iter_mut().enumerate().take(batch) {
+                q8.quantize_from(&lats[t * latent_dim..(t + 1) * latent_dim]);
+            }
+            let q8_blks: Vec<*const kernels::Q8Block> =
+                q8s.iter().map(|b| b.blks.as_ptr()).collect();
+            let x_ptrs: Vec<*const f32> = (0..batch)
+                .map(|t| unsafe { lats.as_ptr().add(t * latent_dim) })
+                .collect();
+            let mut m4_buf = kernels::Q8Batch4Buf::default();
+            let q8_m4_ptr = if batch == 4 {
+                m4_buf.quantize_from_ptrs(
+                    [x_ptrs[0], x_ptrs[1], x_ptrs[2], x_ptrs[3]],
+                    latent_dim / MXFP4_BLOCK_ELEMS,
+                );
+                m4_buf.blks.as_ptr()
+            } else {
+                std::ptr::null()
+            };
+
+            let mut hid_zero = vec![0.0f32; hidden_dim * batch];
+            let mut gm_zero = vec![u32::MAX; hidden_dim / 32];
+            kernels::mxfp4_up_q8_rows_relu2_masks(
+                up_all_neg.as_ptr(),
+                row_bytes,
+                &q8_blks,
+                q8_m4_ptr,
+                &x_ptrs,
+                true,
+                hid_zero.as_mut_ptr(),
+                gm_zero.as_mut_ptr(),
+                0,
+                hidden_dim,
+                4.0,
+            );
+            assert!(gm_zero.iter().all(|&m| m == 0), "all-neg batch={batch}");
+
+            let mut hid_all = vec![0.0f32; hidden_dim * batch];
+            let mut gm_all = vec![0u32; hidden_dim / 32];
+            kernels::mxfp4_up_q8_rows_relu2_masks(
+                up_all_pos.as_ptr(),
+                row_bytes,
+                &q8_blks,
+                q8_m4_ptr,
+                &x_ptrs,
+                true,
+                hid_all.as_mut_ptr(),
+                gm_all.as_mut_ptr(),
+                0,
+                hidden_dim,
+                4.0,
+            );
+            assert!(
+                gm_all.iter().all(|&m| m == u32::MAX),
+                "all-pos batch={batch}"
+            );
+            for &v in &hid_all {
+                assert!((v - 16.0).abs() < 1e-4, "clamped sat got={v}");
+            }
+
+            let mut acgs = Vec::new();
+            let mut amasks = Vec::new();
+            kernels::compact_group_masks(&gm_all, &mut acgs, &mut amasks);
+            let mut got_down = vec![0.0f32; batch * latent_dim];
+            kernels::mxfp4_sparse_down_colmajor_rows(
+                down_cm.as_ptr(),
+                latent_dim,
+                &acgs,
+                &amasks,
+                hid_all.as_ptr(),
+                batch,
+                got_down.as_mut_ptr(),
+                latent_dim,
+                0,
+                latent_dim,
+                0.5,
+            );
+            let down_rb = (hidden_dim / MXFP4_BLOCK_ELEMS) * MXFP4_BLOCK_BYTES;
+            for t in 0..batch {
+                let mut h_t = vec![0.0f32; hidden_dim];
+                for r in 0..hidden_dim {
+                    h_t[r] = hid_all[r * batch + t];
+                }
+                let mut exp_t = vec![0.0f32; latent_dim];
+                for row in 0..latent_dim {
+                    exp_t[row] =
+                        mxfp4_dot_scalar(&down_rm[row * down_rb..(row + 1) * down_rb], &h_t) * 0.5;
+                }
+                check_tight(
+                    &got_down[t * latent_dim..(t + 1) * latent_dim],
+                    &exp_t,
+                    &format!("sparse_down all-active batch={batch} t={t}"),
+                );
+            }
+        }
+    }
 }

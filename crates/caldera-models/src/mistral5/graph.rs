@@ -1,12 +1,14 @@
 use super::{
-    BlockWeightPtrs, CapturedMistral5Graph, GraphKey, MAX_BATCH, MAX_GRAPH_TOKENS,
-    MAX_LOGITS_BATCH, MAX_VERIFY_REPLAY, Mistral5Model, MoeWeightPtrs, SegmentKind,
+    BlockWeightPtrs, CapturedMistral5Graph, DraftChainGraphKey, GraphKey, MAX_BATCH,
+    MAX_GRAPH_TOKENS, MAX_LOGITS_BATCH, MAX_VERIFY_REPLAY, Mistral5Model, MoeWeightPtrs,
+    SegmentKind,
 };
 use crate::{Mistral5BlockSpec, ModelError};
 use caldera_cuda::{
     CuDevicePtr, CudaError, EmbedGatherDevParams, KernelLibrary, LatentCombineParams,
-    MoeMergeParams, MoeRingParams, MoeRouterSigmoidTop10Params, MxFp8SubsetLmHeadArgmaxParams,
-    MxScreenTop1Params, RmsNormParams, SegmentedCudaGraph,
+    MoeMergeParams, MoeRingParams, MoeRouterEarlyBf16Params, MoeRouterLatentTop10Params,
+    MoeRouterSigmoidTop10Params, MxFp8SubsetLmHeadArgmaxParams, MxScreenTop1Params,
+    MxScreenTop1SubsetParams, RmsNormParams, SegmentedCudaGraph,
 };
 use caldera_formats::DenseLoraTarget;
 use caldera_hal::DType;
@@ -17,7 +19,7 @@ impl Mistral5Model {
         self.rt.blocking_sync_side()?;
         self.host_pinned_in_use = false;
         self.mtp_k0_pinned_in_use = false;
-        self.adapters.force_adapter_nodes = true;
+        self.adapters.force_adapter_nodes = key.has_adapter;
         let res = self.capture_decode_graph_inner(key);
         self.adapters.force_adapter_nodes = false;
         res
@@ -37,6 +39,7 @@ impl Mistral5Model {
                         && k.single_graph_bell == key.single_graph_bell
                         && k.use_vhead == key.use_vhead
                         && k.profile_timestamps == key.profile_timestamps
+                        && k.has_adapter == key.has_adapter
                         && k.kv_bucket != key.kv_bucket
                 })
                 .collect();
@@ -594,39 +597,31 @@ impl Mistral5Model {
 
     pub(super) fn capture_draft_chain_graph(
         &mut self,
-        batch: usize,
-        depth: usize,
-        kv_bucket: usize,
-        record_eids: bool,
-        use_mtp_bell: bool,
-        profile_timestamps: bool,
+        key: DraftChainGraphKey,
     ) -> Result<(), ModelError> {
         self.rt.blocking_sync_compute()?;
         self.rt.blocking_sync_side()?;
         self.host_pinned_in_use = false;
         self.mtp_k0_pinned_in_use = false;
-        self.adapters.force_adapter_nodes = true;
-        let res = self.capture_draft_chain_graph_inner(
-            batch,
-            depth,
-            kv_bucket,
-            record_eids,
-            use_mtp_bell,
-            profile_timestamps,
-        );
+        self.adapters.force_adapter_nodes = key.has_adapter;
+        let res = self.capture_draft_chain_graph_inner(key);
         self.adapters.force_adapter_nodes = false;
         res
     }
 
     pub(super) fn capture_draft_chain_graph_inner(
         &mut self,
-        batch: usize,
-        depth: usize,
-        kv_bucket: usize,
-        record_eids: bool,
-        use_mtp_bell: bool,
-        profile_timestamps: bool,
+        key: DraftChainGraphKey,
     ) -> Result<(), ModelError> {
+        let DraftChainGraphKey {
+            batch,
+            depth,
+            kv_bucket,
+            record_eids,
+            use_mtp_bell,
+            profile_timestamps,
+            has_adapter,
+        } = key;
         let mtp = self
             .mtp_weights
             .ok_or_else(|| ModelError::InvalidConfig("model has no mtp weights".into()))?;
@@ -634,12 +629,16 @@ impl Mistral5Model {
             ModelError::InvalidConfig("host_embd missing device mapping for draft_chain".into())
         })?;
         if self.draft_chain_graphs.len() >= 8 {
-            let stale: Vec<(usize, usize, usize, bool, bool, bool)> = self
+            let stale: Vec<DraftChainGraphKey> = self
                 .draft_chain_graphs
                 .keys()
                 .copied()
-                .filter(|&(b, d, kv, _, _, pt)| {
-                    b == batch && d == depth && pt == profile_timestamps && kv != kv_bucket
+                .filter(|k| {
+                    k.batch == batch
+                        && k.depth == depth
+                        && k.profile_timestamps == profile_timestamps
+                        && k.has_adapter == has_adapter
+                        && k.kv_bucket != kv_bucket
                 })
                 .collect();
             for k in stale {
@@ -655,11 +654,13 @@ impl Mistral5Model {
         let clamp = self.m5_config.activation_clamp as f32;
         let mtp_expert_layer = self.m5_config.expert_layer_count;
         let mtp_seq_ptr = self.step_params.layer_seq + (mtp_expert_layer * 4) as u64;
-        let use_proxy_screen = self.head_proxy != 0
-            && batch <= MAX_LOGITS_BATCH
+        let proxy_scratch_ok = batch <= MAX_LOGITS_BATCH
             && self.scratch.head_proxy_scratch_bytes
                 >= KernelLibrary::mx_screen_top1_scratch_bytes(batch as u32, e as u32);
-        let use_subset_lm = !use_proxy_screen
+        let use_proxy_screen_subset = self.draft_head_proxy != 0 && proxy_scratch_ok;
+        let use_proxy_screen = !use_proxy_screen_subset && self.head_proxy != 0 && proxy_scratch_ok;
+        let use_subset_lm = !use_proxy_screen_subset
+            && !use_proxy_screen
             && self.rt.info.is_sm120()
             && self.output_weight.dtype == DType::MxFp8
             && self.output_weight.cols.is_multiple_of(128)
@@ -739,6 +740,43 @@ impl Mistral5Model {
                 if batch <= 8
                     && mtp.moe_router.dtype == DType::Bf16
                     && mtp.moe_lat_down.dtype == DType::Bf16
+                    && top_k == 10
+                    && (10..=1024).contains(&self.expert_count)
+                {
+                    self.kernels.moe_router_early_bf16(
+                        stream,
+                        MoeRouterEarlyBf16Params {
+                            x: self.scratch.x_routed,
+                            w_bf16: mtp.moe_router.ptr,
+                            logits: self.scratch.moe_router_logits,
+                            m: batch as u32,
+                            num_experts: self.expert_count as u32,
+                            hidden_size: e as u32,
+                            enable_pdl,
+                        },
+                    )?;
+                    self.kernels.moe_router_latent_top10(
+                        stream,
+                        MoeRouterLatentTop10Params {
+                            logits: self.scratch.moe_router_logits,
+                            bias: mtp.moe_router_bias,
+                            x: self.scratch.x_routed,
+                            w_lat_bf16: mtp.moe_lat_down.ptr,
+                            out_ids: self.scratch.moe_expert_ids,
+                            out_weights: self.scratch.moe_expert_weights,
+                            out_lat: self.scratch.moe_lat,
+                            m: batch as u32,
+                            num_experts: self.expert_count as u32,
+                            top_k: top_k as u32,
+                            hidden_size: e as u32,
+                            latent_dim: exp_lat as u32,
+                            routed_scale: self.m5_config.expert_weights_scale as f32,
+                            enable_pdl,
+                        },
+                    )?;
+                } else if batch <= 8
+                    && mtp.moe_router.dtype == DType::Bf16
+                    && mtp.moe_lat_down.dtype == DType::Bf16
                 {
                     let r_side = self.side_fj.fork(stream)?;
                     self.linear_matrix(
@@ -806,7 +844,9 @@ impl Mistral5Model {
                     )?;
                     let reuse_mtp_qx = mtp.moe_router.dtype == DType::MxFp8
                         && mtp.moe_lat_down.dtype == DType::MxFp8
-                        && mtp.moe_router.cols == mtp.moe_lat_down.cols;
+                        && mtp.moe_router.cols == mtp.moe_lat_down.cols
+                        && self.can_use_mxfp8_q8_1_decode(batch, mtp.moe_router)
+                            == self.can_use_mxfp8_q8_1_decode(batch, mtp.moe_lat_down);
                     self.linear_matrix_opt_reuse(
                         stream,
                         self.scratch.x_routed,
@@ -1029,7 +1069,27 @@ impl Mistral5Model {
                     )
                     .map_err(|e| CudaError::InvalidArg(e.to_string()))?;
                 self.emit_draft_stamp(stream, profile_timestamps, d_base + 6, enable_pdl)?;
-                if use_proxy_screen {
+                if use_proxy_screen_subset {
+                    self.kernels.mx_screen_top1_subset(
+                        stream,
+                        MxScreenTop1SubsetParams {
+                            w_mxfp8: self.output_weight.ptr,
+                            proxy_buf: self.draft_head_proxy,
+                            vocab_ids: self.step_params.draft_vocab_ids,
+                            x: self.scratch.mtp_hn,
+                            scratch: self.scratch.head_proxy_scratch,
+                            scratch_bytes: self.scratch.head_proxy_scratch_bytes,
+                            out_token_ids: step_out_toks,
+                            out_values: 0,
+                            out_probs: step_out_probs,
+                            m: batch as u32,
+                            vocab: self.draft_vocab.v_sub() as u32,
+                            full_vocab: self.m5_config.vocab_size as u32,
+                            k: e as u32,
+                            enable_pdl,
+                        },
+                    )?;
+                } else if use_proxy_screen {
                     self.kernels.mx_screen_top1(
                         stream,
                         MxScreenTop1Params {
@@ -1091,17 +1151,7 @@ impl Mistral5Model {
             }
             Ok(())
         })?;
-        self.draft_chain_graphs.insert(
-            (
-                batch,
-                depth,
-                kv_bucket,
-                record_eids,
-                use_mtp_bell,
-                profile_timestamps,
-            ),
-            seg_graph,
-        );
+        self.draft_chain_graphs.insert(key, seg_graph);
         self.graph_capture_count += 1;
         Ok(())
     }

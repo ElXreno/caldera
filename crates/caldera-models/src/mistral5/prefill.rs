@@ -18,7 +18,7 @@ use caldera_cuda::{
     EagerDebugTap, HostExpertDiskFallback, MXFP4_QUANT3_BLOCK_BYTES,
     MxFp4MoePrefillGroupedGemmParams, MxFp4MoePrefillGroupedGemmPrequantParams, MxFp4MoeW4A8Params,
     MxFp4QuantizeXParams, MxFp4W4A8PlanBlocksParams, MxFp8DensePlanesParams, MxFp8DenseRelu2Params,
-    MxFp8QuantizePlanesParams, MxVheadParams, Relu2Q81Params, SDSA_KEY_PANEL_BYTES,
+    MxFp8QuantizePlanesParams, MxVheadWithPmaxParams, Relu2Q81Params, SDSA_KEY_PANEL_BYTES,
     SDSA_KEY_PANEL_KEYS, SDSA_QUERY_PANEL_ROW_BYTES, SDSA_TOPK_RUNNING_SAMPLED_MAX_TOP_K,
     TapRequest, WideResidualStepAbl4Params, WideResidualStepParams, mxfp4_w4a8_block_tokens,
     mxfp8_planes_bytes, mxfp8_planes_scale_offset,
@@ -4333,21 +4333,24 @@ impl Mistral5Model {
                                         enable_pdl,
                                     },
                                 )?;
-                                self.kernels.mxfp8_dense_planes(
-                                    stream,
-                                    MxFp8DensePlanesParams {
-                                        a_codes: mid_codes,
-                                        a_scales: mid_scales,
-                                        w: ffn_down.ptr,
-                                        y: self.scratch.w_upd,
-                                        y_dtype: DType::F32,
-                                        ld_y: ffn_down.rows as u64,
-                                        m: chunk_len as u32,
-                                        n: ffn_down.rows as u32,
-                                        k: ff as u32,
-                                        enable_pdl,
-                                    },
-                                )?;
+                                let dense_params = MxFp8DensePlanesParams {
+                                    a_codes: mid_codes,
+                                    a_scales: mid_scales,
+                                    w: ffn_down.ptr,
+                                    y: self.scratch.w_upd,
+                                    y_dtype: DType::F32,
+                                    ld_y: ffn_down.rows as u64,
+                                    m: chunk_len as u32,
+                                    n: ffn_down.rows as u32,
+                                    k: ff as u32,
+                                    enable_pdl,
+                                };
+                                if ffn_down.paired {
+                                    self.kernels
+                                        .mxfp8_dense_planes_paired(stream, dense_params)?;
+                                } else {
+                                    self.kernels.mxfp8_dense_planes(stream, dense_params)?;
+                                }
                             } else {
                                 self.linear_matrix(
                                     stream,
@@ -4744,9 +4747,9 @@ impl Mistral5Model {
                         if greedy_only {
                             let rb_val_off = align_up(MAX_LOGITS_BATCH * 4, 64);
                             if self.head_proxy != 0 {
-                                self.kernels.mx_vhead(
+                                self.kernels.mx_vhead_with_pmax(
                                     stream,
-                                    MxVheadParams {
+                                    MxVheadWithPmaxParams {
                                         w_mxfp8: self.output_weight.ptr,
                                         proxy_buf: self.head_proxy,
                                         x: self.scratch.x_attn,
@@ -4755,20 +4758,12 @@ impl Mistral5Model {
                                         scratch: self.scratch.head_proxy_scratch,
                                         scratch_bytes: self.scratch.head_proxy_scratch_bytes,
                                         out_token_ids: self.scratch.argmax_idx,
+                                        out_pmax: self.scratch.argmax_val,
                                         m: 1,
                                         vocab: vocab as u32,
                                         k: h as u32,
                                         enable_pdl,
                                     },
-                                )?;
-                                self.aux.argmax_pmax_f32(
-                                    stream,
-                                    self.scratch.logits_f32,
-                                    0,
-                                    self.scratch.argmax_val,
-                                    1,
-                                    vocab as u32,
-                                    enable_pdl,
                                 )?;
                                 self.verify_logits_exact = false;
                             } else {

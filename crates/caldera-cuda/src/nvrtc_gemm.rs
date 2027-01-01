@@ -79,12 +79,23 @@ __device__ __forceinline__ void ldmatrix_x2(u32& r0, u32& r1, u32 addr) {
 }
 
 __device__ __forceinline__ void cp_async16_cg(void* dst, const void* src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_u32(dst)), "l"(src));
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n" :: "r"(smem_u32(dst)), "l"(src));
+#else
+    (void)dst;
+    (void)src;
+#endif
 }
 
 __device__ __forceinline__ void cp_async16_zfill(void* dst, const void* src, i32 src_bytes) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;\n"
                  :: "r"(smem_u32(dst)), "l"(src), "r"(src_bytes));
+#else
+    (void)dst;
+    (void)src;
+    (void)src_bytes;
+#endif
 }
 
 __device__ __forceinline__ void cp_commit() {
@@ -1024,12 +1035,23 @@ __device__ __forceinline__ void ldmatrix_x4(u32& r0, u32& r1, u32& r2, u32& r3, 
 }
 
 __device__ __forceinline__ void cp_async16_cg(void* dst, const void* src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_u32(dst)), "l"(src));
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n" :: "r"(smem_u32(dst)), "l"(src));
+#else
+    (void)dst;
+    (void)src;
+#endif
 }
 
 __device__ __forceinline__ void cp_async16_zfill(void* dst, const void* src, i32 src_bytes) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;\n"
                  :: "r"(smem_u32(dst)), "l"(src), "r"(src_bytes));
+#else
+    (void)dst;
+    (void)src;
+    (void)src_bytes;
+#endif
 }
 
 __device__ __forceinline__ void cp_commit() {

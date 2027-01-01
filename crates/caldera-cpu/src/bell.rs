@@ -675,8 +675,10 @@ pub(crate) struct ActiveBellWork {
     pub(crate) q8_job_total: usize,
     pub(crate) up_parts: usize,
     pub(crate) up_gran: usize,
+    pub(crate) up_tail: usize,
     pub(crate) down_parts: usize,
     pub(crate) down_gran: usize,
+    pub(crate) down_tail: usize,
     pub(crate) total_tasks: usize,
     pub(crate) q8_jobs: Vec<Q8PackJob>,
     pub(crate) q8_blk_ptrs: Vec<*const Q8Block>,
@@ -759,15 +761,192 @@ fn current_tid() -> i32 {
 }
 
 #[inline]
-pub(crate) fn part_row_gran(part: usize, parts: usize, rows: usize, gran: usize) -> usize {
+pub(crate) fn part_row_tail(
+    part: usize,
+    parts: usize,
+    rows: usize,
+    gran: usize,
+    tail: usize,
+) -> usize {
+    if parts == 0 || part == 0 {
+        return 0;
+    }
+    if part >= parts {
+        return rows;
+    }
     if gran <= 1 || !rows.is_multiple_of(gran) {
-        return (rows * part) / parts;
+        let small = tail.min(parts / 2);
+        let big = parts - small;
+        let denom = 4 * big + small;
+        let units = 4 * part.min(big) + part.saturating_sub(big);
+        return ((rows as u128 * units as u128) / denom as u128) as usize;
     }
     let nblk = rows / gran;
     if parts >= nblk {
         return part.min(nblk) * gran;
     }
-    ((nblk * part) / parts) * gran
+    let small = tail.min(parts / 2);
+    if small == 0 {
+        return ((nblk * part) / parts) * gran;
+    }
+    let big = parts - small;
+    let denom = 4 * big + small;
+    if nblk >= denom {
+        let units = 4 * part.min(big) + part.saturating_sub(big);
+        return ((nblk * units) / denom) * gran;
+    }
+    let head_blks = nblk - small;
+    if head_blks < big {
+        return ((nblk * part) / parts) * gran;
+    }
+    if part <= big {
+        ((head_blks * part) / big) * gran
+    } else {
+        (head_blks + (part - big)) * gran
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn prefetch_l2_bytes_until_ready(
+    base: *const u8,
+    bytes: usize,
+    ready: &AtomicU32,
+    aborted: &AtomicBool,
+) {
+    let capped = bytes.min(512 * 1024);
+    let mut acc = 0u64;
+    let mut off = 0usize;
+    while off < capped {
+        acc = acc.wrapping_add(unsafe { std::ptr::read_volatile(base.add(off)) } as u64);
+        if (off & 4095) == 4032
+            && (ready.load(Ordering::Relaxed) != 0 || aborted.load(Ordering::Relaxed))
+        {
+            break;
+        }
+        off += 64;
+    }
+    std::hint::black_box(acc);
+}
+
+#[inline]
+pub(crate) fn prefetch_down_until_ready(
+    work: &ActiveBellWork,
+    task: &ActiveBellTask,
+    sync: &ExpertSync,
+    aborted: &AtomicBool,
+    r0: usize,
+    r1: usize,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_MM_HINT_T1, _mm_prefetch};
+        if r0 >= r1 {
+            return;
+        }
+        match work.expert_kind {
+            BellExpertKind::MxFp4Relu2 => {
+                if task.down_ptr.is_null() {
+                    return;
+                }
+                if task.use_colmajor {
+                    let group_bytes = work.latent_dim * MXFP4_BLOCK_BYTES;
+                    let mut r_base = r0;
+                    while r_base < r1 {
+                        for cg in 0..work.n_groups {
+                            unsafe {
+                                _mm_prefetch(
+                                    task.down_ptr.add(cg * group_bytes + r_base) as *const i8,
+                                    _MM_HINT_T1,
+                                );
+                            }
+                            if (cg & 15) == 15
+                                && (sync.ready.0.load(Ordering::Relaxed) != 0
+                                    || aborted.load(Ordering::Relaxed))
+                            {
+                                return;
+                            }
+                        }
+                        r_base += 64;
+                    }
+                } else {
+                    let bytes = (r1 - r0).saturating_mul(work.down_row_bytes);
+                    unsafe {
+                        prefetch_l2_bytes_until_ready(
+                            task.down_ptr.add(r0 * work.down_row_bytes),
+                            bytes,
+                            &sync.ready.0,
+                            aborted,
+                        );
+                    }
+                }
+            }
+            BellExpertKind::SwigluQuant { .. } => {
+                if task.down_ptr.is_null() {
+                    return;
+                }
+                let bytes = (r1 - r0).saturating_mul(work.down_row_bytes);
+                unsafe {
+                    prefetch_l2_bytes_until_ready(
+                        task.down_ptr.add(r0 * work.down_row_bytes),
+                        bytes,
+                        &sync.ready.0,
+                        aborted,
+                    );
+                }
+            }
+            BellExpertKind::Exl3Swiglu { .. } => {
+                let Some(ref layout) = task.exl3_layout else {
+                    return;
+                };
+                if task.gate_ptr.is_null() {
+                    return;
+                }
+                let svh_bytes = (r1 - r0) * 2;
+                unsafe {
+                    prefetch_l2_bytes_until_ready(
+                        task.gate_ptr.add(layout.down.svh_offset + r0 * 2),
+                        svh_bytes,
+                        &sync.ready.0,
+                        aborted,
+                    );
+                }
+                let w_bytes = (layout.down.k2 as usize) * 16;
+                let row_bytes = (layout.down.n_dim / 16) * w_bytes;
+                let band_bytes = 8 * w_bytes;
+                let ks_end = layout.down.k_dim / 16;
+                let trellis_base = unsafe { task.gate_ptr.add(layout.down.trellis_offset) };
+                let mut prefetched = 0usize;
+                let mut c0 = r0;
+                while c0 < r1 {
+                    let tc0 = c0 / 16;
+                    for ks in 0..ks_end {
+                        let ptr = unsafe { trellis_base.add(ks * row_bytes + tc0 * w_bytes) };
+                        let mut off = 0usize;
+                        while off < band_bytes {
+                            unsafe {
+                                _mm_prefetch(ptr.add(off) as *const i8, _MM_HINT_T1);
+                            }
+                            off += 64;
+                            prefetched += 64;
+                            if (prefetched & 4095) == 0
+                                && (sync.ready.0.load(Ordering::Relaxed) != 0
+                                    || aborted.load(Ordering::Relaxed))
+                            {
+                                return;
+                            }
+                            if prefetched >= 512 * 1024 {
+                                return;
+                            }
+                        }
+                    }
+                    c0 += 128;
+                }
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (work, task, sync, aborted, r0, r1);
 }
 
 #[inline]
@@ -921,8 +1100,9 @@ fn run_bell_worker_fused(st: &BellSharedState, on_coordinator: bool) {
             let u_idx = tid - q8_total;
             let e = u_idx / up_parts;
             let part = u_idx % up_parts;
-            let r0 = part_row_gran(part, up_parts, work.hidden_dim, work.up_gran);
-            let r1 = part_row_gran(part + 1, up_parts, work.hidden_dim, work.up_gran);
+            let up_tail = if e + 1 == n_experts { work.up_tail } else { 0 };
+            let r0 = part_row_tail(part, up_parts, work.hidden_dim, work.up_gran, up_tail);
+            let r1 = part_row_tail(part + 1, up_parts, work.hidden_dim, work.up_gran, up_tail);
             let task = &work.tasks[e];
             if r0 < r1 {
                 match work.expert_kind {
@@ -1114,13 +1294,28 @@ fn run_bell_worker_fused(st: &BellSharedState, on_coordinator: bool) {
             let d_idx = tid - up_end;
             let e = d_idx / down_parts;
             let part = d_idx % down_parts;
-            let r0 = part_row_gran(part, down_parts, work.latent_dim, work.down_gran);
-            let r1 = part_row_gran(part + 1, down_parts, work.latent_dim, work.down_gran);
+            let down_tail = if e + 1 == n_experts {
+                work.down_tail
+            } else {
+                0
+            };
+            let r0 = part_row_tail(part, down_parts, work.latent_dim, work.down_gran, down_tail);
+            let r1 = part_row_tail(
+                part + 1,
+                down_parts,
+                work.latent_dim,
+                work.down_gran,
+                down_tail,
+            );
             if r0 >= r1 {
                 finish_wave_task(st);
                 continue;
             }
             let sync = &st.expert_sync[e];
+            if sync.ready.0.load(Ordering::Acquire) == 0 && !st.wave_aborted.load(Ordering::Acquire)
+            {
+                prefetch_down_until_ready(work, &work.tasks[e], sync, &st.wave_aborted, r0, r1);
+            }
             while sync.ready.0.load(Ordering::Acquire) == 0 {
                 if st.wave_aborted.load(Ordering::Acquire) {
                     break;
@@ -1559,10 +1754,16 @@ fn execute_wave(
     let (up_gran, up_parts) = match st.expert_kind {
         BellExpertKind::MxFp4Relu2 => {
             let p = if any_colmajor {
-                let target = if n_experts <= 3 { 32 } else { 16 };
+                let target = if n_experts == 1 {
+                    (n_total_threads * 3).clamp(16, 64)
+                } else if n_experts <= 3 {
+                    (n_total_threads * 2 + 6).clamp(16, 48)
+                } else {
+                    24usize
+                };
                 target.min(n_groups).max(1)
             } else {
-                let target = (n_total_threads * 3).div_ceil(n_experts).clamp(4, 32);
+                let target = (n_total_threads * 4).div_ceil(n_experts).clamp(8, 48);
                 target.min(n_groups).max(1)
             };
             (32usize, p)
@@ -1570,17 +1771,17 @@ fn execute_wave(
         BellExpertKind::SwigluQuant { .. } => {
             let gran = if hidden_dim.is_multiple_of(4) { 4 } else { 1 };
             let max_p = (hidden_dim / gran).max(1);
-            let p = (n_total_threads * 3)
+            let p = (n_total_threads * 4)
                 .div_ceil(n_experts)
-                .clamp(4, 32)
+                .clamp(8, 48)
                 .min(max_p);
             (gran, p)
         }
         BellExpertKind::Exl3Swiglu { .. } => {
             let max_p = (hidden_dim / 128).max(1);
-            let p = (n_total_threads * 2)
+            let p = (n_total_threads * 3)
                 .div_ceil(n_experts)
-                .clamp(1, 32)
+                .clamp(1, 48)
                 .min(max_p);
             (128usize, p)
         }
@@ -1588,9 +1789,9 @@ fn execute_wave(
 
     let (down_gran, down_parts) = if is_exl3 {
         let max_p = (latent_dim / 128).max(1);
-        let p = (n_total_threads * 2)
+        let p = (n_total_threads * 3)
             .div_ceil(n_experts)
-            .clamp(1, 32)
+            .clamp(1, 48)
             .min(max_p);
         (128usize, p)
     } else if any_colmajor {
@@ -1600,10 +1801,16 @@ fn execute_wave(
         let max_p = (latent_dim / gran).max(1);
         let p = (n_total_threads * 4)
             .div_ceil(n_experts)
-            .clamp(4, 32)
+            .clamp(8, 48)
             .min(max_p);
         (gran, p)
     };
+    let up_tail = if any_colmajor && n_experts > 3 {
+        n_total_threads.min(up_parts / 3)
+    } else {
+        n_total_threads
+    };
+    let down_tail = n_total_threads;
 
     let q8_job_total = scratch.q8_jobs.len();
     for s in 0..q8_job_total {
@@ -1642,8 +1849,10 @@ fn execute_wave(
             q8_job_total,
             up_parts,
             up_gran,
+            up_tail,
             down_parts,
             down_gran,
+            down_tail,
             total_tasks,
             q8_jobs: q8_jobs_moved,
             q8_blk_ptrs: q8_blk_moved,

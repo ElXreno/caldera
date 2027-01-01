@@ -10,16 +10,17 @@ use caldera_cuda::{
     Abl4FullRxrRowsParams, CuDevicePtr, CuStream, GdpConvPrepParams, GdpGateNormParams,
     GdpGramParams, GdpScanParams, GdpScanPromptParams, GemmExOp, LatentCombineParams,
     LayerNormParams, LoraApplyGemvParams, MXFP4_QUANT3_BLOCK_BYTES, MXFP8_QUANT2_BLOCK_BYTES,
-    MoeGroupHotSmallParams, MoeMergeParams, MoeRouterSigmoidTop10Params, MxFp4MoeGroupedGemvParams,
-    MxFp4MoeGroupedGemvPrequantParams, MxFp4MoePrefillGroupedGemmPrequantParams,
-    MxFp4QuantizeXParams, MxFp8DecodeGemvParams, MxFp8DecodeGemvPrequantParams,
-    MxFp8DensePlanesParams, MxFp8DenseRelu2Params, MxFp8PrefillGemmParams,
-    MxFp8QuantizePlanesParams, MxFp8QuantizeXParams, MxVheadParams, Relu2Q81Params,
+    MoeGroupHotSmallParams, MoeMergeParams, MoeRouterEarlyBf16Params, MoeRouterLatentTop10Params,
+    MoeRouterSigmoidTop10Params, MxFp4MoeGroupedGemvParams, MxFp4MoeGroupedGemvPrequantParams,
+    MxFp4MoePrefillGroupedGemmPrequantParams, MxFp4QuantizeXParams, MxFp8DecodeGemvParams,
+    MxFp8DecodeGemvPrequantParams, MxFp8DecodeGemvQ81Params, MxFp8DecodeGemvRelu2Q81Params,
+    MxFp8DensePlanesParams, MxFp8DenseRelu2Params, MxFp8PairDownQ81Params, MxFp8PrefillGemmParams,
+    MxFp8QuantizePlanesParams, MxFp8QuantizeXParams, MxVheadWithPmaxParams, Relu2Q81Params,
     SDSA_KEY_PANEL_KEYS, SDSA_QUERY_PANEL_ROW_BYTES, SDSA_TOPK_RUNNING_SAMPLED_MAX_TOP_K,
     SdsaAttendParams, SdsaIdxKeyPanelsSliceParams, SdsaIdxPanelScoresParams, SdsaIdxPrepareParams,
     SdsaIdxQueryPanelsParams, SdsaIdxScoresParams, SdsaIdxTopkParams,
     SdsaIdxTopkRunningSampledParams, SdsaKvStoreParams, WideResidualStepAbl4Params,
-    WideResidualStepParams, mxfp8_planes_bytes, mxfp8_planes_scale_offset,
+    WideResidualStepParams, mxfp8_planes_bytes, mxfp8_planes_scale_offset, mxfp8_q8_1_bytes,
 };
 use caldera_formats::DenseLoraTarget;
 use caldera_hal::DType;
@@ -39,6 +40,45 @@ impl Mistral5Model {
         self.linear_mxfp8_inner(stream, x, w, y, m, false, enable_pdl)
     }
 
+    pub(super) fn can_use_fused_pair_decode(
+        &self,
+        num_tokens: usize,
+        up: MatrixWeightPtr,
+        down: MatrixWeightPtr,
+        mid_dim: usize,
+        clamp: f32,
+        apply_lora: bool,
+    ) -> bool {
+        let lora_blocked =
+            apply_lora && (self.adapters.lora_active || self.adapters.force_adapter_nodes);
+        let x_q8_bytes = align_up(mxfp8_q8_1_bytes(num_tokens as u32, up.cols as u32), 256);
+        let mid_q8_bytes = align_up(mxfp8_q8_1_bytes(num_tokens as u32, mid_dim as u32), 256);
+        num_tokens <= 8
+            && self.rt.info.is_sm120()
+            && !lora_blocked
+            && up.dtype == DType::MxFp8
+            && down.dtype == DType::MxFp8
+            && down.paired
+            && up.cols.is_multiple_of(128)
+            && up.rows == mid_dim
+            && mid_dim.is_multiple_of(512)
+            && down.cols == mid_dim
+            && down.rows.is_multiple_of(16)
+            && clamp > 0.0
+            && self.scratch.mxfp8_scratch_bytes >= x_q8_bytes + mid_q8_bytes
+    }
+
+    pub(super) fn can_use_mxfp8_q8_1_decode(&self, m: usize, w: MatrixWeightPtr) -> bool {
+        w.paired
+            && m <= 8
+            && self.rt.info.is_sm120()
+            && w.dtype == DType::MxFp8
+            && w.ptr != self.output_weight.ptr
+            && w.cols.is_multiple_of(128)
+            && w.rows.is_multiple_of(16)
+            && self.scratch.mxfp8_scratch_bytes >= mxfp8_q8_1_bytes(m as u32, w.cols as u32)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn linear_mxfp8_inner(
         &self,
@@ -50,8 +90,37 @@ impl Mistral5Model {
         reuse_qx: bool,
         enable_pdl: bool,
     ) -> Result<(), ModelError> {
+        if self.can_use_mxfp8_q8_1_decode(m, w) {
+            self.kernels.mxfp8_decode_gemv_q8_1(
+                stream,
+                MxFp8DecodeGemvQ81Params {
+                    x_f32: if reuse_qx { 0 } else { x },
+                    x_q8_1: if reuse_qx {
+                        self.scratch.mxfp8_scratch
+                    } else {
+                        0
+                    },
+                    q8_scratch: if reuse_qx {
+                        0
+                    } else {
+                        self.scratch.mxfp8_scratch
+                    },
+                    w: w.ptr,
+                    y,
+                    ld_y: w.rows as u64,
+                    m: m as u32,
+                    n: w.rows as u32,
+                    k: w.cols as u32,
+                    paired_weights: w.paired,
+                    early_pdl_trigger: false,
+                    enable_pdl,
+                },
+            )?;
+            return Ok(());
+        }
         let q_bytes = m * (w.cols / 32) * MXFP8_QUANT2_BLOCK_BYTES;
         if m <= 8
+            && !w.paired
             && self.rt.info.is_sm120()
             && w.cols.is_multiple_of(128)
             && self.scratch.mxfp8_scratch_bytes >= q_bytes
@@ -82,18 +151,32 @@ impl Mistral5Model {
                 },
             )?;
         } else if m <= 4 && self.rt.info.is_sm120() && w.cols.is_multiple_of(128) {
-            self.kernels.mxfp8_decode_gemv(
-                stream,
-                MxFp8DecodeGemvParams {
+            if w.paired {
+                self.kernels.mxfp8_pair_decode_gemv_f32(
+                    stream,
                     x,
-                    w: w.ptr,
+                    w.ptr,
                     y,
-                    m: m as u32,
-                    n: w.rows as u32,
-                    k: w.cols as u32,
+                    w.rows as u64,
+                    m as u32,
+                    w.rows as u32,
+                    w.cols as u32,
                     enable_pdl,
-                },
-            )?;
+                )?;
+            } else {
+                self.kernels.mxfp8_decode_gemv(
+                    stream,
+                    MxFp8DecodeGemvParams {
+                        x,
+                        w: w.ptr,
+                        y,
+                        m: m as u32,
+                        n: w.rows as u32,
+                        k: w.cols as u32,
+                        enable_pdl,
+                    },
+                )?;
+            }
         } else {
             let can_planes = self.rt.info.is_sm120()
                 && w.cols.is_multiple_of(128)
@@ -117,39 +200,45 @@ impl Mistral5Model {
                         },
                     )?;
                 }
-                self.kernels.mxfp8_dense_planes(
-                    stream,
-                    MxFp8DensePlanesParams {
-                        a_codes,
-                        a_scales,
-                        w: w.ptr,
-                        y,
-                        y_dtype: DType::F32,
-                        ld_y: w.rows as u64,
-                        m: m as u32,
-                        n: w.rows as u32,
-                        k: w.cols as u32,
-                        enable_pdl,
-                    },
-                )?;
+                let dense_params = MxFp8DensePlanesParams {
+                    a_codes,
+                    a_scales,
+                    w: w.ptr,
+                    y,
+                    y_dtype: DType::F32,
+                    ld_y: w.rows as u64,
+                    m: m as u32,
+                    n: w.rows as u32,
+                    k: w.cols as u32,
+                    enable_pdl,
+                };
+                if w.paired {
+                    self.kernels
+                        .mxfp8_dense_planes_paired(stream, dense_params)?;
+                } else {
+                    self.kernels.mxfp8_dense_planes(stream, dense_params)?;
+                }
             } else {
-                self.kernels.mxfp8_prefill_gemm(
-                    stream,
-                    MxFp8PrefillGemmParams {
-                        x,
-                        x_dtype: DType::F32,
-                        w: w.ptr,
-                        y,
-                        y_dtype: DType::F32,
-                        scratch: self.scratch.mxfp8_scratch,
-                        scratch_bytes: self.scratch.mxfp8_scratch_bytes,
-                        m: m as u32,
-                        n: w.rows as u32,
-                        k: w.cols as u32,
-                        tile_n: 4096,
-                        enable_pdl,
-                    },
-                )?;
+                let prefill_params = MxFp8PrefillGemmParams {
+                    x,
+                    x_dtype: DType::F32,
+                    w: w.ptr,
+                    y,
+                    y_dtype: DType::F32,
+                    scratch: self.scratch.mxfp8_scratch,
+                    scratch_bytes: self.scratch.mxfp8_scratch_bytes,
+                    m: m as u32,
+                    n: w.rows as u32,
+                    k: w.cols as u32,
+                    tile_n: 4096,
+                    enable_pdl,
+                };
+                if w.paired {
+                    self.kernels
+                        .mxfp8_prefill_gemm_native_paired(stream, prefill_params)?;
+                } else {
+                    self.kernels.mxfp8_prefill_gemm(stream, prefill_params)?;
+                }
             }
         }
         Ok(())
@@ -381,7 +470,9 @@ impl Mistral5Model {
         )?;
         let reuse_gdp_qx = gdp_in.dtype == DType::MxFp8
             && gdp_ab.dtype == DType::MxFp8
-            && gdp_in.cols == gdp_ab.cols;
+            && gdp_in.cols == gdp_ab.cols
+            && self.can_use_mxfp8_q8_1_decode(total_t, gdp_in)
+                == self.can_use_mxfp8_q8_1_decode(total_t, gdp_ab);
         self.linear_matrix_opt_reuse(
             stream,
             self.scratch.x_attn,
@@ -590,6 +681,7 @@ impl Mistral5Model {
         let fuse_gn_q2 = total_t <= 8
             && self.rt.info.is_sm120()
             && gdp_out.dtype == DType::MxFp8
+            && !self.can_use_mxfp8_q8_1_decode(total_t, gdp_out)
             && self.m5_config.gdp_value_dim == 64
             && gdp_out.cols == self.m5_config.gdp_head_count * 64
             && gdp_out.cols.is_multiple_of(128)
@@ -846,7 +938,9 @@ impl Mistral5Model {
         let skip_idx_q = kv_bucket <= self.m5_config.idx_top_k;
         let reuse_sdsa_qx = attn_qkv.dtype == DType::MxFp8
             && idx_kw.dtype == DType::MxFp8
-            && attn_qkv.cols == idx_kw.cols;
+            && attn_qkv.cols == idx_kw.cols
+            && self.can_use_mxfp8_q8_1_decode(num_tokens, attn_qkv)
+                == self.can_use_mxfp8_q8_1_decode(num_tokens, idx_kw);
         self.linear_matrix_opt_reuse(
             stream,
             x_attn,
@@ -1322,18 +1416,62 @@ impl Mistral5Model {
                     enable_pdl,
                 },
             )?;
-            self.kernels.mxfp8_dense_planes(
+            let dense_params = MxFp8DensePlanesParams {
+                a_codes: mid_codes,
+                a_scales: mid_scales,
+                w: shexp_down.ptr,
+                y: out,
+                y_dtype: DType::F32,
+                ld_y: shexp_down.rows as u64,
+                m: num_tokens as u32,
+                n: shexp_down.rows as u32,
+                k: exp_ff as u32,
+                enable_pdl,
+            };
+            if shexp_down.paired {
+                self.kernels
+                    .mxfp8_dense_planes_paired(stream, dense_params)?;
+            } else {
+                self.kernels.mxfp8_dense_planes(stream, dense_params)?;
+            }
+            return Ok(());
+        }
+        let x_q8_bytes = align_up(
+            mxfp8_q8_1_bytes(num_tokens as u32, shexp_up.cols as u32),
+            256,
+        );
+        let use_fused_pair_decode = self
+            .can_use_fused_pair_decode(num_tokens, shexp_up, shexp_down, exp_ff, clamp, apply_lora);
+        if use_fused_pair_decode {
+            let x_q8_ptr = self.scratch.mxfp8_scratch;
+            let mid_q8_ptr = x_q8_ptr + x_q8_bytes as u64;
+            self.kernels.mxfp8_decode_gemv_q8_1_relu2_q8_1(
                 stream,
-                MxFp8DensePlanesParams {
-                    a_codes: mid_codes,
-                    a_scales: mid_scales,
-                    w: shexp_down.ptr,
+                MxFp8DecodeGemvRelu2Q81Params {
+                    x_f32: x_ffn,
+                    x_q8_1: 0,
+                    q8_scratch: x_q8_ptr,
+                    w: shexp_up.ptr,
+                    out_q8_1: mid_q8_ptr,
+                    out_f32: 0,
+                    m: num_tokens as u32,
+                    n: exp_ff as u32,
+                    k: shexp_up.cols as u32,
+                    clamp,
+                    enable_pdl,
+                },
+            )?;
+            self.kernels.mxfp8_pair_down_q8_1(
+                stream,
+                MxFp8PairDownQ81Params {
+                    w_paired: shexp_down.ptr,
+                    x_q8_1: mid_q8_ptr,
                     y: out,
-                    y_dtype: DType::F32,
                     ld_y: shexp_down.rows as u64,
                     m: num_tokens as u32,
                     n: shexp_down.rows as u32,
                     k: exp_ff as u32,
+                    discard_x_q8: true,
                     enable_pdl,
                 },
             )?;
@@ -1358,6 +1496,7 @@ impl Mistral5Model {
         let can_fused_relu2_q = num_tokens <= 8
             && self.rt.info.is_sm120()
             && shexp_down.dtype == DType::MxFp8
+            && !self.can_use_mxfp8_q8_1_decode(num_tokens, shexp_down)
             && shexp_down.cols == exp_ff
             && exp_ff.is_multiple_of(128)
             && self.scratch.mxfp8_scratch_bytes >= q_bytes;
@@ -1427,6 +1566,48 @@ impl Mistral5Model {
         apply_lora: bool,
         enable_pdl: bool,
     ) -> Result<(), ModelError> {
+        let lora_blocked =
+            apply_lora && (self.adapters.lora_active || self.adapters.force_adapter_nodes);
+        if num_tokens <= 8
+            && moe.moe_router.dtype == DType::Bf16
+            && moe.moe_lat_down.dtype == DType::Bf16
+            && self.m5_config.expert_used_count == 10
+            && (10..=1024).contains(&self.expert_count)
+            && !lora_blocked
+        {
+            self.kernels.moe_router_early_bf16(
+                stream,
+                MoeRouterEarlyBf16Params {
+                    x: self.scratch.x_routed,
+                    w_bf16: moe.moe_router.ptr,
+                    logits: self.scratch.moe_router_logits,
+                    m: num_tokens as u32,
+                    num_experts: self.expert_count as u32,
+                    hidden_size: self.m5_config.hidden_size as u32,
+                    enable_pdl,
+                },
+            )?;
+            self.kernels.moe_router_latent_top10(
+                stream,
+                MoeRouterLatentTop10Params {
+                    logits: self.scratch.moe_router_logits,
+                    bias: moe.moe_router_bias,
+                    x: self.scratch.x_routed,
+                    w_lat_bf16: moe.moe_lat_down.ptr,
+                    out_ids: self.scratch.moe_expert_ids,
+                    out_weights: self.scratch.moe_expert_weights,
+                    out_lat: self.scratch.moe_lat,
+                    m: num_tokens as u32,
+                    num_experts: self.expert_count as u32,
+                    top_k: self.m5_config.expert_used_count as u32,
+                    hidden_size: self.m5_config.hidden_size as u32,
+                    latent_dim: self.m5_config.expert_latent_length as u32,
+                    routed_scale: self.m5_config.expert_weights_scale as f32,
+                    enable_pdl,
+                },
+            )?;
+            return Ok(());
+        }
         let parallel_bf16 = num_tokens <= 8
             && moe.moe_router.dtype == DType::Bf16
             && moe.moe_lat_down.dtype == DType::Bf16;
@@ -1499,7 +1680,10 @@ impl Mistral5Model {
         )?;
         let reuse_moe_qx = moe.moe_router.dtype == moe.moe_lat_down.dtype
             && matches!(moe.moe_router.dtype, DType::MxFp8 | DType::Bf16)
-            && moe.moe_router.cols == moe.moe_lat_down.cols;
+            && moe.moe_router.cols == moe.moe_lat_down.cols
+            && (moe.moe_router.dtype != DType::MxFp8
+                || self.can_use_mxfp8_q8_1_decode(num_tokens, moe.moe_router)
+                    == self.can_use_mxfp8_q8_1_decode(num_tokens, moe.moe_lat_down));
         self.linear_matrix_opt_reuse(
             stream,
             self.scratch.x_routed,
@@ -2125,6 +2309,7 @@ impl Mistral5Model {
             && h.is_multiple_of(128)
             && w.dtype == DType::MxFp8
             && w.cols == h
+            && !self.can_use_mxfp8_q8_1_decode(batch, w)
             && self.scratch.mxfp8_scratch_bytes >= batch * (h / 32) * MXFP8_QUANT2_BLOCK_BYTES
     }
 
@@ -2365,9 +2550,14 @@ impl Mistral5Model {
                 ffn_read,
                 ffn_norm,
                 ffn_up,
+                ffn_down,
                 ..
             } => {
-                let fuse_q = want_out1_q && self.can_fuse_wide_res_q2term(batch, *ffn_up);
+                let ff = self.m5_config.feed_forward_length;
+                let clamp = self.m5_config.activation_clamp as f32;
+                let fuse_q = want_out1_q
+                    && self.can_fuse_wide_res_q2term(batch, *ffn_up)
+                    && !self.can_use_fused_pair_decode(batch, *ffn_up, *ffn_down, ff, clamp, true);
                 let out1_q = if fuse_q {
                     self.scratch.mxfp8_scratch
                 } else {
@@ -2512,7 +2702,17 @@ impl Mistral5Model {
                     self.emit_decode_stamp(stream, true, base + 4, enable_pdl)?;
                 }
                 if let Some(m) = moe {
-                    let fuse_shexp_q = self.can_fuse_wide_res_q2term(total_t, m.shexp_up);
+                    let exp_ff = self.m5_config.expert_feed_forward_length;
+                    let clamp = self.m5_config.activation_clamp as f32;
+                    let fuse_shexp_q = self.can_fuse_wide_res_q2term(total_t, m.shexp_up)
+                        && !self.can_use_fused_pair_decode(
+                            total_t,
+                            m.shexp_up,
+                            m.shexp_down,
+                            exp_ff,
+                            clamp,
+                            true,
+                        );
                     self.emit_wide_residual_maybe_abl4_q2term(
                         stream,
                         self.scratch.w_upd,
@@ -2660,7 +2860,17 @@ impl Mistral5Model {
                     self.emit_decode_stamp(stream, true, base + 4, enable_pdl)?;
                 }
                 if let Some(m) = moe {
-                    let fuse_shexp_q = self.can_fuse_wide_res_q2term(total_t, m.shexp_up);
+                    let exp_ff = self.m5_config.expert_feed_forward_length;
+                    let clamp = self.m5_config.activation_clamp as f32;
+                    let fuse_shexp_q = self.can_fuse_wide_res_q2term(total_t, m.shexp_up)
+                        && !self.can_use_fused_pair_decode(
+                            total_t,
+                            m.shexp_up,
+                            m.shexp_down,
+                            exp_ff,
+                            clamp,
+                            true,
+                        );
                     self.emit_wide_residual_maybe_abl4_q2term(
                         stream,
                         self.scratch.w_upd,
@@ -2756,69 +2966,109 @@ impl Mistral5Model {
             } => {
                 let ff = self.m5_config.feed_forward_length;
                 let clamp = self.m5_config.activation_clamp as f32;
-                self.linear_matrix_opt_reuse(
-                    stream,
-                    self.scratch.x_ffn,
-                    *ffn_up,
-                    self.scratch.ffn_h,
-                    total_t,
-                    spec.layer_idx,
-                    Some(DenseLoraTarget::FfnUp),
-                    reuse_x_qx,
-                    enable_pdl,
-                )?;
-                let q_bytes = total_t * (ff / 32) * MXFP8_QUANT2_BLOCK_BYTES;
-                let can_fused_relu2_q = total_t <= 8
-                    && self.rt.info.is_sm120()
-                    && ffn_down.dtype == DType::MxFp8
-                    && ffn_down.cols == ff
-                    && ff.is_multiple_of(128)
-                    && self.scratch.mxfp8_scratch_bytes >= q_bytes;
-                if can_fused_relu2_q {
-                    self.kernels.mxfp8_quantize_x_2term_relu2(
+                let x_q8_bytes =
+                    align_up(mxfp8_q8_1_bytes(total_t as u32, ffn_up.cols as u32), 256);
+                let use_fused_pair_decode =
+                    self.can_use_fused_pair_decode(total_t, *ffn_up, *ffn_down, ff, clamp, true);
+                if use_fused_pair_decode {
+                    let x_q8_ptr = self.scratch.mxfp8_scratch;
+                    let mid_q8_ptr = x_q8_ptr + x_q8_bytes as u64;
+                    self.kernels.mxfp8_decode_gemv_q8_1_relu2_q8_1(
                         stream,
-                        self.scratch.ffn_h,
-                        self.scratch.mxfp8_scratch,
-                        total_t as u32,
-                        ff as u32,
-                        clamp,
-                        self.adapters.lora_active || self.adapters.force_adapter_nodes,
-                        enable_pdl,
-                    )?;
-                    self.linear_matrix_opt_reuse(
-                        stream,
-                        self.scratch.ffn_h,
-                        *ffn_down,
-                        self.scratch.w_upd,
-                        total_t,
-                        spec.layer_idx,
-                        Some(DenseLoraTarget::FfnDown),
-                        true,
-                        enable_pdl,
-                    )?;
-                } else {
-                    self.kernels.relu2_q8_1(
-                        stream,
-                        Relu2Q81Params {
-                            x: self.scratch.ffn_h,
-                            out_q8_1: 0,
-                            out_f32: self.scratch.ffn_h,
-                            rows: total_t as u32,
-                            cols: ff as u32,
+                        MxFp8DecodeGemvRelu2Q81Params {
+                            x_f32: self.scratch.x_ffn,
+                            x_q8_1: 0,
+                            q8_scratch: x_q8_ptr,
+                            w: ffn_up.ptr,
+                            out_q8_1: mid_q8_ptr,
+                            out_f32: 0,
+                            m: total_t as u32,
+                            n: ff as u32,
+                            k: ffn_up.cols as u32,
                             clamp,
                             enable_pdl,
                         },
                     )?;
-                    self.linear_matrix(
+                    self.kernels.mxfp8_pair_down_q8_1(
                         stream,
+                        MxFp8PairDownQ81Params {
+                            w_paired: ffn_down.ptr,
+                            x_q8_1: mid_q8_ptr,
+                            y: self.scratch.w_upd,
+                            ld_y: ffn_down.rows as u64,
+                            m: total_t as u32,
+                            n: ffn_down.rows as u32,
+                            k: ff as u32,
+                            discard_x_q8: true,
+                            enable_pdl,
+                        },
+                    )?;
+                } else {
+                    self.linear_matrix_opt_reuse(
+                        stream,
+                        self.scratch.x_ffn,
+                        *ffn_up,
                         self.scratch.ffn_h,
-                        *ffn_down,
-                        self.scratch.w_upd,
                         total_t,
                         spec.layer_idx,
-                        Some(DenseLoraTarget::FfnDown),
+                        Some(DenseLoraTarget::FfnUp),
+                        reuse_x_qx,
                         enable_pdl,
                     )?;
+                    let q_bytes = total_t * (ff / 32) * MXFP8_QUANT2_BLOCK_BYTES;
+                    let can_fused_relu2_q = total_t <= 8
+                        && self.rt.info.is_sm120()
+                        && ffn_down.dtype == DType::MxFp8
+                        && !self.can_use_mxfp8_q8_1_decode(total_t, *ffn_down)
+                        && ffn_down.cols == ff
+                        && ff.is_multiple_of(128)
+                        && self.scratch.mxfp8_scratch_bytes >= q_bytes;
+                    if can_fused_relu2_q {
+                        self.kernels.mxfp8_quantize_x_2term_relu2(
+                            stream,
+                            self.scratch.ffn_h,
+                            self.scratch.mxfp8_scratch,
+                            total_t as u32,
+                            ff as u32,
+                            clamp,
+                            self.adapters.lora_active || self.adapters.force_adapter_nodes,
+                            enable_pdl,
+                        )?;
+                        self.linear_matrix_opt_reuse(
+                            stream,
+                            self.scratch.ffn_h,
+                            *ffn_down,
+                            self.scratch.w_upd,
+                            total_t,
+                            spec.layer_idx,
+                            Some(DenseLoraTarget::FfnDown),
+                            true,
+                            enable_pdl,
+                        )?;
+                    } else {
+                        self.kernels.relu2_q8_1(
+                            stream,
+                            Relu2Q81Params {
+                                x: self.scratch.ffn_h,
+                                out_q8_1: 0,
+                                out_f32: self.scratch.ffn_h,
+                                rows: total_t as u32,
+                                cols: ff as u32,
+                                clamp,
+                                enable_pdl,
+                            },
+                        )?;
+                        self.linear_matrix(
+                            stream,
+                            self.scratch.ffn_h,
+                            *ffn_down,
+                            self.scratch.w_upd,
+                            total_t,
+                            spec.layer_idx,
+                            Some(DenseLoraTarget::FfnDown),
+                            enable_pdl,
+                        )?;
+                    }
                 }
                 if !fuse_abl4 {
                     self.kernels.abl4_full_rxr_rows(
@@ -2942,9 +3192,9 @@ impl Mistral5Model {
             enable_pdl,
         )?;
         if do_vhead {
-            self.kernels.mx_vhead(
+            self.kernels.mx_vhead_with_pmax(
                 stream,
-                MxVheadParams {
+                MxVheadWithPmaxParams {
                     w_mxfp8: self.output_weight.ptr,
                     proxy_buf: self.head_proxy,
                     x: h_final_dst,
@@ -2953,23 +3203,17 @@ impl Mistral5Model {
                     scratch: self.scratch.head_proxy_scratch,
                     scratch_bytes: self.scratch.head_proxy_scratch_bytes,
                     out_token_ids: self.scratch.argmax_idx,
+                    out_pmax: if with_argmax {
+                        self.scratch.argmax_val
+                    } else {
+                        0
+                    },
                     m: batch as u32,
                     vocab: vocab as u32,
                     k: h as u32,
                     enable_pdl,
                 },
             )?;
-            if with_argmax {
-                self.aux.argmax_pmax_f32(
-                    stream,
-                    logits_dst,
-                    0,
-                    self.scratch.argmax_val,
-                    batch as u32,
-                    vocab as u32,
-                    enable_pdl,
-                )?;
-            }
         } else {
             self.linear_mxfp8_inner(
                 stream,

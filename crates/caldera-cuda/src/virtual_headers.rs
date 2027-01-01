@@ -33,16 +33,123 @@ __device__ __forceinline__ void ldmatrix_x4(u32& r0, u32& r1, u32& r2, u32& r3, 
 }
 
 __device__ __forceinline__ void cp_async4(void* dst, const void* src) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(smem_u32(dst)), "l"(src));
+#else
+    (void)dst;
+    (void)src;
+#endif
+}
+
+__device__ __forceinline__ void cp_async16_ca(void* dst, const void* src) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.ca.shared.global.L2::128B [%0], [%1], 16;\n" :: "r"(smem_u32(dst)), "l"(src));
+#else
+    (void)dst;
+    (void)src;
+#endif
 }
 
 __device__ __forceinline__ void cp_async16_cg(void* dst, const void* src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_u32(dst)), "l"(src));
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n" :: "r"(smem_u32(dst)), "l"(src));
+#else
+    (void)dst;
+    (void)src;
+#endif
 }
 
 __device__ __forceinline__ void cp_async16_zfill(void* dst, const void* src, i32 src_bytes) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;\n"
                  :: "r"(smem_u32(dst)), "l"(src), "r"(src_bytes));
+#else
+    (void)dst;
+    (void)src;
+    (void)src_bytes;
+#endif
+}
+
+__device__ __forceinline__ u64 l2_evict_first_policy() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    u64 p;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+    return p;
+#else
+    return 0ull;
+#endif
+}
+
+__device__ __forceinline__ uint4 ld_stream_ef_u4(const void* p, u64 pol) {
+    uint4 r;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                 : "l"(p), "l"(pol));
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    (void)pol;
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                 : "l"(p));
+#else
+    (void)pol;
+    r = __ldg((const uint4*)p);
+#endif
+    return r;
+}
+
+__device__ __forceinline__ uint2 ld_stream_ef_u2(const void* p, u64 pol) {
+    uint2 r;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
+                 : "=r"(r.x), "=r"(r.y)
+                 : "l"(p), "l"(pol));
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    (void)pol;
+    asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];"
+                 : "=r"(r.x), "=r"(r.y)
+                 : "l"(p));
+#else
+    (void)pol;
+    r = __ldg((const uint2*)p);
+#endif
+    return r;
+}
+
+__device__ __forceinline__ u32 ld_stream_ef_u32(const void* p, u64 pol) {
+    u32 r;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+                 : "=r"(r)
+                 : "l"(p), "l"(pol));
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    (void)pol;
+    asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];"
+                 : "=r"(r)
+                 : "l"(p));
+#else
+    (void)pol;
+    r = __ldg((const u32*)p);
+#endif
+    return r;
+}
+
+__device__ __forceinline__ u32 ld_nc_l2_256b_u32(const void* p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    u32 v;
+    asm volatile("ld.global.nc.L2::256B.b32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+#else
+    return __ldg((const u32*)p);
+#endif
+}
+
+__device__ __forceinline__ void l2_discard_128(const void* line) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("discard.global.L2 [%0], 128;" :: "l"(line) : "memory");
+#else
+    (void)line;
+#endif
 }
 
 __device__ __forceinline__ void cp_commit() {
@@ -59,7 +166,7 @@ pub const PDL_CUH: &str = r#"#pragma once
 #include <caldera/ptx_common.cuh>
 
 __device__ __forceinline__ void pdl_wait(u32 enable_pdl) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 900)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     if (enable_pdl) {
         asm volatile("griddepcontrol.wait;" ::: "memory");
     }
@@ -69,13 +176,19 @@ __device__ __forceinline__ void pdl_wait(u32 enable_pdl) {
 }
 
 __device__ __forceinline__ void pdl_launch_dependents(u32 enable_pdl) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 900)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     if (enable_pdl) {
         asm volatile("griddepcontrol.launch_dependents;" :::);
     }
 #else
     (void)enable_pdl;
 #endif
+}
+
+template <class T>
+__device__ __forceinline__ T* pdl_coherent(T* ptr) {
+    asm("" : "+l"(ptr));
+    return ptr;
 }
 "#;
 
@@ -308,6 +421,21 @@ __device__ __forceinline__ void tma_load_2d(
         "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
         "[%0], [%1, {%2, %3}], [%4];\n"
         :: "r"(dst_smem), "l"(tmap_ptr), "r"(c0), "r"(c1), "r"(mbar_smem)
+        : "memory");
+}
+
+__device__ __forceinline__ void tma_load_3d(
+    u32 dst_smem,
+    const void* tmap_ptr,
+    i32 c0,
+    i32 c1,
+    i32 c2,
+    u32 mbar_smem
+) {
+    asm volatile(
+        "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
+        "[%0], [%1, {%2, %3, %4}], [%5];\n"
+        :: "r"(dst_smem), "l"(tmap_ptr), "r"(c0), "r"(c1), "r"(c2), "r"(mbar_smem)
         : "memory");
 }
 #endif

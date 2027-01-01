@@ -70,24 +70,27 @@ pub use kernels::{
     DFlash2DynConv2Params, DFlash2EmbedFormat, DFlash2GatherDraftRowsParams, DFlash2MaskMode,
     DFlash2PrepareBlockInputsParams, DFlash2QkPrepParams, DFlash2WindowGatherParams,
     DecodeGemvFp8Params, DecodeGemvMxfp4QuantParams, DecodeGemvParams, EmbedGatherDevParams,
-    EmbedLookupParams, FarKvDoubleBufferDecodeParams, FarKvHostSpan, GdpConvPrepParams,
-    GdpGateNormParams, GdpGramParams, GdpScanParams, GdpScanPromptParams,
-    HYBRID_ATTN_PASS_FINALIZE, HYBRID_ATTN_PASS_INIT, HYBRID_ATTN_PASS_SINGLE,
+    EmbedLookupParams, FarKvDoubleBufferDecodeParams, FarKvHostSpan, GdpCommit2dParams,
+    GdpCommitLayerWeights, GdpConvPrepParams, GdpGateNormParams, GdpGramParams, GdpScanParams,
+    GdpScanPromptParams, HYBRID_ATTN_PASS_FINALIZE, HYBRID_ATTN_PASS_INIT, HYBRID_ATTN_PASS_SINGLE,
     HybridDecodeAttnParams, HybridKvAppendParams, HybridKvFormat, HybridPromptAttnParams,
     KernelLibrary, KvAppendParams, LatentCombineParams, LayerNormParams, LoraApplyGemvParams,
-    LoraSlotDesc, MXFP4_QUANT3_BLOCK_BYTES, MXFP8_QUANT2_BLOCK_BYTES, MoeGroupHotSmallParams,
-    MoeMergeParams, MoeRingParams, MoeRouterSigmoidTop10Params, MxFp4MoeGroupedGemvParams,
-    MxFp4MoeGroupedGemvPrequantParams, MxFp4MoePrefillGroupedGemmParams,
-    MxFp4MoePrefillGroupedGemmPrequantParams, MxFp4MoeW4A8Params, MxFp4QuantizeXParams,
-    MxFp4W4A8PlanBlocksParams, MxFp8DecodeGemvParams, MxFp8DecodeGemvPrequantParams,
-    MxFp8DensePlanesParams, MxFp8DenseRelu2Params, MxFp8PrefillGemmParams,
-    MxFp8PrefillGemmPrequantParams, MxFp8QuantizePlanesParams, MxFp8QuantizeXParams,
-    MxFp8SubsetLmHeadArgmaxParams, MxHeadProxyPackParams, MxHeadProxyPackSubsetParams,
-    MxSampleLogitsTop64Params, MxScreenTop1Params, MxScreenTop1SubsetParams, MxVheadParams,
-    NvFp4BlocksToPlanesParams, NvFp4DecodeGemvParams, NvFp4Epilogue, NvFp4PrefillGemmParams,
-    PagedAttentionParams, Qwen4Bf16GemvParams, Qwen4DFlash2CandidatePathParams,
-    Qwen4EmbedQ80Params, Qwen4GdnAlphaBetaParams, Qwen4GdnConvPrepParams, Qwen4GdnScanParams,
-    Qwen4HcReadParams, Qwen4HcWriteAblParams, Qwen4I8DecodeGemvParams, Qwen4I8PrefillGemmParams,
+    LoraSlotDesc, MXFP4_QUANT3_BLOCK_BYTES, MXFP8_Q8_1_BLOCK_BYTES, MXFP8_QUANT2_BLOCK_BYTES,
+    MoeGroupHotSmallParams, MoeMergeParams, MoePlanQ81Params, MoeRingParams,
+    MoeRouterEarlyBf16Params, MoeRouterLatentTop10Params, MoeRouterSigmoidTop10Params,
+    MxFp4MoeGroupedGemvParams, MxFp4MoeGroupedGemvPrequantParams, MxFp4MoePrefillGroupedGemmParams,
+    MxFp4MoePrefillGroupedGemmPrequantParams, MxFp4MoeUpQ81Pair24Params, MxFp4MoeW4A8Params,
+    MxFp4QuantizeXParams, MxFp4W4A8PlanBlocksParams, MxFp8DecodeGemvParams,
+    MxFp8DecodeGemvPrequantParams, MxFp8DecodeGemvQ81Params, MxFp8DecodeGemvRelu2Q81Params,
+    MxFp8DensePlanesParams, MxFp8DenseRelu2Params, MxFp8PairDownQ81Params, MxFp8PairPackParams,
+    MxFp8PrefillGemmParams, MxFp8PrefillGemmPrequantParams, MxFp8QuantizePlanesParams,
+    MxFp8QuantizeXParams, MxFp8SubsetLmHeadArgmaxParams, MxHeadProxyPackParams,
+    MxHeadProxyPackSubsetParams, MxSampleLogitsTop64Params, MxScreenTop1Params,
+    MxScreenTop1SubsetParams, MxVheadParams, MxVheadWithPmaxParams, NvFp4BlocksToPlanesParams,
+    NvFp4DecodeGemvParams, NvFp4Epilogue, NvFp4PrefillGemmParams, PagedAttentionParams,
+    Qwen4Bf16GemvParams, Qwen4DFlash2CandidatePathParams, Qwen4EmbedQ80Params,
+    Qwen4GdnAlphaBetaParams, Qwen4GdnConvPrepParams, Qwen4GdnScanParams, Qwen4HcReadParams,
+    Qwen4HcWriteAblParams, Qwen4I8DecodeGemvParams, Qwen4I8PrefillGemmParams,
     Qwen4LogprobTopkParams, Qwen4MoeCombineAblParams, Qwen4MoeRouterTop8Params,
     Qwen4PleGateConvParams, Qwen4PleNgramGatherParams, Qwen4Q80GemvParams,
     Qwen4QsaIndexedAttnParams, Qwen4QsaIndexerPrepParams, Qwen4QsaIndexerSelectParams,
@@ -102,10 +105,10 @@ pub use kernels::{
     WideResidualStepAbl4Params, WideResidualStepParams, hybrid_attn_accum_bytes,
     hybrid_decode_attn_scratch_bytes, hybrid_kv_cell_bytes, hybrid_swa_ring_cells,
     mx_head_proxy_bytes, mx_head_proxy_offsets, mxfp4_w4a8_block_tokens, mxfp4_w4a8_max_blocks,
-    mxfp8_planes_bytes, mxfp8_planes_scale_offset, nvfp4_decode_scratch_bytes, nvfp4_planes_bytes,
-    nvfp4_planes_scale_offset, nvfp4_prefill_scratch_bytes, qwen4_hc_read_scratch_bytes,
-    qwen4_i8_quant_scratch_bytes, qwen4_stq_moe_decode_scratch_bytes,
-    qwen4_stq_moe_prefill_scratch_bytes,
+    mxfp8_planes_bytes, mxfp8_planes_scale_offset, mxfp8_q8_1_bytes, nvfp4_decode_scratch_bytes,
+    nvfp4_planes_bytes, nvfp4_planes_scale_offset, nvfp4_prefill_scratch_bytes,
+    qwen4_hc_read_scratch_bytes, qwen4_i8_quant_scratch_bytes, qwen4_stq_moe_decode_scratch_bytes,
+    qwen4_stq_moe_prefill_scratch_bytes, verify_sm89_general_compilation,
 };
 pub use nvrtc_gemm::NvrtcGemmBackend;
 pub use raii::{
@@ -1728,6 +1731,49 @@ impl CudaRuntime {
                 &mut tm,
                 data_type,
                 2,
+                base as usize as *mut c_void,
+                dim.as_ptr(),
+                strides.as_ptr(),
+                box_dim.as_ptr(),
+                elem_strides.as_ptr(),
+                CU_TENSOR_MAP_INTERLEAVE_NONE,
+                swizzle,
+                l2_promotion,
+                CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
+            ))?;
+        }
+        Ok(tm)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_tensor_map_3d(
+        &self,
+        data_type: c_int,
+        base: CuDevicePtr,
+        d0: u64,
+        d1: u64,
+        d2: u64,
+        s0_bytes: u64,
+        s1_bytes: u64,
+        box0: u32,
+        box1: u32,
+        box2: u32,
+        swizzle: c_int,
+        l2_promotion: c_int,
+    ) -> Result<CuTensorMap, CudaError> {
+        let f = self.api.cu_tensor_map_encode_tiled.ok_or_else(|| {
+            CudaError::Unsupported("cuTensorMapEncodeTiled not available".to_string())
+        })?;
+        let mut tm = CuTensorMap::default();
+        let dim = [d0, d1, d2];
+        let strides = [s0_bytes, s1_bytes];
+        let box_dim = [box0, box1, box2];
+        let elem_strides = [1u32, 1u32, 1u32];
+        unsafe {
+            cu_ok(f(
+                &mut tm,
+                data_type,
+                3,
                 base as usize as *mut c_void,
                 dim.as_ptr(),
                 strides.as_ptr(),

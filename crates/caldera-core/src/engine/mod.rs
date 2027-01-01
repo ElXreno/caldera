@@ -2776,6 +2776,15 @@ impl CalderaEngine {
             .saturating_add(stats.total_constrained_mask_ns);
     }
 
+    pub fn reset_bench_state(&self) {
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.ngram_index = Ngram4Index::new(22, 1 << 20);
+            guard.utility_gate = CascadeUtilityGate::default();
+        }
+        self.reset_profile();
+    }
+
     pub fn reset_profile(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.gpu_sampler_stats = GpuSamplerStats::default();

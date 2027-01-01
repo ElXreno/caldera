@@ -119,7 +119,12 @@ __device__ __forceinline__ uint4 ld_nc_v4(const void* p) {
 }
 
 __device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* glob_ptr) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_u32(smem_ptr)), "l"(glob_ptr));
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n" :: "r"(smem_u32(smem_ptr)), "l"(glob_ptr));
+#else
+    (void)smem_ptr;
+    (void)glob_ptr;
+#endif
 }
 
 __device__ __forceinline__ void cp_async_ca_4(void* smem_ptr, const void* glob_ptr) {

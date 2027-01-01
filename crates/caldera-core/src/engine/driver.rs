@@ -2560,11 +2560,11 @@ where
                         view.suffix_stats.probes = view.suffix_stats.probes.saturating_add(1);
                         let match_len = view.ngram_index.draft_with_match(
                             &context_tokens,
-                            5,
+                            4,
                             lookup_k,
                             &mut ngram_buf,
                         );
-                        let lookup_ready = match_len >= 6 && ngram_buf.len() >= 4;
+                        let lookup_ready = match_len >= 4 && ngram_buf.len() >= 2;
                         let spec = view.backend.as_speculative().ok_or_else(|| {
                             EngineError::Invalid("model lost speculative backend".to_string())
                         })?;
@@ -2639,11 +2639,11 @@ where
                                                 view.suffix_stats.probes.saturating_add(1);
                                             let ext_match = view.ngram_index.draft_with_match(
                                                 &ext_ctx,
-                                                6,
+                                                4,
                                                 ext_room,
                                                 &mut ngram_buf,
                                             );
-                                            if ext_match >= 6
+                                            if ext_match >= 4
                                                 && !ngram_buf.is_empty()
                                                 && spec.can_verify_in_place(
                                                     seq_slot,

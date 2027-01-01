@@ -108,7 +108,7 @@ Options:
   --no-bg-batch-2              Disable concurrent background batch-2 decoding
   --max-running <1..=8>        Maximum concurrent running sequence slots (default: 2)
   --max-ram-gib <GIB>          Override maximum host RAM pool size in GiB
-  --vram-headroom-mib <MIB>    Free VRAM headroom guarded by NVML watcher in MiB (default: 1331)
+  --vram-headroom-mib <MIB>    Free VRAM headroom guarded by NVML watcher in MiB (default: 768)
   --park-dir <PATH>            Directory for persistent FlatCake prefix parking bundles
   --idle-unload-secs <SECS>    Release GPU context after idle seconds for D3cold (default: 0 = off)
   --web-dir <PATH>             Optional override directory for web monitoring UI static assets
@@ -887,7 +887,7 @@ fn run_bench_engine_full(
     let _ = engine
         .run_generation_unmasked(
             &warmup_tokens,
-            2,
+            24,
             SamplingParams::greedy(),
             RequestPriority::Interactive,
             false,
@@ -895,7 +895,7 @@ fn run_bench_engine_full(
         )
         .map_err(|e| e.to_string())?;
 
-    engine.reset_profile();
+    engine.reset_bench_state();
     let mut runner = BenchRunner::start(BenchConfig {
         device: engine.device_name().to_string(),
         cc: engine.device_cc().to_string(),
@@ -1488,7 +1488,7 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
                     .with_aux_idle_unload_secs(single_idle_unload_secs),
                 ));
             } else {
-                let headroom_bytes = vram_headroom_mib.unwrap_or(1331).saturating_mul(1 << 20);
+                let headroom_bytes = vram_headroom_mib.unwrap_or(768).saturating_mul(1 << 20);
                 let dcfg = DaemonRuntimeConfig {
                     backend: resolved_backend,
                     vram_broker: VramBrokerConfig {

@@ -24,6 +24,7 @@ pub struct MatrixWeightPtr {
     pub dtype: DType,
     pub cols: usize,
     pub rows: usize,
+    pub paired: bool,
 }
 
 pub fn check_cu(r: CuResult) -> Result<(), CudaError> {

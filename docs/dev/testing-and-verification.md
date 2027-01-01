@@ -42,13 +42,19 @@ Always place `--` BEFORE the test binary path (`-- "$TEST_BIN" --test-threads=1 
 TEST_BIN=$(nix develop -c cargo test --release -p caldera-models --test mistral5_oracle --no-run --message-format=json \
   | jq -r 'select(.executable != null) | .executable' | tail -n1)
 
-for tool in memcheck racecheck initcheck synccheck; do
+for tool in memcheck initcheck synccheck; do
   nix develop -c compute-sanitizer --tool "$tool" --error-exitcode 1 -- \
-    "$TEST_BIN" --test-threads=1 --skip synthetic_mistral5_mtp_1m_context_over_12k
+    "$TEST_BIN" --test-threads=1
+done
+
+for t in $("$TEST_BIN" --list | awk '/: test$/ {sub(/:$/, "", $1); print $1}'); do
+  [ "$t" = "synthetic_mistral5_mtp_1m_context_over_12k" ] && continue
+  nix develop -c compute-sanitizer --tool racecheck --error-exitcode 1 -- \
+    "$TEST_BIN" --exact "$t" --test-threads=1
 done
 ```
 - **Why `--skip synthetic_mistral5_mtp_1m_context_over_12k`?** Under `racecheck` instrumentation, simulating a 1M context table expands shadow memory beyond 80 GiB host RAM; the regular release test exercises it outside `racecheck`.
-- **Running `racecheck` on large oracle binaries (`muse_glimmer_oracle`)**: NVIDIA `racecheck` buffers shared-memory tracking state across all tests in a process and can spike host RAM (`> 80 GiB`) when run across a full test binary at once; invoke `racecheck` per test with `--exact <test_name>` to keep host RAM bounded.
+- **Always run `racecheck` per test (`--exact <test_name>`) on multi-test oracle/model binaries** (`mistral5_oracle`, `muse_glimmer_oracle`, `qwen4_*`, `deepseek_v4_*`): NVIDIA `racecheck` buffers shared-memory tracking state across all tests in one process and can spike host RAM (`> 50-80 GiB`) or freeze the host when run monotonically across a whole test binary. Running each test in its own `compute-sanitizer --tool racecheck` process frees the tracker between tests.
 - **Saturated-broker KV slab crossing tests**: never test `VramShrinkable` only against an under-subscribed `VramBroker`. Always include a regression test that shrinks at least one slab, saturates the broker (`free_physical_slabs == 0`, e.g., holding a `TransientVramLease`), and grows KV across the unmapped slab boundary so `BrokeredVmmArena::remap_slab` and `ensure_two_sided_kv_sbs_mapped` are exercised end-to-end under both release tests and `initcheck`/`memcheck`.
 - **For `qwen4_oracle`**: pass `--force-blocking-launches` to `compute-sanitizer` so concurrent stream launches are checked deterministically:
   ```bash

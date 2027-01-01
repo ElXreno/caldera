@@ -4,8 +4,8 @@ use crate::bell::{
     BELL_FLAG_DOWN_COLMAJOR, BELL_FLAG_SHARED_EXPERT, BELL_STATUS_BYPASSED_GPU, BELL_STATUS_ERROR,
     BELL_STATUS_EXECUTED_CPU, BellControlSnapshot, BellDispatchSummary, BellExpertKind,
     BellExpertTask, BellStats, BellTimingStats, CachePadded, CoordinatorScratch, ExpertSync,
-    MAX_BELL_TASKS, MappedBellRegion, OwnedBellRegion, Q8Sync, WAVE_CLOSED, part_row_gran,
-    prepare_exl3_for_wave, prepare_q8_for_wave,
+    MAX_BELL_TASKS, MappedBellRegion, OwnedBellRegion, Q8Sync, WAVE_CLOSED, part_row_tail,
+    prefetch_down_until_ready, prepare_exl3_for_wave, prepare_q8_for_wave,
 };
 use crate::exl3::{
     Exl3ExpertLayoutDesc, exl3_cpu_tier, exl3_expert_gate_up_bands_ptr, exl3_mul1_gemv_bands_ptr,
@@ -546,8 +546,9 @@ fn run_shared_bell_worker_fused(st: &SharedBellPoolState, on_coordinator: bool) 
             let u_idx = tid - q8_total;
             let e = u_idx / up_parts;
             let part = u_idx % up_parts;
-            let r0 = part_row_gran(part, up_parts, work.hidden_dim, work.up_gran);
-            let r1 = part_row_gran(part + 1, up_parts, work.hidden_dim, work.up_gran);
+            let up_tail = if e + 1 == n_experts { work.up_tail } else { 0 };
+            let r0 = part_row_tail(part, up_parts, work.hidden_dim, work.up_gran, up_tail);
+            let r1 = part_row_tail(part + 1, up_parts, work.hidden_dim, work.up_gran, up_tail);
             let task = &work.tasks[e];
             if r0 < r1 {
                 match work.expert_kind {
@@ -739,13 +740,28 @@ fn run_shared_bell_worker_fused(st: &SharedBellPoolState, on_coordinator: bool) 
             let d_idx = tid - up_end;
             let e = d_idx / down_parts;
             let part = d_idx % down_parts;
-            let r0 = part_row_gran(part, down_parts, work.latent_dim, work.down_gran);
-            let r1 = part_row_gran(part + 1, down_parts, work.latent_dim, work.down_gran);
+            let down_tail = if e + 1 == n_experts {
+                work.down_tail
+            } else {
+                0
+            };
+            let r0 = part_row_tail(part, down_parts, work.latent_dim, work.down_gran, down_tail);
+            let r1 = part_row_tail(
+                part + 1,
+                down_parts,
+                work.latent_dim,
+                work.down_gran,
+                down_tail,
+            );
             if r0 >= r1 {
                 finish_shared_wave_task(st);
                 continue;
             }
             let sync = &st.expert_sync[e];
+            if sync.ready.0.load(Ordering::Acquire) == 0 && !st.wave_aborted.load(Ordering::Acquire)
+            {
+                prefetch_down_until_ready(work, &work.tasks[e], sync, &st.wave_aborted, r0, r1);
+            }
             while sync.ready.0.load(Ordering::Acquire) == 0 {
                 if st.wave_aborted.load(Ordering::Acquire) {
                     break;
@@ -1043,10 +1059,16 @@ fn execute_shared_wave(
     let (up_gran, up_parts) = match expert_kind {
         BellExpertKind::MxFp4Relu2 => {
             let p = if any_colmajor {
-                let target = if n_experts <= 3 { 32 } else { 16 };
+                let target = if n_experts == 1 {
+                    (n_total_threads * 3).clamp(16, 64)
+                } else if n_experts <= 3 {
+                    (n_total_threads * 2 + 6).clamp(16, 48)
+                } else {
+                    24usize
+                };
                 target.min(n_groups).max(1)
             } else {
-                let target = (n_total_threads * 3).div_ceil(n_experts).clamp(4, 32);
+                let target = (n_total_threads * 4).div_ceil(n_experts).clamp(8, 48);
                 target.min(n_groups).max(1)
             };
             (32usize, p)
@@ -1054,17 +1076,17 @@ fn execute_shared_wave(
         BellExpertKind::SwigluQuant { .. } => {
             let gran = if hidden_dim.is_multiple_of(4) { 4 } else { 1 };
             let max_p = (hidden_dim / gran).max(1);
-            let p = (n_total_threads * 3)
+            let p = (n_total_threads * 4)
                 .div_ceil(n_experts)
-                .clamp(4, 32)
+                .clamp(8, 48)
                 .min(max_p);
             (gran, p)
         }
         BellExpertKind::Exl3Swiglu { .. } => {
             let max_p = (hidden_dim / 128).max(1);
-            let p = (n_total_threads * 2)
+            let p = (n_total_threads * 3)
                 .div_ceil(n_experts)
-                .clamp(1, 32)
+                .clamp(1, 48)
                 .min(max_p);
             (128usize, p)
         }
@@ -1072,9 +1094,9 @@ fn execute_shared_wave(
 
     let (down_gran, down_parts) = if is_exl3 {
         let max_p = (latent_dim / 128).max(1);
-        let p = (n_total_threads * 2)
+        let p = (n_total_threads * 3)
             .div_ceil(n_experts)
-            .clamp(1, 32)
+            .clamp(1, 48)
             .min(max_p);
         (128usize, p)
     } else if any_colmajor {
@@ -1084,10 +1106,16 @@ fn execute_shared_wave(
         let max_p = (latent_dim / gran).max(1);
         let p = (n_total_threads * 4)
             .div_ceil(n_experts)
-            .clamp(4, 32)
+            .clamp(8, 48)
             .min(max_p);
         (gran, p)
     };
+    let up_tail = if any_colmajor && n_experts > 3 {
+        n_total_threads.min(up_parts / 3)
+    } else {
+        n_total_threads
+    };
+    let down_tail = n_total_threads;
 
     let q8_job_total = scratch.q8_jobs.len();
     for s in 0..q8_job_total {
@@ -1126,8 +1154,10 @@ fn execute_shared_wave(
             q8_job_total,
             up_parts,
             up_gran,
+            up_tail,
             down_parts,
             down_gran,
+            down_tail,
             total_tasks,
             q8_jobs: q8_jobs_moved,
             q8_blk_ptrs: q8_blk_moved,
@@ -4394,5 +4424,501 @@ mod tests {
             bell.unregister_source(sid);
             assert_eq!(bell.active_source_count(), 0);
         }
+    }
+
+    #[test]
+    fn shared_bell_tail_split_invariants_and_multi_expert_parity_m1_to_m8() {
+        for &(rows, gran, parts, tail) in &[
+            (4096usize, 32usize, 63usize, 21usize),
+            (4096, 32, 48, 21),
+            (4096, 32, 24, 8),
+            (4096, 32, 16, 0),
+            (128, 32, 4, 21),
+            (128, 32, 8, 4),
+            (768, 64, 12, 21),
+            (5120, 128, 24, 21),
+            (53, 1, 10, 5),
+            (16384, 32, 32, 16),
+        ] {
+            assert_eq!(part_row_tail(0, parts, rows, gran, tail), 0);
+            assert_eq!(part_row_tail(parts, parts, rows, gran, tail), rows);
+            let mut prev = 0usize;
+            for p in 1..=parts {
+                let cur = part_row_tail(p, parts, rows, gran, tail);
+                assert!(
+                    cur >= prev && cur <= rows,
+                    "monotonicity rows={rows} gran={gran} parts={parts} tail={tail} p={p}: {prev} -> {cur}"
+                );
+                if gran > 1 && rows.is_multiple_of(gran) {
+                    assert!(
+                        cur.is_multiple_of(gran),
+                        "alignment rows={rows} gran={gran} parts={parts} tail={tail} p={p}: {cur}"
+                    );
+                }
+                prev = cur;
+            }
+            if tail > 0 && parts >= 4 && rows / gran.max(1) > parts {
+                let first_span = part_row_tail(1, parts, rows, gran, tail);
+                let last_span = rows - part_row_tail(parts - 1, parts, rows, gran, tail);
+                assert!(
+                    last_span <= first_span,
+                    "tail not finer rows={rows} gran={gran} parts={parts} tail={tail}: first={first_span} last={last_span}"
+                );
+            }
+        }
+
+        let caps = HardwareCaps::detect();
+        let bell = SharedMoeBell::from_topology(&caps.cpu).unwrap();
+        let _active = bell.enter_active_window();
+
+        let latent_dim = 192usize;
+        let hidden_dim = 512usize;
+        let n_experts = 6usize;
+        let mut blobs_rm = Vec::with_capacity(n_experts);
+        let mut blobs_cm = Vec::with_capacity(n_experts);
+        for e in 0..n_experts {
+            let up = make_mxfp4_matrix(hidden_dim, latent_dim, 300 + e * 11);
+            let down_rm = make_mxfp4_matrix(latent_dim, hidden_dim, 400 + e * 13);
+            let mut down_cm = down_rm.clone();
+            crate::mxfp4_permute_down_colmajor(&mut down_cm, latent_dim, hidden_dim);
+            let mut b_rm = Vec::with_capacity(up.len() + down_rm.len());
+            b_rm.extend_from_slice(&up);
+            b_rm.extend_from_slice(&down_rm);
+            let mut b_cm = Vec::with_capacity(up.len() + down_cm.len());
+            b_cm.extend_from_slice(&up);
+            b_cm.extend_from_slice(&down_cm);
+            blobs_rm.push(b_rm);
+            blobs_cm.push(b_cm);
+        }
+        let blob_bytes = blobs_rm[0].len();
+
+        let src_cm = MockChunkedHostSource::new(blobs_cm.iter().cloned().map(Some).collect(), None);
+        let sid_cm = bell.register_source(
+            src_cm,
+            BellSourceLayout::new(1, n_experts, blob_bytes, blob_bytes)
+                .with_down_colmajor(true)
+                .with_payload_elems(128 * latent_dim),
+        );
+        let src_rm = MockChunkedHostSource::new(blobs_rm.iter().cloned().map(Some).collect(), None);
+        let sid_rm = bell.register_source(
+            src_rm,
+            BellSourceLayout::new(1, n_experts, blob_bytes, blob_bytes)
+                .with_down_colmajor(false)
+                .with_payload_elems(128 * latent_dim),
+        );
+
+        let mut seq_cm = 0u32;
+        let mut seq_rm = 0u32;
+        for &batch in &[1usize, 2, 3, 4, 5, 8] {
+            let xs: Vec<f32> = (0..batch * latent_dim)
+                .map(|i| (((i * 19 + batch * 7) % 29) as f32 - 11.0) * 0.0625)
+                .collect();
+            bell.write_payload_f32(sid_cm, 0, &xs).unwrap();
+            bell.write_payload_f32(sid_rm, 0, &xs).unwrap();
+            for &count in &[1usize, 3, 6] {
+                let tasks: Vec<BellExpertTask> = (0..count)
+                    .map(|e| BellExpertTask {
+                        expert_id: e as u32,
+                        batch_count: batch as u32,
+                        lat_offset_elems: 0,
+                        out_offset_elems: ((16 + e * batch) * latent_dim) as u32,
+                        weight: 0.75,
+                        flags: BELL_FLAG_ALLOW_MULTI_BATCH,
+                        status: BELL_STATUS_PENDING,
+                        reserved: 0,
+                    })
+                    .collect();
+                seq_cm += 1;
+                let s_cm = bell
+                    .dispatch_and_wait(
+                        sid_cm,
+                        0,
+                        latent_dim as u32,
+                        hidden_dim as u32,
+                        16.0,
+                        &tasks,
+                        seq_cm,
+                    )
+                    .unwrap();
+                assert_eq!(s_cm.status, 0);
+                assert_eq!(s_cm.executed_cpu as usize, count);
+
+                seq_rm += 1;
+                let s_rm = bell
+                    .dispatch_and_wait(
+                        sid_rm,
+                        0,
+                        latent_dim as u32,
+                        hidden_dim as u32,
+                        16.0,
+                        &tasks,
+                        seq_rm,
+                    )
+                    .unwrap();
+                assert_eq!(s_rm.status, 0);
+                assert_eq!(s_rm.executed_cpu as usize, count);
+
+                for e in 0..count {
+                    let mut got_cm = vec![0.0f32; batch * latent_dim];
+                    let mut got_rm = vec![0.0f32; batch * latent_dim];
+                    bell.read_payload_f32(sid_cm, (16 + e * batch) * latent_dim, &mut got_cm)
+                        .unwrap();
+                    bell.read_payload_f32(sid_rm, (16 + e * batch) * latent_dim, &mut got_rm)
+                        .unwrap();
+                    let up_bytes =
+                        hidden_dim * (latent_dim / MXFP4_BLOCK_ELEMS) * MXFP4_BLOCK_BYTES;
+                    let mut exp_cm_all = vec![0.0f32; batch * latent_dim];
+                    crate::mxfp4_moe_expert_colmajor_batch_f32(
+                        &blobs_cm[e][..up_bytes],
+                        &blobs_cm[e][up_bytes..],
+                        &xs,
+                        &mut exp_cm_all,
+                        batch,
+                        latent_dim,
+                        hidden_dim,
+                        16.0,
+                        0.75,
+                    )
+                    .unwrap();
+                    let mut cm_max_abs = 0.0f64;
+                    let mut cm_err_sq = 0.0f64;
+                    let mut cm_ref_sq = 0.0f64;
+                    for (&a, &b) in got_cm.iter().zip(exp_cm_all.iter()) {
+                        let d = (f64::from(a) - f64::from(b)).abs();
+                        if d > cm_max_abs {
+                            cm_max_abs = d;
+                        }
+                        cm_err_sq += d * d;
+                        cm_ref_sq += f64::from(b) * f64::from(b);
+                    }
+                    let cm_rel_l2 = if cm_ref_sq > 0.0 {
+                        (cm_err_sq / cm_ref_sq).sqrt()
+                    } else {
+                        cm_err_sq.sqrt()
+                    };
+                    assert!(
+                        cm_max_abs < 1e-5 && cm_rel_l2 < 1e-6,
+                        "cm exact vs standalone b={batch} c={count} e={e}: max_abs={cm_max_abs:.6e} rel_l2={cm_rel_l2:.6e}"
+                    );
+                    for t in 0..batch {
+                        let mut exp = vec![0.0f32; latent_dim];
+                        ref_expert_blob(
+                            &blobs_rm[e],
+                            &xs[t * latent_dim..(t + 1) * latent_dim],
+                            &mut exp,
+                            latent_dim,
+                            hidden_dim,
+                            16.0,
+                        );
+                        for v in &mut exp {
+                            *v *= 0.75;
+                        }
+                        let g_rm = &got_rm[t * latent_dim..(t + 1) * latent_dim];
+                        let g_cm = &got_cm[t * latent_dim..(t + 1) * latent_dim];
+                        assert_parity(g_rm, &exp, &format!("rm b={batch} c={count} e={e} t={t}"));
+                        let mut dot = 0.0f64;
+                        let mut ng = 0.0f64;
+                        let mut ne = 0.0f64;
+                        for (&a, &b) in g_cm.iter().zip(exp.iter()) {
+                            assert!(a.is_finite());
+                            dot += f64::from(a) * f64::from(b);
+                            ng += f64::from(a) * f64::from(a);
+                            ne += f64::from(b) * f64::from(b);
+                        }
+                        let cos = dot / (ng.sqrt() * ne.sqrt()).max(1e-30);
+                        assert!(
+                            cos > 0.9995,
+                            "cm b={batch} c={count} e={e} t={t} cos={cos:.8}"
+                        );
+                    }
+                }
+            }
+        }
+        bell.unregister_source(sid_cm);
+        bell.unregister_source(sid_rm);
+    }
+
+    #[test]
+    #[ignore]
+    fn shared_bell_hybrid_throughput_bench() {
+        use crate::{
+            MISTRAL5_EXPERT_BLOB_BYTES, MISTRAL5_EXPERT_UP_BYTES, MISTRAL5_MOE_CLAMP,
+            MISTRAL5_MOE_HIDDEN_DIM, MISTRAL5_MOE_LATENT_DIM, mxfp4_dot_scalar,
+            mxfp4_permute_down_colmajor, relu2_clamped,
+        };
+        let caps = HardwareCaps::detect();
+        let bell = SharedMoeBell::from_topology(&caps.cpu).unwrap();
+        let _active = bell.enter_active_window();
+
+        let n_experts = 128usize;
+        let blob_bytes = MISTRAL5_EXPERT_BLOB_BYTES;
+        let up_rb = (MISTRAL5_MOE_LATENT_DIM / 32) * 17;
+        let mut chunks_cm: Vec<Option<Vec<u8>>> = Vec::with_capacity(n_experts);
+        let mut chunks_rm: Vec<Option<Vec<u8>>> = Vec::with_capacity(n_experts);
+        for e in 0..n_experts {
+            let mut up = vec![0u8; MISTRAL5_EXPERT_UP_BYTES];
+            let mut st =
+                ((e * 17 + 3) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xd1b5_4a32_d192_ed03;
+            let mut next_u64 = || -> u64 {
+                st = st
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                st ^ (st >> 29)
+            };
+            for r in 0..MISTRAL5_MOE_HIDDEN_DIM {
+                let bucket = (r + e * 17 + 3) % 50;
+                let mode = if bucket < 2 {
+                    2u8
+                } else if bucket < 8 {
+                    1u8
+                } else {
+                    0u8
+                };
+                for b in 0..(MISTRAL5_MOE_LATENT_DIM / 32) {
+                    let base = r * up_rb + b * 17;
+                    up[base] = 123 + (next_u64() % 5) as u8;
+                    for i in 0..16 {
+                        let v = next_u64();
+                        let m_lo = ((v & 7) as u8).max(1);
+                        let m_hi = (((v >> 4) & 7) as u8).max(1);
+                        let s_lo = match mode {
+                            2 => {
+                                if (v >> 8) & 3 == 0 {
+                                    8
+                                } else {
+                                    0
+                                }
+                            }
+                            1 => {
+                                if (v >> 8) & 1 == 0 {
+                                    0
+                                } else {
+                                    8
+                                }
+                            }
+                            _ => {
+                                if (v >> 8) & 3 == 0 {
+                                    0
+                                } else {
+                                    8
+                                }
+                            }
+                        };
+                        let s_hi = match mode {
+                            2 => {
+                                if (v >> 10) & 3 == 0 {
+                                    8
+                                } else {
+                                    0
+                                }
+                            }
+                            1 => {
+                                if (v >> 10) & 1 == 0 {
+                                    0
+                                } else {
+                                    8
+                                }
+                            }
+                            _ => {
+                                if (v >> 10) & 3 == 0 {
+                                    0
+                                } else {
+                                    8
+                                }
+                            }
+                        };
+                        up[base + 1 + i] = (m_lo | s_lo) | ((m_hi | s_hi) << 4);
+                    }
+                }
+            }
+            let down_rm =
+                make_mxfp4_matrix(MISTRAL5_MOE_LATENT_DIM, MISTRAL5_MOE_HIDDEN_DIM, e * 31 + 7);
+            let mut down_cm = down_rm.clone();
+            mxfp4_permute_down_colmajor(
+                &mut down_cm,
+                MISTRAL5_MOE_LATENT_DIM,
+                MISTRAL5_MOE_HIDDEN_DIM,
+            );
+            let mut b_cm = Vec::with_capacity(blob_bytes);
+            b_cm.extend_from_slice(&up);
+            b_cm.extend_from_slice(&down_cm);
+            chunks_cm.push(Some(b_cm));
+            let mut b_rm = Vec::with_capacity(blob_bytes);
+            b_rm.extend_from_slice(&up);
+            b_rm.extend_from_slice(&down_rm);
+            chunks_rm.push(Some(b_rm));
+        }
+
+        let make_lat = |seed: usize| -> Vec<f32> {
+            let mut st = (seed as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ 0x94d0_49bb_1331_11eb;
+            (0..MISTRAL5_MOE_LATENT_DIM)
+                .map(|_| {
+                    st = st
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let u = ((st >> 32) as u32 as f32) * (1.0 / (u32::MAX as f32));
+                    0.25 + (u - 0.5) * 0.6
+                })
+                .collect()
+        };
+        let lats_ref: Vec<Vec<f32>> = (0..4).map(|t| make_lat(42 + t)).collect();
+        let mut nnz = [0usize; 5];
+        let b0 = chunks_cm[0].as_ref().unwrap();
+        for m in 1..=4 {
+            for r in 0..MISTRAL5_MOE_HIDDEN_DIM {
+                let row = &b0[r * up_rb..(r + 1) * up_rb];
+                if lats_ref[..m]
+                    .iter()
+                    .any(|x| relu2_clamped(mxfp4_dot_scalar(row, x), MISTRAL5_MOE_CLAMP) > 0.0)
+                {
+                    nnz[m] += 1;
+                }
+            }
+        }
+
+        let sid_cm = bell.register_source(
+            MockChunkedHostSource::new(chunks_cm, None),
+            BellSourceLayout::new(1, n_experts, blob_bytes, blob_bytes)
+                .with_down_colmajor(true)
+                .with_payload_elems(128 * MISTRAL5_MOE_LATENT_DIM),
+        );
+        let sid_rm = bell.register_source(
+            MockChunkedHostSource::new(chunks_rm, None),
+            BellSourceLayout::new(1, n_experts, blob_bytes, blob_bytes)
+                .with_down_colmajor(false)
+                .with_payload_elems(128 * MISTRAL5_MOE_LATENT_DIM),
+        );
+        for slot in 0..32 {
+            let x = make_lat(42 + slot);
+            bell.write_payload_f32(sid_cm, slot * MISTRAL5_MOE_LATENT_DIM, &x)
+                .unwrap();
+            bell.write_payload_f32(sid_rm, slot * MISTRAL5_MOE_LATENT_DIM, &x)
+                .unwrap();
+        }
+
+        eprintln!(
+            "SharedMoeBell cores={:?} ({} workers)",
+            bell.cores(),
+            bell.cores().len()
+        );
+        let mut seq_cm = 0u32;
+        for &m in &[1usize, 2, 3, 4] {
+            for &n_cold in &[1usize, 3, 6] {
+                let warmup = 12usize;
+                let rounds = 80usize;
+                let mut round_us = Vec::with_capacity(rounds);
+                let mut tasks = Vec::with_capacity(n_cold);
+                for r in 0..(warmup + rounds) {
+                    if r == warmup {
+                        bell.reset_timing_stats();
+                    }
+                    tasks.clear();
+                    for s in 0..n_cold {
+                        let eid = ((r * n_cold + s) % n_experts) as u32;
+                        let lat_off = if m == 1 {
+                            0
+                        } else {
+                            (s * m) * MISTRAL5_MOE_LATENT_DIM
+                        };
+                        tasks.push(BellExpertTask {
+                            expert_id: eid,
+                            batch_count: m as u32,
+                            lat_offset_elems: lat_off as u32,
+                            out_offset_elems: ((64 + s * m) * MISTRAL5_MOE_LATENT_DIM) as u32,
+                            weight: 0.25,
+                            flags: BELL_FLAG_ALLOW_MULTI_BATCH,
+                            status: BELL_STATUS_PENDING,
+                            reserved: 0,
+                        });
+                    }
+                    seq_cm += 1;
+                    let prev_ns = bell.timing_stats().total_busy_ns;
+                    let sum = bell
+                        .dispatch_and_wait(
+                            sid_cm,
+                            0,
+                            MISTRAL5_MOE_LATENT_DIM as u32,
+                            MISTRAL5_MOE_HIDDEN_DIM as u32,
+                            MISTRAL5_MOE_CLAMP,
+                            &tasks,
+                            seq_cm,
+                        )
+                        .unwrap();
+                    assert_eq!(sum.executed_cpu as usize, n_cold);
+                    if r >= warmup {
+                        let dt_ns = bell.timing_stats().total_busy_ns - prev_ns;
+                        round_us.push((dt_ns as f64 / 1e3) / (n_cold as f64));
+                    }
+                }
+                round_us.sort_by(|a, b| a.total_cmp(b));
+                let p50 = round_us[round_us.len() / 2];
+                let p95 = round_us[(round_us.len() * 95) / 100];
+                let ts = bell.timing_stats();
+                let mean = (ts.total_busy_ns as f64 / 1e3) / (ts.executed_cpu_tasks.max(1) as f64);
+                let eff_bytes = (MISTRAL5_EXPERT_UP_BYTES
+                    + (MISTRAL5_MOE_HIDDEN_DIM / 32) * MISTRAL5_MOE_LATENT_DIM
+                    + nnz[m] * (MISTRAL5_MOE_LATENT_DIM / 2))
+                    as f64;
+                let eff_gbs = (eff_bytes / 1e9) / (p50 / 1e6);
+                eprintln!(
+                    "SharedBell CM M={m} cold={n_cold}: mean={mean:.2} p50={p50:.2} p95={p95:.2} us/exp eff_bw={eff_gbs:.1} GB/s"
+                );
+            }
+        }
+
+        let mut seq_rm = 0u32;
+        for &n_cold in &[1usize, 3, 6] {
+            let warmup = 10usize;
+            let rounds = 60usize;
+            let mut round_us = Vec::with_capacity(rounds);
+            let mut tasks = Vec::with_capacity(n_cold);
+            for r in 0..(warmup + rounds) {
+                if r == warmup {
+                    bell.reset_timing_stats();
+                }
+                tasks.clear();
+                for s in 0..n_cold {
+                    tasks.push(BellExpertTask {
+                        expert_id: ((r * n_cold + s) % n_experts) as u32,
+                        batch_count: 1,
+                        lat_offset_elems: 0,
+                        out_offset_elems: ((64 + s) * MISTRAL5_MOE_LATENT_DIM) as u32,
+                        weight: 0.25,
+                        flags: 0,
+                        status: BELL_STATUS_PENDING,
+                        reserved: 0,
+                    });
+                }
+                seq_rm += 1;
+                let prev_ns = bell.timing_stats().total_busy_ns;
+                let sum = bell
+                    .dispatch_and_wait(
+                        sid_rm,
+                        0,
+                        MISTRAL5_MOE_LATENT_DIM as u32,
+                        MISTRAL5_MOE_HIDDEN_DIM as u32,
+                        MISTRAL5_MOE_CLAMP,
+                        &tasks,
+                        seq_rm,
+                    )
+                    .unwrap();
+                assert_eq!(sum.executed_cpu as usize, n_cold);
+                if r >= warmup {
+                    let dt_ns = bell.timing_stats().total_busy_ns - prev_ns;
+                    round_us.push((dt_ns as f64 / 1e3) / (n_cold as f64));
+                }
+            }
+            round_us.sort_by(|a, b| a.total_cmp(b));
+            let p50 = round_us[round_us.len() / 2];
+            let p95 = round_us[(round_us.len() * 95) / 100];
+            let ts = bell.timing_stats();
+            let mean = (ts.total_busy_ns as f64 / 1e3) / (ts.executed_cpu_tasks.max(1) as f64);
+            let gbs = (blob_bytes as f64 / 1e9) / (p50 / 1e6);
+            eprintln!(
+                "SharedBell RM M=1 cold={n_cold}: mean={mean:.2} p50={p50:.2} p95={p95:.2} us/exp bw={gbs:.1} GB/s"
+            );
+        }
+        bell.unregister_source(sid_cm);
+        bell.unregister_source(sid_rm);
     }
 }

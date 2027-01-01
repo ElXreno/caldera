@@ -174,8 +174,14 @@ __device__ __forceinline__ void mma16816_f16(float (&c)[4], const u32 (&a)[4], u
 }
 
 __device__ __forceinline__ void cp_async16_zfill(void* dst, const void* src, bool ok) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;\n"
                  :: "r"(smem_u32(dst)), "l"(src), "r"(ok ? 16 : 0));
+#else
+    (void)dst;
+    (void)src;
+    (void)ok;
+#endif
 }
 
 __device__ __forceinline__ void cp_async8_zfill(void* dst, const void* src, bool ok) {

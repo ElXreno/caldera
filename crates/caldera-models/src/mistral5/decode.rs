@@ -6,9 +6,9 @@ use crate::common::spec::PendingVerifyRouting;
 use crate::{CapturedLayerOutput, Mistral5ForwardOutput, ModelError};
 use caldera_cpu::MAX_BELL_TASKS;
 use caldera_cuda::{
-    CU_STREAM_WAIT_VALUE_EQ, CuDevicePtr, EagerDebugTap, GdpConvPrepParams, GdpScanParams,
-    KernelLibrary, MoeRingParams, MxSampleLogitsTop64Params, SegmentedCudaGraph, TapRequest,
-    VHEAD_SCRATCH_RESCORED_CNT_OFFSET, VHEAD_SCRATCH_UNCERTAIN_MASK_OFFSET,
+    CU_STREAM_WAIT_VALUE_EQ, CuDevicePtr, EagerDebugTap, GdpCommit2dParams, GdpConvPrepParams,
+    GdpScanParams, KernelLibrary, MoeRingParams, MxSampleLogitsTop64Params, SegmentedCudaGraph,
+    TapRequest, VHEAD_SCRATCH_RESCORED_CNT_OFFSET, VHEAD_SCRATCH_UNCERTAIN_MASK_OFFSET,
 };
 
 const _: () =
@@ -441,6 +441,8 @@ impl Mistral5Model {
                 single_graph_bell: use_single_graph_bell,
                 use_vhead,
                 profile_timestamps: prof_ts,
+                has_adapter: self.adapters.lora_active
+                    || (!self.all_on_card && !use_single_graph_bell && self.adapters.abl4_active),
             };
             if !self.graphs.contains_key(&key) {
                 self.capture_decode_graph(key)?;
@@ -1455,6 +1457,27 @@ impl Mistral5Model {
         snap_pos: usize,
         accepted_count: usize,
     ) -> Result<bool, ModelError> {
+        self.replay_gdp_only_inner(seq_slot, src_gdp_buf, snap_pos, accepted_count, false)
+    }
+
+    pub(super) fn replay_gdp_only_on_side(
+        &mut self,
+        seq_slot: usize,
+        src_gdp_buf: CuDevicePtr,
+        snap_pos: usize,
+        accepted_count: usize,
+    ) -> Result<bool, ModelError> {
+        self.replay_gdp_only_inner(seq_slot, src_gdp_buf, snap_pos, accepted_count, true)
+    }
+
+    fn replay_gdp_only_inner(
+        &mut self,
+        seq_slot: usize,
+        src_gdp_buf: CuDevicePtr,
+        snap_pos: usize,
+        accepted_count: usize,
+        use_side_stream: bool,
+    ) -> Result<bool, ModelError> {
         self.ensure_not_demoted()?;
         let Some((bi, replay_len)) = self.verify_replay_bi(seq_slot) else {
             return Ok(false);
@@ -1463,8 +1486,24 @@ impl Mistral5Model {
         {
             return Ok(false);
         }
+        let qk_dim = self.m5_config.gdp_key_dim;
+        let v_dim = self.m5_config.gdp_value_dim;
+        let num_hh = self.m5_config.gdp_householder_count;
+        let can_2d = self.n_gdp == 0
+            || (self.gdp_commit_weights_dev != 0
+                && qk_dim <= 128
+                && v_dim <= 64
+                && num_hh <= 4
+                && num_hh * v_dim <= 256);
+        if use_side_stream && !can_2d {
+            return Ok(false);
+        }
         self.rt.bind_current_thread()?;
-        let stream = self.rt.compute_stream;
+        let stream = if use_side_stream {
+            self.side_fj.fork(self.rt.compute_stream)?
+        } else {
+            self.rt.compute_stream
+        };
         let enable_pdl = self.rt.info.is_sm120();
 
         if self.ckpt_bytes > 0 {
@@ -1498,80 +1537,118 @@ impl Mistral5Model {
         }
 
         if self.n_gdp > 0 {
-            let rkey = (seq_slot, bi, replay_len, accepted_count);
-            if !self.replay_graphs.contains_key(&rkey) {
-                self.rt.blocking_sync_compute()?;
-                let layer_stride = self.s_state_layer_bytes + self.conv_state_layer_bytes;
-                let s_base = self.seq_states[seq_slot].s_state_buf;
-                let conv_cols = self.m5_config.gdp_conv_cols();
-                let z_dim = self.m5_config.gdp_z_dim();
-                let proj_stride = conv_cols + z_dim;
-                let ab_stride =
-                    self.m5_config.gdp_head_count * (1 + self.m5_config.gdp_householder_count);
-                let mut seg_graph = SegmentedCudaGraph::new();
-                seg_graph.capture_segment(&self.rt, stream, |cap_stream| {
-                    for block in &self.blocks {
-                        if let BlockWeightPtrs::Gdp {
-                            gdp_idx,
-                            gdp_conv,
-                            gdp_a_log,
-                            gdp_dt_bias,
-                            ..
-                        } = *block
-                        {
-                            let s_ptr = s_base + (gdp_idx * layer_stride) as u64;
-                            let conv_ptr = s_ptr + self.s_state_layer_bytes as u64;
-                            let saved_proj = self.scratch.verify_gdp_proj
-                                + ((gdp_idx * MAX_BATCH * MAX_VERIFY_REPLAY + bi * replay_len)
-                                    * proj_stride
-                                    * 4) as u64;
-                            let saved_ab = self.scratch.verify_gdp_ab
-                                + ((gdp_idx * MAX_BATCH * MAX_VERIFY_REPLAY + bi * replay_len)
-                                    * ab_stride
-                                    * 4) as u64;
-                            self.kernels.gdp_conv_prep(
-                                cap_stream,
-                                GdpConvPrepParams {
-                                    proj: saved_proj,
-                                    conv_w: gdp_conv,
-                                    conv_state: conv_ptr,
-                                    conv_state_ptrs: 0,
-                                    y_out: self.scratch.gdp_conv_y,
-                                    batch: 1,
-                                    tokens_per_seq: accepted_count as u32,
-                                    conv_cols: conv_cols as u32,
-                                    proj_stride: proj_stride as u32,
-                                    enable_pdl,
-                                },
-                            )?;
-                            self.kernels.gdp_scan(
-                                cap_stream,
-                                GdpScanParams {
-                                    conv_y: self.scratch.gdp_conv_y,
-                                    ab: saved_ab,
-                                    a_log: gdp_a_log,
-                                    dt_bias: gdp_dt_bias,
-                                    s_state: s_ptr,
-                                    s_state_ptrs: 0,
-                                    out: self.scratch.gdp_o,
-                                    batch: 1,
-                                    tokens_per_seq: accepted_count as u32,
-                                    n_heads: self.m5_config.gdp_head_count as u32,
-                                    qk_dim: self.m5_config.gdp_key_dim as u32,
-                                    v_dim: self.m5_config.gdp_value_dim as u32,
-                                    num_householder: self.m5_config.gdp_householder_count as u32,
-                                    conv_cols: conv_cols as u32,
-                                    ab_stride: ab_stride as u32,
-                                    enable_pdl,
-                                },
-                            )?;
+            let layer_stride = self.s_state_layer_bytes + self.conv_state_layer_bytes;
+            let s_base = self.seq_states[seq_slot].s_state_buf;
+            let conv_cols = self.m5_config.gdp_conv_cols();
+            let z_dim = self.m5_config.gdp_z_dim();
+            let proj_stride = conv_cols + z_dim;
+            let ab_stride = self.m5_config.gdp_head_count * (1 + num_hh);
+            if can_2d {
+                let saved_proj_base =
+                    self.scratch.verify_gdp_proj + (bi * replay_len * proj_stride * 4) as u64;
+                let saved_ab_base =
+                    self.scratch.verify_gdp_ab + (bi * replay_len * ab_stride * 4) as u64;
+                self.kernels.gdp_commit_2d(
+                    stream,
+                    GdpCommit2dParams {
+                        saved_proj_base,
+                        saved_ab_base,
+                        proj_layer_stride_elems: (MAX_BATCH * MAX_VERIFY_REPLAY * proj_stride)
+                            as u64,
+                        ab_layer_stride_elems: (MAX_BATCH * MAX_VERIFY_REPLAY * ab_stride) as u64,
+                        proj_batch_stride_elems: 0,
+                        ab_batch_stride_elems: 0,
+                        s_state_base: s_base,
+                        s_state_layer_stride_bytes: layer_stride as u64,
+                        conv_state_offset_bytes: self.s_state_layer_bytes as u64,
+                        s_state_batch_stride_bytes: 0,
+                        s_state_ptrs: 0,
+                        conv_state_ptrs: 0,
+                        ptr_layer_stride: 0,
+                        layer_weights_dev: self.gdp_commit_weights_dev,
+                        layers: &[],
+                        n_gdp: self.n_gdp as u32,
+                        batch: 1,
+                        accepted_tokens: accepted_count as u32,
+                        n_heads: self.m5_config.gdp_head_count as u32,
+                        qk_dim: qk_dim as u32,
+                        v_dim: v_dim as u32,
+                        num_householder: num_hh as u32,
+                        conv_cols: conv_cols as u32,
+                        proj_stride: proj_stride as u32,
+                        ab_stride: ab_stride as u32,
+                        enable_pdl,
+                    },
+                )?;
+            } else {
+                let rkey = (seq_slot, bi, replay_len, accepted_count);
+                if !self.replay_graphs.contains_key(&rkey) {
+                    self.rt.blocking_sync_compute()?;
+                    let mut seg_graph = SegmentedCudaGraph::new();
+                    seg_graph.capture_segment(&self.rt, stream, |cap_stream| {
+                        for block in &self.blocks {
+                            if let BlockWeightPtrs::Gdp {
+                                gdp_idx,
+                                gdp_conv,
+                                gdp_a_log,
+                                gdp_dt_bias,
+                                ..
+                            } = *block
+                            {
+                                let s_ptr = s_base + (gdp_idx * layer_stride) as u64;
+                                let conv_ptr = s_ptr + self.s_state_layer_bytes as u64;
+                                let saved_proj = self.scratch.verify_gdp_proj
+                                    + ((gdp_idx * MAX_BATCH * MAX_VERIFY_REPLAY + bi * replay_len)
+                                        * proj_stride
+                                        * 4) as u64;
+                                let saved_ab = self.scratch.verify_gdp_ab
+                                    + ((gdp_idx * MAX_BATCH * MAX_VERIFY_REPLAY + bi * replay_len)
+                                        * ab_stride
+                                        * 4) as u64;
+                                self.kernels.gdp_conv_prep(
+                                    cap_stream,
+                                    GdpConvPrepParams {
+                                        proj: saved_proj,
+                                        conv_w: gdp_conv,
+                                        conv_state: conv_ptr,
+                                        conv_state_ptrs: 0,
+                                        y_out: self.scratch.gdp_conv_y,
+                                        batch: 1,
+                                        tokens_per_seq: accepted_count as u32,
+                                        conv_cols: conv_cols as u32,
+                                        proj_stride: proj_stride as u32,
+                                        enable_pdl,
+                                    },
+                                )?;
+                                self.kernels.gdp_scan(
+                                    cap_stream,
+                                    GdpScanParams {
+                                        conv_y: self.scratch.gdp_conv_y,
+                                        ab: saved_ab,
+                                        a_log: gdp_a_log,
+                                        dt_bias: gdp_dt_bias,
+                                        s_state: s_ptr,
+                                        s_state_ptrs: 0,
+                                        out: self.scratch.gdp_o,
+                                        batch: 1,
+                                        tokens_per_seq: accepted_count as u32,
+                                        n_heads: self.m5_config.gdp_head_count as u32,
+                                        qk_dim: qk_dim as u32,
+                                        v_dim: v_dim as u32,
+                                        num_householder: num_hh as u32,
+                                        conv_cols: conv_cols as u32,
+                                        ab_stride: ab_stride as u32,
+                                        enable_pdl,
+                                    },
+                                )?;
+                            }
                         }
-                    }
-                    Ok(())
-                })?;
-                self.replay_graphs.insert(rkey, seg_graph);
+                        Ok(())
+                    })?;
+                    self.replay_graphs.insert(rkey, seg_graph);
+                }
+                self.replay_graphs[&rkey].launch_segment(0, stream)?;
             }
-            self.replay_graphs[&rkey].launch_segment(0, stream)?;
         }
 
         let h = self.m5_config.hidden_size;
@@ -1580,8 +1657,10 @@ impl Mistral5Model {
         self.rt
             .copy_dtod_async(self.seq_states[seq_slot].last_h_final, src_h, h * 4, stream)?;
         self.seq_states[seq_slot].has_last_h = true;
-        self.capture_aligned_ckpt_if_boundary(seq_slot)?;
-        self.resolve_pending_verify_slot(seq_slot, accepted_count)?;
+        if !use_side_stream {
+            self.capture_aligned_ckpt_if_boundary(seq_slot)?;
+            self.resolve_pending_verify_slot(seq_slot, accepted_count)?;
+        }
         Ok(true)
     }
 

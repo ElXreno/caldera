@@ -32,10 +32,11 @@ use crate::mistral5_profile::MISTRAL5_RANKED_EXPERTS;
 use crate::{Mistral5BlockKind, Mistral5BlockSpec, Mistral5Config, ModelConfig, ModelError};
 use caldera_cpu::BellControlBlock;
 use caldera_cuda::{
-    CuDevicePtr, CuStream, CudaError, CudaRuntimeRef, DEFAULT_FINE_HOST_CHUNK_BYTES, GpuBuffer,
-    HostExpertDiskFallback, HostVmmExpertStore, KernelLibrary, MISTRAL5_HOST_CHUNK_BYTES,
-    MXFP4_QUANT3_BLOCK_BYTES, MappedBellBuffer, MxHeadProxyPackParams, NvrtcGemmBackend,
-    OwnedCuEvent, OwnedCuStream, PinnedHostMmap, SDSA_KEY_PANEL_BYTES, SDSA_KEY_PANEL_KEYS,
+    CuDevicePtr, CuStream, CudaError, CudaRuntime, CudaRuntimeRef, DEFAULT_FINE_HOST_CHUNK_BYTES,
+    GdpCommitLayerWeights, GpuBuffer, HostExpertDiskFallback, HostVmmExpertStore, KernelLibrary,
+    MISTRAL5_HOST_CHUNK_BYTES, MXFP4_QUANT3_BLOCK_BYTES, MappedBellBuffer, MxFp8PairPackParams,
+    MxHeadProxyPackParams, MxHeadProxyPackSubsetParams, NvrtcGemmBackend, OwnedCuEvent,
+    OwnedCuStream, PinnedHostMmap, SDSA_KEY_PANEL_BYTES, SDSA_KEY_PANEL_KEYS,
     SDSA_QUERY_PANEL_ROW_BYTES, SDSA_TOPK_RUNNING_SAMPLED_MAX_TOP_K, SideStreamForkJoin,
     TwoSidedSuperblockArena, VramBroker, WarmGpuSlice, WarmRamBundle, mx_head_proxy_bytes,
 };
@@ -53,6 +54,124 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+fn pack_paired_down_weights(
+    rt: &Arc<CudaRuntime>,
+    kernels: &KernelLibrary,
+    blocks: &mut [BlockWeightPtrs],
+    mtp_weights: &mut Option<MtpWeightPtrs>,
+) -> Result<(), ModelError> {
+    if !rt.info.is_sm120() {
+        return Ok(());
+    }
+    let eligible = |w: MatrixWeightPtr| -> Option<usize> {
+        if w.dtype == DType::MxFp8 && w.rows.is_multiple_of(16) && w.cols.is_multiple_of(512) {
+            Some(w.rows * (w.cols / 128) * 132)
+        } else {
+            None
+        }
+    };
+    let mut max_bytes = 0usize;
+    for blk in blocks.iter() {
+        match blk {
+            BlockWeightPtrs::Gdp { moe: Some(m), .. }
+            | BlockWeightPtrs::Sdsa { moe: Some(m), .. } => {
+                if let Some(b) = eligible(m.shexp_down) {
+                    max_bytes = max_bytes.max(b);
+                }
+            }
+            BlockWeightPtrs::Mlp { ffn_down, .. } => {
+                if let Some(b) = eligible(*ffn_down) {
+                    max_bytes = max_bytes.max(b);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(mtp) = mtp_weights.as_ref()
+        && let Some(b) = eligible(mtp.shexp_down)
+    {
+        max_bytes = max_bytes.max(b);
+    }
+    if max_bytes == 0 {
+        return Ok(());
+    }
+    let tmp = GpuBuffer::alloc(rt, max_bytes)?;
+    let d_flag = GpuBuffer::alloc_zeroed(rt, 4, rt.compute_stream)?;
+    let pack_one = |w: &mut MatrixWeightPtr| -> Result<(), ModelError> {
+        let Some(bytes) = eligible(*w) else {
+            return Ok(());
+        };
+        kernels.mxfp8_pair_layout_pack(
+            rt.compute_stream,
+            MxFp8PairPackParams {
+                src: w.ptr,
+                dst: tmp.dev_ptr(),
+                invalid_flag: d_flag.dev_ptr(),
+                n: w.rows as u32,
+                k: w.cols as u32,
+                enable_pdl: true,
+            },
+        )?;
+        let mut flag = [1u32];
+        d_flag.copy_to_slice_async(0, &mut flag, rt.compute_stream)?;
+        rt.blocking_sync_compute()?;
+        if flag[0] == 0 {
+            rt.copy_dtod_async(w.ptr, tmp.dev_ptr(), bytes, rt.compute_stream)?;
+            w.paired = true;
+        }
+        Ok(())
+    };
+    for blk in blocks.iter_mut() {
+        match blk {
+            BlockWeightPtrs::Gdp { moe: Some(m), .. }
+            | BlockWeightPtrs::Sdsa { moe: Some(m), .. } => {
+                pack_one(&mut m.shexp_down)?;
+            }
+            BlockWeightPtrs::Mlp { ffn_down, .. } => {
+                pack_one(ffn_down)?;
+            }
+            _ => {}
+        }
+    }
+    if let Some(mtp) = mtp_weights.as_mut() {
+        pack_one(&mut mtp.shexp_down)?;
+    }
+    rt.blocking_sync_compute()?;
+    Ok(())
+}
+
+fn build_gdp_commit_weights_buf(
+    rt: &Arc<CudaRuntime>,
+    blocks: &[BlockWeightPtrs],
+    n_gdp: usize,
+) -> Result<GpuBuffer, ModelError> {
+    if n_gdp == 0 {
+        return Ok(GpuBuffer::empty(rt));
+    }
+    let mut layers = vec![GdpCommitLayerWeights::default(); n_gdp];
+    for blk in blocks {
+        if let BlockWeightPtrs::Gdp {
+            gdp_idx,
+            gdp_conv,
+            gdp_a_log,
+            gdp_dt_bias,
+            ..
+        } = *blk
+            && gdp_idx < n_gdp
+        {
+            layers[gdp_idx] = GdpCommitLayerWeights {
+                conv_w: gdp_conv,
+                a_log: gdp_a_log,
+                dt_bias: gdp_dt_bias,
+            };
+        }
+    }
+    let bytes = n_gdp * std::mem::size_of::<GdpCommitLayerWeights>();
+    let buf = GpuBuffer::alloc(rt, bytes)?;
+    rt.copy_htod_sync(buf.dev_ptr(), &layers)?;
+    Ok(buf)
+}
 
 fn plan_mistral5_dense_only(
     basalt: &BasaltFile,
@@ -666,7 +785,7 @@ impl Mistral5Model {
         let output_weight = shift_mat(output_w_rel);
         let output_norm = dense_slab + out_norm_off as u64;
         let readout_weights = dense_slab + readout_off as u64;
-        let blocks: Vec<BlockWeightPtrs> = planned_blocks
+        let mut blocks: Vec<BlockWeightPtrs> = planned_blocks
             .into_iter()
             .map(|pb| match pb {
                 PlannedBlock::Gdp {
@@ -753,7 +872,7 @@ impl Mistral5Model {
             })
             .collect();
 
-        let mtp_weights = planned_mtp.map(|mut pm| {
+        let mut mtp_weights = planned_mtp.map(|mut pm| {
             pm.enorm += dense_slab;
             pm.hnorm += dense_slab;
             pm.eh_proj = shift_mat(pm.eh_proj);
@@ -778,6 +897,11 @@ impl Mistral5Model {
             pm.norm += dense_slab;
             pm
         });
+
+        pack_paired_down_weights(&rt, &kernels, &mut blocks, &mut mtp_weights)?;
+        let gdp_commit_weights_buf =
+            build_gdp_commit_weights_buf(&rt, &blocks, m5_config.num_gdp_layers())?;
+        let gdp_commit_weights_dev = gdp_commit_weights_buf.dev_ptr();
 
         let head_proxy_buf = if rt.info.is_sm120()
             && m5_config.vocab_size > 32_768
@@ -1494,6 +1618,36 @@ impl Mistral5Model {
                 &draft_vocab.ids,
                 rt.compute_stream,
             )?;
+            let draft_head_proxy_buf = if head_proxy != 0
+                && rt.info.is_sm120()
+                && output_weight.dtype == DType::MxFp8
+                && output_weight.cols.is_multiple_of(128)
+                && draft_vocab.v_sub() > 0
+                && draft_vocab.v_sub() < m5_config.vocab_size
+            {
+                let bytes =
+                    mx_head_proxy_bytes(draft_vocab.v_sub() as u32, m5_config.hidden_size as u32);
+                let buf = GpuBuffer::alloc(&rt, bytes)?;
+                kernels.mx_head_proxy_pack_subset(
+                    rt.compute_stream,
+                    MxHeadProxyPackSubsetParams {
+                        head_mxfp8: output_weight.ptr,
+                        vocab_ids: step_params.draft_vocab_ids,
+                        proxy_buf: buf.dev_ptr(),
+                        row_offset: 0,
+                        row_count: draft_vocab.v_sub() as u32,
+                        total_rows: draft_vocab.v_sub() as u32,
+                        full_vocab: m5_config.vocab_size as u32,
+                        k: m5_config.hidden_size as u32,
+                        enable_pdl: true,
+                    },
+                )?;
+                buf
+            } else {
+                GpuBuffer::empty(&rt)
+            };
+            let draft_head_proxy = draft_head_proxy_buf.dev_ptr();
+            let draft_head_proxy_bytes = draft_head_proxy_buf.len();
             rt.copy_htod_async(step_params.seq_ids, &[0u32, 1u32], rt.compute_stream)?;
             rt.copy_htod_async(
                 step_params.task_tok_ids_b1,
@@ -1545,7 +1699,7 @@ impl Mistral5Model {
                     COARSE_VRAM_SLAB_BYTES
                 } else {
                     let headroom = if free_vram > (4 << 30) {
-                        1536 << 20
+                        512 << 20
                     } else {
                         256 << 20
                     };
@@ -1582,6 +1736,8 @@ impl Mistral5Model {
             } else {
                 let static_approx = dense_bytes
                     .saturating_add(head_proxy_bytes)
+                    .saturating_add(draft_head_proxy_bytes)
+                    .saturating_add(gdp_commit_weights_buf.len())
                     .saturating_add(scratch_bytes_cap)
                     .saturating_add(step_params_bytes)
                     .saturating_add(staging_bytes)
@@ -1981,6 +2137,11 @@ impl Mistral5Model {
                 head_proxy_buf,
                 head_proxy,
                 head_proxy_bytes,
+                draft_head_proxy_buf,
+                draft_head_proxy,
+                draft_head_proxy_bytes,
+                gdp_commit_weights_buf,
+                gdp_commit_weights_dev,
                 output_norm,
                 readout_weights,
                 blocks,
@@ -3949,6 +4110,10 @@ impl Mistral5Model {
         self.dense_buf = GpuBuffer::empty(&self.rt);
         self.head_proxy_buf = GpuBuffer::empty(&self.rt);
         self.head_proxy = 0;
+        self.draft_head_proxy_buf = GpuBuffer::empty(&self.rt);
+        self.draft_head_proxy = 0;
+        self.gdp_commit_weights_buf = GpuBuffer::empty(&self.rt);
+        self.gdp_commit_weights_dev = 0;
         self.scratch_buf = GpuBuffer::empty(&self.rt);
         self.step_params_buf = GpuBuffer::empty(&self.rt);
         self.staging_buf = GpuBuffer::empty(&self.rt);
@@ -3975,6 +4140,10 @@ impl Mistral5Model {
                 self.dense_buf = GpuBuffer::empty(&self.rt);
                 self.head_proxy_buf = GpuBuffer::empty(&self.rt);
                 self.head_proxy = 0;
+                self.draft_head_proxy_buf = GpuBuffer::empty(&self.rt);
+                self.draft_head_proxy = 0;
+                self.gdp_commit_weights_buf = GpuBuffer::empty(&self.rt);
+                self.gdp_commit_weights_dev = 0;
                 self.scratch_buf = GpuBuffer::empty(&self.rt);
                 self.step_params_buf = GpuBuffer::empty(&self.rt);
                 self.staging_buf = GpuBuffer::empty(&self.rt);
@@ -4031,11 +4200,13 @@ impl Mistral5Model {
         if self.head_proxy_bytes > 0 {
             slices.push(WarmGpuSlice::new(new_head_proxy, self.head_proxy_bytes));
         }
+        let mut reloaded_from_disk = false;
         if self
             .warm_dense_bundle
             .try_promote_warm_ram_to_gpu(&slices, self.rt.copy_stream)?
             .is_none()
         {
+            reloaded_from_disk = true;
             let basalt = BasaltFile::open(&self.basalt_path)?;
             let planner = plan_mistral5_dense_only(&basalt, &self.m5_config)?;
             let _ = upload_dense_slab_from_basalt(&self.rt, &basalt, &planner, new_dense)?;
@@ -4163,6 +4334,32 @@ impl Mistral5Model {
         self.dense_slab = new_dense;
         self.head_proxy_buf = new_head_proxy_buf;
         self.head_proxy = new_head_proxy;
+        if reloaded_from_disk {
+            for blk in &mut self.blocks {
+                match blk {
+                    BlockWeightPtrs::Gdp { moe: Some(m), .. }
+                    | BlockWeightPtrs::Sdsa { moe: Some(m), .. } => {
+                        m.shexp_down.paired = false;
+                    }
+                    BlockWeightPtrs::Mlp { ffn_down, .. } => {
+                        ffn_down.paired = false;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(ref mut pm) = self.mtp_weights {
+                pm.shexp_down.paired = false;
+            }
+            pack_paired_down_weights(
+                &self.rt,
+                &self.kernels,
+                &mut self.blocks,
+                &mut self.mtp_weights,
+            )?;
+        }
+        self.gdp_commit_weights_buf =
+            build_gdp_commit_weights_buf(&self.rt, &self.blocks, self.n_gdp)?;
+        self.gdp_commit_weights_dev = self.gdp_commit_weights_buf.dev_ptr();
 
         self.adapters = RuntimeAdapterSlots::alloc(
             &self.rt,
@@ -4365,6 +4562,27 @@ impl Mistral5Model {
             &self.draft_vocab.ids,
             self.rt.compute_stream,
         )?;
+        if self.draft_head_proxy_bytes > 0 {
+            self.rt.blocking_sync_copy()?;
+            let new_draft_head_proxy_buf = GpuBuffer::alloc(&self.rt, self.draft_head_proxy_bytes)?;
+            let new_draft_head_proxy = new_draft_head_proxy_buf.dev_ptr();
+            self.kernels.mx_head_proxy_pack_subset(
+                self.rt.compute_stream,
+                MxHeadProxyPackSubsetParams {
+                    head_mxfp8: self.output_weight.ptr,
+                    vocab_ids: self.step_params.draft_vocab_ids,
+                    proxy_buf: new_draft_head_proxy,
+                    row_offset: 0,
+                    row_count: self.draft_vocab.v_sub() as u32,
+                    total_rows: self.draft_vocab.v_sub() as u32,
+                    full_vocab: self.m5_config.vocab_size as u32,
+                    k: self.m5_config.hidden_size as u32,
+                    enable_pdl: true,
+                },
+            )?;
+            self.draft_head_proxy_buf = new_draft_head_proxy_buf;
+            self.draft_head_proxy = new_draft_head_proxy;
+        }
         self.rt.copy_htod_async(
             self.step_params.seq_ids,
             &[0u32, 1u32],

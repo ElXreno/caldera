@@ -1,10 +1,15 @@
-use super::{MAX_BATCH, MAX_DRAFT_CHAIN_DEPTH, MAX_LOGITS_BATCH, MAX_VERIFY_REPLAY, Mistral5Model};
+use super::{
+    DraftChainGraphKey, MAX_BATCH, MAX_DRAFT_CHAIN_DEPTH, MAX_LOGITS_BATCH, MAX_VERIFY_REPLAY,
+    Mistral5Model,
+};
+use crate::common::MatrixWeightPtr;
 use crate::common::spec::SpeculativeDrafter;
 use crate::{Mistral5MtpOutput, ModelError};
 use caldera_cuda::{
     CU_STREAM_WAIT_VALUE_EQ, CuDevicePtr, EmbedGatherDevParams, KernelLibrary, LatentCombineParams,
-    MoeMergeParams, MoeRingParams, MoeRouterSigmoidTop10Params, MxScreenTop1Params, RmsNormParams,
-    SdsaIdxPrepareParams, SdsaKvStoreParams,
+    MoeMergeParams, MoeRingParams, MoeRouterEarlyBf16Params, MoeRouterLatentTop10Params,
+    MoeRouterSigmoidTop10Params, MxHeadProxyPackSubsetParams, MxScreenTop1Params,
+    MxScreenTop1SubsetParams, RmsNormParams, SdsaIdxPrepareParams, SdsaKvStoreParams,
 };
 use caldera_formats::DenseLoraTarget;
 use caldera_hal::DType;
@@ -403,21 +408,37 @@ impl Mistral5Model {
             self.last_seq_ids_shape = Some((batch, 1));
         }
 
-        if use_draft_chain {
-            if self.head_proxy == 0 && self.draft_vocab.dirty_dyn && self.draft_vocab.dyn_cap > 0 {
-                let dyn_ids = self.draft_vocab.dyn_slice();
-                let bytes = dyn_ids.len() * 4;
-                self.draft_vocab_dyn_host.as_u32_mut()[..dyn_ids.len()].copy_from_slice(dyn_ids);
-                let dst = self.step_params.draft_vocab_ids + (self.draft_vocab.base_len * 4) as u64;
-                self.rt.copy_htod_pinned_async(
-                    dst,
-                    &self.draft_vocab_dyn_host,
-                    0,
-                    bytes,
-                    stream,
-                )?;
-                self.draft_vocab.dirty_dyn = false;
+        if self.draft_vocab.dirty_dyn && self.draft_vocab.dyn_cap > 0 {
+            let dyn_ids = self.draft_vocab.dyn_slice();
+            let bytes = dyn_ids.len() * 4;
+            self.draft_vocab_dyn_host.as_u32_mut()[..dyn_ids.len()].copy_from_slice(dyn_ids);
+            let dst = self.step_params.draft_vocab_ids + (self.draft_vocab.base_len * 4) as u64;
+            self.rt
+                .copy_htod_pinned_async(dst, &self.draft_vocab_dyn_host, 0, bytes, stream)?;
+            if self.draft_head_proxy != 0 {
+                let row_offset = self.draft_vocab.base_len & !15usize;
+                let row_count = self.draft_vocab.v_sub().saturating_sub(row_offset);
+                if row_count > 0 {
+                    self.kernels.mx_head_proxy_pack_subset(
+                        stream,
+                        MxHeadProxyPackSubsetParams {
+                            head_mxfp8: self.output_weight.ptr,
+                            vocab_ids: self.step_params.draft_vocab_ids,
+                            proxy_buf: self.draft_head_proxy,
+                            row_offset: row_offset as u32,
+                            row_count: row_count as u32,
+                            total_rows: self.draft_vocab.v_sub() as u32,
+                            full_vocab: self.m5_config.vocab_size as u32,
+                            k: e as u32,
+                            enable_pdl,
+                        },
+                    )?;
+                }
             }
+            self.draft_vocab.dirty_dyn = false;
+        }
+
+        if use_draft_chain {
             let mut done = 0usize;
             while done < depth {
                 let step_depth = (depth - done).min(MAX_DRAFT_CHAIN_DEPTH);
@@ -489,23 +510,18 @@ impl Mistral5Model {
                 let min_kv_bucket = self.m5_config.idx_top_k.min(max_ctx).max(256);
                 let kv_bucket = super::decode::sdsa_kv_bucket(max_end_kv, min_kv_bucket, max_ctx);
                 let prof_ts = self.profile_timestamps;
-                let gkey = (
+                let has_adapter = self.adapters.lora_active;
+                let gkey = DraftChainGraphKey {
                     batch,
-                    step_depth,
+                    depth: step_depth,
                     kv_bucket,
                     record_eids,
                     use_mtp_bell,
-                    prof_ts,
-                );
+                    profile_timestamps: prof_ts,
+                    has_adapter,
+                };
                 if !self.draft_chain_graphs.contains_key(&gkey) {
-                    self.capture_draft_chain_graph(
-                        batch,
-                        step_depth,
-                        kv_bucket,
-                        record_eids,
-                        use_mtp_bell,
-                        prof_ts,
-                    )?;
+                    self.capture_draft_chain_graph(gkey)?;
                 }
                 if use_mtp_bell {
                     self.mtp_draft_scalars_host.as_u32_mut()[48] = self.bell_seq;
@@ -522,11 +538,14 @@ impl Mistral5Model {
                 } else {
                     None
                 };
-                let use_proxy_screen_head = self.head_proxy != 0
-                    && batch <= MAX_LOGITS_BATCH
+                let proxy_scratch_ok = batch <= MAX_LOGITS_BATCH
                     && self.scratch.head_proxy_scratch_bytes
                         >= KernelLibrary::mx_screen_top1_scratch_bytes(batch as u32, e as u32);
-                let use_subset_lm_head = !use_proxy_screen_head
+                let use_proxy_screen_subset = self.draft_head_proxy != 0 && proxy_scratch_ok;
+                let use_proxy_screen_head =
+                    !use_proxy_screen_subset && self.head_proxy != 0 && proxy_scratch_ok;
+                let use_subset_lm_head = !use_proxy_screen_subset
+                    && !use_proxy_screen_head
                     && self.rt.info.is_sm120()
                     && self.output_weight.dtype == DType::MxFp8
                     && self.output_weight.cols.is_multiple_of(128)
@@ -536,14 +555,17 @@ impl Mistral5Model {
                             batch as u32,
                             e as u32,
                         );
-                let draft_head_mode = if use_proxy_screen_head {
+                let draft_head_mode = if use_proxy_screen_subset {
+                    "mx_screen_top1_subset"
+                } else if use_proxy_screen_head {
                     "mx_screen_top1"
                 } else if use_subset_lm_head {
                     "subset_mxfp8"
                 } else {
                     "full_mxfp8"
                 };
-                let has_chain_probs = self.head_proxy != 0 || !use_subset_lm_head;
+                let has_chain_probs =
+                    use_proxy_screen_subset || use_proxy_screen_head || !use_subset_lm_head;
                 self.draft_chain_graphs[&gkey].launch_segment(0, stream)?;
                 let rt = Arc::clone(&self.rt);
                 rt.copy_dtoh_pinned_async(
@@ -794,40 +816,79 @@ impl Mistral5Model {
                         enable_pdl,
                     },
                 )?;
-                self.linear_matrix(
-                    stream,
-                    self.scratch.x_routed,
-                    mtp.moe_router,
-                    self.scratch.moe_router_logits,
-                    batch,
-                    0,
-                    None,
-                    enable_pdl,
-                )?;
-                self.kernels.moe_router_sigmoid_top10(
-                    stream,
-                    MoeRouterSigmoidTop10Params {
-                        logits: self.scratch.moe_router_logits,
-                        bias: mtp.moe_router_bias,
-                        out_ids: self.scratch.moe_expert_ids,
-                        out_weights: self.scratch.moe_expert_weights,
-                        num_tokens: batch as u32,
-                        num_experts: self.expert_count as u32,
-                        top_k: top_k as u32,
-                        routed_scale: self.m5_config.expert_weights_scale as f32,
+                if batch <= 8
+                    && mtp.moe_router.dtype == DType::Bf16
+                    && mtp.moe_lat_down.dtype == DType::Bf16
+                    && top_k == 10
+                    && (10..=1024).contains(&self.expert_count)
+                {
+                    self.kernels.moe_router_early_bf16(
+                        stream,
+                        MoeRouterEarlyBf16Params {
+                            x: self.scratch.x_routed,
+                            w_bf16: mtp.moe_router.ptr,
+                            logits: self.scratch.moe_router_logits,
+                            m: batch as u32,
+                            num_experts: self.expert_count as u32,
+                            hidden_size: e as u32,
+                            enable_pdl,
+                        },
+                    )?;
+                    self.kernels.moe_router_latent_top10(
+                        stream,
+                        MoeRouterLatentTop10Params {
+                            logits: self.scratch.moe_router_logits,
+                            bias: mtp.moe_router_bias,
+                            x: self.scratch.x_routed,
+                            w_lat_bf16: mtp.moe_lat_down.ptr,
+                            out_ids: self.scratch.moe_expert_ids,
+                            out_weights: self.scratch.moe_expert_weights,
+                            out_lat: self.scratch.moe_lat,
+                            m: batch as u32,
+                            num_experts: self.expert_count as u32,
+                            top_k: top_k as u32,
+                            hidden_size: e as u32,
+                            latent_dim: exp_lat as u32,
+                            routed_scale: self.m5_config.expert_weights_scale as f32,
+                            enable_pdl,
+                        },
+                    )?;
+                } else {
+                    self.linear_matrix(
+                        stream,
+                        self.scratch.x_routed,
+                        mtp.moe_router,
+                        self.scratch.moe_router_logits,
+                        batch,
+                        0,
+                        None,
                         enable_pdl,
-                    },
-                )?;
-                self.linear_matrix(
-                    stream,
-                    self.scratch.x_routed,
-                    mtp.moe_lat_down,
-                    self.scratch.moe_lat,
-                    batch,
-                    0,
-                    None,
-                    enable_pdl,
-                )?;
+                    )?;
+                    self.kernels.moe_router_sigmoid_top10(
+                        stream,
+                        MoeRouterSigmoidTop10Params {
+                            logits: self.scratch.moe_router_logits,
+                            bias: mtp.moe_router_bias,
+                            out_ids: self.scratch.moe_expert_ids,
+                            out_weights: self.scratch.moe_expert_weights,
+                            num_tokens: batch as u32,
+                            num_experts: self.expert_count as u32,
+                            top_k: top_k as u32,
+                            routed_scale: self.m5_config.expert_weights_scale as f32,
+                            enable_pdl,
+                        },
+                    )?;
+                    self.linear_matrix(
+                        stream,
+                        self.scratch.x_routed,
+                        mtp.moe_lat_down,
+                        self.scratch.moe_lat,
+                        batch,
+                        0,
+                        None,
+                        enable_pdl,
+                    )?;
+                }
 
                 if !mtp_all_on_card {
                     let rt = Arc::clone(&self.rt);
@@ -1065,12 +1126,31 @@ impl Mistral5Model {
                         enable_pdl,
                     },
                 )?;
-                if !collect_outputs
-                    && self.head_proxy != 0
+                let eager_proxy_ok = !collect_outputs
                     && batch <= MAX_LOGITS_BATCH
                     && self.scratch.head_proxy_scratch_bytes
-                        >= KernelLibrary::mx_screen_top1_scratch_bytes(batch as u32, e as u32)
-                {
+                        >= KernelLibrary::mx_screen_top1_scratch_bytes(batch as u32, e as u32);
+                if eager_proxy_ok && self.draft_head_proxy != 0 {
+                    self.kernels.mx_screen_top1_subset(
+                        stream,
+                        MxScreenTop1SubsetParams {
+                            w_mxfp8: self.output_weight.ptr,
+                            proxy_buf: self.draft_head_proxy,
+                            vocab_ids: self.step_params.draft_vocab_ids,
+                            x: self.scratch.mtp_hn,
+                            scratch: self.scratch.head_proxy_scratch,
+                            scratch_bytes: self.scratch.head_proxy_scratch_bytes,
+                            out_token_ids: self.scratch.argmax_idx,
+                            out_values: 0,
+                            out_probs: 0,
+                            m: batch as u32,
+                            vocab: self.draft_vocab.v_sub() as u32,
+                            full_vocab: self.m5_config.vocab_size as u32,
+                            k: e as u32,
+                            enable_pdl,
+                        },
+                    )?;
+                } else if eager_proxy_ok && self.head_proxy != 0 {
                     self.kernels.mx_screen_top1(
                         stream,
                         MxScreenTop1Params {
@@ -1380,15 +1460,33 @@ impl Mistral5Model {
             self.last_mtp_bt_state = Some(mtp_bt_key);
         }
 
-        let reuse_kw = mtp.attn_qkv.dtype == DType::MxFp8
+        let kv_only_qkv = mtp.attn_qkv.dtype == DType::MxFp8
+            && !mtp.attn_qkv.paired
+            && mtp.attn_qkv.rows == q_dim + 2 * kv_dim
+            && mtp.attn_qkv.cols.is_multiple_of(128);
+        let qkv_mat = if kv_only_qkv {
+            let row_bytes = (mtp.attn_qkv.cols / 128) * 132;
+            MatrixWeightPtr {
+                ptr: mtp.attn_qkv.ptr + (q_dim * row_bytes) as u64,
+                dtype: DType::MxFp8,
+                cols: mtp.attn_qkv.cols,
+                rows: 2 * kv_dim,
+                paired: false,
+            }
+        } else {
+            mtp.attn_qkv
+        };
+        let reuse_kw = qkv_mat.dtype == DType::MxFp8
             && mtp.idx_kw.dtype == DType::MxFp8
             && self.rt.info.is_sm120()
-            && mtp.attn_qkv.cols == mtp.idx_kw.cols
-            && mtp.attn_qkv.cols.is_multiple_of(128);
+            && qkv_mat.cols == mtp.idx_kw.cols
+            && qkv_mat.cols.is_multiple_of(128)
+            && self.can_use_mxfp8_q8_1_decode(1, qkv_mat)
+                == self.can_use_mxfp8_q8_1_decode(1, mtp.idx_kw);
         self.linear_matrix(
             stream,
             self.scratch.x_attn,
-            mtp.attn_qkv,
+            qkv_mat,
             self.scratch.sdsa_qkv,
             1,
             0,
@@ -1406,18 +1504,31 @@ impl Mistral5Model {
             reuse_kw,
             enable_pdl,
         )?;
+        let (k_in, v_in, kv_stride) = if kv_only_qkv {
+            (
+                self.scratch.sdsa_qkv,
+                self.scratch.sdsa_qkv + (kv_dim * 4) as u64,
+                2 * kv_dim,
+            )
+        } else {
+            (
+                self.scratch.sdsa_qkv + (q_dim * 4) as u64,
+                self.scratch.sdsa_qkv + ((q_dim + kv_dim) * 4) as u64,
+                qkv_stride,
+            )
+        };
         self.kernels.sdsa_kv_store(
             stream,
             SdsaKvStoreParams {
-                k_in: self.scratch.sdsa_qkv + (q_dim * 4) as u64,
-                v_in: self.scratch.sdsa_qkv + ((q_dim + kv_dim) * 4) as u64,
+                k_in,
+                v_in,
                 kv_pages: self.arena.base_ptr,
                 block_tables: self.step_params.mtp_block_table,
                 positions: self.step_params.mtp_pos,
                 seq_ids: 0,
                 num_tokens: 1,
-                k_stride: qkv_stride as u32,
-                v_stride: qkv_stride as u32,
+                k_stride: kv_stride as u32,
+                v_stride: kv_stride as u32,
                 head_dim: hd as u32,
                 page_bytes: self.kv_layout.page_bytes as u32,
                 tokens_per_page: self.kv_layout.tokens_per_page as u32,
@@ -1653,15 +1764,33 @@ impl Mistral5Model {
                     enable_pdl,
                 },
             )?;
-            let reuse_kw = mtp.attn_qkv.dtype == DType::MxFp8
+            let kv_only_qkv = mtp.attn_qkv.dtype == DType::MxFp8
+                && !mtp.attn_qkv.paired
+                && mtp.attn_qkv.rows == q_dim + 2 * kv_dim
+                && mtp.attn_qkv.cols.is_multiple_of(128);
+            let qkv_mat = if kv_only_qkv {
+                let row_bytes = (mtp.attn_qkv.cols / 128) * 132;
+                MatrixWeightPtr {
+                    ptr: mtp.attn_qkv.ptr + (q_dim * row_bytes) as u64,
+                    dtype: DType::MxFp8,
+                    cols: mtp.attn_qkv.cols,
+                    rows: 2 * kv_dim,
+                    paired: false,
+                }
+            } else {
+                mtp.attn_qkv
+            };
+            let reuse_kw = qkv_mat.dtype == DType::MxFp8
                 && mtp.idx_kw.dtype == DType::MxFp8
                 && self.rt.info.is_sm120()
-                && mtp.attn_qkv.cols == mtp.idx_kw.cols
-                && mtp.attn_qkv.cols.is_multiple_of(128);
+                && qkv_mat.cols == mtp.idx_kw.cols
+                && qkv_mat.cols.is_multiple_of(128)
+                && self.can_use_mxfp8_q8_1_decode(b, qkv_mat)
+                    == self.can_use_mxfp8_q8_1_decode(b, mtp.idx_kw);
             self.linear_matrix(
                 stream,
                 self.scratch.x_attn,
-                mtp.attn_qkv,
+                qkv_mat,
                 self.scratch.sdsa_qkv,
                 b,
                 0,
@@ -1679,18 +1808,31 @@ impl Mistral5Model {
                 reuse_kw,
                 enable_pdl,
             )?;
+            let (k_in, v_in, kv_stride) = if kv_only_qkv {
+                (
+                    self.scratch.sdsa_qkv,
+                    self.scratch.sdsa_qkv + (kv_dim * 4) as u64,
+                    2 * kv_dim,
+                )
+            } else {
+                (
+                    self.scratch.sdsa_qkv + (q_dim * 4) as u64,
+                    self.scratch.sdsa_qkv + ((q_dim + kv_dim) * 4) as u64,
+                    qkv_stride,
+                )
+            };
             self.kernels.sdsa_kv_store(
                 stream,
                 SdsaKvStoreParams {
-                    k_in: self.scratch.sdsa_qkv + (q_dim * 4) as u64,
-                    v_in: self.scratch.sdsa_qkv + ((q_dim + kv_dim) * 4) as u64,
+                    k_in,
+                    v_in,
                     kv_pages: self.arena.base_ptr,
                     block_tables: self.step_params.mtp_block_table,
                     positions: self.step_params.prefill_positions,
                     seq_ids: 0,
                     num_tokens: b as u32,
-                    k_stride: qkv_stride as u32,
-                    v_stride: qkv_stride as u32,
+                    k_stride: kv_stride as u32,
+                    v_stride: kv_stride as u32,
                     head_dim: hd as u32,
                     page_bytes: self.kv_layout.page_bytes as u32,
                     tokens_per_page: self.kv_layout.tokens_per_page as u32,

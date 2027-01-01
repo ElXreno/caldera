@@ -201,6 +201,7 @@ impl DensePlanner {
                 dtype: meta.dtype,
                 cols: meta.shape[0],
                 rows: meta.shape[1],
+                paired: false,
             },
         ))
     }

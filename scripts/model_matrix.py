@@ -545,7 +545,8 @@ def run_model_scenarios(
     cuda_errors = sum(1 for ln in new_logs if "CUDA_ERROR_" in ln)
     vram_free = int((tel or {}).get("vram_free_mib", 0))
     vram_used = int((tel or {}).get("vram_used_mib", 0))
-    headroom = int(model_cfg.get("vram_headroom_mib") or 1331)
+    broker_headroom = int(((tel or {}).get("vram_broker") or {}).get("headroom_mib") or 0)
+    headroom = int(model_cfg.get("vram_headroom_mib") or broker_headroom or 768)
     ok_01 = (
         r_probe["status"] == 200
         and st_tel == 200

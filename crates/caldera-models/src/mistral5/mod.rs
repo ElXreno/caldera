@@ -562,6 +562,17 @@ impl SeqRuntimeState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct DraftChainGraphKey {
+    pub(super) batch: usize,
+    pub(super) depth: usize,
+    pub(super) kv_bucket: usize,
+    pub(super) record_eids: bool,
+    pub(super) use_mtp_bell: bool,
+    pub(super) profile_timestamps: bool,
+    pub(super) has_adapter: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct GraphKey {
     pub(super) batch_size: usize,
     pub(super) tokens_per_seq: usize,
@@ -572,6 +583,7 @@ pub(super) struct GraphKey {
     pub(super) single_graph_bell: bool,
     pub(super) use_vhead: bool,
     pub(super) profile_timestamps: bool,
+    pub(super) has_adapter: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1279,6 +1291,11 @@ pub struct Mistral5Model {
     pub(super) head_proxy_buf: GpuBuffer,
     pub(super) head_proxy: CuDevicePtr,
     pub(super) head_proxy_bytes: usize,
+    pub(super) draft_head_proxy_buf: GpuBuffer,
+    pub(super) draft_head_proxy: CuDevicePtr,
+    pub(super) draft_head_proxy_bytes: usize,
+    pub(super) gdp_commit_weights_buf: GpuBuffer,
+    pub(super) gdp_commit_weights_dev: CuDevicePtr,
     pub(super) output_norm: CuDevicePtr,
     pub(super) readout_weights: CuDevicePtr,
     pub(super) blocks: Vec<BlockWeightPtrs>,
@@ -1315,8 +1332,7 @@ pub struct Mistral5Model {
     pub(super) seq_states: [SeqRuntimeState; MAX_BATCH],
     pub(super) verify_backup_s_state: [CuDevicePtr; MAX_BATCH],
     pub(super) graphs: HashMap<GraphKey, CapturedMistral5Graph>,
-    pub(super) draft_chain_graphs:
-        HashMap<(usize, usize, usize, bool, bool, bool), SegmentedCudaGraph>,
+    pub(super) draft_chain_graphs: HashMap<DraftChainGraphKey, SegmentedCudaGraph>,
     pub(super) replay_graphs: HashMap<(usize, usize, usize, usize), SegmentedCudaGraph>,
     pub(super) graph_capture_count: u64,
     pub(super) ring_ev: OwnedCuEvent,
@@ -1888,7 +1904,9 @@ impl Mistral5Model {
             self.gpu_ts_profile.lm_head_mode.clone()
         };
         let draft_head_mode = if self.gpu_ts_profile.draft_head_mode.is_empty() {
-            if self.head_proxy != 0 {
+            if self.draft_head_proxy != 0 {
+                "mx_screen_top1_subset".to_string()
+            } else if self.head_proxy != 0 {
                 "mx_screen_top1".to_string()
             } else if self.rt.info.is_sm120() && self.output_weight.dtype == DType::MxFp8 {
                 "subset_mxfp8".to_string()
@@ -2138,6 +2156,8 @@ impl Mistral5Model {
     pub(super) fn static_vram_bytes(&self) -> usize {
         self.dense_buf.len()
             + self.head_proxy_buf.len()
+            + self.draft_head_proxy_buf.len()
+            + self.gdp_commit_weights_buf.len()
             + self.scratch_buf.len()
             + self.step_params_buf.len()
             + self.staging_buf.len()
@@ -2896,6 +2916,7 @@ impl SpeculativeBackend for Mistral5Model {
         let mut replay_logits = None;
         let mut replay_ns = 0u64;
         let mut mtp_replayed = false;
+        let mut gdp_on_side = false;
 
         if accepted_drafts == drafts_len {
             if need_replay_logits {
@@ -2916,6 +2937,13 @@ impl SpeculativeBackend for Mistral5Model {
             let backup = self.verify_backup_ptr_for(seq_slot);
             let fast_ok = if need_replay_logits {
                 false
+            } else if do_sync_mtp {
+                if self.replay_gdp_only_on_side(seq_slot, backup, snap_pos, accepted_slice.len())? {
+                    gdp_on_side = true;
+                    true
+                } else {
+                    self.replay_gdp_only(seq_slot, backup, snap_pos, accepted_slice.len())?
+                }
             } else {
                 self.replay_gdp_only(seq_slot, backup, snap_pos, accepted_slice.len())?
             };
@@ -2944,12 +2972,23 @@ impl SpeculativeBackend for Mistral5Model {
         let t_cm = Instant::now();
         if do_sync_mtp && !mtp_replayed {
             let target_mtp_len = mtp_pos_before + 1 + accepted_drafts;
-            let gpu_committed = self.commit_mtp_from_verify_gpu(
+            let gpu_res = self.commit_mtp_from_verify_gpu(
                 seq_slot,
                 target_mtp_len,
                 mtp_pos_before,
                 verify_tokens,
-            )?;
+            );
+            if gdp_on_side {
+                let join_res = self.side_fj.join(self.rt.compute_stream);
+                if let Err(e) = gpu_res {
+                    let _ = join_res;
+                    return Err(e);
+                }
+                join_res?;
+                self.capture_aligned_ckpt_if_boundary(seq_slot)?;
+                self.resolve_pending_verify_slot(seq_slot, accepted_slice.len())?;
+            }
+            let gpu_committed = gpu_res?;
             if !gpu_committed {
                 let cur_mtp_pos = self.mtp_pos(seq_slot);
                 let hidden_size = self.m5_config.hidden_size;
@@ -3199,25 +3238,45 @@ impl SpeculativeBackend for Mistral5Model {
 
         let accepted_chain_len = 1 + accepted_tokens.len();
         let mut used_fallback_prefill = false;
-        if accepted_chain_len < verify_tokens.len()
-            && !self.replay_gdp_only(seq_slot, backup, snap_pos, accepted_chain_len)?
-        {
-            self.restore_seq_state(seq_slot, backup, snap_pos)?;
-            let mut no_tap = EagerDebugTap::disabled();
-            let _ = self.prefill_seq_with_mtp(
-                seq_slot,
-                &verify_tokens[..accepted_chain_len],
-                &mut no_tap,
-            )?;
-            used_fallback_prefill = true;
+        let mut gdp_on_side = false;
+        if accepted_chain_len < verify_tokens.len() {
+            let fast_ok = if self.mtp_weights.is_some()
+                && self.replay_gdp_only_on_side(seq_slot, backup, snap_pos, accepted_chain_len)?
+            {
+                gdp_on_side = true;
+                true
+            } else {
+                self.replay_gdp_only(seq_slot, backup, snap_pos, accepted_chain_len)?
+            };
+            if !fast_ok {
+                self.restore_seq_state(seq_slot, backup, snap_pos)?;
+                let mut no_tap = EagerDebugTap::disabled();
+                let _ = self.prefill_seq_with_mtp(
+                    seq_slot,
+                    &verify_tokens[..accepted_chain_len],
+                    &mut no_tap,
+                )?;
+                used_fallback_prefill = true;
+            }
         }
         if !used_fallback_prefill && self.mtp_weights.is_some() {
-            let _ = self.commit_mtp_from_verify_gpu(
+            let gpu_res = self.commit_mtp_from_verify_gpu(
                 seq_slot,
                 mtp_before + accepted_chain_len,
                 mtp_before,
                 &verify_tokens,
-            )?;
+            );
+            if gdp_on_side {
+                let join_res = self.side_fj.join(self.rt.compute_stream);
+                if let Err(e) = gpu_res {
+                    let _ = join_res;
+                    return Err(e);
+                }
+                join_res?;
+                self.capture_aligned_ckpt_if_boundary(seq_slot)?;
+                self.resolve_pending_verify_slot(seq_slot, accepted_chain_len)?;
+            }
+            let _ = gpu_res?;
         }
         self.flush_pending_verify_routing()?;
         let (h1, m1) = self.expert_cache_stats();

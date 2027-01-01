@@ -5490,15 +5490,31 @@ fn parity_sm120_mx_screen_and_vhead() {
         }
         let mut ref_ids = vec![0u32; m];
         let mut ref_vals = vec![0.0f32; m];
+        let mut ref_q8_vals = vec![0.0f32; m];
         for c in 0..m {
+            let xc = &xm[c * k..(c + 1) * k];
+            let mut xq = vec![0.0f32; k];
+            for b in 0..(k / 32) {
+                let sl = &xc[b * 32..(b + 1) * 32];
+                let amax = sl.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+                let d = amax / 127.0;
+                let df = caldera_cuda::ds41_f16_to_f32(caldera_cuda::ds41_f32_to_f16(d));
+                for i in 0..32 {
+                    let qi = if amax > 0.0 && d > 0.0 {
+                        (sl[i] / d).round_ties_even().clamp(-127.0, 127.0) as i32
+                    } else {
+                        0
+                    };
+                    xq[b * 32 + i] = (qi as f32) * df;
+                }
+            }
             let mut bv = f32::NEG_INFINITY;
             let mut bi = 0u32;
-            let xc = &xm[c * k..(c + 1) * k];
             for r in 0..vocab {
                 let mut dot = 0.0f64;
                 let rw = &w_f32[r * k..(r + 1) * k];
                 for i in 0..k {
-                    dot += (rw[i] as f64) * (xc[i] as f64);
+                    dot += (rw[i] as f64) * (xq[i] as f64);
                 }
                 let d = dot as f32;
                 if d > bv {
@@ -5506,8 +5522,14 @@ fn parity_sm120_mx_screen_and_vhead() {
                     bi = r as u32;
                 }
             }
+            let mut fp_dot = 0.0f64;
+            let rw_top = &w_f32[(bi as usize) * k..((bi as usize) + 1) * k];
+            for i in 0..k {
+                fp_dot += (rw_top[i] as f64) * (xc[i] as f64);
+            }
             ref_ids[c] = bi;
-            ref_vals[c] = bv;
+            ref_q8_vals[c] = bv;
+            ref_vals[c] = fp_dot as f32;
         }
         rt.copy_htod_sync(d_x.ptr, &xm).unwrap();
         lib.mx_vhead(
@@ -5538,8 +5560,13 @@ fn parity_sm120_mx_screen_and_vhead() {
             );
             let y_top = got_y[c * vocab + ref_ids[c] as usize];
             assert!(
-                (y_top - ref_vals[c]).abs() / ref_vals[c].abs().max(1.0) < 1e-4,
-                "mx_vhead M={m} col={c} top1 value mismatch: got={y_top} ref={}",
+                (y_top - ref_q8_vals[c]).abs() / ref_q8_vals[c].abs().max(1.0) < 1e-4,
+                "mx_vhead M={m} col={c} top1 q8_1 value mismatch: got={y_top} ref_q8={}",
+                ref_q8_vals[c]
+            );
+            assert!(
+                (y_top - ref_vals[c]).abs() / ref_vals[c].abs().max(1.0) < 5e-3,
+                "mx_vhead M={m} col={c} top1 fp32 value mismatch: got={y_top} ref_fp32={}",
                 ref_vals[c]
             );
         }

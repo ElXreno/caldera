@@ -241,7 +241,7 @@ impl PolicyConfig {
             use_mtp: is_basalt || is_deepseek_v4,
             park_dir: None,
             max_ram_gib: None,
-            vram_headroom_mib: 1331,
+            vram_headroom_mib: 768,
             vram_headroom_explicit: false,
             idle_unload_secs: 0,
             backend: BackendMode::Auto,
