@@ -3203,3 +3203,142 @@ fn oracle_batched_b2_decode_and_paired_dspark_spec_parity() {
         "B=2 paired spec slot 2 tokens diverged from sequential single-slot"
     );
 }
+
+#[test]
+fn synthetic_deepseek_v4_profile_timestamps_expert_map_and_roofline() {
+    let bundle = build_synthetic_ds41_bundle("profile_timestamps");
+    let rt = CudaRuntime::new(0).expect("cuda runtime");
+    let ds41_k = DeepSeekV4Kernels::load(&rt, None).expect("ds41 kernels");
+    let sm89_k = Sm89Kernels::load(&rt, None).expect("sm89 kernels");
+    let gemm = Arc::new(NvrtcGemmBackend::new(&rt, None).expect("nvrtc gemm"));
+
+    let mut opts = DeepSeekV4LoadOptions::new(&bundle.gguf_path, &bundle.exl3_path);
+    opts.exl3_mirror = Some(bundle.mirror_path.clone());
+    opts.rank_path = Some(bundle.rank_path.clone());
+    opts.engram_paths = vec![bundle.engram_dir.clone()];
+    opts.dspark_gguf = Some(bundle.dspark_gguf_path.clone());
+    opts.dspark_exl3 = Some(bundle.dspark_exl3_path.clone());
+    opts.lora_path = Some(bundle.lora_path.clone());
+    opts.expert_cache_slots = Some(8);
+    opts.max_vram_arena_bytes = Some(2 * VRAM_BROKER_SLAB_BYTES);
+    opts.max_context_len = 512;
+    opts.max_slots = 2;
+    opts.ds41_kernels = Some(Arc::clone(&ds41_k));
+    opts.sm89_kernels = Some(Arc::clone(&sm89_k));
+    opts.gemm = Some(Arc::clone(&gemm));
+    opts.runtime = Some(Arc::clone(&rt));
+
+    let mut model = DeepSeekV4Model::load(opts).expect("load profile_timestamps model");
+    assert!(!ModelBackend::profile_timestamps_enabled(&model));
+
+    let prompt: Vec<u32> = (0..16).map(|i| ((i * 7 + 3) % 58) as u32).collect();
+    let pre_off = model.prefill_chunk(0, &prompt, &[]).expect("prefill off");
+    let d1_off = model
+        .decode_one(0, pre_off.argmax_token, true)
+        .expect("decode1 off");
+    let d2_off = model
+        .decode_one(0, d1_off.argmax_token, true)
+        .expect("decode2 off");
+    let prop_off = model
+        .draft_proposal(0, d2_off.argmax_token, 3)
+        .expect("draft off");
+    let ver_off = model
+        .verify_proposal(0, &prop_off, 0.0, 1.0, &[])
+        .expect("verify off");
+
+    let detail_off = ModelBackend::profile_detail(&model).expect("profile_detail off");
+    assert!(!detail_off.profile_timestamps_enabled);
+    assert_eq!(detail_off.gpu_phases.decode_k1_steps, 0);
+    assert_eq!(detail_off.gpu_phases.verify_steps, 0);
+    assert!(detail_off.decode_wall_ns > 0);
+    assert!(detail_off.roofline.avg_gpu_bytes_per_step > 0);
+    assert!(detail_off.roofline.achieved_vram_gb_s_wall > 0.0);
+    assert_eq!(detail_off.expert_map.len(), model.meta().num_layers);
+    assert!(
+        detail_off
+            .expert_map
+            .iter()
+            .any(|e| e.decode_vram_hits > 0 || e.decode_ram_hits > 0 || e.decode_disk_misses > 0)
+    );
+
+    model.reset_seq(0).expect("reset seq 0");
+    ModelBackend::reset_profile_detail(&mut model);
+    let cleared = ModelBackend::profile_detail(&model).expect("cleared detail");
+    assert_eq!(cleared.decode_wall_ns, 0);
+    assert_eq!(cleared.roofline.total_gpu_bytes, 0);
+    assert_eq!(cleared.gpu_phases.decode_k1_steps, 0);
+
+    assert!(ModelBackend::set_profile_timestamps(&mut model, true));
+    assert!(ModelBackend::profile_timestamps_enabled(&model));
+
+    let pre_on = model.prefill_chunk(0, &prompt, &[]).expect("prefill on");
+    assert_eq!(pre_on.argmax_token, pre_off.argmax_token);
+    let d1_on = model
+        .decode_one(0, pre_on.argmax_token, true)
+        .expect("decode1 on");
+    assert_eq!(d1_on.argmax_token, d1_off.argmax_token);
+    let d2_on = model
+        .decode_one(0, d1_on.argmax_token, true)
+        .expect("decode2 on");
+    assert_eq!(d2_on.argmax_token, d2_off.argmax_token);
+    let prop_on = model
+        .draft_proposal(0, d2_on.argmax_token, 3)
+        .expect("draft on");
+    assert_eq!(prop_on.tokens(), prop_off.tokens());
+    let ver_on = model
+        .verify_proposal(0, &prop_on, 0.0, 1.0, &[])
+        .expect("verify on");
+    assert_eq!(ver_on.accepted_tokens, ver_off.accepted_tokens);
+    assert_eq!(ver_on.bonus_token, ver_off.bonus_token);
+
+    let detail = ModelBackend::profile_detail(&model).expect("profile_detail on");
+    assert!(detail.profile_timestamps_enabled);
+    assert_eq!(detail.gpu_phases.decode_k1_steps, 2);
+    assert_eq!(detail.gpu_phases.verify_steps, 1);
+    assert!(detail.gpu_phases.step_gpu_total_us > 0.0);
+    assert!(detail.gpu_phases.sdsa_us > 0.0);
+    assert!(detail.gpu_phases.mlp_us > 0.0);
+    assert!(detail.gpu_phases.moe_router_us > 0.0);
+    assert!(detail.gpu_phases.shexp_us > 0.0);
+    assert!(detail.gpu_phases.moe_gpu_us > 0.0);
+    assert!(detail.gpu_phases.moe_finish_us > 0.0);
+    assert!(detail.gpu_phases.lm_head_us > 0.0);
+    assert_eq!(detail.gpu_phases.draft_steps, 1);
+    assert!(detail.gpu_phases.draft_backbone_us > 0.0);
+    assert!(detail.gpu_phases.draft_head_us > 0.0);
+    assert_eq!(detail.gpu_phases.draft_head_mode, "dspark_markov_conf");
+
+    assert_eq!(detail.layers.len(), model.meta().num_layers);
+    for ly in &detail.layers {
+        assert_eq!(ly.calls, 3);
+        assert!(ly.total_us > 0.0);
+        assert!(ly.sdsa_us > 0.0);
+        assert!(ly.mlp_us > 0.0);
+        assert!(ly.max_total_us + 1e-6 >= ly.total_us);
+    }
+
+    assert_eq!(detail.expert_map.len(), model.meta().num_layers);
+    for em in &detail.expert_map {
+        assert_eq!(em.role, "backbone");
+        assert_eq!(em.total_experts, model.meta().num_experts);
+    }
+
+    assert!(detail.roofline.avg_gpu_bytes_per_step > 0);
+    assert!(detail.roofline.achieved_vram_gb_s_gpu_active > 0.0);
+    assert!(detail.roofline.achieved_vram_gb_s_wall > 0.0);
+    if rt.info.mem_clock_khz > 0 && rt.info.mem_bus_width_bits > 0 {
+        assert!(detail.roofline.vram_roofline_gb_s > 0.0);
+        assert!(detail.roofline.vram_roofline_util_pct > 0.0);
+    }
+
+    ModelBackend::reset_profile_detail(&mut model);
+    let after_reset = ModelBackend::profile_detail(&model).expect("after_reset");
+    assert_eq!(after_reset.gpu_phases.decode_k1_steps, 0);
+    assert_eq!(after_reset.gpu_phases.verify_steps, 0);
+    assert_eq!(after_reset.gpu_phases.draft_steps, 0);
+    assert_eq!(after_reset.roofline.total_gpu_bytes, 0);
+    assert_eq!(after_reset.decode_wall_ns, 0);
+    for ly in &after_reset.layers {
+        assert_eq!(ly.calls, 0);
+    }
+}

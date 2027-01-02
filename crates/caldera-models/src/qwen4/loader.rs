@@ -238,6 +238,20 @@ pub struct Qwen4PhaseProfile {
     pub host_pinned_bytes: usize,
     pub seq_states_bytes: usize,
     pub scratch_bytes: usize,
+    #[serde(default)]
+    pub decode_ns: u64,
+    #[serde(default)]
+    pub dflash_draft_ns: u64,
+    #[serde(default)]
+    pub decode_k1_steps: u64,
+    #[serde(default)]
+    pub verify_steps: u64,
+    #[serde(default)]
+    pub draft_steps: u64,
+    #[serde(default)]
+    pub decode_gpu_bytes_total: u64,
+    #[serde(default)]
+    pub decode_routed_tokens: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1845,6 +1859,7 @@ pub fn load_qwen4_storage(
         host_pinned_bytes,
         seq_states_bytes,
         scratch_bytes: scratch.total_bytes,
+        ..Default::default()
     };
 
     Ok(Qwen4LoadedStorage {

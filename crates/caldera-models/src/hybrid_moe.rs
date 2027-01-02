@@ -9478,6 +9478,10 @@ impl ModelBackend for HybridMoeGgufModel {
         &self.topology
     }
 
+    fn reset_profile_detail(&mut self) {
+        self.reset_phase_profile();
+    }
+
     fn seq_len(&self, seq_slot: usize) -> usize {
         self.seq_slots.get(seq_slot).map_or(0, |s| s.seq_len)
     }

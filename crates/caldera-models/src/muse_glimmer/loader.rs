@@ -1,4 +1,7 @@
-use crate::backend::{ModelTopology, PosEncodingKind};
+use crate::backend::{
+    GpuTimestampProfile, ModelGpuPhaseBreakdown, ModelProfileDetail, ModelRooflineStats,
+    ModelTopology, ModelVHeadStats, PosEncodingKind,
+};
 use crate::common::adapters::{AdapterIdentityHash, compute_adapter_identity_hash};
 use crate::common::arena_host::{DensePlanner, upload_dense_slab_from_basalt};
 use crate::common::io::DirectWeightReader;
@@ -117,6 +120,14 @@ pub struct MuseGlimmerPhaseProfile {
     pub decode_ns: u64,
     pub dflash_draft_ns: u64,
     pub vision_ns: u64,
+    #[serde(default)]
+    pub decode_k1_steps: u64,
+    #[serde(default)]
+    pub verify_steps: u64,
+    #[serde(default)]
+    pub draft_steps: u64,
+    #[serde(default)]
+    pub decode_gpu_bytes_total: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2156,6 +2167,84 @@ impl MuseGlimmerModel {
         self.profile.decode_ns = 0;
         self.profile.dflash_draft_ns = 0;
         self.profile.vision_ns = 0;
+        self.profile.decode_k1_steps = 0;
+        self.profile.verify_steps = 0;
+        self.profile.draft_steps = 0;
+        self.profile.decode_gpu_bytes_total = 0;
+    }
+
+    pub fn profile_detail(&self) -> ModelProfileDetail {
+        let decode_k1_steps = self.profile.decode_k1_steps;
+        let verify_steps = self.profile.verify_steps;
+        let total_steps = decode_k1_steps.saturating_add(verify_steps);
+        let draft_steps = self.profile.draft_steps;
+        let step_gpu_total_us = if total_steps > 0 {
+            self.profile.decode_ns as f64 / (total_steps as f64 * 1000.0)
+        } else {
+            0.0
+        };
+        let draft_backbone_us = if draft_steps > 0 {
+            self.profile.dflash_draft_ns as f64 / (draft_steps as f64 * 1000.0)
+        } else {
+            0.0
+        };
+        let gpu_phases = ModelGpuPhaseBreakdown {
+            decode_k1_steps,
+            verify_steps,
+            draft_steps,
+            lm_head_mode: "exact_nvfp4".to_string(),
+            draft_backbone_us,
+            draft_head_mode: if self.dflash.is_some() {
+                "dflash2_tree".to_string()
+            } else {
+                String::new()
+            },
+            step_gpu_total_us,
+            step_gpu_active_us: step_gpu_total_us,
+            ..Default::default()
+        };
+
+        let total_gpu_bytes = self.profile.decode_gpu_bytes_total;
+        let avg_gpu_bytes_per_step = total_gpu_bytes.checked_div(total_steps).unwrap_or(0);
+        let vram_roofline_gb_s = self.rt.info.vram_roofline_gb_s();
+        let achieved_vram_gb_s_wall = if self.profile.decode_ns > 0 {
+            (total_gpu_bytes as f64 / (self.profile.decode_ns as f64 * 1e-9)) / 1e9
+        } else {
+            0.0
+        };
+        let achieved_vram_gb_s_gpu_active = achieved_vram_gb_s_wall;
+        let vram_roofline_util_pct =
+            if vram_roofline_gb_s > 0.0 && achieved_vram_gb_s_gpu_active > 0.0 {
+                100.0 * achieved_vram_gb_s_gpu_active / vram_roofline_gb_s
+            } else {
+                0.0
+            };
+        let roofline = ModelRooflineStats {
+            mem_clock_khz: self.rt.info.mem_clock_khz,
+            mem_bus_width_bits: self.rt.info.mem_bus_width_bits,
+            vram_roofline_gb_s,
+            achieved_vram_gb_s_gpu_active,
+            achieved_vram_gb_s_wall,
+            vram_roofline_util_pct,
+            achieved_cpu_bell_gb_s: 0.0,
+            avg_gpu_bytes_per_step,
+            total_gpu_bytes,
+            decode_steps: total_steps,
+            sum_step_gpu_active_ns: self.profile.decode_ns,
+        };
+
+        ModelProfileDetail {
+            profile_timestamps_enabled: false,
+            gpu_phases,
+            raw_timestamps: GpuTimestampProfile::default(),
+            layers: Vec::new(),
+            expert_map: Vec::new(),
+            roofline,
+            vhead: ModelVHeadStats::default(),
+            decode_wall_ns: self.profile.decode_ns,
+            bell_bytes: 0,
+            bell_busy_ns: 0,
+        }
     }
 
     pub fn has_dflash(&self) -> bool {

@@ -6,10 +6,11 @@ pub mod prefill;
 pub mod vision;
 
 use crate::backend::{
-    DraftProposal, EncodedMedia, EncodedMediaSpan, ForwardStepOutput, MediaInput, ModelBackend,
-    ModelTopology, ParkedRunningStateBlob, PlannedMedia, PosEncodingKind, PrefixParkable,
-    SideTableSchema, SpeculativeBackend, StepBatchItem, VerifyOutcome, VisionBackend,
-    VramShrinkable, WarmRamStandby, compute_argmax_and_pmax,
+    DraftProposal, EncodedMedia, EncodedMediaSpan, ForwardStepOutput, GpuTimestampProfile,
+    MediaInput, ModelBackend, ModelExpertLayerMap, ModelGpuPhaseBreakdown, ModelProfileDetail,
+    ModelRooflineStats, ModelTopology, ModelVHeadStats, ParkedRunningStateBlob, PlannedMedia,
+    PosEncodingKind, PrefixParkable, SideTableSchema, SpeculativeBackend, StepBatchItem,
+    VerifyOutcome, VisionBackend, VramShrinkable, WarmRamStandby, compute_argmax_and_pmax,
 };
 use crate::common::TENSOR_ALIGN;
 use crate::common::adapters::compute_adapter_identity_hash;
@@ -360,6 +361,116 @@ impl Qwen4Model {
 
     pub fn phase_profile(&self) -> &Qwen4PhaseProfile {
         &self.storage.profile
+    }
+
+    pub fn reset_phase_profile(&mut self) {
+        self.storage.profile.decode_ns = 0;
+        self.storage.profile.dflash_draft_ns = 0;
+        self.storage.profile.decode_k1_steps = 0;
+        self.storage.profile.verify_steps = 0;
+        self.storage.profile.draft_steps = 0;
+        self.storage.profile.decode_gpu_bytes_total = 0;
+        self.storage.profile.decode_routed_tokens = 0;
+    }
+
+    pub fn profile_detail(&self) -> ModelProfileDetail {
+        let p = &self.storage.profile;
+        let total_steps = p.decode_k1_steps.saturating_add(p.verify_steps);
+        let step_gpu_total_us = if total_steps > 0 {
+            p.decode_ns as f64 / (total_steps as f64 * 1000.0)
+        } else {
+            0.0
+        };
+        let draft_backbone_us = if p.draft_steps > 0 {
+            p.dflash_draft_ns as f64 / (p.draft_steps as f64 * 1000.0)
+        } else {
+            0.0
+        };
+        let gpu_phases = ModelGpuPhaseBreakdown {
+            decode_k1_steps: p.decode_k1_steps,
+            verify_steps: p.verify_steps,
+            draft_steps: p.draft_steps,
+            lm_head_mode: "exact_int8".to_string(),
+            draft_backbone_us,
+            draft_head_mode: if self.has_dflash2() {
+                "dflash2_path".to_string()
+            } else {
+                String::new()
+            },
+            step_gpu_total_us,
+            step_gpu_active_us: step_gpu_total_us,
+            ..Default::default()
+        };
+
+        let mut expert_map = Vec::with_capacity(self.qwen4_cfg.num_layers);
+        if self.qwen4_cfg.num_experts > 0 {
+            let decode_hits = p
+                .decode_routed_tokens
+                .saturating_mul(self.qwen4_cfg.top_k as u64);
+            for l in 0..self.qwen4_cfg.num_layers {
+                expert_map.push(ModelExpertLayerMap {
+                    expert_layer: l,
+                    block_idx: l,
+                    role: "backbone".to_string(),
+                    vram_slots: self.qwen4_cfg.num_experts,
+                    total_experts: self.qwen4_cfg.num_experts,
+                    ram_mapped_experts: 0,
+                    all_resident: true,
+                    decode_vram_hits: decode_hits,
+                    decode_ram_hits: 0,
+                    decode_disk_misses: 0,
+                    decode_vram_hit_pct: 100.0,
+                    total_vram_hits: decode_hits,
+                    total_ram_hits: 0,
+                    total_disk_misses: 0,
+                    promotions: 0,
+                    evictions: 0,
+                    disk_fallback_ms: 0.0,
+                });
+            }
+        }
+
+        let total_gpu_bytes = p.decode_gpu_bytes_total;
+        let avg_gpu_bytes_per_step = total_gpu_bytes.checked_div(total_steps).unwrap_or(0);
+        let vram_roofline_gb_s = self.storage.rt.info.vram_roofline_gb_s();
+        let achieved_vram_gb_s_wall = if p.decode_ns > 0 {
+            (total_gpu_bytes as f64 / (p.decode_ns as f64 * 1e-9)) / 1e9
+        } else {
+            0.0
+        };
+        let achieved_vram_gb_s_gpu_active = achieved_vram_gb_s_wall;
+        let vram_roofline_util_pct =
+            if vram_roofline_gb_s > 0.0 && achieved_vram_gb_s_gpu_active > 0.0 {
+                100.0 * achieved_vram_gb_s_gpu_active / vram_roofline_gb_s
+            } else {
+                0.0
+            };
+        let roofline = ModelRooflineStats {
+            mem_clock_khz: self.storage.rt.info.mem_clock_khz,
+            mem_bus_width_bits: self.storage.rt.info.mem_bus_width_bits,
+            vram_roofline_gb_s,
+            achieved_vram_gb_s_gpu_active,
+            achieved_vram_gb_s_wall,
+            vram_roofline_util_pct,
+            achieved_cpu_bell_gb_s: 0.0,
+            avg_gpu_bytes_per_step,
+            total_gpu_bytes,
+            decode_steps: total_steps,
+            sum_step_gpu_active_ns: p.decode_ns,
+        };
+
+        ModelProfileDetail {
+            profile_timestamps_enabled: false,
+            gpu_phases,
+            raw_timestamps: GpuTimestampProfile::default(),
+            layers: Vec::new(),
+            expert_map,
+            roofline,
+            vhead: ModelVHeadStats::default(),
+            decode_wall_ns: p.decode_ns,
+            bell_bytes: 0,
+            bell_busy_ns: 0,
+        }
     }
 
     pub fn kernel_library(&self) -> &Arc<KernelLibrary> {
@@ -1285,6 +1396,14 @@ impl ModelBackend for Qwen4Model {
             .as_ref()
             .map_or(0, Qwen3VlVisionEncoder::host_pinned_bytes);
         self.storage.host_ram_used_bytes() + vision_host + self.vision_embedding_cache.byte_len()
+    }
+
+    fn profile_detail(&self) -> Option<ModelProfileDetail> {
+        Some(Qwen4Model::profile_detail(self))
+    }
+
+    fn reset_profile_detail(&mut self) {
+        Qwen4Model::reset_phase_profile(self);
     }
 
     fn as_speculative(&mut self) -> Option<&mut dyn SpeculativeBackend> {

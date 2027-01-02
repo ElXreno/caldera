@@ -6,6 +6,7 @@ pub mod io;
 pub mod kv;
 pub mod moe;
 pub mod prefix_park;
+pub mod profile;
 pub mod readback;
 pub mod spec;
 pub mod vision;

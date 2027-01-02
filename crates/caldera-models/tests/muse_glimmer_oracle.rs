@@ -1646,4 +1646,17 @@ fn synthetic_muse_glimmer_backend_traits_elastic_park_warm_spec() {
         ModelBackend::seq_len(&model, 0),
         len_before_chain + 1 + chain_ver.accepted_tokens.len()
     );
+
+    let prof = ModelBackend::profile_detail(&model).expect("MuseGlimmerModel profile_detail");
+    assert!(prof.expert_map.is_empty());
+    assert!(prof.gpu_phases.decode_k1_steps > 0);
+    assert!(prof.gpu_phases.verify_steps > 0);
+    assert!(prof.gpu_phases.step_gpu_total_us > 0.0);
+    assert!(prof.gpu_phases.draft_backbone_us > 0.0);
+    assert!(prof.roofline.avg_gpu_bytes_per_step > 0);
+    assert!(prof.roofline.achieved_vram_gb_s_wall > 0.0);
+    ModelBackend::reset_profile_detail(&mut model);
+    let prof_reset = ModelBackend::profile_detail(&model).expect("reset profile_detail");
+    assert_eq!(prof_reset.gpu_phases.decode_k1_steps, 0);
+    assert_eq!(prof_reset.gpu_phases.verify_steps, 0);
 }

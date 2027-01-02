@@ -1368,10 +1368,37 @@ impl MuseGlimmerModel {
             }
         }
 
-        self.profile.decode_ns = self
-            .profile
-            .decode_ns
-            .saturating_add(t0.elapsed().as_nanos() as u64);
+        let elapsed_ns = t0.elapsed().as_nanos() as u64;
+        self.profile.decode_ns = self.profile.decode_ns.saturating_add(elapsed_ns);
+        if total_rows > 0 {
+            let is_verify = any_tree || segments.iter().any(|(_, toks)| toks.len() > 1);
+            if is_verify {
+                self.profile.verify_steps = self.profile.verify_steps.saturating_add(1);
+            } else {
+                self.profile.decode_k1_steps = self.profile.decode_k1_steps.saturating_add(1);
+            }
+            let swa_layers = self.layers.iter().filter(|l| l.is_swa).count();
+            let global_layers = self.kv_ring_layout.global_count;
+            let mut kv_bytes = 0u64;
+            for &(slot, toks) in segments {
+                let slen = self.seqs[slot].seq_len.max(toks.len());
+                let swa_toks = slen.min(self.cfg.sliding_window);
+                let near_toks = slen
+                    .saturating_sub(self.seqs[slot].global_near_base_pos)
+                    .min(self.near_kv_cells);
+                kv_bytes = kv_bytes.saturating_add(
+                    (swa_layers * swa_toks * 2 * self.swa_cell_bytes
+                        + global_layers * near_toks * 2 * self.global_cell_bytes)
+                        as u64,
+                );
+            }
+            let step_bytes = (self.dense_slab_bytes.saturating_add(self.norms_slab_bytes) as u64)
+                .saturating_add(kv_bytes);
+            self.profile.decode_gpu_bytes_total = self
+                .profile
+                .decode_gpu_bytes_total
+                .saturating_add(step_bytes);
+        }
         Ok(results)
     }
 

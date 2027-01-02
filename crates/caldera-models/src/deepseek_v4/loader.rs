@@ -10,7 +10,9 @@ use crate::common::moe::{
 };
 use crate::common::{TENSOR_ALIGN, align_up};
 use crate::deepseek_v4::{DeepSeekV4LoadOptions, DeepSeekV4PhaseProfile};
-use caldera_cpu::{BellControlBlock, BellExpertKind, Exl3RateClassBell, bf16_to_f32, f16_to_f32};
+use caldera_cpu::{
+    BellControlBlock, BellExpertKind, BellTimingStats, Exl3RateClassBell, bf16_to_f32, f16_to_f32,
+};
 use caldera_cuda::{
     ArenaOwnerId, BrokeredVmmArena, CuDevicePtr, CuStream, CudaError, CudaRuntime,
     DeepSeekV4Kernels, Ds41DenseLoraAddParams, Ds41DenseWeightFormat, Ds41Exl3RateDesc,
@@ -235,6 +237,49 @@ impl Ds41TrunkDenseGpu {
             }
         }
         self.slab = new_slab;
+    }
+
+    pub fn decode_read_bytes(&self, has_engram: bool) -> u64 {
+        let mut sum = (self.output_norm.len * 4 + self.output_weight.byte_len) as u64;
+        for ly in &self.layers {
+            sum = sum.saturating_add(
+                (ly.hc_attn_fn.byte_len
+                    + ly.hc_attn_base.len * 4
+                    + ly.hc_attn_scale.len * 4
+                    + ly.hc_ffn_fn.byte_len
+                    + ly.hc_ffn_base.len * 4
+                    + ly.hc_ffn_scale.len * 4
+                    + ly.attn_norm.len * 4
+                    + ly.ffn_norm.len * 4
+                    + ly.attn_q_a.byte_len
+                    + ly.attn_q_a_norm.len * 4
+                    + ly.attn_q_b.byte_len
+                    + ly.attn_kv.byte_len
+                    + ly.attn_kv_a_norm.len * 4
+                    + ly.attn_sinks.map_or(0, |v| v.len * 4)
+                    + ly.attn_wo_a.byte_len
+                    + ly.attn_output_b.byte_len
+                    + ly.comp_kv.map_or(0, |m| m.byte_len)
+                    + ly.comp_gate.map_or(0, |m| m.byte_len)
+                    + ly.comp_norm.map_or(0, |v| v.len * 4)
+                    + ly.idx_k.map_or(0, |m| m.byte_len)
+                    + ly.idx_k_norm.map_or(0, |v| v.len * 4)
+                    + ly.idx_q_b.map_or(0, |m| m.byte_len)
+                    + ly.idx_proj.map_or(0, |m| m.byte_len)
+                    + ly.ffn_gate_inp.byte_len
+                    + ly.exp_probs_b.map_or(0, |v| v.len * 4)
+                    + ly.ffn_gate_shexp.byte_len
+                    + ly.ffn_up_shexp.byte_len
+                    + ly.ffn_down_shexp.byte_len) as u64,
+            );
+            if has_engram {
+                sum = sum.saturating_add(
+                    (ly.engram_kv.map_or(0, |m| m.byte_len)
+                        + ly.engram_wqk.map_or(0, |v| v.len * 4)) as u64,
+                );
+            }
+        }
+        sum
     }
 }
 
@@ -738,6 +783,15 @@ impl Ds41BellDispatcher {
         self.payload_elems
     }
 
+    pub fn timing_stats(&self) -> BellTimingStats {
+        self.reg.timing_stats()
+    }
+
+    pub fn reset_timing_stats(&self) {
+        self.reg.reset_timing_stats();
+        self.reg.reset_layer_stats();
+    }
+
     pub fn write_payload_f32(&self, elem_offset: usize, src: &[f32]) -> Result<(), ModelError> {
         self.reg
             .write_payload_f32(elem_offset, src)
@@ -825,6 +879,14 @@ pub struct Ds41HybridExperts {
     pub decode_pcie_ns: u64,
     pub decode_cpu_ns: u64,
     pub decode_fileg_ns: u64,
+    pub layer_decode_vram_hits: Vec<u64>,
+    pub layer_decode_ram_hits: Vec<u64>,
+    pub layer_decode_disk_misses: Vec<u64>,
+    pub layer_total_vram_hits: Vec<u64>,
+    pub layer_total_ram_hits: Vec<u64>,
+    pub layer_total_disk_misses: Vec<u64>,
+    pub layer_disk_fallback_ns: Vec<u64>,
+    pub layer_evictions: Vec<u64>,
 }
 
 impl Drop for Ds41HybridExperts {
@@ -2893,6 +2955,14 @@ pub fn init_arena_and_hybrid_experts(
         decode_pcie_ns: 0,
         decode_cpu_ns: 0,
         decode_fileg_ns: 0,
+        layer_decode_vram_hits: vec![0u64; meta.num_layers],
+        layer_decode_ram_hits: vec![0u64; meta.num_layers],
+        layer_decode_disk_misses: vec![0u64; meta.num_layers],
+        layer_total_vram_hits: vec![0u64; meta.num_layers],
+        layer_total_ram_hits: vec![0u64; meta.num_layers],
+        layer_total_disk_misses: vec![0u64; meta.num_layers],
+        layer_disk_fallback_ns: vec![0u64; meta.num_layers],
+        layer_evictions: vec![0u64; meta.num_layers],
     };
     experts.sync_expert_ptrs_to_gpu(rt)?;
 

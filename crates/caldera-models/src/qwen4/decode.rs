@@ -20,6 +20,62 @@ use caldera_cuda::{
 };
 use caldera_hal::DType;
 use std::sync::Arc;
+use std::time::Instant;
+
+fn estimate_qwen4_decode_bytes(
+    st: &Qwen4LoadedStorage,
+    cfg: &Qwen4Config,
+    m_total: usize,
+    slot_lens: &[usize],
+) -> u64 {
+    let dense = st.weights_vram_bytes as u64;
+    let active_exp_per_layer = (m_total.saturating_mul(cfg.top_k)).min(cfg.num_experts);
+    let expert_bytes = (cfg.num_layers as u64)
+        .saturating_mul(active_exp_per_layer as u64)
+        .saturating_mul(cfg.expert_blob_bytes() as u64);
+    let n_qsa = cfg.num_qsa_layers();
+    let cell_bytes = st.slots[0].qsa_kv.first().map_or(0, |q| q.kv_cell_bytes);
+    let qsa_cap = if cfg.qsa_idx_top_k > 0 {
+        cfg.qsa_idx_top_k
+            .saturating_add(cfg.qsa_block_size.saturating_sub(1))
+    } else {
+        0
+    };
+    let n_gdn = cfg.num_gdn_layers();
+    let gdn_state_bytes =
+        n_gdn.saturating_mul(2 * cfg.gdn_v_heads * cfg.gdn_head_dim * cfg.gdn_head_dim * 4);
+    let mut kv_state_bytes = 0u64;
+    for &slen in slot_lens {
+        let qsa_toks = if qsa_cap > 0 { slen.min(qsa_cap) } else { slen };
+        kv_state_bytes = kv_state_bytes
+            .saturating_add((n_qsa * qsa_toks * 2 * cell_bytes + gdn_state_bytes) as u64);
+    }
+    dense
+        .saturating_add(expert_bytes)
+        .saturating_add(kv_state_bytes)
+}
+
+fn record_qwen4_decode_step(
+    st: &mut Qwen4LoadedStorage,
+    cfg: &Qwen4Config,
+    is_verify: bool,
+    m_total: usize,
+    slot_lens: &[usize],
+    elapsed_ns: u64,
+) {
+    let bytes = estimate_qwen4_decode_bytes(st, cfg, m_total, slot_lens);
+    st.profile.decode_ns = st.profile.decode_ns.saturating_add(elapsed_ns);
+    if is_verify {
+        st.profile.verify_steps = st.profile.verify_steps.saturating_add(1);
+    } else {
+        st.profile.decode_k1_steps = st.profile.decode_k1_steps.saturating_add(1);
+    }
+    st.profile.decode_routed_tokens = st
+        .profile
+        .decode_routed_tokens
+        .saturating_add(m_total as u64);
+    st.profile.decode_gpu_bytes_total = st.profile.decode_gpu_bytes_total.saturating_add(bytes);
+}
 
 fn next_unit_f32(state: &mut u64) -> f32 {
     let mut x = if *state == 0 {
@@ -435,6 +491,7 @@ impl Qwen4DecodeEngine {
     ) -> Result<(u32, f32), ModelError> {
         st.ensure_not_demoted()?;
         st.rt.bind_current_thread()?;
+        let t0 = Instant::now();
         let (pos0, mrope_ptr) = Self::stage_slot_inputs(st, cfg, slot_idx, &[token])?;
         self.launch_t1_or_verify_graph(kl, st, cfg, slot_idx, 1, mrope_ptr, false)?;
 
@@ -463,6 +520,14 @@ impl Qwen4DecodeEngine {
             stream,
         )?;
         rt.blocking_sync_compute()?;
+        record_qwen4_decode_step(
+            st,
+            cfg,
+            false,
+            1,
+            &[pos0 + 1],
+            t0.elapsed().as_nanos() as u64,
+        );
         Ok(parse_lp_greedy_row(
             &st.scratch.pinned_host_buf.as_bytes()[..16],
         ))
@@ -502,6 +567,7 @@ impl Qwen4DecodeEngine {
         }
         st.ensure_not_demoted()?;
         st.rt.bind_current_thread()?;
+        let t0 = Instant::now();
         let (pos0, mrope_ptr) = Self::stage_slot_inputs(st, cfg, slot_idx, &[token])?;
         self.launch_t1_or_verify_graph(kl, st, cfg, slot_idx, 1, mrope_ptr, false)?;
 
@@ -530,6 +596,14 @@ impl Qwen4DecodeEngine {
             stream,
         )?;
         rt.blocking_sync_compute()?;
+        record_qwen4_decode_step(
+            st,
+            cfg,
+            false,
+            1,
+            &[pos0 + 1],
+            t0.elapsed().as_nanos() as u64,
+        );
         out.copy_from_slice(&st.scratch.pinned_logits_buf.as_f32_slice()[..cfg.vocab_size]);
         Ok(())
     }
@@ -740,6 +814,7 @@ impl Qwen4DecodeEngine {
         verify_in.push(anchor);
         verify_in.extend_from_slice(drafts);
 
+        let t0 = Instant::now();
         let pos0 = st.slots[slot_idx].seq_len;
         let stream = st.rt.compute_stream;
         st.rt.copy_dtod_async(
@@ -837,6 +912,14 @@ impl Qwen4DecodeEngine {
             stream,
         )?;
         st.slots[slot_idx].seq_len = pos0 + n_keep;
+        record_qwen4_decode_step(
+            st,
+            cfg,
+            true,
+            m,
+            &[pos0 + m],
+            t0.elapsed().as_nanos() as u64,
+        );
 
         Ok(VerifyOutcome {
             accepted_tokens,
@@ -897,6 +980,7 @@ impl Qwen4DecodeEngine {
         verify_in.push(anchor);
         verify_in.extend_from_slice(&draft_ids);
 
+        let t_ver = Instant::now();
         let stream = st.rt.compute_stream;
         st.rt.copy_dtod_async(
             st.slots[slot_idx].recurrent_snap_blob,
@@ -916,6 +1000,14 @@ impl Qwen4DecodeEngine {
             stream,
         )?;
         rt.blocking_sync_compute()?;
+        record_qwen4_decode_step(
+            st,
+            cfg,
+            true,
+            m,
+            &[pos0 + m],
+            t_ver.elapsed().as_nanos() as u64,
+        );
 
         let raw = st.scratch.pinned_host_buf.as_bytes();
         let mut target_picks = vec![0u32; m];
@@ -1046,6 +1138,7 @@ impl Qwen4DecodeEngine {
         verify_in.push(anchor);
         verify_in.extend_from_slice(&draft_ids);
 
+        let t_ver = Instant::now();
         let stream = st.rt.compute_stream;
         st.rt.copy_dtod_async(
             st.slots[slot_idx].recurrent_snap_blob,
@@ -1066,6 +1159,14 @@ impl Qwen4DecodeEngine {
             stream,
         )?;
         rt.blocking_sync_compute()?;
+        record_qwen4_decode_step(
+            st,
+            cfg,
+            true,
+            m,
+            &[pos0 + m],
+            t_ver.elapsed().as_nanos() as u64,
+        );
 
         let all_logits = &mut st.scratch.pinned_logits_buf.as_f32_mut()[..m * v];
 
@@ -1869,6 +1970,7 @@ impl Qwen4DecodeEngine {
         st.ensure_slot_qsa_graph_cap(0, pos0 + m0);
         st.ensure_slot_qsa_graph_cap(1, pos1 + m1);
 
+        let t_ver = Instant::now();
         let stream = st.rt.compute_stream;
         for s in 0..2usize {
             st.rt.copy_dtod_async(
@@ -1929,6 +2031,14 @@ impl Qwen4DecodeEngine {
             stream,
         )?;
         rt.blocking_sync_compute()?;
+        record_qwen4_decode_step(
+            st,
+            cfg,
+            true,
+            m_tot,
+            &[pos0 + m0, pos1 + m1],
+            t_ver.elapsed().as_nanos() as u64,
+        );
 
         let raw = st.scratch.pinned_host_buf.as_bytes();
         let mut target_picks = vec![0u32; m_tot];
@@ -2141,6 +2251,7 @@ impl Qwen4DecodeEngine {
         tok0: u32,
         tok1: u32,
     ) -> Result<((u32, f32), (u32, f32)), ModelError> {
+        let t0 = Instant::now();
         self.launch_b2_t1_step(kl, df, st, cfg, tok0, tok1)?;
         let rt = Arc::clone(&st.rt);
         rt.copy_dtoh_pinned_async(
@@ -2151,6 +2262,9 @@ impl Qwen4DecodeEngine {
             rt.compute_stream,
         )?;
         rt.blocking_sync_compute()?;
+        let s0 = st.slots[0].seq_len;
+        let s1 = st.slots[1].seq_len;
+        record_qwen4_decode_step(st, cfg, false, 2, &[s0, s1], t0.elapsed().as_nanos() as u64);
         let raw = st.scratch.pinned_host_buf.as_bytes();
         Ok((
             parse_lp_greedy_row(&raw[0..16]),
@@ -2181,6 +2295,7 @@ impl Qwen4DecodeEngine {
         tok0: u32,
         tok1: u32,
     ) -> Result<(Vec<f32>, Vec<f32>), ModelError> {
+        let t0 = Instant::now();
         self.launch_b2_t1_step(kl, df, st, cfg, tok0, tok1)?;
         let v = cfg.vocab_size;
         let rt = Arc::clone(&st.rt);
@@ -2192,6 +2307,9 @@ impl Qwen4DecodeEngine {
             rt.compute_stream,
         )?;
         rt.blocking_sync_compute()?;
+        let s0 = st.slots[0].seq_len;
+        let s1 = st.slots[1].seq_len;
+        record_qwen4_decode_step(st, cfg, false, 2, &[s0, s1], t0.elapsed().as_nanos() as u64);
         let src = st.scratch.pinned_logits_buf.as_f32_slice();
         Ok((src[..v].to_vec(), src[v..2 * v].to_vec()))
     }

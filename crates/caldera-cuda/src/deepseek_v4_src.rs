@@ -4037,4 +4037,10 @@ extern "C" __global__ void ds41_f32_to_bf16(
         }
     }
 }
+
+extern "C" __global__ void ds41_record_globaltimer_u64(u64* __restrict__ dst, u32 idx) {
+    u64 t;
+    asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t));
+    dst[idx] = t;
+}
 "#;

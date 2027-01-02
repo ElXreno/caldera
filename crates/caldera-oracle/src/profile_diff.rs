@@ -108,6 +108,7 @@ pub struct LayerGpuTimingEntry {
     pub gdp_scan_us: f64,
     pub sdsa_us: f64,
     pub shexp_us: f64,
+    pub mlp_us: f64,
     pub moe_router_us: f64,
     pub moe_gpu_us: f64,
     pub bell_wait_exposed_us: f64,
@@ -124,6 +125,7 @@ pub struct ExpertLayerMapEntry {
     pub role: String,
     pub vram_slots: usize,
     pub total_experts: usize,
+    pub ram_mapped_experts: usize,
     pub all_resident: bool,
     pub decode_vram_hits: u64,
     pub decode_ram_hits: u64,
@@ -465,31 +467,31 @@ pub fn build_profile_detail_report(
     nvml: Option<NvmlBenchSummary>,
     decode_wall_s: f64,
 ) -> ProfileDetailReport {
-    let (gpu_phases_us_per_step, layers, expert_map, roofline, vhead) = if let Some(ref m5) =
-        engine.mistral5_detail
+    let (gpu_phases_us_per_step, layers, expert_map, roofline, vhead) = if let Some(ref md) =
+        engine.model_detail
     {
         let gpu_phases = GpuPhasesUsPerStep {
-            decode_k1_steps: m5.gpu_phases.decode_k1_steps,
-            verify_steps: m5.gpu_phases.verify_steps,
-            gdp_linear_us: normalize_f64(m5.gpu_phases.gdp_linear_us),
-            gdp_scan_us: normalize_f64(m5.gpu_phases.gdp_scan_us),
-            sdsa_us: normalize_f64(m5.gpu_phases.sdsa_us),
-            shexp_us: normalize_f64(m5.gpu_phases.shexp_us),
-            mlp_us: normalize_f64(m5.gpu_phases.mlp_us),
-            moe_router_us: normalize_f64(m5.gpu_phases.moe_router_us),
-            moe_gpu_us: normalize_f64(m5.gpu_phases.moe_gpu_us),
-            moe_finish_us: normalize_f64(m5.gpu_phases.moe_finish_us),
-            bell_wait_exposed_us: normalize_f64(m5.gpu_phases.bell_wait_exposed_us),
-            bell_overlapped_us: normalize_f64(m5.gpu_phases.bell_overlapped_us),
-            lm_head_us: normalize_f64(m5.gpu_phases.lm_head_us),
-            lm_head_mode: m5.gpu_phases.lm_head_mode.clone(),
-            draft_backbone_us: normalize_f64(m5.gpu_phases.draft_backbone_us),
-            draft_head_us: normalize_f64(m5.gpu_phases.draft_head_us),
-            draft_head_mode: m5.gpu_phases.draft_head_mode.clone(),
-            sampler_us: normalize_f64(m5.gpu_phases.sampler_us),
-            step_gpu_total_us: normalize_f64(m5.gpu_phases.step_gpu_total_us),
+            decode_k1_steps: md.gpu_phases.decode_k1_steps,
+            verify_steps: md.gpu_phases.verify_steps,
+            gdp_linear_us: normalize_f64(md.gpu_phases.gdp_linear_us),
+            gdp_scan_us: normalize_f64(md.gpu_phases.gdp_scan_us),
+            sdsa_us: normalize_f64(md.gpu_phases.sdsa_us),
+            shexp_us: normalize_f64(md.gpu_phases.shexp_us),
+            mlp_us: normalize_f64(md.gpu_phases.mlp_us),
+            moe_router_us: normalize_f64(md.gpu_phases.moe_router_us),
+            moe_gpu_us: normalize_f64(md.gpu_phases.moe_gpu_us),
+            moe_finish_us: normalize_f64(md.gpu_phases.moe_finish_us),
+            bell_wait_exposed_us: normalize_f64(md.gpu_phases.bell_wait_exposed_us),
+            bell_overlapped_us: normalize_f64(md.gpu_phases.bell_overlapped_us),
+            lm_head_us: normalize_f64(md.gpu_phases.lm_head_us),
+            lm_head_mode: md.gpu_phases.lm_head_mode.clone(),
+            draft_backbone_us: normalize_f64(md.gpu_phases.draft_backbone_us),
+            draft_head_us: normalize_f64(md.gpu_phases.draft_head_us),
+            draft_head_mode: md.gpu_phases.draft_head_mode.clone(),
+            sampler_us: normalize_f64(md.gpu_phases.sampler_us),
+            step_gpu_total_us: normalize_f64(md.gpu_phases.step_gpu_total_us),
         };
-        let layers: Vec<LayerGpuTimingEntry> = m5
+        let layers: Vec<LayerGpuTimingEntry> = md
             .layers
             .iter()
             .map(|l| LayerGpuTimingEntry {
@@ -501,6 +503,7 @@ pub fn build_profile_detail_report(
                 gdp_scan_us: normalize_f64(l.gdp_scan_us),
                 sdsa_us: normalize_f64(l.sdsa_us),
                 shexp_us: normalize_f64(l.shexp_us),
+                mlp_us: normalize_f64(l.mlp_us),
                 moe_router_us: normalize_f64(l.moe_router_us),
                 moe_gpu_us: normalize_f64(l.moe_gpu_us),
                 bell_wait_exposed_us: normalize_f64(l.bell_wait_exposed_us),
@@ -509,7 +512,7 @@ pub fn build_profile_detail_report(
                 total_us: normalize_f64(l.total_us),
             })
             .collect();
-        let expert_map: Vec<ExpertLayerMapEntry> = m5
+        let expert_map: Vec<ExpertLayerMapEntry> = md
             .expert_map
             .iter()
             .map(|e| ExpertLayerMapEntry {
@@ -518,6 +521,7 @@ pub fn build_profile_detail_report(
                 role: e.role.clone(),
                 vram_slots: e.vram_slots,
                 total_experts: e.total_experts,
+                ram_mapped_experts: e.ram_mapped_experts,
                 all_resident: e.all_resident,
                 decode_vram_hits: e.decode_vram_hits,
                 decode_ram_hits: e.decode_ram_hits,
@@ -531,43 +535,43 @@ pub fn build_profile_detail_report(
                 disk_fallback_ms: normalize_f64(e.disk_fallback_ms),
             })
             .collect();
-        let vram_roofline_gb_s = if m5.roofline.vram_roofline_gb_s > 0.0 {
-            normalize_f64(m5.roofline.vram_roofline_gb_s)
+        let vram_roofline_gb_s = if md.roofline.vram_roofline_gb_s > 0.0 {
+            normalize_f64(md.roofline.vram_roofline_gb_s)
         } else {
-            compute_vram_roofline_gb_s(m5.roofline.mem_clock_khz, m5.roofline.mem_bus_width_bits)
+            compute_vram_roofline_gb_s(md.roofline.mem_clock_khz, md.roofline.mem_bus_width_bits)
         };
         let achieved_vram_gb_s_gpu_active =
-            normalize_f64(m5.roofline.achieved_vram_gb_s_gpu_active);
+            normalize_f64(md.roofline.achieved_vram_gb_s_gpu_active);
         let achieved_vram_gb_s_wall = if decode_wall_s.is_finite()
             && decode_wall_s > 0.0
-            && m5.roofline.total_gpu_bytes > 0
+            && md.roofline.total_gpu_bytes > 0
         {
-            normalize_f64((m5.roofline.total_gpu_bytes as f64 / decode_wall_s) / 1e9)
+            normalize_f64((md.roofline.total_gpu_bytes as f64 / decode_wall_s) / 1e9)
         } else {
-            normalize_f64(m5.roofline.achieved_vram_gb_s_wall)
+            normalize_f64(md.roofline.achieved_vram_gb_s_wall)
         };
         let vram_roofline_util_pct =
             if vram_roofline_gb_s > 0.0 && achieved_vram_gb_s_gpu_active > 0.0 {
                 normalize_f64(100.0 * achieved_vram_gb_s_gpu_active / vram_roofline_gb_s)
             } else {
-                normalize_f64(m5.roofline.vram_roofline_util_pct)
+                normalize_f64(md.roofline.vram_roofline_util_pct)
             };
         let roofline = RooflineReport {
-            mem_clock_khz: m5.roofline.mem_clock_khz,
-            mem_bus_width_bits: m5.roofline.mem_bus_width_bits,
+            mem_clock_khz: md.roofline.mem_clock_khz,
+            mem_bus_width_bits: md.roofline.mem_bus_width_bits,
             vram_roofline_gb_s,
             achieved_vram_gb_s_gpu_active,
             achieved_vram_gb_s_wall,
             vram_roofline_util_pct,
-            achieved_cpu_bell_gb_s: normalize_f64(m5.roofline.achieved_cpu_bell_gb_s),
-            avg_gpu_bytes_per_step: m5.roofline.avg_gpu_bytes_per_step,
+            achieved_cpu_bell_gb_s: normalize_f64(md.roofline.achieved_cpu_bell_gb_s),
+            avg_gpu_bytes_per_step: md.roofline.avg_gpu_bytes_per_step,
         };
         let vhead = VheadStatsReport {
-            vhead_steps: m5.vhead.vhead_steps,
-            vhead_cols: m5.vhead.vhead_cols,
-            vhead_fallback_steps: m5.vhead.vhead_fallback_steps,
-            vhead_fallback_cols: m5.vhead.vhead_fallback_cols,
-            vhead_avg_rescored_rows: normalize_f64(m5.vhead.vhead_avg_rescored_rows),
+            vhead_steps: md.vhead.vhead_steps,
+            vhead_cols: md.vhead.vhead_cols,
+            vhead_fallback_steps: md.vhead.vhead_fallback_steps,
+            vhead_fallback_cols: md.vhead.vhead_fallback_cols,
+            vhead_avg_rescored_rows: normalize_f64(md.vhead.vhead_avg_rescored_rows),
         };
         (gpu_phases, layers, expert_map, roofline, vhead)
     } else {
@@ -1461,6 +1465,7 @@ fn compare_layers(
             ("gdp_scan_us", b.gdp_scan_us, c.gdp_scan_us),
             ("sdsa_us", b.sdsa_us, c.sdsa_us),
             ("shexp_us", b.shexp_us, c.shexp_us),
+            ("mlp_us", b.mlp_us, c.mlp_us),
             ("moe_router_us", b.moe_router_us, c.moe_router_us),
             ("moe_gpu_us", b.moe_gpu_us, c.moe_gpu_us),
             (
@@ -2266,6 +2271,7 @@ mod tests {
                     gdp_scan_us: 30.0,
                     sdsa_us: 0.0,
                     shexp_us: 15.0,
+                    mlp_us: 0.0,
                     moe_router_us: 10.0,
                     moe_gpu_us: 65.0,
                     bell_wait_exposed_us: 20.0,
@@ -2282,6 +2288,7 @@ mod tests {
                     gdp_scan_us: 0.0,
                     sdsa_us: 55.0,
                     shexp_us: 12.0,
+                    mlp_us: 0.0,
                     moe_router_us: 9.0,
                     moe_gpu_us: 70.0,
                     bell_wait_exposed_us: 1.0,
@@ -2297,6 +2304,7 @@ mod tests {
                     role: "backbone".to_string(),
                     vram_slots: 128,
                     total_experts: 512,
+                    ram_mapped_experts: 512,
                     all_resident: false,
                     decode_vram_hits: 460,
                     decode_ram_hits: 40,
@@ -2315,6 +2323,7 @@ mod tests {
                     role: "backbone".to_string(),
                     vram_slots: 128,
                     total_experts: 512,
+                    ram_mapped_experts: 512,
                     all_resident: false,
                     decode_vram_hits: 440,
                     decode_ram_hits: 60,
@@ -2813,7 +2822,7 @@ mod tests {
         m5_populated.vhead.vhead_avg_rescored_rows = 11.5;
 
         let engine_detail = caldera_core::EngineProfileDetail {
-            mistral5_detail: Some(m5_populated),
+            model_detail: Some(m5_populated),
             deepseek_v4_detail: None,
             mtp: caldera_core::MtpBenchStats {
                 spec_steps: 10,
@@ -2877,5 +2886,359 @@ mod tests {
 
         let rep_live = build_profile_detail_report(&engine_detail, None, 0.0);
         assert!((rep_live.roofline.achieved_vram_gb_s_wall - 250.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn unified_profile_detail_and_diff_across_all_gpu_model_families() {
+        let make_engine_detail =
+            |arch: &str,
+             lm_mode: &str,
+             draft_mode: &str,
+             ts_enabled: bool,
+             step_us: f64,
+             sdsa_us: f64,
+             mlp_us: f64,
+             moe_gpu_us: f64,
+             vram_gb_s: f64,
+             layers: Vec<caldera_core::ModelLayerTiming>,
+             expert_map: Vec<caldera_core::ModelExpertLayerMap>,
+             ds_phase: Option<caldera_core::DeepSeekV4PhaseProfile>| {
+                let roofline_gb_s = compute_vram_roofline_gb_s(14_000_000, 256);
+                let md = caldera_core::ModelProfileDetail {
+                    profile_timestamps_enabled: ts_enabled,
+                    gpu_phases: caldera_core::ModelGpuPhaseBreakdown {
+                        decode_k1_steps: 20,
+                        verify_steps: 10,
+                        draft_steps: 10,
+                        sdsa_us,
+                        mlp_us,
+                        shexp_us: 180.0,
+                        moe_router_us: 90.0,
+                        moe_gpu_us,
+                        moe_finish_us: 60.0,
+                        bell_wait_exposed_us: 120.0,
+                        lm_head_us: 250.0,
+                        lm_head_mode: lm_mode.to_string(),
+                        draft_backbone_us: 320.0,
+                        draft_head_us: 110.0,
+                        draft_head_mode: draft_mode.to_string(),
+                        step_gpu_total_us: step_us,
+                        step_gpu_active_us: step_us - 120.0,
+                        ..Default::default()
+                    },
+                    layers,
+                    expert_map,
+                    roofline: caldera_core::ModelRooflineStats {
+                        mem_clock_khz: 14_000_000,
+                        mem_bus_width_bits: 256,
+                        vram_roofline_gb_s: roofline_gb_s,
+                        achieved_vram_gb_s_gpu_active: vram_gb_s,
+                        achieved_vram_gb_s_wall: vram_gb_s * 0.85,
+                        vram_roofline_util_pct: 100.0 * vram_gb_s / roofline_gb_s,
+                        achieved_cpu_bell_gb_s: 32.0,
+                        avg_gpu_bytes_per_step: 4_500_000_000,
+                        total_gpu_bytes: 135_000_000_000,
+                        decode_steps: 30,
+                        sum_step_gpu_active_ns: 200_000_000,
+                    },
+                    decode_wall_ns: 250_000_000,
+                    ..Default::default()
+                };
+                caldera_core::EngineProfileDetail {
+                    model_detail: Some(md),
+                    deepseek_v4_detail: ds_phase,
+                    mtp: caldera_core::MtpBenchStats::default(),
+                    calib_next_rate: 0.72,
+                    calib_mean_obs: Some(0.70),
+                    fast_paths: caldera_core::EngineFastPathStats::default(),
+                    mem_clock_khz: 14_000_000,
+                    mem_bus_width_bits: 256,
+                    vram_roofline_gb_s: roofline_gb_s,
+                    arch_name: arch.to_string(),
+                    kv_dtype: caldera_hal::DType::NvFp4,
+                    ctx_size: 262_144,
+                    spec_depth: 5,
+                    use_mtp: true,
+                    profile_timestamps_enabled: ts_enabled,
+                    decode_wall_ns: 250_000_000,
+                }
+            };
+
+        let ds_layers_base = vec![caldera_core::ModelLayerTiming {
+            block_idx: 0,
+            kind: "mla_csa_moe".to_string(),
+            expert_layer: Some(0),
+            calls: 30,
+            sdsa_us: 120.0,
+            mlp_us: 35.0,
+            shexp_us: 15.0,
+            moe_router_us: 8.0,
+            moe_gpu_us: 90.0,
+            bell_wait_exposed_us: 10.0,
+            moe_finish_us: 5.0,
+            total_us: 283.0,
+            max_total_us: 310.0,
+            ..Default::default()
+        }];
+        let ds_layers_cand = vec![caldera_core::ModelLayerTiming {
+            block_idx: 0,
+            kind: "mla_csa_moe".to_string(),
+            expert_layer: Some(0),
+            calls: 30,
+            sdsa_us: 120.0,
+            mlp_us: 65.0,
+            shexp_us: 15.0,
+            moe_router_us: 8.0,
+            moe_gpu_us: 115.0,
+            bell_wait_exposed_us: 10.0,
+            moe_finish_us: 5.0,
+            total_us: 338.0,
+            max_total_us: 360.0,
+            ..Default::default()
+        }];
+        let ds_exp_base = vec![caldera_core::ModelExpertLayerMap {
+            expert_layer: 0,
+            block_idx: 0,
+            role: "backbone".to_string(),
+            vram_slots: 96,
+            total_experts: 256,
+            ram_mapped_experts: 200,
+            all_resident: false,
+            decode_vram_hits: 180,
+            decode_ram_hits: 50,
+            decode_disk_misses: 10,
+            decode_vram_hit_pct: 75.0,
+            total_vram_hits: 360,
+            total_ram_hits: 100,
+            total_disk_misses: 20,
+            promotions: 4,
+            evictions: 4,
+            disk_fallback_ms: 1.5,
+        }];
+        let ds_exp_cand = vec![caldera_core::ModelExpertLayerMap {
+            expert_layer: 0,
+            block_idx: 0,
+            role: "backbone".to_string(),
+            vram_slots: 64,
+            total_experts: 256,
+            ram_mapped_experts: 200,
+            all_resident: false,
+            decode_vram_hits: 144,
+            decode_ram_hits: 66,
+            decode_disk_misses: 30,
+            decode_vram_hit_pct: 60.0,
+            total_vram_hits: 288,
+            total_ram_hits: 132,
+            total_disk_misses: 60,
+            promotions: 6,
+            evictions: 6,
+            disk_fallback_ms: 4.5,
+        }];
+        let ds_phase = Some(caldera_core::DeepSeekV4PhaseProfile {
+            decode_hit_experts: 180,
+            decode_pcie_experts: 30,
+            decode_cpu_experts: 20,
+            decode_fileg_experts: 10,
+            decode_readback_ns: 2_000_000,
+            decode_pcie_ns: 5_000_000,
+            decode_cpu_ns: 4_000_000,
+            decode_fileg_ns: 3_000_000,
+            dspark_draft_ns: 6_000_000,
+            dspark_calls: 10,
+            dspark_drafted_tokens: 40,
+            ..Default::default()
+        });
+
+        let ds_base_eng = make_engine_detail(
+            "DeepSeekV4Hybrid",
+            "exact_q6k",
+            "dspark_markov_conf",
+            true,
+            11_500.0,
+            4800.0,
+            1400.0,
+            3600.0,
+            640.0,
+            ds_layers_base,
+            ds_exp_base,
+            ds_phase.clone(),
+        );
+        let ds_cand_eng = make_engine_detail(
+            "DeepSeekV4Hybrid",
+            "exact_q6k",
+            "dspark_markov_conf",
+            true,
+            13_200.0,
+            4800.0,
+            2600.0,
+            4600.0,
+            560.0,
+            ds_layers_cand,
+            ds_exp_cand,
+            ds_phase,
+        );
+        let ds_base_rep = BenchDetailReport::new(
+            sample_bench_report(),
+            1200.0,
+            10.0,
+            Some(BenchRunConfig {
+                model_id: "deepseek-v4".to_string(),
+                arch: "DeepSeekV4Hybrid".to_string(),
+                prompt_len: 128,
+                gen_len: 128,
+                ctx_size: 262_144,
+                kv_dtype: "nvfp4".to_string(),
+                spec_depth: 5,
+                use_mtp: true,
+                profile_timestamps_enabled: true,
+            }),
+            Some(build_profile_detail_report(&ds_base_eng, None, 0.0)),
+        );
+        let ds_cand_rep = BenchDetailReport::new(
+            sample_bench_report(),
+            1200.0,
+            10.0,
+            Some(BenchRunConfig {
+                model_id: "deepseek-v4".to_string(),
+                arch: "DeepSeekV4Hybrid".to_string(),
+                prompt_len: 128,
+                gen_len: 128,
+                ctx_size: 262_144,
+                kv_dtype: "nvfp4".to_string(),
+                spec_depth: 5,
+                use_mtp: true,
+                profile_timestamps_enabled: true,
+            }),
+            Some(build_profile_detail_report(&ds_cand_eng, None, 0.0)),
+        );
+        let ds_diff = compare_bench_reports(&ds_base_rep, &ds_cand_rep, &DiffOptions::default());
+        assert_eq!(ds_diff.summary_verdict, SummaryVerdict::Regressed);
+        assert_eq!(ds_diff.regressed_layers.len(), 1);
+        assert_eq!(ds_diff.regressed_layers[0].kind, "mla_csa_moe");
+        assert!(
+            ds_diff.regressed_layers[0]
+                .regressed_sub_phases
+                .iter()
+                .any(|m| m.metric == "mlp_us")
+        );
+        assert_eq!(ds_diff.expert_map_deltas.len(), 1);
+        assert_eq!(ds_diff.expert_map_deltas[0].vram_slots_delta, -32);
+        assert!(
+            ds_base_rep
+                .profile_detail
+                .as_ref()
+                .unwrap()
+                .deepseek_v4_phase
+                .is_some()
+        );
+        assert_eq!(
+            ds_base_rep.profile_detail.as_ref().unwrap().expert_map[0].ram_mapped_experts,
+            200
+        );
+
+        let mg_eng = make_engine_detail(
+            "MuseGlimmerHybrid",
+            "exact_nvfp4",
+            "dflash2_tree",
+            false,
+            7800.0,
+            0.0,
+            0.0,
+            0.0,
+            710.0,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        let mg_prof = build_profile_detail_report(&mg_eng, None, 0.0);
+        assert_eq!(mg_prof.gpu_phases_us_per_step.lm_head_mode, "exact_nvfp4");
+        assert_eq!(
+            mg_prof.gpu_phases_us_per_step.draft_head_mode,
+            "dflash2_tree"
+        );
+        assert!((mg_prof.roofline.achieved_vram_gb_s_gpu_active - 710.0).abs() < 1e-9);
+        let mg_base = BenchDetailReport::new(
+            sample_bench_report(),
+            800.0,
+            12.0,
+            None,
+            Some(mg_prof.clone()),
+        );
+        let mut mg_cand_prof = mg_prof;
+        mg_cand_prof.gpu_phases_us_per_step.step_gpu_total_us = 7000.0;
+        let mg_cand =
+            BenchDetailReport::new(sample_bench_report(), 800.0, 12.0, None, Some(mg_cand_prof));
+        let mg_diff = compare_bench_reports(&mg_base, &mg_cand, &DiffOptions::default());
+        assert_eq!(mg_diff.summary_verdict, SummaryVerdict::Improved);
+
+        let q4_exp = vec![caldera_core::ModelExpertLayerMap {
+            expert_layer: 0,
+            block_idx: 0,
+            role: "backbone".to_string(),
+            vram_slots: 128,
+            total_experts: 128,
+            ram_mapped_experts: 0,
+            all_resident: true,
+            decode_vram_hits: 240,
+            decode_ram_hits: 0,
+            decode_disk_misses: 0,
+            decode_vram_hit_pct: 100.0,
+            total_vram_hits: 240,
+            total_ram_hits: 0,
+            total_disk_misses: 0,
+            promotions: 0,
+            evictions: 0,
+            disk_fallback_ms: 0.0,
+        }];
+        let q4_eng = make_engine_detail(
+            "Qwen4Hybrid",
+            "exact_int8",
+            "dflash2_path",
+            false,
+            6200.0,
+            0.0,
+            0.0,
+            0.0,
+            730.0,
+            Vec::new(),
+            q4_exp,
+            None,
+        );
+        let q4_prof = build_profile_detail_report(&q4_eng, None, 0.0);
+        assert_eq!(q4_prof.expert_map.len(), 1);
+        assert!(q4_prof.expert_map[0].all_resident);
+        assert_eq!(q4_prof.gpu_phases_us_per_step.lm_head_mode, "exact_int8");
+
+        fn strip_stage4a_fields(v: &mut serde_json::Value) {
+            match v {
+                serde_json::Value::Object(map) => {
+                    map.remove("mlp");
+                    map.remove("mlp_ns");
+                    map.remove("mlp_us");
+                    map.remove("ram_mapped_experts");
+                    for val in map.values_mut() {
+                        strip_stage4a_fields(val);
+                    }
+                }
+                serde_json::Value::Array(arr) => {
+                    for val in arr {
+                        strip_stage4a_fields(val);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut legacy_val = serde_json::to_value(&ds_base_eng).unwrap();
+        strip_stage4a_fields(&mut legacy_val);
+        let legacy_eng_json = serde_json::to_string(&legacy_val)
+            .unwrap()
+            .replace("\"model_detail\":", "\"mistral5_detail\":");
+        let parsed_legacy: caldera_core::EngineProfileDetail =
+            serde_json::from_str(&legacy_eng_json).unwrap();
+        assert!(parsed_legacy.model_detail.is_some());
+        assert_eq!(
+            parsed_legacy.model_detail.unwrap().gpu_phases.lm_head_mode,
+            "exact_q6k"
+        );
     }
 }

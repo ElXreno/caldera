@@ -1228,6 +1228,7 @@ impl MuseGlimmerModel {
                     .profile
                     .dflash_draft_ns
                     .saturating_add(t0.elapsed().as_nanos() as u64);
+                self.profile.draft_steps = self.profile.draft_steps.saturating_add(1);
                 return Ok(combined);
             } else {
                 self.clear_spec_state(slot);
@@ -1247,6 +1248,7 @@ impl MuseGlimmerModel {
             .profile
             .dflash_draft_ns
             .saturating_add(t0.elapsed().as_nanos() as u64);
+        self.profile.draft_steps = self.profile.draft_steps.saturating_add(1);
         Ok(out)
     }
 

@@ -5,7 +5,7 @@ use super::{
     MAX_PROMPT_CHUNK, MAX_VERIFY_REPLAY, MISTRAL5_CUSTOM_SLOT_WEIGHTS, Mistral5LoadOptions,
     Mistral5Model, Mistral5PhaseProfile, Mistral5VheadStats, Mistral5VisionState, MoeWeightPtrs,
     MtpWeightPtrs, SeqRuntimeState, StepParamBuffers, SubPhaseTimers, VisionEncoder,
-    VisionEncoderConfig, VisionMediaCache,
+    VisionEncoderConfig, VisionMediaCache, init_layer_gpu_timings,
 };
 use crate::backend::{ModelTopology, PosEncodingKind, SideTableSchema};
 use crate::common::adapters::{RuntimeAdapterSlots, compute_adapter_identity_hash};
@@ -2186,7 +2186,7 @@ impl Mistral5Model {
             let is_demoted = Arc::new(AtomicBool::new(false));
             owner_guard.disarm();
 
-            let gpu_ts_profile = GpuTimestampProfile::for_blocks(&blocks);
+            let gpu_ts_profile = GpuTimestampProfile::from_layers(init_layer_gpu_timings(&blocks));
             let mut model = Self {
                 bell: Some(bell),
                 bell_ctrl,

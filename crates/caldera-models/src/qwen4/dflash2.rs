@@ -11,6 +11,7 @@ use caldera_cuda::{
 };
 use caldera_hal::DType;
 use std::sync::Arc;
+use std::time::Instant;
 
 pub struct Qwen4DFlash2Engine {
     mask_x_ready: bool,
@@ -785,6 +786,7 @@ impl Qwen4DFlash2Engine {
         if d1 == 0 || st.dflash2.is_none() {
             return Ok((Vec::new(), Vec::new()));
         }
+        let t0 = Instant::now();
         self.ensure_mask_rows(kl, st, cfg)?;
 
         let min_pos = st.slots[slot_idx].dflash2_min_pos.min(pos0) as u32;
@@ -833,6 +835,11 @@ impl Qwen4DFlash2Engine {
             rt.compute_stream,
         )?;
         rt.blocking_sync_compute()?;
+        st.profile.dflash_draft_ns = st
+            .profile
+            .dflash_draft_ns
+            .saturating_add(t0.elapsed().as_nanos() as u64);
+        st.profile.draft_steps = st.profile.draft_steps.saturating_add(1);
 
         let ids = st.scratch.pinned_host_buf.as_u32_slice()[..d1].to_vec();
         let conf = st.scratch.pinned_host_buf.as_f32_slice()[d1..2 * d1].to_vec();
@@ -1399,6 +1406,7 @@ impl Qwen4DFlash2Engine {
             let r1 = self.draft(kl, st, cfg, 1, anchor1, pos1)?;
             return Ok((r0, r1));
         }
+        let t0 = Instant::now();
         self.ensure_mask_rows(kl, st, cfg)?;
 
         let min_pos0 = st.slots[0].dflash2_min_pos.min(pos0) as u32;
@@ -1455,6 +1463,11 @@ impl Qwen4DFlash2Engine {
             rt.compute_stream,
         )?;
         rt.blocking_sync_compute()?;
+        st.profile.dflash_draft_ns = st
+            .profile
+            .dflash_draft_ns
+            .saturating_add(t0.elapsed().as_nanos() as u64);
+        st.profile.draft_steps = st.profile.draft_steps.saturating_add(1);
 
         let u32s = st.scratch.pinned_host_buf.as_u32_slice();
         let f32s = st.scratch.pinned_host_buf.as_f32_slice();

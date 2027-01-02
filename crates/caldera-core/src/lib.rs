@@ -13,7 +13,9 @@ use thiserror::Error;
 pub use caldera_hal::{LogLevel, log_debug, log_info, log_warn, set_log_level};
 pub use caldera_models::deepseek_v4::DeepSeekV4PhaseProfile;
 pub use caldera_models::{
-    CapturedTrace, MediaInput, Mistral5ProfileDetail, ModelTopology, PlannedMedia,
+    CapturedTrace, MediaInput, Mistral5ProfileDetail, ModelExpertLayerMap, ModelGpuPhaseBreakdown,
+    ModelLayerTiming, ModelProfileDetail, ModelRooflineStats, ModelTopology, ModelVHeadStats,
+    PlannedMedia,
 };
 pub use daemon::{
     AUX_PROMOTION_WAIT, BackendMode, DaemonRuntime, DaemonRuntimeConfig, DaemonRuntimeSnapshot,

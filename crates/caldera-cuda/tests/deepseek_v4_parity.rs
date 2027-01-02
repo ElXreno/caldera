@@ -173,9 +173,21 @@ fn pack_registration_zero_local_mem_and_had128_swiglu_parity() {
     let (shared_rt, kernels) = test_runtime_and_pack();
     let rt = shared_rt.runtime().unwrap();
     let report = kernels.verify_zero_local_memory().unwrap();
-    assert_eq!(DEEPSEEK_V4_KERNEL_COUNT, 42);
-    assert_eq!(report.len(), 42);
+    assert_eq!(DEEPSEEK_V4_KERNEL_COUNT, 43);
+    assert_eq!(report.len(), 43);
     println!("verified {} DeepSeekV4 kernels with LOCAL=0B", report.len());
+
+    let d_stamps = GpuBuffer::alloc(&rt, 4 * 8).unwrap();
+    kernels
+        .launch_record_globaltimer_u64(rt.compute_stream, d_stamps.dev_ptr(), 0)
+        .unwrap();
+    kernels
+        .launch_record_globaltimer_u64(rt.compute_stream, d_stamps.dev_ptr(), 1)
+        .unwrap();
+    let mut got_stamps = [0u64; 2];
+    d_stamps.copy_to_slice_sync(0, &mut got_stamps).unwrap();
+    assert!(got_stamps[0] > 0);
+    assert!(got_stamps[1] >= got_stamps[0]);
 
     let mut rng = SimpleRng::new(101);
     let num_tokens = 5usize;

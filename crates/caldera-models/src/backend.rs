@@ -1,4 +1,9 @@
 use crate::ModelError;
+pub use crate::common::profile::{
+    GpuPhaseBucket, GpuTimestampProfile, LayerGpuTiming, ModelExpertLayerMap,
+    ModelGpuPhaseBreakdown, ModelLayerTiming, ModelProfileDetail, ModelRooflineStats,
+    ModelVHeadStats, SubPhaseTiming,
+};
 use caldera_formats::ExpertLayoutTable;
 use caldera_kv::{KvSlotSchema, RunningStateSchema, combined_v3_schema_hash};
 use serde::{Deserialize, Serialize};
@@ -394,6 +399,16 @@ pub trait ModelBackend: Send {
     fn host_ram_used_bytes(&self) -> usize {
         0
     }
+    fn set_profile_timestamps(&mut self, _enabled: bool) -> bool {
+        false
+    }
+    fn profile_timestamps_enabled(&self) -> bool {
+        false
+    }
+    fn profile_detail(&self) -> Option<ModelProfileDetail> {
+        None
+    }
+    fn reset_profile_detail(&mut self) {}
     fn as_speculative(&mut self) -> Option<&mut dyn SpeculativeBackend> {
         None
     }

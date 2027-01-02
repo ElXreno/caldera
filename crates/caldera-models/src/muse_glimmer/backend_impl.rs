@@ -1,8 +1,8 @@
 use crate::backend::{
     DraftProposal, EncodedMedia, EncodedMediaSpan, ForwardStepOutput, MediaInput, ModelBackend,
-    ModelTopology, ParkedRunningStateBlob, PlannedMedia, PrefixParkable, SpeculativeBackend,
-    StepBatchItem, VerifyOutcome, VisionBackend, VramShrinkable, WarmRamStandby,
-    compute_argmax_and_pmax,
+    ModelProfileDetail, ModelTopology, ParkedRunningStateBlob, PlannedMedia, PrefixParkable,
+    SpeculativeBackend, StepBatchItem, VerifyOutcome, VisionBackend, VramShrinkable,
+    WarmRamStandby, compute_argmax_and_pmax,
 };
 use crate::common::arena_host::upload_dense_slab_from_basalt;
 use crate::common::dflash2::{
@@ -1742,6 +1742,14 @@ impl ModelBackend for MuseGlimmerModel {
             + self.vision_embed_cache.byte_len()
             + far_bytes
             + vis_bytes
+    }
+
+    fn profile_detail(&self) -> Option<ModelProfileDetail> {
+        Some(MuseGlimmerModel::profile_detail(self))
+    }
+
+    fn reset_profile_detail(&mut self) {
+        MuseGlimmerModel::reset_phase_profile(self);
     }
 
     fn as_speculative(&mut self) -> Option<&mut dyn SpeculativeBackend> {

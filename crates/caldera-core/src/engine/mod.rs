@@ -54,8 +54,8 @@ use caldera_models::{
     CapturedTrace, CpuDeepSeekV4Ref, CpuDenseGqaBackend, CpuDenseGqaRef, CpuMistral5Ref,
     CpuMuseGlimmerRef, CpuQwen4Ref, DeepSeekV4LoadOptions, DeepSeekV4Model, DenseGqaModel,
     HybridMoeGgufModel, HybridMoeLoadOptions, MediaInput, MemAuditSnapshot, Mistral5LoadOptions,
-    Mistral5Model, Mistral5PhaseProfile, Mistral5ProfileDetail, Model, ModelArch, ModelBackend,
-    ModelConfig, ModelError, ModelTopology, MuseGlimmerLoadOptions, MuseGlimmerModel, PlannedMedia,
+    Mistral5Model, Mistral5PhaseProfile, Model, ModelArch, ModelBackend, ModelConfig, ModelError,
+    ModelProfileDetail, ModelTopology, MuseGlimmerLoadOptions, MuseGlimmerModel, PlannedMedia,
     Qwen4LoadOptions, Qwen4Model, WarmRamStandby, capture_mem_audit,
 };
 use serde::{Deserialize, Serialize};
@@ -149,7 +149,8 @@ pub struct EngineFastPathStats {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EngineProfileDetail {
-    pub mistral5_detail: Option<Mistral5ProfileDetail>,
+    #[serde(alias = "mistral5_detail")]
+    pub model_detail: Option<ModelProfileDetail>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deepseek_v4_detail: Option<caldera_models::deepseek_v4::DeepSeekV4PhaseProfile>,
     pub mtp: MtpBenchStats,
@@ -2737,19 +2738,34 @@ impl CalderaEngine {
 
     pub fn set_profile_timestamps(&self, enabled: bool) -> bool {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(LoadedModel::Mistral5(m5)) = guard.loaded_mut() {
-            m5.model.set_profile_timestamps(enabled);
-            m5.model.profile_timestamps_enabled()
-        } else {
-            false
-        }
+        guard
+            .loaded_mut()
+            .is_some_and(|l| l.as_backend_mut().set_profile_timestamps(enabled))
     }
 
     pub fn profile_timestamps_enabled(&self) -> bool {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .loaded_ref()
+            .is_some_and(|l| l.as_backend().profile_timestamps_enabled())
+    }
+
+    pub fn model_load_bytes(&self) -> u64 {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match guard.loaded_ref() {
-            Some(LoadedModel::Mistral5(m5)) => m5.model.profile_timestamps_enabled(),
-            _ => false,
+            Some(LoadedModel::Mistral5(m5)) => m5.model.phase_profile().load_bytes,
+            Some(LoadedModel::MuseGlimmer(mg)) => mg.model.phase_profile().load_bytes,
+            Some(LoadedModel::Qwen4(q4)) => q4.model.phase_profile().load_bytes,
+            Some(LoadedModel::DeepSeekV4(ds)) => {
+                let p = ds.model.phase_profile();
+                (p.dense_vram_bytes
+                    + p.dspark_vram_bytes
+                    + p.host_expert_bytes
+                    + p.token_embd_host_bytes
+                    + p.vision_host_bytes) as u64
+            }
+            Some(LoadedModel::HybridMoe(hm)) => hm.model.phase_profile().load_bytes,
+            Some(LoadedModel::CpuDenseGqa(_)) | Some(LoadedModel::DenseGqa(_)) | None => 0,
         }
     }
 
@@ -2794,13 +2810,7 @@ impl CalderaEngine {
         guard.grammar_stats = GrammarStats::default();
         if let Some(loaded) = guard.loaded_mut() {
             loaded.backend_and_slots_mut().1.mtp_stats = MtpBenchStats::default();
-            match loaded {
-                LoadedModel::Mistral5(m5) => m5.model.reset_profile(),
-                LoadedModel::MuseGlimmer(mg) => mg.model.reset_phase_profile(),
-                LoadedModel::HybridMoe(hm) => hm.model.reset_phase_profile(),
-                LoadedModel::DeepSeekV4(ds) => ds.model.reset_phase_profile(),
-                LoadedModel::CpuDenseGqa(_) | LoadedModel::DenseGqa(_) | LoadedModel::Qwen4(_) => {}
-            }
+            loaded.as_backend_mut().reset_profile_detail();
         }
     }
 
@@ -2828,7 +2838,7 @@ impl CalderaEngine {
             })
             .unwrap_or((0, 0, 0.0));
         let (
-            mistral5_detail,
+            model_detail,
             deepseek_v4_detail,
             mut mtp,
             calib_next_rate,
@@ -2839,17 +2849,15 @@ impl CalderaEngine {
                 let slots = loaded.slot_state();
                 let (next_r, mean_obs) = slots.chance_calib.summary_stats();
                 let mean_opt = (slots.chance_calib.observed_samples() > 0.0).then_some(mean_obs);
-                let (m5_det, ds41_det, ts_en) = match loaded {
-                    LoadedModel::Mistral5(m5) => (
-                        Some(m5.model.profile_detail()),
-                        None,
-                        m5.model.profile_timestamps_enabled(),
-                    ),
-                    LoadedModel::DeepSeekV4(ds) => (None, Some(ds.model.phase_profile()), false),
-                    _ => (None, None, false),
+                let backend = loaded.as_backend();
+                let m_det = backend.profile_detail();
+                let ts_en = backend.profile_timestamps_enabled();
+                let ds41_det = match loaded {
+                    LoadedModel::DeepSeekV4(ds) => Some(ds.model.phase_profile()),
+                    _ => None,
                 };
                 (
-                    m5_det,
+                    m_det,
                     ds41_det,
                     slots.mtp_stats.clone(),
                     next_r,
@@ -2861,9 +2869,9 @@ impl CalderaEngine {
         };
         mtp.utility_ema_accepted = utility_acc;
         mtp.utility_ema_cost_ratio = utility_ratio;
-        let decode_wall_ns = mistral5_detail.as_ref().map_or(0, |d| d.decode_wall_ns);
+        let decode_wall_ns = model_detail.as_ref().map_or(0, |d| d.decode_wall_ns);
         EngineProfileDetail {
-            mistral5_detail,
+            model_detail,
             deepseek_v4_detail,
             mtp,
             calib_next_rate,
@@ -5882,7 +5890,7 @@ mod tests {
         });
 
         let detail = eng.engine_profile_detail();
-        assert!(detail.mistral5_detail.is_none());
+        assert!(detail.model_detail.is_none());
         assert_eq!(detail.arch_name, "LlamaDense");
         assert_eq!(detail.ctx_size, 128);
         assert_eq!(detail.fast_paths.grammar.unconstrained_steps, 15);

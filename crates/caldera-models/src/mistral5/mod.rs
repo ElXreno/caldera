@@ -8,6 +8,12 @@ mod prefill;
 
 pub use crate::backend::GpuSampleSpec;
 pub use crate::common::arena_host::{MemAuditSnapshot, capture_mem_audit};
+pub use crate::common::profile::{
+    ExpertLayerMapEntry, GpuPhaseBucket, GpuTimestampProfile, LayerGpuTiming, Mistral5GpuPhasesUs,
+    Mistral5LayerProfileEntry, Mistral5ProfileDetail, Mistral5RooflineDetail, Mistral5VheadStats,
+    ModelExpertLayerMap, ModelGpuPhaseBreakdown, ModelLayerTiming, ModelProfileDetail,
+    ModelRooflineStats, ModelVHeadStats, SubPhaseTiming,
+};
 pub use crate::common::vision::{
     CachedVisionEmbedding, CpuVisionRef, DecodedImage, ImagePlan, VisionEncoder,
     VisionEncoderConfig, VisionMediaCache, decode_image_bytes, plan_image, preprocess_mistral5,
@@ -591,180 +597,7 @@ pub(super) struct StepParamBuffers {
     pub(super) draft_stamps_dev: CuDevicePtr,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubPhaseTiming {
-    pub sum_ns: u64,
-    pub max_ns: u64,
-}
-
-impl SubPhaseTiming {
-    pub fn record(&mut self, ns: u64) {
-        self.sum_ns = self.sum_ns.saturating_add(ns);
-        self.max_ns = self.max_ns.max(ns);
-    }
-
-    pub fn avg_us(&self, calls: u64) -> f64 {
-        if calls == 0 {
-            0.0
-        } else {
-            self.sum_ns as f64 / (calls as f64 * 1000.0)
-        }
-    }
-
-    pub fn max_us(&self) -> f64 {
-        self.max_ns as f64 / 1000.0
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LayerGpuTiming {
-    pub block_idx: usize,
-    pub kind: String,
-    pub expert_layer: Option<usize>,
-    pub calls: u64,
-    pub gdp_linear: SubPhaseTiming,
-    pub gdp_scan: SubPhaseTiming,
-    pub sdsa: SubPhaseTiming,
-    pub shexp: SubPhaseTiming,
-    pub mlp: SubPhaseTiming,
-    pub moe_router: SubPhaseTiming,
-    pub moe_gpu: SubPhaseTiming,
-    pub bell_wait_exposed: SubPhaseTiming,
-    pub bell_overlapped: SubPhaseTiming,
-    pub moe_finish: SubPhaseTiming,
-    pub total: SubPhaseTiming,
-}
-
-impl LayerGpuTiming {
-    pub fn reset_counters(&mut self) {
-        self.calls = 0;
-        self.gdp_linear = SubPhaseTiming::default();
-        self.gdp_scan = SubPhaseTiming::default();
-        self.sdsa = SubPhaseTiming::default();
-        self.shexp = SubPhaseTiming::default();
-        self.mlp = SubPhaseTiming::default();
-        self.moe_router = SubPhaseTiming::default();
-        self.moe_gpu = SubPhaseTiming::default();
-        self.bell_wait_exposed = SubPhaseTiming::default();
-        self.bell_overlapped = SubPhaseTiming::default();
-        self.moe_finish = SubPhaseTiming::default();
-        self.total = SubPhaseTiming::default();
-    }
-
-    pub fn to_profile_entry(&self) -> Mistral5LayerProfileEntry {
-        let c = self.calls;
-        Mistral5LayerProfileEntry {
-            block_idx: self.block_idx,
-            kind: self.kind.clone(),
-            expert_layer: self.expert_layer,
-            calls: c,
-            gdp_linear_us: self.gdp_linear.avg_us(c),
-            gdp_scan_us: self.gdp_scan.avg_us(c),
-            sdsa_us: self.sdsa.avg_us(c),
-            shexp_us: self.shexp.avg_us(c),
-            mlp_us: self.mlp.avg_us(c),
-            moe_router_us: self.moe_router.avg_us(c),
-            moe_gpu_us: self.moe_gpu.avg_us(c),
-            bell_wait_exposed_us: self.bell_wait_exposed.avg_us(c),
-            bell_overlapped_us: self.bell_overlapped.avg_us(c),
-            moe_finish_us: self.moe_finish.avg_us(c),
-            total_us: self.total.avg_us(c),
-            max_total_us: self.total.max_us(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GpuPhaseBucket {
-    pub steps: u64,
-    pub gdp_linear_ns: u64,
-    pub gdp_scan_ns: u64,
-    pub sdsa_ns: u64,
-    pub shexp_ns: u64,
-    pub mlp_ns: u64,
-    pub moe_router_ns: u64,
-    pub moe_gpu_ns: u64,
-    pub moe_finish_ns: u64,
-    pub bell_wait_exposed_ns: u64,
-    pub bell_overlapped_ns: u64,
-    pub lm_head_ns: u64,
-    pub sampler_ns: u64,
-    pub step_gpu_total_ns: u64,
-    pub step_gpu_active_ns: u64,
-    pub layers: Vec<LayerGpuTiming>,
-}
-
-impl GpuPhaseBucket {
-    pub fn reset_counters(&mut self) {
-        self.steps = 0;
-        self.gdp_linear_ns = 0;
-        self.gdp_scan_ns = 0;
-        self.sdsa_ns = 0;
-        self.shexp_ns = 0;
-        self.mlp_ns = 0;
-        self.moe_router_ns = 0;
-        self.moe_gpu_ns = 0;
-        self.moe_finish_ns = 0;
-        self.bell_wait_exposed_ns = 0;
-        self.bell_overlapped_ns = 0;
-        self.lm_head_ns = 0;
-        self.sampler_ns = 0;
-        self.step_gpu_total_ns = 0;
-        self.step_gpu_active_ns = 0;
-        for l in &mut self.layers {
-            l.reset_counters();
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GpuTimestampProfile {
-    pub decode_k1: GpuPhaseBucket,
-    pub verify: GpuPhaseBucket,
-    pub layers_all: Vec<LayerGpuTiming>,
-    pub lm_head_mode: String,
-    pub draft_steps: u64,
-    pub draft_backbone_ns: u64,
-    pub draft_head_ns: u64,
-    pub draft_head_mode: String,
-}
-
-impl GpuTimestampProfile {
-    pub(super) fn for_blocks(blocks: &[BlockWeightPtrs]) -> Self {
-        let template = init_layer_gpu_timings(blocks);
-        Self {
-            decode_k1: GpuPhaseBucket {
-                layers: template.clone(),
-                ..Default::default()
-            },
-            verify: GpuPhaseBucket {
-                layers: template.clone(),
-                ..Default::default()
-            },
-            layers_all: template,
-            lm_head_mode: String::new(),
-            draft_steps: 0,
-            draft_backbone_ns: 0,
-            draft_head_ns: 0,
-            draft_head_mode: String::new(),
-        }
-    }
-
-    pub fn reset_counters(&mut self) {
-        self.decode_k1.reset_counters();
-        self.verify.reset_counters();
-        for l in &mut self.layers_all {
-            l.reset_counters();
-        }
-        self.lm_head_mode.clear();
-        self.draft_steps = 0;
-        self.draft_backbone_ns = 0;
-        self.draft_head_ns = 0;
-        self.draft_head_mode.clear();
-    }
-}
-
-fn init_layer_gpu_timings(blocks: &[BlockWeightPtrs]) -> Vec<LayerGpuTiming> {
+pub(super) fn init_layer_gpu_timings(blocks: &[BlockWeightPtrs]) -> Vec<LayerGpuTiming> {
     let mut out = Vec::with_capacity(blocks.len());
     for (idx, b) in blocks.iter().enumerate() {
         let (kind, expert_layer) = match b {
@@ -782,110 +615,6 @@ fn init_layer_gpu_timings(blocks: &[BlockWeightPtrs]) -> Vec<LayerGpuTiming> {
         });
     }
     out
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct Mistral5GpuPhasesUs {
-    pub decode_k1_steps: u64,
-    pub verify_steps: u64,
-    pub draft_steps: u64,
-    pub gdp_linear_us: f64,
-    pub gdp_scan_us: f64,
-    pub sdsa_us: f64,
-    pub shexp_us: f64,
-    pub mlp_us: f64,
-    pub moe_router_us: f64,
-    pub moe_gpu_us: f64,
-    pub moe_finish_us: f64,
-    pub bell_wait_exposed_us: f64,
-    pub bell_overlapped_us: f64,
-    pub lm_head_us: f64,
-    pub lm_head_mode: String,
-    pub draft_backbone_us: f64,
-    pub draft_head_us: f64,
-    pub draft_head_mode: String,
-    pub sampler_us: f64,
-    pub step_gpu_total_us: f64,
-    pub step_gpu_active_us: f64,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct Mistral5LayerProfileEntry {
-    pub block_idx: usize,
-    pub kind: String,
-    pub expert_layer: Option<usize>,
-    pub calls: u64,
-    pub gdp_linear_us: f64,
-    pub gdp_scan_us: f64,
-    pub sdsa_us: f64,
-    pub shexp_us: f64,
-    pub mlp_us: f64,
-    pub moe_router_us: f64,
-    pub moe_gpu_us: f64,
-    pub bell_wait_exposed_us: f64,
-    pub bell_overlapped_us: f64,
-    pub moe_finish_us: f64,
-    pub total_us: f64,
-    pub max_total_us: f64,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct ExpertLayerMapEntry {
-    pub expert_layer: usize,
-    pub block_idx: usize,
-    pub role: String,
-    pub vram_slots: usize,
-    pub total_experts: usize,
-    pub all_resident: bool,
-    pub decode_vram_hits: u64,
-    pub decode_ram_hits: u64,
-    pub decode_disk_misses: u64,
-    pub decode_vram_hit_pct: f64,
-    pub total_vram_hits: u64,
-    pub total_ram_hits: u64,
-    pub total_disk_misses: u64,
-    pub promotions: u64,
-    pub evictions: u64,
-    pub disk_fallback_ms: f64,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct Mistral5RooflineDetail {
-    pub mem_clock_khz: i32,
-    pub mem_bus_width_bits: i32,
-    pub vram_roofline_gb_s: f64,
-    pub achieved_vram_gb_s_gpu_active: f64,
-    pub achieved_vram_gb_s_wall: f64,
-    pub vram_roofline_util_pct: f64,
-    pub achieved_cpu_bell_gb_s: f64,
-    pub avg_gpu_bytes_per_step: u64,
-    pub total_gpu_bytes: u64,
-    pub decode_steps: u64,
-    pub sum_step_gpu_active_ns: u64,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-pub struct Mistral5VheadStats {
-    pub vhead_steps: u64,
-    pub vhead_cols: u64,
-    pub vhead_fallback_steps: u64,
-    pub vhead_fallback_cols: u64,
-    pub vhead_rescored_rows_total: u64,
-    pub vhead_avg_rescored_rows: f64,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct Mistral5ProfileDetail {
-    pub profile_timestamps_enabled: bool,
-    pub gpu_phases: Mistral5GpuPhasesUs,
-    pub raw_timestamps: GpuTimestampProfile,
-    pub layers: Vec<Mistral5LayerProfileEntry>,
-    pub expert_map: Vec<ExpertLayerMapEntry>,
-    pub roofline: Mistral5RooflineDetail,
-    pub vhead: Mistral5VheadStats,
-    pub decode_wall_ns: u64,
-    pub bell_bytes: u64,
-    pub bell_busy_ns: u64,
 }
 
 pub(super) struct WidePrefillLoan {
@@ -1741,12 +1470,20 @@ impl Mistral5Model {
                 .saturating_add(prefill_staging_disk)
                 .saturating_add(decode_staging_disk);
             let total_ram_hits = total_tel.total_cpu_misses.saturating_sub(total_disk_misses);
+            let ram_mapped_experts = (0..total_experts)
+                .filter(|&e| {
+                    self.expert_store
+                        .locate(l, e)
+                        .is_ok_and(|c| self.expert_store.is_chunk_mapped(c.chunk_idx))
+                })
+                .count();
             expert_map.push(ExpertLayerMapEntry {
                 expert_layer: l,
                 block_idx,
                 role: role.to_string(),
                 vram_slots: self.expert_cache.layer_slots(l).unwrap_or(0),
                 total_experts,
+                ram_mapped_experts,
                 all_resident: self.expert_cache.is_layer_all_resident(l),
                 decode_vram_hits: decode_tel.total_vram_hits,
                 decode_ram_hits,
@@ -2473,6 +2210,23 @@ impl ModelBackend for Mistral5Model {
             + self.vision_host_weights_bytes()
             + self.warm_dense_bundle.shadow_bytes()
             + self.pinned_staging_host_bytes()
+    }
+
+    fn set_profile_timestamps(&mut self, enabled: bool) -> bool {
+        Mistral5Model::set_profile_timestamps(self, enabled);
+        Mistral5Model::profile_timestamps_enabled(self)
+    }
+
+    fn profile_timestamps_enabled(&self) -> bool {
+        Mistral5Model::profile_timestamps_enabled(self)
+    }
+
+    fn profile_detail(&self) -> Option<ModelProfileDetail> {
+        Some(Mistral5Model::profile_detail(self))
+    }
+
+    fn reset_profile_detail(&mut self) {
+        Mistral5Model::reset_profile(self);
     }
 
     fn as_speculative(&mut self) -> Option<&mut dyn SpeculativeBackend> {

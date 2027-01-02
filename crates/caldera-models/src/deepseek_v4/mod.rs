@@ -9,10 +9,12 @@ pub mod vision;
 pub use cpu_ref::CpuDeepSeekV4Ref;
 
 use crate::backend::{
-    DraftProposal, EncodedMedia, EncodedMediaSpan, ForwardStepOutput, MediaInput, ModelBackend,
-    ModelTopology, ParkedRunningStateBlob, PlannedMedia, PosEncodingKind, PrefillChunkOptions,
-    PrefixParkable, SideTableSchema, SpeculativeBackend, StepBatchItem, VerifyOutcome,
-    VisionBackend, VramShrinkable, WarmRamStandby, compute_argmax_and_pmax,
+    DraftProposal, EncodedMedia, EncodedMediaSpan, ForwardStepOutput, GpuTimestampProfile,
+    LayerGpuTiming, MediaInput, ModelBackend, ModelExpertLayerMap, ModelGpuPhaseBreakdown,
+    ModelLayerTiming, ModelProfileDetail, ModelRooflineStats, ModelTopology, ModelVHeadStats,
+    ParkedRunningStateBlob, PlannedMedia, PosEncodingKind, PrefillChunkOptions, PrefixParkable,
+    SideTableSchema, SpeculativeBackend, StepBatchItem, VerifyOutcome, VisionBackend,
+    VramShrinkable, WarmRamStandby, compute_argmax_and_pmax,
 };
 use crate::common::arena_host::{
     HostTokenEmbd, decide_host_load_tightness, reclaim_expert_sbs, usable_live_vmm_slabs,
@@ -23,8 +25,8 @@ use crate::common::moe::{
 use crate::common::vision::{VisionEmbeddingCache, decode_image_bytes};
 use crate::deepseek_v4::dspark::Ds41DSparkDrafter;
 use crate::deepseek_v4::forward::{
-    DS41_MAX_PREFILL_CHUNK, Ds41ForwardScratch, run_contiguous_forward,
-    run_multi_slot_decode_forward,
+    DS41_MAX_PREFILL_CHUNK, DS41_STAMPS_PER_LAYER, Ds41DecodeStepMetrics, Ds41ForwardScratch,
+    ds41_decode_stamp_count, run_contiguous_forward, run_multi_slot_decode_forward,
 };
 use crate::deepseek_v4::kv::{
     DS41_PARK_PAGE_TOKENS, DS41_SWA_SLACK, Ds41PagedKvManager, Ds41WarmSlotSnapshot,
@@ -305,6 +307,13 @@ pub struct DeepSeekV4Model {
     model_config: ModelConfig,
     topology: ModelTopology,
     phase_profile: DeepSeekV4PhaseProfile,
+    profile_timestamps: bool,
+    gpu_ts_profile: GpuTimestampProfile,
+    decode_dense_read_bytes: u64,
+    decode_gpu_bytes_total: u64,
+    decode_ts_gpu_bytes_total: u64,
+    decode_byte_steps: u64,
+    decode_wall_ns: u64,
     dspark_draft_ns: u64,
     dspark_calls: u64,
     dspark_drafted_tokens: u64,
@@ -585,6 +594,26 @@ impl DeepSeekV4Model {
         };
 
         phase_profile.load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let decode_dense_read_bytes = dense.decode_read_bytes(engram.is_some());
+        let layer_templates: Vec<LayerGpuTiming> = (0..meta.num_layers)
+            .map(|l| {
+                let has_csa = meta.compress_ratios[l] > 0;
+                let has_eng = meta.engram_slot(l).is_some();
+                let kind = match (has_csa, has_eng) {
+                    (true, true) => "mla_csa_engram_moe",
+                    (true, false) => "mla_csa_moe",
+                    (false, true) => "mla_swa_engram_moe",
+                    (false, false) => "mla_swa_moe",
+                };
+                LayerGpuTiming {
+                    block_idx: l,
+                    kind: kind.to_string(),
+                    expert_layer: Some(l),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let gpu_ts_profile = GpuTimestampProfile::from_layers(layer_templates);
 
         Ok(Self {
             rt,
@@ -595,6 +624,13 @@ impl DeepSeekV4Model {
             model_config,
             topology,
             phase_profile,
+            profile_timestamps: false,
+            gpu_ts_profile,
+            decode_dense_read_bytes,
+            decode_gpu_bytes_total: 0,
+            decode_ts_gpu_bytes_total: 0,
+            decode_byte_steps: 0,
+            decode_wall_ns: 0,
             dspark_draft_ns: 0,
             dspark_calls: 0,
             dspark_drafted_tokens: 0,
@@ -763,9 +799,397 @@ impl DeepSeekV4Model {
         self.experts.decode_pcie_ns = 0;
         self.experts.decode_cpu_ns = 0;
         self.experts.decode_fileg_ns = 0;
+        self.experts.layer_decode_vram_hits.fill(0);
+        self.experts.layer_decode_ram_hits.fill(0);
+        self.experts.layer_decode_disk_misses.fill(0);
+        self.experts.layer_total_vram_hits.fill(0);
+        self.experts.layer_total_ram_hits.fill(0);
+        self.experts.layer_total_disk_misses.fill(0);
+        self.experts.layer_disk_fallback_ns.fill(0);
+        self.experts.layer_evictions.fill(0);
+        self.experts.bell.reset_timing_stats();
+        self.gpu_ts_profile.reset_counters();
+        self.decode_gpu_bytes_total = 0;
+        self.decode_ts_gpu_bytes_total = 0;
+        self.decode_byte_steps = 0;
+        self.decode_wall_ns = 0;
         self.dspark_draft_ns = 0;
         self.dspark_calls = 0;
         self.dspark_drafted_tokens = 0;
+    }
+
+    pub fn set_profile_timestamps(&mut self, enabled: bool) {
+        self.profile_timestamps = enabled;
+    }
+
+    pub fn profile_timestamps_enabled(&self) -> bool {
+        self.profile_timestamps
+    }
+
+    fn lm_head_mode_label(&self) -> &'static str {
+        match self.dense.output_weight.dtype {
+            Ds41MatrixDType::Q6K => "exact_q6k",
+            Ds41MatrixDType::Q8_0 => "exact_q8_0",
+            Ds41MatrixDType::Q5K => "exact_q5k",
+            Ds41MatrixDType::Bf16 => "exact_bf16",
+            Ds41MatrixDType::F16 => "exact_f16",
+            Ds41MatrixDType::F32 => "exact_f32",
+        }
+    }
+
+    fn record_decode_step_metrics(
+        &mut self,
+        is_verify: bool,
+        wall_ns: u64,
+        metrics: &Ds41DecodeStepMetrics,
+    ) {
+        let step_gpu_bytes = self
+            .decode_dense_read_bytes
+            .saturating_add(self.lora.slab.len() as u64)
+            .saturating_add(metrics.hit_exl3_bytes)
+            .saturating_add(metrics.kv_read_bytes);
+        self.decode_wall_ns = self.decode_wall_ns.saturating_add(wall_ns);
+        self.decode_gpu_bytes_total = self.decode_gpu_bytes_total.saturating_add(step_gpu_bytes);
+        self.decode_byte_steps = self.decode_byte_steps.saturating_add(1);
+
+        let Some(ref stamps) = metrics.timestamps else {
+            return;
+        };
+        let n_layers = self.meta.num_layers;
+        if stamps.len() < ds41_decode_stamp_count(n_layers) {
+            return;
+        }
+        self.decode_ts_gpu_bytes_total = self
+            .decode_ts_gpu_bytes_total
+            .saturating_add(step_gpu_bytes);
+
+        let mut step_sdsa = 0u64;
+        let mut step_shexp = 0u64;
+        let mut step_mlp = 0u64;
+        let mut step_moe_router = 0u64;
+        let mut step_moe_gpu = 0u64;
+        let mut step_bell_exposed = 0u64;
+        let mut step_moe_finish = 0u64;
+
+        for l in 0..n_layers {
+            let base = l * DS41_STAMPS_PER_LAYER;
+            let s = &stamps[base..base + DS41_STAMPS_PER_LAYER];
+            let mlp_ns = s[1]
+                .saturating_sub(s[0])
+                .saturating_add(s[3].saturating_sub(s[2]));
+            let sdsa_ns = s[2].saturating_sub(s[1]);
+            let moe_router_ns = s[4]
+                .saturating_sub(s[3])
+                .saturating_add(s[6].saturating_sub(s[5]));
+            let shexp_ns = s[5].saturating_sub(s[4]);
+            let moe_gpu_ns = s[7].saturating_sub(s[6]);
+            let bell_exposed_ns = s[8].saturating_sub(s[7]);
+            let moe_finish_ns = s[9].saturating_sub(s[8]);
+            let blk_total = s[9].saturating_sub(s[0]);
+
+            step_mlp = step_mlp.saturating_add(mlp_ns);
+            step_sdsa = step_sdsa.saturating_add(sdsa_ns);
+            step_moe_router = step_moe_router.saturating_add(moe_router_ns);
+            step_shexp = step_shexp.saturating_add(shexp_ns);
+            step_moe_gpu = step_moe_gpu.saturating_add(moe_gpu_ns);
+            step_bell_exposed = step_bell_exposed.saturating_add(bell_exposed_ns);
+            step_moe_finish = step_moe_finish.saturating_add(moe_finish_ns);
+
+            let update_layer = |lt: &mut LayerGpuTiming| {
+                lt.calls += 1;
+                lt.sdsa.record(sdsa_ns);
+                lt.shexp.record(shexp_ns);
+                lt.mlp.record(mlp_ns);
+                lt.moe_router.record(moe_router_ns);
+                lt.moe_gpu.record(moe_gpu_ns);
+                lt.bell_wait_exposed.record(bell_exposed_ns);
+                lt.moe_finish.record(moe_finish_ns);
+                lt.total.record(blk_total);
+            };
+            if let Some(lt) = self.gpu_ts_profile.layers_all.get_mut(l) {
+                update_layer(lt);
+            }
+            let bucket_layers = if is_verify {
+                &mut self.gpu_ts_profile.verify.layers
+            } else {
+                &mut self.gpu_ts_profile.decode_k1.layers
+            };
+            if let Some(lt) = bucket_layers.get_mut(l) {
+                update_layer(lt);
+            }
+        }
+
+        let tail = n_layers * DS41_STAMPS_PER_LAYER;
+        let lm_head_ns = stamps[tail + 2].saturating_sub(stamps[tail + 1]);
+        let t_step_start = if n_layers > 0 {
+            stamps[0]
+        } else {
+            stamps[tail + 1]
+        };
+        let step_total_ns = stamps[tail + 2].saturating_sub(t_step_start);
+        let step_active_ns = step_total_ns.saturating_sub(step_bell_exposed);
+
+        let bucket = if is_verify {
+            &mut self.gpu_ts_profile.verify
+        } else {
+            &mut self.gpu_ts_profile.decode_k1
+        };
+        bucket.steps += 1;
+        bucket.sdsa_ns = bucket.sdsa_ns.saturating_add(step_sdsa);
+        bucket.shexp_ns = bucket.shexp_ns.saturating_add(step_shexp);
+        bucket.mlp_ns = bucket.mlp_ns.saturating_add(step_mlp);
+        bucket.moe_router_ns = bucket.moe_router_ns.saturating_add(step_moe_router);
+        bucket.moe_gpu_ns = bucket.moe_gpu_ns.saturating_add(step_moe_gpu);
+        bucket.moe_finish_ns = bucket.moe_finish_ns.saturating_add(step_moe_finish);
+        bucket.bell_wait_exposed_ns = bucket
+            .bell_wait_exposed_ns
+            .saturating_add(step_bell_exposed);
+        bucket.lm_head_ns = bucket.lm_head_ns.saturating_add(lm_head_ns);
+        bucket.step_gpu_total_ns = bucket.step_gpu_total_ns.saturating_add(step_total_ns);
+        bucket.step_gpu_active_ns = bucket.step_gpu_active_ns.saturating_add(step_active_ns);
+        self.gpu_ts_profile.lm_head_mode = self.lm_head_mode_label().to_string();
+    }
+
+    fn record_dspark_timestamps(&mut self, draft_ts: Option<(u64, u64)>) {
+        if let Some((backbone_ns, head_ns)) = draft_ts {
+            self.gpu_ts_profile.draft_steps = self.gpu_ts_profile.draft_steps.saturating_add(1);
+            self.gpu_ts_profile.draft_backbone_ns = self
+                .gpu_ts_profile
+                .draft_backbone_ns
+                .saturating_add(backbone_ns);
+            self.gpu_ts_profile.draft_head_ns =
+                self.gpu_ts_profile.draft_head_ns.saturating_add(head_ns);
+            self.gpu_ts_profile.draft_head_mode = "dspark_markov_conf".to_string();
+        }
+    }
+
+    pub fn profile_detail(&self) -> ModelProfileDetail {
+        let k1 = &self.gpu_ts_profile.decode_k1;
+        let ver = &self.gpu_ts_profile.verify;
+        let ts_steps = k1.steps.saturating_add(ver.steps);
+        let avg_step_us = |a: u64, b: u64| -> f64 {
+            if ts_steps == 0 {
+                0.0
+            } else {
+                a.saturating_add(b) as f64 / (ts_steps as f64 * 1000.0)
+            }
+        };
+        let draft_steps = if self.gpu_ts_profile.draft_steps > 0 {
+            self.gpu_ts_profile.draft_steps
+        } else {
+            self.dspark_calls
+        };
+        let (draft_backbone_us, draft_head_us) = if self.gpu_ts_profile.draft_steps > 0 {
+            let ds = self.gpu_ts_profile.draft_steps as f64 * 1000.0;
+            (
+                self.gpu_ts_profile.draft_backbone_ns as f64 / ds,
+                self.gpu_ts_profile.draft_head_ns as f64 / ds,
+            )
+        } else if self.dspark_calls > 0 {
+            (
+                self.dspark_draft_ns as f64 / (self.dspark_calls as f64 * 1000.0),
+                0.0,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+
+        let lm_head_mode = if self.gpu_ts_profile.lm_head_mode.is_empty() {
+            self.lm_head_mode_label().to_string()
+        } else {
+            self.gpu_ts_profile.lm_head_mode.clone()
+        };
+        let draft_head_mode = if !self.gpu_ts_profile.draft_head_mode.is_empty() {
+            self.gpu_ts_profile.draft_head_mode.clone()
+        } else if self.dspark.is_some() {
+            "dspark_markov_conf".to_string()
+        } else {
+            String::new()
+        };
+
+        let gpu_phases = ModelGpuPhaseBreakdown {
+            decode_k1_steps: k1.steps,
+            verify_steps: ver.steps,
+            draft_steps,
+            gdp_linear_us: 0.0,
+            gdp_scan_us: 0.0,
+            sdsa_us: avg_step_us(k1.sdsa_ns, ver.sdsa_ns),
+            shexp_us: avg_step_us(k1.shexp_ns, ver.shexp_ns),
+            mlp_us: avg_step_us(k1.mlp_ns, ver.mlp_ns),
+            moe_router_us: avg_step_us(k1.moe_router_ns, ver.moe_router_ns),
+            moe_gpu_us: avg_step_us(k1.moe_gpu_ns, ver.moe_gpu_ns),
+            moe_finish_us: avg_step_us(k1.moe_finish_ns, ver.moe_finish_ns),
+            bell_wait_exposed_us: avg_step_us(k1.bell_wait_exposed_ns, ver.bell_wait_exposed_ns),
+            bell_overlapped_us: avg_step_us(k1.bell_overlapped_ns, ver.bell_overlapped_ns),
+            lm_head_us: avg_step_us(k1.lm_head_ns, ver.lm_head_ns),
+            lm_head_mode,
+            draft_backbone_us,
+            draft_head_us,
+            draft_head_mode,
+            sampler_us: 0.0,
+            step_gpu_total_us: avg_step_us(k1.step_gpu_total_ns, ver.step_gpu_total_ns),
+            step_gpu_active_us: avg_step_us(k1.step_gpu_active_ns, ver.step_gpu_active_ns),
+        };
+
+        let layers: Vec<ModelLayerTiming> = self
+            .gpu_ts_profile
+            .layers_all
+            .iter()
+            .map(LayerGpuTiming::to_profile_entry)
+            .collect();
+
+        let num_layers = self.meta.num_layers;
+        let total_experts = self.meta.num_experts;
+        let mut expert_map = Vec::with_capacity(num_layers);
+        for l in 0..num_layers {
+            let vram_slots = self.experts.expert_cache.layer_slots(l).unwrap_or(0);
+            let all_resident = self.experts.expert_cache.is_layer_all_resident(l);
+            let ram_mapped_experts = (0..total_experts)
+                .filter(|&e| {
+                    self.experts
+                        .expert_store
+                        .locate(l, e)
+                        .is_ok_and(|c| self.experts.expert_store.is_chunk_mapped(c.chunk_idx))
+                })
+                .count();
+            let decode_vram_hits = self
+                .experts
+                .layer_decode_vram_hits
+                .get(l)
+                .copied()
+                .unwrap_or(0);
+            let decode_ram_hits = self
+                .experts
+                .layer_decode_ram_hits
+                .get(l)
+                .copied()
+                .unwrap_or(0);
+            let decode_disk_misses = self
+                .experts
+                .layer_decode_disk_misses
+                .get(l)
+                .copied()
+                .unwrap_or(0);
+            let decode_tot = decode_vram_hits
+                .saturating_add(decode_ram_hits)
+                .saturating_add(decode_disk_misses);
+            let decode_vram_hit_pct = if decode_tot > 0 {
+                (decode_vram_hits as f64 / decode_tot as f64) * 100.0
+            } else if all_resident {
+                100.0
+            } else {
+                0.0
+            };
+            let total_vram_hits = self
+                .experts
+                .layer_total_vram_hits
+                .get(l)
+                .copied()
+                .unwrap_or(0);
+            let total_ram_hits = self
+                .experts
+                .layer_total_ram_hits
+                .get(l)
+                .copied()
+                .unwrap_or(0);
+            let total_disk_misses = self
+                .experts
+                .layer_total_disk_misses
+                .get(l)
+                .copied()
+                .unwrap_or(0);
+            let promotions = self
+                .experts
+                .expert_cache
+                .layer_telemetry(l)
+                .map_or(0, |t| t.total_h2d_promotions);
+            let evictions = self.experts.layer_evictions.get(l).copied().unwrap_or(0);
+            let disk_fallback_ms = self
+                .experts
+                .layer_disk_fallback_ns
+                .get(l)
+                .copied()
+                .unwrap_or(0) as f64
+                / 1e6;
+            expert_map.push(ModelExpertLayerMap {
+                expert_layer: l,
+                block_idx: l,
+                role: "backbone".to_string(),
+                vram_slots,
+                total_experts,
+                ram_mapped_experts,
+                all_resident,
+                decode_vram_hits,
+                decode_ram_hits,
+                decode_disk_misses,
+                decode_vram_hit_pct,
+                total_vram_hits,
+                total_ram_hits,
+                total_disk_misses,
+                promotions,
+                evictions,
+                disk_fallback_ms,
+            });
+        }
+
+        let bell_timing = self.experts.bell.timing_stats();
+        let bell_bytes = bell_timing.total_bytes_processed;
+        let bell_busy_ns = bell_timing.total_busy_ns;
+        let achieved_cpu_bell_gb_s = if bell_busy_ns > 0 {
+            (bell_bytes as f64 / (bell_busy_ns as f64 * 1e-9)) / 1e9
+        } else {
+            0.0
+        };
+
+        let sum_step_gpu_active_ns = k1.step_gpu_active_ns.saturating_add(ver.step_gpu_active_ns);
+        let total_gpu_bytes = self.decode_gpu_bytes_total;
+        let ts_gpu_bytes = self.decode_ts_gpu_bytes_total;
+        let decode_steps = self.decode_byte_steps;
+        let avg_gpu_bytes_per_step = total_gpu_bytes.checked_div(decode_steps).unwrap_or(0);
+        let vram_roofline_gb_s = self.rt.info.vram_roofline_gb_s();
+        let achieved_vram_gb_s_gpu_active = if sum_step_gpu_active_ns > 0 {
+            (ts_gpu_bytes as f64 / (sum_step_gpu_active_ns as f64 * 1e-9)) / 1e9
+        } else {
+            0.0
+        };
+        let achieved_vram_gb_s_wall = if self.decode_wall_ns > 0 {
+            (total_gpu_bytes as f64 / (self.decode_wall_ns as f64 * 1e-9)) / 1e9
+        } else {
+            0.0
+        };
+        let vram_roofline_util_pct =
+            if vram_roofline_gb_s > 0.0 && achieved_vram_gb_s_gpu_active > 0.0 {
+                100.0 * achieved_vram_gb_s_gpu_active / vram_roofline_gb_s
+            } else {
+                0.0
+            };
+
+        let roofline = ModelRooflineStats {
+            mem_clock_khz: self.rt.info.mem_clock_khz,
+            mem_bus_width_bits: self.rt.info.mem_bus_width_bits,
+            vram_roofline_gb_s,
+            achieved_vram_gb_s_gpu_active,
+            achieved_vram_gb_s_wall,
+            vram_roofline_util_pct,
+            achieved_cpu_bell_gb_s,
+            avg_gpu_bytes_per_step,
+            total_gpu_bytes,
+            decode_steps,
+            sum_step_gpu_active_ns,
+        };
+
+        ModelProfileDetail {
+            profile_timestamps_enabled: self.profile_timestamps,
+            gpu_phases,
+            raw_timestamps: self.gpu_ts_profile.clone(),
+            layers,
+            expert_map,
+            roofline,
+            vhead: ModelVHeadStats::default(),
+            decode_wall_ns: self.decode_wall_ns,
+            bell_bytes,
+            bell_busy_ns,
+        }
     }
 
     pub fn swap_lora(&mut self, path: Option<&Path>, scale: f32) -> Result<(), ModelError> {
@@ -797,11 +1221,14 @@ impl DeepSeekV4Model {
     ) -> Result<DeepSeekV4ForwardOutput, ModelError> {
         self.ensure_not_demoted()?;
         self.spec_pending[seq_slot] = None;
+        let is_dec = tokens.len() <= 8 && media.is_empty();
+        let t_step = Instant::now();
+        let rec_ts = self.profile_timestamps && is_dec;
         let scr = self
             .scratch
             .as_mut()
             .ok_or_else(|| ModelError::InvalidConfig("model scratch unallocated".into()))?;
-        let (step, all_logits, layers) = run_contiguous_forward(
+        let (step, all_logits, layers, metrics) = run_contiguous_forward(
             &self.rt,
             &self.ds41_kernels,
             &self.sm89_kernels,
@@ -821,13 +1248,21 @@ impl DeepSeekV4Model {
             seq_slot,
             tokens,
             media,
-            tokens.len() <= 8 && media.is_empty(),
+            is_dec,
             true,
             false,
             true,
+            rec_ts,
             tap,
             self.cancel_flag.as_deref(),
         )?;
+        if is_dec {
+            self.record_decode_step_metrics(
+                tokens.len() > 1,
+                t_step.elapsed().as_nanos() as u64,
+                &metrics,
+            );
+        }
         Ok(DeepSeekV4ForwardOutput {
             logits: all_logits,
             argmax_token: step.argmax_token,
@@ -1035,12 +1470,15 @@ impl DeepSeekV4Model {
         let want_a = max_new_a.saturating_sub(1).min(3);
         let want_b = max_new_b.saturating_sub(1).min(3);
 
+        let rec_ts = self.profile_timestamps;
+        let mut draft_ts_a = None;
+        let mut draft_ts_b = None;
         let (drafts_a, drafts_b) = if let Some(ref mut dsp) = self.dspark
             && dsp.is_resident()
         {
             let da = if want_a > 0 && pos_a > 0 {
                 let t_d = Instant::now();
-                let (toks, _) = dsp.draft_chain(
+                let (toks, _, dts) = dsp.draft_chain(
                     &self.rt,
                     &self.ds41_kernels,
                     &self.sm89_kernels,
@@ -1053,7 +1491,9 @@ impl DeepSeekV4Model {
                     pos_a,
                     tok_a,
                     want_a,
+                    rec_ts,
                 )?;
+                draft_ts_a = dts;
                 self.dspark_draft_ns = self
                     .dspark_draft_ns
                     .saturating_add(t_d.elapsed().as_nanos() as u64);
@@ -1066,7 +1506,7 @@ impl DeepSeekV4Model {
             };
             let db = if want_b > 0 && pos_b > 0 {
                 let t_d = Instant::now();
-                let (toks, _) = dsp.draft_chain(
+                let (toks, _, dts) = dsp.draft_chain(
                     &self.rt,
                     &self.ds41_kernels,
                     &self.sm89_kernels,
@@ -1079,7 +1519,9 @@ impl DeepSeekV4Model {
                     pos_b,
                     tok_b,
                     want_b,
+                    rec_ts,
                 )?;
+                draft_ts_b = dts;
                 self.dspark_draft_ns = self
                     .dspark_draft_ns
                     .saturating_add(t_d.elapsed().as_nanos() as u64);
@@ -1094,6 +1536,8 @@ impl DeepSeekV4Model {
         } else {
             (Vec::new(), Vec::new())
         };
+        self.record_dspark_timestamps(draft_ts_a);
+        self.record_dspark_timestamps(draft_ts_b);
 
         let mut ver_a = Vec::with_capacity(1 + drafts_a.len());
         ver_a.push(tok_a);
@@ -1102,11 +1546,12 @@ impl DeepSeekV4Model {
         ver_b.push(tok_b);
         ver_b.extend_from_slice(&drafts_b);
 
+        let t_step = Instant::now();
         let scr = self
             .scratch
             .as_mut()
             .ok_or_else(|| ModelError::InvalidConfig("model scratch unallocated".into()))?;
-        let (all_logits, _, _) = run_multi_slot_decode_forward(
+        let (all_logits, _, _, metrics) = run_multi_slot_decode_forward(
             &self.rt,
             &self.ds41_kernels,
             &self.sm89_kernels,
@@ -1125,8 +1570,14 @@ impl DeepSeekV4Model {
             scr,
             &[(slot_a, &ver_a), (slot_b, &ver_b)],
             true,
+            rec_ts,
             self.cancel_flag.as_deref(),
         )?;
+        self.record_decode_step_metrics(
+            ver_a.len() > 1 || ver_b.len() > 1,
+            t_step.elapsed().as_nanos() as u64,
+            &metrics,
+        );
 
         let v = self.meta.vocab_size;
         let accept_slot = |row_offset: usize,
@@ -1502,7 +1953,7 @@ impl ModelBackend for DeepSeekV4Model {
             .ok_or_else(|| ModelError::InvalidConfig("model scratch unallocated".into()))?;
         let need_logits = opts.want_logits || !banned_tokens.is_empty();
         let mut no_tap = EagerDebugTap::disabled();
-        let (mut step, _, _) = run_contiguous_forward(
+        let (mut step, _, _, _) = run_contiguous_forward(
             &self.rt,
             &self.ds41_kernels,
             &self.sm89_kernels,
@@ -1526,6 +1977,7 @@ impl ModelBackend for DeepSeekV4Model {
             false,
             need_logits,
             opts.populate_drafter,
+            false,
             &mut no_tap,
             self.cancel_flag.as_deref(),
         )?;
@@ -1556,12 +2008,14 @@ impl ModelBackend for DeepSeekV4Model {
         self.ensure_not_demoted()?;
         self.kv_mgr.validate_slot(seq_slot)?;
         self.spec_pending[seq_slot] = None;
+        let t_step = Instant::now();
+        let rec_ts = self.profile_timestamps;
         let scr = self
             .scratch
             .as_mut()
             .ok_or_else(|| ModelError::InvalidConfig("model scratch unallocated".into()))?;
         let mut no_tap = EagerDebugTap::disabled();
-        let (step, _, _) = run_contiguous_forward(
+        let (step, _, _, metrics) = run_contiguous_forward(
             &self.rt,
             &self.ds41_kernels,
             &self.sm89_kernels,
@@ -1585,9 +2039,11 @@ impl ModelBackend for DeepSeekV4Model {
             false,
             want_logits,
             true,
+            rec_ts,
             &mut no_tap,
             self.cancel_flag.as_deref(),
         )?;
+        self.record_decode_step_metrics(false, t_step.elapsed().as_nanos() as u64, &metrics);
         Ok(step)
     }
 
@@ -1644,11 +2100,13 @@ impl ModelBackend for DeepSeekV4Model {
                     .zip(tok_storage.iter())
                     .map(|(it, tk)| (it.seq_slot, tk.as_slice()))
                     .collect();
+                let t_step = Instant::now();
+                let rec_ts = self.profile_timestamps;
                 let scr = self
                     .scratch
                     .as_mut()
                     .ok_or_else(|| ModelError::InvalidConfig("model scratch unallocated".into()))?;
-                let (all_logits, hits, misses) = run_multi_slot_decode_forward(
+                let (all_logits, hits, misses, metrics) = run_multi_slot_decode_forward(
                     &self.rt,
                     &self.ds41_kernels,
                     &self.sm89_kernels,
@@ -1667,8 +2125,14 @@ impl ModelBackend for DeepSeekV4Model {
                     scr,
                     &spans,
                     true,
+                    rec_ts,
                     self.cancel_flag.as_deref(),
                 )?;
+                self.record_decode_step_metrics(
+                    false,
+                    t_step.elapsed().as_nanos() as u64,
+                    &metrics,
+                );
                 let v = self.meta.vocab_size;
                 for (i, item) in group.iter().enumerate() {
                     let row = &all_logits[i * v..(i + 1) * v];
@@ -1760,6 +2224,23 @@ impl ModelBackend for DeepSeekV4Model {
             + self.warm_dense_bundle.shadow_bytes()
     }
 
+    fn set_profile_timestamps(&mut self, enabled: bool) -> bool {
+        DeepSeekV4Model::set_profile_timestamps(self, enabled);
+        DeepSeekV4Model::profile_timestamps_enabled(self)
+    }
+
+    fn profile_timestamps_enabled(&self) -> bool {
+        DeepSeekV4Model::profile_timestamps_enabled(self)
+    }
+
+    fn profile_detail(&self) -> Option<ModelProfileDetail> {
+        Some(DeepSeekV4Model::profile_detail(self))
+    }
+
+    fn reset_profile_detail(&mut self) {
+        DeepSeekV4Model::reset_phase_profile(self);
+    }
+
     fn as_speculative(&mut self) -> Option<&mut dyn SpeculativeBackend> {
         Some(self)
     }
@@ -1822,7 +2303,8 @@ impl SpeculativeBackend for DeepSeekV4Model {
             });
         }
         let t_draft = Instant::now();
-        let (tokens, probs) = dsp.draft_chain(
+        let rec_ts = self.profile_timestamps;
+        let (tokens, probs, draft_ts) = dsp.draft_chain(
             &self.rt,
             &self.ds41_kernels,
             &self.sm89_kernels,
@@ -1835,6 +2317,7 @@ impl SpeculativeBackend for DeepSeekV4Model {
             seq_len,
             last_token,
             want,
+            rec_ts,
         )?;
         self.dspark_draft_ns = self
             .dspark_draft_ns
@@ -1843,6 +2326,7 @@ impl SpeculativeBackend for DeepSeekV4Model {
         self.dspark_drafted_tokens = self
             .dspark_drafted_tokens
             .saturating_add(tokens.len() as u64);
+        self.record_dspark_timestamps(draft_ts);
         Ok(DraftProposal::Chain {
             proposal_probs: (!tokens.is_empty()).then_some(probs),
             tokens,
@@ -1881,12 +2365,15 @@ impl SpeculativeBackend for DeepSeekV4Model {
         verify_tokens.push(last_token);
         verify_tokens.extend_from_slice(drafts);
 
+        let t_step = Instant::now();
+        let is_dec = verify_tokens.len() <= 8;
+        let rec_ts = self.profile_timestamps && is_dec;
         let scr = self
             .scratch
             .as_mut()
             .ok_or_else(|| ModelError::InvalidConfig("model scratch unallocated".into()))?;
         let mut no_tap = EagerDebugTap::disabled();
-        let (step, all_logits, _) = run_contiguous_forward(
+        let (step, all_logits, _, metrics) = run_contiguous_forward(
             &self.rt,
             &self.ds41_kernels,
             &self.sm89_kernels,
@@ -1906,13 +2393,21 @@ impl SpeculativeBackend for DeepSeekV4Model {
             seq_slot,
             &verify_tokens,
             &[],
-            verify_tokens.len() <= 8,
+            is_dec,
             true,
             false,
             true,
+            rec_ts,
             &mut no_tap,
             self.cancel_flag.as_deref(),
         )?;
+        if is_dec {
+            self.record_decode_step_metrics(
+                verify_tokens.len() > 1,
+                t_step.elapsed().as_nanos() as u64,
+                &metrics,
+            );
+        }
 
         let v = self.meta.vocab_size;
         let mut accepted_tokens = Vec::with_capacity(drafts.len());

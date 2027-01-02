@@ -27,12 +27,14 @@ use std::path::Path;
 use thiserror::Error;
 
 pub use backend::{
-    DraftProposal, EncodedMedia, EncodedMediaSpan, ForwardStepOutput, GpuSampleSpec, MediaInput,
-    ModelBackend, ModelTopology, ParkedPageBlob, ParkedRunningStateBlob, PlannedMedia,
-    PosEncodingKind, PrefillChunkOptions, PrefixParkable, SideTableSchema, SpeculativeBackend,
-    SplitVerifyCommit, SplitVerifyEval, SplitVerifyMode, StepBatchItem, VerifyOutcome,
-    VisionBackend, VramShrinkable, WarmRamStandby, compute_argmax_and_pmax,
-    find_delimited_media_spans, find_media_spans,
+    DraftProposal, EncodedMedia, EncodedMediaSpan, ForwardStepOutput, GpuPhaseBucket,
+    GpuSampleSpec, GpuTimestampProfile, LayerGpuTiming, MediaInput, ModelBackend,
+    ModelExpertLayerMap, ModelGpuPhaseBreakdown, ModelLayerTiming, ModelProfileDetail,
+    ModelRooflineStats, ModelTopology, ModelVHeadStats, ParkedPageBlob, ParkedRunningStateBlob,
+    PlannedMedia, PosEncodingKind, PrefillChunkOptions, PrefixParkable, SideTableSchema,
+    SpeculativeBackend, SplitVerifyCommit, SplitVerifyEval, SplitVerifyMode, StepBatchItem,
+    SubPhaseTiming, VerifyOutcome, VisionBackend, VramShrinkable, WarmRamStandby,
+    compute_argmax_and_pmax, find_delimited_media_spans, find_media_spans,
 };
 pub use cpu_aux::{CpuEmbedderModel, CpuRerankerModel};
 pub use cpu_backend::{CpuDenseGqaBackend, dequantize_row_to_f32, dot_row_f32};
@@ -50,10 +52,9 @@ pub use hybrid_moe::{
     write_synthetic_qwen4exp_sharded_gguf,
 };
 pub use mistral5::{
-    ExpertLayerMapEntry, GpuPhaseBucket, GpuTimestampProfile, LayerGpuTiming, MemAuditSnapshot,
-    Mistral5GpuPhasesUs, Mistral5LayerProfileEntry, Mistral5LoadOptions, Mistral5Model,
-    Mistral5PhaseProfile, Mistral5ProfileDetail, Mistral5RooflineDetail, Mistral5VheadStats,
-    SubPhaseTiming, capture_mem_audit,
+    ExpertLayerMapEntry, MemAuditSnapshot, Mistral5GpuPhasesUs, Mistral5LayerProfileEntry,
+    Mistral5LoadOptions, Mistral5Model, Mistral5PhaseProfile, Mistral5ProfileDetail,
+    Mistral5RooflineDetail, Mistral5VheadStats, capture_mem_audit,
 };
 pub use mistral5_cpu_ref::{
     BasaltModelConfig, CpuMistral5Ref, Mistral5BlockKind, Mistral5BlockSpec, Mistral5Config,

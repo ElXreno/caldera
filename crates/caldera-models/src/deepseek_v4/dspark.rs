@@ -79,6 +79,7 @@ struct DraftStageLayout {
     pair_w_off: usize,
     tok_out_off: usize,
     conf_out_off: usize,
+    stamps_off: usize,
     total_bytes: usize,
 }
 
@@ -89,13 +90,15 @@ impl DraftStageLayout {
         let pair_w_off = align_up(init_pre_off + bs * hc * 4, TENSOR_ALIGN);
         let tok_out_off = align_up(pair_w_off + 8, TENSOR_ALIGN);
         let conf_out_off = align_up(tok_out_off + bs * 4, TENSOR_ALIGN);
-        let total_bytes = align_up(conf_out_off + bs * 4, 4096).max(4096);
+        let stamps_off = align_up(conf_out_off + bs * 4, TENSOR_ALIGN);
+        let total_bytes = align_up(stamps_off + 32, 4096).max(4096);
         Self {
             init_x_off,
             init_pre_off,
             pair_w_off,
             tok_out_off,
             conf_out_off,
+            stamps_off,
             total_bytes,
         }
     }
@@ -1083,6 +1086,7 @@ impl Ds41DSparkDrafter {
         add(ds41_dspark_markov_scratch_bytes());
         add(bs * 4);
         add(bs * 4);
+        add(32);
         total
     }
 
@@ -1517,7 +1521,7 @@ impl Ds41DSparkDrafter {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn draft_chain(
         &mut self,
         rt: &Arc<CudaRuntime>,
@@ -1532,10 +1536,11 @@ impl Ds41DSparkDrafter {
         seq_len: usize,
         last_token: u32,
         max_depth: usize,
-    ) -> Result<(Vec<u32>, Vec<f32>), ModelError> {
+        record_timestamps: bool,
+    ) -> Result<(Vec<u32>, Vec<f32>, Option<(u64, u64)>), ModelError> {
         let want = max_depth.min(DSPARK_DRAFT_BLOCK_SIZE);
         if want == 0 || seq_len == 0 || seq_slot >= self.slots.len() || !self.is_resident() {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new(), None));
         }
 
         let w_base = self
@@ -1610,6 +1615,7 @@ impl Ds41DSparkDrafter {
         let markov_scr_buf = alloc(markov_scr_bytes);
         let out_toks_buf = alloc(bs * 4);
         let out_confs_buf = alloc(bs * 4);
+        let draft_stamps_buf = alloc(32);
 
         let mask_id = if (self.mask_token_id as usize) < vocab {
             self.mask_token_id
@@ -1669,6 +1675,9 @@ impl Ds41DSparkDrafter {
             let sl_ring_offs = self.slots[seq_slot].ring_offs;
             let sl_pos_offs = self.slots[seq_slot].pos_offs;
 
+            if record_timestamps {
+                ds41.launch_record_globaltimer_u64(s, draft_stamps_buf, 0)?;
+            }
             for b in 0..DS41_DSPARK_STAGES {
                 let st = &self.stages[b];
                 ds41.launch_hc_pre_f32(
@@ -2075,6 +2084,9 @@ impl Ds41DSparkDrafter {
                 )?;
             }
 
+            if record_timestamps {
+                ds41.launch_record_globaltimer_u64(s, draft_stamps_buf, 1)?;
+            }
             ds41.launch_hc_pre_f32(
                 s,
                 Ds41HcPreParams {
@@ -2146,6 +2158,9 @@ impl Ds41DSparkDrafter {
                 )?;
             }
 
+            if record_timestamps {
+                ds41.launch_record_globaltimer_u64(s, draft_stamps_buf, 2)?;
+            }
             rt.copy_dtoh_pinned_async(
                 &mut self.draft_stage_host,
                 ly_st.tok_out_off,
@@ -2160,6 +2175,15 @@ impl Ds41DSparkDrafter {
                 bs * 4,
                 s,
             )?;
+            if record_timestamps {
+                rt.copy_dtoh_pinned_async(
+                    &mut self.draft_stage_host,
+                    ly_st.stamps_off,
+                    draft_stamps_buf,
+                    3 * 8,
+                    s,
+                )?;
+            }
             Ok(())
         })();
         let sync_res = rt.blocking_sync_compute();
@@ -2167,6 +2191,23 @@ impl Ds41DSparkDrafter {
         sync_res?;
 
         let stage_bytes = self.draft_stage_host.as_bytes();
+        let draft_ts = if record_timestamps {
+            let mut st_u64 = [0u64; 3];
+            for (i, &c) in stage_bytes[ly_st.stamps_off..ly_st.stamps_off + 24]
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                st_u64[i] = u64::from_le_bytes(c);
+            }
+            Some((
+                st_u64[1].saturating_sub(st_u64[0]),
+                st_u64[2].saturating_sub(st_u64[1]),
+            ))
+        } else {
+            None
+        };
         let mut tok_i32 = [0i32; DSPARK_DRAFT_BLOCK_SIZE];
         let mut conf_f32 = [0.0f32; DSPARK_DRAFT_BLOCK_SIZE];
         for (i, &c) in stage_bytes[ly_st.tok_out_off..ly_st.tok_out_off + bs * 4]
@@ -2203,7 +2244,7 @@ impl Ds41DSparkDrafter {
             confs.push(1.0);
         }
 
-        Ok((tokens, confs))
+        Ok((tokens, confs, draft_ts))
     }
 }
 

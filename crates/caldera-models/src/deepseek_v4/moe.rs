@@ -912,10 +912,11 @@ pub fn execute_layer_shared_and_hybrid_moe(
     delta_out_ptr: CuDevicePtr,
     num_tokens: usize,
     is_decode: bool,
+    stamp_cfg: Option<(CuDevicePtr, u32)>,
     cancel: Option<&AtomicBool>,
-) -> Result<(), ModelError> {
+) -> Result<u64, ModelError> {
     if num_tokens == 0 {
-        return Ok(());
+        return Ok(0);
     }
     let d = meta.hidden_size;
     let ne = meta.num_experts;
@@ -976,6 +977,9 @@ pub fn execute_layer_shared_and_hybrid_moe(
             shared_ff,
             shexp_limit,
         )?;
+        if let Some((st_dst, st_base)) = stamp_cfg {
+            ds41.launch_record_globaltimer_u64(rt.compute_stream, st_dst, st_base + 5)?;
+        }
 
         let gp = carve_group_scratch(scr.group_scratch_gpu.dev_ptr(), max_groups, n_entries);
         ds41.launch_dspark_build_groups(
@@ -999,6 +1003,9 @@ pub fn execute_layer_shared_and_hybrid_moe(
                 out_zero_floats: 0,
             },
         )?;
+        if let Some((st_dst, st_base)) = stamp_cfg {
+            ds41.launch_record_globaltimer_u64(rt.compute_stream, st_dst, st_base + 6)?;
+        }
         ds41.launch_exl3_grouped_gu_swiglu_gemv(
             rt.compute_stream,
             Ds41Exl3GroupedGuSwigluParams {
@@ -1048,6 +1055,9 @@ pub fn execute_layer_shared_and_hybrid_moe(
                 atomic_accum: true,
             },
         )?;
+        if let Some((st_dst, st_base)) = stamp_cfg {
+            ds41.launch_record_globaltimer_u64(rt.compute_stream, st_dst, st_base + 7)?;
+        }
 
         let t_rb = Instant::now();
         scr.readback_ev.synchronize()?;
@@ -1058,6 +1068,8 @@ pub fn execute_layer_shared_and_hybrid_moe(
         let mut routed_eids: Vec<usize> = Vec::with_capacity(n_entries);
         let mut hit_eids = [0usize; 128];
         let mut n_hit_unique = 0usize;
+        let mut layer_hit_lookups = 0u64;
+        let mut layer_miss_lookups = 0u64;
         {
             let rb_bytes = scr.readback_host.as_bytes();
             for idx in 0..n_entries {
@@ -1075,6 +1087,7 @@ pub fn execute_layer_shared_and_hybrid_moe(
                 if is_res {
                     experts.total_hits += 1;
                     experts.decode_hits += 1;
+                    layer_hit_lookups += 1;
                     if n_hit_unique < hit_eids.len() && !hit_eids[..n_hit_unique].contains(&eid) {
                         hit_eids[n_hit_unique] = eid;
                         n_hit_unique += 1;
@@ -1082,6 +1095,7 @@ pub fn execute_layer_shared_and_hybrid_moe(
                 } else {
                     experts.total_misses += 1;
                     experts.decode_misses += 1;
+                    layer_miss_lookups += 1;
                     cold_groups.entry(eid).or_default().push((tok, wt));
                 }
             }
@@ -1089,6 +1103,18 @@ pub fn execute_layer_shared_and_hybrid_moe(
         experts.decode_hit_experts = experts
             .decode_hit_experts
             .saturating_add(n_hit_unique as u64);
+        if let Some(c) = experts.layer_decode_vram_hits.get_mut(layer_idx) {
+            *c = c.saturating_add(layer_hit_lookups);
+        }
+        if let Some(c) = experts.layer_total_vram_hits.get_mut(layer_idx) {
+            *c = c.saturating_add(layer_hit_lookups);
+        }
+        let mut hit_exl3_bytes = 0u64;
+        for &eid in &hit_eids[..n_hit_unique] {
+            let bkt = experts.rate_buckets_host[layer_idx * ne + eid] as usize;
+            hit_exl3_bytes =
+                hit_exl3_bytes.saturating_add(u64::from(experts.rate_descs_host[bkt].total_bytes));
+        }
 
         if !cold_groups.is_empty() {
             if is_cancelled(cancel) {
@@ -1373,6 +1399,23 @@ pub fn execute_layer_shared_and_hybrid_moe(
                 fileg_ns_accum = fileg_ns_accum.saturating_add(t_fg.elapsed().as_nanos() as u64);
             }
 
+            let disk_lookups: u64 = fileg_misses.iter().map(|m| m.entries.len() as u64).sum();
+            let ram_lookups = layer_miss_lookups.saturating_sub(disk_lookups);
+            if let Some(c) = experts.layer_decode_ram_hits.get_mut(layer_idx) {
+                *c = c.saturating_add(ram_lookups);
+            }
+            if let Some(c) = experts.layer_decode_disk_misses.get_mut(layer_idx) {
+                *c = c.saturating_add(disk_lookups);
+            }
+            if let Some(c) = experts.layer_total_ram_hits.get_mut(layer_idx) {
+                *c = c.saturating_add(ram_lookups);
+            }
+            if let Some(c) = experts.layer_total_disk_misses.get_mut(layer_idx) {
+                *c = c.saturating_add(disk_lookups);
+            }
+            if let Some(c) = experts.layer_disk_fallback_ns.get_mut(layer_idx) {
+                *c = c.saturating_add(fileg_ns_accum);
+            }
             experts.decode_pcie_experts = experts
                 .decode_pcie_experts
                 .saturating_add(pcie_list.len().saturating_sub(pcie_evicted_to_disk) as u64);
@@ -1386,7 +1429,10 @@ pub fn execute_layer_shared_and_hybrid_moe(
         }
 
         maybe_promote_hot_misses(rt, experts, layer_idx, &routed_eids)?;
-        return Ok(());
+        if let Some((st_dst, st_base)) = stamp_cfg {
+            ds41.launch_record_globaltimer_u64(rt.compute_stream, st_dst, st_base + 8)?;
+        }
+        return Ok(hit_exl3_bytes);
     }
 
     let rb_ids_off = 0usize;
@@ -1497,6 +1543,8 @@ pub fn execute_layer_shared_and_hybrid_moe(
 
     scr.readback_ev.synchronize()?;
     let mut cold_groups: BTreeMap<usize, Vec<(usize, f32)>> = BTreeMap::new();
+    let mut pf_hit_lookups = 0u64;
+    let mut pf_miss_lookups = 0u64;
     {
         let rb_bytes = scr.readback_host.as_bytes();
         for idx in 0..n_entries {
@@ -1512,11 +1560,16 @@ pub fn execute_layer_shared_and_hybrid_moe(
             let is_res = experts.expert_ptrs_shadow[layer_idx * ne + eid] != 0;
             if is_res {
                 experts.total_hits += 1;
+                pf_hit_lookups += 1;
             } else {
                 experts.total_misses += 1;
+                pf_miss_lookups += 1;
                 cold_groups.entry(eid).or_default().push((tok, wt));
             }
         }
+    }
+    if let Some(c) = experts.layer_total_vram_hits.get_mut(layer_idx) {
+        *c = c.saturating_add(pf_hit_lookups);
     }
 
     if !cold_groups.is_empty() {
@@ -1524,7 +1577,7 @@ pub fn execute_layer_shared_and_hybrid_moe(
             scr.drain_staging();
             return Err(ModelError::Cancelled);
         }
-        execute_prefill_cold_experts_double_buffered(
+        let (pf_disk_lookups, pf_disk_ns) = execute_prefill_cold_experts_double_buffered(
             rt,
             ds41,
             experts,
@@ -1540,9 +1593,19 @@ pub fn execute_layer_shared_and_hybrid_moe(
             cold_groups,
             cancel,
         )?;
+        let pf_ram_lookups = pf_miss_lookups.saturating_sub(pf_disk_lookups);
+        if let Some(c) = experts.layer_total_ram_hits.get_mut(layer_idx) {
+            *c = c.saturating_add(pf_ram_lookups);
+        }
+        if let Some(c) = experts.layer_total_disk_misses.get_mut(layer_idx) {
+            *c = c.saturating_add(pf_disk_lookups);
+        }
+        if let Some(c) = experts.layer_disk_fallback_ns.get_mut(layer_idx) {
+            *c = c.saturating_add(pf_disk_ns);
+        }
     }
 
-    Ok(())
+    Ok(0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1561,7 +1624,7 @@ fn execute_prefill_cold_experts_double_buffered(
     exl3_limit: f32,
     cold_groups: BTreeMap<usize, Vec<(usize, f32)>>,
     cancel: Option<&AtomicBool>,
-) -> Result<(), ModelError> {
+) -> Result<(u64, u64), ModelError> {
     let max_entries = scr.max_tokens * scr.top_k;
     let max_blob = scr.max_blob_bytes;
     let blob_stride = scr.blob_stride;
@@ -1647,21 +1710,22 @@ fn execute_prefill_cold_experts_double_buffered(
 
         if let Some((guard, w0_end, t_rd)) = initial_g0 {
             let g0_res = guard.wait();
+            let ns0 = t_rd.elapsed().as_nanos() as u64;
             if ram_res.is_ok() {
                 let _ = g0_res?;
-                experts
-                    .disk_fallback
-                    .record_disk_reads(w0_end as u64, t_rd.elapsed().as_nanos() as u64);
+                experts.disk_fallback.record_disk_reads(w0_end as u64, ns0);
             }
             ram_res?;
-            Some(w0_end)
+            Some((w0_end, ns0))
         } else {
             ram_res?;
             None
         }
     };
 
+    let mut total_disk_ns = wave0_loaded_end.map_or(0, |(_, ns)| ns);
     if !disk_cold.is_empty() {
+        let t_drain = Instant::now();
         drain_fileg_waves(
             rt,
             ds41,
@@ -1672,7 +1736,7 @@ fn execute_prefill_cold_experts_double_buffered(
             fg1,
             fileg_dma_ev,
             fileg_in_use,
-            wave0_loaded_end,
+            wave0_loaded_end.map(|(e, _)| e),
             layer_idx,
             fn_in_ptr,
             inter_ptr,
@@ -1689,8 +1753,10 @@ fn execute_prefill_cold_experts_double_buffered(
             true,
             cancel,
         )?;
+        total_disk_ns = total_disk_ns.saturating_add(t_drain.elapsed().as_nanos() as u64);
     }
-    Ok(())
+    let disk_lookups: u64 = disk_cold.iter().map(|m| m.entries.len() as u64).sum();
+    Ok((disk_lookups, total_disk_ns))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1935,6 +2001,13 @@ fn maybe_promote_hot_misses(
         experts.sync_expert_ptrs_to_gpu_async(rt, rt.compute_stream)?;
     }
     if !queued.is_empty() {
+        for op in &queued {
+            if op.evicted_expert_id.is_some()
+                && let Some(c) = experts.layer_evictions.get_mut(op.layer)
+            {
+                *c = c.saturating_add(1);
+            }
+        }
         let _ = schedule_async_promotions_common(
             rt,
             rt.side_stream,

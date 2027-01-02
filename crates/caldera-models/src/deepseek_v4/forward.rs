@@ -31,6 +31,66 @@ pub const DS41_MAX_PREFILL_CHUNK: usize = 512;
 pub const DS41_LOGITS_CHUNK_ROWS: usize = 8;
 pub const DS41_INDEXER_SCORE_SCRATCH_FLOATS: usize = 16 * 1024 * 1024;
 pub const DS41_DECODE_MAX_SPLITS: usize = 16;
+pub const DS41_STAMPS_PER_LAYER: usize = 10;
+
+pub const fn ds41_decode_stamp_count(num_layers: usize) -> usize {
+    num_layers * DS41_STAMPS_PER_LAYER + 8
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Ds41DecodeStepMetrics {
+    pub hit_exl3_bytes: u64,
+    pub kv_read_bytes: u64,
+    pub timestamps: Option<Vec<u64>>,
+}
+
+fn estimate_layer_kv_read_bytes(
+    meta: &DeepSeek41GgufMeta,
+    kv_mgr: &Ds41PagedKvManager,
+    l: usize,
+    pos0: usize,
+    len: usize,
+) -> u64 {
+    let swa_tokens = (pos0 + len).min(kv_mgr.sliding_window);
+    let swa_bytes = (swa_tokens * meta.head_dim * 2) as u64;
+    let ratio = meta.compress_ratios[l];
+    let gcap = (pos0 + len).checked_div(ratio).unwrap_or(0);
+    if ratio == 0 || gcap == 0 {
+        return swa_bytes;
+    }
+    let Some(src_idx) = kv_mgr.layer_to_source_idx[l] else {
+        return swa_bytes;
+    };
+    let src_spec = kv_mgr.sources[src_idx];
+    let comp_topk = gcap.min(meta.indexer_topk);
+    let comp_bytes = (comp_topk * src_spec.comp_row_bytes) as u64;
+    let idx_bytes = if meta.is_index_source(l) {
+        let cb = meta.candidate_topk_blocks;
+        let cbs = meta.candidate_block_size;
+        let uses_cand = meta.candidate_source_layer.is_some_and(|cl| {
+            l > cl
+                && cb > 0
+                && cbs > 0
+                && meta.compress_ratios.get(cl).copied().unwrap_or(0) == ratio
+        });
+        let idx_rows = if uses_cand { gcap.min(cb * cbs) } else { gcap };
+        (idx_rows * src_spec.idxk_row_bytes) as u64
+    } else {
+        0
+    };
+    swa_bytes
+        .saturating_add(comp_bytes)
+        .saturating_add(idx_bytes)
+}
+
+fn read_stamps_u64(host: &PinnedHostMmap, count: usize) -> Vec<u64> {
+    let bytes = &host.as_bytes()[..count * 8];
+    let mut out = Vec::with_capacity(count);
+    for &chunk in bytes.as_chunks::<8>().0 {
+        out.push(u64::from_le_bytes(chunk));
+    }
+    out
+}
 
 #[derive(Debug, Clone, Copy)]
 struct InputStageLayout {
@@ -132,6 +192,8 @@ pub struct Ds41ForwardScratch {
     pub ffn_delta: GpuBuffer,
     pub dspark_targets: GpuBuffer,
     pub logits: GpuBuffer,
+    pub decode_stamps_gpu: GpuBuffer,
+    pub decode_stamps_host: PinnedHostMmap,
     pub moe: Ds41MoeRuntimeScratch,
 }
 
@@ -184,6 +246,9 @@ impl Ds41ForwardScratch {
         let engram_in_host =
             PinnedHostMmap::alloc_and_register(rt, (n * ec * ed * 4).max(4096), 0)?;
         let engram_upload_ev = OwnedCuEvent::new_blocking(rt)?;
+        let stamp_bytes = ds41_decode_stamp_count(meta.num_layers) * 8;
+        let decode_stamps_gpu = buf(stamp_bytes)?;
+        let decode_stamps_host = PinnedHostMmap::alloc_and_register(rt, stamp_bytes.max(4096), 0)?;
         let hc_mean_weights = buf(n * hc * 4)?;
         let hc_mean_vals = vec![1.0f32 / (hc as f32); n * hc];
         let mut hc_mean_raw = vec![0u8; n * hc * 4];
@@ -246,12 +311,17 @@ impl Ds41ForwardScratch {
             ffn_delta: buf(n * d * 4)?,
             dspark_targets: buf(n * 3 * d * 4)?,
             logits: buf(DS41_LOGITS_CHUNK_ROWS * vocab * 4)?,
+            decode_stamps_gpu,
+            decode_stamps_host,
             moe,
         })
     }
 
     pub fn pinned_host_bytes(&self) -> usize {
-        self.input_stage_host.len() + self.engram_in_host.len() + self.moe.pinned_host_bytes()
+        self.input_stage_host.len()
+            + self.engram_in_host.len()
+            + self.decode_stamps_host.len()
+            + self.moe.pinned_host_bytes()
     }
 
     pub fn drain_all_async(&mut self) {
@@ -316,6 +386,7 @@ impl Ds41ForwardScratch {
             + self.ffn_delta.len()
             + self.dspark_targets.len()
             + self.logits.len()
+            + self.decode_stamps_gpu.len()
             + self.moe.vram_bytes()
     }
 }
@@ -350,7 +421,7 @@ pub struct PendingEngramLookahead {
     pub batch: DeepSeek41EngramBatch,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn run_contiguous_forward(
     rt: &Arc<CudaRuntime>,
     ds41: &DeepSeekV4Kernels,
@@ -375,9 +446,18 @@ pub fn run_contiguous_forward(
     want_all_logits: bool,
     want_last_logits: bool,
     populate_drafter: bool,
+    record_timestamps: bool,
     tap: &mut EagerDebugTap,
     cancel: Option<&AtomicBool>,
-) -> Result<(ForwardStepOutput, Vec<f32>, Vec<CapturedLayerOutput>), ModelError> {
+) -> Result<
+    (
+        ForwardStepOutput,
+        Vec<f32>,
+        Vec<CapturedLayerOutput>,
+        Ds41DecodeStepMetrics,
+    ),
+    ModelError,
+> {
     if tokens.is_empty() {
         return Err(ModelError::InvalidConfig(
             "run_contiguous_forward requires at least 1 token".into(),
@@ -400,8 +480,17 @@ pub fn run_contiguous_forward(
     };
     let mut captured_layers: Vec<CapturedLayerOutput> = Vec::new();
     let mut last_row_logits = vec![0.0f32; meta.vocab_size];
+    let mut step_metrics = Ds41DecodeStepMetrics::default();
 
-    let res: Result<(ForwardStepOutput, Vec<f32>, Vec<CapturedLayerOutput>), ModelError> = (|| {
+    let res: Result<
+        (
+            ForwardStepOutput,
+            Vec<f32>,
+            Vec<CapturedLayerOutput>,
+            Ds41DecodeStepMetrics,
+        ),
+        ModelError,
+    > = (|| {
         let mut offset = 0usize;
         while offset < total_tokens {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -437,7 +526,7 @@ pub fn run_contiguous_forward(
                 experts.sync_expert_ptrs_to_gpu(rt)?;
             }
 
-            let chunk_layers = execute_single_chunk(
+            let (chunk_layers, chunk_metrics) = execute_single_chunk(
                 rt,
                 ds41,
                 sm89,
@@ -463,11 +552,21 @@ pub fn run_contiguous_forward(
                 want_all_logits,
                 is_last_chunk,
                 populate_drafter,
+                record_timestamps,
                 tap,
                 cancel,
                 &mut all_logits,
                 &mut last_row_logits,
             )?;
+            step_metrics.hit_exl3_bytes = step_metrics
+                .hit_exl3_bytes
+                .saturating_add(chunk_metrics.hit_exl3_bytes);
+            step_metrics.kv_read_bytes = step_metrics
+                .kv_read_bytes
+                .saturating_add(chunk_metrics.kv_read_bytes);
+            if chunk_metrics.timestamps.is_some() {
+                step_metrics.timestamps = chunk_metrics.timestamps;
+            }
             if is_last_chunk && total_tokens <= max_chunk {
                 captured_layers = chunk_layers;
             }
@@ -511,7 +610,7 @@ pub fn run_contiguous_forward(
             expert_hits: experts.total_hits.saturating_sub(h0),
             expert_misses: experts.total_misses.saturating_sub(m0),
         };
-        Ok((out, all_logits, captured_layers))
+        Ok((out, all_logits, captured_layers, step_metrics))
     })();
     if res.is_err() {
         let _ = rt.blocking_sync_copy();
@@ -551,11 +650,12 @@ fn execute_single_chunk(
     want_all_logits: bool,
     is_last_chunk: bool,
     populate_drafter: bool,
+    record_timestamps: bool,
     tap: &mut EagerDebugTap,
     cancel: Option<&AtomicBool>,
     all_logits: &mut Vec<f32>,
     last_row_logits: &mut [f32],
-) -> Result<Vec<CapturedLayerOutput>, ModelError> {
+) -> Result<(Vec<CapturedLayerOutput>, Ds41DecodeStepMetrics), ModelError> {
     let n = tokens.len();
     let d = meta.hidden_size;
     let hc = meta.hc_count;
@@ -780,6 +880,10 @@ fn execute_single_chunk(
         experts.sync_route_bias_to_gpu_async(rt, s)?;
     }
 
+    let ts_active = record_timestamps && is_decode && n <= 8 && (want_all_logits || is_last_chunk);
+    let stamps_dev = scr.decode_stamps_gpu.dev_ptr();
+    let mut step_metrics = Ds41DecodeStepMetrics::default();
+
     for l in 0..meta.num_layers {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             if let Some(batch) = cur_engram_batch.take() {
@@ -789,6 +893,15 @@ fn execute_single_chunk(
         }
         let ly = &dense.layers[l];
         let ratio = meta.compress_ratios[l];
+        let stamp_base = (l * DS41_STAMPS_PER_LAYER) as u32;
+        if ts_active {
+            ds41.launch_record_globaltimer_u64(s, stamps_dev, stamp_base)?;
+        }
+        if is_decode && n <= 8 {
+            step_metrics.kv_read_bytes = step_metrics
+                .kv_read_bytes
+                .saturating_add(estimate_layer_kv_read_bytes(meta, kv_mgr, l, pos0, n));
+        }
 
         if let Some(tl) = dspark_targets
             && tl.contains(&l)
@@ -966,6 +1079,9 @@ fn execute_single_chunk(
                 eps: rms_eps,
             },
         )?;
+        if ts_active {
+            ds41.launch_record_globaltimer_u64(s, stamps_dev, stamp_base + 1)?;
+        }
 
         launch_dense_linear_f32(
             s,
@@ -1597,6 +1713,9 @@ fn execute_single_chunk(
                 hc_count: hc as u32,
             },
         )?;
+        if ts_active {
+            ds41.launch_record_globaltimer_u64(s, stamps_dev, stamp_base + 2)?;
+        }
 
         ds41.launch_hc_pre_f32(
             s,
@@ -1665,6 +1784,9 @@ fn execute_single_chunk(
                 eps: rms_eps,
             },
         )?;
+        if ts_active {
+            ds41.launch_record_globaltimer_u64(s, stamps_dev, stamp_base + 3)?;
+        }
 
         launch_dense_linear_f32(
             s,
@@ -1705,6 +1827,9 @@ fn execute_single_chunk(
                 weights_scale: meta.weights_scale as f32,
             },
         )?;
+        if ts_active {
+            ds41.launch_record_globaltimer_u64(s, stamps_dev, stamp_base + 4)?;
+        }
 
         let moe_res = execute_layer_shared_and_hybrid_moe(
             rt,
@@ -1723,13 +1848,19 @@ fn execute_single_chunk(
             scr.ffn_delta.dev_ptr(),
             n,
             is_decode,
+            ts_active.then_some((stamps_dev, stamp_base)),
             cancel,
         );
-        if let Err(e) = moe_res {
-            if let Some(batch) = cur_engram_batch.take() {
-                let _ = batch.wait();
+        match moe_res {
+            Ok(hit_bytes) => {
+                step_metrics.hit_exl3_bytes = step_metrics.hit_exl3_bytes.saturating_add(hit_bytes);
             }
-            return Err(e);
+            Err(e) => {
+                if let Some(batch) = cur_engram_batch.take() {
+                    let _ = batch.wait();
+                }
+                return Err(e);
+            }
         }
 
         ds41.launch_hc_post_f32(
@@ -1745,6 +1876,9 @@ fn execute_single_chunk(
                 hc_count: hc as u32,
             },
         )?;
+        if ts_active {
+            ds41.launch_record_globaltimer_u64(s, stamps_dev, stamp_base + 9)?;
+        }
 
         if tap.is_enabled() {
             ds41.launch_hc_pre_f32(
@@ -1786,6 +1920,11 @@ fn execute_single_chunk(
         }
     }
 
+    let tail_slot = (meta.num_layers * DS41_STAMPS_PER_LAYER) as u32;
+    if ts_active {
+        ds41.launch_record_globaltimer_u64(s, stamps_dev, tail_slot)?;
+    }
+
     if populate_drafter
         && let Some(dsp) = dspark
         && dsp.is_resident()
@@ -1805,6 +1944,9 @@ fn execute_single_chunk(
     }
 
     if want_all_logits || is_last_chunk {
+        if ts_active {
+            ds41.launch_record_globaltimer_u64(s, stamps_dev, tail_slot + 1)?;
+        }
         let head_rows = if want_all_logits { n } else { 1 };
         let head_src_x = if want_all_logits {
             scr.x_state.dev_ptr()
@@ -1841,6 +1983,7 @@ fn execute_single_chunk(
         )?;
         let chunk_cap = head_rows.min(DS41_LOGITS_CHUNK_ROWS);
         let mut lg_chunk = vec![0.0f32; chunk_cap * meta.vocab_size];
+        let stamp_count = ds41_decode_stamp_count(meta.num_layers);
         let mut r0 = 0usize;
         while r0 < head_rows {
             let rc = (head_rows - r0).min(DS41_LOGITS_CHUNK_ROWS);
@@ -1855,12 +1998,27 @@ fn execute_single_chunk(
                 rc,
                 None,
             )?;
+            let is_final_head_chunk = r0 + rc == head_rows;
+            if ts_active && is_final_head_chunk {
+                ds41.launch_record_globaltimer_u64(s, stamps_dev, tail_slot + 2)?;
+                rt.copy_dtoh_pinned_async(
+                    &mut scr.decode_stamps_host,
+                    0,
+                    stamps_dev,
+                    stamp_count * 8,
+                    s,
+                )?;
+            }
             let out_floats = rc * meta.vocab_size;
             rt.copy_dtoh_sync(&mut lg_chunk[..out_floats], scr.logits.dev_ptr())?;
+            if ts_active && is_final_head_chunk {
+                step_metrics.timestamps =
+                    Some(read_stamps_u64(&scr.decode_stamps_host, stamp_count));
+            }
             if want_all_logits {
                 all_logits.extend_from_slice(&lg_chunk[..out_floats]);
             }
-            if is_last_chunk && r0 + rc == head_rows {
+            if is_last_chunk && is_final_head_chunk {
                 let start = (rc - 1) * meta.vocab_size;
                 last_row_logits.copy_from_slice(&lg_chunk[start..start + meta.vocab_size]);
             }
@@ -1870,10 +2028,10 @@ fn execute_single_chunk(
         rt.blocking_sync_compute()?;
     }
 
-    Ok(captured_layers)
+    Ok((captured_layers, step_metrics))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn run_multi_slot_decode_forward(
     rt: &Arc<CudaRuntime>,
     ds41: &DeepSeekV4Kernels,
@@ -1893,8 +2051,9 @@ pub fn run_multi_slot_decode_forward(
     scr: &mut Ds41ForwardScratch,
     spans: &[(usize, &[u32])],
     populate_drafter: bool,
+    record_timestamps: bool,
     cancel: Option<&AtomicBool>,
-) -> Result<(Vec<f32>, u64, u64), ModelError> {
+) -> Result<(Vec<f32>, u64, u64, Ds41DecodeStepMetrics), ModelError> {
     if spans.is_empty() {
         return Err(ModelError::InvalidConfig(
             "run_multi_slot_decode_forward requires at least 1 span".into(),
@@ -1952,6 +2111,7 @@ pub fn run_multi_slot_decode_forward(
     let attn_scale = 1.0f32 / (dh as f32).sqrt();
 
     let mut cur_engram_batch: Option<DeepSeek41EngramBatch> = None;
+    let mut step_metrics = Ds41DecodeStepMetrics::default();
     let res: Result<Vec<f32>, ModelError> = (|| {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(ModelError::Cancelled);
@@ -2140,12 +2300,23 @@ pub fn run_multi_slot_decode_forward(
             experts.sync_route_bias_to_gpu_async(rt, s)?;
         }
 
+        let stamps_dev = scr.decode_stamps_gpu.dev_ptr();
+
         for l in 0..meta.num_layers {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Err(ModelError::Cancelled);
             }
             let ly = &dense.layers[l];
             let ratio = meta.compress_ratios[l];
+            let stamp_base = (l * DS41_STAMPS_PER_LAYER) as u32;
+            if record_timestamps {
+                ds41.launch_record_globaltimer_u64(s, stamps_dev, stamp_base)?;
+            }
+            for &(_slot, _off, len, pos0) in &span_meta {
+                step_metrics.kv_read_bytes = step_metrics
+                    .kv_read_bytes
+                    .saturating_add(estimate_layer_kv_read_bytes(meta, kv_mgr, l, pos0, len));
+            }
 
             if let Some(tl) = dspark_targets
                 && tl.contains(&l)
@@ -2298,6 +2469,9 @@ pub fn run_multi_slot_decode_forward(
                     eps: rms_eps,
                 },
             )?;
+            if record_timestamps {
+                ds41.launch_record_globaltimer_u64(s, stamps_dev, stamp_base + 1)?;
+            }
 
             launch_dense_linear_f32(
                 s,
@@ -2944,6 +3118,9 @@ pub fn run_multi_slot_decode_forward(
                     hc_count: hc as u32,
                 },
             )?;
+            if record_timestamps {
+                ds41.launch_record_globaltimer_u64(s, stamps_dev, stamp_base + 2)?;
+            }
 
             ds41.launch_hc_pre_f32(
                 s,
@@ -3012,6 +3189,9 @@ pub fn run_multi_slot_decode_forward(
                     eps: rms_eps,
                 },
             )?;
+            if record_timestamps {
+                ds41.launch_record_globaltimer_u64(s, stamps_dev, stamp_base + 3)?;
+            }
 
             launch_dense_linear_f32(
                 s,
@@ -3044,8 +3224,11 @@ pub fn run_multi_slot_decode_forward(
                     weights_scale: meta.weights_scale as f32,
                 },
             )?;
+            if record_timestamps {
+                ds41.launch_record_globaltimer_u64(s, stamps_dev, stamp_base + 4)?;
+            }
 
-            execute_layer_shared_and_hybrid_moe(
+            let hit_bytes = execute_layer_shared_and_hybrid_moe(
                 rt,
                 ds41,
                 sm89,
@@ -3062,8 +3245,10 @@ pub fn run_multi_slot_decode_forward(
                 scr.ffn_delta.dev_ptr(),
                 n,
                 true,
+                record_timestamps.then_some((stamps_dev, stamp_base)),
                 cancel,
             )?;
+            step_metrics.hit_exl3_bytes = step_metrics.hit_exl3_bytes.saturating_add(hit_bytes);
 
             ds41.launch_hc_post_f32(
                 s,
@@ -3078,6 +3263,14 @@ pub fn run_multi_slot_decode_forward(
                     hc_count: hc as u32,
                 },
             )?;
+            if record_timestamps {
+                ds41.launch_record_globaltimer_u64(s, stamps_dev, stamp_base + 9)?;
+            }
+        }
+
+        let tail_slot = (meta.num_layers * DS41_STAMPS_PER_LAYER) as u32;
+        if record_timestamps {
+            ds41.launch_record_globaltimer_u64(s, stamps_dev, tail_slot)?;
         }
 
         if populate_drafter
@@ -3100,6 +3293,9 @@ pub fn run_multi_slot_decode_forward(
             }
         }
 
+        if record_timestamps {
+            ds41.launch_record_globaltimer_u64(s, stamps_dev, tail_slot + 1)?;
+        }
         ds41.launch_hc_pre_f32(
             s,
             Ds41HcPreParams {
@@ -3134,8 +3330,22 @@ pub fn run_multi_slot_decode_forward(
             n,
             None,
         )?;
+        let stamp_count = ds41_decode_stamp_count(meta.num_layers);
+        if record_timestamps {
+            ds41.launch_record_globaltimer_u64(s, stamps_dev, tail_slot + 2)?;
+            rt.copy_dtoh_pinned_async(
+                &mut scr.decode_stamps_host,
+                0,
+                stamps_dev,
+                stamp_count * 8,
+                s,
+            )?;
+        }
         let mut all_logits = vec![0.0f32; n * meta.vocab_size];
         rt.copy_dtoh_sync(&mut all_logits, scr.logits.dev_ptr())?;
+        if record_timestamps {
+            step_metrics.timestamps = Some(read_stamps_u64(&scr.decode_stamps_host, stamp_count));
+        }
 
         for &(slot, _off, len, pos0) in &span_meta {
             kv_mgr.slots[slot].seq_len = pos0 + len;
@@ -3175,5 +3385,6 @@ pub fn run_multi_slot_decode_forward(
         all_logits,
         experts.total_hits.saturating_sub(h0),
         experts.total_misses.saturating_sub(m0),
+        step_metrics,
     ))
 }

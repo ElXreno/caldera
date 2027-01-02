@@ -7,7 +7,7 @@ use caldera_hal::DType;
 use std::path::Path;
 use std::sync::Arc;
 
-pub const DEEPSEEK_V4_KERNEL_COUNT: usize = 42;
+pub const DEEPSEEK_V4_KERNEL_COUNT: usize = 43;
 pub const DS41_NVFP4_BLOCK_BYTES: usize = 9;
 pub const DS41_NVFP4_D512_ROW_BYTES: usize = 288;
 pub const DS41_MXFP4_BLOCK_BYTES: usize = 17;
@@ -829,6 +829,7 @@ pub struct DeepSeekV4Kernels {
     split_qkv_f32: OwnedKernelFn,
     gelu_erf_inplace_f32: OwnedKernelFn,
     f32_to_bf16: OwnedKernelFn,
+    record_globaltimer_u64: OwnedKernelFn,
 }
 
 impl DeepSeekV4Kernels {
@@ -911,6 +912,7 @@ impl DeepSeekV4Kernels {
             split_qkv_f32: module.get_function("ds41_split_qkv_f32")?,
             gelu_erf_inplace_f32: module.get_function("ds41_gelu_erf_inplace_f32")?,
             f32_to_bf16: module.get_function("ds41_f32_to_bf16")?,
+            record_globaltimer_u64: module.get_function("ds41_record_globaltimer_u64")?,
             module,
         }))
     }
@@ -963,6 +965,7 @@ impl DeepSeekV4Kernels {
             &self.split_qkv_f32,
             &self.gelu_erf_inplace_f32,
             &self.f32_to_bf16,
+            &self.record_globaltimer_u64,
         ]
     }
 
@@ -2559,6 +2562,21 @@ impl DeepSeekV4Kernels {
                 KernelArg::Ptr(p.dst),
                 KernelArg::U32(p.n),
             ],
+        )
+    }
+
+    pub fn launch_record_globaltimer_u64(
+        &self,
+        stream: CuStream,
+        dst: CuDevicePtr,
+        idx: u32,
+    ) -> Result<(), CudaError> {
+        self.record_globaltimer_u64.launch(
+            stream,
+            (1, 1, 1),
+            (1, 1, 1),
+            0,
+            &[KernelArg::Ptr(dst), KernelArg::U32(idx)],
         )
     }
 }

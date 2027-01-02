@@ -676,6 +676,23 @@ fn qwen4_synthetic_backend_prefix_park_shrink_and_warm_ram_standby() {
             .prefill(0, &prompt_a)
             .expect("prefill after 2nd promote");
         assert!(cosine_similarity_f32(&ref_warm_logits, &post_warm_logits2) >= 0.999999);
+
+        let prof = ModelBackend::profile_detail(&model).expect("Qwen4Model profile_detail");
+        assert_eq!(prof.expert_map.len(), cfg.num_layers);
+        assert!(prof.expert_map.iter().all(|e| e.all_resident));
+        assert!(
+            prof.expert_map
+                .iter()
+                .all(|e| e.vram_slots == cfg.num_experts)
+        );
+        assert!(prof.gpu_phases.decode_k1_steps > 0);
+        assert!(prof.gpu_phases.step_gpu_total_us > 0.0);
+        assert!(prof.roofline.avg_gpu_bytes_per_step > 0);
+        assert!(prof.roofline.achieved_vram_gb_s_wall > 0.0);
+        ModelBackend::reset_profile_detail(&mut model);
+        let prof_reset = ModelBackend::profile_detail(&model).expect("reset profile_detail");
+        assert_eq!(prof_reset.gpu_phases.decode_k1_steps, 0);
+        assert_eq!(prof_reset.gpu_phases.verify_steps, 0);
     }
 
     let _ = broker

@@ -1890,16 +1890,12 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
         }
     };
     let load_ms = load_t0.elapsed().as_secs_f64() * 1000.0;
-    let load_gb_s = engine
-        .mistral5_profile()
-        .map(|p| {
-            if load_ms > 0.0 {
-                (p.phase.load_bytes as f64 / 1e9) / (load_ms / 1000.0)
-            } else {
-                0.0
-            }
-        })
-        .unwrap_or(0.0);
+    let load_bytes = engine.model_load_bytes();
+    let load_gb_s = if load_ms > 0.0 && load_bytes > 0 {
+        (load_bytes as f64 / 1e9) / (load_ms / 1000.0)
+    } else {
+        0.0
+    };
 
     if profile_detail {
         let _ = engine.set_profile_timestamps(true);
@@ -1983,8 +1979,22 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
             println!("{payload}");
         } else {
             let prof = detail_report.profile_detail.as_ref();
-            let vram_bw = prof.map_or(0.0, |p| p.roofline.achieved_vram_gb_s_gpu_active);
-            let util_pct = prof.map_or(0.0, |p| p.roofline.vram_roofline_util_pct);
+            let vram_bw = prof.map_or(0.0, |p| {
+                if p.roofline.achieved_vram_gb_s_gpu_active > 0.0 {
+                    p.roofline.achieved_vram_gb_s_gpu_active
+                } else {
+                    p.roofline.achieved_vram_gb_s_wall
+                }
+            });
+            let util_pct = prof.map_or(0.0, |p| {
+                if p.roofline.vram_roofline_util_pct > 0.0 {
+                    p.roofline.vram_roofline_util_pct
+                } else if p.roofline.vram_roofline_gb_s > 0.0 && vram_bw > 0.0 {
+                    100.0 * vram_bw / p.roofline.vram_roofline_gb_s
+                } else {
+                    0.0
+                }
+            });
             let step_us = prof.map_or(0.0, |p| p.gpu_phases_us_per_step.step_gpu_total_us);
             let bell_us = prof.map_or(0.0, |p| p.gpu_phases_us_per_step.bell_wait_exposed_us);
             println!(
