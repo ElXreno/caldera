@@ -2,10 +2,10 @@ use super::aux_kernels::AuxKernelLib;
 use super::{
     ActivationScratch, BASE_SCRATCH_CHUNK, BELL_PREFILL_BANK_TASKS, BlockWeightPtrs,
     GpuTimestampProfile, MAX_BATCH, MAX_DRAFT_CHAIN_DEPTH, MAX_GRAPH_TOKENS, MAX_LOGITS_BATCH,
-    MAX_PROMPT_CHUNK, MAX_VERIFY_REPLAY, MISTRAL5_CUSTOM_SLOT_WEIGHTS, Mistral5LoadOptions,
-    Mistral5Model, Mistral5PhaseProfile, Mistral5VheadStats, Mistral5VisionState, MoeWeightPtrs,
-    MtpWeightPtrs, SeqRuntimeState, StepParamBuffers, SubPhaseTimers, VisionEncoder,
-    VisionEncoderConfig, VisionMediaCache, init_layer_gpu_timings,
+    MAX_VERIFY_REPLAY, MISTRAL5_CUSTOM_SLOT_WEIGHTS, Mistral5LoadOptions, Mistral5Model,
+    Mistral5PhaseProfile, Mistral5VheadStats, Mistral5VisionState, MoeWeightPtrs, MtpWeightPtrs,
+    SeqRuntimeState, StepParamBuffers, SubPhaseTimers, VisionEncoder, VisionEncoderConfig,
+    VisionMediaCache, init_layer_gpu_timings, resolve_max_prompt_chunk,
 };
 use crate::backend::{ModelTopology, PosEncodingKind, SideTableSchema};
 use crate::common::adapters::{RuntimeAdapterSlots, compute_adapter_identity_hash};
@@ -638,11 +638,7 @@ impl Mistral5Model {
             )?
         };
         let load_embd_ms = embd_t0.elapsed().as_secs_f64() * 1000.0;
-        let max_prompt_chunk = if m5_config.hidden_size >= 1024 {
-            MAX_PROMPT_CHUNK
-        } else {
-            16
-        };
+        let max_prompt_chunk = resolve_max_prompt_chunk(m5_config.hidden_size, rt.info.vram_total);
         let embd_gather_host = PinnedHostMmap::alloc_and_register(
             &rt,
             max_prompt_chunk * m5_config.hidden_size * 2,
@@ -2238,6 +2234,7 @@ impl Mistral5Model {
                 aux,
                 basalt_path,
                 trunk_overlays,
+                max_prompt_chunk,
                 m5_config,
                 model_config,
                 topology,
@@ -4614,11 +4611,7 @@ impl Mistral5Model {
         self.scratch.head_proxy_scratch = rebase_s(self.scratch.head_proxy_scratch);
         self.scratch_buf = new_scratch_buf;
 
-        let max_prompt_chunk = if self.m5_config.hidden_size >= 1024 {
-            MAX_PROMPT_CHUNK
-        } else {
-            16
-        };
+        let max_prompt_chunk = self.max_prompt_chunk;
         let top_k = self.m5_config.expert_used_count;
         let mut init_prefill_tok_ids = Vec::with_capacity(max_prompt_chunk * top_k);
         for t in 0..max_prompt_chunk {

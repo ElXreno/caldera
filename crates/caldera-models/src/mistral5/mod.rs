@@ -59,8 +59,19 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 pub(super) const BASE_SCRATCH_CHUNK: usize = 512;
-pub(super) const MAX_PROMPT_CHUNK: usize = 8192;
+pub(super) const COMPACT_MAX_PROMPT_CHUNK: usize = 8192;
+pub(super) const MAX_PROMPT_CHUNK: usize = 16_384;
 pub(super) const BELL_PREFILL_BANK_TASKS: usize = 3072;
+
+pub(super) fn resolve_max_prompt_chunk(hidden_size: usize, vram_total: usize) -> usize {
+    if hidden_size < 1024 {
+        16
+    } else if vram_total >= (16 << 30) {
+        MAX_PROMPT_CHUNK
+    } else {
+        COMPACT_MAX_PROMPT_CHUNK
+    }
+}
 pub(super) const MAX_BATCH: usize = 2;
 pub(super) const MAX_LOGITS_BATCH: usize = 8;
 pub(super) const MAX_GRAPH_TOKENS: usize = 8;
@@ -705,6 +716,7 @@ pub struct Mistral5Model {
     pub(super) aux: AuxKernelLib,
     pub(super) basalt_path: PathBuf,
     pub(super) trunk_overlays: Vec<PathBuf>,
+    pub(super) max_prompt_chunk: usize,
     pub(super) m5_config: Mistral5Config,
     pub(super) model_config: ModelConfig,
     pub(super) topology: ModelTopology,

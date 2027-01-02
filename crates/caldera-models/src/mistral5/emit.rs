@@ -20,12 +20,22 @@ use caldera_cuda::{
     SdsaAttendParams, SdsaIdxKeyPanelsSliceParams, SdsaIdxPanelScoresParams, SdsaIdxPrepareParams,
     SdsaIdxQueryPanelsParams, SdsaIdxScoresParams, SdsaIdxTopkParams,
     SdsaIdxTopkRunningSampledParams, SdsaKvStoreParams, WideResidualStepAbl4Params,
-    WideResidualStepParams, mxfp8_planes_bytes, mxfp8_planes_scale_offset, mxfp8_q8_1_bytes,
+    WideResidualStepParams, WideResidualStepPrefillFusedParams, mxfp8_planes_bytes,
+    mxfp8_planes_scale_offset, mxfp8_q8_1_bytes,
 };
 use caldera_formats::DenseLoraTarget;
 use caldera_hal::DType;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct PrefillBlockPrefixFused {
+    pub(super) attn_f32_elided: bool,
+    pub(super) attn_mx_prequant: bool,
+    pub(super) attn_bf16_ptr: CuDevicePtr,
+    pub(super) routed_bf16_prequant: bool,
+    pub(super) ffn_mx_prequant: bool,
+}
 
 impl Mistral5Model {
     pub(super) fn linear_mxfp8(
@@ -312,6 +322,40 @@ impl Mistral5Model {
         Ok(())
     }
 
+    pub(super) fn linear_bf16_from_ptr(
+        &self,
+        stream: CuStream,
+        x_bf16: CuDevicePtr,
+        w: MatrixWeightPtr,
+        y: CuDevicePtr,
+        m: usize,
+    ) -> Result<(), ModelError> {
+        self.gemm.matmul_ex(
+            stream,
+            GemmExOp {
+                m,
+                n: w.rows,
+                k: w.cols,
+                a: x_bf16,
+                b: w.ptr,
+                c: y,
+                d: y,
+                a_dtype: DType::Bf16,
+                b_dtype: DType::Bf16,
+                c_dtype: DType::F32,
+                d_dtype: DType::F32,
+                trans_a: false,
+                trans_b: true,
+                alpha: 1.0,
+                beta: 0.0,
+                a_scale: None,
+                b_scale: None,
+                d_scale: None,
+            },
+        )?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn linear_matrix(
         &self,
@@ -382,7 +426,7 @@ impl Mistral5Model {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub(super) fn emit_gdp_compute(
         &self,
         stream: CuStream,
@@ -417,6 +461,7 @@ impl Mistral5Model {
             record_gdp_replay,
             aligned_ckpt,
             false,
+            0,
             None,
             enable_pdl,
         )
@@ -440,6 +485,7 @@ impl Mistral5Model {
         record_gdp_replay: bool,
         aligned_ckpt: Option<(usize, CuDevicePtr, CuDevicePtr)>,
         reuse_x_qx: bool,
+        pre_x_bf16: CuDevicePtr,
         stamp_base: Option<usize>,
         enable_pdl: bool,
     ) -> Result<(), ModelError> {
@@ -466,9 +512,14 @@ impl Mistral5Model {
 
         let sync_sub = self.profile_gpu_phases && tokens_per_seq > 4;
         let t_lin0 = if sync_sub { Some(Instant::now()) } else { None };
+        let x_gdp_in = if reuse_x_qx && pre_x_bf16 != 0 {
+            0
+        } else {
+            self.scratch.x_attn
+        };
         self.linear_matrix_opt_reuse(
             stream,
-            self.scratch.x_attn,
+            x_gdp_in,
             gdp_in,
             proj_buf,
             total_t,
@@ -477,22 +528,26 @@ impl Mistral5Model {
             reuse_x_qx,
             enable_pdl,
         )?;
-        let reuse_gdp_qx = gdp_in.dtype == DType::MxFp8
-            && gdp_ab.dtype == DType::MxFp8
-            && gdp_in.cols == gdp_ab.cols
-            && self.can_use_mxfp8_q8_1_decode(total_t, gdp_in)
-                == self.can_use_mxfp8_q8_1_decode(total_t, gdp_ab);
-        self.linear_matrix_opt_reuse(
-            stream,
-            self.scratch.x_attn,
-            gdp_ab,
-            ab_buf,
-            total_t,
-            layer_idx,
-            Some(DenseLoraTarget::GdpAb),
-            reuse_gdp_qx,
-            enable_pdl,
-        )?;
+        if pre_x_bf16 != 0 && gdp_ab.dtype == DType::Bf16 && total_t > 8 {
+            self.linear_bf16_from_ptr(stream, pre_x_bf16, gdp_ab, ab_buf, total_t)?;
+        } else {
+            let reuse_gdp_qx = gdp_in.dtype == DType::MxFp8
+                && gdp_ab.dtype == DType::MxFp8
+                && gdp_in.cols == gdp_ab.cols
+                && self.can_use_mxfp8_q8_1_decode(total_t, gdp_in)
+                    == self.can_use_mxfp8_q8_1_decode(total_t, gdp_ab);
+            self.linear_matrix_opt_reuse(
+                stream,
+                self.scratch.x_attn,
+                gdp_ab,
+                ab_buf,
+                total_t,
+                layer_idx,
+                Some(DenseLoraTarget::GdpAb),
+                reuse_gdp_qx,
+                enable_pdl,
+            )?;
+        }
 
         let ptr_off = (gdp_idx * MAX_BATCH * 8) as u64;
         let layer_stride = self.s_state_layer_bytes + self.conv_state_layer_bytes;
@@ -862,6 +917,7 @@ impl Mistral5Model {
             out_upd,
             apply_lora,
             false,
+            0,
             enable_pdl,
         )
     }
@@ -891,6 +947,7 @@ impl Mistral5Model {
         out_upd: CuDevicePtr,
         apply_lora: bool,
         reuse_x_qx: bool,
+        pre_x_bf16: CuDevicePtr,
         enable_pdl: bool,
     ) -> Result<(), ModelError> {
         let _ = sdsa_idx;
@@ -945,26 +1002,36 @@ impl Mistral5Model {
         )?;
 
         let skip_idx_q = kv_bucket <= self.m5_config.idx_top_k;
-        let reuse_sdsa_qx = attn_qkv.dtype == DType::MxFp8
-            && idx_kw.dtype == DType::MxFp8
-            && attn_qkv.cols == idx_kw.cols
-            && self.can_use_mxfp8_q8_1_decode(num_tokens, attn_qkv)
-                == self.can_use_mxfp8_q8_1_decode(num_tokens, idx_kw);
-        self.linear_matrix_opt_reuse(
-            stream,
-            x_attn,
-            idx_kw,
-            self.scratch.sdsa_idx_kw,
-            num_tokens,
-            layer_idx,
-            if apply_lora {
-                Some(DenseLoraTarget::IdxKw)
-            } else {
-                None
-            },
-            reuse_sdsa_qx,
-            enable_pdl,
-        )?;
+        if pre_x_bf16 != 0 && idx_kw.dtype == DType::Bf16 && num_tokens > 8 {
+            self.linear_bf16_from_ptr(
+                stream,
+                pre_x_bf16,
+                idx_kw,
+                self.scratch.sdsa_idx_kw,
+                num_tokens,
+            )?;
+        } else {
+            let reuse_sdsa_qx = attn_qkv.dtype == DType::MxFp8
+                && idx_kw.dtype == DType::MxFp8
+                && attn_qkv.cols == idx_kw.cols
+                && self.can_use_mxfp8_q8_1_decode(num_tokens, attn_qkv)
+                    == self.can_use_mxfp8_q8_1_decode(num_tokens, idx_kw);
+            self.linear_matrix_opt_reuse(
+                stream,
+                x_attn,
+                idx_kw,
+                self.scratch.sdsa_idx_kw,
+                num_tokens,
+                layer_idx,
+                if apply_lora {
+                    Some(DenseLoraTarget::IdxKw)
+                } else {
+                    None
+                },
+                reuse_sdsa_qx,
+                enable_pdl,
+            )?;
+        }
         if !skip_idx_q {
             self.kernels.layernorm_f32(
                 stream,
@@ -1397,19 +1464,21 @@ impl Mistral5Model {
             let mid_sc_off = mxfp8_planes_scale_offset(num_tokens as u32, exp_ff as u32);
             let mid_codes = self.scratch.shexp_h;
             let mid_scales = self.scratch.shexp_h + mid_sc_off as u64;
-            self.kernels.mxfp8_quantize_planes(
-                stream,
-                MxFp8QuantizePlanesParams {
-                    x: x_ffn,
-                    row_ids: 0,
-                    x_dtype: DType::F32,
-                    out_codes: a_codes,
-                    out_scales: a_scales,
-                    rows: num_tokens as u32,
-                    cols: shexp_up.cols as u32,
-                    enable_pdl,
-                },
-            )?;
+            if !reuse_x_qx {
+                self.kernels.mxfp8_quantize_planes(
+                    stream,
+                    MxFp8QuantizePlanesParams {
+                        x: x_ffn,
+                        row_ids: 0,
+                        x_dtype: DType::F32,
+                        out_codes: a_codes,
+                        out_scales: a_scales,
+                        rows: num_tokens as u32,
+                        cols: shexp_up.cols as u32,
+                        enable_pdl,
+                    },
+                )?;
+            }
             self.kernels.mxfp8_dense_planes_relu2(
                 stream,
                 MxFp8DenseRelu2Params {
@@ -1575,6 +1644,22 @@ impl Mistral5Model {
         apply_lora: bool,
         enable_pdl: bool,
     ) -> Result<(), ModelError> {
+        self.emit_moe_router_and_lat_down_opt(
+            stream, layer_idx, moe, num_tokens, apply_lora, false, enable_pdl,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn emit_moe_router_and_lat_down_opt(
+        &self,
+        stream: CuStream,
+        layer_idx: usize,
+        moe: &MoeWeightPtrs,
+        num_tokens: usize,
+        apply_lora: bool,
+        preconverted_bf16: bool,
+        enable_pdl: bool,
+    ) -> Result<(), ModelError> {
         let lora_blocked =
             apply_lora && (self.adapters.lora_active || self.adapters.force_adapter_nodes);
         if num_tokens <= 8
@@ -1663,14 +1748,20 @@ impl Mistral5Model {
             self.side_fj.join(stream)?;
             return Ok(());
         }
-        self.linear_matrix(
+        let x_in = if preconverted_bf16 {
+            0
+        } else {
+            self.scratch.x_routed
+        };
+        self.linear_matrix_opt_reuse(
             stream,
-            self.scratch.x_routed,
+            x_in,
             moe.moe_router,
             self.scratch.moe_router_logits,
             num_tokens,
             layer_idx,
             None,
+            preconverted_bf16,
             enable_pdl,
         )?;
         self.kernels.moe_router_sigmoid_top10(
@@ -1687,15 +1778,16 @@ impl Mistral5Model {
                 enable_pdl,
             },
         )?;
-        let reuse_moe_qx = moe.moe_router.dtype == moe.moe_lat_down.dtype
-            && matches!(moe.moe_router.dtype, DType::MxFp8 | DType::Bf16)
-            && moe.moe_router.cols == moe.moe_lat_down.cols
-            && (moe.moe_router.dtype != DType::MxFp8
-                || self.can_use_mxfp8_q8_1_decode(num_tokens, moe.moe_router)
-                    == self.can_use_mxfp8_q8_1_decode(num_tokens, moe.moe_lat_down));
+        let reuse_moe_qx = preconverted_bf16
+            || (moe.moe_router.dtype == moe.moe_lat_down.dtype
+                && matches!(moe.moe_router.dtype, DType::MxFp8 | DType::Bf16)
+                && moe.moe_router.cols == moe.moe_lat_down.cols
+                && (moe.moe_router.dtype != DType::MxFp8
+                    || self.can_use_mxfp8_q8_1_decode(num_tokens, moe.moe_router)
+                        == self.can_use_mxfp8_q8_1_decode(num_tokens, moe.moe_lat_down)));
         self.linear_matrix_opt_reuse(
             stream,
-            self.scratch.x_routed,
+            x_in,
             moe.moe_lat_down,
             self.scratch.moe_lat,
             num_tokens,
@@ -2277,6 +2369,54 @@ impl Mistral5Model {
         skip_abl4: bool,
         enable_pdl: bool,
     ) -> Result<(), ModelError> {
+        self.emit_moe_finish_lat_and_write_inner(
+            stream,
+            spec,
+            moe,
+            num_tokens,
+            use_bell_merge,
+            sh_abl4_done,
+            skip_merge,
+            skip_combine,
+            skip_write,
+            skip_abl4,
+            false,
+            enable_pdl,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn emit_moe_finish_lat_and_write_prefill(
+        &self,
+        stream: CuStream,
+        spec: Mistral5BlockSpec,
+        moe: &MoeWeightPtrs,
+        num_tokens: usize,
+        skip_merge: bool,
+        enable_pdl: bool,
+    ) -> Result<(), ModelError> {
+        self.emit_moe_finish_lat_and_write_inner(
+            stream, spec, moe, num_tokens, false, true, skip_merge, false, true, true, true,
+            enable_pdl,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_moe_finish_lat_and_write_inner(
+        &self,
+        stream: CuStream,
+        spec: Mistral5BlockSpec,
+        moe: &MoeWeightPtrs,
+        num_tokens: usize,
+        use_bell_merge: bool,
+        sh_abl4_done: bool,
+        skip_merge: bool,
+        skip_combine: bool,
+        skip_write: bool,
+        skip_abl4: bool,
+        allow_bf16_epilogue: bool,
+        enable_pdl: bool,
+    ) -> Result<(), ModelError> {
         let exp_lat = self.m5_config.expert_latent_length;
         let top_k = self.m5_config.expert_used_count;
         let eps = self.m5_config.rms_eps as f32;
@@ -2307,6 +2447,15 @@ impl Mistral5Model {
             )?;
         }
 
+        let lora_active = self.adapters.lora_active || self.adapters.force_adapter_nodes;
+        let fuse_lat_bf16 = allow_bf16_epilogue
+            && !skip_combine
+            && num_tokens > 8
+            && !lora_active
+            && moe.moe_lat_up.dtype == DType::Bf16
+            && moe.moe_lat_up.cols == exp_lat
+            && exp_lat <= self.max_bf16_cols;
+
         if !skip_combine {
             self.kernels.latent_combine(
                 stream,
@@ -2314,7 +2463,16 @@ impl Mistral5Model {
                     inputs: self.scratch.moe_lat_sum,
                     weights: 0,
                     norm_weight: moe.moe_lat_norm,
-                    out: self.scratch.moe_lat_normed,
+                    out: if fuse_lat_bf16 {
+                        0
+                    } else {
+                        self.scratch.moe_lat_normed
+                    },
+                    out_bf16: if fuse_lat_bf16 {
+                        self.scratch.bf16_x_tmp
+                    } else {
+                        0
+                    },
                     rows: num_tokens as u32,
                     num_items: 1,
                     cols: exp_lat as u32,
@@ -2324,14 +2482,19 @@ impl Mistral5Model {
             )?;
         }
 
-        self.linear_matrix(
+        self.linear_matrix_opt_reuse(
             stream,
-            self.scratch.moe_lat_normed,
+            if fuse_lat_bf16 {
+                0
+            } else {
+                self.scratch.moe_lat_normed
+            },
             moe.moe_lat_up,
             self.scratch.routed_out,
             num_tokens,
             spec.layer_idx,
             Some(DenseLoraTarget::MoeLatUp),
+            fuse_lat_bf16,
             enable_pdl,
         )?;
 
@@ -2581,6 +2744,378 @@ impl Mistral5Model {
         let _ =
             self.emit_block_prefix_with_write_opt(stream, block, batch, pend, false, enable_pdl)?;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn emit_prefill_block_prefix_with_write(
+        &self,
+        stream: CuStream,
+        block: &BlockWeightPtrs,
+        chunk_len: usize,
+        new_kv_len: usize,
+        pend: (
+            CuDevicePtr,
+            CuDevicePtr,
+            CuDevicePtr,
+            CuDevicePtr,
+            CuDevicePtr,
+            u32,
+            u32,
+        ),
+        allow_fused: bool,
+        enable_pdl: bool,
+    ) -> Result<PrefillBlockPrefixFused, ModelError> {
+        let h = self.m5_config.hidden_size;
+        let lora_active = self.adapters.lora_active || self.adapters.force_adapter_nodes;
+        let can_fuse_any =
+            allow_fused && chunk_len > 8 && !lora_active && h <= 4096 && h.is_multiple_of(128);
+        if !can_fuse_any {
+            self.emit_block_prefix_with_write(stream, block, chunk_len, pend, enable_pdl)?;
+            return Ok(PrefillBlockPrefixFused::default());
+        }
+        let (u1, u2, wr, rt, abl_slot, abl_layer, abl_site) = pend;
+        let max_forget = self.m5_config.residual_max_forget as f32;
+        let eps = self.m5_config.rms_eps as f32;
+        let planes_fit =
+            mxfp8_planes_bytes(chunk_len as u32, h as u32) <= self.scratch.mxfp8_scratch_bytes;
+
+        match block {
+            BlockWeightPtrs::Gdp {
+                attn_read,
+                attn_norm,
+                gdp_in,
+                gdp_ab,
+                moe,
+                ..
+            } => {
+                let routed_bf16_prequant = moe.as_ref().is_some_and(|m| {
+                    m.moe_router.dtype == DType::Bf16
+                        && m.moe_lat_down.dtype == DType::Bf16
+                        && m.moe_router.cols == h
+                        && m.moe_lat_down.cols == h
+                        && h <= self.max_bf16_cols
+                });
+                let moe_leaves_mxfp8_free = moe.as_ref().is_none_or(|m| {
+                    m.moe_router.dtype != DType::MxFp8 && m.moe_lat_down.dtype != DType::MxFp8
+                });
+                let attn_mx_prequant = self.rt.caps().mxfp_block_tc
+                    && moe_leaves_mxfp8_free
+                    && gdp_in.dtype == DType::MxFp8
+                    && gdp_in.cols == h
+                    && planes_fit;
+                if !attn_mx_prequant && !routed_bf16_prequant {
+                    self.emit_block_prefix_with_write(stream, block, chunk_len, pend, enable_pdl)?;
+                    return Ok(PrefillBlockPrefixFused::default());
+                }
+                let (out1, out1_bf16, attn_f32_elided) =
+                    if attn_mx_prequant && gdp_ab.dtype == DType::Bf16 && gdp_ab.cols == h {
+                        (0, self.scratch.x_attn, true)
+                    } else if attn_mx_prequant && gdp_ab.dtype == DType::MxFp8 && gdp_ab.cols == h {
+                        (0, 0, true)
+                    } else {
+                        (self.scratch.x_attn, 0, false)
+                    };
+                let (out1_codes, out1_scales) = if attn_mx_prequant {
+                    let sc_off = mxfp8_planes_scale_offset(chunk_len as u32, h as u32);
+                    (
+                        self.scratch.mxfp8_scratch,
+                        self.scratch.mxfp8_scratch + sc_off as u64,
+                    )
+                } else {
+                    (0, 0)
+                };
+                let (read2_logits, norm2, out2, out2_bf16) = if let Some(m) = moe {
+                    if routed_bf16_prequant {
+                        (m.moe_read, m.moe_norm, 0, self.scratch.bf16_x_tmp)
+                    } else {
+                        (m.moe_read, m.moe_norm, self.scratch.x_routed, 0)
+                    }
+                } else {
+                    (0, 0, 0, 0)
+                };
+                self.kernels.wide_residual_step_prefill_fused(
+                    stream,
+                    WideResidualStepPrefillFusedParams {
+                        streams: self.scratch.streams,
+                        update: u1,
+                        update2: u2,
+                        write_logits: wr,
+                        retain_logits: rt,
+                        read1_logits: *attn_read,
+                        norm1: *attn_norm,
+                        out1,
+                        out1_bf16,
+                        out1_codes,
+                        out1_scales,
+                        read2_logits,
+                        norm2,
+                        out2,
+                        out2_bf16,
+                        abl_slot,
+                        abl_layer,
+                        abl_site,
+                        abl_scale_override: 1.0,
+                        rows: chunk_len as u32,
+                        hidden_size: h as u32,
+                        max_forget,
+                        eps,
+                        enable_pdl,
+                    },
+                )?;
+                Ok(PrefillBlockPrefixFused {
+                    attn_f32_elided,
+                    attn_mx_prequant,
+                    attn_bf16_ptr: out1_bf16,
+                    routed_bf16_prequant,
+                    ffn_mx_prequant: false,
+                })
+            }
+            BlockWeightPtrs::Sdsa {
+                attn_read,
+                attn_norm,
+                attn_qkv,
+                idx_kw,
+                moe,
+                ..
+            } => {
+                let routed_bf16_prequant = moe.as_ref().is_some_and(|m| {
+                    m.moe_router.dtype == DType::Bf16
+                        && m.moe_lat_down.dtype == DType::Bf16
+                        && m.moe_router.cols == h
+                        && m.moe_lat_down.cols == h
+                        && h <= self.max_bf16_cols
+                });
+                let moe_leaves_mxfp8_free = moe.as_ref().is_none_or(|m| {
+                    m.moe_router.dtype != DType::MxFp8 && m.moe_lat_down.dtype != DType::MxFp8
+                });
+                let attn_mx_prequant = self.rt.caps().mxfp_block_tc
+                    && moe_leaves_mxfp8_free
+                    && attn_qkv.dtype == DType::MxFp8
+                    && attn_qkv.cols == h
+                    && planes_fit;
+                if !attn_mx_prequant && !routed_bf16_prequant {
+                    self.emit_block_prefix_with_write(stream, block, chunk_len, pend, enable_pdl)?;
+                    return Ok(PrefillBlockPrefixFused::default());
+                }
+                let skip_idx_q = new_kv_len <= self.m5_config.idx_top_k;
+                let (out1, out1_bf16, attn_f32_elided) = if attn_mx_prequant && skip_idx_q {
+                    if idx_kw.dtype == DType::Bf16 && idx_kw.cols == h {
+                        (0, self.scratch.x_attn, true)
+                    } else if idx_kw.dtype == DType::MxFp8 && idx_kw.cols == h {
+                        (0, 0, true)
+                    } else {
+                        (self.scratch.x_attn, 0, false)
+                    }
+                } else if attn_mx_prequant
+                    && !routed_bf16_prequant
+                    && moe.is_none()
+                    && idx_kw.dtype == DType::Bf16
+                    && idx_kw.cols == h
+                    && h <= self.max_bf16_cols
+                {
+                    (self.scratch.x_attn, self.scratch.bf16_x_tmp, false)
+                } else {
+                    (self.scratch.x_attn, 0, false)
+                };
+                let (out1_codes, out1_scales) = if attn_mx_prequant {
+                    let sc_off = mxfp8_planes_scale_offset(chunk_len as u32, h as u32);
+                    (
+                        self.scratch.mxfp8_scratch,
+                        self.scratch.mxfp8_scratch + sc_off as u64,
+                    )
+                } else {
+                    (0, 0)
+                };
+                let (read2_logits, norm2, out2, out2_bf16) = if let Some(m) = moe {
+                    if routed_bf16_prequant {
+                        (m.moe_read, m.moe_norm, 0, self.scratch.bf16_x_tmp)
+                    } else {
+                        (m.moe_read, m.moe_norm, self.scratch.x_routed, 0)
+                    }
+                } else {
+                    (0, 0, 0, 0)
+                };
+                self.kernels.wide_residual_step_prefill_fused(
+                    stream,
+                    WideResidualStepPrefillFusedParams {
+                        streams: self.scratch.streams,
+                        update: u1,
+                        update2: u2,
+                        write_logits: wr,
+                        retain_logits: rt,
+                        read1_logits: *attn_read,
+                        norm1: *attn_norm,
+                        out1,
+                        out1_bf16,
+                        out1_codes,
+                        out1_scales,
+                        read2_logits,
+                        norm2,
+                        out2,
+                        out2_bf16,
+                        abl_slot,
+                        abl_layer,
+                        abl_site,
+                        abl_scale_override: 1.0,
+                        rows: chunk_len as u32,
+                        hidden_size: h as u32,
+                        max_forget,
+                        eps,
+                        enable_pdl,
+                    },
+                )?;
+                Ok(PrefillBlockPrefixFused {
+                    attn_f32_elided,
+                    attn_mx_prequant,
+                    attn_bf16_ptr: out1_bf16,
+                    routed_bf16_prequant,
+                    ffn_mx_prequant: false,
+                })
+            }
+            BlockWeightPtrs::Mlp {
+                ffn_read,
+                ffn_norm,
+                ffn_up,
+                ffn_down,
+                ..
+            } => {
+                let ff = self.m5_config.feed_forward_length;
+                let clamp = self.m5_config.activation_clamp as f32;
+                let ffn_mx_prequant = self.rt.caps().mxfp_block_tc
+                    && ffn_up.dtype == DType::MxFp8
+                    && ffn_down.dtype == DType::MxFp8
+                    && ffn_up.cols == h
+                    && ff.is_multiple_of(128)
+                    && clamp > 0.0
+                    && planes_fit;
+                if !ffn_mx_prequant {
+                    self.emit_block_prefix_with_write(stream, block, chunk_len, pend, enable_pdl)?;
+                    return Ok(PrefillBlockPrefixFused::default());
+                }
+                let sc_off = mxfp8_planes_scale_offset(chunk_len as u32, h as u32);
+                self.kernels.wide_residual_step_prefill_fused(
+                    stream,
+                    WideResidualStepPrefillFusedParams {
+                        streams: self.scratch.streams,
+                        update: u1,
+                        update2: u2,
+                        write_logits: wr,
+                        retain_logits: rt,
+                        read1_logits: *ffn_read,
+                        norm1: *ffn_norm,
+                        out1: 0,
+                        out1_bf16: 0,
+                        out1_codes: self.scratch.mxfp8_scratch,
+                        out1_scales: self.scratch.mxfp8_scratch + sc_off as u64,
+                        read2_logits: 0,
+                        norm2: 0,
+                        out2: 0,
+                        out2_bf16: 0,
+                        abl_slot,
+                        abl_layer,
+                        abl_site,
+                        abl_scale_override: 1.0,
+                        rows: chunk_len as u32,
+                        hidden_size: h as u32,
+                        max_forget,
+                        eps,
+                        enable_pdl,
+                    },
+                )?;
+                Ok(PrefillBlockPrefixFused {
+                    attn_f32_elided: false,
+                    attn_mx_prequant: false,
+                    attn_bf16_ptr: 0,
+                    routed_bf16_prequant: false,
+                    ffn_mx_prequant: true,
+                })
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn emit_prefill_pre_shexp_read(
+        &self,
+        stream: CuStream,
+        update: CuDevicePtr,
+        write_logits: CuDevicePtr,
+        retain_logits: CuDevicePtr,
+        moe: &MoeWeightPtrs,
+        abl_slot: CuDevicePtr,
+        abl_layer: u32,
+        abl_site: u32,
+        chunk_len: usize,
+        allow_fused: bool,
+        enable_pdl: bool,
+    ) -> Result<bool, ModelError> {
+        let h = self.m5_config.hidden_size;
+        let exp_ff = self.m5_config.expert_feed_forward_length;
+        let clamp = self.m5_config.activation_clamp as f32;
+        let lora_active = self.adapters.lora_active || self.adapters.force_adapter_nodes;
+        let fuse_mx = allow_fused
+            && chunk_len > 8
+            && self.rt.caps().mxfp_block_tc
+            && !lora_active
+            && h <= 4096
+            && h.is_multiple_of(128)
+            && moe.shexp_up.dtype == DType::MxFp8
+            && moe.shexp_down.dtype == DType::MxFp8
+            && moe.shexp_up.cols == h
+            && exp_ff.is_multiple_of(128)
+            && clamp > 0.0
+            && mxfp8_planes_bytes(chunk_len as u32, h as u32) <= self.scratch.mxfp8_scratch_bytes;
+        if fuse_mx {
+            let sc_off = mxfp8_planes_scale_offset(chunk_len as u32, h as u32);
+            self.kernels.wide_residual_step_prefill_fused(
+                stream,
+                WideResidualStepPrefillFusedParams {
+                    streams: self.scratch.streams,
+                    update,
+                    update2: 0,
+                    write_logits,
+                    retain_logits,
+                    read1_logits: moe.ffn_read,
+                    norm1: moe.ffn_norm,
+                    out1: 0,
+                    out1_bf16: 0,
+                    out1_codes: self.scratch.mxfp8_scratch,
+                    out1_scales: self.scratch.mxfp8_scratch + sc_off as u64,
+                    read2_logits: 0,
+                    norm2: 0,
+                    out2: 0,
+                    out2_bf16: 0,
+                    abl_slot,
+                    abl_layer,
+                    abl_site,
+                    abl_scale_override: 1.0,
+                    rows: chunk_len as u32,
+                    hidden_size: h as u32,
+                    max_forget: self.m5_config.residual_max_forget as f32,
+                    eps: self.m5_config.rms_eps as f32,
+                    enable_pdl,
+                },
+            )?;
+            return Ok(true);
+        }
+        self.emit_wide_residual_maybe_abl4(
+            stream,
+            update,
+            0,
+            write_logits,
+            retain_logits,
+            moe.ffn_read,
+            moe.ffn_norm,
+            self.scratch.x_ffn,
+            0,
+            0,
+            0,
+            abl_slot,
+            abl_layer,
+            abl_site,
+            chunk_len as u32,
+            enable_pdl,
+        )?;
+        Ok(false)
     }
 
     pub(super) fn emit_block_prefix_with_write_opt(
@@ -2856,6 +3391,7 @@ impl Mistral5Model {
                     record_gdp_replay,
                     None,
                     reuse_x_qx,
+                    0,
                     stamp_base,
                     enable_pdl,
                 )?;
@@ -3015,6 +3551,7 @@ impl Mistral5Model {
                     self.scratch.w_upd,
                     true,
                     reuse_x_qx,
+                    0,
                     enable_pdl,
                 )?;
                 if !fuse_abl4 {

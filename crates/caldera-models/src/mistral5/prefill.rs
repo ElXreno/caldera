@@ -2437,14 +2437,11 @@ impl Mistral5Model {
         self.rt.bind_current_thread()?;
         let added = self.maybe_lend_free_sbs_to_experts()?;
         let refilled = self.refill_empty_expert_slots(usize::MAX)?;
-        if added > 0 || refilled > 0 {
-            if refilled == 0 {
-                self.refresh_all_on_card();
-                self.refresh_expert_slot_profile();
-                self.upload_vram_table_async(self.rt.compute_stream)?;
-                self.mtp_tab_dirty = true;
-            }
-            self.rt.blocking_sync_compute()?;
+        if added > 0 && refilled == 0 {
+            self.refresh_all_on_card();
+            self.refresh_expert_slot_profile();
+            self.upload_vram_table_async(self.rt.compute_stream)?;
+            self.mtp_tab_dirty = true;
         }
         Ok(())
     }
@@ -2525,7 +2522,7 @@ impl Mistral5Model {
         let avail_sbs = mapped_free_sbs + if can_shrink { self.arena.expert_hi } else { 0 };
 
         let mut chosen: Option<(usize, usize, usize, bool)> = None;
-        let mut w = total_tokens.min(MAX_PROMPT_CHUNK);
+        let mut w = total_tokens.min(self.max_prompt_chunk);
         while w > self.scratch.chunk_cap {
             let (_, scratch_bytes) = self.build_wide_scratch(0, w);
             let scratch_sbs = scratch_bytes.div_ceil(SUPERBLOCK_BYTES);
@@ -2701,7 +2698,6 @@ impl Mistral5Model {
                 self.upload_vram_table_async(self.rt.compute_stream)?;
                 self.mtp_tab_dirty = true;
             }
-            self.rt.blocking_sync_compute()?;
         }
         Ok(())
     }
@@ -3587,7 +3583,15 @@ impl Mistral5Model {
                 ) = (0, 0, 0, 0, 0, 0, 0);
                 for b_idx in 0..n_blocks {
                     let block = self.blocks[b_idx];
-                    self.emit_block_prefix_with_write(stream, &block, chunk_len, pend, enable_pdl)?;
+                    let pfx_fused = self.emit_prefill_block_prefix_with_write(
+                        stream,
+                        &block,
+                        chunk_len,
+                        new_kv_len,
+                        pend,
+                        defer_prefill,
+                        enable_pdl,
+                    )?;
                     pend = (0, 0, 0, 0, 0, 0, 0);
 
                     let mut tap_rl: Option<Vec<f32>> = None;
@@ -3611,12 +3615,13 @@ impl Mistral5Model {
                         } => {
                             if let Some(m) = moe {
                                 let t_r = Instant::now();
-                                self.emit_moe_router_and_lat_down(
+                                self.emit_moe_router_and_lat_down_opt(
                                     stream,
                                     spec.layer_idx,
                                     &m,
                                     chunk_len,
                                     true,
+                                    pfx_fused.routed_bf16_prequant,
                                     enable_pdl,
                                 )?;
                                 if sync_phases {
@@ -3679,7 +3684,7 @@ impl Mistral5Model {
                                     self.meta_ev.record(stream)?;
                                 }
                                 let t_gdp = Instant::now();
-                                self.emit_gdp_compute(
+                                self.emit_gdp_compute_opt(
                                     stream,
                                     spec.layer_idx,
                                     gdp_idx,
@@ -3694,27 +3699,25 @@ impl Mistral5Model {
                                     gdp_out,
                                     record_gdp_replay,
                                     inline_ckpt_for_chunk,
+                                    pfx_fused.attn_mx_prequant,
+                                    pfx_fused.attn_bf16_ptr,
+                                    None,
                                     enable_pdl,
                                 )?;
-                                if defer_prefill {
-                                    self.emit_wide_residual_maybe_abl4(
+                                let shexp_mx_prequant = if defer_prefill {
+                                    self.emit_prefill_pre_shexp_read(
                                         stream,
                                         self.scratch.w_upd,
-                                        0,
                                         attn_write,
                                         attn_retain,
-                                        m.ffn_read,
-                                        m.ffn_norm,
-                                        self.scratch.x_ffn,
-                                        0,
-                                        0,
-                                        0,
+                                        &m,
                                         abl_prefill_slot,
                                         spec.mixer_block as u32,
                                         0,
-                                        chunk_len as u32,
+                                        chunk_len,
+                                        true,
                                         enable_pdl,
-                                    )?;
+                                    )?
                                 } else {
                                     if self.adapters.abl4_active {
                                         self.kernels.abl4_full_rxr_rows(
@@ -3752,22 +3755,28 @@ impl Mistral5Model {
                                             enable_pdl,
                                         },
                                     )?;
-                                }
+                                    false
+                                };
                                 if sync_phases {
                                     self.rt.blocking_sync_compute()?;
                                 }
                                 self.phase_profile.prefill_gdp_ns +=
                                     t_gdp.elapsed().as_nanos() as u64;
                                 let t_shexp = Instant::now();
-                                self.emit_shared_expert(
+                                self.emit_shared_expert_opt(
                                     stream,
                                     spec.layer_idx,
                                     chunk_len,
-                                    self.scratch.x_ffn,
+                                    if shexp_mx_prequant {
+                                        0
+                                    } else {
+                                        self.scratch.x_ffn
+                                    },
                                     m.shexp_up,
                                     m.shexp_down,
                                     self.scratch.sh_out,
                                     true,
+                                    shexp_mx_prequant,
                                     enable_pdl,
                                 )?;
                                 if sync_phases {
@@ -3802,9 +3811,8 @@ impl Mistral5Model {
                                 };
                                 let t_fin = Instant::now();
                                 if defer_prefill {
-                                    self.emit_moe_finish_lat_and_write_opt(
-                                        stream, spec, &m, chunk_len, false, true, skip_merge,
-                                        false, true, true, enable_pdl,
+                                    self.emit_moe_finish_lat_and_write_prefill(
+                                        stream, spec, &m, chunk_len, skip_merge, enable_pdl,
                                     )?;
                                     pend = (
                                         self.scratch.sh_out,
@@ -3883,7 +3891,7 @@ impl Mistral5Model {
                                 }
                             } else {
                                 let t_gdp = Instant::now();
-                                self.emit_gdp_compute(
+                                self.emit_gdp_compute_opt(
                                     stream,
                                     spec.layer_idx,
                                     gdp_idx,
@@ -3898,6 +3906,9 @@ impl Mistral5Model {
                                     gdp_out,
                                     record_gdp_replay,
                                     inline_ckpt_for_chunk,
+                                    pfx_fused.attn_mx_prequant,
+                                    pfx_fused.attn_bf16_ptr,
+                                    None,
                                     enable_pdl,
                                 )?;
                                 if defer_prefill {
@@ -3974,12 +3985,13 @@ impl Mistral5Model {
                             let bt_off = (sdsa_idx * MAX_BATCH * stride * 4) as u64;
                             if let Some(m) = moe {
                                 let t_r = Instant::now();
-                                self.emit_moe_router_and_lat_down(
+                                self.emit_moe_router_and_lat_down_opt(
                                     stream,
                                     spec.layer_idx,
                                     &m,
                                     chunk_len,
                                     true,
+                                    pfx_fused.routed_bf16_prequant,
                                     enable_pdl,
                                 )?;
                                 if sync_phases {
@@ -4042,13 +4054,17 @@ impl Mistral5Model {
                                     self.meta_ev.record(stream)?;
                                 }
                                 let t_sdsa = Instant::now();
-                                self.emit_sdsa_compute(
+                                self.emit_sdsa_compute_opt(
                                     stream,
                                     spec.layer_idx,
                                     sdsa_idx,
                                     chunk_len,
                                     new_kv_len,
-                                    self.scratch.x_attn,
+                                    if pfx_fused.attn_f32_elided {
+                                        0
+                                    } else {
+                                        self.scratch.x_attn
+                                    },
                                     attn_qkv,
                                     attn_out,
                                     idx_q,
@@ -4064,27 +4080,24 @@ impl Mistral5Model {
                                     0,
                                     self.scratch.w_upd,
                                     true,
+                                    pfx_fused.attn_mx_prequant,
+                                    pfx_fused.attn_bf16_ptr,
                                     enable_pdl,
                                 )?;
-                                if defer_prefill {
-                                    self.emit_wide_residual_maybe_abl4(
+                                let shexp_mx_prequant = if defer_prefill {
+                                    self.emit_prefill_pre_shexp_read(
                                         stream,
                                         self.scratch.w_upd,
-                                        0,
                                         attn_write,
                                         attn_retain,
-                                        m.ffn_read,
-                                        m.ffn_norm,
-                                        self.scratch.x_ffn,
-                                        0,
-                                        0,
-                                        0,
+                                        &m,
                                         abl_prefill_slot,
                                         spec.mixer_block as u32,
                                         0,
-                                        chunk_len as u32,
+                                        chunk_len,
+                                        true,
                                         enable_pdl,
-                                    )?;
+                                    )?
                                 } else {
                                     if self.adapters.abl4_active {
                                         self.kernels.abl4_full_rxr_rows(
@@ -4122,22 +4135,28 @@ impl Mistral5Model {
                                             enable_pdl,
                                         },
                                     )?;
-                                }
+                                    false
+                                };
                                 if sync_phases {
                                     self.rt.blocking_sync_compute()?;
                                 }
                                 self.phase_profile.prefill_sdsa_ns +=
                                     t_sdsa.elapsed().as_nanos() as u64;
                                 let t_shexp = Instant::now();
-                                self.emit_shared_expert(
+                                self.emit_shared_expert_opt(
                                     stream,
                                     spec.layer_idx,
                                     chunk_len,
-                                    self.scratch.x_ffn,
+                                    if shexp_mx_prequant {
+                                        0
+                                    } else {
+                                        self.scratch.x_ffn
+                                    },
                                     m.shexp_up,
                                     m.shexp_down,
                                     self.scratch.sh_out,
                                     true,
+                                    shexp_mx_prequant,
                                     enable_pdl,
                                 )?;
                                 if sync_phases {
@@ -4172,9 +4191,8 @@ impl Mistral5Model {
                                 };
                                 let t_fin = Instant::now();
                                 if defer_prefill {
-                                    self.emit_moe_finish_lat_and_write_opt(
-                                        stream, spec, &m, chunk_len, false, true, skip_merge,
-                                        false, true, true, enable_pdl,
+                                    self.emit_moe_finish_lat_and_write_prefill(
+                                        stream, spec, &m, chunk_len, skip_merge, enable_pdl,
                                     )?;
                                     pend = (
                                         self.scratch.sh_out,
@@ -4253,13 +4271,17 @@ impl Mistral5Model {
                                 }
                             } else {
                                 let t_sdsa = Instant::now();
-                                self.emit_sdsa_compute(
+                                self.emit_sdsa_compute_opt(
                                     stream,
                                     spec.layer_idx,
                                     sdsa_idx,
                                     chunk_len,
                                     new_kv_len,
-                                    self.scratch.x_attn,
+                                    if pfx_fused.attn_f32_elided {
+                                        0
+                                    } else {
+                                        self.scratch.x_attn
+                                    },
                                     attn_qkv,
                                     attn_out,
                                     idx_q,
@@ -4275,6 +4297,8 @@ impl Mistral5Model {
                                     0,
                                     self.scratch.w_upd,
                                     true,
+                                    pfx_fused.attn_mx_prequant,
+                                    pfx_fused.attn_bf16_ptr,
                                     enable_pdl,
                                 )?;
                                 if defer_prefill {
@@ -4361,19 +4385,21 @@ impl Mistral5Model {
                                     mxfp8_planes_scale_offset(chunk_len as u32, ff as u32);
                                 let mid_codes = self.scratch.ffn_h;
                                 let mid_scales = self.scratch.ffn_h + mid_sc_off as u64;
-                                self.kernels.mxfp8_quantize_planes(
-                                    stream,
-                                    MxFp8QuantizePlanesParams {
-                                        x: self.scratch.x_ffn,
-                                        row_ids: 0,
-                                        x_dtype: DType::F32,
-                                        out_codes: a_codes,
-                                        out_scales: a_scales,
-                                        rows: chunk_len as u32,
-                                        cols: ffn_up.cols as u32,
-                                        enable_pdl,
-                                    },
-                                )?;
+                                if !pfx_fused.ffn_mx_prequant {
+                                    self.kernels.mxfp8_quantize_planes(
+                                        stream,
+                                        MxFp8QuantizePlanesParams {
+                                            x: self.scratch.x_ffn,
+                                            row_ids: 0,
+                                            x_dtype: DType::F32,
+                                            out_codes: a_codes,
+                                            out_scales: a_scales,
+                                            rows: chunk_len as u32,
+                                            cols: ffn_up.cols as u32,
+                                            enable_pdl,
+                                        },
+                                    )?;
+                                }
                                 self.kernels.mxfp8_dense_planes_relu2(
                                     stream,
                                     MxFp8DenseRelu2Params {

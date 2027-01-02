@@ -228,8 +228,6 @@ __device__ __forceinline__ void hmma_gemm_impl(
 
     u32 a_row_off = (lane & 7u) + (((lane >> 3) & 1u) << 3);
     u32 a_col_byte = ((lane >> 4) & 1u) << 4;
-    u32 b_row_off = lane & 7u;
-    u32 b_col_byte = ((lane >> 3) & 1u) << 4;
 
     float acc[2][8][4];
 #pragma unroll
@@ -336,10 +334,11 @@ __device__ __forceinline__ void hmma_gemm_impl(
                             smem_u32(sA + sw64_byte(rr, kb + a_col_byte)));
             }
 #pragma unroll
-            for (u32 ni = 0u; ni < 8u; ++ni) {
-                u32 rr = wn * 64u + ni * 8u + b_row_off;
-                ldmatrix_x2(b_f[ni][0], b_f[ni][1],
-                            smem_u32(sB + sw64_byte(rr, kb + b_col_byte)));
+            for (u32 ni2 = 0u; ni2 < 4u; ++ni2) {
+                u32 rr = wn * 64u + ni2 * 16u + a_row_off;
+                ldmatrix_x4(b_f[ni2 * 2u][0], b_f[ni2 * 2u + 1u][0],
+                            b_f[ni2 * 2u][1], b_f[ni2 * 2u + 1u][1],
+                            smem_u32(sB + sw64_byte(rr, kb + a_col_byte)));
             }
         };
 
@@ -666,8 +665,6 @@ __device__ __forceinline__ void fp8_gemm_impl(
 
     u32 a_row_off = (lane & 7u) + (((lane >> 3) & 1u) << 3);
     u32 a_col_byte = ((lane >> 4) & 1u) << 4;
-    u32 b_row_off = lane & 7u;
-    u32 b_col_byte = ((lane >> 3) & 1u) << 4;
 
     float acc[2][8][4];
 #pragma unroll
@@ -774,10 +771,11 @@ __device__ __forceinline__ void fp8_gemm_impl(
                             smem_u32(sA + sw64_byte(rr, kb + a_col_byte)));
             }
 #pragma unroll
-            for (u32 ni = 0u; ni < 8u; ++ni) {
-                u32 rr = wn * 64u + ni * 8u + b_row_off;
-                ldmatrix_x2(b_f[ni][0], b_f[ni][1],
-                            smem_u32(sB + sw64_byte(rr, kb + b_col_byte)));
+            for (u32 ni2 = 0u; ni2 < 4u; ++ni2) {
+                u32 rr = wn * 64u + ni2 * 16u + a_row_off;
+                ldmatrix_x4(b_f[ni2 * 2u][0], b_f[ni2 * 2u + 1u][0],
+                            b_f[ni2 * 2u][1], b_f[ni2 * 2u + 1u][1],
+                            smem_u32(sB + sw64_byte(rr, kb + a_col_byte)));
             }
         };
 
@@ -1881,7 +1879,7 @@ impl NvrtcGemmBackend {
             let fp8_nt = load_fn(&rt, module, "nvrtc_gemm_fp8_nt")?;
             let fp8_gen = load_fn(&rt, module, "nvrtc_gemm_fp8_gen")?;
             let f32_fn = load_fn(&rt, module, "nvrtc_gemm_f32")?;
-            for f in [bf16_nt_64, f16_nt_64] {
+            for f in [bf16_nt, bf16_nt_64, f16_nt, f16_nt_64] {
                 unsafe {
                     let _ = (rt.api.cu_func_set_attribute)(f, 9, 100);
                 }

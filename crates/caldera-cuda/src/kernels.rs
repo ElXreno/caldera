@@ -261,6 +261,34 @@ pub struct WideResidualStepAbl4Params {
     pub enable_pdl: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct WideResidualStepPrefillFusedParams {
+    pub streams: CuDevicePtr,
+    pub update: CuDevicePtr,
+    pub update2: CuDevicePtr,
+    pub write_logits: CuDevicePtr,
+    pub retain_logits: CuDevicePtr,
+    pub read1_logits: CuDevicePtr,
+    pub norm1: CuDevicePtr,
+    pub out1: CuDevicePtr,
+    pub out1_bf16: CuDevicePtr,
+    pub out1_codes: CuDevicePtr,
+    pub out1_scales: CuDevicePtr,
+    pub read2_logits: CuDevicePtr,
+    pub norm2: CuDevicePtr,
+    pub out2: CuDevicePtr,
+    pub out2_bf16: CuDevicePtr,
+    pub abl_slot: CuDevicePtr,
+    pub abl_layer: u32,
+    pub abl_site: u32,
+    pub abl_scale_override: f32,
+    pub rows: u32,
+    pub hidden_size: u32,
+    pub max_forget: f32,
+    pub eps: f32,
+    pub enable_pdl: bool,
+}
+
 pub const MXFP8_QUANT2_BLOCK_BYTES: usize = 80;
 
 #[derive(Debug, Clone, Copy)]
@@ -609,6 +637,7 @@ pub const SDSA_KEY_PANEL_BYTES: usize = 4224 * 4;
 pub const SDSA_QUERY_PANEL_ROW_BYTES: usize = 512;
 pub const SDSA_TOPK_RUNNING_SAMPLED_MAX_TOP_K: usize = 2048;
 pub const SDSA_TOPK_RUNNING_SAMPLED_SMEM_BYTES: u32 = 49_312;
+const GDP_SCAN_PROMPT_TF32_SMEM_BYTES: u32 = 71_728;
 
 #[derive(Debug, Clone, Copy)]
 pub struct SdsaIdxKeyPanelsSliceParams {
@@ -795,6 +824,7 @@ pub struct LatentCombineParams {
     pub weights: CuDevicePtr,
     pub norm_weight: CuDevicePtr,
     pub out: CuDevicePtr,
+    pub out_bf16: CuDevicePtr,
     pub rows: u32,
     pub num_items: u32,
     pub cols: u32,
@@ -2405,6 +2435,8 @@ pub struct KernelLibrary {
     stamp_globaltimer_u64: CuFunction,
     wide_residual_step_fn: CuFunction,
     wide_residual_step_abl4_fn: CuFunction,
+    wide_residual_step_prefill_fused_fn: CuFunction,
+    wide_residual_step_abl4_prefill_fused_fn: CuFunction,
     dequant_mxfp8_tile_to_bf16_fn: CuFunction,
     dequant_mxfp8_pair_tile_to_bf16_fn: CuFunction,
     f32_to_bf16_vec_fn: CuFunction,
@@ -3015,6 +3047,16 @@ impl KernelLibrary {
                 load_module_fn(rt, mistral5_general_module, "wide_residual_step")?;
             let wide_residual_step_abl4_fn =
                 load_module_fn(rt, mistral5_general_module, "wide_residual_step_abl4")?;
+            let wide_residual_step_prefill_fused_fn = load_module_fn(
+                rt,
+                mistral5_general_module,
+                "wide_residual_step_prefill_fused",
+            )?;
+            let wide_residual_step_abl4_prefill_fused_fn = load_module_fn(
+                rt,
+                mistral5_general_module,
+                "wide_residual_step_abl4_prefill_fused",
+            )?;
             let dequant_mxfp8_tile_to_bf16_fn =
                 load_module_fn(rt, mistral5_general_module, "dequant_mxfp8_tile_to_bf16")?;
             let dequant_mxfp8_pair_tile_to_bf16_fn = load_module_fn(
@@ -3247,16 +3289,27 @@ impl KernelLibrary {
                 }
                 Some(f)
             };
-            let gdp_gram_tf32_fn = Some(load_module_fn(
-                rt,
-                mistral5_general_module,
-                "gdp_gram_tf32",
-            )?);
-            let gdp_scan_prompt_tf32_fn = Some(load_module_fn(
-                rt,
-                mistral5_general_module,
-                "gdp_scan_prompt_tf32",
-            )?);
+            let gdp_gram_tf32_fn = {
+                let f = load_module_fn(rt, mistral5_general_module, "gdp_gram_tf32")?;
+                unsafe {
+                    let _ = (rt.api.cu_func_set_attribute)(f, 9, 100);
+                }
+                Some(f)
+            };
+            let gdp_scan_prompt_tf32_fn = {
+                let f = load_module_fn(rt, mistral5_general_module, "gdp_scan_prompt_tf32")?;
+                if rt
+                    .set_func_max_dynamic_smem(f, GDP_SCAN_PROMPT_TF32_SMEM_BYTES as usize)
+                    .is_ok()
+                {
+                    unsafe {
+                        let _ = (rt.api.cu_func_set_attribute)(f, 9, 100);
+                    }
+                    Some(f)
+                } else {
+                    None
+                }
+            };
             let mxfp8_decode_gemv_q8_1_w8_r16_fn = Some(load_module_fn(
                 rt,
                 mistral5_general_module,
@@ -3815,6 +3868,8 @@ impl KernelLibrary {
                 stamp_globaltimer_u64,
                 wide_residual_step_fn,
                 wide_residual_step_abl4_fn,
+                wide_residual_step_prefill_fused_fn,
+                wide_residual_step_abl4_prefill_fused_fn,
                 dequant_mxfp8_tile_to_bf16_fn,
                 dequant_mxfp8_pair_tile_to_bf16_fn,
                 f32_to_bf16_vec_fn,
@@ -4095,6 +4150,15 @@ impl KernelLibrary {
                 "wide_residual_step_abl4",
                 Some(self.wide_residual_step_abl4_fn),
             ),
+            (
+                "wide_residual_step_prefill_fused",
+                Some(self.wide_residual_step_prefill_fused_fn),
+            ),
+            (
+                "wide_residual_step_abl4_prefill_fused",
+                Some(self.wide_residual_step_abl4_prefill_fused_fn),
+            ),
+            ("latent_combine", Some(self.latent_combine_fn)),
             (
                 "dequant_mxfp8_tile_to_bf16",
                 Some(self.dequant_mxfp8_tile_to_bf16_fn),
@@ -5183,6 +5247,96 @@ impl KernelLibrary {
         unsafe { cfg.launch(&self.rt, self.wide_residual_step_abl4_fn, stream, &mut args) }
     }
 
+    pub fn wide_residual_step_prefill_fused(
+        &self,
+        stream: CuStream,
+        mut p: WideResidualStepPrefillFusedParams,
+    ) -> Result<(), CudaError> {
+        if p.rows == 0 || p.hidden_size == 0 {
+            return Ok(());
+        }
+        if (p.out1_codes != 0) != (p.out1_scales != 0) {
+            return Err(CudaError::InvalidArg(
+                "wide_residual_step_prefill_fused requires both out1_codes and out1_scales or neither".to_string(),
+            ));
+        }
+        if p.out1_codes != 0 && !p.hidden_size.is_multiple_of(128) {
+            return Err(CudaError::InvalidArg(format!(
+                "wide_residual_step_prefill_fused MXFP8 planes require hidden_size={} multiple of 128",
+                p.hidden_size
+            )));
+        }
+        let mut pdl = u32::from(p.enable_pdl);
+        let cfg = PdlLaunchConfig::new([p.rows, 1, 1], [256, 1, 1], 0, p.enable_pdl);
+        if p.abl_slot != 0 && p.update != 0 {
+            let mut args: [*mut c_void; 24] = [
+                &mut p.streams as *mut CuDevicePtr as *mut c_void,
+                &mut p.update as *mut CuDevicePtr as *mut c_void,
+                &mut p.update2 as *mut CuDevicePtr as *mut c_void,
+                &mut p.write_logits as *mut CuDevicePtr as *mut c_void,
+                &mut p.retain_logits as *mut CuDevicePtr as *mut c_void,
+                &mut p.read1_logits as *mut CuDevicePtr as *mut c_void,
+                &mut p.norm1 as *mut CuDevicePtr as *mut c_void,
+                &mut p.out1 as *mut CuDevicePtr as *mut c_void,
+                &mut p.out1_bf16 as *mut CuDevicePtr as *mut c_void,
+                &mut p.out1_codes as *mut CuDevicePtr as *mut c_void,
+                &mut p.out1_scales as *mut CuDevicePtr as *mut c_void,
+                &mut p.read2_logits as *mut CuDevicePtr as *mut c_void,
+                &mut p.norm2 as *mut CuDevicePtr as *mut c_void,
+                &mut p.out2 as *mut CuDevicePtr as *mut c_void,
+                &mut p.out2_bf16 as *mut CuDevicePtr as *mut c_void,
+                &mut p.abl_slot as *mut CuDevicePtr as *mut c_void,
+                &mut p.abl_layer as *mut u32 as *mut c_void,
+                &mut p.abl_site as *mut u32 as *mut c_void,
+                &mut p.abl_scale_override as *mut f32 as *mut c_void,
+                &mut p.rows as *mut u32 as *mut c_void,
+                &mut p.hidden_size as *mut u32 as *mut c_void,
+                &mut p.max_forget as *mut f32 as *mut c_void,
+                &mut p.eps as *mut f32 as *mut c_void,
+                &mut pdl as *mut u32 as *mut c_void,
+            ];
+            unsafe {
+                cfg.launch(
+                    &self.rt,
+                    self.wide_residual_step_abl4_prefill_fused_fn,
+                    stream,
+                    &mut args,
+                )
+            }
+        } else {
+            let mut args: [*mut c_void; 20] = [
+                &mut p.streams as *mut CuDevicePtr as *mut c_void,
+                &mut p.update as *mut CuDevicePtr as *mut c_void,
+                &mut p.update2 as *mut CuDevicePtr as *mut c_void,
+                &mut p.write_logits as *mut CuDevicePtr as *mut c_void,
+                &mut p.retain_logits as *mut CuDevicePtr as *mut c_void,
+                &mut p.read1_logits as *mut CuDevicePtr as *mut c_void,
+                &mut p.norm1 as *mut CuDevicePtr as *mut c_void,
+                &mut p.out1 as *mut CuDevicePtr as *mut c_void,
+                &mut p.out1_bf16 as *mut CuDevicePtr as *mut c_void,
+                &mut p.out1_codes as *mut CuDevicePtr as *mut c_void,
+                &mut p.out1_scales as *mut CuDevicePtr as *mut c_void,
+                &mut p.read2_logits as *mut CuDevicePtr as *mut c_void,
+                &mut p.norm2 as *mut CuDevicePtr as *mut c_void,
+                &mut p.out2 as *mut CuDevicePtr as *mut c_void,
+                &mut p.out2_bf16 as *mut CuDevicePtr as *mut c_void,
+                &mut p.rows as *mut u32 as *mut c_void,
+                &mut p.hidden_size as *mut u32 as *mut c_void,
+                &mut p.max_forget as *mut f32 as *mut c_void,
+                &mut p.eps as *mut f32 as *mut c_void,
+                &mut pdl as *mut u32 as *mut c_void,
+            ];
+            unsafe {
+                cfg.launch(
+                    &self.rt,
+                    self.wide_residual_step_prefill_fused_fn,
+                    stream,
+                    &mut args,
+                )
+            }
+        }
+    }
+
     pub fn mxfp8_quantize_x_2term(
         &self,
         stream: CuStream,
@@ -5723,7 +5877,12 @@ impl KernelLibrary {
             &mut count as *mut u64 as *mut c_void,
             &mut pdl as *mut u32 as *mut c_void,
         ];
-        let grid_x = count.div_ceil(256).clamp(1, 65535) as u32;
+        let elems_per_block = if (src & 15) == 0 && (dst & 7) == 0 {
+            1024
+        } else {
+            256
+        };
+        let grid_x = count.div_ceil(elems_per_block).clamp(1, 65535) as u32;
         let cfg = PdlLaunchConfig::new([grid_x, 1, 1], [256, 1, 1], 0, enable_pdl);
         unsafe { cfg.launch(&self.rt, self.f32_to_bf16_vec_fn, stream, &mut args) }
     }
@@ -7911,7 +8070,12 @@ impl KernelLibrary {
             &mut p.v_dim as *mut u32 as *mut c_void,
             &mut pdl as *mut u32 as *mut c_void,
         ];
-        let cfg = PdlLaunchConfig::new([p.n_heads, 4, p.batch], [64, 1, 1], 0, p.enable_pdl);
+        let cfg = PdlLaunchConfig::new(
+            [3, p.n_heads, p.batch],
+            [128, 1, 1],
+            GDP_SCAN_PROMPT_TF32_SMEM_BYTES,
+            p.enable_pdl,
+        );
         unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
@@ -8822,16 +8986,17 @@ impl KernelLibrary {
         stream: CuStream,
         mut p: LatentCombineParams,
     ) -> Result<(), CudaError> {
-        if p.rows == 0 || p.cols == 0 || p.num_items == 0 {
+        if p.rows == 0 || p.cols == 0 || p.num_items == 0 || (p.out == 0 && p.out_bf16 == 0) {
             return Ok(());
         }
         let mut pdl = u32::from(p.enable_pdl);
         let smem = if p.cols <= 8192 { p.cols * 4 } else { 0 };
-        let mut args: [*mut c_void; 9] = [
+        let mut args: [*mut c_void; 10] = [
             &mut p.inputs as *mut CuDevicePtr as *mut c_void,
             &mut p.weights as *mut CuDevicePtr as *mut c_void,
             &mut p.norm_weight as *mut CuDevicePtr as *mut c_void,
             &mut p.out as *mut CuDevicePtr as *mut c_void,
+            &mut p.out_bf16 as *mut CuDevicePtr as *mut c_void,
             &mut p.rows as *mut u32 as *mut c_void,
             &mut p.num_items as *mut u32 as *mut c_void,
             &mut p.cols as *mut u32 as *mut c_void,

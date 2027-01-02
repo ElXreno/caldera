@@ -2028,4 +2028,60 @@ fn parity_nvrtc_gemm_backend() {
             "nvrtc FP8 NT ({m},{n},{k}): cos={cos8} err={err8}"
         );
     }
+
+    for &(m, n, k) in &[
+        (8192usize, 512usize, 64usize),
+        (8192usize, 768usize, 64usize),
+        (6531usize, 517usize, 72usize),
+    ] {
+        let a_bf16: Vec<u16> = (0..m * k)
+            .map(|_| f32_to_bf16(lcg_next(&mut rng) * 0.5))
+            .collect();
+        let b_bf16: Vec<u16> = (0..n * k)
+            .map(|_| f32_to_bf16(lcg_next(&mut rng) * 0.5))
+            .collect();
+        let d_a = DevBuf::from_slice(&rt, &a_bf16);
+        let d_b = DevBuf::from_slice(&rt, &b_bf16);
+        let d_d = DevBuf::alloc(&rt, m * n * 4);
+        backend
+            .matmul_ex(
+                rt.compute_stream,
+                GemmExOp {
+                    m,
+                    n,
+                    k,
+                    a: d_a.ptr,
+                    b: d_b.ptr,
+                    c: d_d.ptr,
+                    d: d_d.ptr,
+                    a_dtype: DType::Bf16,
+                    b_dtype: DType::Bf16,
+                    c_dtype: DType::F32,
+                    d_dtype: DType::F32,
+                    trans_a: false,
+                    trans_b: true,
+                    alpha: 1.0,
+                    beta: 0.0,
+                    a_scale: None,
+                    b_scale: None,
+                    d_scale: None,
+                },
+            )
+            .unwrap();
+        let got: Vec<f32> = d_d.to_vec(m * n);
+        for &row in &[0usize, m / 2, m - 1] {
+            for col in 0..n {
+                let mut acc = 0.0f64;
+                for p in 0..k {
+                    acc += (bf16_to_f32(a_bf16[row * k + p]) as f64)
+                        * (bf16_to_f32(b_bf16[col * k + p]) as f64);
+                }
+                let err = (acc as f32 - got[row * n + col]).abs();
+                assert!(
+                    err < 1e-4,
+                    "nvrtc 128x128 BF16 NT ({m},{n},{k}) at ({row},{col}): err={err}"
+                );
+            }
+        }
+    }
 }

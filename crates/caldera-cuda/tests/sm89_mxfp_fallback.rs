@@ -259,6 +259,9 @@ fn sm89_general_pack_compiles_cubin_and_has_zero_local_spills() {
         "f32_to_bf16_vec",
         "copy_tile_strided_f32",
         "copy_tile_strided_bf16",
+        "wide_residual_step_prefill_fused",
+        "wide_residual_step_abl4_prefill_fused",
+        "latent_combine",
     ];
     for name in required {
         let entry = stats

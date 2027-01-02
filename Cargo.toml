@@ -53,5 +53,7 @@ debug = false
 
 [profile.release]
 lto = "thin"
-codegen-units = 1
 opt-level = 3
+
+[profile.release.package.caldera-cpu]
+codegen-units = 1

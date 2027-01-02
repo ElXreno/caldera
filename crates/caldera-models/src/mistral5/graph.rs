@@ -1062,6 +1062,7 @@ impl Mistral5Model {
                             weights: 0,
                             norm_weight: mtp.moe_lat_norm,
                             out: self.scratch.moe_lat_normed,
+                            out_bf16: 0,
                             rows: batch as u32,
                             num_items: 1,
                             cols: exp_lat as u32,

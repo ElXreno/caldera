@@ -4,11 +4,13 @@ use crate::engine::prefix_store::{
     restore_prefix_v3,
 };
 use crate::engine::slots::{
-    BatchCoordinator, DecodeBatchPlan, DecodePhaseGuard, DecodeStepOut, DraftChanceCalib,
-    INTERACTIVE_PAIR_WINDOW, InFlightBatchGuard, PendingBatchDecode, PrefillTurnOutcome,
-    PriorityLease, SeqSlotLease, SeqSlotTracker, cancel_atomic_ref, clamp_prefix_outside_images,
-    extend_chunk_past_images, image_hashes_match_live_prefix, image_hashes_match_prefix,
-    is_cancelled, longest_common_token_prefix, observe_loop_breaker_step, sample_logits_checked,
+    BatchCoordinator, DECODE_INTERLEAVE_BUDGET, DecodeBatchPlan, DecodePhaseGuard, DecodeStepOut,
+    DraftChanceCalib, INTERACTIVE_PAIR_WINDOW, InFlightBatchGuard, IncomingShortPrefillGuard,
+    MAX_SJF_PREFILL_YIELDS, PendingBatchDecode, PrefillTurnOutcome, PriorityLease,
+    SHORT_PREFILL_PREEMPT_TOKENS, SeqSlotLease, SeqSlotTracker, cancel_atomic_ref,
+    clamp_prefix_outside_images, extend_chunk_past_images, image_hashes_match_live_prefix,
+    image_hashes_match_prefix, is_cancelled, longest_common_token_prefix,
+    observe_loop_breaker_step, sample_logits_checked,
 };
 use crate::engine::{
     CalderaEngine, DebugTapSettings, GpuSamplerStats, LoadedModel, LoopBreakerStats, MtpBenchStats,
@@ -33,7 +35,8 @@ use std::time::{Duration, Instant};
 
 pub const GENERIC_PREFILL_QUANTUM_TOKENS: usize = 512;
 pub const MISTRAL5_CHUNK_TOKENS: usize = 384;
-pub const MISTRAL5_PREFILL_CHUNK_TOKENS: usize = 8_192;
+pub const MISTRAL5_INTERLEAVE_CHUNK_TOKENS: usize = 8_192;
+pub const MISTRAL5_PREFILL_CHUNK_TOKENS: usize = 16_384;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuTokenConstraintCheck {
@@ -138,9 +141,18 @@ pub trait BackendSlotHost<B: ModelBackend> {
     fn acquire_prefill_turn(
         &self,
         priority: RequestPriority,
+        remaining_tokens: usize,
         cancel: Option<&AtomicBool>,
         should_yield_bg: &dyn Fn() -> bool,
     ) -> PrefillTurnOutcome<'_>;
+    fn register_incoming_short_prefill(&self, tokens: usize) -> IncomingShortPrefillGuard<'_>;
+    fn has_shorter_prefill_waiter(
+        &self,
+        priority: RequestPriority,
+        my_remaining_tokens: usize,
+    ) -> bool;
+    fn has_other_prefill_pending(&self) -> bool;
+    fn has_any_prefill_pending(&self) -> bool;
     fn should_yield_prefill(&self, priority: RequestPriority) -> bool;
     fn wait_while_prefill_active(
         &self,
@@ -167,6 +179,10 @@ pub trait BackendSlotHost<B: ModelBackend> {
 
     fn prefill_max_solo_chunk_tokens(&self) -> usize {
         2048
+    }
+
+    fn prefill_interleave_chunk_tokens(&self) -> usize {
+        self.prefill_max_solo_chunk_tokens()
     }
 
     fn prefill_solo_chunk_tokens(&self, _has_cancel: bool) -> usize {
@@ -285,6 +301,9 @@ impl<'a, B: ModelBackend, H: BackendSlotHost<B>> DeferredPrefillRefillGuard<'a, 
             return;
         }
         self.armed = false;
+        if self.host.has_any_prefill_pending() {
+            return;
+        }
         self.host.daemon().sleep_gate.wait_while_sleeping();
         let refill_cls = SchedulerClass::Interactive {
             model_id: self.host.model_id().to_string(),
@@ -1260,6 +1279,22 @@ where
             policy.ctx_size
         )));
     }
+    let Some(initial_lease) = host.batch_coord().acquire_slot_cancellable(
+        priority,
+        policy.allow_bg_batch_2,
+        cancel_atomic_ref(cancel),
+    ) else {
+        return Ok(cancelled_run_result(prompt_tokens.len(), 0, 0));
+    };
+    let mut slot_lease = Some(initial_lease);
+    let mut seq_slot = slot_lease.as_ref().unwrap().slot;
+    let mut incoming_short_guard = if priority == RequestPriority::Interactive
+        && prompt_tokens.len() <= SHORT_PREFILL_PREEMPT_TOKENS
+    {
+        Some(host.register_incoming_short_prefill(prompt_tokens.len()))
+    } else {
+        None
+    };
     let (
         spec_depth,
         use_mtp,
@@ -1370,16 +1405,6 @@ where
     })?;
 
     let populate_drafter_base = use_mtp && spec_depth > 0 && !capture_trace;
-
-    let Some(initial_lease) = host.batch_coord().acquire_slot_cancellable(
-        priority,
-        allow_bg_batch_2,
-        cancel_atomic_ref(cancel),
-    ) else {
-        return Ok(cancelled_run_result(prompt_tokens.len(), 0, 0));
-    };
-    let mut slot_lease = Some(initial_lease);
-    let mut seq_slot = slot_lease.as_ref().unwrap().slot;
 
     let t_prefill_start = Instant::now();
     let matched_len = {
@@ -1755,14 +1780,16 @@ where
         let mut cursor = matched_len;
         let mut last_prefill_log = Instant::now();
         let mut prefill_turn = None;
+        let mut sjf_yields = 0usize;
+        let mut sjf_just_yielded = false;
         let mut t_prefill_compute: Option<Instant> = None;
         let mut deferred_refill_guard: DeferredPrefillRefillGuard<'_, B, H> =
             DeferredPrefillRefillGuard::new(host);
         while cursor < prompt_tokens.len() {
             host.daemon().sleep_gate.wait_while_sleeping();
             if is_cancelled(cancel) {
-                drop(deferred_refill_guard);
                 drop(prefill_turn);
+                drop(deferred_refill_guard);
                 return Ok(cancelled_run_result(
                     prompt_tokens.len(),
                     matched_len,
@@ -1774,8 +1801,8 @@ where
                 && (host.batch_coord().should_yield_for_interactive(seq_slot)
                     || host.should_yield_prefill(priority))
             {
-                deferred_refill_guard.flush();
                 prefill_turn = None;
+                deferred_refill_guard.flush();
             }
             if prefill_turn.is_none() {
                 match generic_preempt_bg_slot(
@@ -1803,9 +1830,30 @@ where
                     Err(e) => return Err(e),
                 }
                 seq_slot = slot_lease.as_ref().unwrap().slot;
+                let rem_for_turn = if sjf_yields >= MAX_SJF_PREFILL_YIELDS {
+                    0
+                } else {
+                    prompt_tokens.len().saturating_sub(cursor)
+                };
                 let yield_check = || host.batch_coord().should_yield_for_interactive(seq_slot);
-                match host.acquire_prefill_turn(priority, cancel_atomic_ref(cancel), &yield_check) {
+                match host.acquire_prefill_turn(
+                    priority,
+                    rem_for_turn,
+                    cancel_atomic_ref(cancel),
+                    &yield_check,
+                ) {
                     PrefillTurnOutcome::Acquired(g) => {
+                        incoming_short_guard = None;
+                        if sjf_just_yielded {
+                            sjf_just_yielded = false;
+                            if host.batch_coord().any_other_slot_in_decode(seq_slot) {
+                                g.run_decode_window(
+                                    DECODE_INTERLEAVE_BUDGET,
+                                    cancel_atomic_ref(cancel),
+                                    || host.batch_coord().any_other_slot_in_decode(seq_slot),
+                                );
+                            }
+                        }
                         prefill_turn = Some(g);
                         if t_prefill_compute.is_none() {
                             t_prefill_compute = Some(Instant::now());
@@ -1831,8 +1879,15 @@ where
             let co_resident_active = host.daemon().active_vram_engine_count() > 1
                 || (priority == RequestPriority::Background
                     && host.batch_coord().has_other_interactive_slot(seq_slot));
+            let peer_needs_chunking = host.batch_coord().any_other_slot_busy(seq_slot)
+                || host.has_shorter_prefill_waiter(
+                    priority,
+                    prompt_tokens.len().saturating_sub(cursor),
+                );
             let step_chunk = if co_resident_active {
                 host.prefill_quantum_tokens()
+            } else if peer_needs_chunking {
+                host.prefill_interleave_chunk_tokens()
             } else {
                 host.prefill_solo_chunk_tokens(cancel.is_some())
             };
@@ -1893,10 +1948,11 @@ where
                 let chunk_cancelled = host.with_runtime(|view| {
                     view.backend.bind_current_thread()?;
                     let populate_drafter = populate_drafter_base && !view.tap_enabled;
-                    if !is_last {
+                    let defer_refill = !is_last || host.has_other_prefill_pending();
+                    if defer_refill {
                         deferred_refill_guard.armed = true;
                     }
-                    view.backend.set_defer_prefill_refill(!is_last);
+                    view.backend.set_defer_prefill_refill(defer_refill);
                     view.backend.set_cancel_flag(cancel.cloned());
                     let chunk_res: Result<(), EngineError> = (|| {
                         if !is_last
@@ -1962,7 +2018,9 @@ where
                     }
                     if is_last {
                         deferred_refill_guard.armed = false;
-                        view.backend.finish_deferred_prefill_refill()?;
+                        if !host.has_other_prefill_pending() {
+                            view.backend.finish_deferred_prefill_refill()?;
+                        }
                     }
                     view.trackers[seq_slot].tokens.extend_from_slice(slice);
                     view.trackers[seq_slot].abl4_hash = view.abl4_hash;
@@ -2044,10 +2102,33 @@ where
                     last_prefill_log = Instant::now();
                 }
             }
+            if cursor < prompt_tokens.len() && !is_cancelled(cancel) {
+                let remaining_after = prompt_tokens.len().saturating_sub(cursor);
+                if priority == RequestPriority::Interactive
+                    && sjf_yields < MAX_SJF_PREFILL_YIELDS
+                    && host.has_shorter_prefill_waiter(priority, remaining_after)
+                {
+                    sjf_yields += 1;
+                    sjf_just_yielded = true;
+                    prefill_turn = None;
+                } else if let Some(ref turn) = prefill_turn
+                    && host.batch_coord().any_other_slot_in_decode(seq_slot)
+                {
+                    turn.run_decode_window(
+                        DECODE_INTERLEAVE_BUDGET,
+                        cancel_atomic_ref(cancel),
+                        || host.batch_coord().any_other_slot_in_decode(seq_slot),
+                    );
+                }
+            }
         }
-        drop(deferred_refill_guard);
+        if max_new_tokens > 0 && !is_cancelled(cancel) {
+            host.batch_coord().set_in_decode(seq_slot, true);
+        }
         drop(prefill_turn);
+        drop(deferred_refill_guard);
     }
+    drop(incoming_short_guard);
 
     let ttft_ns = t_prefill_start.elapsed().as_nanos() as u64;
     if let Some(cb) = on_prefill_done {
@@ -3843,12 +3924,7 @@ macro_rules! impl_engine_host_common {
             &self.0.batch_coord
         }
         fn policy(&self) -> PolicyConfig {
-            self.0
-                .inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .policy
-                .clone()
+            self.0.policy.clone()
         }
         fn acquire_gate(&self, priority: RequestPriority) -> PriorityLease<'_> {
             self.0.gate.acquire(priority)
@@ -3859,12 +3935,34 @@ macro_rules! impl_engine_host_common {
         fn acquire_prefill_turn(
             &self,
             priority: RequestPriority,
+            remaining_tokens: usize,
             cancel: Option<&AtomicBool>,
             should_yield_bg: &dyn Fn() -> bool,
         ) -> PrefillTurnOutcome<'_> {
+            self.0.gate.acquire_prefill_turn_with_tokens(
+                priority,
+                remaining_tokens,
+                cancel,
+                should_yield_bg,
+            )
+        }
+        fn register_incoming_short_prefill(&self, tokens: usize) -> IncomingShortPrefillGuard<'_> {
+            self.0.gate.register_incoming_short_prefill(tokens)
+        }
+        fn has_shorter_prefill_waiter(
+            &self,
+            priority: RequestPriority,
+            my_remaining_tokens: usize,
+        ) -> bool {
             self.0
                 .gate
-                .acquire_prefill_turn(priority, cancel, should_yield_bg)
+                .has_shorter_prefill_waiter(priority, my_remaining_tokens)
+        }
+        fn has_other_prefill_pending(&self) -> bool {
+            self.0.gate.has_other_prefill_pending()
+        }
+        fn has_any_prefill_pending(&self) -> bool {
+            self.0.gate.has_any_prefill_pending()
         }
         fn should_yield_prefill(&self, priority: RequestPriority) -> bool {
             self.0.gate.should_yield_prefill(priority)
@@ -3945,6 +4043,12 @@ macro_rules! impl_gpu_with_runtime {
         ) -> Result<R, EngineError> {
             let mut guard = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
             let inner = &mut *guard;
+            if !inner
+                .model_resident
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                inner.ensure_loaded()?;
+            }
             let abl4_hash = inner.abl4_hash;
             let adapter_hash = inner.adapter_hash;
             let tap_enabled = inner.debug_taps.enabled;
@@ -4002,6 +4106,12 @@ impl BackendSlotHost<CpuDenseGqaBackend> for CpuDenseGqaHost<'_> {
     ) -> Result<R, EngineError> {
         let mut guard = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
         let inner = &mut *guard;
+        if !inner
+            .model_resident
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            inner.ensure_loaded()?;
+        }
         let abl4_hash = inner.abl4_hash;
         let adapter_hash = inner.adapter_hash;
         let tap_enabled = inner.debug_taps.enabled;
@@ -4856,6 +4966,10 @@ impl BackendSlotHost<Mistral5Model> for Mistral5Host<'_> {
         MISTRAL5_CHUNK_TOKENS
     }
 
+    fn prefill_interleave_chunk_tokens(&self) -> usize {
+        MISTRAL5_INTERLEAVE_CHUNK_TOKENS
+    }
+
     fn prefill_solo_chunk_tokens(&self, has_cancel: bool) -> usize {
         if has_cancel {
             MISTRAL5_PREFILL_CHUNK_TOKENS
@@ -5566,11 +5680,37 @@ mod driver_unit_tests {
         fn acquire_prefill_turn(
             &self,
             priority: RequestPriority,
+            remaining_tokens: usize,
             cancel: Option<&AtomicBool>,
             should_yield_bg: &dyn Fn() -> bool,
         ) -> PrefillTurnOutcome<'_> {
+            self.gate.acquire_prefill_turn_with_tokens(
+                priority,
+                remaining_tokens,
+                cancel,
+                should_yield_bg,
+            )
+        }
+
+        fn register_incoming_short_prefill(&self, tokens: usize) -> IncomingShortPrefillGuard<'_> {
+            self.gate.register_incoming_short_prefill(tokens)
+        }
+
+        fn has_shorter_prefill_waiter(
+            &self,
+            priority: RequestPriority,
+            my_remaining_tokens: usize,
+        ) -> bool {
             self.gate
-                .acquire_prefill_turn(priority, cancel, should_yield_bg)
+                .has_shorter_prefill_waiter(priority, my_remaining_tokens)
+        }
+
+        fn has_other_prefill_pending(&self) -> bool {
+            self.gate.has_other_prefill_pending()
+        }
+
+        fn has_any_prefill_pending(&self) -> bool {
+            self.gate.has_any_prefill_pending()
         }
 
         fn should_yield_prefill(&self, priority: RequestPriority) -> bool {

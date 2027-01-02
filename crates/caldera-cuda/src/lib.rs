@@ -106,13 +106,14 @@ pub use kernels::{
     SdsaIdxQueryPanelsParams, SdsaIdxScoresParams, SdsaIdxTopkParams,
     SdsaIdxTopkRunningSampledParams, SdsaKvStoreParams, SoftmaxParams, SwigluParams,
     VHEAD_SCRATCH_RESCORED_CNT_OFFSET, VHEAD_SCRATCH_UNCERTAIN_MASK_OFFSET,
-    WideResidualStepAbl4Params, WideResidualStepParams, hybrid_attn_accum_bytes,
-    hybrid_decode_attn_scratch_bytes, hybrid_kv_cell_bytes, hybrid_swa_ring_cells,
-    mx_head_proxy_bytes, mx_head_proxy_offsets, mxfp4_w4a8_block_tokens, mxfp4_w4a8_max_blocks,
-    mxfp8_planes_bytes, mxfp8_planes_scale_offset, mxfp8_q8_1_bytes, nvfp4_decode_scratch_bytes,
-    nvfp4_planes_bytes, nvfp4_planes_scale_offset, nvfp4_prefill_scratch_bytes,
-    qwen4_hc_read_scratch_bytes, qwen4_i8_quant_scratch_bytes, qwen4_stq_moe_decode_scratch_bytes,
-    qwen4_stq_moe_prefill_scratch_bytes, verify_sm89_general_compilation,
+    WideResidualStepAbl4Params, WideResidualStepParams, WideResidualStepPrefillFusedParams,
+    hybrid_attn_accum_bytes, hybrid_decode_attn_scratch_bytes, hybrid_kv_cell_bytes,
+    hybrid_swa_ring_cells, mx_head_proxy_bytes, mx_head_proxy_offsets, mxfp4_w4a8_block_tokens,
+    mxfp4_w4a8_max_blocks, mxfp8_planes_bytes, mxfp8_planes_scale_offset, mxfp8_q8_1_bytes,
+    nvfp4_decode_scratch_bytes, nvfp4_planes_bytes, nvfp4_planes_scale_offset,
+    nvfp4_prefill_scratch_bytes, qwen4_hc_read_scratch_bytes, qwen4_i8_quant_scratch_bytes,
+    qwen4_stq_moe_decode_scratch_bytes, qwen4_stq_moe_prefill_scratch_bytes,
+    verify_sm89_general_compilation,
 };
 pub use nvrtc_gemm::NvrtcGemmBackend;
 pub use raii::{

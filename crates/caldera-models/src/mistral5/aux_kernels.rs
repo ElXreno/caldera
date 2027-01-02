@@ -32,6 +32,11 @@ __device__ __forceinline__ float bf16_to_f32(u16 x) {
 }
 
 __device__ __forceinline__ u16 f32_to_bf16(float x) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    u16 out;
+    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(out) : "f"(x));
+    return out;
+#else
     u32 bits = __float_as_uint(x);
     if ((bits & 0x7fffffffu) > 0x7f800000u) {
         return (u16)((bits >> 16) | 0x0040u);
@@ -39,6 +44,17 @@ __device__ __forceinline__ u16 f32_to_bf16(float x) {
     u32 lsb = (bits >> 16) & 1u;
     bits += 0x7fffu + lsb;
     return (u16)(bits >> 16);
+#endif
+}
+
+__device__ __forceinline__ u32 f32x2_to_bf16x2(float a, float b) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    u32 out;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(out) : "f"(b), "f"(a));
+    return out;
+#else
+    return (u32)f32_to_bf16(a) | ((u32)f32_to_bf16(b) << 16);
+#endif
 }
 
 __device__ __forceinline__ float warp_reduce_sum(float v) {
@@ -57,8 +73,25 @@ extern "C" __global__ void aux_f32_to_bf16_vec(
     pdl_wait(pdl);
     u64 idx = (u64)blockIdx.x * blockDim.x + threadIdx.x;
     u64 stride = (u64)gridDim.x * blockDim.x;
-    for (u64 i = idx; i < count; i += stride) {
-        dst[i] = f32_to_bf16(src[i]);
+    if ((((u64)src & 15ull) == 0ull) && (((u64)dst & 7ull) == 0ull)) {
+        u64 count4 = count >> 2;
+        const float4* s4 = (const float4*)src;
+        uint2* d4 = (uint2*)dst;
+        for (u64 i = idx; i < count4; i += stride) {
+            float4 v = s4[i];
+            uint2 out_v;
+            out_v.x = f32x2_to_bf16x2(v.x, v.y);
+            out_v.y = f32x2_to_bf16x2(v.z, v.w);
+            d4[i] = out_v;
+        }
+        u64 base = count4 << 2;
+        for (u64 i = base + idx; i < count; i += stride) {
+            dst[i] = f32_to_bf16(src[i]);
+        }
+    } else {
+        for (u64 i = idx; i < count; i += stride) {
+            dst[i] = f32_to_bf16(src[i]);
+        }
     }
     pdl_launch_dependents(pdl);
 }
@@ -2022,7 +2055,12 @@ impl AuxKernelLib {
             return Ok(());
         }
         let pdl = u32::from(enable_pdl);
-        let grid_x = count.div_ceil(256).min(65535) as u32;
+        let elems_per_block = if (src & 15) == 0 && (dst & 7) == 0 {
+            1024
+        } else {
+            256
+        };
+        let grid_x = count.div_ceil(elems_per_block).clamp(1, 65535) as u32;
         self.f32_to_bf16_vec.launch_pdl(
             stream,
             (grid_x, 1, 1),

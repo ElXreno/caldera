@@ -19,8 +19,9 @@ use caldera_cuda::{
     SDSA_QUERY_PANEL_ROW_BYTES, SdsaAttendParams, SdsaIdxKeyPanelsSliceParams,
     SdsaIdxPanelScoresParams, SdsaIdxPrepareParams, SdsaIdxQueryPanelsParams, SdsaIdxScoresParams,
     SdsaIdxTopkParams, SdsaIdxTopkRunningSampledParams, SdsaKvStoreParams, SegmentedCudaGraph,
-    WideResidualStepAbl4Params, WideResidualStepParams, mx_head_proxy_bytes,
-    mxfp4_w4a8_block_tokens, mxfp4_w4a8_max_blocks, mxfp8_planes_bytes, mxfp8_planes_scale_offset,
+    WideResidualStepAbl4Params, WideResidualStepParams, WideResidualStepPrefillFusedParams,
+    mx_head_proxy_bytes, mxfp4_w4a8_block_tokens, mxfp4_w4a8_max_blocks, mxfp8_planes_bytes,
+    mxfp8_planes_scale_offset,
 };
 use caldera_hal::DType;
 use std::collections::HashMap;
@@ -1996,6 +1997,7 @@ fn parity_moe_router_ring_merge_relu2_combine() {
             weights: 0,
             norm_weight: d_nw.ptr,
             out: d_comb.ptr,
+            out_bf16: 0,
             rows: 2,
             num_items: 1,
             cols: latent_dim as u32,
@@ -7455,5 +7457,387 @@ fn parity_sm120_mx_sample_logits_top64_f32() {
         let fb_ids = d_toks.to_vec::<u32>(2);
         assert_eq!(fb_ids[0], u32::MAX, "col 0 must fallback on high vh_thr");
         assert_ne!(fb_ids[1], u32::MAX, "col 1 must succeed on low vh_thr");
+    }
+}
+
+#[test]
+fn parity_latent_combine_bf16_epilogue_bit_exact() {
+    let rt = CudaRuntime::new(0).expect("live GPU required");
+    let lib = KernelLibrary::load(&rt, None).unwrap();
+    let mut rng = 0x3141_5926_5358_9793u64;
+
+    for &cnt in &[1usize, 3, 4, 7, 255, 256, 259, 1024, 1027, 4101] {
+        let src: Vec<f32> = (0..cnt + 8).map(|_| lcg_next(&mut rng) * 3.5).collect();
+        let d_src = DevBuf::from_slice(&rt, &src);
+        let d_dst_aligned = DevBuf::alloc(&rt, (cnt + 8) * 2);
+        lib.f32_to_bf16_vec(
+            rt.compute_stream,
+            d_src.ptr,
+            d_dst_aligned.ptr,
+            cnt as u64,
+            false,
+        )
+        .unwrap();
+        let got_aligned: Vec<u16> = d_dst_aligned.to_vec(cnt);
+        for i in 0..cnt {
+            let exp = caldera_cpu::f32_to_bf16(src[i]);
+            assert_eq!(
+                got_aligned[i], exp,
+                "aligned f32_to_bf16_vec mismatch at i={i} cnt={cnt}"
+            );
+        }
+
+        let d_dst_unaligned = DevBuf::from_slice(&rt, &vec![0xdeadu16; cnt + 8]);
+        lib.f32_to_bf16_vec(
+            rt.compute_stream,
+            d_src.ptr + 4,
+            d_dst_unaligned.ptr + 2,
+            cnt as u64,
+            false,
+        )
+        .unwrap();
+        let got_unaligned_all: Vec<u16> = d_dst_unaligned.to_vec(cnt + 2);
+        assert_eq!(got_unaligned_all[0], 0xdeadu16);
+        assert_eq!(got_unaligned_all[cnt + 1], 0xdeadu16);
+        for i in 0..cnt {
+            let exp = caldera_cpu::f32_to_bf16(src[i + 1]);
+            assert_eq!(
+                got_unaligned_all[i + 1],
+                exp,
+                "unaligned f32_to_bf16_vec mismatch at i={i} cnt={cnt}"
+            );
+        }
+    }
+
+    for &(rows, num_items, cols, with_norm, with_weights) in &[
+        (37usize, 1usize, 1024usize, true, false),
+        (19, 4, 2688, true, true),
+        (13, 2, 260, false, true),
+        (7, 1, 262, true, false),
+    ] {
+        let inputs: Vec<f32> = (0..rows * num_items * cols)
+            .map(|_| lcg_next(&mut rng) * 2.0)
+            .collect();
+        let weights: Vec<f32> = (0..rows * num_items)
+            .map(|_| 0.5 + 0.5 * lcg_next(&mut rng))
+            .collect();
+        let norm_w: Vec<f32> = (0..cols).map(|_| 0.8 + 0.3 * lcg_next(&mut rng)).collect();
+
+        let d_in = DevBuf::from_slice(&rt, &inputs);
+        let d_w = DevBuf::from_slice(&rt, &weights);
+        let d_nw = DevBuf::from_slice(&rt, &norm_w);
+        let d_f32_ref = DevBuf::alloc(&rt, rows * cols * 4);
+        let d_bf16_ref = DevBuf::alloc(&rt, rows * cols * 2);
+        let d_bf16_only = DevBuf::alloc(&rt, rows * cols * 2);
+        let d_f32_dual = DevBuf::alloc(&rt, rows * cols * 4);
+        let d_bf16_dual = DevBuf::alloc(&rt, rows * cols * 2);
+
+        let w_ptr = if with_weights { d_w.ptr } else { 0 };
+        let nw_ptr = if with_norm { d_nw.ptr } else { 0 };
+
+        lib.latent_combine(
+            rt.compute_stream,
+            LatentCombineParams {
+                inputs: d_in.ptr,
+                weights: w_ptr,
+                norm_weight: nw_ptr,
+                out: d_f32_ref.ptr,
+                out_bf16: 0,
+                rows: rows as u32,
+                num_items: num_items as u32,
+                cols: cols as u32,
+                eps: 1e-5,
+                enable_pdl: false,
+            },
+        )
+        .unwrap();
+        lib.f32_to_bf16_vec(
+            rt.compute_stream,
+            d_f32_ref.ptr,
+            d_bf16_ref.ptr,
+            (rows * cols) as u64,
+            false,
+        )
+        .unwrap();
+
+        lib.latent_combine(
+            rt.compute_stream,
+            LatentCombineParams {
+                inputs: d_in.ptr,
+                weights: w_ptr,
+                norm_weight: nw_ptr,
+                out: 0,
+                out_bf16: d_bf16_only.ptr,
+                rows: rows as u32,
+                num_items: num_items as u32,
+                cols: cols as u32,
+                eps: 1e-5,
+                enable_pdl: true,
+            },
+        )
+        .unwrap();
+
+        lib.latent_combine(
+            rt.compute_stream,
+            LatentCombineParams {
+                inputs: d_in.ptr,
+                weights: w_ptr,
+                norm_weight: nw_ptr,
+                out: d_f32_dual.ptr,
+                out_bf16: d_bf16_dual.ptr,
+                rows: rows as u32,
+                num_items: num_items as u32,
+                cols: cols as u32,
+                eps: 1e-5,
+                enable_pdl: false,
+            },
+        )
+        .unwrap();
+
+        let ref_f32_bits: Vec<u32> = d_f32_ref.to_vec(rows * cols);
+        let dual_f32_bits: Vec<u32> = d_f32_dual.to_vec(rows * cols);
+        let ref_bf16: Vec<u16> = d_bf16_ref.to_vec(rows * cols);
+        let only_bf16: Vec<u16> = d_bf16_only.to_vec(rows * cols);
+        let dual_bf16: Vec<u16> = d_bf16_dual.to_vec(rows * cols);
+
+        assert_eq!(ref_f32_bits, dual_f32_bits);
+        assert_eq!(ref_bf16, only_bf16);
+        assert_eq!(ref_bf16, dual_bf16);
+    }
+}
+
+#[test]
+fn parity_wide_residual_step_prefill_fused_bit_exact() {
+    let rt = CudaRuntime::new(0).expect("live GPU required");
+    let lib = KernelLibrary::load(&rt, None).unwrap();
+    let mut rng = 0x2718_2818_2845_9045u64;
+
+    for &(rows, hidden, abl_rank) in &[(35usize, 2688usize, 0usize), (33, 3072, 4), (17, 2688, 12)]
+    {
+        let max_forget = 0.1f32;
+        let eps = 1e-5f32;
+        let streams: Vec<f32> = (0..rows * 3 * hidden).map(|_| lcg_next(&mut rng)).collect();
+        let update: Vec<f32> = (0..rows * hidden).map(|_| lcg_next(&mut rng)).collect();
+        let update2: Vec<f32> = (0..rows * hidden).map(|_| lcg_next(&mut rng)).collect();
+        let write_logits: Vec<f32> = (0..3).map(|_| lcg_next(&mut rng)).collect();
+        let retain_logits: Vec<f32> = (0..3).map(|_| lcg_next(&mut rng)).collect();
+        let read1_logits: Vec<f32> = (0..3).map(|_| lcg_next(&mut rng)).collect();
+        let read2_logits: Vec<f32> = (0..3).map(|_| lcg_next(&mut rng)).collect();
+        let norm1: Vec<f32> = (0..hidden)
+            .map(|_| 0.8 + 0.2 * lcg_next(&mut rng))
+            .collect();
+        let norm2: Vec<f32> = (0..hidden)
+            .map(|_| 0.8 + 0.2 * lcg_next(&mut rng))
+            .collect();
+
+        let num_layers = 4usize;
+        let active_layer = 2usize;
+        let max_rank = abl_rank.max(4);
+        let d_abl_opt = if abl_rank > 0 {
+            let layer_stride = 4 + (2 * max_rank * max_rank + hidden * max_rank) * 4;
+            let mut blob = vec![0u8; 16 + num_layers * layer_stride];
+            blob[0..4].copy_from_slice(&(hidden as u32).to_le_bytes());
+            blob[4..8].copy_from_slice(&(num_layers as u32).to_le_bytes());
+            blob[8..12].copy_from_slice(&(max_rank as u32).to_le_bytes());
+            blob[12..16].copy_from_slice(&0.75f32.to_le_bytes());
+            let off = 16 + active_layer * layer_stride;
+            blob[off..off + 4].copy_from_slice(&(abl_rank as u32).to_le_bytes());
+            let mut f_off = off + 4;
+            for _ in 0..(2 * max_rank * max_rank) {
+                let v = lcg_next(&mut rng) * 0.2;
+                blob[f_off..f_off + 4].copy_from_slice(&v.to_le_bytes());
+                f_off += 4;
+            }
+            for _ in 0..(hidden * max_rank) {
+                let v = lcg_next(&mut rng) * 0.05;
+                blob[f_off..f_off + 4].copy_from_slice(&v.to_le_bytes());
+                f_off += 4;
+            }
+            Some(DevBuf::from_slice(&rt, &blob))
+        } else {
+            None
+        };
+        let abl_ptr = d_abl_opt.as_ref().map_or(0, |b| b.ptr);
+
+        let d_streams_ref = DevBuf::from_slice(&rt, &streams);
+        let d_u1 = DevBuf::from_slice(&rt, &update);
+        let d_u2 = DevBuf::from_slice(&rt, &update2);
+        let d_wl = DevBuf::from_slice(&rt, &write_logits);
+        let d_rl = DevBuf::from_slice(&rt, &retain_logits);
+        let d_r1 = DevBuf::from_slice(&rt, &read1_logits);
+        let d_n1 = DevBuf::from_slice(&rt, &norm1);
+        let d_o1_ref = DevBuf::alloc(&rt, rows * hidden * 4);
+        let d_r2 = DevBuf::from_slice(&rt, &read2_logits);
+        let d_n2 = DevBuf::from_slice(&rt, &norm2);
+        let d_o2_ref = DevBuf::alloc(&rt, rows * hidden * 4);
+
+        if abl_ptr != 0 {
+            lib.wide_residual_step_abl4(
+                rt.compute_stream,
+                WideResidualStepAbl4Params {
+                    streams: d_streams_ref.ptr,
+                    update: d_u1.ptr,
+                    update2: d_u2.ptr,
+                    write_logits: d_wl.ptr,
+                    retain_logits: d_rl.ptr,
+                    read1_logits: d_r1.ptr,
+                    norm1: d_n1.ptr,
+                    out1: d_o1_ref.ptr,
+                    read2_logits: d_r2.ptr,
+                    norm2: d_n2.ptr,
+                    out2: d_o2_ref.ptr,
+                    abl_slot: abl_ptr,
+                    abl_layer: active_layer as u32,
+                    abl_site: 1,
+                    abl_scale_override: 1.0,
+                    rows: rows as u32,
+                    hidden_size: hidden as u32,
+                    max_forget,
+                    eps,
+                    enable_pdl: false,
+                },
+            )
+            .unwrap();
+        } else {
+            lib.wide_residual_step(
+                rt.compute_stream,
+                WideResidualStepParams {
+                    streams: d_streams_ref.ptr,
+                    update: d_u1.ptr,
+                    update2: d_u2.ptr,
+                    write_logits: d_wl.ptr,
+                    retain_logits: d_rl.ptr,
+                    read1_logits: d_r1.ptr,
+                    norm1: d_n1.ptr,
+                    out1: d_o1_ref.ptr,
+                    read2_logits: d_r2.ptr,
+                    norm2: d_n2.ptr,
+                    out2: d_o2_ref.ptr,
+                    rows: rows as u32,
+                    hidden_size: hidden as u32,
+                    max_forget,
+                    eps,
+                    enable_pdl: false,
+                },
+            )
+            .unwrap();
+        }
+
+        let d_o1_bf16_ref = DevBuf::alloc(&rt, rows * hidden * 2);
+        let d_o2_bf16_ref = DevBuf::alloc(&rt, rows * hidden * 2);
+        lib.f32_to_bf16_vec(
+            rt.compute_stream,
+            d_o1_ref.ptr,
+            d_o1_bf16_ref.ptr,
+            (rows * hidden) as u64,
+            false,
+        )
+        .unwrap();
+        lib.f32_to_bf16_vec(
+            rt.compute_stream,
+            d_o2_ref.ptr,
+            d_o2_bf16_ref.ptr,
+            (rows * hidden) as u64,
+            false,
+        )
+        .unwrap();
+
+        let has_mx = rt.caps().mxfp_block_tc;
+        let planes_bytes = mxfp8_planes_bytes(rows as u32, hidden as u32);
+        let sc_off = mxfp8_planes_scale_offset(rows as u32, hidden as u32);
+        let sc_len = rows * (hidden / 32);
+        let d_planes_ref = DevBuf::from_slice(&rt, &vec![0xa5u8; planes_bytes]);
+        if has_mx {
+            lib.mxfp8_quantize_planes(
+                rt.compute_stream,
+                MxFp8QuantizePlanesParams {
+                    x: d_o1_ref.ptr,
+                    row_ids: 0,
+                    x_dtype: DType::F32,
+                    out_codes: d_planes_ref.ptr,
+                    out_scales: d_planes_ref.ptr + sc_off as u64,
+                    rows: rows as u32,
+                    cols: hidden as u32,
+                    enable_pdl: false,
+                },
+            )
+            .unwrap();
+        }
+
+        for &elide_f32 in &[true, false] {
+            let d_streams_fused = DevBuf::from_slice(&rt, &streams);
+            let d_o1_fused = DevBuf::alloc(&rt, rows * hidden * 4);
+            let d_o2_fused = DevBuf::alloc(&rt, rows * hidden * 4);
+            let d_o1_bf16_fused = DevBuf::alloc(&rt, rows * hidden * 2);
+            let d_o2_bf16_fused = DevBuf::alloc(&rt, rows * hidden * 2);
+            let d_planes_fused = DevBuf::from_slice(&rt, &vec![0xa5u8; planes_bytes]);
+
+            lib.wide_residual_step_prefill_fused(
+                rt.compute_stream,
+                WideResidualStepPrefillFusedParams {
+                    streams: d_streams_fused.ptr,
+                    update: d_u1.ptr,
+                    update2: d_u2.ptr,
+                    write_logits: d_wl.ptr,
+                    retain_logits: d_rl.ptr,
+                    read1_logits: d_r1.ptr,
+                    norm1: d_n1.ptr,
+                    out1: if elide_f32 { 0 } else { d_o1_fused.ptr },
+                    out1_bf16: d_o1_bf16_fused.ptr,
+                    out1_codes: if has_mx { d_planes_fused.ptr } else { 0 },
+                    out1_scales: if has_mx {
+                        d_planes_fused.ptr + sc_off as u64
+                    } else {
+                        0
+                    },
+                    read2_logits: d_r2.ptr,
+                    norm2: d_n2.ptr,
+                    out2: if elide_f32 { 0 } else { d_o2_fused.ptr },
+                    out2_bf16: d_o2_bf16_fused.ptr,
+                    abl_slot: abl_ptr,
+                    abl_layer: active_layer as u32,
+                    abl_site: 1,
+                    abl_scale_override: 1.0,
+                    rows: rows as u32,
+                    hidden_size: hidden as u32,
+                    max_forget,
+                    eps,
+                    enable_pdl: true,
+                },
+            )
+            .unwrap();
+
+            let ref_st_bits: Vec<u32> = d_streams_ref.to_vec(rows * 3 * hidden);
+            let got_st_bits: Vec<u32> = d_streams_fused.to_vec(rows * 3 * hidden);
+            assert_eq!(ref_st_bits, got_st_bits);
+
+            if !elide_f32 {
+                let ref_o1_bits: Vec<u32> = d_o1_ref.to_vec(rows * hidden);
+                let got_o1_bits: Vec<u32> = d_o1_fused.to_vec(rows * hidden);
+                assert_eq!(ref_o1_bits, got_o1_bits);
+
+                let ref_o2_bits: Vec<u32> = d_o2_ref.to_vec(rows * hidden);
+                let got_o2_bits: Vec<u32> = d_o2_fused.to_vec(rows * hidden);
+                assert_eq!(ref_o2_bits, got_o2_bits);
+            }
+
+            let ref_o1_bf16: Vec<u16> = d_o1_bf16_ref.to_vec(rows * hidden);
+            let got_o1_bf16: Vec<u16> = d_o1_bf16_fused.to_vec(rows * hidden);
+            assert_eq!(ref_o1_bf16, got_o1_bf16);
+
+            let ref_o2_bf16: Vec<u16> = d_o2_bf16_ref.to_vec(rows * hidden);
+            let got_o2_bf16: Vec<u16> = d_o2_bf16_fused.to_vec(rows * hidden);
+            assert_eq!(ref_o2_bf16, got_o2_bf16);
+
+            if has_mx {
+                let ref_planes: Vec<u8> = d_planes_ref.to_vec(planes_bytes);
+                let got_planes: Vec<u8> = d_planes_fused.to_vec(planes_bytes);
+                assert_eq!(&ref_planes[..rows * hidden], &got_planes[..rows * hidden]);
+                assert_eq!(
+                    &ref_planes[sc_off..sc_off + sc_len],
+                    &got_planes[sc_off..sc_off + sc_len]
+                );
+            }
+        }
     }
 }

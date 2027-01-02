@@ -593,6 +593,7 @@ pub(crate) struct EngineInner {
     pub(crate) debug_taps: DebugTapSettings,
     pub(crate) vram_pressure: VramPressureState,
     pub(crate) vram_resident: Arc<AtomicBool>,
+    pub(crate) model_resident: Arc<AtomicBool>,
     pub(crate) unmapped_elastic_vram: Arc<AtomicBool>,
     pub(crate) loop_breaker_events: u64,
     pub(crate) loop_breaker_stats: LoopBreakerStats,
@@ -604,7 +605,7 @@ pub(crate) struct EngineInner {
 
 impl EngineInner {
     pub(crate) fn refresh_vram_hook_flags(&mut self) {
-        let (resident, unmapped) = match self.active {
+        let (vram_res, model_res, unmapped) = match self.active {
             Some(ActiveModelContext::Gpu(ref mut gpu)) => {
                 let demoted = gpu
                     .loaded
@@ -612,19 +613,21 @@ impl EngineInner {
                     .as_warm_ram_standby()
                     .is_some_and(|s| s.is_demoted());
                 if demoted {
-                    (false, false)
+                    (false, false, false)
                 } else {
                     let unmapped = gpu
                         .loaded
                         .as_backend_mut()
                         .as_vram_shrinkable()
                         .is_some_and(|s| s.has_unmapped_elastic_vram());
-                    (true, unmapped)
+                    (true, true, unmapped)
                 }
             }
-            Some(ActiveModelContext::Cpu(_)) | None => (false, false),
+            Some(ActiveModelContext::Cpu(_)) => (false, true, false),
+            None => (false, false, false),
         };
-        self.vram_resident.store(resident, Ordering::Release);
+        self.vram_resident.store(vram_res, Ordering::Release);
+        self.model_resident.store(model_res, Ordering::Release);
         self.unmapped_elastic_vram
             .store(unmapped, Ordering::Release);
     }
@@ -694,6 +697,7 @@ impl EngineInner {
             self.startup_info = info;
             self.cached_topology = Some(topo);
             self.active = Some(cpu_ctx);
+            self.refresh_vram_hook_flags();
             log_info(
                 "elastic",
                 &format!(
@@ -939,6 +943,7 @@ impl EngineInner {
             return false;
         };
         self.vram_resident.store(false, Ordering::Release);
+        self.model_resident.store(false, Ordering::Release);
         self.unmapped_elastic_vram.store(false, Ordering::Release);
         match taken {
             ActiveModelContext::Gpu(gpu) => {
@@ -2029,11 +2034,13 @@ pub struct CalderaEngine {
     pub(crate) gate: Arc<PriorityGate>,
     pub(crate) batch_coord: BatchCoordinator,
     pub(crate) inner: Arc<Mutex<EngineInner>>,
+    model_resident: Arc<AtomicBool>,
     cached_ui: Mutex<CachedEngineUi>,
     pub(crate) pending_vram: Arc<Mutex<Option<(u64, VramAction, VramSnapshot)>>>,
     epoch: Instant,
     last_activity_ms: Arc<AtomicU64>,
     pub(crate) model_config: ModelConfig,
+    pub(crate) policy: PolicyConfig,
     caps: HardwareCaps,
     device_name: String,
     device_cc: String,
@@ -2139,7 +2146,9 @@ impl CalderaEngine {
             ActiveModelContext::Gpu(g) if matches!(g.loaded, LoadedModel::DeepSeekV4(_))
         );
         let vram_resident = Arc::new(AtomicBool::new(!is_cpu_only));
+        let model_resident = Arc::new(AtomicBool::new(true));
         let unmapped_elastic_vram = Arc::new(AtomicBool::new(false));
+        let engine_policy = policy.clone();
         let mut inner = EngineInner {
             daemon: Arc::clone(&daemon),
             policy,
@@ -2162,6 +2171,7 @@ impl CalderaEngine {
                 ..VramPressureState::default()
             },
             vram_resident: Arc::clone(&vram_resident),
+            model_resident: Arc::clone(&model_resident),
             unmapped_elastic_vram: Arc::clone(&unmapped_elastic_vram),
             loop_breaker_events: 0,
             loop_breaker_stats: LoopBreakerStats::default(),
@@ -2222,6 +2232,7 @@ impl CalderaEngine {
                         let mut did_idle_release = false;
                         if gate_clone.active_requests.load(Ordering::Acquire) == 0
                             && let Ok(mut inner_guard) = inner_clone.try_lock()
+                            && gate_clone.active_requests.load(Ordering::Acquire) == 0
                         {
                             inner_guard.apply_pending_vram_pressure(
                                 &[],
@@ -2306,6 +2317,7 @@ impl CalderaEngine {
             gate,
             batch_coord: BatchCoordinator::with_max_slots(effective_max_slots),
             inner: inner_arc,
+            model_resident,
             cached_ui: Mutex::new(CachedEngineUi {
                 snapshot: init_ui,
                 startup_info: init_startup,
@@ -2320,6 +2332,7 @@ impl CalderaEngine {
             epoch,
             last_activity_ms,
             model_config: config,
+            policy: engine_policy,
             caps,
             device_name,
             device_cc,
@@ -4022,7 +4035,7 @@ impl CalderaEngine {
         self.touch_activity();
         self.gate.active_requests.fetch_add(1, Ordering::AcqRel);
         let _active_guard = ActiveRequestGuard(&self.gate.active_requests);
-        {
+        if !self.model_resident.load(Ordering::Acquire) {
             let _lease = self.gate.acquire(priority);
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.ensure_loaded()?;
