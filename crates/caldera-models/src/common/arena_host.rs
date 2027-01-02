@@ -217,7 +217,7 @@ pub fn upload_dense_slab_from_basalt(
     dense_slab: CuDevicePtr,
 ) -> Result<u64, ModelError> {
     struct DenseSlice {
-        part: u8,
+        file_id: usize,
         file_offset: u64,
         dst_vram_offset: usize,
         len: usize,
@@ -225,14 +225,15 @@ pub fn upload_dense_slab_from_basalt(
         dtype: DType,
     }
     struct DenseWindow {
-        part: u8,
+        file_id: usize,
         win_file_offset: u64,
         raw_end: u64,
         slices: Vec<DenseSlice>,
     }
 
     let rt = rt.into_runtime_arc();
-    let mut part_files: HashMap<u8, DirectFile> = HashMap::new();
+    let mut file_ids: HashMap<PathBuf, usize> = HashMap::new();
+    let mut part_files: Vec<DirectFile> = Vec::new();
     let mut raw_items = Vec::with_capacity(planner.items.len());
     let mut total_disk = 0usize;
     for item in &planner.items {
@@ -242,14 +243,19 @@ pub fn upload_dense_slab_from_basalt(
         if len == 0 {
             continue;
         }
-        if let std::collections::hash_map::Entry::Vacant(e) = part_files.entry(loc.part) {
+        let file_id = if let Some(&id) = file_ids.get(&loc.part_path) {
+            id
+        } else {
             let df = DirectFile::open_readonly(&loc.part_path)
                 .map_err(|e| ModelError::InvalidConfig(e.to_string()))?;
-            e.insert(df);
-        }
+            let id = part_files.len();
+            part_files.push(df);
+            file_ids.insert(loc.part_path.clone(), id);
+            id
+        };
         total_disk = total_disk.saturating_add(len);
         raw_items.push((
-            loc.part,
+            file_id,
             loc.file_offset,
             item.offset,
             len,
@@ -279,10 +285,10 @@ pub fn upload_dense_slab_from_basalt(
     );
 
     let mut slices = Vec::with_capacity(raw_items.len() + 32);
-    for (part, file_offset, dst_off, len, is_vec_f32, dtype) in raw_items {
+    for (file_id, file_offset, dst_off, len, is_vec_f32, dtype) in raw_items {
         if is_vec_f32 && dtype != DType::F32 {
             slices.push(DenseSlice {
-                part,
+                file_id,
                 file_offset,
                 dst_vram_offset: dst_off,
                 len,
@@ -297,7 +303,7 @@ pub fn upload_dense_slab_from_basalt(
                 let max_take = stage_bytes.saturating_sub(lead);
                 let take = (len - off).min(max_take);
                 slices.push(DenseSlice {
-                    part,
+                    file_id,
                     file_offset: cur_file_off,
                     dst_vram_offset: dst_off + off,
                     len: take,
@@ -308,14 +314,14 @@ pub fn upload_dense_slab_from_basalt(
             }
         }
     }
-    slices.sort_by_key(|s| (s.part, s.file_offset));
+    slices.sort_by_key(|s| (s.file_id, s.file_offset));
 
     const MAX_COALESCE_GAP: u64 = 64 * 1024;
     let mut windows: Vec<DenseWindow> = Vec::new();
     for s in slices {
         let s_end = s.file_offset + s.len as u64;
         let can_merge = if let Some(w) = windows.last() {
-            if w.part == s.part && s.file_offset >= w.win_file_offset {
+            if w.file_id == s.file_id && s.file_offset >= w.win_file_offset {
                 let gap = s.file_offset.saturating_sub(w.raw_end);
                 let new_end = w.raw_end.max(s_end);
                 let need = align_up((new_end - w.win_file_offset) as usize, DIRECT_IO_ALIGN);
@@ -333,7 +339,7 @@ pub fn upload_dense_slab_from_basalt(
         } else {
             let win_file_offset = s.file_offset & !(DIRECT_IO_ALIGN as u64 - 1);
             windows.push(DenseWindow {
-                part: s.part,
+                file_id: s.file_id,
                 win_file_offset,
                 raw_end: s_end,
                 slices: vec![s],
@@ -361,7 +367,7 @@ pub fn upload_dense_slab_from_basalt(
                 stage_busy[slot] = false;
             }
             let read_len = (win.raw_end - win.win_file_offset) as usize;
-            let file = &part_files[&win.part];
+            let file = &part_files[win.file_id];
             let got = stage_bufs[slot].read_from_uring(
                 &mut ring,
                 file,

@@ -489,6 +489,21 @@ fn build_mistral5_topology(
     }
 }
 
+fn open_basalt_with_trunks(
+    basalt_path: &Path,
+    trunk_overlays: &[PathBuf],
+) -> Result<BasaltFile, ModelError> {
+    let mut basalt = BasaltFile::open(basalt_path)?;
+    for overlay in trunk_overlays {
+        let count = basalt.apply_trunk_overlay(overlay)?;
+        log_info(
+            "mistral5",
+            &format!("trunk overlay path={} matrices={count}", overlay.display()),
+        );
+    }
+    Ok(basalt)
+}
+
 impl Mistral5Model {
     pub fn load_basalt(
         rt: impl CudaRuntimeRef,
@@ -511,7 +526,8 @@ impl Mistral5Model {
         let load_t0 = Instant::now();
         rt.bind_current_thread()?;
         let basalt_path = basalt_path.as_ref().to_path_buf();
-        let basalt = BasaltFile::open(&basalt_path)?;
+        let trunk_overlays = opts.trunk_overlays.clone();
+        let basalt = open_basalt_with_trunks(&basalt_path, &trunk_overlays)?;
         if opts.verify_section_checksums {
             for sec in basalt.sections() {
                 if !basalt.verify_section_sha256(&sec.name)? {
@@ -2221,6 +2237,7 @@ impl Mistral5Model {
                 gemm,
                 aux,
                 basalt_path,
+                trunk_overlays,
                 m5_config,
                 model_config,
                 topology,
@@ -4326,7 +4343,7 @@ impl Mistral5Model {
             .is_none()
         {
             reloaded_from_disk = true;
-            let basalt = BasaltFile::open(&self.basalt_path)?;
+            let basalt = open_basalt_with_trunks(&self.basalt_path, &self.trunk_overlays)?;
             let planner = plan_mistral5_dense_only(&basalt, &self.m5_config)?;
             let _ = upload_dense_slab_from_basalt(&self.rt, &basalt, &planner, new_dense)?;
             if self.head_proxy_bytes > 0 {

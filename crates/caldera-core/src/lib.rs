@@ -170,6 +170,8 @@ pub struct PolicyConfig {
     pub kv_dtype: DType,
     pub abl_proj: Option<PathBuf>,
     pub lora: Option<PathBuf>,
+    #[serde(default)]
+    pub trunk_overlays: Vec<PathBuf>,
     pub loop_breaker: LoopBreakerMode,
     pub allow_bg_batch_2: bool,
     #[serde(default = "default_max_running")]
@@ -222,6 +224,7 @@ impl PolicyConfig {
             },
             abl_proj: None,
             lora: None,
+            trunk_overlays: Vec::new(),
             loop_breaker: if is_basalt || is_deepseek_v4 {
                 LoopBreakerMode::Nudge
             } else {

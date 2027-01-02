@@ -9,6 +9,7 @@
     decodeSeries: [],
     prefillSeries: [],
     activeReqs: new Map(),
+    monitorEnabled: true,
     lastTelActiveReqs: 0,
     logs: [],
     logFilter: "all",
@@ -537,7 +538,10 @@
     const host = document.getElementById("active-requests-list");
     if (!host) return;
     if (appState.activeReqs.size === 0) {
-      host.innerHTML = '<div class="empty-state">No active requests</div>';
+      const msg = appState.monitorEnabled
+        ? "No active requests"
+        : "Request monitor disabled (--no-ui-monitor)";
+      host.innerHTML = '<div class="empty-state">' + msg + "</div>";
       return;
     }
     const empty = host.querySelector(".empty-state");
@@ -863,6 +867,7 @@
       const resp = await fetch("/api/ui/state");
       if (!resp.ok) return;
       const snap = await resp.json();
+      appState.monitorEnabled = snap.enabled !== false;
       if (Array.isArray(snap.sparkline_history) && snap.sparkline_history.length) {
         appState.decodeSeries = snap.sparkline_history.map((p) => Number(p.decode_tok_s || 0));
         appState.prefillSeries = snap.sparkline_history.map((p) => Number(p.prefill_tok_s || 0));

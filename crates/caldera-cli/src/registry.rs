@@ -116,6 +116,8 @@ pub struct RegistryModelConfig {
     pub abl_proj: Option<PathBuf>,
     #[serde(default)]
     pub lora: Option<PathBuf>,
+    #[serde(default, alias = "trunk_overlays")]
+    pub trunk: Vec<PathBuf>,
     #[serde(default)]
     pub loop_breaker: Option<String>,
     #[serde(default)]
@@ -723,6 +725,7 @@ fn build_resolved_entries(cfg: &ServeConfig) -> Result<Vec<ResolvedModelEntry>, 
         });
         policy.abl_proj = m.abl_proj.clone();
         policy.lora = m.lora.clone();
+        policy.trunk_overlays = m.trunk.clone();
         let resolved_lb = match m.loop_breaker.as_deref() {
             Some(s) => parse_loop_breaker(s)?,
             None => {

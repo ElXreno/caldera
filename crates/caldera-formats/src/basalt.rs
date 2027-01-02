@@ -8,6 +8,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 pub const BASALT_MAGIC: [u8; 8] = *b"BASALTMF";
+pub const XOLOTL_MAGIC: [u8; 8] = *b"XOLOTLMF";
 pub const BASALT_HEADER_BYTES: usize = 65_536;
 pub const BASALT_FILE_HEADER_BYTES: usize = 64;
 pub const BASALT_SECTION_ENTRY_BYTES: usize = 128;
@@ -365,7 +366,7 @@ impl BasaltFileHeader {
                 "basalt header buffer shorter than 64 bytes".into(),
             ));
         }
-        if buf[..8] != BASALT_MAGIC {
+        if buf[..8] != BASALT_MAGIC && buf[..8] != XOLOTL_MAGIC {
             return Err(FormatError::Invalid("missing BASALTMF magic".into()));
         }
         let version = u32::from_le_bytes(buf[8..12].try_into().unwrap());
@@ -826,7 +827,7 @@ impl BasaltMeta {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        if format != "basalt" {
+        if format != "basalt" && format != "xolotl" {
             return Err(FormatError::Invalid(format!(
                 "unexpected basalt meta format {format:?}"
             )));
@@ -1925,6 +1926,8 @@ pub struct BasaltFile {
     pub sections: Vec<BasaltSection>,
     pub experts_layout: Option<ExpertsLayout>,
     pub meta: Option<BasaltMeta>,
+    pub trunk_overlays: Vec<PathBuf>,
+    pub trunk_overrides: BTreeMap<String, BasaltDiskSlice>,
 }
 
 impl BasaltFile {
@@ -2107,6 +2110,8 @@ impl BasaltFile {
             sections,
             experts_layout: None,
             meta: None,
+            trunk_overlays: Vec::new(),
+            trunk_overrides: BTreeMap::new(),
         })
     }
 
@@ -2183,6 +2188,9 @@ impl BasaltFile {
     }
 
     pub fn tensor_disk_location(&self, name: &str) -> Result<BasaltDiskSlice, FormatError> {
+        if let Some(ov) = self.trunk_overrides.get(name) {
+            return Ok(ov.clone());
+        }
         let gguf = self
             .gguf_section()
             .ok_or_else(|| FormatError::Invalid("missing gguf section in basalt".into()))?;
@@ -2225,6 +2233,189 @@ impl BasaltFile {
         let mut out = vec![0u8; len];
         f.read_exact(&mut out)?;
         Ok(out)
+    }
+
+    pub fn trunk_overlay_header_digest(path: impl AsRef<Path>) -> Result<[u8; 32], FormatError> {
+        let ov = Self::open_headers_only(path)?;
+        let mut buf = Vec::new();
+        for sec in &ov.sections {
+            buf.extend_from_slice(sec.name.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(&sec.bytes.to_le_bytes());
+            buf.extend_from_slice(&sec.sha256);
+        }
+        let len = buf.len() as u64;
+        let mut cursor = std::io::Cursor::new(buf);
+        sha256_reader(&mut cursor, len)
+    }
+
+    pub fn apply_trunk_overlay(&mut self, path: impl AsRef<Path>) -> Result<usize, FormatError> {
+        let overlay_path = path.as_ref().to_path_buf();
+        let ov = Self::open_headers_only(&overlay_path)?;
+        let meta_raw = ov.read_section_bytes("meta")?;
+        let root: Value = serde_json::from_slice(&meta_raw)?;
+        let obj = root.as_object().ok_or_else(|| {
+            FormatError::Invalid("trunk overlay meta must be a JSON object".into())
+        })?;
+        let format = obj.get("format").and_then(Value::as_str).unwrap_or("");
+        if format != "xolotl" && format != "basalt" {
+            return Err(FormatError::Invalid(format!(
+                "trunk overlay {} has unsupported format {format:?}",
+                overlay_path.display()
+            )));
+        }
+        let arch = obj.get("arch").and_then(Value::as_str).unwrap_or("");
+        if arch != "mistral5-trunk" {
+            return Err(FormatError::Invalid(format!(
+                "trunk overlay {} has unsupported arch {arch:?}",
+                overlay_path.display()
+            )));
+        }
+        let gguf = ov.gguf_section().ok_or_else(|| {
+            FormatError::Invalid(format!(
+                "trunk overlay {} missing gguf section",
+                overlay_path.display()
+            ))
+        })?;
+        let gguf_part_path = ov
+            .part_path(gguf.part)
+            .ok_or_else(|| {
+                FormatError::Invalid(format!(
+                    "trunk overlay {} missing part path for gguf section",
+                    overlay_path.display()
+                ))
+            })?
+            .to_path_buf();
+        let base_meta = self.meta.as_ref().ok_or_else(|| {
+            FormatError::Invalid("cannot apply trunk overlay before base meta is loaded".into())
+        })?;
+        let base_prints = extract_source_fingerprints(&base_meta.raw_json);
+        let ov_prints = extract_source_fingerprints(&root);
+        if ov_prints.is_empty() || ov_prints != base_prints {
+            return Err(FormatError::Invalid(format!(
+                "trunk overlay {} was built for a different base release",
+                overlay_path.display()
+            )));
+        }
+        let tensors_obj = obj
+            .get("tensors")
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                FormatError::Invalid(format!(
+                    "trunk overlay {} missing meta.tensors",
+                    overlay_path.display()
+                ))
+            })?;
+        let mut staged: Vec<(String, BasaltDiskSlice)> = Vec::with_capacity(tensors_obj.len());
+        for (tname, tval) in tensors_obj {
+            if !tname.starts_with("blk.") {
+                return Err(FormatError::Invalid(format!(
+                    "trunk overlay {} tensor {tname} is outside blk.* trunk",
+                    overlay_path.display()
+                )));
+            }
+            let base_t = base_meta.tensors.get(tname).ok_or_else(|| {
+                FormatError::Invalid(format!(
+                    "trunk overlay {} tensor {tname} does not exist in base pack",
+                    overlay_path.display()
+                ))
+            })?;
+            let tobj = tval.as_object().ok_or_else(|| {
+                FormatError::Invalid(format!(
+                    "trunk overlay {} tensor {tname} must be a JSON object",
+                    overlay_path.display()
+                ))
+            })?;
+            let type_id = tobj
+                .get("type_id")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| {
+                    FormatError::Invalid(format!(
+                        "trunk overlay {} tensor {tname} missing type_id",
+                        overlay_path.display()
+                    ))
+                })?;
+            let dtype = basalt_type_id_to_dtype(type_id)?;
+            let shape_arr = tobj.get("shape").and_then(Value::as_array).ok_or_else(|| {
+                FormatError::Invalid(format!(
+                    "trunk overlay {} tensor {tname} missing shape",
+                    overlay_path.display()
+                ))
+            })?;
+            let mut shape = Vec::with_capacity(shape_arr.len());
+            for dim in shape_arr {
+                let d = dim.as_u64().ok_or_else(|| {
+                    FormatError::Invalid(format!(
+                        "trunk overlay {} tensor {tname} non-integer shape dim",
+                        overlay_path.display()
+                    ))
+                })?;
+                let d_usize = usize::try_from(d).map_err(|_| {
+                    FormatError::Invalid(format!(
+                        "trunk overlay {} tensor {tname} shape dim overflow",
+                        overlay_path.display()
+                    ))
+                })?;
+                shape.push(d_usize);
+            }
+            let bytes = tobj.get("bytes").and_then(Value::as_u64).ok_or_else(|| {
+                FormatError::Invalid(format!(
+                    "trunk overlay {} tensor {tname} missing bytes",
+                    overlay_path.display()
+                ))
+            })?;
+            let offset = tobj.get("offset").and_then(Value::as_u64).ok_or_else(|| {
+                FormatError::Invalid(format!(
+                    "trunk overlay {} tensor {tname} missing offset",
+                    overlay_path.display()
+                ))
+            })?;
+            if dtype != base_t.dtype || shape != base_t.shape || bytes != base_t.bytes {
+                return Err(FormatError::Invalid(format!(
+                    "trunk overlay {} tensor {tname} mismatch (dtype={dtype:?} vs {:?}, shape={shape:?} vs {:?}, bytes={bytes} vs {})",
+                    overlay_path.display(),
+                    base_t.dtype,
+                    base_t.shape,
+                    base_t.bytes
+                )));
+            }
+            let end = offset.checked_add(bytes).ok_or_else(|| {
+                FormatError::Invalid(format!(
+                    "trunk overlay {} tensor {tname} offset overflow",
+                    overlay_path.display()
+                ))
+            })?;
+            if end > gguf.bytes {
+                return Err(FormatError::Invalid(format!(
+                    "trunk overlay {} tensor {tname} exceeds gguf section",
+                    overlay_path.display()
+                )));
+            }
+            let file_offset = gguf.offset.checked_add(offset).ok_or_else(|| {
+                FormatError::Invalid(format!(
+                    "trunk overlay {} tensor {tname} file offset overflow",
+                    overlay_path.display()
+                ))
+            })?;
+            staged.push((
+                tname.clone(),
+                BasaltDiskSlice {
+                    part: gguf.part,
+                    part_path: gguf_part_path.clone(),
+                    file_offset,
+                    byte_len: bytes,
+                    dtype,
+                    shape,
+                },
+            ));
+        }
+        let count = staged.len();
+        for (name, slice) in staged {
+            self.trunk_overrides.insert(name, slice);
+        }
+        self.trunk_overlays.push(overlay_path);
+        Ok(count)
     }
 
     pub fn expert_disk_location(
@@ -2382,6 +2573,21 @@ impl BasaltFile {
     pub fn read_tokenizer_bundle(&self) -> Result<crate::BasaltTokenizerBundle, FormatError> {
         crate::BasaltTokenizerBundle::from_basalt_file(self)
     }
+}
+
+fn extract_source_fingerprints(raw: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(sources) = raw.get("sources").and_then(Value::as_array) {
+        for item in sources {
+            if let Some(fp) = item
+                .get("fingerprint_sha256_first_last_64mib_and_size")
+                .and_then(Value::as_str)
+            {
+                out.push(fp.to_string());
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2874,6 +3080,172 @@ mod tests {
             f.set_len(total_sparse).unwrap();
         }
         assert!(BasaltFile::open(&huge_sec_path).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trunk_overlay_apply_stack_and_reject_invalid() {
+        let dir = std::env::temp_dir().join(format!("caldera_basalt_trunk_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let base_t0 = [0x11u8; 64];
+        let base_t1 = [0x22u8; 64];
+        let mut base_gguf = Vec::new();
+        base_gguf.extend_from_slice(&base_t0);
+        base_gguf.resize(4096, 0);
+        base_gguf.extend_from_slice(&base_t1);
+
+        let base_meta = serde_json::json!({
+            "format": "basalt",
+            "version": 2,
+            "name": "test-base",
+            "arch": "mistral5",
+            "sources": [{"fingerprint_sha256_first_last_64mib_and_size": "abc123"}],
+            "gguf_kv": {},
+            "tensors": {
+                "blk.0.moe_lat_down": {"type": "BF16", "type_id": 30, "shape": [8, 4], "bytes": 64, "offset": 0},
+                "blk.0.moe_lat_up": {"type": "BF16", "type_id": 30, "shape": [8, 4], "bytes": 64, "offset": 4096},
+                "output": {"type": "BF16", "type_id": 30, "shape": [8, 4], "bytes": 64, "offset": 0}
+            }
+        });
+        let base_meta_bytes = serde_json::to_vec(&base_meta).unwrap();
+        let meta_off = BASALT_HEADER_BYTES as u64;
+        let gguf_off = meta_off + 4096;
+        let base_total = gguf_off + base_gguf.len() as u64;
+        let base_buf = build_synthetic_basalt_header_and_sections(
+            2,
+            0,
+            0,
+            [0u8; 32],
+            &[
+                ("meta", meta_off, &base_meta_bytes, 0),
+                ("gguf", gguf_off, &base_gguf, 0),
+            ],
+            &[],
+            base_total,
+        );
+        let base_path = dir.join("base.basalt");
+        fs::write(&base_path, &base_buf).unwrap();
+
+        let make_trunk = |file_name: &str, meta_val: Value, payload: &[u8]| -> PathBuf {
+            let mbytes = serde_json::to_vec(&meta_val).unwrap();
+            let total = gguf_off + payload.len() as u64;
+            let mut buf = build_synthetic_basalt_header_and_sections(
+                2,
+                0,
+                0,
+                [0u8; 32],
+                &[
+                    ("meta", meta_off, &mbytes, 0),
+                    ("gguf", gguf_off, payload, 0),
+                ],
+                &[],
+                total,
+            );
+            buf[0..8].copy_from_slice(&XOLOTL_MAGIC);
+            let p = dir.join(file_name);
+            fs::write(&p, &buf).unwrap();
+            p
+        };
+
+        let ov1_data = [0xAAu8; 64];
+        let ov1_path = make_trunk(
+            "ov1.trunk",
+            serde_json::json!({
+                "format": "xolotl",
+                "version": 2,
+                "arch": "mistral5-trunk",
+                "sources": [{"fingerprint_sha256_first_last_64mib_and_size": "abc123"}],
+                "tensors": {
+                    "blk.0.moe_lat_down": {"type": "BF16", "type_id": 30, "shape": [8, 4], "bytes": 64, "offset": 0}
+                }
+            }),
+            &ov1_data,
+        );
+
+        let ov2_data = [0xBBu8; 64];
+        let ov2_path = make_trunk(
+            "ov2.trunk",
+            serde_json::json!({
+                "format": "xolotl",
+                "version": 2,
+                "arch": "mistral5-trunk",
+                "sources": [{"fingerprint_sha256_first_last_64mib_and_size": "abc123"}],
+                "tensors": {
+                    "blk.0.moe_lat_down": {"type": "BF16", "type_id": 30, "shape": [8, 4], "bytes": 64, "offset": 0}
+                }
+            }),
+            &ov2_data,
+        );
+
+        let bad_fp_path = make_trunk(
+            "bad_fp.trunk",
+            serde_json::json!({
+                "format": "xolotl",
+                "version": 2,
+                "arch": "mistral5-trunk",
+                "sources": [{"fingerprint_sha256_first_last_64mib_and_size": "wrong"}],
+                "tensors": {
+                    "blk.0.moe_lat_down": {"type": "BF16", "type_id": 30, "shape": [8, 4], "bytes": 64, "offset": 0}
+                }
+            }),
+            &ov1_data,
+        );
+
+        let bad_name_path = make_trunk(
+            "bad_name.trunk",
+            serde_json::json!({
+                "format": "xolotl",
+                "version": 2,
+                "arch": "mistral5-trunk",
+                "sources": [{"fingerprint_sha256_first_last_64mib_and_size": "abc123"}],
+                "tensors": {
+                    "output": {"type": "BF16", "type_id": 30, "shape": [8, 4], "bytes": 64, "offset": 0}
+                }
+            }),
+            &ov1_data,
+        );
+
+        let bad_shape_path = make_trunk(
+            "bad_shape.trunk",
+            serde_json::json!({
+                "format": "xolotl",
+                "version": 2,
+                "arch": "mistral5-trunk",
+                "sources": [{"fingerprint_sha256_first_last_64mib_and_size": "abc123"}],
+                "tensors": {
+                    "blk.0.moe_lat_down": {"type": "BF16", "type_id": 30, "shape": [4, 8], "bytes": 64, "offset": 0}
+                }
+            }),
+            &ov1_data,
+        );
+
+        let mut bf = BasaltFile::open(&base_path).unwrap();
+        assert_eq!(bf.read_tensor_bytes("blk.0.moe_lat_down").unwrap(), base_t0);
+        assert_eq!(bf.apply_trunk_overlay(&ov1_path).unwrap(), 1);
+        assert_eq!(
+            bf.read_tensor_bytes("blk.0.moe_lat_down").unwrap(),
+            ov1_data
+        );
+        assert_eq!(bf.read_tensor_bytes("blk.0.moe_lat_up").unwrap(), base_t1);
+        assert_eq!(bf.apply_trunk_overlay(&ov2_path).unwrap(), 1);
+        assert_eq!(
+            bf.read_tensor_bytes("blk.0.moe_lat_down").unwrap(),
+            ov2_data
+        );
+        assert_ne!(
+            BasaltFile::trunk_overlay_header_digest(&ov1_path).unwrap(),
+            BasaltFile::trunk_overlay_header_digest(&ov2_path).unwrap()
+        );
+        assert!(bf.apply_trunk_overlay(&bad_fp_path).is_err());
+        assert!(bf.apply_trunk_overlay(&bad_name_path).is_err());
+        assert!(bf.apply_trunk_overlay(&bad_shape_path).is_err());
+        assert_eq!(
+            bf.read_tensor_bytes("blk.0.moe_lat_down").unwrap(),
+            ov2_data
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

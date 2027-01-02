@@ -91,6 +91,7 @@ Options:
   --kv-dtype <fp8|mxfp8|nvfp4|int8|bf16|fp16> KV cache element dtype (default: model native for .basalt, bf16 otherwise)
   --abl-proj <PATH>            Runtime refusal projection sidecar (.abl4)
   --lora <PATH>                Dense LoRA adapter merged at load time (.lora or .gguf)
+  --trunk <PATH>               Mistral5 trunk overlay (.trunk, repeatable)
   --exl3-experts <PATH>        DeepSeek-V4.1 EXL3 routed expert pack (XOL3EXP1)
   --exl3-mirror <PATH>         Optional secondary EXL3 expert mirror pack for striping
   --rank <PATH>                Optional calibration expert rank file (rank.bin)
@@ -137,6 +138,7 @@ Options:
   --kv-dtype <fp8|nvfp4|int8|bf16> KV cache element dtype (default: model native for .basalt, bf16 otherwise)
   --abl-proj <PATH>            Runtime refusal projection sidecar (.abl4)
   --lora <PATH>                Dense LoRA adapter (.lora or .gguf)
+  --trunk <PATH>               Mistral5 trunk overlay (.trunk, repeatable)
   --exl3-experts <PATH>        DeepSeek-V4.1 EXL3 routed expert pack (XOL3EXP1)
   --exl3-mirror <PATH>         Optional secondary EXL3 expert mirror pack
   --rank <PATH>                Optional calibration expert rank file
@@ -204,6 +206,7 @@ Options:
   --thresholds <PROFILE>       Parity thresholds: bf16|quantized|mistral5|strict
   --abl-proj <PATH>            Runtime refusal projection sidecar (.abl4)
   --lora <PATH>                Dense LoRA adapter (.lora or .gguf)
+  --trunk <PATH>               Mistral5 trunk overlay (.trunk, repeatable)
   --exl3-experts <PATH>        DeepSeek-V4.1 EXL3 routed expert pack (XOL3EXP1)
   --exl3-mirror <PATH>         Optional secondary EXL3 expert mirror pack
   --rank <PATH>                Optional calibration expert rank file
@@ -958,6 +961,7 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
     let mut kv_dtype: Option<DType> = None;
     let mut abl_proj: Option<PathBuf> = None;
     let mut lora: Option<PathBuf> = None;
+    let mut trunk_overlays: Vec<PathBuf> = Vec::new();
     let mut loop_breaker: Option<LoopBreakerMode> = None;
     let mut spec_depth: Option<usize> = None;
     let mut no_mtp = false;
@@ -1014,6 +1018,8 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
                     "--lora" => {
                         next_flag_val(args, &mut i, arg).map(|v| lora = Some(PathBuf::from(v)))
                     }
+                    "--trunk" => next_flag_val(args, &mut i, arg)
+                        .map(|v| trunk_overlays.push(PathBuf::from(v))),
                     "--loop-breaker" => next_flag_val(args, &mut i, arg)
                         .and_then(|v| parse_loop_breaker(&v))
                         .map(|v| loop_breaker = Some(v)),
@@ -1098,6 +1104,9 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
         }
         if lora.is_some() {
             bad_flags.push("--lora");
+        }
+        if !trunk_overlays.is_empty() {
+            bad_flags.push("--trunk");
         }
         if loop_breaker.is_some() {
             bad_flags.push("--loop-breaker");
@@ -1331,6 +1340,7 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
         });
         policy.abl_proj = abl_proj;
         policy.lora = lora;
+        policy.trunk_overlays = trunk_overlays;
         let resolved_lb = loop_breaker.unwrap_or(if is_basalt || is_ds41 {
             LoopBreakerMode::Nudge
         } else {
@@ -1688,6 +1698,7 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
     let mut kv_dtype: Option<DType> = None;
     let mut abl_proj: Option<PathBuf> = None;
     let mut lora: Option<PathBuf> = None;
+    let mut trunk_overlays: Vec<PathBuf> = Vec::new();
     let mut loop_breaker: Option<LoopBreakerMode> = None;
     let mut spec_depth: Option<usize> = None;
     let mut no_mtp = false;
@@ -1744,6 +1755,9 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
                     next_flag_val(args, &mut i, arg).map(|v| abl_proj = Some(PathBuf::from(v)))
                 }
                 "--lora" => next_flag_val(args, &mut i, arg).map(|v| lora = Some(PathBuf::from(v))),
+                "--trunk" => {
+                    next_flag_val(args, &mut i, arg).map(|v| trunk_overlays.push(PathBuf::from(v)))
+                }
                 "--loop-breaker" => next_flag_val(args, &mut i, arg)
                     .and_then(|v| parse_loop_breaker(&v))
                     .map(|v| loop_breaker = Some(v)),
@@ -1853,6 +1867,7 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
     });
     policy.abl_proj = abl_proj;
     policy.lora = lora;
+    policy.trunk_overlays = trunk_overlays;
     policy.loop_breaker = loop_breaker.unwrap_or(if is_basalt || is_ds41 {
         LoopBreakerMode::Nudge
     } else {
@@ -2093,6 +2108,7 @@ pub fn cmd_oracle(args: &[String]) -> ExitCode {
     let mut verify_path: Option<PathBuf> = None;
     let mut abl_proj: Option<PathBuf> = None;
     let mut lora: Option<PathBuf> = None;
+    let mut trunk_overlays: Vec<PathBuf> = Vec::new();
     let mut tokens: Vec<u32> = vec![1, 2, 3, 4, 5, 6, 7, 8];
     let mut kv_dtype: Option<DType> = None;
     let mut thresholds: Option<ParityThresholds> = None;
@@ -2104,60 +2120,62 @@ pub fn cmd_oracle(args: &[String]) -> ExitCode {
     let mut i = 0usize;
     while i < args.len() {
         let arg = args[i].as_str();
-        let res = if let Some(r) = try_parse_ds41_sidecar_flag(arg, args, &mut i, &mut deepseek_v4)
-        {
-            r
-        } else {
-            match arg {
-                "--model" => {
-                    next_flag_val(args, &mut i, arg).map(|v| model_path = Some(PathBuf::from(v)))
+        let res =
+            if let Some(r) = try_parse_ds41_sidecar_flag(arg, args, &mut i, &mut deepseek_v4) {
+                r
+            } else {
+                match arg {
+                    "--model" => next_flag_val(args, &mut i, arg)
+                        .map(|v| model_path = Some(PathBuf::from(v))),
+                    "--dump" => {
+                        next_flag_val(args, &mut i, arg).map(|v| dump_path = Some(PathBuf::from(v)))
+                    }
+                    "--verify" => next_flag_val(args, &mut i, arg)
+                        .map(|v| verify_path = Some(PathBuf::from(v))),
+                    "--abl-proj" => {
+                        next_flag_val(args, &mut i, arg).map(|v| abl_proj = Some(PathBuf::from(v)))
+                    }
+                    "--lora" => {
+                        next_flag_val(args, &mut i, arg).map(|v| lora = Some(PathBuf::from(v)))
+                    }
+                    "--trunk" => next_flag_val(args, &mut i, arg)
+                        .map(|v| trunk_overlays.push(PathBuf::from(v))),
+                    "--tokens" => next_flag_val(args, &mut i, arg).and_then(|v| {
+                        let parsed: Result<Vec<u32>, _> = v
+                            .split(',')
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| s.trim().parse::<u32>())
+                            .collect();
+                        parsed
+                            .map_err(|e| format!("bad --tokens: {e}"))
+                            .map(|t| tokens = t)
+                    }),
+                    "--kv-dtype" => next_flag_val(args, &mut i, arg)
+                        .and_then(|v| parse_kv_dtype(&v))
+                        .map(|v| kv_dtype = Some(v)),
+                    "--thresholds" => next_flag_val(args, &mut i, arg)
+                        .and_then(|v| parse_thresholds(&v))
+                        .map(|v| thresholds = Some(v)),
+                    "--max-ram-gib" => next_flag_val(args, &mut i, arg)
+                        .and_then(|v| {
+                            v.parse::<u64>()
+                                .map_err(|e| format!("bad --max-ram-gib: {e}"))
+                        })
+                        .map(|v| max_ram_gib = Some(v)),
+                    "--cpu-ref" => {
+                        cpu_ref = true;
+                        Ok(())
+                    }
+                    "--sequential" => {
+                        sequential = true;
+                        Ok(())
+                    }
+                    "--log-level" => next_flag_val(args, &mut i, arg)
+                        .and_then(|v| LogLevel::parse(&v))
+                        .map(set_log_level),
+                    other => Err(format!("unknown flag for oracle: {other}")),
                 }
-                "--dump" => {
-                    next_flag_val(args, &mut i, arg).map(|v| dump_path = Some(PathBuf::from(v)))
-                }
-                "--verify" => {
-                    next_flag_val(args, &mut i, arg).map(|v| verify_path = Some(PathBuf::from(v)))
-                }
-                "--abl-proj" => {
-                    next_flag_val(args, &mut i, arg).map(|v| abl_proj = Some(PathBuf::from(v)))
-                }
-                "--lora" => next_flag_val(args, &mut i, arg).map(|v| lora = Some(PathBuf::from(v))),
-                "--tokens" => next_flag_val(args, &mut i, arg).and_then(|v| {
-                    let parsed: Result<Vec<u32>, _> = v
-                        .split(',')
-                        .filter(|s| !s.trim().is_empty())
-                        .map(|s| s.trim().parse::<u32>())
-                        .collect();
-                    parsed
-                        .map_err(|e| format!("bad --tokens: {e}"))
-                        .map(|t| tokens = t)
-                }),
-                "--kv-dtype" => next_flag_val(args, &mut i, arg)
-                    .and_then(|v| parse_kv_dtype(&v))
-                    .map(|v| kv_dtype = Some(v)),
-                "--thresholds" => next_flag_val(args, &mut i, arg)
-                    .and_then(|v| parse_thresholds(&v))
-                    .map(|v| thresholds = Some(v)),
-                "--max-ram-gib" => next_flag_val(args, &mut i, arg)
-                    .and_then(|v| {
-                        v.parse::<u64>()
-                            .map_err(|e| format!("bad --max-ram-gib: {e}"))
-                    })
-                    .map(|v| max_ram_gib = Some(v)),
-                "--cpu-ref" => {
-                    cpu_ref = true;
-                    Ok(())
-                }
-                "--sequential" => {
-                    sequential = true;
-                    Ok(())
-                }
-                "--log-level" => next_flag_val(args, &mut i, arg)
-                    .and_then(|v| LogLevel::parse(&v))
-                    .map(set_log_level),
-                other => Err(format!("unknown flag for oracle: {other}")),
-            }
-        };
+            };
         if let Err(e) = res {
             eprintln!("caldera oracle: {e}");
             return ExitCode::from(2);
@@ -2223,6 +2241,7 @@ pub fn cmd_oracle(args: &[String]) -> ExitCode {
         policy.kv_dtype = resolved_kv;
         policy.abl_proj = abl_proj;
         policy.lora = lora;
+        policy.trunk_overlays = trunk_overlays;
         policy.max_ram_gib = max_ram_gib;
         policy.deepseek_v4 = deepseek_v4;
         let engine = match CalderaEngine::load(policy) {
@@ -2313,6 +2332,7 @@ pub fn cmd_oracle(args: &[String]) -> ExitCode {
     policy.kv_dtype = resolved_kv;
     policy.abl_proj = abl_proj;
     policy.lora = lora;
+    policy.trunk_overlays = trunk_overlays;
     policy.max_ram_gib = max_ram_gib;
     policy.deepseek_v4 = deepseek_v4;
     let engine = match CalderaEngine::load(policy) {

@@ -588,6 +588,7 @@ pub(crate) struct EngineInner {
     pub(crate) abl4_state: Abl4State,
     pub(crate) lora_state: LoraState,
     pub(crate) abl4_hash: [u8; 32],
+    pub(crate) trunk_hash: [u8; 32],
     pub(crate) adapter_hash: [u8; 32],
     pub(crate) debug_taps: DebugTapSettings,
     pub(crate) vram_pressure: VramPressureState,
@@ -976,6 +977,28 @@ fn hash_adapter_key(path: &Path, scale: f32) -> [u8; 32] {
         &[0; 32],
     )
     .0
+}
+
+fn hash_trunk_overlays(paths: &[PathBuf]) -> Result<[u8; 32], EngineError> {
+    if paths.is_empty() {
+        return Ok([0u8; 32]);
+    }
+    let mut acc = BlockHash::ROOT;
+    for path in paths {
+        let digest = BasaltFile::trunk_overlay_header_digest(path)?;
+        acc = BlockHash::compute(acc, &[], &path.to_string_lossy(), &digest, &[0; 32]);
+    }
+    Ok(acc.0)
+}
+
+fn combine_adapter_hashes(trunk_hash: [u8; 32], lora_hash: [u8; 32]) -> [u8; 32] {
+    if trunk_hash == [0u8; 32] {
+        return lora_hash;
+    }
+    if lora_hash == [0u8; 32] {
+        return trunk_hash;
+    }
+    BlockHash::compute(BlockHash::ROOT, &[], "trunk+lora", &trunk_hash, &lora_hash).0
 }
 
 pub fn capture_cpu_golden_trace(
@@ -1376,6 +1399,11 @@ fn load_gpu_context(
         load_ms,
         load_gb_s,
     ) = if is_qwen4 {
+        if !policy.trunk_overlays.is_empty() {
+            return Err(EngineError::Invalid(
+                "trunk overlays are only supported for Mistral5 packs".to_string(),
+            ));
+        }
         if lora_file.is_some() {
             return Err(EngineError::Invalid(
                 "dense LoRA is not supported for Qwen4 packs".to_string(),
@@ -1431,6 +1459,11 @@ fn load_gpu_context(
             .is_some_and(|m| m.arch == "museglimmer");
 
         if is_glimmer {
+            if !policy.trunk_overlays.is_empty() {
+                return Err(EngineError::Invalid(
+                    "trunk overlays are only supported for Mistral5 packs".to_string(),
+                ));
+            }
             if lora_file.is_some() {
                 return Err(EngineError::Invalid(
                     "dense LoRA is not supported for MuseGlimmer packs".to_string(),
@@ -1508,6 +1541,7 @@ fn load_gpu_context(
                 use_mtp: policy.use_mtp,
                 abl4: abl_file,
                 lora: lora_file,
+                trunk_overlays: policy.trunk_overlays.clone(),
                 moe_worker_cores: None,
                 io_core: Some(caps.cpu.host_core()),
                 kv_dtype: DType::MxFp8,
@@ -1593,6 +1627,11 @@ fn load_gpu_context(
             )
         }
     } else if is_gguf {
+        if !policy.trunk_overlays.is_empty() {
+            return Err(EngineError::Invalid(
+                "trunk overlays are only supported for Mistral5 packs".to_string(),
+            ));
+        }
         let gguf = preloaded_gguf.expect("gguf preloaded");
         let broker = daemon.vram_broker()?;
         if is_deepseek_v4_gguf {
@@ -2045,15 +2084,27 @@ impl CalderaEngine {
             abl4_hash = hash_adapter_key(abl_path, 1.0);
         }
 
+        let trunk_hash = if !policy.trunk_overlays.is_empty() {
+            if is_cpu_only || !is_basalt || is_qwen4 {
+                return Err(EngineError::Invalid(
+                    "trunk overlays are only supported for Mistral5 GPU packs".to_string(),
+                ));
+            }
+            hash_trunk_overlays(&policy.trunk_overlays)?
+        } else {
+            [0u8; 32]
+        };
+
         let mut lora_state = LoraState::default();
-        let mut adapter_hash = [0u8; 32];
+        let mut lora_hash = [0u8; 32];
         if let Some(ref lora_path) = policy.lora {
             lora_state = LoraState {
                 path: Some(lora_path.display().to_string()),
                 scale: 1.0,
             };
-            adapter_hash = hash_adapter_key(lora_path, 1.0);
+            lora_hash = hash_adapter_key(lora_path, 1.0);
         }
+        let adapter_hash = combine_adapter_hashes(trunk_hash, lora_hash);
 
         let (active, config, startup_info, topology) = if is_cpu_only {
             load_cpu_context(&policy)?
@@ -2103,6 +2154,7 @@ impl CalderaEngine {
             abl4_state,
             lora_state,
             abl4_hash,
+            trunk_hash,
             adapter_hash,
             debug_taps: DebugTapSettings::default(),
             vram_pressure: VramPressureState {
@@ -3304,7 +3356,8 @@ impl CalderaEngine {
                     path: Some(p.display().to_string()),
                     scale,
                 };
-                inner.adapter_hash = hash_adapter_key(p, scale);
+                inner.adapter_hash =
+                    combine_adapter_hashes(inner.trunk_hash, hash_adapter_key(p, scale));
             }
             None => {
                 match inner.loaded_mut() {
@@ -3313,7 +3366,7 @@ impl CalderaEngine {
                     _ => {}
                 }
                 inner.lora_state = LoraState { path: None, scale };
-                inner.adapter_hash = [0u8; 32];
+                inner.adapter_hash = inner.trunk_hash;
             }
         }
         inner.startup_info.lora = inner.lora_state.path.clone();

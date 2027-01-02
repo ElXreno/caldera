@@ -428,6 +428,7 @@ pub struct Mistral5LoadOptions {
     pub use_mtp: bool,
     pub abl4: Option<(Abl4File, f32)>,
     pub lora: Option<(DenseLoraFile, f32)>,
+    pub trunk_overlays: Vec<PathBuf>,
     pub moe_worker_cores: Option<Vec<usize>>,
     pub io_core: Option<usize>,
     pub kv_dtype: DType,
@@ -448,6 +449,7 @@ impl fmt::Debug for Mistral5LoadOptions {
             .field("use_mtp", &self.use_mtp)
             .field("has_abl4", &self.abl4.is_some())
             .field("has_lora", &self.lora.is_some())
+            .field("trunk_overlays", &self.trunk_overlays.len())
             .field("moe_worker_cores", &self.moe_worker_cores)
             .field("io_core", &self.io_core)
             .field("kv_dtype", &self.kv_dtype)
@@ -470,6 +472,7 @@ impl Default for Mistral5LoadOptions {
             use_mtp: true,
             abl4: None,
             lora: None,
+            trunk_overlays: Vec::new(),
             moe_worker_cores: None,
             io_core: None,
             kv_dtype: DType::MxFp8,
@@ -701,6 +704,7 @@ pub struct Mistral5Model {
     pub(super) gemm: Arc<NvrtcGemmBackend>,
     pub(super) aux: AuxKernelLib,
     pub(super) basalt_path: PathBuf,
+    pub(super) trunk_overlays: Vec<PathBuf>,
     pub(super) m5_config: Mistral5Config,
     pub(super) model_config: ModelConfig,
     pub(super) topology: ModelTopology,
