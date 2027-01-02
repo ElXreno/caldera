@@ -1235,9 +1235,21 @@ pub fn decide_host_load_tightness(
 
 pub const DEFAULT_DEMAND_EMBD_CACHE_ROWS: usize = 4096;
 
+const DEMAND_EMBD_COALESCE_GAP_BYTES: u64 = 64 << 10;
+const DEMAND_EMBD_MAX_EXTENT_BYTES: u64 = 1 << 20;
+const DEMAND_EMBD_MIN_SCRATCH_BYTES: usize = 1 << 20;
+
+#[derive(Clone, Copy)]
+struct CoalescedEmbdExtent {
+    file_offset: u64,
+    byte_len: usize,
+    buf_stride: usize,
+}
+
 struct DemandEmbdLru {
     path: PathBuf,
     file_offset: u64,
+    file_len: u64,
     row_bytes: usize,
     vocab_size: usize,
     cap_rows: usize,
@@ -1247,6 +1259,7 @@ struct DemandEmbdLru {
     ref_bits: Vec<bool>,
     clock_hand: usize,
     direct_pool: Arc<DirectReadPool>,
+    scratch: Option<HostMmapBuffer>,
 }
 
 impl DemandEmbdLru {
@@ -1307,6 +1320,7 @@ impl DemandEmbdLru {
         Ok(Self {
             path: path.to_path_buf(),
             file_offset,
+            file_len,
             row_bytes,
             vocab_size,
             cap_rows,
@@ -1316,6 +1330,7 @@ impl DemandEmbdLru {
             ref_bits: vec![false; cap_rows],
             clock_hand: 0,
             direct_pool,
+            scratch: None,
         })
     }
 
@@ -1386,49 +1401,140 @@ impl DemandEmbdLru {
         }
         unique_toks.sort_unstable();
         unique_toks.dedup();
-        let expected_bytes = unique_toks.len().checked_mul(row_bytes).ok_or_else(|| {
-            ModelError::InvalidConfig("token_embd miss buffer byte count overflow".into())
-        })?;
-        let mut miss_buf = vec![0u8; expected_bytes];
-        let path = self.path.as_path();
+
         let base_off = self.file_offset;
         let row_u64 = row_bytes as u64;
-        let mut spans: Vec<(&Path, u64, &mut [u8])> = miss_buf
-            .chunks_exact_mut(row_bytes)
-            .enumerate()
-            .map(|(idx, slice)| (path, base_off + (unique_toks[idx] as u64) * row_u64, slice))
-            .collect();
-        let target_parts = spans.len().clamp(1, 32);
-        let got = match self
-            .direct_pool
-            .read_spans_parallel(&mut spans, target_parts)
-        {
+        let align_u64 = DIRECT_IO_ALIGN as u64;
+        let tensor_end = base_off + (self.vocab_size as u64) * row_u64;
+        let max_file_end = tensor_end
+            .div_ceil(align_u64)
+            .saturating_mul(align_u64)
+            .min(self.file_len);
+
+        let mut extents: Vec<CoalescedEmbdExtent> = Vec::new();
+        let mut tok_buf_offs = vec![0usize; unique_toks.len()];
+        let mut total_buf_bytes = 0usize;
+        let mut expected_read_bytes = 0usize;
+
+        let mut i0 = 0usize;
+        while i0 < unique_toks.len() {
+            let first_raw_start = base_off + (unique_toks[i0] as u64) * row_u64;
+            let ext_start = first_raw_start & !(align_u64 - 1);
+            let mut cur_raw_end = (first_raw_start + row_u64).min(tensor_end);
+            let mut cur_ext_end = cur_raw_end
+                .div_ceil(align_u64)
+                .saturating_mul(align_u64)
+                .min(max_file_end)
+                .max(cur_raw_end);
+            let mut i1 = i0;
+            while i1 + 1 < unique_toks.len() {
+                let next_raw_start = base_off + (unique_toks[i1 + 1] as u64) * row_u64;
+                let next_raw_end = (next_raw_start + row_u64).min(tensor_end);
+                let next_ext_end = next_raw_end
+                    .div_ceil(align_u64)
+                    .saturating_mul(align_u64)
+                    .min(max_file_end)
+                    .max(next_raw_end);
+                let gap = next_raw_start.saturating_sub(cur_raw_end);
+                if gap <= DEMAND_EMBD_COALESCE_GAP_BYTES
+                    && next_ext_end.saturating_sub(ext_start) <= DEMAND_EMBD_MAX_EXTENT_BYTES
+                {
+                    cur_raw_end = next_raw_end;
+                    cur_ext_end = next_ext_end;
+                    i1 += 1;
+                } else {
+                    break;
+                }
+            }
+            let byte_len_u64 = cur_ext_end.saturating_sub(ext_start);
+            let byte_len = usize::try_from(byte_len_u64).map_err(|_| {
+                ModelError::InvalidConfig("token_embd coalesced extent size overflow".into())
+            })?;
+            let buf_stride = byte_len
+                .div_ceil(DIRECT_IO_ALIGN)
+                .checked_mul(DIRECT_IO_ALIGN)
+                .ok_or_else(|| {
+                    ModelError::InvalidConfig("token_embd scratch stride overflow".into())
+                })?;
+            let buf_off = total_buf_bytes;
+            total_buf_bytes = total_buf_bytes.checked_add(buf_stride).ok_or_else(|| {
+                ModelError::InvalidConfig("token_embd scratch buffer byte count overflow".into())
+            })?;
+            expected_read_bytes = expected_read_bytes.checked_add(byte_len).ok_or_else(|| {
+                ModelError::InvalidConfig("token_embd expected read byte count overflow".into())
+            })?;
+            for (pos, &tok) in unique_toks.iter().enumerate().take(i1 + 1).skip(i0) {
+                let raw_start = base_off + (tok as u64) * row_u64;
+                tok_buf_offs[pos] = buf_off + (raw_start - ext_start) as usize;
+            }
+            extents.push(CoalescedEmbdExtent {
+                file_offset: ext_start,
+                byte_len,
+                buf_stride,
+            });
+            i0 = i1 + 1;
+        }
+
+        let mut scratch_buf = match self.scratch.take() {
+            Some(b) if b.len() >= total_buf_bytes => b,
+            _ => {
+                let alloc_len = total_buf_bytes.max(DEMAND_EMBD_MIN_SCRATCH_BYTES);
+                HostMmapBuffer::alloc(alloc_len, 0).map_err(|e| {
+                    ModelError::InvalidConfig(format!(
+                        "demand-LRU token_embd scratch alloc failed: {e}"
+                    ))
+                })?
+            }
+        };
+
+        let read_res = {
+            let path = self.path.as_path();
+            let mut rem_slice = &mut scratch_buf.as_mut_slice()[..total_buf_bytes];
+            let mut spans: Vec<(&Path, u64, &mut [u8])> = Vec::with_capacity(extents.len());
+            for ext in &extents {
+                let (chunk, rest) = rem_slice.split_at_mut(ext.buf_stride);
+                rem_slice = rest;
+                spans.push((path, ext.file_offset, &mut chunk[..ext.byte_len]));
+            }
+            let target_parts = spans.len().clamp(1, 32);
+            self.direct_pool
+                .read_spans_parallel(&mut spans, target_parts)
+        };
+        let got = match read_res {
             Ok(n) => n,
             Err(e) => {
+                self.scratch = Some(scratch_buf);
                 log_warn("ram", &format!("demand-LRU token_embd read failed: {e}"));
                 return Err(ModelError::InvalidConfig(format!(
                     "demand-LRU token_embd read failed: {e}"
                 )));
             }
         };
-        if got != expected_bytes {
-            let msg =
-                format!("short demand-LRU token_embd read: got {got} expected {expected_bytes}");
+        if got != expected_read_bytes {
+            self.scratch = Some(scratch_buf);
+            let msg = format!(
+                "short demand-LRU token_embd read: got {got} expected {expected_read_bytes}"
+            );
             log_warn("ram", &msg);
             return Err(ModelError::InvalidConfig(msg));
         }
+
+        let scratch_bytes = scratch_buf.as_slice();
         for (dst_idx, tok) in misses {
             let pos = unique_toks
                 .binary_search(&tok)
                 .expect("missed token present in unique_toks");
-            let row = &miss_buf[pos * row_bytes..(pos + 1) * row_bytes];
+            let off = tok_buf_offs[pos];
+            let row = &scratch_bytes[off..off + row_bytes];
             dst[dst_idx * row_bytes..(dst_idx + 1) * row_bytes].copy_from_slice(row);
         }
         let insert_start = unique_toks.len().saturating_sub(self.cap_rows);
         for (pos, &tok) in unique_toks.iter().enumerate().skip(insert_start) {
-            let row = &miss_buf[pos * row_bytes..(pos + 1) * row_bytes];
+            let off = tok_buf_offs[pos];
+            let row = &scratch_bytes[off..off + row_bytes];
             self.insert(tok, row);
         }
+        self.scratch = Some(scratch_buf);
         Ok(())
     }
 }
@@ -2079,6 +2185,64 @@ mod tests {
         assert!(embd_trunc.gather_rows_into(&[2], &mut trunc_dst).is_err());
 
         let _ = fs::remove_file(&truncated_path);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn host_token_embd_demand_lru_coalesced_6k_rows_sparse_adjacent_and_over_1mib() {
+        let vocab_size = 360usize;
+        let row_bytes = 6144usize;
+        let header_pad = 384u64;
+        let trailer_pad = 777usize;
+        let total_len = header_pad as usize + vocab_size * row_bytes + trailer_pad;
+        let mut file_bytes = vec![0xd5u8; total_len];
+        for tok in 0..vocab_size {
+            let start = header_pad as usize + tok * row_bytes;
+            for b in 0..row_bytes {
+                file_bytes[start + b] = (((tok.wrapping_mul(131))
+                    .wrapping_add(b.wrapping_mul(17))
+                    .wrapping_add(29))
+                    & 0xff) as u8;
+            }
+        }
+        let path = std::env::temp_dir().join(format!(
+            "caldera_demand_embd_coalesce_{}.bin",
+            std::process::id()
+        ));
+        fs::write(&path, &file_bytes).unwrap();
+
+        let embd = HostTokenEmbd::open_demand_lru_from_file_span(
+            &path, header_pad, vocab_size, row_bytes, 16,
+        )
+        .unwrap();
+
+        let verify = |toks: &[u32]| {
+            let mut got = vec![0x5au8; toks.len() * row_bytes];
+            embd.gather_rows_into(toks, &mut got).unwrap();
+            for (i, &tok) in toks.iter().enumerate() {
+                let got_row = &got[i * row_bytes..(i + 1) * row_bytes];
+                if (tok as usize) < vocab_size {
+                    let start = header_pad as usize + (tok as usize) * row_bytes;
+                    assert_eq!(
+                        got_row,
+                        &file_bytes[start..start + row_bytes],
+                        "mismatch at batch pos {i} tok {tok}"
+                    );
+                } else {
+                    assert!(got_row.iter().all(|&v| v == 0));
+                }
+            }
+        };
+
+        verify(&[
+            0, 1, 2, 3, 0, 10, 20, 45, 46, 80, 120, 120, 180, 250, 358, 359, 360, 9999,
+        ]);
+
+        let large_span: Vec<u32> = (40u32..270u32).rev().collect();
+        verify(&large_span);
+
+        verify(&[269, 268, 255, 0, 1, 15, 16, 17, 359, 41, 200, 359]);
+
         let _ = fs::remove_file(&path);
     }
 

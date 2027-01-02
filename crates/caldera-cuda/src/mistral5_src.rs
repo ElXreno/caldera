@@ -8474,9 +8474,15 @@ __device__ __forceinline__ uint4 ld_nc_u4(const void* p) {
 }
 
 __device__ __forceinline__ u32 mx_e4m3x2_half2(u32 w) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
     u32 h2;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"((u16)(w & 0xffffu)));
     return h2;
+#else
+    float f0 = fp8_e4m3_to_f32((u8)(w & 0xffu));
+    float f1 = fp8_e4m3_to_f32((u8)((w >> 8) & 0xffu));
+    return f32x2_to_f16x2(f0, f1);
+#endif
 }
 
 __device__ __forceinline__ void mx_s8x4_half2(u32 w, u32& lo, u32& hi) {
@@ -11297,10 +11303,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void mx_sample_logits_top64_f32(
 }
 
 __device__ __forceinline__ u32 f32x4_to_fp8x4(float a, float b, float c, float d) {
-    u16 lo;
-    u16 hi;
-    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(lo) : "f"(b), "f"(a));
-    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(hi) : "f"(d), "f"(c));
+    u16 lo = m5_f32x2_to_fp8x2_e4m3(a, b);
+    u16 hi = m5_f32x2_to_fp8x2_e4m3(c, d);
     return (u32)lo | ((u32)hi << 16u);
 }
 
@@ -11326,13 +11330,21 @@ __device__ __forceinline__ void sdsa_mma_e4m3_f32(
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
     );
-#else
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
     );
+#else
+    (void)c;
+    (void)a0;
+    (void)a1;
+    (void)a2;
+    (void)a3;
+    (void)b0;
+    (void)b1;
 #endif
 }
 
@@ -13390,15 +13402,15 @@ __device__ __forceinline__ void sdsa_tc_quant_q4(float4 v, float inv, float qsc,
 __device__ __forceinline__ void sdsa_tc_quant_p3(float w0, float w1, float inv, u16& hi16, u16& md16, u16& lo16) {
     float wf0 = w0 * inv;
     float wf1 = w1 * inv;
-    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(hi16) : "f"(wf1), "f"(wf0));
+    hi16 = m5_f32x2_to_fp8x2_e4m3(wf0, wf1);
     float d0, d1;
     fp8x2_to_f32x2(hi16, d0, d1);
     float r0 = (wf0 - d0) * 16.0f;
     float r1 = (wf1 - d1) * 16.0f;
-    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(md16) : "f"(r1), "f"(r0));
+    md16 = m5_f32x2_to_fp8x2_e4m3(r0, r1);
     float m0, m1;
     fp8x2_to_f32x2(md16, m0, m1);
-    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(lo16) : "f"((r1 - m1) * 16.0f), "f"((r0 - m0) * 16.0f));
+    lo16 = m5_f32x2_to_fp8x2_e4m3((r0 - m0) * 16.0f, (r1 - m1) * 16.0f);
 }
 
 struct SdsaAttnTcSmem {

@@ -572,6 +572,7 @@ extern "C" __global__ void aux_scatter_bell_weighted_f32(
     float* moe_gpu_out,
     u32 n_tasks,
     u32 latent_dim,
+    u32 top_k_atomic,
     u32 pdl
 ) {
     pdl_wait(pdl);
@@ -580,8 +581,13 @@ extern "C" __global__ void aux_scatter_bell_weighted_f32(
     if (slot < n_tasks && d < latent_dim) {
         u32 t_idx = task_ids[slot];
         float w = expert_weights[t_idx];
-        moe_gpu_out[(u64)t_idx * latent_dim + d] =
-            payload_out[(u64)slot * latent_dim + d] * w;
+        float val = payload_out[(u64)slot * latent_dim + d] * w;
+        if (top_k_atomic > 0u) {
+            u32 tok = t_idx / top_k_atomic;
+            atomicAdd(moe_gpu_out + (u64)tok * latent_dim + d, val);
+        } else {
+            moe_gpu_out[(u64)t_idx * latent_dim + d] = val;
+        }
     }
     pdl_launch_dependents(pdl);
 }
@@ -2316,6 +2322,7 @@ impl AuxKernelLib {
         moe_gpu_out: CuDevicePtr,
         n_tasks: u32,
         latent_dim: u32,
+        top_k_atomic: u32,
         enable_pdl: bool,
     ) -> Result<(), CudaError> {
         if n_tasks == 0 || latent_dim == 0 {
@@ -2336,6 +2343,7 @@ impl AuxKernelLib {
                 KernelArg::Ptr(moe_gpu_out),
                 KernelArg::U32(n_tasks),
                 KernelArg::U32(latent_dim),
+                KernelArg::U32(top_k_atomic),
                 KernelArg::U32(pdl),
             ],
         )

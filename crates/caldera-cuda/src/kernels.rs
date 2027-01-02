@@ -2559,6 +2559,7 @@ pub struct KernelLibrary {
     mxfp4_w4a8_moe_96_rm_contig_fn: Option<CuFunction>,
     mxfp4_w4a8_moe_96_cm_gather_fn: Option<CuFunction>,
     mxfp4_w4a8_moe_96_cm_contig_fn: Option<CuFunction>,
+    verify_e2m1x4_to_e4m3x4_fn: Option<CuFunction>,
     mx_head_proxy_pack_fn: Option<CuFunction>,
     mx_head_proxy_pack_subset_fn: Option<CuFunction>,
     mx_quantize_x_q8_1_and_reset_fn: Option<CuFunction>,
@@ -2683,6 +2684,28 @@ impl KernelLibrary {
     }
 
     pub fn load(rt: impl CudaRuntimeRef, cache_dir: Option<&Path>) -> Result<Self, CudaError> {
+        Self::load_inner(rt, cache_dir, None)
+    }
+
+    pub fn load_with_sm89_prefill_ptx(
+        rt: impl CudaRuntimeRef,
+        cache_dir: Option<&Path>,
+    ) -> Result<Self, CudaError> {
+        Self::load_inner(rt, cache_dir, Some("compute_89"))
+    }
+
+    pub fn load_with_sm86_prefill_ptx(
+        rt: impl CudaRuntimeRef,
+        cache_dir: Option<&Path>,
+    ) -> Result<Self, CudaError> {
+        Self::load_inner(rt, cache_dir, Some("compute_86"))
+    }
+
+    fn load_inner(
+        rt: impl CudaRuntimeRef,
+        cache_dir: Option<&Path>,
+        force_prefill_ptx_arch: Option<&'static str>,
+    ) -> Result<Self, CudaError> {
         let rt_arc = rt.into_runtime_arc();
         let rt: &CudaRuntime = &rt_arc;
         rt.bind_current_thread()?;
@@ -2696,6 +2719,9 @@ impl KernelLibrary {
         let arch_family = rt.info.arch_family();
         let arch_acc = rt.info.arch_accelerated();
         let is_sm120 = rt.caps().mxfp_block_tc;
+        let has_fp8_prefill = is_sm120 || rt.caps().tc_sm80;
+        let pf_arch: &str = force_prefill_ptx_arch.unwrap_or(&arch_acc);
+        let pf_has_sm120_only = is_sm120 && force_prefill_ptx_arch.is_none();
         let drv_ver = rt.info.driver_version;
 
         let (
@@ -2754,11 +2780,11 @@ impl KernelLibrary {
                 }
             });
             let h_sm120_pf = s.spawn(|| {
-                if is_sm120 {
+                if has_fp8_prefill {
                     nvrtc
                         .compile_cached_with_driver(
                             SM120_PREFILL_KERNELS_SRC,
-                            &arch_acc,
+                            pf_arch,
                             drv_ver,
                             eff_cache,
                         )
@@ -2922,7 +2948,7 @@ impl KernelLibrary {
                 rt,
                 prog,
                 SM120_PREFILL_KERNELS_SRC,
-                &arch_acc,
+                pf_arch,
                 eff_cache,
             )?;
             cleanup.modules.push(m);
@@ -3513,27 +3539,18 @@ impl KernelLibrary {
                 mxfp4_w4a8_moe_96_rm_contig_fn,
                 mxfp4_w4a8_moe_96_cm_gather_fn,
                 mxfp4_w4a8_moe_96_cm_contig_fn,
+                verify_e2m1x4_to_e4m3x4_fn,
             ) = if let Some(m) = sm120_prefill_module {
-                let tma = load_module_fn(rt, m, "mx8_dense_tma")?;
-                let tma_p = load_module_fn(rt, m, "mx8_dense_tma_paired")?;
-                let tma_r2 = load_module_fn(rt, m, "mx8_dense_tma_relu2")?;
-                rt.set_func_max_dynamic_smem(tma, MX8_TMA_SMEM_BYTES as usize)?;
-                rt.set_func_max_dynamic_smem(tma_p, MX8_TMA_SMEM_BYTES as usize)?;
-                rt.set_func_max_dynamic_smem(tma_r2, MX8_TMA_SMEM_BYTES as usize)?;
-                if rt.func_static_smem_bytes(tma)? % 1024 != 0
-                    || rt.func_static_smem_bytes(tma_p)? % 1024 != 0
-                    || rt.func_static_smem_bytes(tma_r2)? % 1024 != 0
-                {
-                    return Err(CudaError::InvalidArg(
-                        "mx8_dense_tma static shared memory breaks 1024B alignment".to_string(),
-                    ));
-                }
                 let cpasync = load_module_fn(rt, m, "mx8_dense_cpasync")?;
                 let cpasync_p = load_module_fn(rt, m, "mx8_dense_cpasync_paired")?;
                 let cpasync_r2 = load_module_fn(rt, m, "mx8_dense_cpasync_relu2")?;
                 rt.set_func_max_dynamic_smem(cpasync, MX8_CPASYNC_SMEM_BYTES as usize)?;
                 rt.set_func_max_dynamic_smem(cpasync_p, MX8_CPASYNC_SMEM_BYTES as usize)?;
                 rt.set_func_max_dynamic_smem(cpasync_r2, MX8_CPASYNC_SMEM_BYTES as usize)?;
+                let q_f32 = load_module_fn(rt, m, "mxfp8_quantize_planes_f32")?;
+                let q_bf16 = load_module_fn(rt, m, "mxfp8_quantize_planes_bf16")?;
+                let gn_planes = load_module_fn(rt, m, "gdp_gate_norm_planes")?;
+                let plan_blocks = load_module_fn(rt, m, "mxfp4_w4a8_plan_blocks")?;
                 let moe64_rg = load_module_fn(rt, m, "mxfp4_w4a8_moe_64_rm_gather")?;
                 let moe64_rc = load_module_fn(rt, m, "mxfp4_w4a8_moe_64_rm_contig")?;
                 let moe64_cg = load_module_fn(rt, m, "mxfp4_w4a8_moe_64_cm_gather")?;
@@ -3542,23 +3559,43 @@ impl KernelLibrary {
                 let moe96_rc = load_module_fn(rt, m, "mxfp4_w4a8_moe_96_rm_contig")?;
                 let moe96_cg = load_module_fn(rt, m, "mxfp4_w4a8_moe_96_cm_gather")?;
                 let moe96_cc = load_module_fn(rt, m, "mxfp4_w4a8_moe_96_cm_contig")?;
+                let verify_e2m1 = load_module_fn(rt, m, "verify_e2m1x4_to_e4m3x4")?;
                 for f in [moe64_rg, moe64_rc, moe64_cg, moe64_cc] {
                     rt.set_func_max_dynamic_smem(f, W4A8_BT64_SMEM_BYTES as usize)?;
                 }
                 for f in [moe96_rg, moe96_rc, moe96_cg, moe96_cc] {
                     rt.set_func_max_dynamic_smem(f, W4A8_BT96_SMEM_BYTES as usize)?;
                 }
+                let (tma, tma_p, tma_r2) = if pf_has_sm120_only {
+                    let tma = load_module_fn(rt, m, "mx8_dense_tma")?;
+                    let tma_p = load_module_fn(rt, m, "mx8_dense_tma_paired")?;
+                    let tma_r2 = load_module_fn(rt, m, "mx8_dense_tma_relu2")?;
+                    rt.set_func_max_dynamic_smem(tma, MX8_TMA_SMEM_BYTES as usize)?;
+                    rt.set_func_max_dynamic_smem(tma_p, MX8_TMA_SMEM_BYTES as usize)?;
+                    rt.set_func_max_dynamic_smem(tma_r2, MX8_TMA_SMEM_BYTES as usize)?;
+                    if rt.func_static_smem_bytes(tma)? % 1024 != 0
+                        || rt.func_static_smem_bytes(tma_p)? % 1024 != 0
+                        || rt.func_static_smem_bytes(tma_r2)? % 1024 != 0
+                    {
+                        return Err(CudaError::InvalidArg(
+                            "mx8_dense_tma static shared memory breaks 1024B alignment".to_string(),
+                        ));
+                    }
+                    (Some(tma), Some(tma_p), Some(tma_r2))
+                } else {
+                    (None, None, None)
+                };
                 (
-                    Some(load_module_fn(rt, m, "mxfp8_quantize_planes_f32")?),
-                    Some(load_module_fn(rt, m, "mxfp8_quantize_planes_bf16")?),
-                    Some(load_module_fn(rt, m, "gdp_gate_norm_planes")?),
-                    Some(tma),
-                    Some(tma_p),
-                    Some(tma_r2),
+                    Some(q_f32),
+                    Some(q_bf16),
+                    Some(gn_planes),
+                    tma,
+                    tma_p,
+                    tma_r2,
                     Some(cpasync),
                     Some(cpasync_p),
                     Some(cpasync_r2),
-                    Some(load_module_fn(rt, m, "mxfp4_w4a8_plan_blocks")?),
+                    Some(plan_blocks),
                     Some(moe64_rg),
                     Some(moe64_rc),
                     Some(moe64_cg),
@@ -3567,11 +3604,12 @@ impl KernelLibrary {
                     Some(moe96_rc),
                     Some(moe96_cg),
                     Some(moe96_cc),
+                    Some(verify_e2m1),
                 )
             } else {
                 (
                     None, None, None, None, None, None, None, None, None, None, None, None, None,
-                    None, None, None, None, None,
+                    None, None, None, None, None, None,
                 )
             };
 
@@ -3992,6 +4030,7 @@ impl KernelLibrary {
                 mxfp4_w4a8_moe_96_rm_contig_fn,
                 mxfp4_w4a8_moe_96_cm_gather_fn,
                 mxfp4_w4a8_moe_96_cm_contig_fn,
+                verify_e2m1x4_to_e4m3x4_fn,
                 mx_head_proxy_pack_fn,
                 mx_head_proxy_pack_subset_fn,
                 mx_quantize_x_q8_1_and_reset_fn,
@@ -4471,6 +4510,7 @@ impl KernelLibrary {
                 "mxfp4_w4a8_moe_96_cm_contig",
                 self.mxfp4_w4a8_moe_96_cm_contig_fn,
             ),
+            ("verify_e2m1x4_to_e4m3x4", self.verify_e2m1x4_to_e4m3x4_fn),
             ("mx_head_proxy_pack", self.mx_head_proxy_pack_fn),
             (
                 "mx_head_proxy_pack_subset",
@@ -6162,7 +6202,7 @@ impl KernelLibrary {
         gemm: &NvrtcGemmBackend,
         p: MxFp8PrefillGemmParams,
     ) -> Result<(), CudaError> {
-        if self.sm120_prefill_module.is_some() {
+        if self.rt.caps().mxfp_block_tc && self.mx8_dense_cpasync_fn.is_some() {
             self.mxfp8_prefill_gemm_native(stream, p)
         } else {
             self.mxfp8_prefill_gemm_bf16_fallback(stream, gemm, p)
@@ -6175,7 +6215,7 @@ impl KernelLibrary {
         gemm: &NvrtcGemmBackend,
         p: MxFp8PrefillGemmParams,
     ) -> Result<(), CudaError> {
-        if self.sm120_prefill_module.is_some() {
+        if self.rt.caps().mxfp_block_tc && self.mx8_dense_cpasync_paired_fn.is_some() {
             self.mxfp8_prefill_gemm_native_paired(stream, p)
         } else {
             self.mxfp8_prefill_gemm_paired_bf16_fallback(stream, gemm, p)
@@ -6214,7 +6254,9 @@ impl KernelLibrary {
             }
         }
         .ok_or_else(|| {
-            CudaError::Unsupported("mxfp8_quantize_planes requires SM120".to_string())
+            CudaError::Unsupported(
+                "mxfp8_quantize_planes requires fp8_tc or mxfp_block_tc".to_string(),
+            )
         })?;
         let mut ld = p.cols;
         let mut pdl = u32::from(p.enable_pdl);
@@ -6252,7 +6294,9 @@ impl KernelLibrary {
             )));
         }
         let func = self.gdp_gate_norm_planes_fn.ok_or_else(|| {
-            CudaError::Unsupported("gdp_gate_norm_planes requires SM120".to_string())
+            CudaError::Unsupported(
+                "gdp_gate_norm_planes requires fp8_tc or mxfp_block_tc".to_string(),
+            )
         })?;
         let mut pdl = u32::from(p.enable_pdl);
         let groups_128 = p.n_heads / 2;
@@ -6376,7 +6420,9 @@ impl KernelLibrary {
         }
 
         let func = self.mx8_dense_cpasync_fn.ok_or_else(|| {
-            CudaError::Unsupported("mxfp8_dense_planes requires SM120".to_string())
+            CudaError::Unsupported(
+                "mxfp8_dense_planes requires fp8_tc or mxfp_block_tc".to_string(),
+            )
         })?;
         let mut ld_dst = ld_y;
         let mut ntok = p.m as i32;
@@ -6494,7 +6540,9 @@ impl KernelLibrary {
         }
 
         let func = self.mx8_dense_cpasync_relu2_fn.ok_or_else(|| {
-            CudaError::Unsupported("mxfp8_dense_planes_relu2 requires SM120".to_string())
+            CudaError::Unsupported(
+                "mxfp8_dense_planes_relu2 requires fp8_tc or mxfp_block_tc".to_string(),
+            )
         })?;
         let mut ntok = p.m as i32;
         let mut n_rows = p.n as i32;
@@ -6641,7 +6689,7 @@ impl KernelLibrary {
             )));
         }
         let func = self.mxfp4_w4a8_plan_blocks_fn.ok_or_else(|| {
-            CudaError::Unsupported("mxfp4_w4a8_plan_blocks requires SM120".to_string())
+            CudaError::Unsupported("mxfp4_w4a8_plan_blocks requires tc_sm80".to_string())
         })?;
         let mut pdl = u32::from(p.enable_pdl);
         let mut args: [*mut c_void; 5] = [
@@ -6714,7 +6762,7 @@ impl KernelLibrary {
             _ => unreachable!(),
         };
         let func = func.ok_or_else(|| {
-            CudaError::Unsupported("mxfp4_moe_w4a8_gemm requires SM120".to_string())
+            CudaError::Unsupported("mxfp4_moe_w4a8_gemm requires tc_sm80".to_string())
         })?;
         let row_tiles = p.n.div_ceil(128);
         let max_blocks = mxfp4_w4a8_max_blocks(p.total_tasks, p.num_groups, bt);
@@ -6750,6 +6798,28 @@ impl KernelLibrary {
         };
         let mut args: [*mut c_void; 1] = [&mut kern_args as *mut W4A8MoeArgs as *mut c_void];
         let cfg = PdlLaunchConfig::new([grid_x, 1, 1], [256, 1, 1], smem_bytes, p.enable_pdl);
+        unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
+    }
+
+    pub fn verify_e2m1x4_to_e4m3x4(
+        &self,
+        stream: CuStream,
+        mut in_raw16: CuDevicePtr,
+        mut out_e4m3x4: CuDevicePtr,
+        mut n: u32,
+    ) -> Result<(), CudaError> {
+        if n == 0 {
+            return Ok(());
+        }
+        let func = self.verify_e2m1x4_to_e4m3x4_fn.ok_or_else(|| {
+            CudaError::Unsupported("verify_e2m1x4_to_e4m3x4 unavailable".to_string())
+        })?;
+        let mut args: [*mut c_void; 3] = [
+            &mut in_raw16 as *mut CuDevicePtr as *mut c_void,
+            &mut out_e4m3x4 as *mut CuDevicePtr as *mut c_void,
+            &mut n as *mut u32 as *mut c_void,
+        ];
+        let cfg = PdlLaunchConfig::new([n.div_ceil(128), 1, 1], [128, 1, 1], 0, false);
         unsafe { cfg.launch(&self.rt, func, stream, &mut args) }
     }
 
@@ -13880,7 +13950,9 @@ impl KernelLibrary {
         }
 
         let func = self.mx8_dense_cpasync_paired_fn.ok_or_else(|| {
-            CudaError::Unsupported("mxfp8_dense_planes_paired requires SM120".to_string())
+            CudaError::Unsupported(
+                "mxfp8_dense_planes_paired requires fp8_tc or mxfp_block_tc".to_string(),
+            )
         })?;
         let mut ld_dst = ld_y;
         let mut ntok = p.m as i32;
@@ -13927,7 +13999,10 @@ impl KernelLibrary {
                 p.k, p.n
             )));
         }
-        if !self.rt.caps().mxfp_block_tc && p.x_dtype == DType::F32 && p.y_dtype == DType::F32 {
+        if self.mx8_dense_cpasync_paired_fn.is_none()
+            && p.x_dtype == DType::F32
+            && p.y_dtype == DType::F32
+        {
             return self.mxfp8_pair_decode_gemv_f32(
                 stream,
                 p.x,
@@ -14336,6 +14411,7 @@ pub fn verify_sm89_general_compilation() -> Result<(), CudaError> {
     for (name, src) in [
         ("core_general", SM120_GENERAL_KERNELS_SRC),
         ("mistral5_general", MISTRAL5_GENERAL_KERNELS_SRC),
+        ("sm120_prefill_sm89", SM120_PREFILL_KERNELS_SRC),
         ("dflash2", SM120_DFLASH2_KERNELS_SRC),
         ("deepseek_v4", DEEPSEEK_V4_KERNELS_SRC),
     ] {
@@ -14354,6 +14430,73 @@ pub fn verify_sm89_general_compilation() -> Result<(), CudaError> {
         ));
     }
     Ok(())
+}
+
+pub fn compile_arch_verification_cubins(
+    arch: &str,
+) -> Result<Vec<(&'static str, Vec<u8>)>, CudaError> {
+    let nvrtc = NvrtcApi::load()?;
+    let cache_dir = crate::default_nvrtc_cache_dir();
+    let cache = cache_dir.as_deref();
+    let compile_one =
+        |name: &'static str, src: &str| -> Result<(&'static str, Vec<u8>), CudaError> {
+            let prog = nvrtc.compile_cached_with_driver(src, arch, 0, cache)?;
+            if !prog.is_cubin || prog.image.is_empty() {
+                return Err(CudaError::Unsupported(format!(
+                    "NVRTC failed to emit {arch} CUBIN for {name}"
+                )));
+            }
+            Ok((name, prog.image))
+        };
+    let mut out = Vec::new();
+    match arch {
+        "sm_120f" => {
+            out.push(compile_one("core_general", SM120_GENERAL_KERNELS_SRC)?);
+            out.push(compile_one(
+                "mistral5_general",
+                MISTRAL5_GENERAL_KERNELS_SRC,
+            )?);
+        }
+        "sm_120a" => {
+            out.push(compile_one("sm120_prefill", SM120_PREFILL_KERNELS_SRC)?);
+            out.push(compile_one("mistral5_mma", MISTRAL5_MMA_KERNELS_SRC)?);
+            out.push((
+                "nvrtc_gemm_sm120",
+                NvrtcGemmBackend::compile_sm120_gemm_cubin(&nvrtc)?,
+            ));
+        }
+        "sm_89" => {
+            out.push(compile_one("core_general", SM120_GENERAL_KERNELS_SRC)?);
+            out.push(compile_one(
+                "mistral5_general",
+                MISTRAL5_GENERAL_KERNELS_SRC,
+            )?);
+            out.push(compile_one("sm120_prefill", SM120_PREFILL_KERNELS_SRC)?);
+            out.push((
+                "nvrtc_gemm_sm89",
+                NvrtcGemmBackend::compile_sm89_gemm_cubin(&nvrtc)?,
+            ));
+        }
+        "sm_86" => {
+            out.push(compile_one("core_general", SM120_GENERAL_KERNELS_SRC)?);
+            out.push(compile_one(
+                "mistral5_general",
+                MISTRAL5_GENERAL_KERNELS_SRC,
+            )?);
+            out.push(compile_one("sm120_prefill", SM120_PREFILL_KERNELS_SRC)?);
+            out.push(compile_one("deepseek_v4", DEEPSEEK_V4_KERNELS_SRC)?);
+            out.push((
+                "nvrtc_gemm_sm86",
+                NvrtcGemmBackend::compile_sm86_gemm_cubin(&nvrtc)?,
+            ));
+        }
+        other => {
+            return Err(CudaError::InvalidArg(format!(
+                "unsupported verification arch {other}"
+            )));
+        }
+    }
+    Ok(out)
 }
 
 impl Drop for KernelLibrary {

@@ -1,12 +1,17 @@
 use caldera_cuda::{
-    CudaRuntime, GpuBuffer, KernelLibrary, MoeGroupHotSmallParams, MxFp4MoeGroupedGemvParams,
-    MxFp4MoePrefillGroupedGemmParams, MxFp8DecodeGemvParams, MxFp8DecodeGemvQ81Params,
-    MxFp8DecodeGemvRelu2Q81Params, MxFp8PairDownQ81Params, MxFp8PairPackParams,
-    MxFp8PrefillGemmParams, MxHeadProxyPackParams, MxHeadProxyPackSubsetParams,
-    MxSampleLogitsTop64Params, MxScreenTop1SubsetParams, MxVheadWithPmaxParams, NvrtcGemmBackend,
-    mx_head_proxy_bytes, mxfp8_q8_1_bytes, verify_sm89_general_compilation,
+    CudaRuntime, GdpGateNormParams, GemmExOp, GpuBuffer, KernelLibrary, MoeGroupHotSmallParams,
+    MxFp4MoeGroupedGemvParams, MxFp4MoePrefillGroupedGemmParams, MxFp4MoeW4A8Params,
+    MxFp4W4A8PlanBlocksParams, MxFp8DecodeGemvParams, MxFp8DecodeGemvQ81Params,
+    MxFp8DecodeGemvRelu2Q81Params, MxFp8DensePlanesParams, MxFp8DenseRelu2Params,
+    MxFp8PairDownQ81Params, MxFp8PairPackParams, MxFp8PrefillGemmParams, MxFp8QuantizePlanesParams,
+    MxHeadProxyPackParams, MxHeadProxyPackSubsetParams, MxSampleLogitsTop64Params,
+    MxScreenTop1SubsetParams, MxVheadWithPmaxParams, NvrtcGemmBackend,
+    compile_arch_verification_cubins, mx_head_proxy_bytes, mxfp8_planes_bytes,
+    mxfp8_planes_scale_offset, mxfp8_q8_1_bytes, verify_sm89_general_compilation,
 };
 use caldera_hal::DType;
+use std::fs;
+use std::process::Command;
 
 const E2M1_LUT: [f32; 16] = [
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
@@ -1528,4 +1533,1302 @@ fn sm89_mistral5_real_dims_bench() {
         );
     }
     drop(exp_bufs);
+}
+
+fn assert_cubin_zero_local_cuobjdump(cubin: &[u8], tag: &str, check_stack: bool) -> usize {
+    assert!(
+        cubin.len() > 4 && &cubin[..4] == b"\x7fELF",
+        "{tag} not ELF"
+    );
+    let path =
+        std::env::temp_dir().join(format!("caldera_verify_{tag}_{}.cubin", std::process::id()));
+    fs::write(&path, cubin).unwrap();
+    let out = Command::new("cuobjdump")
+        .arg("--dump-resource-usage")
+        .arg(&path)
+        .output()
+        .expect("cuobjdump must be available in nix develop");
+    let _ = fs::remove_file(&path);
+    assert!(
+        out.status.success(),
+        "cuobjdump failed for {tag}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut kernels = 0usize;
+    for line in stdout.lines() {
+        for key in ["LOCAL:", "STACK:"] {
+            if key == "STACK:" && !check_stack {
+                continue;
+            }
+            if let Some(pos) = line.find(key) {
+                let tail = line[pos + key.len()..].trim_start();
+                let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+                let bytes: usize = digits.parse().unwrap_or(usize::MAX);
+                assert_eq!(
+                    bytes, 0,
+                    "{tag} spilled {key} memory in cuobjdump line: {line}"
+                );
+                if key == "LOCAL:" {
+                    kernels += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        kernels > 0,
+        "{tag} had 0 LOCAL lines in cuobjdump: {stdout}"
+    );
+    kernels
+}
+
+fn cos_and_max_err(exp: &[f32], got: &[f32]) -> (f64, f32) {
+    assert_eq!(exp.len(), got.len());
+    let mut dot = 0.0f64;
+    let mut ne = 0.0f64;
+    let mut ng = 0.0f64;
+    let mut max_err = 0.0f32;
+    for (&e, &g) in exp.iter().zip(got.iter()) {
+        assert!(e.is_finite() && g.is_finite(), "non-finite {e} vs {g}");
+        dot += (e as f64) * (g as f64);
+        ne += (e as f64) * (e as f64);
+        ng += (g as f64) * (g as f64);
+        let d = (e - g).abs();
+        if d > max_err {
+            max_err = d;
+        }
+    }
+    let denom = (ne * ng).sqrt();
+    let cos = if denom > 0.0 { dot / denom } else { 1.0 };
+    (cos, max_err)
+}
+
+fn f32_to_bf16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let lsb = (bits >> 16) & 1;
+    (bits.wrapping_add(0x7fff + lsb) >> 16) as u16
+}
+
+fn bf16_bits_to_f32(b: u16) -> f32 {
+    f32::from_bits((b as u32) << 16)
+}
+
+fn u16_slice_to_bytes(s: &[u16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len() * 2);
+    for &v in s {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn bytes_to_u16_vec(b: &[u8]) -> Vec<u16> {
+    b.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect()
+}
+
+#[test]
+fn all_four_arches_cubins_have_zero_local_spills() {
+    for arch in ["sm_120f", "sm_120a", "sm_89", "sm_86"] {
+        let cubins = compile_arch_verification_cubins(arch)
+            .unwrap_or_else(|e| panic!("compile_arch_verification_cubins({arch}) failed: {e}"));
+        let mut total_kernels = 0usize;
+        for (name, image) in &cubins {
+            let tag = format!("{arch}_{name}");
+            let check_stack = name.starts_with("sm120_prefill") || name.starts_with("nvrtc_gemm");
+            let count = assert_cubin_zero_local_cuobjdump(image, &tag, check_stack);
+            total_kernels += count;
+            eprintln!(
+                "cuobjdump_zero_local [{arch}::{name}]: bytes={} kernels={count} LOCAL=0B",
+                image.len()
+            );
+        }
+        assert!(total_kernels > 0);
+    }
+}
+
+#[test]
+fn sm89_mxfp8_dense_planes_split_exp_and_paired_relu2_parity() {
+    let Ok(rt) = CudaRuntime::new(0) else {
+        return;
+    };
+    if !rt.caps().fp8_tc {
+        return;
+    }
+    let sm89_lib =
+        KernelLibrary::load_with_sm89_prefill_ptx(&rt, None).expect("load_with_sm89_prefill_ptx");
+    for (name, regs, local, smem) in sm89_lib.kernel_resource_stats() {
+        assert_eq!(
+            local, 0,
+            "sm89 prefill PTX kernel {name} spilled {local}B (regs={regs}, smem={smem})"
+        );
+    }
+    let native_lib = KernelLibrary::load(&rt, None).expect("KernelLibrary::load");
+    let stream = rt.compute_stream;
+    let mut rng = 0x7a31_c9b5_4412_88ef_u64;
+
+    for &(m, n, k) in &[(33usize, 144usize, 512usize), (145, 272, 512)] {
+        let mut x: Vec<f32> = (0..m * k).map(|_| lcg_f32(&mut rng) * 1.4).collect();
+        for i in 0..32 {
+            x[i] = 0.0;
+            x[32 + i] = lcg_f32(&mut rng) * 1e-18;
+            x[64 + i] = lcg_f32(&mut rng) * 1e12;
+        }
+        let mut w_raw: Vec<f32> = (0..n * k).map(|_| lcg_f32(&mut rng) * 1.2).collect();
+        for i in 0..32 {
+            w_raw[32 + i] = lcg_f32(&mut rng) * 1e-18;
+            w_raw[64 + i] = lcg_f32(&mut rng) * 1e-12;
+        }
+        let (w_mxfp8, w_dq) = encode_mxfp8_matrix(&w_raw, n, k);
+
+        let sc_off = mxfp8_planes_scale_offset(m as u32, k as u32);
+        let scratch_bytes = mxfp8_planes_bytes(m as u32, k as u32) + 1024;
+        let d_x = GpuBuffer::alloc(&rt, m * k * 4).unwrap();
+        let d_w = GpuBuffer::alloc(&rt, w_mxfp8.len()).unwrap();
+        let d_w_paired = GpuBuffer::alloc(&rt, w_mxfp8.len()).unwrap();
+        let d_flag = GpuBuffer::alloc_zeroed(&rt, 4, stream).unwrap();
+        let d_planes = GpuBuffer::alloc_zeroed(&rt, scratch_bytes, stream).unwrap();
+        let d_y_sm89 = GpuBuffer::alloc_zeroed(&rt, m * n * 4, stream).unwrap();
+        let d_y_pair_sm89 = GpuBuffer::alloc_zeroed(&rt, m * n * 4, stream).unwrap();
+        let d_y_native = GpuBuffer::alloc_zeroed(&rt, m * n * 4, stream).unwrap();
+        let d_y_bf16 = GpuBuffer::alloc_zeroed(&rt, m * n * 2, stream).unwrap();
+
+        d_x.copy_from_slice_async(0, &f32_slice_to_bytes(&x), stream)
+            .unwrap();
+        d_w.copy_from_slice_async(0, &w_mxfp8, stream).unwrap();
+
+        sm89_lib
+            .mxfp8_pair_layout_pack(
+                stream,
+                MxFp8PairPackParams {
+                    src: d_w.dev_ptr(),
+                    dst: d_w_paired.dev_ptr(),
+                    invalid_flag: d_flag.dev_ptr(),
+                    n: n as u32,
+                    k: k as u32,
+                    enable_pdl: false,
+                },
+            )
+            .unwrap();
+
+        sm89_lib
+            .mxfp8_quantize_planes(
+                stream,
+                MxFp8QuantizePlanesParams {
+                    x: d_x.dev_ptr(),
+                    row_ids: 0,
+                    x_dtype: DType::F32,
+                    out_codes: d_planes.dev_ptr(),
+                    out_scales: d_planes.dev_ptr() + sc_off as u64,
+                    rows: m as u32,
+                    cols: k as u32,
+                    enable_pdl: false,
+                },
+            )
+            .unwrap();
+
+        let mut host_codes = vec![0u8; m * k];
+        let mut host_scales = vec![0u8; m * (k / 32)];
+        d_planes
+            .copy_to_slice_async(0, &mut host_codes, stream)
+            .unwrap();
+        d_planes
+            .copy_to_slice_async(sc_off, &mut host_scales, stream)
+            .unwrap();
+
+        sm89_lib
+            .mxfp8_dense_planes(
+                stream,
+                MxFp8DensePlanesParams {
+                    a_codes: d_planes.dev_ptr(),
+                    a_scales: d_planes.dev_ptr() + sc_off as u64,
+                    w: d_w.dev_ptr(),
+                    y: d_y_sm89.dev_ptr(),
+                    y_dtype: DType::F32,
+                    ld_y: n as u64,
+                    m: m as u32,
+                    n: n as u32,
+                    k: k as u32,
+                    enable_pdl: false,
+                },
+            )
+            .unwrap();
+
+        sm89_lib
+            .mxfp8_dense_planes(
+                stream,
+                MxFp8DensePlanesParams {
+                    a_codes: d_planes.dev_ptr(),
+                    a_scales: d_planes.dev_ptr() + sc_off as u64,
+                    w: d_w.dev_ptr(),
+                    y: d_y_bf16.dev_ptr(),
+                    y_dtype: DType::Bf16,
+                    ld_y: n as u64,
+                    m: m as u32,
+                    n: n as u32,
+                    k: k as u32,
+                    enable_pdl: false,
+                },
+            )
+            .unwrap();
+
+        sm89_lib
+            .mxfp8_dense_planes_paired(
+                stream,
+                MxFp8DensePlanesParams {
+                    a_codes: d_planes.dev_ptr(),
+                    a_scales: d_planes.dev_ptr() + sc_off as u64,
+                    w: d_w_paired.dev_ptr(),
+                    y: d_y_pair_sm89.dev_ptr(),
+                    y_dtype: DType::F32,
+                    ld_y: n as u64,
+                    m: m as u32,
+                    n: n as u32,
+                    k: k as u32,
+                    enable_pdl: false,
+                },
+            )
+            .unwrap();
+
+        native_lib
+            .mxfp8_dense_planes(
+                stream,
+                MxFp8DensePlanesParams {
+                    a_codes: d_planes.dev_ptr(),
+                    a_scales: d_planes.dev_ptr() + sc_off as u64,
+                    w: d_w.dev_ptr(),
+                    y: d_y_native.dev_ptr(),
+                    y_dtype: DType::F32,
+                    ld_y: n as u64,
+                    m: m as u32,
+                    n: n as u32,
+                    k: k as u32,
+                    enable_pdl: false,
+                },
+            )
+            .unwrap();
+
+        let mut raw_sm89 = vec![0u8; m * n * 4];
+        let mut raw_pair = vec![0u8; m * n * 4];
+        let mut raw_native = vec![0u8; m * n * 4];
+        let mut raw_bf16 = vec![0u8; m * n * 2];
+        d_y_sm89
+            .copy_to_slice_async(0, &mut raw_sm89, stream)
+            .unwrap();
+        d_y_pair_sm89
+            .copy_to_slice_async(0, &mut raw_pair, stream)
+            .unwrap();
+        d_y_native
+            .copy_to_slice_async(0, &mut raw_native, stream)
+            .unwrap();
+        d_y_bf16
+            .copy_to_slice_async(0, &mut raw_bf16, stream)
+            .unwrap();
+        rt.blocking_sync_compute().unwrap();
+
+        let got_sm89 = bytes_to_f32_vec(&raw_sm89);
+        let got_pair = bytes_to_f32_vec(&raw_pair);
+        let got_native = bytes_to_f32_vec(&raw_native);
+        let got_bf16: Vec<f32> = bytes_to_u16_vec(&raw_bf16)
+            .into_iter()
+            .map(bf16_bits_to_f32)
+            .collect();
+
+        let mut cpu_ref = vec![0.0f32; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                let mut acc = 0.0f64;
+                for blk in 0..(k / 32) {
+                    let sa = e8m0_to_f32(host_scales[r * (k / 32) + blk]) as f64;
+                    let mut sub = 0.0f64;
+                    for i in 0..32 {
+                        let idx = blk * 32 + i;
+                        let av = (fp8_e4m3_to_f32(host_codes[r * k + idx]) as f64) * sa;
+                        sub += av * (w_dq[c * k + idx] as f64);
+                    }
+                    acc += sub;
+                }
+                cpu_ref[r * n + c] = acc as f32;
+            }
+        }
+
+        let (cos_cpu, err_cpu) = cos_and_max_err(&cpu_ref, &got_sm89);
+        let (cos_pair, err_pair) = cos_and_max_err(&got_sm89, &got_pair);
+        let (cos_nat, err_nat) = cos_and_max_err(&got_native, &got_sm89);
+        let exp_bf16: Vec<f32> = got_sm89.iter().copied().map(round_bf16).collect();
+        let (cos_bf, err_bf) = cos_and_max_err(&exp_bf16, &got_bf16);
+        eprintln!(
+            "sm89_mx8_dense_planes ({m}x{n}x{k}): vs_cpu=({cos_cpu:.8}, {err_cpu:.3e}) vs_native=({cos_nat:.8}, {err_nat:.3e}) paired=({cos_pair:.8}, {err_pair:.3e}) bf16=({cos_bf:.8}, {err_bf:.3e})"
+        );
+        assert!(cos_cpu >= 0.999999, "cos_cpu={cos_cpu}");
+        assert!(
+            cos_pair >= 0.999999 && err_pair < 1e-4,
+            "paired err={err_pair}"
+        );
+        assert!(cos_nat >= 0.999999, "cos_nat={cos_nat}");
+        assert_eq!(err_bf, 0.0);
+    }
+
+    {
+        let m = 41usize;
+        let k_in = 256usize;
+        let mid = 512usize;
+        let n_out = 192usize;
+        let clamp = 7.0f32;
+        let x: Vec<f32> = (0..m * k_in).map(|_| lcg_f32(&mut rng) * 1.1).collect();
+        let w_up_raw: Vec<f32> = (0..mid * k_in).map(|_| lcg_f32(&mut rng) * 0.12).collect();
+        let w_dn_raw: Vec<f32> = (0..n_out * mid).map(|_| lcg_f32(&mut rng) * 0.08).collect();
+        let (w_up_mx, _) = encode_mxfp8_matrix(&w_up_raw, mid, k_in);
+        let (w_dn_mx, _) = encode_mxfp8_matrix(&w_dn_raw, n_out, mid);
+
+        let d_x = GpuBuffer::alloc(&rt, m * k_in * 4).unwrap();
+        let d_w_up = GpuBuffer::alloc(&rt, w_up_mx.len()).unwrap();
+        let d_w_dn = GpuBuffer::alloc(&rt, w_dn_mx.len()).unwrap();
+        let d_w_dn_pair = GpuBuffer::alloc(&rt, w_dn_mx.len()).unwrap();
+        let d_flag = GpuBuffer::alloc_zeroed(&rt, 4, stream).unwrap();
+        let in_sc_off = mxfp8_planes_scale_offset(m as u32, k_in as u32);
+        let mid_sc_off = mxfp8_planes_scale_offset(m as u32, mid as u32);
+        let d_in_pl =
+            GpuBuffer::alloc_zeroed(&rt, mxfp8_planes_bytes(m as u32, k_in as u32) + 512, stream)
+                .unwrap();
+        let d_mid_pl_89 =
+            GpuBuffer::alloc_zeroed(&rt, mxfp8_planes_bytes(m as u32, mid as u32) + 512, stream)
+                .unwrap();
+        let d_mid_pl_nat =
+            GpuBuffer::alloc_zeroed(&rt, mxfp8_planes_bytes(m as u32, mid as u32) + 512, stream)
+                .unwrap();
+        let d_out_89 = GpuBuffer::alloc_zeroed(&rt, m * n_out * 4, stream).unwrap();
+        let d_out_nat = GpuBuffer::alloc_zeroed(&rt, m * n_out * 4, stream).unwrap();
+
+        d_x.copy_from_slice_async(0, &f32_slice_to_bytes(&x), stream)
+            .unwrap();
+        d_w_up.copy_from_slice_async(0, &w_up_mx, stream).unwrap();
+        d_w_dn.copy_from_slice_async(0, &w_dn_mx, stream).unwrap();
+
+        sm89_lib
+            .mxfp8_pair_layout_pack(
+                stream,
+                MxFp8PairPackParams {
+                    src: d_w_dn.dev_ptr(),
+                    dst: d_w_dn_pair.dev_ptr(),
+                    invalid_flag: d_flag.dev_ptr(),
+                    n: n_out as u32,
+                    k: mid as u32,
+                    enable_pdl: false,
+                },
+            )
+            .unwrap();
+        sm89_lib
+            .mxfp8_quantize_planes(
+                stream,
+                MxFp8QuantizePlanesParams {
+                    x: d_x.dev_ptr(),
+                    row_ids: 0,
+                    x_dtype: DType::F32,
+                    out_codes: d_in_pl.dev_ptr(),
+                    out_scales: d_in_pl.dev_ptr() + in_sc_off as u64,
+                    rows: m as u32,
+                    cols: k_in as u32,
+                    enable_pdl: false,
+                },
+            )
+            .unwrap();
+
+        for (lib, d_mid, d_out) in [
+            (&sm89_lib, &d_mid_pl_89, &d_out_89),
+            (&native_lib, &d_mid_pl_nat, &d_out_nat),
+        ] {
+            lib.mxfp8_dense_planes_relu2(
+                stream,
+                MxFp8DenseRelu2Params {
+                    a_codes: d_in_pl.dev_ptr(),
+                    a_scales: d_in_pl.dev_ptr() + in_sc_off as u64,
+                    w: d_w_up.dev_ptr(),
+                    out_codes: d_mid.dev_ptr(),
+                    out_scales: d_mid.dev_ptr() + mid_sc_off as u64,
+                    relu2_cap: clamp,
+                    m: m as u32,
+                    n: mid as u32,
+                    k: k_in as u32,
+                    enable_pdl: false,
+                },
+            )
+            .unwrap();
+            lib.mxfp8_dense_planes_paired(
+                stream,
+                MxFp8DensePlanesParams {
+                    a_codes: d_mid.dev_ptr(),
+                    a_scales: d_mid.dev_ptr() + mid_sc_off as u64,
+                    w: d_w_dn_pair.dev_ptr(),
+                    y: d_out.dev_ptr(),
+                    y_dtype: DType::F32,
+                    ld_y: n_out as u64,
+                    m: m as u32,
+                    n: n_out as u32,
+                    k: mid as u32,
+                    enable_pdl: false,
+                },
+            )
+            .unwrap();
+        }
+
+        let mut raw_89 = vec![0u8; m * n_out * 4];
+        let mut raw_nat = vec![0u8; m * n_out * 4];
+        d_out_89
+            .copy_to_slice_async(0, &mut raw_89, stream)
+            .unwrap();
+        d_out_nat
+            .copy_to_slice_async(0, &mut raw_nat, stream)
+            .unwrap();
+        rt.blocking_sync_compute().unwrap();
+        let got_89 = bytes_to_f32_vec(&raw_89);
+        let got_nat = bytes_to_f32_vec(&raw_nat);
+        let (cos_r2, err_r2) = cos_and_max_err(&got_nat, &got_89);
+        eprintln!(
+            "sm89_mx8_relu2_paired ({m}x{mid}x{n_out}): cos={cos_r2:.8} max_err={err_r2:.3e}"
+        );
+        assert!(
+            cos_r2 >= 0.999999 && err_r2 < 1e-4,
+            "relu2->paired cos={cos_r2} err={err_r2}"
+        );
+    }
+
+    {
+        let m = 29usize;
+        let n_heads = 4usize;
+        let cols = n_heads * 64;
+        let o: Vec<f32> = (0..m * cols).map(|_| lcg_f32(&mut rng) * 1.5).collect();
+        let z: Vec<f32> = (0..m * cols).map(|_| lcg_f32(&mut rng) * 1.2).collect();
+        let nw: Vec<f32> = (0..cols).map(|_| 0.75 + 0.5 * lcg_f32(&mut rng)).collect();
+        let sc_off = mxfp8_planes_scale_offset(m as u32, cols as u32);
+        let pl_bytes = mxfp8_planes_bytes(m as u32, cols as u32);
+        let d_o = GpuBuffer::alloc(&rt, o.len() * 4).unwrap();
+        let d_z = GpuBuffer::alloc(&rt, z.len() * 4).unwrap();
+        let d_nw = GpuBuffer::alloc(&rt, nw.len() * 4).unwrap();
+        let d_pl_89 = GpuBuffer::alloc_zeroed(&rt, pl_bytes, stream).unwrap();
+        let d_pl_nat = GpuBuffer::alloc_zeroed(&rt, pl_bytes, stream).unwrap();
+        d_o.copy_from_slice_async(0, &f32_slice_to_bytes(&o), stream)
+            .unwrap();
+        d_z.copy_from_slice_async(0, &f32_slice_to_bytes(&z), stream)
+            .unwrap();
+        d_nw.copy_from_slice_async(0, &f32_slice_to_bytes(&nw), stream)
+            .unwrap();
+
+        for (lib, d_pl) in [(&sm89_lib, &d_pl_89), (&native_lib, &d_pl_nat)] {
+            lib.gdp_gate_norm_planes(
+                stream,
+                GdpGateNormParams {
+                    o: d_o.dev_ptr(),
+                    z: d_z.dev_ptr(),
+                    norm_weight: d_nw.dev_ptr(),
+                    out: 0,
+                    num_tokens: m as u32,
+                    n_heads: n_heads as u32,
+                    head_dim: 64,
+                    z_stride: cols as u32,
+                    eps: 1e-5,
+                    enable_pdl: false,
+                },
+                d_pl.dev_ptr(),
+                d_pl.dev_ptr() + sc_off as u64,
+                0,
+            )
+            .unwrap();
+        }
+        let mut b89 = vec![0u8; pl_bytes];
+        let mut bnat = vec![0u8; pl_bytes];
+        d_pl_89.copy_to_slice_async(0, &mut b89, stream).unwrap();
+        d_pl_nat.copy_to_slice_async(0, &mut bnat, stream).unwrap();
+        rt.blocking_sync_compute().unwrap();
+        assert_eq!(
+            b89, bnat,
+            "gdp_gate_norm_planes sm89 vs native bit mismatch"
+        );
+    }
+}
+
+#[test]
+fn sm89_and_sm80_hmma_128_gemm_parity_and_zero_local() {
+    let Ok(rt) = CudaRuntime::new(0) else {
+        return;
+    };
+    let gemm_89 = NvrtcGemmBackend::new_sm89_ptx(&rt, None).expect("new_sm89_ptx");
+    let gemm_80 = NvrtcGemmBackend::new_sm80_ptx(&rt, None).expect("new_sm80_ptx");
+    for (tag, gemm) in [("sm89_ptx", &gemm_89), ("sm80_ptx", &gemm_80)] {
+        for (name, regs, local, smem) in gemm.kernel_resource_stats() {
+            assert_eq!(
+                local, 0,
+                "{tag} {name} spilled {local}B (regs={regs}, smem={smem})"
+            );
+        }
+    }
+
+    let stream = rt.compute_stream;
+    let dummy = GpuBuffer::alloc_zeroed(&rt, 4096, stream).unwrap();
+    let fp8_err = gemm_80.matmul_ex(
+        stream,
+        GemmExOp {
+            m: 64,
+            n: 64,
+            k: 64,
+            a: dummy.dev_ptr(),
+            b: dummy.dev_ptr(),
+            c: 0,
+            d: dummy.dev_ptr(),
+            a_dtype: DType::Fp8E4m3,
+            b_dtype: DType::Fp8E4m3,
+            c_dtype: DType::F32,
+            d_dtype: DType::F32,
+            trans_a: false,
+            trans_b: true,
+            alpha: 1.0,
+            beta: 0.0,
+            a_scale: None,
+            b_scale: None,
+            d_scale: None,
+        },
+    );
+    assert!(fp8_err.is_err());
+
+    let mut rng = 0x9912_3344_5566_7788_u64;
+    for &(m, n, k, d_dtype, beta) in &[
+        (1792usize, 1536usize, 128usize, DType::Bf16, 0.0f32),
+        (1669, 1540, 88, DType::Bf16, 0.0),
+        (1667, 1539, 72, DType::F32, 0.25),
+    ] {
+        let a_bf16: Vec<u16> = (0..m * k)
+            .map(|_| f32_to_bf16_bits(lcg_f32(&mut rng) * 0.5))
+            .collect();
+        let b_bf16: Vec<u16> = (0..n * k)
+            .map(|_| f32_to_bf16_bits(lcg_f32(&mut rng) * 0.5))
+            .collect();
+        let c_f32: Vec<f32> = (0..m * n).map(|_| lcg_f32(&mut rng) * 0.3).collect();
+        let alpha = 1.125f32;
+
+        let mut exp_f32 = vec![0.0f32; m * n];
+        for i in 0..m {
+            for j in 0..n {
+                let mut acc = 0.0f64;
+                for p in 0..k {
+                    acc += (bf16_bits_to_f32(a_bf16[i * k + p]) as f64)
+                        * (bf16_bits_to_f32(b_bf16[j * k + p]) as f64);
+                }
+                let mut v = alpha * (acc as f32);
+                if beta != 0.0 {
+                    v += beta * c_f32[i * n + j];
+                }
+                exp_f32[i * n + j] = if d_dtype == DType::Bf16 {
+                    round_bf16(v)
+                } else {
+                    v
+                };
+            }
+        }
+
+        let d_a = GpuBuffer::alloc(&rt, a_bf16.len() * 2).unwrap();
+        let d_b = GpuBuffer::alloc(&rt, b_bf16.len() * 2).unwrap();
+        let d_c = GpuBuffer::alloc(&rt, c_f32.len() * 4).unwrap();
+        let out_bytes = m * n * if d_dtype == DType::Bf16 { 2 } else { 4 };
+        let d_out89 = GpuBuffer::alloc_zeroed(&rt, out_bytes, stream).unwrap();
+        let d_out80 = GpuBuffer::alloc_zeroed(&rt, out_bytes, stream).unwrap();
+        d_a.copy_from_slice_async(0, &u16_slice_to_bytes(&a_bf16), stream)
+            .unwrap();
+        d_b.copy_from_slice_async(0, &u16_slice_to_bytes(&b_bf16), stream)
+            .unwrap();
+        d_c.copy_from_slice_async(0, &f32_slice_to_bytes(&c_f32), stream)
+            .unwrap();
+
+        for (gemm, d_out) in [(&gemm_89, &d_out89), (&gemm_80, &d_out80)] {
+            gemm.matmul_ex(
+                stream,
+                GemmExOp {
+                    m,
+                    n,
+                    k,
+                    a: d_a.dev_ptr(),
+                    b: d_b.dev_ptr(),
+                    c: d_c.dev_ptr(),
+                    d: d_out.dev_ptr(),
+                    a_dtype: DType::Bf16,
+                    b_dtype: DType::Bf16,
+                    c_dtype: DType::F32,
+                    d_dtype,
+                    trans_a: false,
+                    trans_b: true,
+                    alpha,
+                    beta,
+                    a_scale: None,
+                    b_scale: None,
+                    d_scale: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let mut raw89 = vec![0u8; out_bytes];
+        let mut raw80 = vec![0u8; out_bytes];
+        d_out89.copy_to_slice_async(0, &mut raw89, stream).unwrap();
+        d_out80.copy_to_slice_async(0, &mut raw80, stream).unwrap();
+        rt.blocking_sync_compute().unwrap();
+        assert_eq!(raw89, raw80, "sm89_ptx vs sm80_ptx hmma_128 bit mismatch");
+
+        let got: Vec<f32> = if d_dtype == DType::Bf16 {
+            bytes_to_u16_vec(&raw89)
+                .into_iter()
+                .map(bf16_bits_to_f32)
+                .collect()
+        } else {
+            bytes_to_f32_vec(&raw89)
+        };
+        let (cos, err) = cos_and_max_err(&exp_f32, &got);
+        eprintln!(
+            "sm8x_hmma_128 ({m}x{n}x{k} {d_dtype:?} beta={beta}): cos={cos:.8} max_err={err:.3e}"
+        );
+        let tol = if d_dtype == DType::Bf16 { 5e-2 } else { 2e-3 };
+        assert!(cos >= 0.99999 && err < tol, "cos={cos} err={err}");
+    }
+}
+
+fn permute_mxfp4_row_to_colmajor_test(src: &[u8], n: usize, k: usize) -> Vec<u8> {
+    assert!(n.is_multiple_of(128) && k.is_multiple_of(32));
+    let n_groups = k / 32;
+    let g_bytes = n * 17;
+    let c_stride = n / 2;
+    let mut dst = vec![0u8; n_groups * g_bytes];
+    for g in 0..n_groups {
+        let g_base = g * g_bytes;
+        for row in 0..n {
+            let s_off = (row * n_groups + g) * 17;
+            dst[g_base + row] = src[s_off];
+        }
+        let c_base = g_base + n;
+        for col in 0..32 {
+            let nib_byte = col & 15;
+            let nib_shift = if col < 16 { 0 } else { 4 };
+            let col_off = c_base + col * c_stride;
+            for ch in 0..(n / 64) {
+                for r in 0..32 {
+                    let row_lo = ch * 64 + r;
+                    let row_hi = row_lo + 32;
+                    let q_lo =
+                        (src[(row_lo * n_groups + g) * 17 + 1 + nib_byte] >> nib_shift) & 0x0f;
+                    let q_hi =
+                        (src[(row_hi * n_groups + g) * 17 + 1 + nib_byte] >> nib_shift) & 0x0f;
+                    dst[col_off + ch * 32 + r] = q_lo | (q_hi << 4);
+                }
+            }
+        }
+    }
+    dst
+}
+
+fn dequant_mxfp4_blob_cpu(blob: &[u8], n: usize, k: usize) -> Vec<f32> {
+    let nb = k / 32;
+    let mut out = vec![0.0f32; n * k];
+    for r in 0..n {
+        for b in 0..nb {
+            let off = (r * nb + b) * 17;
+            let u = blob[off];
+            let sc = if u == 255 { 0.0 } else { e8m0_to_f32(u) };
+            for i in 0..16 {
+                let byte = blob[off + 1 + i];
+                out[r * k + b * 32 + i] = E2M1_LUT[(byte & 0x0f) as usize] * sc;
+                out[r * k + b * 32 + 16 + i] = E2M1_LUT[(byte >> 4) as usize] * sc;
+            }
+        }
+    }
+    out
+}
+
+fn dequant_mxfp8_planes_host(codes: &[u8], scales: &[u8], rows: usize, cols: usize) -> Vec<f32> {
+    let nb = cols / 32;
+    let mut out = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        for b in 0..nb {
+            let u = scales[r * nb + b];
+            let sc = if u == 255 { 0.0 } else { e8m0_to_f32(u) };
+            for i in 0..32 {
+                let c = codes[r * cols + b * 32 + i];
+                out[r * cols + b * 32 + i] = fp8_e4m3_to_f32(c) * sc;
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn sm89_e2m1x4_to_e4m3x4_all_16_nibbles_bit_exact() {
+    let Ok(rt) = CudaRuntime::new(0) else {
+        return;
+    };
+    let expected_codes: [u8; 16] = [
+        0x00, 0x30, 0x38, 0x3c, 0x40, 0x44, 0x48, 0x4c, 0x80, 0xb0, 0xb8, 0xbc, 0xc0, 0xc4, 0xc8,
+        0xcc,
+    ];
+    for (nib, &code) in expected_codes.iter().enumerate() {
+        let val = fp8_e4m3_to_f32(code);
+        assert_eq!(
+            val.to_bits(),
+            E2M1_LUT[nib].to_bits(),
+            "E4M3 table mismatch at nib={nib}: got_bits={:#x} exp_bits={:#x}",
+            val.to_bits(),
+            E2M1_LUT[nib].to_bits()
+        );
+    }
+
+    let n = 65_536usize;
+    let inputs: Vec<u32> = (0..n as u32).collect();
+    let d_in = GpuBuffer::alloc(&rt, n * 4).unwrap();
+    let d_out = GpuBuffer::alloc_zeroed(&rt, n * 4, rt.compute_stream).unwrap();
+    d_in.copy_from_slice_async(0, &u32_slice_to_bytes(&inputs), rt.compute_stream)
+        .unwrap();
+
+    let sm89_lib =
+        KernelLibrary::load_with_sm89_prefill_ptx(&rt, None).expect("load_with_sm89_prefill_ptx");
+    let sm86_lib =
+        KernelLibrary::load_with_sm86_prefill_ptx(&rt, None).expect("load_with_sm86_prefill_ptx");
+    for (tag, lib) in [("compute_89", &sm89_lib), ("compute_86", &sm86_lib)] {
+        rt.memset_async(d_out.dev_ptr(), 0, n * 4, rt.compute_stream)
+            .unwrap();
+        lib.verify_e2m1x4_to_e4m3x4(rt.compute_stream, d_in.dev_ptr(), d_out.dev_ptr(), n as u32)
+            .unwrap();
+        let mut raw = vec![0u8; n * 4];
+        d_out
+            .copy_to_slice_async(0, &mut raw, rt.compute_stream)
+            .unwrap();
+        rt.blocking_sync_compute().unwrap();
+        let got = bytes_to_u32_vec(&raw);
+        for (raw16, &got_val) in got.iter().enumerate().take(n) {
+            let n0 = raw16 & 0xf;
+            let n1 = (raw16 >> 4) & 0xf;
+            let n2 = (raw16 >> 8) & 0xf;
+            let n3 = (raw16 >> 12) & 0xf;
+            let exp = (expected_codes[n0] as u32)
+                | ((expected_codes[n1] as u32) << 8)
+                | ((expected_codes[n2] as u32) << 16)
+                | ((expected_codes[n3] as u32) << 24);
+            assert_eq!(
+                got_val, exp,
+                "{tag} e2m1x4_to_e4m3x4 bit mismatch for raw16={raw16:#06x}: got={got_val:#010x} exp={exp:#010x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sm89_and_sm86_w4a8_moe_grouped_up_down_colmajor_atomic_parity() {
+    let Ok(rt) = CudaRuntime::new(0) else {
+        return;
+    };
+    if !rt.caps().tc_sm80 {
+        return;
+    }
+    let sm89_lib =
+        KernelLibrary::load_with_sm89_prefill_ptx(&rt, None).expect("load_with_sm89_prefill_ptx");
+    let sm86_lib =
+        KernelLibrary::load_with_sm86_prefill_ptx(&rt, None).expect("load_with_sm86_prefill_ptx");
+    for (tag, lib) in [("sm89_ptx", &sm89_lib), ("sm86_ptx", &sm86_lib)] {
+        for (name, regs, local, smem) in lib.kernel_resource_stats() {
+            assert_eq!(
+                local, 0,
+                "{tag} {name} spilled {local}B (regs={regs}, smem={smem})"
+            );
+        }
+    }
+    let native_lib = if rt.caps().mxfp_block_tc {
+        Some(KernelLibrary::load(&rt, None).expect("KernelLibrary::load"))
+    } else {
+        None
+    };
+
+    let stream = rt.compute_stream;
+    let mut rng = 0x42c0_ffee_9911_7733_u64;
+
+    for (case_idx, &(ref group_cnts, k_in, mid, clamp)) in [
+        (
+            vec![1usize, 2, 3, 5, 11, 27, 64],
+            256usize,
+            512usize,
+            7.0f32,
+        ),
+        (vec![7usize, 19, 64, 97], 768usize, 512usize, 7.0f32),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let num_groups = group_cnts.len();
+        let num_experts = num_groups + 2;
+        let total_tasks: usize = group_cnts.iter().sum();
+        let num_tokens = 48usize;
+        let up_bytes = mid * (k_in / 32) * 17;
+        let dn_bytes = k_in * (mid / 32) * 17;
+
+        let mut exp_bufs = Vec::new();
+        let mut exp_ptrs = vec![0u64; num_experts];
+        let mut up_dq_all = vec![Vec::new(); num_experts];
+        let mut dn_dq_all = vec![Vec::new(); num_experts];
+
+        for e in 0..num_experts {
+            if e == 2 {
+                continue;
+            }
+            let mut w_up_raw: Vec<f32> =
+                (0..mid * k_in).map(|_| lcg_f32(&mut rng) * 0.45).collect();
+            let mut w_dn_raw: Vec<f32> =
+                (0..k_in * mid).map(|_| lcg_f32(&mut rng) * 0.35).collect();
+            if case_idx == 0 && e == 0 {
+                for i in 0..32 {
+                    w_up_raw[i] = 0.0;
+                    w_up_raw[32 + i] = lcg_f32(&mut rng) * 1e-18;
+                    w_up_raw[64 + i] = lcg_f32(&mut rng) * 1e-12;
+                    w_dn_raw[32 + i] = lcg_f32(&mut rng) * 1e-18;
+                }
+            }
+            let (mut b_up, _) = encode_mxfp4_matrix(&w_up_raw, mid, k_in);
+            let (mut b_dn_rm, _) = encode_mxfp4_matrix(&w_dn_raw, k_in, mid);
+            if case_idx == 0 && e == 1 {
+                b_up[0] = 255;
+                b_up[17] = 0;
+                b_dn_rm[0] = 255;
+                b_dn_rm[17] = 0;
+            }
+            let up_dq = dequant_mxfp4_blob_cpu(&b_up, mid, k_in);
+            let dn_dq = dequant_mxfp4_blob_cpu(&b_dn_rm, k_in, mid);
+            let b_dn_cm = permute_mxfp4_row_to_colmajor_test(&b_dn_rm, k_in, mid);
+            assert_eq!(b_up.len(), up_bytes);
+            assert_eq!(b_dn_cm.len(), dn_bytes);
+
+            let mut blob = Vec::with_capacity(up_bytes + dn_bytes);
+            blob.extend_from_slice(&b_up);
+            blob.extend_from_slice(&b_dn_cm);
+            let buf = GpuBuffer::alloc(&rt, blob.len()).unwrap();
+            buf.copy_from_slice_async(0, &blob, stream).unwrap();
+            exp_ptrs[e] = buf.dev_ptr();
+            exp_bufs.push(buf);
+            up_dq_all[e] = up_dq;
+            dn_dq_all[e] = dn_dq;
+        }
+
+        let group_eids: Vec<u32> = (0..num_groups).map(|g| g as u32).collect();
+        let mut group_offs = vec![0u32; num_groups + 1];
+        for (i, &c) in group_cnts.iter().enumerate() {
+            group_offs[i + 1] = group_offs[i] + c as u32;
+        }
+        let sorted_tids: Vec<u32> = (0..total_tasks as u32).rev().collect();
+        let task_toks: Vec<u32> = (0..total_tasks)
+            .map(|t| ((t * 11 + 5) % num_tokens) as u32)
+            .collect();
+        let task_wts: Vec<f32> = (0..total_tasks)
+            .map(|t| 0.05 + ((t % 10) as f32) * 0.09)
+            .collect();
+
+        let mut x: Vec<f32> = (0..num_tokens * k_in)
+            .map(|_| lcg_f32(&mut rng) * 1.1)
+            .collect();
+        if case_idx == 0 {
+            for i in 0..32 {
+                x[i] = 0.0;
+                x[32 + i] = lcg_f32(&mut rng) * 1e-18;
+                x[64 + i] = lcg_f32(&mut rng) * 1e12;
+            }
+        }
+
+        let d_x = GpuBuffer::alloc(&rt, x.len() * 4).unwrap();
+        let d_etab = GpuBuffer::alloc(&rt, exp_ptrs.len() * 8).unwrap();
+        let d_geids = GpuBuffer::alloc(&rt, group_eids.len() * 4).unwrap();
+        let d_goffs = GpuBuffer::alloc(&rt, group_offs.len() * 4).unwrap();
+        let d_stids = GpuBuffer::alloc(&rt, sorted_tids.len() * 4).unwrap();
+        let d_ttoks = GpuBuffer::alloc(&rt, task_toks.len() * 4).unwrap();
+        let d_twts = GpuBuffer::alloc(&rt, task_wts.len() * 4).unwrap();
+        let d_blk_off = GpuBuffer::alloc_zeroed(&rt, (num_groups + 1) * 4, stream).unwrap();
+
+        let x_pl_bytes = mxfp8_planes_bytes(num_tokens as u32, k_in as u32);
+        let x_sc_off = mxfp8_planes_scale_offset(num_tokens as u32, k_in as u32);
+        let mid_pl_bytes = mxfp8_planes_bytes(total_tasks as u32, mid as u32);
+        let mid_sc_off = mxfp8_planes_scale_offset(total_tasks as u32, mid as u32);
+
+        let d_x_pl = GpuBuffer::alloc_zeroed(&rt, x_pl_bytes + 512, stream).unwrap();
+        let d_mid_89 = GpuBuffer::alloc_zeroed(&rt, mid_pl_bytes + 512, stream).unwrap();
+        let d_mid_86 = GpuBuffer::alloc_zeroed(&rt, mid_pl_bytes + 512, stream).unwrap();
+        let d_mid_nat = GpuBuffer::alloc_zeroed(&rt, mid_pl_bytes + 512, stream).unwrap();
+        let d_sum_89 = GpuBuffer::alloc_zeroed(&rt, num_tokens * k_in * 4, stream).unwrap();
+        let d_sum_86 = GpuBuffer::alloc_zeroed(&rt, num_tokens * k_in * 4, stream).unwrap();
+        let d_sum_nat = GpuBuffer::alloc_zeroed(&rt, num_tokens * k_in * 4, stream).unwrap();
+
+        d_x.copy_from_slice_async(0, &f32_slice_to_bytes(&x), stream)
+            .unwrap();
+        d_etab
+            .copy_from_slice_async(0, &u64_slice_to_bytes(&exp_ptrs), stream)
+            .unwrap();
+        d_geids
+            .copy_from_slice_async(0, &u32_slice_to_bytes(&group_eids), stream)
+            .unwrap();
+        d_goffs
+            .copy_from_slice_async(0, &u32_slice_to_bytes(&group_offs), stream)
+            .unwrap();
+        d_stids
+            .copy_from_slice_async(0, &u32_slice_to_bytes(&sorted_tids), stream)
+            .unwrap();
+        d_ttoks
+            .copy_from_slice_async(0, &u32_slice_to_bytes(&task_toks), stream)
+            .unwrap();
+        d_twts
+            .copy_from_slice_async(0, &f32_slice_to_bytes(&task_wts), stream)
+            .unwrap();
+
+        sm89_lib
+            .mxfp8_quantize_planes(
+                stream,
+                MxFp8QuantizePlanesParams {
+                    x: d_x.dev_ptr(),
+                    row_ids: 0,
+                    x_dtype: DType::F32,
+                    out_codes: d_x_pl.dev_ptr(),
+                    out_scales: d_x_pl.dev_ptr() + x_sc_off as u64,
+                    rows: num_tokens as u32,
+                    cols: k_in as u32,
+                    enable_pdl: false,
+                },
+            )
+            .unwrap();
+
+        let bt = if case_idx == 0 { 64u32 } else { 96u32 };
+        let run_pipeline = |lib: &KernelLibrary, d_mid: &GpuBuffer, d_sum: &GpuBuffer| {
+            lib.mxfp4_w4a8_plan_blocks(
+                stream,
+                MxFp4W4A8PlanBlocksParams {
+                    group_offsets: d_goffs.dev_ptr(),
+                    blk_off: d_blk_off.dev_ptr(),
+                    num_groups: num_groups as u32,
+                    block_tokens: bt,
+                    enable_pdl: false,
+                },
+            )
+            .unwrap();
+            lib.mxfp4_moe_w4a8_gemm(
+                stream,
+                MxFp4MoeW4A8Params {
+                    a_codes: d_x_pl.dev_ptr(),
+                    a_scales: d_x_pl.dev_ptr() + x_sc_off as u64,
+                    expert_table: d_etab.dev_ptr(),
+                    blob_offset_bytes: 0,
+                    group_expert_ids: d_geids.dev_ptr(),
+                    group_offsets: d_goffs.dev_ptr(),
+                    blk_off: d_blk_off.dev_ptr(),
+                    sorted_task_ids: d_stids.dev_ptr(),
+                    task_token_ids: d_ttoks.dev_ptr(),
+                    scatter_tok_ids: 0,
+                    task_weights: 0,
+                    dst: 0,
+                    relu2_codes: d_mid.dev_ptr(),
+                    relu2_scales: d_mid.dev_ptr() + mid_sc_off as u64,
+                    ld_dst: 0,
+                    relu2_clamp: clamp,
+                    total_tasks: total_tasks as u32,
+                    num_groups: num_groups as u32,
+                    num_experts: num_experts as u32,
+                    n: mid as u32,
+                    k: k_in as u32,
+                    block_tokens: bt,
+                    in_sorted_order: false,
+                    out_in_sorted_order: true,
+                    out_dtype: DType::F32,
+                    colmajor_w4: false,
+                    zero_missing: true,
+                    enable_pdl: false,
+                },
+            )
+            .unwrap();
+            rt.memset_async(d_sum.dev_ptr(), 0, num_tokens * k_in * 4, stream)
+                .unwrap();
+            lib.mxfp4_moe_w4a8_gemm(
+                stream,
+                MxFp4MoeW4A8Params {
+                    a_codes: d_mid.dev_ptr(),
+                    a_scales: d_mid.dev_ptr() + mid_sc_off as u64,
+                    expert_table: d_etab.dev_ptr(),
+                    blob_offset_bytes: up_bytes as u64,
+                    group_expert_ids: d_geids.dev_ptr(),
+                    group_offsets: d_goffs.dev_ptr(),
+                    blk_off: d_blk_off.dev_ptr(),
+                    sorted_task_ids: d_stids.dev_ptr(),
+                    task_token_ids: 0,
+                    scatter_tok_ids: d_ttoks.dev_ptr(),
+                    task_weights: d_twts.dev_ptr(),
+                    dst: d_sum.dev_ptr(),
+                    relu2_codes: 0,
+                    relu2_scales: 0,
+                    ld_dst: k_in as u64,
+                    relu2_clamp: 0.0,
+                    total_tasks: total_tasks as u32,
+                    num_groups: num_groups as u32,
+                    num_experts: num_experts as u32,
+                    n: k_in as u32,
+                    k: mid as u32,
+                    block_tokens: bt,
+                    in_sorted_order: true,
+                    out_in_sorted_order: false,
+                    out_dtype: DType::F32,
+                    colmajor_w4: true,
+                    zero_missing: true,
+                    enable_pdl: false,
+                },
+            )
+            .unwrap();
+        };
+
+        run_pipeline(&sm89_lib, &d_mid_89, &d_sum_89);
+        run_pipeline(&sm86_lib, &d_mid_86, &d_sum_86);
+        if let Some(ref nat) = native_lib {
+            run_pipeline(nat, &d_mid_nat, &d_sum_nat);
+        }
+
+        let mut x_pl_host = vec![0u8; x_pl_bytes];
+        let mut mid_89_host = vec![0u8; mid_pl_bytes];
+        let mut raw_sum_89 = vec![0u8; num_tokens * k_in * 4];
+        let mut raw_sum_86 = vec![0u8; num_tokens * k_in * 4];
+        let mut raw_sum_nat = vec![0u8; num_tokens * k_in * 4];
+        d_x_pl
+            .copy_to_slice_async(0, &mut x_pl_host, stream)
+            .unwrap();
+        d_mid_89
+            .copy_to_slice_async(0, &mut mid_89_host, stream)
+            .unwrap();
+        d_sum_89
+            .copy_to_slice_async(0, &mut raw_sum_89, stream)
+            .unwrap();
+        d_sum_86
+            .copy_to_slice_async(0, &mut raw_sum_86, stream)
+            .unwrap();
+        if native_lib.is_some() {
+            d_sum_nat
+                .copy_to_slice_async(0, &mut raw_sum_nat, stream)
+                .unwrap();
+        }
+        rt.blocking_sync_compute().unwrap();
+
+        let got_sum_89 = bytes_to_f32_vec(&raw_sum_89);
+        let got_sum_86 = bytes_to_f32_vec(&raw_sum_86);
+
+        let x_dq = dequant_mxfp8_planes_host(
+            &x_pl_host[..num_tokens * k_in],
+            &x_pl_host[x_sc_off..x_sc_off + num_tokens * (k_in / 32)],
+            num_tokens,
+            k_in,
+        );
+        let mid_89_dq = dequant_mxfp8_planes_host(
+            &mid_89_host[..total_tasks * mid],
+            &mid_89_host[mid_sc_off..mid_sc_off + total_tasks * (mid / 32)],
+            total_tasks,
+            mid,
+        );
+
+        let mut cpu_up = vec![0.0f32; total_tasks * mid];
+        let mut cpu_sum_from_mid = vec![0.0f64; num_tokens * k_in];
+        let mut cpu_sum_e2e = vec![0.0f64; num_tokens * k_in];
+        for g in 0..num_groups {
+            let eid = group_eids[g] as usize;
+            let s = group_offs[g] as usize;
+            let e = group_offs[g + 1] as usize;
+            if exp_ptrs[eid] == 0 {
+                continue;
+            }
+            for slot in s..e {
+                let tid = sorted_tids[slot] as usize;
+                let tok = task_toks[tid] as usize;
+                let wt = task_wts[tid] as f64;
+                for r in 0..mid {
+                    let mut acc = 0.0f64;
+                    for c in 0..k_in {
+                        acc +=
+                            (x_dq[tok * k_in + c] as f64) * (up_dq_all[eid][r * k_in + c] as f64);
+                    }
+                    cpu_up[slot * mid + r] = relu2_clamped(acc as f32, clamp);
+                }
+                for r in 0..k_in {
+                    let mut acc_mid = 0.0f64;
+                    let mut acc_e2e = 0.0f64;
+                    for c in 0..mid {
+                        let wv = dn_dq_all[eid][r * mid + c] as f64;
+                        acc_mid += (mid_89_dq[slot * mid + c] as f64) * wv;
+                        acc_e2e += (cpu_up[slot * mid + c] as f64) * wv;
+                    }
+                    cpu_sum_from_mid[tok * k_in + r] += acc_mid * wt;
+                    cpu_sum_e2e[tok * k_in + r] += acc_e2e * wt;
+                }
+            }
+        }
+        let cpu_sum_mid_f32: Vec<f32> = cpu_sum_from_mid.iter().map(|&v| v as f32).collect();
+        let cpu_sum_e2e_f32: Vec<f32> = cpu_sum_e2e.iter().map(|&v| v as f32).collect();
+
+        let (cos_up, err_up) = cos_and_max_err(&cpu_up, &mid_89_dq);
+        let (cos_dn, err_dn) = cos_and_max_err(&cpu_sum_mid_f32, &got_sum_89);
+        let (cos_e2e, err_e2e) = cos_and_max_err(&cpu_sum_e2e_f32, &got_sum_89);
+        let (cos_86, err_86) = cos_and_max_err(&got_sum_89, &got_sum_86);
+        eprintln!(
+            "sm89_w4a8_moe_case{case_idx} (bt={bt}, tasks={total_tasks}, {k_in}->{mid}->{k_in}): up=({cos_up:.7}, {err_up:.3e}) down_cm=({cos_dn:.7}, {err_dn:.3e}) e2e=({cos_e2e:.7}, {err_e2e:.3e}) vs_sm86=({cos_86:.7}, {err_86:.3e})"
+        );
+        assert!(cos_up >= 0.9995, "cos_up={cos_up}");
+        assert!(
+            cos_dn >= 0.99999 && err_dn < 2e-3,
+            "cos_dn={cos_dn} err_dn={err_dn}"
+        );
+        assert!(cos_e2e >= 0.9995, "cos_e2e={cos_e2e}");
+        assert!(
+            cos_86 >= 0.99999 && err_86 < 1e-4,
+            "cos_86={cos_86} err_86={err_86}"
+        );
+
+        if native_lib.is_some() {
+            let got_sum_nat = bytes_to_f32_vec(&raw_sum_nat);
+            let (cos_nat, err_nat) = cos_and_max_err(&got_sum_nat, &got_sum_89);
+            eprintln!(
+                "sm89_w4a8_moe_case{case_idx} vs_sm120_native: cos={cos_nat:.7} max_err={err_nat:.3e}"
+            );
+            assert!(cos_nat >= 0.9999, "cos_nat={cos_nat} err_nat={err_nat}");
+        }
+        drop(exp_bufs);
+    }
+}
+
+#[test]
+#[ignore]
+fn sm89_dense_mxfp8_2048x18432x3072_ab_bench() {
+    let Ok(rt) = CudaRuntime::new(0) else {
+        return;
+    };
+    let sm89_lib =
+        KernelLibrary::load_with_sm89_prefill_ptx(&rt, None).expect("load_with_sm89_prefill_ptx");
+    let gemm_89 = NvrtcGemmBackend::new_sm89_ptx(&rt, None).expect("new_sm89_ptx");
+    let stream = rt.compute_stream;
+
+    let m = 2048usize;
+    let n = 18432usize;
+    let k = 3072usize;
+    let w_bytes = n * (k / 128) * 132;
+    let pl_bytes = mxfp8_planes_bytes(m as u32, k as u32);
+    let sc_off = mxfp8_planes_scale_offset(m as u32, k as u32);
+
+    let d_x = GpuBuffer::alloc_zeroed(&rt, m * k * 4, stream).unwrap();
+    let d_w = GpuBuffer::alloc_zeroed(&rt, w_bytes, stream).unwrap();
+    let d_pl = GpuBuffer::alloc_zeroed(&rt, pl_bytes + 1024, stream).unwrap();
+    let d_scratch64 = GpuBuffer::alloc_zeroed(&rt, 64 << 20, stream).unwrap();
+    let d_y = GpuBuffer::alloc_zeroed(&rt, m * n * 4, stream).unwrap();
+
+    sm89_lib
+        .mxfp8_quantize_planes(
+            stream,
+            MxFp8QuantizePlanesParams {
+                x: d_x.dev_ptr(),
+                row_ids: 0,
+                x_dtype: DType::F32,
+                out_codes: d_pl.dev_ptr(),
+                out_scales: d_pl.dev_ptr() + sc_off as u64,
+                rows: m as u32,
+                cols: k as u32,
+                enable_pdl: false,
+            },
+        )
+        .unwrap();
+
+    for _ in 0..2 {
+        sm89_lib
+            .mxfp8_dense_planes(
+                stream,
+                MxFp8DensePlanesParams {
+                    a_codes: d_pl.dev_ptr(),
+                    a_scales: d_pl.dev_ptr() + sc_off as u64,
+                    w: d_w.dev_ptr(),
+                    y: d_y.dev_ptr(),
+                    y_dtype: DType::F32,
+                    ld_y: n as u64,
+                    m: m as u32,
+                    n: n as u32,
+                    k: k as u32,
+                    enable_pdl: false,
+                },
+            )
+            .unwrap();
+        sm89_lib
+            .mxfp8_prefill_gemm_bf16_fallback(
+                stream,
+                &gemm_89,
+                MxFp8PrefillGemmParams {
+                    x: d_x.dev_ptr(),
+                    x_dtype: DType::F32,
+                    w: d_w.dev_ptr(),
+                    y: d_y.dev_ptr(),
+                    y_dtype: DType::F32,
+                    scratch: d_scratch64.dev_ptr(),
+                    scratch_bytes: 64 << 20,
+                    m: m as u32,
+                    n: n as u32,
+                    k: k as u32,
+                    tile_n: 4096,
+                    enable_pdl: false,
+                },
+            )
+            .unwrap();
+    }
+    rt.blocking_sync_compute().unwrap();
+
+    let iters = 8usize;
+    let flops = 2.0 * (m as f64) * (n as f64) * (k as f64);
+
+    let t0 = std::time::Instant::now();
+    for _ in 0..iters {
+        sm89_lib
+            .mxfp8_dense_planes(
+                stream,
+                MxFp8DensePlanesParams {
+                    a_codes: d_pl.dev_ptr(),
+                    a_scales: d_pl.dev_ptr() + sc_off as u64,
+                    w: d_w.dev_ptr(),
+                    y: d_y.dev_ptr(),
+                    y_dtype: DType::F32,
+                    ld_y: n as u64,
+                    m: m as u32,
+                    n: n as u32,
+                    k: k as u32,
+                    enable_pdl: false,
+                },
+            )
+            .unwrap();
+    }
+    rt.blocking_sync_compute().unwrap();
+    let ms_fused = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+    let tflops_fused = (flops / (ms_fused * 1e-3)) * 1e-12;
+
+    let t1 = std::time::Instant::now();
+    for _ in 0..iters {
+        sm89_lib
+            .mxfp8_prefill_gemm_bf16_fallback(
+                stream,
+                &gemm_89,
+                MxFp8PrefillGemmParams {
+                    x: d_x.dev_ptr(),
+                    x_dtype: DType::F32,
+                    w: d_w.dev_ptr(),
+                    y: d_y.dev_ptr(),
+                    y_dtype: DType::F32,
+                    scratch: d_scratch64.dev_ptr(),
+                    scratch_bytes: 64 << 20,
+                    m: m as u32,
+                    n: n as u32,
+                    k: k as u32,
+                    tile_n: 4096,
+                    enable_pdl: false,
+                },
+            )
+            .unwrap();
+    }
+    rt.blocking_sync_compute().unwrap();
+    let ms_bf16_fb = t1.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+    let tflops_bf16_fb = (flops / (ms_bf16_fb * 1e-3)) * 1e-12;
+
+    eprintln!(
+        "sm89_ab_2048x18432x3072: fused_mx8_bf16tc={ms_fused:.3}ms ({tflops_fused:.1} TFLOPS) vs bf16_hmma128_fallback={ms_bf16_fb:.3}ms ({tflops_bf16_fb:.1} TFLOPS)"
+    );
 }

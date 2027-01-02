@@ -278,6 +278,8 @@ impl KernelPackRegistry {
                         &[&arch_acc_opt],
                         cache,
                     )?);
+                }
+                if is_sm120 || caps.fp8_tc {
                     modules.push(OwnedCuModule::compile_and_load(
                         &self.rt,
                         "mistral5_sm120_prefill",

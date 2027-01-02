@@ -39,6 +39,7 @@ use caldera_cuda::{
     OwnedCuStream, PinnedHostMmap, SDSA_KEY_PANEL_BYTES, SDSA_KEY_PANEL_KEYS,
     SDSA_QUERY_PANEL_ROW_BYTES, SDSA_TOPK_RUNNING_SAMPLED_MAX_TOP_K, SideStreamForkJoin,
     TwoSidedSuperblockArena, VramBroker, WarmGpuSlice, WarmRamBundle, mx_head_proxy_bytes,
+    mxfp8_planes_bytes,
 };
 use caldera_formats::{Abl4File, BasaltFile, DenseLoraFile, ExpertLayoutTable, WeightFormat};
 use caldera_hal::{
@@ -1243,18 +1244,38 @@ impl Mistral5Model {
             } else {
                 16
             };
-            let q_prefill_needed = if m5_config.vocab_size >= 16384 || ff >= 4096 {
-                let q_lat = align_up(
-                    base_scratch_chunk * (exp_lat / 32) * MXFP4_QUANT3_BLOCK_BYTES,
-                    256,
-                );
-                let q_exp = base_scratch_chunk * top_k * (exp_ff / 32) * MXFP4_QUANT3_BLOCK_BYTES;
-                align_up(q_lat + q_exp, 1 << 20)
-            } else {
-                0
-            };
+            let can_w4a8_base = (rt.caps().mxfp_block_tc || rt.caps().tc_sm80)
+                && exp_lat.is_multiple_of(128)
+                && exp_ff.is_multiple_of(128)
+                && expert_count <= 512;
             let mxfp8_scratch_bytes = if m5_config.vocab_size >= 16384 || ff >= 4096 {
-                (64 << 20).max(q_prefill_needed)
+                if can_w4a8_base {
+                    let max_in_k = (2 * e)
+                        .max(ff)
+                        .max(attn_q_dim)
+                        .max(z_dim)
+                        .max(exp_ff)
+                        .max(exp_lat);
+                    let need_planes =
+                        mxfp8_planes_bytes(base_scratch_chunk as u32, max_in_k as u32);
+                    if rt.caps().mxfp_block_tc {
+                        (64 << 20).max(align_up(need_planes, 1 << 20))
+                    } else {
+                        (16 << 20).max(align_up(need_planes, 1 << 20))
+                    }
+                } else if rt.caps().mxfp_block_tc {
+                    let q_lat = align_up(
+                        base_scratch_chunk * (exp_lat / 32) * MXFP4_QUANT3_BLOCK_BYTES,
+                        256,
+                    );
+                    let q_exp =
+                        base_scratch_chunk * top_k * (exp_ff / 32) * MXFP4_QUANT3_BLOCK_BYTES;
+                    (64 << 20).max(align_up(q_lat + q_exp, 1 << 20))
+                } else {
+                    let q8_mask =
+                        align_up(base_scratch_chunk * top_k * (exp_ff / 32).max(1) * 40, 256);
+                    (16 << 20).max(align_up(q8_mask, 1 << 20))
+                }
             } else {
                 4 << 20
             };
@@ -1376,20 +1397,47 @@ impl Mistral5Model {
             let off_gdp_ab = u_res(&mut u_cur, base_scratch_chunk * gdp_h * (1 + gdp_hh) * 4);
             let off_gdp_conv_y = u_res(&mut u_cur, base_scratch_chunk * conv_cols * 4);
             let off_gdp_o = u_res(&mut u_cur, base_scratch_chunk * z_dim * 4);
-            let off_gdp_gn = u_res(&mut u_cur, base_scratch_chunk * z_dim * 4);
-            let gdp_chunks = base_scratch_chunk.div_ceil(16);
-            let off_gdp_qn = u_res(&mut u_cur, base_scratch_chunk * gdp_h * gdp_k * 4);
-            let off_gdp_kn = u_res(&mut u_cur, base_scratch_chunk * gdp_h * gdp_hh * gdp_k * 4);
-            let off_gdp_vn = u_res(&mut u_cur, base_scratch_chunk * gdp_h * gdp_hh * gdp_v * 4);
-            let off_gdp_dec = u_res(&mut u_cur, base_scratch_chunk * gdp_h * 4);
-            let off_gdp_beta = u_res(&mut u_cur, base_scratch_chunk * gdp_h * gdp_hh * 4);
-            let gkk_elems = if rt.caps().tc_sm80 && gdp_k == 128 && gdp_v == 64 {
-                6 * 256
+            let off_gdp_gn = if conv_cols >= z_dim {
+                off_gdp_conv_y
             } else {
-                48 * 48
+                u_res(&mut u_cur, base_scratch_chunk * z_dim * 4)
             };
-            let off_gdp_gkk = u_res(&mut u_cur, gdp_h * gdp_chunks * gkk_elems * 4);
-            let off_gdp_gkq = u_res(&mut u_cur, gdp_h * gdp_chunks * 48 * 16 * 4);
+            let gdp_chunks = base_scratch_chunk.div_ceil(16);
+            let use_tf32_gdp = rt.caps().tc_sm80 && gdp_k == 128 && gdp_v == 64 && gdp_hh == 3;
+            let gdp_qkv_elem_bytes = if use_tf32_gdp { 2 } else { 4 };
+            let off_gdp_qn = u_res(
+                &mut u_cur,
+                base_scratch_chunk * gdp_h * gdp_k * gdp_qkv_elem_bytes,
+            );
+            let off_gdp_kn = u_res(
+                &mut u_cur,
+                base_scratch_chunk * gdp_h * gdp_hh * gdp_k * gdp_qkv_elem_bytes,
+            );
+            let off_gdp_vn = u_res(
+                &mut u_cur,
+                base_scratch_chunk * gdp_h * gdp_hh * gdp_v * gdp_qkv_elem_bytes,
+            );
+            let off_gdp_dec = if use_tf32_gdp {
+                None
+            } else {
+                Some(u_res(&mut u_cur, base_scratch_chunk * gdp_h * 4))
+            };
+            let off_gdp_beta = if use_tf32_gdp {
+                None
+            } else {
+                Some(u_res(&mut u_cur, base_scratch_chunk * gdp_h * gdp_hh * 4))
+            };
+            let gkk_bytes = if use_tf32_gdp {
+                gdp_h * gdp_chunks * 4880
+            } else {
+                gdp_h * gdp_chunks * 48 * 48 * 4
+            };
+            let off_gdp_gkk = u_res(&mut u_cur, gkk_bytes);
+            let off_gdp_gkq = if use_tf32_gdp {
+                None
+            } else {
+                Some(u_res(&mut u_cur, gdp_h * gdp_chunks * 48 * 16 * 4))
+            };
             union_end = union_end.max(u_cur);
 
             u_cur = union_base;
@@ -1486,10 +1534,10 @@ impl Mistral5Model {
                 gdp_qn: scratch_slab + off_gdp_qn as u64,
                 gdp_kn: scratch_slab + off_gdp_kn as u64,
                 gdp_vn: scratch_slab + off_gdp_vn as u64,
-                gdp_dec: scratch_slab + off_gdp_dec as u64,
-                gdp_beta: scratch_slab + off_gdp_beta as u64,
+                gdp_dec: off_gdp_dec.map_or(0, |o| scratch_slab + o as u64),
+                gdp_beta: off_gdp_beta.map_or(0, |o| scratch_slab + o as u64),
                 gdp_gkk: scratch_slab + off_gdp_gkk as u64,
-                gdp_gkq: scratch_slab + off_gdp_gkq as u64,
+                gdp_gkq: off_gdp_gkq.map_or(0, |o| scratch_slab + o as u64),
                 sdsa_qkv: scratch_slab + off_sdsa_qkv as u64,
                 sdsa_ln_q: scratch_slab + off_sdsa_ln_q as u64,
                 sdsa_idx_q: scratch_slab + off_sdsa_idx_q as u64,
@@ -1827,9 +1875,15 @@ impl Mistral5Model {
                     .saturating_add(step_params_bytes)
                     .saturating_add(staging_bytes)
                     .saturating_add((MAX_BATCH + MAX_BATCH) * seq_state_stride);
+                let other_leased_bytes = broker_snap
+                    .total_leased_slabs()
+                    .saturating_add(broker_snap.transient_slabs)
+                    .saturating_mul(slab_bytes);
+                let live_ceiling_bytes = usable_live_bytes.saturating_add(other_leased_bytes);
                 let device_max_arena = total_driver_bytes
                     .saturating_sub(static_approx)
-                    .saturating_sub(broker_snap.headroom_bytes);
+                    .saturating_sub(broker_snap.headroom_bytes)
+                    .min(live_ceiling_bytes);
                 let sbs_per_slab = (slab_bytes / SUPERBLOCK_BYTES).max(1);
                 let slots_per_sb_est = (SUPERBLOCK_BYTES / expert_blob_bytes.max(1)).max(1);
                 let max_sbs_for_all = (n_expert_layers * expert_count).div_ceil(slots_per_sb_est);
