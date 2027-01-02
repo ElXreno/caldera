@@ -30,7 +30,7 @@
 
 ### `io_uring`, `SharedUringDiskFallback`, and `O_DIRECT` Storage
 - `DirectUringReader` uses `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_COOP_TASKRUN` on a single dedicated worker thread pinned inside `sched_getaffinity(0)`. Never use `IORING_SETUP_SQPOLL`.
-- `SharedUringDiskFallback` runs one daemon-wide worker with a `16 MiB` registered staging slab (`DEFAULT_SHARED_URING_STAGING_BYTES`), submits batched zero-copy `QD=N` reads across up to `MAX_COALESCED_BATCH = 32` coalesced spans per turn, and drops cached open file descriptors after `30 s` of inactivity (`IDLE_FILE_CACHE_DROP_MS = 30_000`) or on model release.
+- `SharedUringDiskFallback` runs one daemon-wide worker with a `16 MiB` registered staging slab (`DEFAULT_SHARED_URING_STAGING_BYTES`), submits batched zero-copy `QD=N` reads across up to `MAX_COALESCED_BATCH = 32` coalesced spans per turn (backed by `DirectReadPool` for parallel `O_DIRECT` expert fallback across `BasaltDiskFallback`, `Exl3DiskFallback`, and `GgufExpertDiskFallback`), and drops cached open file descriptors after `30 s` of inactivity (`IDLE_FILE_CACHE_DROP_MS = 30_000`) or on model release.
 - Buffered metadata/weight loaders advise `POSIX_FADV_DONTNEED` (`caldera_hal::advise_file_dontneed`) so sequential weight reads do not bloat the kernel page cache.
 - Never `mmap` a ZFS file opened with `O_DIRECT`.
 - **Drop order invariant**: unregister fixed buffers (`IORING_UNREGISTER_BUFFERS`) and close the `io_uring` fd BEFORE calling `cuMemHostUnregister` or `munmap` on staging buffers. If `io_uring_enter` fails with in-flight SQEs, drain/cancel completions and poison the ring before returning `Err` so the kernel cannot DMA into freed host memory.
@@ -43,20 +43,21 @@
 - **No mid-step host syncs**: decode, draft, and verify loops run without per-layer `cuEventSynchronize`. Pinned staging buffers (`host_pinned`, `mtp_k0_pinned`, `logits_readback`) MUST track ownership with dedicated events/flags so the CPU never overwrites a pinned slice while an async H2D/D2H copy is still reading or writing it.
 - **Thread binding**: every CUDA driver call on a thread that may not own the context (including `Drop` paths, background shrinkers, and Tokio worker tasks) MUST call `bind_current_thread()` (`cuCtxSetCurrent`) first.
 - **Shared model layer (`crates/caldera-models/src/common/`)**:
-  - `common/arena_host.rs`: shared two-sided VMM slab mapping/remapping (`ensure_two_sided_kv_sbs_mapped`).
-  - `common/moe.rs`: shared async promotion polling/scheduling, `SharedMoeBell` registration, `WarmShadowEvictor`, and `VramOwnerGuard`.
+  - `common/arena_host.rs`: shared two-sided VMM slab mapping/remapping (`ensure_two_sided_kv_sbs_mapped`), unified `BasaltDiskFallback`, `HostTokenEmbd` (`Pinned` and `DemandLru`), and `decide_host_load_tightness`.
+  - `common/moe.rs`: shared async promotion polling/scheduling, `resolve_or_spawn_shared_bell`, `SharedBellRegistration` (`wait_done_checked`), `WarmShadowEvictor`, and `VramOwnerGuard`.
+  - `common/profile.rs`: unified `ModelProfileDetail` (`ModelGpuPhaseBreakdown`, `ModelLayerTiming`, `ModelExpertLayerMap`, `ModelRooflineStats`) exposed generically via `ModelBackend::profile_detail` across `Mistral5`, `DeepSeekV4`, `MuseGlimmer`, and `Qwen4`.
   - `common/prefix_park.rs`: versioned running-state blob codec (`encode_parked_running_state`, `decode_parked_running_state`), `PagedKvLayerSpan`, staged pinned KV page export/import, and `validate_restore_page_counts`.
-  - `common/vision.rs`: shared `Qwen3VlVisionEncoder` with `VisionMediaCache` and `VisionEmbeddingCache`.
+  - `common/vision/{mod.rs,mistral5.rs,qwen3_vl.rs}`: shared image preprocessing/caches (`VisionMediaCache`, `VisionEmbeddingCache`), Mistral-5 `VisionEncoder` (`open_on_demand` streaming), and `Qwen3VlVisionEncoder` (`open_on_demand` zero-idle-RAM mode); `Ds41VisionEncoder` mirrors the same `HostMmapBuffer` + `OnDemand` contract.
 - **Kernel pack isolation (`KernelPackId`)**: `KernelPackRegistry` separates all 9 packs (`CoreDense`, `Mistral5`, `Qwen4`, `MuseGlimmer`, `Vision`, `Aux`, `Sm89`, `Sm89Moe`, `DeepSeekV4`). Ada (`sm_89`) dense and hybrid MoE kernels live exclusively in `Sm89` (`sm89_src.rs`) and `Sm89Moe` (`sm89_moe_src.rs`) with zero `#ifdef SM89` directives in SM120 sources.
 - **N-slot continuous batching**: `CalderaEngine` and `ModelBackend` implementations (`DenseGqaModel`, `HybridMoeGgufModel`, `CpuDenseGqaBackend`, and native SM120 models) support configurable `--max-running 1..=8` with strict per-slot isolation (`seq_slot`-indexed KV pages, block tables, recurrent states, `pending_pos3`, and verify snapshots).
 - **Deferred wide-prefill refill and 8-token verify window**: long prefill chunks defer H2D expert cache refill (`defer_wide_prefill_refill`) until the final chunk or `DeferredPrefillRefillGuard::drop` (acquiring `sleep_gate`, `gpu_scheduler`, `gate`, and `inner` in canonical order) to eliminate per-chunk H2D thrashing. During decode, 6-gram suffix lookup (`Ngram4Index::draft_min_match`, up to 7 draft tokens in an 8-token window) runs ahead of MTP with synchronized `MAX_VERIFY_REPLAY = 8` and `m <= 4` SMEM guards on `mxfp8_decode_gemv`.
 
-## 3. CPU Affinity, `CpuComputePool`, and `MoeBell`
+## 3. CPU Affinity, `CpuComputePool`, and `SharedMoeBell`
 
 - `HardwareCaps::detect()` intersects discovered P-core and E-core topology lists with the process affinity mask returned by `sched_getaffinity(0)`.
 - `CpuComputePool` drives CPU-only dense GQA and CPU aux/MoE math across allowed CPUs, optionally capped by `CALDERA_CPU_THREADS` (`>= 1`). Under KVM/hypervisors (`is_hypervisor()` via CPUID leaf 1 ECX bit 31), worker epoch waits perform only a brief 2-iteration spin before entering `futex_wait` immediately instead of long `UMWAIT`/busy-spin loops that waste vCPU time slices.
-- `MoeBell` / `SharedMoeBell` workers and `DirectUringReader` MUST stay strictly inside the allowed CPU set (never migrating onto restricted cores when a systemd `CPUAffinity` mask is configured).
-- `ActiveWindowGuard` uses an atomic reference count (not a single bit) so nested scopes do not prematurely deactivate the window.
+- `SharedMoeBell` (the single CPU bell runtime shared across all models, spawning a local `Arc<SharedMoeBell>` when no daemon-wide bell is injected) and `DirectUringReader` MUST stay strictly inside the allowed CPU set (never migrating onto restricted cores when a systemd `CPUAffinity` mask is configured).
+- `SharedBellActiveWindowGuard` uses an atomic reference count (not a single bit) so nested scopes do not prematurely deactivate the window.
 - Every worker thread and coordinator dispatch holds a panic unwind guard that marks the epoch failed and wakes waiting threads, eliminating deadlocks on panic.
 - On bare metal, waiting uses bounded `UMWAIT C0.2` (Intel) or `MWAITX` (AMD Zen 4) for `<= 20 us` before escalating to `futex_wait`. Never busy-spin indefinitely in idle pauses.
 
