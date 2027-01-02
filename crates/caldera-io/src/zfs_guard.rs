@@ -91,8 +91,25 @@ pub fn is_file_mapped_in_proc_maps(id: FileIdentity, proc_maps: &str) -> bool {
         if maj == want_maj && min == want_min {
             return true;
         }
+        if maj == 0
+            && want_maj == 0
+            && let Some(path_str) = proc_maps_pathname(line)
+            && let Ok(path_id) = stat_path(Path::new(path_str))
+            && path_id == id
+        {
+            return true;
+        }
     }
     false
+}
+
+fn proc_maps_pathname(line: &str) -> Option<&str> {
+    let mut rest = line.trim_start();
+    for _ in 0..5 {
+        let split_at = rest.find(char::is_whitespace)?;
+        rest = rest[split_at..].trim_start();
+    }
+    if rest.is_empty() { None } else { Some(rest) }
 }
 
 pub fn is_file_mapped_in_self(id: FileIdentity) -> Result<bool, IoError> {
@@ -533,6 +550,31 @@ mod tests {
             libc::close(fd);
         }
         assert!(DirectFile::open_readonly(&path).is_ok());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn proc_maps_matches_btrfs_subvolume_anon_dev_mismatch() {
+        let path = std::env::temp_dir().join(format!(
+            "caldera_btrfs_dev_mismatch_{}.bin",
+            std::process::id()
+        ));
+        fs::write(&path, vec![0x11u8; 4096]).unwrap();
+        let id = stat_path(&path).unwrap();
+        if dev_major(id.dev) == 0 {
+            let fake_sb_minor = dev_minor(id.dev).wrapping_add(1) & 0xff;
+            let maps = format!(
+                "7f0000000000-7f0000001000 r--s 00000000 00:{fake_sb_minor:02x} {} {}\n",
+                id.ino,
+                path.display()
+            );
+            assert!(is_file_mapped_in_proc_maps(id, &maps));
+            let wrong_id = FileIdentity {
+                dev: libc::makedev(0, (dev_minor(id.dev) as u32).wrapping_add(2)),
+                ino: id.ino,
+            };
+            assert!(!is_file_mapped_in_proc_maps(wrong_id, &maps));
+        }
         let _ = fs::remove_file(&path);
     }
 
