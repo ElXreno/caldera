@@ -307,6 +307,7 @@ pub struct DeepSeekV4Model {
     model_config: ModelConfig,
     topology: ModelTopology,
     phase_profile: DeepSeekV4PhaseProfile,
+    cuda_graphs_enabled: bool,
     profile_timestamps: bool,
     gpu_ts_profile: GpuTimestampProfile,
     decode_dense_read_bytes: u64,
@@ -624,6 +625,7 @@ impl DeepSeekV4Model {
             model_config,
             topology,
             phase_profile,
+            cuda_graphs_enabled: true,
             profile_timestamps: false,
             gpu_ts_profile,
             decode_dense_read_bytes,
@@ -824,6 +826,44 @@ impl DeepSeekV4Model {
 
     pub fn profile_timestamps_enabled(&self) -> bool {
         self.profile_timestamps
+    }
+
+    pub fn set_cuda_graphs_enabled(&mut self, enabled: bool) {
+        self.cuda_graphs_enabled = enabled;
+        if let Some(ref mut scr) = self.scratch {
+            scr.layer_graphs.set_enabled(enabled);
+        }
+        if let Some(ref mut dsp) = self.dspark {
+            dsp.set_cuda_graphs_enabled(enabled);
+        }
+    }
+
+    pub fn cuda_graphs_enabled(&self) -> bool {
+        self.cuda_graphs_enabled
+    }
+
+    pub fn invalidate_cuda_graphs(&mut self) {
+        if let Some(ref mut scr) = self.scratch {
+            scr.layer_graphs.invalidate_all();
+        }
+        if let Some(ref mut dsp) = self.dspark {
+            dsp.invalidate_graphs();
+        }
+    }
+
+    pub fn cuda_graph_stats(&self) -> (u64, u64, u64) {
+        let (th, tm, ti) = self.scratch.as_ref().map_or((0, 0, 0), |s| {
+            (
+                s.layer_graphs.hits(),
+                s.layer_graphs.misses(),
+                s.layer_graphs.invalidations(),
+            )
+        });
+        let (dh, dm, di) = self
+            .dspark
+            .as_ref()
+            .map_or((0, 0, 0), Ds41DSparkDrafter::cuda_graph_stats);
+        (th + dh, tm + dm, ti + di)
     }
 
     fn lm_head_mode_label(&self) -> &'static str {
@@ -1196,6 +1236,7 @@ impl DeepSeekV4Model {
         self.ensure_not_demoted()?;
         self.rt.bind_current_thread()?;
         self.rt.blocking_sync_compute()?;
+        self.invalidate_cuda_graphs();
         match path {
             Some(p) => {
                 let lf = DenseLoraFile::open(p)?;
@@ -1708,17 +1749,20 @@ impl DeepSeekV4Model {
         if let Some(ref mut dsp) = self.dspark {
             dsp.promote_slot_rings(&self.rt)?;
             let _ = dsp.reload_to_gpu(&self.rt)?;
+            dsp.set_cuda_graphs_enabled(self.cuda_graphs_enabled);
         }
 
         let max_chunk = DS41_MAX_PREFILL_CHUNK
             .min(self.topology.max_context_len)
             .max(8);
-        self.scratch = Some(Ds41ForwardScratch::alloc(
+        let mut new_scr = Ds41ForwardScratch::alloc(
             &self.rt,
             &self.meta,
             max_chunk,
             self.experts.max_blob_bytes,
-        )?);
+        )?;
+        new_scr.layer_graphs.set_enabled(self.cuda_graphs_enabled);
+        self.scratch = Some(new_scr);
 
         let reserve_slabs = self.vram_vmm.slab_count();
         let target_slabs = if self.is_shared_vram_broker {
@@ -1807,6 +1851,7 @@ impl ModelBackend for DeepSeekV4Model {
         self.ensure_not_demoted()?;
         self.kv_mgr.validate_slot(seq_slot)?;
         self.spec_pending[seq_slot] = None;
+        self.invalidate_cuda_graphs();
         self.kv_mgr.reset_slot(&self.rt, seq_slot)?;
         if let Some(ref mut eng) = self.engram {
             eng.reset_history(seq_slot);
@@ -1821,6 +1866,7 @@ impl ModelBackend for DeepSeekV4Model {
         self.ensure_not_demoted()?;
         self.kv_mgr.validate_slot(seq_slot)?;
         self.spec_pending[seq_slot] = None;
+        let pages_before = self.kv_mgr.slots[seq_slot].page_handles.len();
         let mut dspark_ref = self.dspark.as_mut();
         let mut dspark_rw = |rt: &CudaRuntime,
                              sl: usize,
@@ -1832,13 +1878,19 @@ impl ModelBackend for DeepSeekV4Model {
             }
             Ok(())
         };
-        self.kv_mgr.rewind_slot(
+        let ok = self.kv_mgr.rewind_slot(
             &self.rt,
             seq_slot,
             target_len,
             self.engram.as_mut(),
             &mut dspark_rw,
-        )
+        )?;
+        if self.kv_mgr.slots[seq_slot].page_handles.len() != pages_before
+            && let Some(ref mut scr) = self.scratch
+        {
+            scr.layer_graphs.invalidate_all();
+        }
+        Ok(ok)
     }
 
     fn rewind_candidates_le(&self, seq_slot: usize, max_len: usize) -> Option<Vec<usize>> {
@@ -1910,6 +1962,7 @@ impl ModelBackend for DeepSeekV4Model {
         if reclaimed {
             self.experts.sync_expert_ptrs_to_gpu(&self.rt)?;
         }
+        self.invalidate_cuda_graphs();
         Ok(ok)
     }
 
@@ -2674,6 +2727,7 @@ impl PrefixParkable for DeepSeekV4Model {
         if reclaimed {
             self.experts.sync_expert_ptrs_to_gpu(&self.rt)?;
         }
+        self.invalidate_cuda_graphs();
         Ok(restored_len)
     }
 
@@ -2729,6 +2783,7 @@ impl VramShrinkable for DeepSeekV4Model {
 
         self.phase_profile.arena_mapped_bytes = self.vram_vmm.mapped_bytes();
         self.phase_profile.vram_expert_slots = self.experts.expert_cache.total_slots();
+        self.invalidate_cuda_graphs();
         Ok(freed)
     }
 
@@ -2737,6 +2792,7 @@ impl VramShrinkable for DeepSeekV4Model {
             return Ok(0);
         }
         self.drain_background_gpu()?;
+        self.invalidate_cuda_graphs();
         let mut added = 0usize;
 
         if let Some(ref mut dsp) = self.dspark
@@ -2836,6 +2892,7 @@ impl WarmRamStandby for DeepSeekV4Model {
             return Ok(0);
         }
         self.drain_background_gpu()?;
+        self.invalidate_cuda_graphs();
         let before_vram = self.vram_used_bytes();
 
         let need_bytes = self.warm_ram_demote_extra_bytes();
@@ -3033,6 +3090,7 @@ impl WarmRamStandby for DeepSeekV4Model {
 impl Drop for DeepSeekV4Model {
     fn drop(&mut self) {
         let _ = self.drain_background_gpu();
+        self.invalidate_cuda_graphs();
         self.scratch = None;
         self.dspark = None;
         self.vision = None;

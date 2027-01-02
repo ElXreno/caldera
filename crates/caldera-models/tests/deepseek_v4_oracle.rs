@@ -3342,3 +3342,180 @@ fn synthetic_deepseek_v4_profile_timestamps_expert_map_and_roofline() {
         assert_eq!(ly.calls, 0);
     }
 }
+
+#[test]
+fn oracle_cuda_graph_vs_eager_trunk_dspark_parity_and_invalidation() {
+    let bundle = build_synthetic_ds41_bundle("graph_vs_eager");
+    let rt = CudaRuntime::new(0).expect("cuda runtime");
+    let ds41_k = DeepSeekV4Kernels::load(&rt, None).expect("ds41 kernels");
+    let sm89_k = Sm89Kernels::load(&rt, None).expect("sm89 kernels");
+    let gemm = Arc::new(NvrtcGemmBackend::new(&rt, None).expect("nvrtc gemm"));
+    let caps = HardwareCaps::detect();
+    let shared_bell = SharedMoeBell::from_topology(&caps.cpu).expect("shared bell");
+
+    let make_opts = || -> DeepSeekV4LoadOptions {
+        let mut opts = DeepSeekV4LoadOptions::new(&bundle.gguf_path, &bundle.exl3_path);
+        opts.exl3_mirror = Some(bundle.mirror_path.clone());
+        opts.rank_path = Some(bundle.rank_path.clone());
+        opts.engram_paths = vec![bundle.engram_dir.clone()];
+        opts.dspark_gguf = Some(bundle.dspark_gguf_path.clone());
+        opts.dspark_exl3 = Some(bundle.dspark_exl3_path.clone());
+        opts.lora_path = Some(bundle.lora_path.clone());
+        opts.lora_scale = 0.75;
+        opts.dense_requant_q6k = true;
+        opts.route_bias = 0.5;
+        opts.route_bias_file = 0.3;
+        opts.expert_cache_slots = Some(8);
+        opts.max_vram_arena_bytes = Some(3 * VRAM_BROKER_SLAB_BYTES);
+        opts.max_context_len = 1024;
+        opts.max_slots = 2;
+        opts.shared_bell = Some(Arc::clone(&shared_bell));
+        opts.ds41_kernels = Some(Arc::clone(&ds41_k));
+        opts.sm89_kernels = Some(Arc::clone(&sm89_k));
+        opts.gemm = Some(Arc::clone(&gemm));
+        opts.runtime = Some(Arc::clone(&rt));
+        opts
+    };
+
+    let mut graph_model = DeepSeekV4Model::load(make_opts()).expect("load graph model");
+    let mut eager_model = DeepSeekV4Model::load(make_opts()).expect("load eager model");
+    assert!(graph_model.cuda_graphs_enabled());
+    eager_model.set_cuda_graphs_enabled(false);
+    assert!(!eager_model.cuda_graphs_enabled());
+
+    let prompt: Vec<u32> = (0..254).map(|i| ((i * 5 + 3) % 58) as u32).collect();
+    let g_pre = graph_model
+        .prefill_chunk(0, &prompt, &[])
+        .expect("graph prefill");
+    let e_pre = eager_model
+        .prefill_chunk(0, &prompt, &[])
+        .expect("eager prefill");
+    assert_eq!(g_pre.argmax_token, e_pre.argmax_token);
+
+    let mut tok = g_pre.argmax_token.min(57);
+    for step in 0..6 {
+        let g_out = graph_model.decode_one(0, tok, true).expect("graph decode");
+        let e_out = eager_model.decode_one(0, tok, true).expect("eager decode");
+        assert_eq!(g_out.argmax_token, e_out.argmax_token, "decode step {step}");
+        let g_logits = g_out.logits_f32.as_ref().expect("g logits");
+        let e_logits = e_out.logits_f32.as_ref().expect("e logits");
+        let cos = cosine_similarity(g_logits, e_logits);
+        let diff = max_abs_diff(g_logits, e_logits);
+        assert!(
+            cos >= 0.99999 && diff < 5.0e-4,
+            "graph vs eager decode step {step} cos={cos} max_abs_diff={diff}"
+        );
+        tok = g_out.argmax_token.min(57);
+    }
+
+    let (hits_after_m1, misses_after_m1, _) = graph_model.cuda_graph_stats();
+    assert!(
+        hits_after_m1 > 0 && misses_after_m1 > 0,
+        "expected trunk graph hits and misses > 0, got ({hits_after_m1}, {misses_after_m1})"
+    );
+    assert_eq!(eager_model.cuda_graph_stats(), (0, 0, 0));
+
+    for round in 0..3 {
+        let g_prop = graph_model
+            .draft_proposal(0, tok, 5)
+            .expect("graph draft_proposal");
+        let e_prop = eager_model
+            .draft_proposal(0, tok, 5)
+            .expect("eager draft_proposal");
+        assert_eq!(
+            g_prop.tokens(),
+            e_prop.tokens(),
+            "DSpark draft mismatch at round {round}"
+        );
+        let g_ver = graph_model
+            .verify_proposal(0, &g_prop, 0.0, 1.0, &[])
+            .expect("graph verify");
+        let e_ver = eager_model
+            .verify_proposal(0, &e_prop, 0.0, 1.0, &[])
+            .expect("eager verify");
+        assert_eq!(g_ver.accepted_tokens, e_ver.accepted_tokens);
+        assert_eq!(g_ver.bonus_token, e_ver.bonus_token);
+        tok = g_ver.bonus_token.min(57);
+    }
+
+    let (dsp_hits, dsp_misses, _) = graph_model
+        .dspark_drafter()
+        .expect("dspark")
+        .cuda_graph_stats();
+    assert!(
+        dsp_hits >= 2 && dsp_misses == 1,
+        "expected DSpark graph hits>=2 and misses==1, got ({dsp_hits}, {dsp_misses})"
+    );
+
+    let _ = graph_model
+        .draft_proposal(0, tok, 5)
+        .expect("prime graph reject");
+    let _ = eager_model
+        .draft_proposal(0, tok, 5)
+        .expect("prime eager reject");
+    let bad_chain = DraftProposal::Chain {
+        tokens: vec![57, 56, 55, 54],
+        proposal_probs: Some(vec![0.95; 4]),
+    };
+    let g_rej = graph_model
+        .verify_proposal(0, &bad_chain, 0.0, 1.0, &[])
+        .expect("graph forced reject");
+    let e_rej = eager_model
+        .verify_proposal(0, &bad_chain, 0.0, 1.0, &[])
+        .expect("eager forced reject");
+    assert_eq!(g_rej.accepted_tokens, e_rej.accepted_tokens);
+    assert_eq!(g_rej.bonus_token, e_rej.bonus_token);
+    tok = g_rej.bonus_token.min(57);
+
+    graph_model
+        .swap_lora(None, 0.0)
+        .expect("graph swap_lora off");
+    eager_model
+        .swap_lora(None, 0.0)
+        .expect("eager swap_lora off");
+    let (_, _, inv_after_lora) = graph_model.cuda_graph_stats();
+    assert!(inv_after_lora >= 1);
+
+    let _ = graph_model
+        .shrink_vram_bytes(VRAM_BROKER_SLAB_BYTES)
+        .expect("graph shrink");
+    let _ = graph_model
+        .regrow_vram_bytes(2 * VRAM_BROKER_SLAB_BYTES)
+        .expect("graph regrow");
+    let _ = graph_model.demote_to_warm_ram().expect("graph demote");
+    let _ = graph_model.promote_from_warm_ram().expect("graph promote");
+    let _ = eager_model
+        .shrink_vram_bytes(VRAM_BROKER_SLAB_BYTES)
+        .expect("eager shrink");
+    let _ = eager_model
+        .regrow_vram_bytes(2 * VRAM_BROKER_SLAB_BYTES)
+        .expect("eager regrow");
+    let _ = eager_model.demote_to_warm_ram().expect("eager demote");
+    let _ = eager_model.promote_from_warm_ram().expect("eager promote");
+    assert!(graph_model.cuda_graphs_enabled());
+    assert!(!eager_model.cuda_graphs_enabled());
+
+    for step in 0..3 {
+        let g_out = graph_model
+            .decode_one(0, tok, true)
+            .expect("graph post-promote decode");
+        let e_out = eager_model
+            .decode_one(0, tok, true)
+            .expect("eager post-promote decode");
+        assert_eq!(
+            g_out.argmax_token, e_out.argmax_token,
+            "post-promote step {step}"
+        );
+        let cos = cosine_similarity(
+            g_out.logits_f32.as_ref().expect("g logits"),
+            e_out.logits_f32.as_ref().expect("e logits"),
+        );
+        assert!(
+            cos >= 0.99999,
+            "post-promote step {step} cosine {cos} < 0.99999"
+        );
+        tok = g_out.argmax_token.min(57);
+    }
+    let (hits_post, _, _) = graph_model.cuda_graph_stats();
+    assert!(hits_post > 0);
+}

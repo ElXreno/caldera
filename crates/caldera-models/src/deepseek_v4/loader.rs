@@ -16,11 +16,12 @@ use caldera_cpu::{
 use caldera_cuda::{
     ArenaOwnerId, BrokeredVmmArena, CuDevicePtr, CuStream, CudaError, CudaRuntime,
     DeepSeekV4Kernels, Ds41DenseLoraAddParams, Ds41DenseWeightFormat, Ds41Exl3RateDesc,
-    Ds41GroupedWoAParams, GemmExOp, GpuBuffer, HostExpertDiskFallback, HostMmapBuffer,
-    HostVmmExpertStore, MappedBellBuffer, NvrtcGemmBackend, OwnedCuEvent, PinnedHostMmap,
-    Sm89DequantParams, Sm89GemvParams, Sm89Kernels, TwoSidedSuperblockArena,
-    VRAM_BROKER_SLAB_BYTES, VramBroker, VramBrokerConfig, WarmRamBundle,
-    ds41_cpu_dequantize_q6_k_row, ds41_cpu_dequantize_q8_0_row, ds41_cpu_quantize_q6_k_row,
+    Ds41GemvFloatSplitKParams, Ds41GemvQ81Params, Ds41GroupedWoAParams, Ds41QuantizeXQ81Params,
+    GemmExOp, GpuBuffer, HostExpertDiskFallback, HostMmapBuffer, HostVmmExpertStore,
+    MappedBellBuffer, NvrtcGemmBackend, OwnedCuEvent, PinnedHostMmap, Sm89DequantParams,
+    Sm89GemvParams, Sm89Kernels, TwoSidedSuperblockArena, VRAM_BROKER_SLAB_BYTES, VramBroker,
+    VramBrokerConfig, WarmRamBundle, ds41_cpu_dequantize_q6_k_row, ds41_cpu_dequantize_q8_0_row,
+    ds41_cpu_quantize_q6_k_row, ds41_q8_1_scratch_offsets,
 };
 use caldera_formats::{
     DeepSeek41EngramReader, DeepSeek41GgufMeta, DenseLoraFile, DenseLoraTarget, Exl3ExpertLayout,
@@ -446,6 +447,8 @@ pub fn decode_ds41_token_embd_rows(
     Ok(())
 }
 
+static NEXT_DS41_LORA_GEN: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Debug, Clone, Copy)]
 pub struct Ds41GpuLoraEntry {
     pub a_ptr: CuDevicePtr,
@@ -456,6 +459,7 @@ pub struct Ds41GpuLoraEntry {
 }
 
 pub struct Ds41GpuLoraSet {
+    pub gen_id: u64,
     pub slab: GpuBuffer,
     pub scale: f32,
     pub entries: HashMap<(usize, DenseLoraTarget), Ds41GpuLoraEntry>,
@@ -465,6 +469,7 @@ pub struct Ds41GpuLoraSet {
 impl Ds41GpuLoraSet {
     pub fn empty(rt: &Arc<CudaRuntime>) -> Self {
         Self {
+            gen_id: 0,
             slab: GpuBuffer::empty(rt),
             scale: 1.0,
             entries: HashMap::new(),
@@ -557,6 +562,7 @@ impl Ds41GpuLoraSet {
             }
         }
         Ok(Self {
+            gen_id: NEXT_DS41_LORA_GEN.fetch_add(1, Ordering::Relaxed),
             slab,
             scale: user_scale,
             entries,
@@ -2221,6 +2227,263 @@ pub fn load_trunk_dense_gpu(
     Ok(out)
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct Ds41DecodeScratchSlice {
+    pub q8_ptr: CuDevicePtr,
+    pub q8_bytes: usize,
+    pub splitk_ptr: CuDevicePtr,
+    pub splitk_bytes: usize,
+}
+
+pub fn quantize_decode_x_q8_1(
+    stream: CuStream,
+    ds41: &DeepSeekV4Kernels,
+    x_f32: CuDevicePtr,
+    total_rows: usize,
+    k: usize,
+    apply_fp8_fake_quant: bool,
+    scr: Ds41DecodeScratchSlice,
+) -> Result<(), ModelError> {
+    if total_rows == 0 || k == 0 {
+        return Ok(());
+    }
+    ds41.launch_quantize_x_q8_1(
+        stream,
+        Ds41QuantizeXQ81Params {
+            x: x_f32,
+            q8_scratch: scr.q8_ptr,
+            q8_scratch_bytes: scr.q8_bytes,
+            total_rows: total_rows as u32,
+            k: k as u32,
+            apply_fp8_fake_quant,
+        },
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn launch_grouped_wo_a_decode(
+    stream: CuStream,
+    ds41: &DeepSeekV4Kernels,
+    o_in: CuDevicePtr,
+    wo_a_ptr: CuDevicePtr,
+    w_format: Ds41DenseWeightFormat,
+    oa_out: CuDevicePtr,
+    num_tokens: usize,
+    o_groups: usize,
+    ogd: usize,
+    o_lora: usize,
+    attn_o_fp8: bool,
+    decode_scr: Option<Ds41DecodeScratchSlice>,
+) -> Result<(), ModelError> {
+    if num_tokens == 0 || o_groups == 0 || ogd == 0 || o_lora == 0 {
+        return Ok(());
+    }
+    if num_tokens <= 8
+        && let Some(dscr) = decode_scr
+    {
+        let total_rows = num_tokens.saturating_mul(o_groups);
+        let q8_needed = ds41_q8_1_scratch_offsets(total_rows, ogd).1;
+        match w_format {
+            Ds41DenseWeightFormat::Q6K if ogd.is_multiple_of(256) && q8_needed <= dscr.q8_bytes => {
+                quantize_decode_x_q8_1(stream, ds41, o_in, total_rows, ogd, attn_o_fp8, dscr)?;
+                ds41.launch_gemv_q6_k_q8_1(
+                    stream,
+                    Ds41GemvQ81Params {
+                        q8_scratch: dscr.q8_ptr,
+                        q8_scratch_bytes: dscr.q8_bytes,
+                        w: wo_a_ptr,
+                        y: oa_out,
+                        splitk_scratch: Some(dscr.splitk_ptr),
+                        splitk_scratch_bytes: dscr.splitk_bytes,
+                        m: num_tokens as u32,
+                        o_groups: o_groups as u32,
+                        o_lora: o_lora as u32,
+                        k: ogd as u32,
+                    },
+                )?;
+                return Ok(());
+            }
+            Ds41DenseWeightFormat::Q8_0 if ogd.is_multiple_of(32) && q8_needed <= dscr.q8_bytes => {
+                quantize_decode_x_q8_1(stream, ds41, o_in, total_rows, ogd, attn_o_fp8, dscr)?;
+                ds41.launch_gemv_q8_0_q8_1(
+                    stream,
+                    Ds41GemvQ81Params {
+                        q8_scratch: dscr.q8_ptr,
+                        q8_scratch_bytes: dscr.q8_bytes,
+                        w: wo_a_ptr,
+                        y: oa_out,
+                        splitk_scratch: Some(dscr.splitk_ptr),
+                        splitk_scratch_bytes: dscr.splitk_bytes,
+                        m: num_tokens as u32,
+                        o_groups: o_groups as u32,
+                        o_lora: o_lora as u32,
+                        k: ogd as u32,
+                    },
+                )?;
+                return Ok(());
+            }
+            Ds41DenseWeightFormat::F32
+            | Ds41DenseWeightFormat::Bf16
+            | Ds41DenseWeightFormat::F16
+                if !attn_o_fp8 =>
+            {
+                let dt = match w_format {
+                    Ds41DenseWeightFormat::F32 => DType::F32,
+                    Ds41DenseWeightFormat::Bf16 => DType::Bf16,
+                    Ds41DenseWeightFormat::F16 => DType::F16,
+                    _ => unreachable!(),
+                };
+                ds41.launch_gemv_bf16_f16_splitk(
+                    stream,
+                    Ds41GemvFloatSplitKParams {
+                        x: o_in,
+                        w: wo_a_ptr,
+                        y: oa_out,
+                        splitk_scratch: Some(dscr.splitk_ptr),
+                        splitk_scratch_bytes: dscr.splitk_bytes,
+                        m: num_tokens as u32,
+                        o_groups: o_groups as u32,
+                        o_lora: o_lora as u32,
+                        k: ogd as u32,
+                        w_dtype: dt,
+                    },
+                )?;
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    ds41.launch_grouped_wo_a(
+        stream,
+        Ds41GroupedWoAParams {
+            o_in,
+            wo_a: wo_a_ptr,
+            oa_out,
+            num_tokens: num_tokens as u32,
+            o_groups: o_groups as u32,
+            ogd: ogd as u32,
+            o_lora: o_lora as u32,
+            attn_o_fp8,
+            w_format,
+        },
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn launch_dense_linear_with_q8_1(
+    stream: CuStream,
+    ds41: &DeepSeekV4Kernels,
+    sm89: &Sm89Kernels,
+    gemm: &NvrtcGemmBackend,
+    x_already_quantized: bool,
+    x_f32: CuDevicePtr,
+    w: Ds41GpuMatrix,
+    y_f32: CuDevicePtr,
+    num_tokens: usize,
+    decode_scr: Option<Ds41DecodeScratchSlice>,
+    dequant_bf16_scratch: Option<(CuDevicePtr, usize)>,
+) -> Result<(), ModelError> {
+    if num_tokens == 0 || w.in_dim == 0 || w.out_dim == 0 {
+        return Ok(());
+    }
+    if num_tokens <= 8 {
+        match w.dtype {
+            Ds41MatrixDType::F32 | Ds41MatrixDType::Bf16 | Ds41MatrixDType::F16 => {
+                let dt = match w.dtype {
+                    Ds41MatrixDType::F32 => DType::F32,
+                    Ds41MatrixDType::Bf16 => DType::Bf16,
+                    Ds41MatrixDType::F16 => DType::F16,
+                    _ => unreachable!(),
+                };
+                ds41.launch_gemv_bf16_f16_splitk(
+                    stream,
+                    Ds41GemvFloatSplitKParams {
+                        x: x_f32,
+                        w: w.ptr,
+                        y: y_f32,
+                        splitk_scratch: decode_scr.map(|s| s.splitk_ptr),
+                        splitk_scratch_bytes: decode_scr.map_or(0, |s| s.splitk_bytes),
+                        m: num_tokens as u32,
+                        o_groups: 1,
+                        o_lora: w.out_dim as u32,
+                        k: w.in_dim as u32,
+                        w_dtype: dt,
+                    },
+                )?;
+                return Ok(());
+            }
+            Ds41MatrixDType::Q6K if w.in_dim.is_multiple_of(256) => {
+                if let Some(dscr) = decode_scr
+                    && ds41_q8_1_scratch_offsets(num_tokens, w.in_dim).1 <= dscr.q8_bytes
+                {
+                    if !x_already_quantized {
+                        quantize_decode_x_q8_1(
+                            stream, ds41, x_f32, num_tokens, w.in_dim, false, dscr,
+                        )?;
+                    }
+                    ds41.launch_gemv_q6_k_q8_1(
+                        stream,
+                        Ds41GemvQ81Params {
+                            q8_scratch: dscr.q8_ptr,
+                            q8_scratch_bytes: dscr.q8_bytes,
+                            w: w.ptr,
+                            y: y_f32,
+                            splitk_scratch: Some(dscr.splitk_ptr),
+                            splitk_scratch_bytes: dscr.splitk_bytes,
+                            m: num_tokens as u32,
+                            o_groups: 1,
+                            o_lora: w.out_dim as u32,
+                            k: w.in_dim as u32,
+                        },
+                    )?;
+                    return Ok(());
+                }
+            }
+            Ds41MatrixDType::Q8_0 if w.in_dim.is_multiple_of(32) => {
+                if let Some(dscr) = decode_scr
+                    && ds41_q8_1_scratch_offsets(num_tokens, w.in_dim).1 <= dscr.q8_bytes
+                {
+                    if !x_already_quantized {
+                        quantize_decode_x_q8_1(
+                            stream, ds41, x_f32, num_tokens, w.in_dim, false, dscr,
+                        )?;
+                    }
+                    ds41.launch_gemv_q8_0_q8_1(
+                        stream,
+                        Ds41GemvQ81Params {
+                            q8_scratch: dscr.q8_ptr,
+                            q8_scratch_bytes: dscr.q8_bytes,
+                            w: w.ptr,
+                            y: y_f32,
+                            splitk_scratch: Some(dscr.splitk_ptr),
+                            splitk_scratch_bytes: dscr.splitk_bytes,
+                            m: num_tokens as u32,
+                            o_groups: 1,
+                            o_lora: w.out_dim as u32,
+                            k: w.in_dim as u32,
+                        },
+                    )?;
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+    }
+    launch_dense_linear_f32(
+        stream,
+        ds41,
+        sm89,
+        gemm,
+        x_f32,
+        w,
+        y_f32,
+        num_tokens,
+        dequant_bf16_scratch,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn launch_dense_linear_f32(
     stream: CuStream,
@@ -2238,34 +2501,26 @@ pub fn launch_dense_linear_f32(
     }
     if num_tokens <= 8 {
         match w.dtype {
-            Ds41MatrixDType::Bf16 => {
-                sm89.launch_gemv_bf16(
+            Ds41MatrixDType::F32 | Ds41MatrixDType::Bf16 | Ds41MatrixDType::F16 => {
+                let dt = match w.dtype {
+                    Ds41MatrixDType::F32 => DType::F32,
+                    Ds41MatrixDType::Bf16 => DType::Bf16,
+                    Ds41MatrixDType::F16 => DType::F16,
+                    _ => unreachable!(),
+                };
+                ds41.launch_gemv_bf16_f16_splitk(
                     stream,
-                    Sm89GemvParams {
+                    Ds41GemvFloatSplitKParams {
                         x: x_f32,
                         w: w.ptr,
                         y: y_f32,
+                        splitk_scratch: None,
+                        splitk_scratch_bytes: 0,
                         m: num_tokens as u32,
-                        n: w.out_dim as u32,
+                        o_groups: 1,
+                        o_lora: w.out_dim as u32,
                         k: w.in_dim as u32,
-                        x_dtype: DType::F32,
-                        y_dtype: DType::F32,
-                    },
-                )?;
-                return Ok(());
-            }
-            Ds41MatrixDType::F16 => {
-                sm89.launch_gemv_f16(
-                    stream,
-                    Sm89GemvParams {
-                        x: x_f32,
-                        w: w.ptr,
-                        y: y_f32,
-                        m: num_tokens as u32,
-                        n: w.out_dim as u32,
-                        k: w.in_dim as u32,
-                        x_dtype: DType::F32,
-                        y_dtype: DType::F32,
+                        w_dtype: dt,
                     },
                 )?;
                 return Ok(());

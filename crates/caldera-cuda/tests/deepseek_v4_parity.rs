@@ -173,8 +173,8 @@ fn pack_registration_zero_local_mem_and_had128_swiglu_parity() {
     let (shared_rt, kernels) = test_runtime_and_pack();
     let rt = shared_rt.runtime().unwrap();
     let report = kernels.verify_zero_local_memory().unwrap();
-    assert_eq!(DEEPSEEK_V4_KERNEL_COUNT, 43);
-    assert_eq!(report.len(), 43);
+    assert_eq!(DEEPSEEK_V4_KERNEL_COUNT, 50);
+    assert_eq!(report.len(), 50);
     println!("verified {} DeepSeekV4 kernels with LOCAL=0B", report.len());
 
     let d_stamps = GpuBuffer::alloc(&rt, 4 * 8).unwrap();
@@ -3124,4 +3124,621 @@ fn router_sqrt_softplus_vl_bias_and_engram_gate_img_mask_parity() {
     println!("ds41_engram_gate_add_f32 max_abs: gates={gate_diff:.3e} x_state={xs_diff:.3e}");
     assert!(gate_diff < 1e-5, "engram gates max_abs={gate_diff}");
     assert!(xs_diff < 1e-5, "engram x_state max_abs={xs_diff}");
+}
+
+#[test]
+fn parity_quantize_x_q8_1_and_gemv_q6_k_q8_1() {
+    use caldera_cuda::{
+        Ds41GemvQ81Params, Ds41QuantizeXQ81Params, ds41_cpu_quantize_dequantize_q8_1_f32,
+        ds41_dense_splitk_scratch_bytes, ds41_q8_1_scratch_offsets,
+    };
+
+    let (shared_rt, kernels) = test_runtime_and_pack();
+    let rt_arc = shared_rt.runtime().unwrap();
+    let rt = &rt_arc;
+    let s = rt.compute_stream;
+    let mut rng = SimpleRng::new(0x41B0_0001);
+
+    let cases = [
+        (1usize, 64usize, 5120usize, false),
+        (1usize, 1024usize, 1280usize, false),
+        (8usize, 128usize, 512usize, true),
+        (1usize, 64usize, 256usize, false),
+        (2usize, 128usize, 1024usize, true),
+    ];
+
+    let q8_bytes = ds41_q8_1_scratch_offsets(64, 5120).1;
+    let splitk_bytes = ds41_dense_splitk_scratch_bytes(8, 2048);
+    let q8_buf = GpuBuffer::alloc(rt, q8_bytes).unwrap();
+    let splitk_buf = GpuBuffer::alloc(rt, splitk_bytes).unwrap();
+
+    for (o_groups, o_lora, k, apply_fp8) in cases {
+        let total_n = o_groups * o_lora;
+        let row_bytes = (k / 256) * 210;
+        let mut w_packed = vec![0u8; total_n * row_bytes];
+        let mut w_deq = vec![0.0f32; total_n * k];
+        for n in 0..total_n {
+            let w_src: Vec<f32> = (0..k).map(|_| rng.next_f32(-0.45, 0.45)).collect();
+            let q6 = ds41_cpu_quantize_q6_k_row(&w_src);
+            let deq = ds41_cpu_dequantize_q6_k_row(&q6, k);
+            w_packed[n * row_bytes..(n + 1) * row_bytes].copy_from_slice(&q6);
+            w_deq[n * k..(n + 1) * k].copy_from_slice(&deq);
+        }
+        let d_w = GpuBuffer::alloc(rt, w_packed.len()).unwrap();
+        d_w.copy_from_slice_sync(0, &w_packed).unwrap();
+
+        let max_m = 8usize;
+        let x_all: Vec<f32> = (0..max_m * o_groups * k)
+            .map(|_| rng.next_f32(-1.25, 1.25))
+            .collect();
+        let d_x = GpuBuffer::alloc(rt, x_all.len() * 4).unwrap();
+        d_x.copy_from_slice_sync(0, &x_all).unwrap();
+        let d_y = GpuBuffer::alloc(rt, max_m * total_n * 4).unwrap();
+
+        let mut y_m1_tok0 = Vec::new();
+
+        for &m in &[1usize, 2, 4, 5, 8] {
+            let x_slice = &x_all[..m * o_groups * k];
+            let x_q8_deq = ds41_cpu_quantize_dequantize_q8_1_f32(x_slice, apply_fp8);
+            let cpu_ref =
+                ds41_cpu_grouped_wo_a_f32(&x_q8_deq, &w_deq, m, o_groups, k, o_lora, false);
+
+            kernels
+                .launch_quantize_x_q8_1(
+                    s,
+                    Ds41QuantizeXQ81Params {
+                        x: d_x.dev_ptr(),
+                        q8_scratch: q8_buf.dev_ptr(),
+                        q8_scratch_bytes: q8_buf.len(),
+                        total_rows: (m * o_groups) as u32,
+                        k: k as u32,
+                        apply_fp8_fake_quant: apply_fp8,
+                    },
+                )
+                .unwrap();
+            kernels
+                .launch_gemv_q6_k_q8_1(
+                    s,
+                    Ds41GemvQ81Params {
+                        q8_scratch: q8_buf.dev_ptr(),
+                        q8_scratch_bytes: q8_buf.len(),
+                        w: d_w.dev_ptr(),
+                        y: d_y.dev_ptr(),
+                        splitk_scratch: Some(splitk_buf.dev_ptr()),
+                        splitk_scratch_bytes: splitk_buf.len(),
+                        m: m as u32,
+                        o_groups: o_groups as u32,
+                        o_lora: o_lora as u32,
+                        k: k as u32,
+                    },
+                )
+                .unwrap();
+            let mut got = vec![0.0f32; m * total_n];
+            d_y.copy_to_slice_sync(0, &mut got).unwrap();
+
+            let rl2 = rel_l2_err(&got, &cpu_ref);
+            assert!(
+                rl2 < 2.0e-4,
+                "gemv_q6_k_q8_1 m={m} g={o_groups} n={o_lora} k={k} fp8={apply_fp8} rl2={rl2}"
+            );
+            if m == 1 {
+                y_m1_tok0 = got;
+            } else {
+                assert_eq!(
+                    &got[..total_n],
+                    y_m1_tok0.as_slice(),
+                    "gemv_q6_k_q8_1 M=1 vs M={m} token-0 determinism mismatch"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn parity_gemv_q8_0_q8_1() {
+    use caldera_cuda::{
+        Ds41GemvQ81Params, Ds41QuantizeXQ81Params, ds41_cpu_quantize_dequantize_q8_1_f32,
+        ds41_dense_splitk_scratch_bytes, ds41_q8_1_scratch_offsets,
+    };
+
+    let (shared_rt, kernels) = test_runtime_and_pack();
+    let rt_arc = shared_rt.runtime().unwrap();
+    let rt = &rt_arc;
+    let s = rt.compute_stream;
+    let mut rng = SimpleRng::new(0x41B0_0002);
+
+    let cases = [
+        (1usize, 128usize, 5120usize),
+        (1usize, 1024usize, 544usize),
+        (4usize, 64usize, 352usize),
+    ];
+
+    let q8_bytes = ds41_q8_1_scratch_offsets(32, 5120).1;
+    let splitk_bytes = ds41_dense_splitk_scratch_bytes(8, 2048);
+    let q8_buf = GpuBuffer::alloc(rt, q8_bytes).unwrap();
+    let splitk_buf = GpuBuffer::alloc(rt, splitk_bytes).unwrap();
+
+    for (o_groups, o_lora, k) in cases {
+        let total_n = o_groups * o_lora;
+        let row_bytes = (k / 32) * 34;
+        let mut w_packed = vec![0u8; total_n * row_bytes];
+        let mut w_deq = vec![0.0f32; total_n * k];
+        for n in 0..total_n {
+            let w_src: Vec<f32> = (0..k).map(|_| rng.next_f32(-0.5, 0.5)).collect();
+            let q8 = ds41_cpu_quantize_q8_0_row(&w_src);
+            let deq = ds41_cpu_dequantize_q8_0_row(&q8, k);
+            w_packed[n * row_bytes..(n + 1) * row_bytes].copy_from_slice(&q8);
+            w_deq[n * k..(n + 1) * k].copy_from_slice(&deq);
+        }
+        let d_w = GpuBuffer::alloc(rt, w_packed.len()).unwrap();
+        d_w.copy_from_slice_sync(0, &w_packed).unwrap();
+
+        let max_m = 8usize;
+        let x_all: Vec<f32> = (0..max_m * o_groups * k)
+            .map(|_| rng.next_f32(-1.1, 1.1))
+            .collect();
+        let d_x = GpuBuffer::alloc(rt, x_all.len() * 4).unwrap();
+        d_x.copy_from_slice_sync(0, &x_all).unwrap();
+        let d_y = GpuBuffer::alloc(rt, max_m * total_n * 4).unwrap();
+
+        let mut y_m1_tok0 = Vec::new();
+
+        for &m in &[1usize, 4, 5, 8] {
+            let x_slice = &x_all[..m * o_groups * k];
+            let x_q8_deq = ds41_cpu_quantize_dequantize_q8_1_f32(x_slice, false);
+            let cpu_ref =
+                ds41_cpu_grouped_wo_a_f32(&x_q8_deq, &w_deq, m, o_groups, k, o_lora, false);
+
+            kernels
+                .launch_quantize_x_q8_1(
+                    s,
+                    Ds41QuantizeXQ81Params {
+                        x: d_x.dev_ptr(),
+                        q8_scratch: q8_buf.dev_ptr(),
+                        q8_scratch_bytes: q8_buf.len(),
+                        total_rows: (m * o_groups) as u32,
+                        k: k as u32,
+                        apply_fp8_fake_quant: false,
+                    },
+                )
+                .unwrap();
+            kernels
+                .launch_gemv_q8_0_q8_1(
+                    s,
+                    Ds41GemvQ81Params {
+                        q8_scratch: q8_buf.dev_ptr(),
+                        q8_scratch_bytes: q8_buf.len(),
+                        w: d_w.dev_ptr(),
+                        y: d_y.dev_ptr(),
+                        splitk_scratch: Some(splitk_buf.dev_ptr()),
+                        splitk_scratch_bytes: splitk_buf.len(),
+                        m: m as u32,
+                        o_groups: o_groups as u32,
+                        o_lora: o_lora as u32,
+                        k: k as u32,
+                    },
+                )
+                .unwrap();
+            let mut got = vec![0.0f32; m * total_n];
+            d_y.copy_to_slice_sync(0, &mut got).unwrap();
+
+            let rl2 = rel_l2_err(&got, &cpu_ref);
+            assert!(
+                rl2 < 2.0e-4,
+                "gemv_q8_0_q8_1 m={m} g={o_groups} n={o_lora} k={k} rl2={rl2}"
+            );
+            if m == 1 {
+                y_m1_tok0 = got;
+            } else {
+                assert_eq!(
+                    &got[..total_n],
+                    y_m1_tok0.as_slice(),
+                    "gemv_q8_0_q8_1 M=1 vs M={m} token-0 determinism mismatch"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn parity_gemv_bf16_f16_splitk() {
+    use caldera_cuda::{Ds41GemvFloatSplitKParams, ds41_dense_splitk_scratch_bytes};
+
+    let (shared_rt, kernels) = test_runtime_and_pack();
+    let rt_arc = shared_rt.runtime().unwrap();
+    let rt = &rt_arc;
+    let s = rt.compute_stream;
+    let mut rng = SimpleRng::new(0x41B0_0003);
+
+    let splitk_bytes = ds41_dense_splitk_scratch_bytes(8, 2048);
+    let splitk_buf = GpuBuffer::alloc(rt, splitk_bytes).unwrap();
+
+    let shapes = [
+        (1usize, 24usize, 20480usize),
+        (1usize, 384usize, 5120usize),
+        (2usize, 19usize, 260usize),
+    ];
+
+    for &dt in &[DType::F32, DType::Bf16, DType::F16] {
+        for (o_groups, o_lora, k) in shapes {
+            let total_n = o_groups * o_lora;
+            let mut w_deq = vec![0.0f32; total_n * k];
+            let d_w = match dt {
+                DType::F32 => {
+                    for v in &mut w_deq {
+                        *v = rng.next_f32(-0.35, 0.35);
+                    }
+                    let b = GpuBuffer::alloc(rt, w_deq.len() * 4).unwrap();
+                    b.copy_from_slice_sync(0, &w_deq).unwrap();
+                    b
+                }
+                DType::Bf16 => {
+                    let mut raw = vec![0u16; total_n * k];
+                    for (r, d) in raw.iter_mut().zip(w_deq.iter_mut()) {
+                        let bits = ds41_f32_to_bf16(rng.next_f32(-0.35, 0.35));
+                        *r = bits;
+                        *d = ds41_bf16_to_f32(bits);
+                    }
+                    let b = GpuBuffer::alloc(rt, raw.len() * 2).unwrap();
+                    b.copy_from_slice_sync(0, &raw).unwrap();
+                    b
+                }
+                DType::F16 => {
+                    let mut raw = vec![0u16; total_n * k];
+                    for (r, d) in raw.iter_mut().zip(w_deq.iter_mut()) {
+                        let bits = ds41_f32_to_f16(rng.next_f32(-0.35, 0.35));
+                        *r = bits;
+                        *d = ds41_f16_to_f32(bits);
+                    }
+                    let b = GpuBuffer::alloc(rt, raw.len() * 2).unwrap();
+                    b.copy_from_slice_sync(0, &raw).unwrap();
+                    b
+                }
+                _ => unreachable!(),
+            };
+
+            let max_m = 8usize;
+            let x_all: Vec<f32> = (0..max_m * o_groups * k)
+                .map(|_| rng.next_f32(-0.9, 0.9))
+                .collect();
+            let d_x = GpuBuffer::alloc(rt, x_all.len() * 4).unwrap();
+            d_x.copy_from_slice_sync(0, &x_all).unwrap();
+            let d_y = GpuBuffer::alloc(rt, max_m * total_n * 4).unwrap();
+
+            let mut y_m1_tok0 = Vec::new();
+            for &m in &[1usize, 4, 5, 8] {
+                let x_slice = &x_all[..m * o_groups * k];
+                let cpu_ref =
+                    ds41_cpu_grouped_wo_a_f32(x_slice, &w_deq, m, o_groups, k, o_lora, false);
+                kernels
+                    .launch_gemv_bf16_f16_splitk(
+                        s,
+                        Ds41GemvFloatSplitKParams {
+                            x: d_x.dev_ptr(),
+                            w: d_w.dev_ptr(),
+                            y: d_y.dev_ptr(),
+                            splitk_scratch: Some(splitk_buf.dev_ptr()),
+                            splitk_scratch_bytes: splitk_buf.len(),
+                            m: m as u32,
+                            o_groups: o_groups as u32,
+                            o_lora: o_lora as u32,
+                            k: k as u32,
+                            w_dtype: dt,
+                        },
+                    )
+                    .unwrap();
+                let mut got = vec![0.0f32; m * total_n];
+                d_y.copy_to_slice_sync(0, &mut got).unwrap();
+
+                let rl2 = rel_l2_err(&got, &cpu_ref);
+                assert!(
+                    rl2 < 1.0e-5,
+                    "gemv_bf16_f16_splitk dt={dt:?} m={m} g={o_groups} n={o_lora} k={k} rl2={rl2}"
+                );
+                if m == 1 {
+                    y_m1_tok0 = got;
+                } else {
+                    assert_eq!(
+                        &got[..total_n],
+                        y_m1_tok0.as_slice(),
+                        "gemv_bf16_f16_splitk dt={dt:?} M=1 vs M={m} token-0 determinism mismatch"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn parity_gemv_gate_up_clamped_swiglu_q6_k_and_q8_0() {
+    use caldera_cuda::{
+        Ds41GemvGateUpSwigluQ81Params, Ds41QuantizeXQ81Params,
+        ds41_cpu_quantize_dequantize_q8_1_f32, ds41_q8_1_scratch_offsets,
+    };
+
+    let (shared_rt, kernels) = test_runtime_and_pack();
+    let rt_arc = shared_rt.runtime().unwrap();
+    let rt = &rt_arc;
+    let s = rt.compute_stream;
+    let mut rng = SimpleRng::new(0x41B0_0004);
+
+    let n = 576usize;
+    let k = 1024usize;
+    let limit = 7.0f32;
+    let max_m = 8usize;
+
+    let q8_bytes = ds41_q8_1_scratch_offsets(max_m, k).1;
+    let q8_buf = GpuBuffer::alloc(rt, q8_bytes).unwrap();
+
+    let x_all: Vec<f32> = (0..max_m * k).map(|_| rng.next_f32(-1.2, 1.2)).collect();
+    let d_x = GpuBuffer::alloc(rt, x_all.len() * 4).unwrap();
+    d_x.copy_from_slice_sync(0, &x_all).unwrap();
+    let d_out = GpuBuffer::alloc(rt, max_m * n * 4).unwrap();
+
+    let q6_rb = (k / 256) * 210;
+    let mut wg_q6 = vec![0u8; n * q6_rb];
+    let mut wu_q6 = vec![0u8; n * q6_rb];
+    let mut wg_q6_deq = vec![0.0f32; n * k];
+    let mut wu_q6_deq = vec![0.0f32; n * k];
+
+    let q8_rb = (k / 32) * 34;
+    let mut wg_q8 = vec![0u8; n * q8_rb];
+    let mut wu_q8 = vec![0u8; n * q8_rb];
+    let mut wg_q8_deq = vec![0.0f32; n * k];
+    let mut wu_q8_deq = vec![0.0f32; n * k];
+
+    for row in 0..n {
+        let g_src: Vec<f32> = (0..k).map(|_| rng.next_f32(-0.35, 0.35)).collect();
+        let u_src: Vec<f32> = (0..k).map(|_| rng.next_f32(-0.35, 0.35)).collect();
+
+        let g6 = ds41_cpu_quantize_q6_k_row(&g_src);
+        let u6 = ds41_cpu_quantize_q6_k_row(&u_src);
+        wg_q6[row * q6_rb..(row + 1) * q6_rb].copy_from_slice(&g6);
+        wu_q6[row * q6_rb..(row + 1) * q6_rb].copy_from_slice(&u6);
+        wg_q6_deq[row * k..(row + 1) * k].copy_from_slice(&ds41_cpu_dequantize_q6_k_row(&g6, k));
+        wu_q6_deq[row * k..(row + 1) * k].copy_from_slice(&ds41_cpu_dequantize_q6_k_row(&u6, k));
+
+        let g8 = ds41_cpu_quantize_q8_0_row(&g_src);
+        let u8s = ds41_cpu_quantize_q8_0_row(&u_src);
+        wg_q8[row * q8_rb..(row + 1) * q8_rb].copy_from_slice(&g8);
+        wu_q8[row * q8_rb..(row + 1) * q8_rb].copy_from_slice(&u8s);
+        wg_q8_deq[row * k..(row + 1) * k].copy_from_slice(&ds41_cpu_dequantize_q8_0_row(&g8, k));
+        wu_q8_deq[row * k..(row + 1) * k].copy_from_slice(&ds41_cpu_dequantize_q8_0_row(&u8s, k));
+    }
+
+    let d_wg_q6 = GpuBuffer::alloc(rt, wg_q6.len()).unwrap();
+    let d_wu_q6 = GpuBuffer::alloc(rt, wu_q6.len()).unwrap();
+    d_wg_q6.copy_from_slice_sync(0, &wg_q6).unwrap();
+    d_wu_q6.copy_from_slice_sync(0, &wu_q6).unwrap();
+
+    let d_wg_q8 = GpuBuffer::alloc(rt, wg_q8.len()).unwrap();
+    let d_wu_q8 = GpuBuffer::alloc(rt, wu_q8.len()).unwrap();
+    d_wg_q8.copy_from_slice_sync(0, &wg_q8).unwrap();
+    d_wu_q8.copy_from_slice_sync(0, &wu_q8).unwrap();
+
+    for &m in &[1usize, 4, 5, 8] {
+        let x_slice = &x_all[..m * k];
+        let x_deq = ds41_cpu_quantize_dequantize_q8_1_f32(x_slice, false);
+        kernels
+            .launch_quantize_x_q8_1(
+                s,
+                Ds41QuantizeXQ81Params {
+                    x: d_x.dev_ptr(),
+                    q8_scratch: q8_buf.dev_ptr(),
+                    q8_scratch_bytes: q8_buf.len(),
+                    total_rows: m as u32,
+                    k: k as u32,
+                    apply_fp8_fake_quant: false,
+                },
+            )
+            .unwrap();
+
+        let gate_q6 = ds41_cpu_grouped_wo_a_f32(&x_deq, &wg_q6_deq, m, 1, k, n, false);
+        let up_q6 = ds41_cpu_grouped_wo_a_f32(&x_deq, &wu_q6_deq, m, 1, k, n, false);
+        let ref_q6 = ds41_cpu_clamped_swiglu_f32(&gate_q6, &up_q6, limit);
+
+        kernels
+            .launch_gemv_gate_up_clamped_swiglu_q6_k_q8_1(
+                s,
+                Ds41GemvGateUpSwigluQ81Params {
+                    q8_scratch: q8_buf.dev_ptr(),
+                    q8_scratch_bytes: q8_buf.len(),
+                    w_gate: d_wg_q6.dev_ptr(),
+                    w_up: d_wu_q6.dev_ptr(),
+                    inter_out: d_out.dev_ptr(),
+                    m: m as u32,
+                    n: n as u32,
+                    k: k as u32,
+                    limit,
+                },
+            )
+            .unwrap();
+        let mut got_q6 = vec![0.0f32; m * n];
+        d_out.copy_to_slice_sync(0, &mut got_q6).unwrap();
+        let rl2_q6 = rel_l2_err(&got_q6, &ref_q6);
+        assert!(rl2_q6 < 2.0e-4, "fused shexp q6_k m={m} rl2={rl2_q6}");
+
+        let gate_q8 = ds41_cpu_grouped_wo_a_f32(&x_deq, &wg_q8_deq, m, 1, k, n, false);
+        let up_q8 = ds41_cpu_grouped_wo_a_f32(&x_deq, &wu_q8_deq, m, 1, k, n, false);
+        let ref_q8 = ds41_cpu_clamped_swiglu_f32(&gate_q8, &up_q8, limit);
+
+        kernels
+            .launch_gemv_gate_up_clamped_swiglu_q8_0_q8_1(
+                s,
+                Ds41GemvGateUpSwigluQ81Params {
+                    q8_scratch: q8_buf.dev_ptr(),
+                    q8_scratch_bytes: q8_buf.len(),
+                    w_gate: d_wg_q8.dev_ptr(),
+                    w_up: d_wu_q8.dev_ptr(),
+                    inter_out: d_out.dev_ptr(),
+                    m: m as u32,
+                    n: n as u32,
+                    k: k as u32,
+                    limit,
+                },
+            )
+            .unwrap();
+        let mut got_q8 = vec![0.0f32; m * n];
+        d_out.copy_to_slice_sync(0, &mut got_q8).unwrap();
+        let rl2_q8 = rel_l2_err(&got_q8, &ref_q8);
+        assert!(rl2_q8 < 2.0e-4, "fused shexp q8_0 m={m} rl2={rl2_q8}");
+    }
+}
+
+#[test]
+fn parity_graph_safe_kv_compress_hist_and_csa_qpos_pos0() {
+    use caldera_cuda::{DS41_CUR_KV_POS0_FROM_QPOS, Ds41KvCompressPool2WithHistParams};
+
+    let (shared_rt, kernels) = test_runtime_and_pack();
+    let rt_arc = shared_rt.runtime().unwrap();
+    let rt = &rt_arc;
+    let s = rt.compute_stream;
+    let mut rng = SimpleRng::new(0x41B0_0005);
+
+    let d_head = 512usize;
+    let hist_cap = 16usize;
+    let mut st_kv = vec![0.0f32; 2 * d_head];
+    let mut st_sc = vec![-1.0e30f32; 2 * d_head];
+    for v in &mut st_kv {
+        *v = rng.next_f32(-0.5, 0.5);
+    }
+    for v in &mut st_sc {
+        *v = rng.next_f32(-1.0, 1.0);
+    }
+    let d_st_kv = GpuBuffer::alloc(rt, st_kv.len() * 4).unwrap();
+    let d_st_sc = GpuBuffer::alloc(rt, st_sc.len() * 4).unwrap();
+    d_st_kv.copy_from_slice_sync(0, &st_kv).unwrap();
+    d_st_sc.copy_from_slice_sync(0, &st_sc).unwrap();
+
+    let d_hist_kv = GpuBuffer::alloc(rt, hist_cap * d_head * 4).unwrap();
+    let d_hist_sc = GpuBuffer::alloc(rt, hist_cap * d_head * 4).unwrap();
+    rt.memset_async(d_hist_kv.dev_ptr(), 0, d_hist_kv.len(), s)
+        .unwrap();
+    rt.memset_async(d_hist_sc.dev_ptr(), 0, d_hist_sc.len(), s)
+        .unwrap();
+
+    let pos0 = 29usize;
+    let m = 5usize;
+    let pos_vec: Vec<i32> = (0..m).map(|t| (pos0 + t) as i32).collect();
+    let cur_kv: Vec<f32> = (0..m * d_head).map(|_| rng.next_f32(-0.8, 0.8)).collect();
+    let cur_sc: Vec<f32> = (0..m * d_head).map(|_| rng.next_f32(-1.5, 1.5)).collect();
+
+    let d_pos = GpuBuffer::alloc(rt, pos_vec.len() * 4).unwrap();
+    let d_ckv = GpuBuffer::alloc(rt, cur_kv.len() * 4).unwrap();
+    let d_csc = GpuBuffer::alloc(rt, cur_sc.len() * 4).unwrap();
+    let d_lat = GpuBuffer::alloc(rt, cur_kv.len() * 4).unwrap();
+    d_pos.copy_from_slice_sync(0, &pos_vec).unwrap();
+    d_ckv.copy_from_slice_sync(0, &cur_kv).unwrap();
+    d_csc.copy_from_slice_sync(0, &cur_sc).unwrap();
+
+    let cpu_lat =
+        ds41_cpu_kv_compress_pool2_f32(&mut st_kv, &mut st_sc, &cur_kv, &cur_sc, m, d_head, pos0);
+    kernels
+        .launch_kv_compress_pool2_with_hist_f32(
+            s,
+            Ds41KvCompressPool2WithHistParams {
+                st_kv: d_st_kv.dev_ptr(),
+                st_sc: d_st_sc.dev_ptr(),
+                cur_kv: d_ckv.dev_ptr(),
+                cur_sc: d_csc.dev_ptr(),
+                latent_out: d_lat.dev_ptr(),
+                positions_ptr: Some(d_pos.dev_ptr()),
+                hist_kv: Some(d_hist_kv.dev_ptr()),
+                hist_sc: Some(d_hist_sc.dev_ptr()),
+                num_tokens: m as u32,
+                d_head: d_head as u32,
+                pos0: 0,
+                hist_cap: hist_cap as u32,
+            },
+        )
+        .unwrap();
+
+    let mut got_lat = vec![0.0f32; m * d_head];
+    let mut got_st_kv = vec![0.0f32; 2 * d_head];
+    let mut got_hist_kv = vec![0.0f32; hist_cap * d_head];
+    d_lat.copy_to_slice_sync(0, &mut got_lat).unwrap();
+    d_st_kv.copy_to_slice_sync(0, &mut got_st_kv).unwrap();
+    d_hist_kv.copy_to_slice_sync(0, &mut got_hist_kv).unwrap();
+
+    assert!(max_abs_diff(&got_lat, &cpu_lat) < 1.0e-5);
+    assert!(max_abs_diff(&got_st_kv, &st_kv) < 1.0e-6);
+    for t in 0..m {
+        let hslot = (pos0 + t) % hist_cap;
+        assert_eq!(
+            &got_hist_kv[hslot * d_head..(hslot + 1) * d_head],
+            &cur_kv[t * d_head..(t + 1) * d_head]
+        );
+    }
+
+    let n_head = 8usize;
+    let raw_cap = 32usize;
+    let q_vec: Vec<f32> = (0..m * n_head * d_head)
+        .map(|_| rng.next_f32(-0.5, 0.5))
+        .collect();
+    let mut swa_ring = vec![0u16; raw_cap * d_head];
+    let mut swa_pos = vec![-1i32; raw_cap];
+    for p in 16..pos0 {
+        let slot = p % raw_cap;
+        swa_pos[slot] = p as i32;
+        for d in 0..d_head {
+            swa_ring[slot * d_head + d] = ds41_f32_to_bf16(rng.next_f32(-0.5, 0.5));
+        }
+    }
+    let d_q = GpuBuffer::alloc(rt, q_vec.len() * 4).unwrap();
+    let d_ring = GpuBuffer::alloc(rt, swa_ring.len() * 2).unwrap();
+    let d_rpos = GpuBuffer::alloc(rt, swa_pos.len() * 4).unwrap();
+    let d_out_explicit = GpuBuffer::alloc(rt, q_vec.len() * 4).unwrap();
+    let d_out_from_qpos = GpuBuffer::alloc(rt, q_vec.len() * 4).unwrap();
+    let d_splitk = GpuBuffer::alloc(rt, ds41_csa_splitk_scratch_bytes(m, n_head, 4)).unwrap();
+    d_q.copy_from_slice_sync(0, &q_vec).unwrap();
+    d_ring.copy_from_slice_sync(0, &swa_ring).unwrap();
+    d_rpos.copy_from_slice_sync(0, &swa_pos).unwrap();
+
+    let mut base_params = Ds41CsaFlashAttnD512MixedParams {
+        q: d_q.dev_ptr(),
+        q_positions: Some(d_pos.dev_ptr()),
+        swa_ring_bf16: Some(d_ring.dev_ptr()),
+        swa_ring_pos: Some(d_rpos.dev_ptr()),
+        cur_kv_f32: Some(d_ckv.dev_ptr()),
+        comp_kv_nvfp4: None,
+        block_table: None,
+        comp_indices: None,
+        comp_mask: None,
+        comp_nvis: None,
+        attn_sinks: None,
+        splitk_scratch: Some(d_splitk.dev_ptr()),
+        splitk_scratch_bytes: d_splitk.len(),
+        out: d_out_explicit.dev_ptr(),
+        q_len: m as u32,
+        n_head: n_head as u32,
+        raw_cap: raw_cap as u32,
+        swa_window: 16,
+        page_size: 0,
+        comp_cap: 0,
+        comp_topk: 0,
+        num_splits: 4,
+        pos_offset: 0,
+        cur_kv_pos0: pos0 as i32,
+        scale: 1.0 / 512.0f32.sqrt(),
+        apply_inv_rope: false,
+        bidir_block: false,
+        ratio: 0,
+        rope_theta: 10000.0,
+        yarn: Ds41YarnConfig::default(),
+    };
+    kernels
+        .launch_csa_flash_attn_d512_mixed(s, base_params)
+        .unwrap();
+
+    base_params.out = d_out_from_qpos.dev_ptr();
+    base_params.cur_kv_pos0 = DS41_CUR_KV_POS0_FROM_QPOS;
+    kernels
+        .launch_csa_flash_attn_d512_mixed(s, base_params)
+        .unwrap();
+
+    let mut got_a = vec![0.0f32; q_vec.len()];
+    let mut got_b = vec![0.0f32; q_vec.len()];
+    d_out_explicit.copy_to_slice_sync(0, &mut got_a).unwrap();
+    d_out_from_qpos.copy_to_slice_sync(0, &mut got_b).unwrap();
+    assert_eq!(got_a, got_b);
 }

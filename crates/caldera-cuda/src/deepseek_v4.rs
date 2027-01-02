@@ -7,11 +7,13 @@ use caldera_hal::DType;
 use std::path::Path;
 use std::sync::Arc;
 
-pub const DEEPSEEK_V4_KERNEL_COUNT: usize = 43;
+pub const DEEPSEEK_V4_KERNEL_COUNT: usize = 50;
 pub const DS41_NVFP4_BLOCK_BYTES: usize = 9;
 pub const DS41_NVFP4_D512_ROW_BYTES: usize = 288;
 pub const DS41_MXFP4_BLOCK_BYTES: usize = 17;
 pub const DS41_MXFP4_ID128_ROW_BYTES: usize = 68;
+pub const DS41_CUR_KV_POS0_FROM_QPOS: i32 = i32::MIN;
+pub const DS41_DENSE_MAX_SPLITK: usize = 32;
 
 pub fn compile_deepseek_v4_ptx_and_cubin(
     nvrtc: &NvrtcApi,
@@ -428,6 +430,100 @@ pub struct Ds41KvCompressPool2Params {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub struct Ds41KvCompressPool2WithHistParams {
+    pub st_kv: CuDevicePtr,
+    pub st_sc: CuDevicePtr,
+    pub cur_kv: CuDevicePtr,
+    pub cur_sc: CuDevicePtr,
+    pub latent_out: CuDevicePtr,
+    pub positions_ptr: Option<CuDevicePtr>,
+    pub hist_kv: Option<CuDevicePtr>,
+    pub hist_sc: Option<CuDevicePtr>,
+    pub num_tokens: u32,
+    pub d_head: u32,
+    pub pos0: i32,
+    pub hist_cap: u32,
+}
+
+pub fn ds41_q8_1_scratch_offsets(max_rows: usize, max_k: usize) -> (usize, usize) {
+    let a256 = |x: usize| (x + 255) & !255usize;
+    let qs_bytes = a256(max_rows.saturating_mul(max_k).saturating_mul(4));
+    (qs_bytes, qs_bytes)
+}
+
+pub fn ds41_q8_1_slice_ptrs(
+    scratch: CuDevicePtr,
+    scratch_bytes: usize,
+    total_rows: usize,
+    k: usize,
+) -> Result<(CuDevicePtr, CuDevicePtr), CudaError> {
+    let (d_off, needed) = ds41_q8_1_scratch_offsets(total_rows, k);
+    if scratch_bytes < needed {
+        return Err(CudaError::InvalidArg(format!(
+            "ds41 q8_1_scratch {}B < required {needed}B for ({total_rows}, {k})",
+            scratch_bytes
+        )));
+    }
+    Ok((scratch, scratch + d_off as u64))
+}
+
+pub const fn ds41_dense_splitk_scratch_bytes(max_m: usize, max_n_for_max_splitk: usize) -> usize {
+    let raw = DS41_DENSE_MAX_SPLITK * max_m * max_n_for_max_splitk * 4;
+    (raw + 255) & !255usize
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Ds41QuantizeXQ81Params {
+    pub x: CuDevicePtr,
+    pub q8_scratch: CuDevicePtr,
+    pub q8_scratch_bytes: usize,
+    pub total_rows: u32,
+    pub k: u32,
+    pub apply_fp8_fake_quant: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Ds41GemvQ81Params {
+    pub q8_scratch: CuDevicePtr,
+    pub q8_scratch_bytes: usize,
+    pub w: CuDevicePtr,
+    pub y: CuDevicePtr,
+    pub splitk_scratch: Option<CuDevicePtr>,
+    pub splitk_scratch_bytes: usize,
+    pub m: u32,
+    pub o_groups: u32,
+    pub o_lora: u32,
+    pub k: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Ds41GemvFloatSplitKParams {
+    pub x: CuDevicePtr,
+    pub w: CuDevicePtr,
+    pub y: CuDevicePtr,
+    pub splitk_scratch: Option<CuDevicePtr>,
+    pub splitk_scratch_bytes: usize,
+    pub m: u32,
+    pub o_groups: u32,
+    pub o_lora: u32,
+    pub k: u32,
+    pub w_dtype: DType,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Ds41GemvGateUpSwigluQ81Params {
+    pub q8_scratch: CuDevicePtr,
+    pub q8_scratch_bytes: usize,
+    pub w_gate: CuDevicePtr,
+    pub w_up: CuDevicePtr,
+    pub inter_out: CuDevicePtr,
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub limit: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct Ds41LightningIndexerScoresParams {
     pub iq: CuDevicePtr,
     pub iw: CuDevicePtr,
@@ -787,6 +883,8 @@ fn ds41_rope_params_for_ratio(
 
 pub struct DeepSeekV4Kernels {
     module: Arc<OwnedCuModule>,
+    sm_count: u32,
+    l2_hints: bool,
     had128_mul_f16: OwnedKernelFn,
     exl3_mul1_gemv: OwnedKernelFn,
     dspark_build_groups: OwnedKernelFn,
@@ -830,6 +928,13 @@ pub struct DeepSeekV4Kernels {
     gelu_erf_inplace_f32: OwnedKernelFn,
     f32_to_bf16: OwnedKernelFn,
     record_globaltimer_u64: OwnedKernelFn,
+    quantize_x_q8_1: OwnedKernelFn,
+    splitk_reduce_f32: OwnedKernelFn,
+    gemv_q6_k_q8_1: OwnedKernelFn,
+    gemv_q8_0_q8_1: OwnedKernelFn,
+    gemv_bf16_f16_splitk: OwnedKernelFn,
+    gemv_gate_up_clamped_swiglu_q6_k_q8_1: OwnedKernelFn,
+    gemv_gate_up_clamped_swiglu_q8_0_q8_1: OwnedKernelFn,
 }
 
 impl DeepSeekV4Kernels {
@@ -863,7 +968,11 @@ impl DeepSeekV4Kernels {
     }
 
     pub fn from_module(module: Arc<OwnedCuModule>) -> Result<Arc<Self>, CudaError> {
+        let sm_count = module.runtime().info.sm_count.max(1) as u32;
+        let l2_hints = module.runtime().info.caps().l2_hints;
         Ok(Arc::new(Self {
+            sm_count,
+            l2_hints,
             had128_mul_f16: module.get_function("ds41_had128_mul_f16")?,
             exl3_mul1_gemv: module.get_function("ds41_exl3_mul1_gemv")?,
             dspark_build_groups: module.get_function("ds41_dspark_build_groups")?,
@@ -913,6 +1022,15 @@ impl DeepSeekV4Kernels {
             gelu_erf_inplace_f32: module.get_function("ds41_gelu_erf_inplace_f32")?,
             f32_to_bf16: module.get_function("ds41_f32_to_bf16")?,
             record_globaltimer_u64: module.get_function("ds41_record_globaltimer_u64")?,
+            quantize_x_q8_1: module.get_function("ds41_quantize_x_q8_1")?,
+            splitk_reduce_f32: module.get_function("ds41_splitk_reduce_f32")?,
+            gemv_q6_k_q8_1: module.get_function("ds41_gemv_q6_k_q8_1")?,
+            gemv_q8_0_q8_1: module.get_function("ds41_gemv_q8_0_q8_1")?,
+            gemv_bf16_f16_splitk: module.get_function("ds41_gemv_bf16_f16_splitk")?,
+            gemv_gate_up_clamped_swiglu_q6_k_q8_1: module
+                .get_function("ds41_gemv_gate_up_clamped_swiglu_q6_k_q8_1")?,
+            gemv_gate_up_clamped_swiglu_q8_0_q8_1: module
+                .get_function("ds41_gemv_gate_up_clamped_swiglu_q8_0_q8_1")?,
             module,
         }))
     }
@@ -966,6 +1084,13 @@ impl DeepSeekV4Kernels {
             &self.gelu_erf_inplace_f32,
             &self.f32_to_bf16,
             &self.record_globaltimer_u64,
+            &self.quantize_x_q8_1,
+            &self.splitk_reduce_f32,
+            &self.gemv_q6_k_q8_1,
+            &self.gemv_q8_0_q8_1,
+            &self.gemv_bf16_f16_splitk,
+            &self.gemv_gate_up_clamped_swiglu_q6_k_q8_1,
+            &self.gemv_gate_up_clamped_swiglu_q8_0_q8_1,
         ]
     }
 
@@ -1435,7 +1560,11 @@ impl DeepSeekV4Kernels {
                 "ds41_hc_mix_sinkhorn_f32 hc_iters must be >= 1".into(),
             ));
         }
-        let grid_x = p.hidden_size.div_ceil(256).max(1);
+        let grid_x = if p.x_state.is_some() {
+            p.hidden_size.div_ceil(256).max(1)
+        } else {
+            1
+        };
         self.hc_mix_sinkhorn_f32.launch(
             stream,
             (grid_x, p.num_tokens, 1),
@@ -1751,10 +1880,34 @@ impl DeepSeekV4Kernels {
         stream: CuStream,
         p: Ds41KvCompressPool2Params,
     ) -> Result<(), CudaError> {
+        self.launch_kv_compress_pool2_with_hist_f32(
+            stream,
+            Ds41KvCompressPool2WithHistParams {
+                st_kv: p.st_kv,
+                st_sc: p.st_sc,
+                cur_kv: p.cur_kv,
+                cur_sc: p.cur_sc,
+                latent_out: p.latent_out,
+                positions_ptr: None,
+                hist_kv: None,
+                hist_sc: None,
+                num_tokens: p.num_tokens,
+                d_head: p.d_head,
+                pos0: p.pos0,
+                hist_cap: 0,
+            },
+        )
+    }
+
+    pub fn launch_kv_compress_pool2_with_hist_f32(
+        &self,
+        stream: CuStream,
+        p: Ds41KvCompressPool2WithHistParams,
+    ) -> Result<(), CudaError> {
         if p.num_tokens == 0 || p.d_head == 0 {
             return Ok(());
         }
-        if p.pos0 < 0 {
+        if p.positions_ptr.is_none() && p.pos0 < 0 {
             return Err(CudaError::InvalidArg(format!(
                 "ds41_kv_compress_pool2_f32 pos0 {} must be >= 0",
                 p.pos0
@@ -1772,9 +1925,13 @@ impl DeepSeekV4Kernels {
                 KernelArg::Ptr(p.cur_kv),
                 KernelArg::Ptr(p.cur_sc),
                 KernelArg::Ptr(p.latent_out),
+                KernelArg::Ptr(p.positions_ptr.unwrap_or(0)),
+                KernelArg::Ptr(p.hist_kv.unwrap_or(0)),
+                KernelArg::Ptr(p.hist_sc.unwrap_or(0)),
                 KernelArg::U32(p.num_tokens),
                 KernelArg::U32(p.d_head),
                 KernelArg::I32(p.pos0),
+                KernelArg::U32(p.hist_cap),
             ],
         )
     }
@@ -2171,11 +2328,12 @@ impl DeepSeekV4Kernels {
                 p.rank, p.in_features, p.out_features
             )));
         }
-        let max_tiles = p.out_features.div_ceil(1024).clamp(1, 32);
-        let grid_x = if p.num_tokens >= 32 {
+        let max_ctas = self.sm_count.saturating_mul(2).clamp(32, 256);
+        let max_tiles = p.out_features.div_ceil(256).clamp(1, max_ctas);
+        let grid_x = if p.num_tokens >= max_ctas {
             1
         } else {
-            (32 / p.num_tokens).clamp(1, max_tiles)
+            (max_ctas / p.num_tokens).clamp(1, max_tiles)
         };
         self.dense_lora_add_f32.launch(
             stream,
@@ -2577,6 +2735,379 @@ impl DeepSeekV4Kernels {
             (1, 1, 1),
             0,
             &[KernelArg::Ptr(dst), KernelArg::U32(idx)],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn choose_dense_split_k(
+        &self,
+        base_blocks: u32,
+        k_units: u32,
+        min_units_per_split: u32,
+        max_split_k: u32,
+        m: u32,
+        total_n: u32,
+        splitk_scratch: Option<CuDevicePtr>,
+        splitk_scratch_bytes: usize,
+    ) -> u32 {
+        if splitk_scratch.is_none() || splitk_scratch_bytes == 0 || m == 0 || total_n == 0 {
+            return 1;
+        }
+        let target_blocks = self.sm_count.saturating_mul(6).max(256);
+        if base_blocks >= target_blocks || k_units < min_units_per_split.saturating_mul(2) {
+            return 1;
+        }
+        let want = target_blocks.div_ceil(base_blocks.max(1));
+        let max_by_k = k_units / min_units_per_split.max(1);
+        let eff_m = (m as usize).max(8);
+        let per_split_bytes = eff_m.saturating_mul(total_n as usize).saturating_mul(4);
+        let max_by_mem = splitk_scratch_bytes
+            .checked_div(per_split_bytes)
+            .map_or(1, |v| v as u32);
+        want.min(max_by_k).min(max_by_mem).min(max_split_k).max(1)
+    }
+
+    pub fn launch_splitk_reduce_f32(
+        &self,
+        stream: CuStream,
+        part: CuDevicePtr,
+        out: CuDevicePtr,
+        total_elems: u32,
+        split_k: u32,
+    ) -> Result<(), CudaError> {
+        if total_elems == 0 || split_k == 0 {
+            return Ok(());
+        }
+        let vec4 = total_elems.is_multiple_of(4) && ((part | out) & 15) == 0;
+        let work = if vec4 { total_elems / 4 } else { total_elems };
+        let grid_x = work.div_ceil(256).max(1);
+        self.splitk_reduce_f32.launch(
+            stream,
+            (grid_x, 1, 1),
+            (256, 1, 1),
+            0,
+            &[
+                KernelArg::Ptr(part),
+                KernelArg::Ptr(out),
+                KernelArg::U32(total_elems),
+                KernelArg::U32(split_k),
+            ],
+        )
+    }
+
+    pub fn launch_quantize_x_q8_1(
+        &self,
+        stream: CuStream,
+        p: Ds41QuantizeXQ81Params,
+    ) -> Result<(), CudaError> {
+        if p.total_rows == 0 || p.k == 0 {
+            return Ok(());
+        }
+        if !p.k.is_multiple_of(32) {
+            return Err(CudaError::InvalidArg(format!(
+                "ds41_quantize_x_q8_1 k {} must be divisible by 32",
+                p.k
+            )));
+        }
+        let (qs_ptr, _) = ds41_q8_1_slice_ptrs(
+            p.q8_scratch,
+            p.q8_scratch_bytes,
+            p.total_rows as usize,
+            p.k as usize,
+        )?;
+        let n_blocks = p.k / 32;
+        let grid_x = n_blocks.div_ceil(8).max(1);
+        self.quantize_x_q8_1.launch(
+            stream,
+            (grid_x, p.total_rows, 1),
+            (256, 1, 1),
+            0,
+            &[
+                KernelArg::Ptr(p.x),
+                KernelArg::Ptr(qs_ptr),
+                KernelArg::U32(p.total_rows),
+                KernelArg::U32(p.k),
+                KernelArg::U32(u32::from(p.apply_fp8_fake_quant)),
+            ],
+        )
+    }
+
+    pub fn launch_gemv_q6_k_q8_1(
+        &self,
+        stream: CuStream,
+        p: Ds41GemvQ81Params,
+    ) -> Result<(), CudaError> {
+        if p.m == 0 || p.o_groups == 0 || p.o_lora == 0 || p.k == 0 {
+            return Ok(());
+        }
+        if p.m > 8 {
+            return Err(CudaError::InvalidArg(format!(
+                "ds41_gemv_q6_k_q8_1 m {} exceeds 8",
+                p.m
+            )));
+        }
+        if !p.k.is_multiple_of(256) {
+            return Err(CudaError::InvalidArg(format!(
+                "ds41_gemv_q6_k_q8_1 k {} must be divisible by 256",
+                p.k
+            )));
+        }
+        let total_rows = (p.m as usize).saturating_mul(p.o_groups as usize);
+        let (qs_ptr, _) =
+            ds41_q8_1_slice_ptrs(p.q8_scratch, p.q8_scratch_bytes, total_rows, p.k as usize)?;
+        let n_sb = p.k / 256;
+        let n_tiles = p.o_lora.div_ceil(4);
+        let total_n = p.o_groups.saturating_mul(p.o_lora);
+        let split_k = self.choose_dense_split_k(
+            n_tiles.saturating_mul(p.o_groups),
+            n_sb,
+            2,
+            16,
+            p.m,
+            total_n,
+            p.splitk_scratch,
+            p.splitk_scratch_bytes,
+        );
+        let dst = if split_k > 1 {
+            p.splitk_scratch.expect("checked Some when split_k > 1")
+        } else {
+            p.y
+        };
+        self.gemv_q6_k_q8_1.launch(
+            stream,
+            (n_tiles, p.o_groups, split_k),
+            (128, 1, 1),
+            0,
+            &[
+                KernelArg::Ptr(qs_ptr),
+                KernelArg::Ptr(p.w),
+                KernelArg::Ptr(dst),
+                KernelArg::U32(p.m),
+                KernelArg::U32(p.o_groups),
+                KernelArg::U32(p.o_lora),
+                KernelArg::U32(n_sb),
+                KernelArg::U32(split_k),
+                KernelArg::U32(u32::from(self.l2_hints)),
+            ],
+        )?;
+        if split_k > 1 {
+            self.launch_splitk_reduce_f32(stream, dst, p.y, p.m.saturating_mul(total_n), split_k)?;
+        }
+        Ok(())
+    }
+
+    pub fn launch_gemv_q8_0_q8_1(
+        &self,
+        stream: CuStream,
+        p: Ds41GemvQ81Params,
+    ) -> Result<(), CudaError> {
+        if p.m == 0 || p.o_groups == 0 || p.o_lora == 0 || p.k == 0 {
+            return Ok(());
+        }
+        if p.m > 8 {
+            return Err(CudaError::InvalidArg(format!(
+                "ds41_gemv_q8_0_q8_1 m {} exceeds 8",
+                p.m
+            )));
+        }
+        if !p.k.is_multiple_of(32) {
+            return Err(CudaError::InvalidArg(format!(
+                "ds41_gemv_q8_0_q8_1 k {} must be divisible by 32",
+                p.k
+            )));
+        }
+        let total_rows = (p.m as usize).saturating_mul(p.o_groups as usize);
+        let (qs_ptr, _) =
+            ds41_q8_1_slice_ptrs(p.q8_scratch, p.q8_scratch_bytes, total_rows, p.k as usize)?;
+        let n_blocks = p.k / 32;
+        let n_quads = n_blocks.div_ceil(4);
+        let n_tiles = p.o_lora.div_ceil(4);
+        let total_n = p.o_groups.saturating_mul(p.o_lora);
+        let split_k = self.choose_dense_split_k(
+            n_tiles.saturating_mul(p.o_groups),
+            n_quads,
+            2,
+            16,
+            p.m,
+            total_n,
+            p.splitk_scratch,
+            p.splitk_scratch_bytes,
+        );
+        let dst = if split_k > 1 {
+            p.splitk_scratch.expect("checked Some when split_k > 1")
+        } else {
+            p.y
+        };
+        self.gemv_q8_0_q8_1.launch(
+            stream,
+            (n_tiles, p.o_groups, split_k),
+            (128, 1, 1),
+            0,
+            &[
+                KernelArg::Ptr(qs_ptr),
+                KernelArg::Ptr(p.w),
+                KernelArg::Ptr(dst),
+                KernelArg::U32(p.m),
+                KernelArg::U32(p.o_groups),
+                KernelArg::U32(p.o_lora),
+                KernelArg::U32(n_blocks),
+                KernelArg::U32(split_k),
+                KernelArg::U32(u32::from(self.l2_hints)),
+            ],
+        )?;
+        if split_k > 1 {
+            self.launch_splitk_reduce_f32(stream, dst, p.y, p.m.saturating_mul(total_n), split_k)?;
+        }
+        Ok(())
+    }
+
+    pub fn launch_gemv_bf16_f16_splitk(
+        &self,
+        stream: CuStream,
+        p: Ds41GemvFloatSplitKParams,
+    ) -> Result<(), CudaError> {
+        if p.m == 0 || p.o_groups == 0 || p.o_lora == 0 || p.k == 0 {
+            return Ok(());
+        }
+        if p.m > 8 {
+            return Err(CudaError::InvalidArg(format!(
+                "ds41_gemv_bf16_f16_splitk m {} exceeds 8",
+                p.m
+            )));
+        }
+        let w_code = ds41_float_dtype_code(p.w_dtype)?;
+        let align16 = ((p.x | p.w) & 15) == 0;
+        let steps = if w_code == 0 && p.k.is_multiple_of(4) && align16 {
+            (p.k / 4).div_ceil(32)
+        } else if (w_code == 1 || w_code == 2) && p.k.is_multiple_of(8) && align16 {
+            (p.k / 8).div_ceil(32)
+        } else {
+            p.k.div_ceil(32)
+        };
+        let n_tiles = p.o_lora.div_ceil(4);
+        let total_n = p.o_groups.saturating_mul(p.o_lora);
+        let split_k = self.choose_dense_split_k(
+            n_tiles.saturating_mul(p.o_groups),
+            steps,
+            2,
+            DS41_DENSE_MAX_SPLITK as u32,
+            p.m,
+            total_n,
+            p.splitk_scratch,
+            p.splitk_scratch_bytes,
+        );
+        let dst = if split_k > 1 {
+            p.splitk_scratch.expect("checked Some when split_k > 1")
+        } else {
+            p.y
+        };
+        self.gemv_bf16_f16_splitk.launch(
+            stream,
+            (n_tiles, p.o_groups, split_k),
+            (128, 1, 1),
+            0,
+            &[
+                KernelArg::Ptr(p.x),
+                KernelArg::Ptr(p.w),
+                KernelArg::Ptr(dst),
+                KernelArg::U32(p.m),
+                KernelArg::U32(p.o_groups),
+                KernelArg::U32(p.o_lora),
+                KernelArg::U32(p.k),
+                KernelArg::U32(split_k),
+                KernelArg::U32(w_code),
+                KernelArg::U32(u32::from(self.l2_hints)),
+            ],
+        )?;
+        if split_k > 1 {
+            self.launch_splitk_reduce_f32(stream, dst, p.y, p.m.saturating_mul(total_n), split_k)?;
+        }
+        Ok(())
+    }
+
+    pub fn launch_gemv_gate_up_clamped_swiglu_q6_k_q8_1(
+        &self,
+        stream: CuStream,
+        p: Ds41GemvGateUpSwigluQ81Params,
+    ) -> Result<(), CudaError> {
+        if p.m == 0 || p.n == 0 || p.k == 0 {
+            return Ok(());
+        }
+        if p.m > 8 {
+            return Err(CudaError::InvalidArg(format!(
+                "ds41_gemv_gate_up_clamped_swiglu_q6_k_q8_1 m {} exceeds 8",
+                p.m
+            )));
+        }
+        if !p.k.is_multiple_of(256) {
+            return Err(CudaError::InvalidArg(format!(
+                "ds41_gemv_gate_up_clamped_swiglu_q6_k_q8_1 k {} must be divisible by 256",
+                p.k
+            )));
+        }
+        let (qs_ptr, _) =
+            ds41_q8_1_slice_ptrs(p.q8_scratch, p.q8_scratch_bytes, p.m as usize, p.k as usize)?;
+        let n_sb = p.k / 256;
+        let n_tiles = p.n.div_ceil(4);
+        self.gemv_gate_up_clamped_swiglu_q6_k_q8_1.launch(
+            stream,
+            (n_tiles, 1, 1),
+            (128, 1, 1),
+            0,
+            &[
+                KernelArg::Ptr(qs_ptr),
+                KernelArg::Ptr(p.w_gate),
+                KernelArg::Ptr(p.w_up),
+                KernelArg::Ptr(p.inter_out),
+                KernelArg::U32(p.m),
+                KernelArg::U32(p.n),
+                KernelArg::U32(n_sb),
+                KernelArg::F32(p.limit),
+                KernelArg::U32(u32::from(self.l2_hints)),
+            ],
+        )
+    }
+
+    pub fn launch_gemv_gate_up_clamped_swiglu_q8_0_q8_1(
+        &self,
+        stream: CuStream,
+        p: Ds41GemvGateUpSwigluQ81Params,
+    ) -> Result<(), CudaError> {
+        if p.m == 0 || p.n == 0 || p.k == 0 {
+            return Ok(());
+        }
+        if p.m > 8 {
+            return Err(CudaError::InvalidArg(format!(
+                "ds41_gemv_gate_up_clamped_swiglu_q8_0_q8_1 m {} exceeds 8",
+                p.m
+            )));
+        }
+        if !p.k.is_multiple_of(32) {
+            return Err(CudaError::InvalidArg(format!(
+                "ds41_gemv_gate_up_clamped_swiglu_q8_0_q8_1 k {} must be divisible by 32",
+                p.k
+            )));
+        }
+        let (qs_ptr, _) =
+            ds41_q8_1_slice_ptrs(p.q8_scratch, p.q8_scratch_bytes, p.m as usize, p.k as usize)?;
+        let n_blocks = p.k / 32;
+        let n_tiles = p.n.div_ceil(4);
+        self.gemv_gate_up_clamped_swiglu_q8_0_q8_1.launch(
+            stream,
+            (n_tiles, 1, 1),
+            (128, 1, 1),
+            0,
+            &[
+                KernelArg::Ptr(qs_ptr),
+                KernelArg::Ptr(p.w_gate),
+                KernelArg::Ptr(p.w_up),
+                KernelArg::Ptr(p.inter_out),
+                KernelArg::U32(p.m),
+                KernelArg::U32(p.n),
+                KernelArg::U32(n_blocks),
+                KernelArg::F32(p.limit),
+                KernelArg::U32(u32::from(self.l2_hints)),
+            ],
         )
     }
 }
@@ -4030,6 +4561,40 @@ pub fn ds41_cpu_csa_flash_attn_d512_mixed_bidir(
     } else {
         out
     }
+}
+
+pub fn ds41_cpu_quantize_dequantize_q8_1_f32(src: &[f32], apply_fp8_fake_quant: bool) -> Vec<f32> {
+    assert!(src.len().is_multiple_of(32));
+    let act = if apply_fp8_fake_quant {
+        ds41_cpu_fake_quant_fp8_pow2_32_f32(src)
+    } else {
+        src.to_vec()
+    };
+    let mut out = vec![0.0f32; act.len()];
+    for (in_q, out_q) in act
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<4>().0)
+    {
+        let mut amax = 0.0f32;
+        for &v in in_q {
+            amax = amax.max(v.abs());
+        }
+        let d = amax * (1.0f32 / 8_323_071.0f32);
+        let inv_d = if amax > 0.0 {
+            8_323_071.0f32 / amax
+        } else {
+            0.0
+        };
+        for (o, &v) in out_q.iter_mut().zip(in_q.iter()) {
+            let qi = (v * inv_d)
+                .round_ties_even()
+                .clamp(-8_323_071.0, 8_323_071.0) as i32;
+            *o = d * (qi as f32);
+        }
+    }
+    out
 }
 
 pub fn ds41_cpu_quantize_q8_0_row(src: &[f32]) -> Vec<u8> {

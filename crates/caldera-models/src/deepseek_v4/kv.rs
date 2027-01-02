@@ -20,6 +20,9 @@ use caldera_kv::{
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_DS41_BT_GEN: AtomicU64 = AtomicU64::new(1);
 
 pub const DS41_PARK_PAGE_TOKENS: usize = 256;
 pub const DS41_SWA_SLACK: usize = 16;
@@ -151,6 +154,7 @@ pub struct Ds41SlotRunningGpu {
     pub r2_hist_pos: Vec<[i32; DS41_SWA_SLACK]>,
     pub comp_bt_gpu: Vec<GpuBuffer>,
     pub idxk_bt_gpu: Vec<GpuBuffer>,
+    pub bt_alloc_gen: u64,
     pub bt_dirty: bool,
     pub checkpoints: BTreeMap<usize, Arc<Ds41RunningCheckpoint>>,
     pub pinned_ckpt_pos: Option<usize>,
@@ -362,6 +366,7 @@ impl Ds41PagedKvManager {
             r2_hist_pos: vec![[-1; DS41_SWA_SLACK]; r2_count],
             comp_bt_gpu,
             idxk_bt_gpu,
+            bt_alloc_gen: NEXT_DS41_BT_GEN.fetch_add(1, Ordering::Relaxed),
             bt_dirty: true,
             checkpoints: BTreeMap::new(),
             pinned_ckpt_pos: None,
@@ -406,6 +411,34 @@ impl Ds41PagedKvManager {
             base + s.r2_st_kv_offs[r2_idx] as u64,
             base + s.r2_st_sc_offs[r2_idx] as u64,
         )
+    }
+
+    pub fn ratio2_hist_ptrs(&self, seq_slot: usize, r2_idx: usize) -> (CuDevicePtr, CuDevicePtr) {
+        let s = &self.slots[seq_slot];
+        let base = s.r2_buf.dev_ptr();
+        (
+            base + s.r2_hist_kv_offs[r2_idx] as u64,
+            base + s.r2_hist_sc_offs[r2_idx] as u64,
+        )
+    }
+
+    pub fn record_ratio2_history_positions(
+        &mut self,
+        seq_slot: usize,
+        r2_idx: usize,
+        pos0: usize,
+        count: usize,
+    ) {
+        let keep = count.min(DS41_SWA_SLACK);
+        if keep == 0 {
+            return;
+        }
+        let first_p = pos0 + (count - keep);
+        let pos_ring = &mut self.slots[seq_slot].r2_hist_pos[r2_idx];
+        for j in 0..keep {
+            let p = first_p + j;
+            pos_ring[p % DS41_SWA_SLACK] = p as i32;
+        }
     }
 
     pub fn record_swa_positions(
@@ -694,7 +727,8 @@ impl Ds41PagedKvManager {
             self.slots[seq_slot].bt_dirty = false;
             return Ok(());
         }
-        let need_bytes = (n_pages * 4).max(256);
+        let need_bytes = (n_pages * 4).next_power_of_two().max(1024);
+        let mut reallocated = false;
         for si in 0..self.sources.len() {
             let mut comp_raw = vec![0u8; n_pages * 4];
             let mut idxk_raw = vec![0u8; n_pages * 4];
@@ -706,12 +740,17 @@ impl Ds41PagedKvManager {
             }
             if self.slots[seq_slot].comp_bt_gpu[si].len() < need_bytes {
                 self.slots[seq_slot].comp_bt_gpu[si] = GpuBuffer::alloc(rt, need_bytes)?;
+                reallocated = true;
             }
             if self.slots[seq_slot].idxk_bt_gpu[si].len() < need_bytes {
                 self.slots[seq_slot].idxk_bt_gpu[si] = GpuBuffer::alloc(rt, need_bytes)?;
+                reallocated = true;
             }
             self.slots[seq_slot].comp_bt_gpu[si].copy_from_slice_sync(0, &comp_raw)?;
             self.slots[seq_slot].idxk_bt_gpu[si].copy_from_slice_sync(0, &idxk_raw)?;
+        }
+        if reallocated {
+            self.slots[seq_slot].bt_alloc_gen = NEXT_DS41_BT_GEN.fetch_add(1, Ordering::Relaxed);
         }
         self.slots[seq_slot].bt_dirty = false;
         Ok(())
@@ -1445,6 +1484,7 @@ impl Ds41PagedKvManager {
             for b in &mut s.idxk_bt_gpu {
                 *b = GpuBuffer::empty(rt);
             }
+            s.bt_alloc_gen = NEXT_DS41_BT_GEN.fetch_add(1, Ordering::Relaxed);
             s.checkpoints.clear();
         }
     }

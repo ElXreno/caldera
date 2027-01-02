@@ -1,21 +1,26 @@
 use crate::ModelError;
 use crate::common::arena_host::HostTokenEmbd;
+use crate::common::graph::ModelGraphCache;
 use crate::common::{TENSOR_ALIGN, align_up};
 use crate::deepseek_v4::kv::{DS41_DSPARK_STAGES, DS41_DSPARK_SWA_WIN, DS41_SWA_SLACK};
 use crate::deepseek_v4::loader::{
-    Ds41GpuLoraSet, Ds41GpuMatrix, Ds41GpuVecF32, Ds41MatrixDType, apply_lora_if_present,
-    decode_ds41_token_embd_rows, dequant_dense_row_to_f32, launch_dense_linear_f32,
+    Ds41DecodeScratchSlice, Ds41GpuLoraSet, Ds41GpuMatrix, Ds41GpuVecF32, Ds41MatrixDType,
+    apply_lora_if_present, decode_ds41_token_embd_rows, dequant_dense_row_to_f32,
+    launch_dense_linear_with_q8_1, launch_grouped_wo_a_decode, quantize_decode_x_q8_1,
     rate_desc_from_layout, serialize_rate_descs_le, write_f32_le,
 };
+use caldera_cuda::deepseek_v4::Ds41AddInplaceParams;
 use caldera_cuda::{
-    CuDevicePtr, CudaError, CudaRuntime, DeepSeekV4Kernels, Ds41ClampedSwigluParams,
+    CU_STREAM_CAPTURE_MODE_THREAD_LOCAL, CuDevicePtr, CudaError, CudaRuntime,
+    DS41_CUR_KV_POS0_FROM_QPOS, DeepSeekV4Kernels, Ds41ClampedSwigluParams,
     Ds41CsaFlashAttnD512MixedParams, Ds41DSparkExl3MoeFusedParams, Ds41DSparkMarkovConfStepParams,
-    Ds41DenseWeightFormat, Ds41Exl3RateDesc, Ds41FakeQuantFp8Pow2Params, Ds41GroupedWoAParams,
-    Ds41HcMixSinkhornParams, Ds41HcPostParams, Ds41HcPreParams, Ds41RmsNormParams,
-    Ds41RopeTail64Params, Ds41RouterTopkParams, Ds41SwaRingWriteBf16Params, Ds41YarnConfig,
-    GpuBuffer, HostMmapBuffer, NvrtcGemmBackend, PinnedHostMmap, Sm89Kernels,
-    ds41_cpu_dequantize_q8_0_row, ds41_cpu_quantize_q6_k_row, ds41_dspark_markov_scratch_bytes,
-    ds41_dspark_moe_scratch_bytes,
+    Ds41DenseWeightFormat, Ds41Exl3RateDesc, Ds41FakeQuantFp8Pow2Params,
+    Ds41GemvGateUpSwigluQ81Params, Ds41HcMixSinkhornParams, Ds41HcPostParams, Ds41HcPreParams,
+    Ds41RmsNormParams, Ds41RopeTail64Params, Ds41RouterTopkParams, Ds41SwaRingWriteBf16Params,
+    Ds41YarnConfig, GpuBuffer, HostMmapBuffer, NvrtcGemmBackend, OwnedCuStream, PinnedHostMmap,
+    Sm89Kernels, ds41_cpu_dequantize_q8_0_row, ds41_cpu_quantize_q6_k_row,
+    ds41_csa_splitk_scratch_bytes, ds41_dense_splitk_scratch_bytes,
+    ds41_dspark_markov_scratch_bytes, ds41_dspark_moe_scratch_bytes, ds41_q8_1_scratch_offsets,
 };
 use caldera_formats::{
     DSPARK_MARKOV_DIM, DSparkExl3File, DSparkGgufMeta, DeepSeek41GgufMeta, DenseLoraTarget,
@@ -72,14 +77,29 @@ struct DSparkSlotRing {
     last_target_hidden_gpu: GpuBuffer,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct DSparkDraftGraphKey {
+    seq_slot: usize,
+    weights_base: u64,
+    scratch_base: u64,
+    ring_base: u64,
+    trunk_out_ptr: u64,
+    trunk_out_dtype: u8,
+    record_timestamps: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct DraftStageLayout {
     init_x_off: usize,
     init_pre_off: usize,
-    pair_w_off: usize,
+    q_pos_off: usize,
+    last_tok_off: usize,
+    htod_bytes: usize,
     tok_out_off: usize,
     conf_out_off: usize,
     stamps_off: usize,
+    dtoh_no_ts_bytes: usize,
+    dtoh_with_ts_bytes: usize,
     total_bytes: usize,
 }
 
@@ -87,18 +107,219 @@ impl DraftStageLayout {
     fn compute(bs: usize, hc: usize, d: usize) -> Self {
         let init_x_off = 0usize;
         let init_pre_off = align_up(init_x_off + bs * hc * d * 4, TENSOR_ALIGN);
-        let pair_w_off = align_up(init_pre_off + bs * hc * 4, TENSOR_ALIGN);
-        let tok_out_off = align_up(pair_w_off + 8, TENSOR_ALIGN);
-        let conf_out_off = align_up(tok_out_off + bs * 4, TENSOR_ALIGN);
-        let stamps_off = align_up(conf_out_off + bs * 4, TENSOR_ALIGN);
+        let q_pos_off = align_up(init_pre_off + bs * hc * 4, TENSOR_ALIGN);
+        let last_tok_off = align_up(q_pos_off + bs * 4, TENSOR_ALIGN);
+        let htod_bytes = last_tok_off + 4;
+        let tok_out_off = align_up(htod_bytes, TENSOR_ALIGN);
+        let conf_out_off = tok_out_off + bs * 4;
+        let dtoh_no_ts_bytes = (conf_out_off - tok_out_off) + bs * 4;
+        let stamps_off = align_up(conf_out_off + bs * 4, 8);
+        let dtoh_with_ts_bytes = (stamps_off - tok_out_off) + 24;
         let total_bytes = align_up(stamps_off + 32, 4096).max(4096);
         Self {
             init_x_off,
             init_pre_off,
-            pair_w_off,
+            q_pos_off,
+            last_tok_off,
+            htod_bytes,
             tok_out_off,
             conf_out_off,
             stamps_off,
+            dtoh_no_ts_bytes,
+            dtoh_with_ts_bytes,
+            total_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DSparkScratchCarve {
+    htod_dev_base: CuDevicePtr,
+    x_state: CuDevicePtr,
+    pre_state: CuDevicePtr,
+    q_pos_buf: CuDevicePtr,
+    last_tok_buf: CuDevicePtr,
+    h_state: CuDevicePtr,
+    hc_pre_buf: CuDevicePtr,
+    hc_post_buf: CuDevicePtr,
+    hc_comb_buf: CuDevicePtr,
+    hc_flat_norm: CuDevicePtr,
+    hc_mixes: CuDevicePtr,
+    xin_buf: CuDevicePtr,
+    xn_buf: CuDevicePtr,
+    qa_buf: CuDevicePtr,
+    q_buf: CuDevicePtr,
+    kvb_buf: CuDevicePtr,
+    attn_o_buf: CuDevicePtr,
+    oa_buf: CuDevicePtr,
+    attn_out_buf: CuDevicePtr,
+    rl_buf: CuDevicePtr,
+    top_ids_buf: CuDevicePtr,
+    top_wts_buf: CuDevicePtr,
+    moe_scr_buf: CuDevicePtr,
+    moe_scr_bytes: usize,
+    routed_buf: CuDevicePtr,
+    sh_g_buf: CuDevicePtr,
+    sh_u_buf: CuDevicePtr,
+    sh_i_buf: CuDevicePtr,
+    sh_o_buf: CuDevicePtr,
+    logits_buf: CuDevicePtr,
+    markov_scr_buf: CuDevicePtr,
+    markov_scr_bytes: usize,
+    csa_splitk_buf: CuDevicePtr,
+    csa_splitk_bytes: usize,
+    q8_xn_buf: CuDevicePtr,
+    q8_xn_bytes: usize,
+    q8_aux_buf: CuDevicePtr,
+    q8_aux_bytes: usize,
+    dense_splitk_buf: CuDevicePtr,
+    dense_splitk_bytes: usize,
+    feed_mx_raw: CuDevicePtr,
+    feed_mx_norm: CuDevicePtr,
+    feed_kv_raw: CuDevicePtr,
+    feed_kv_rot: CuDevicePtr,
+    dtoh_dev_base: CuDevicePtr,
+    out_toks_buf: CuDevicePtr,
+    out_confs_buf: CuDevicePtr,
+    draft_stamps_buf: CuDevicePtr,
+    total_bytes: usize,
+}
+
+impl DSparkScratchCarve {
+    fn compute(
+        base: CuDevicePtr,
+        max_feed_tokens: usize,
+        meta: &DSparkGgufMeta,
+        ly: DraftStageLayout,
+    ) -> Self {
+        let d = meta.hidden_size;
+        let hc = meta.hc_count;
+        let mix = (2 + hc) * hc;
+        let nh = meta.num_attention_heads;
+        let dh = meta.head_dim;
+        let rq = meta.q_lora_rank;
+        let og = meta.o_groups.max(1);
+        let ol = meta.o_lora_rank;
+        let ogd = (nh * dh) / og;
+        let ff = meta.moe_intermediate_size;
+        let ne = meta.expert_count;
+        let nu = meta.expert_used_count;
+        let vocab = meta.vocab_size;
+        let bs = DSPARK_DRAFT_BLOCK_SIZE;
+        let k_max = max_feed_tokens.max(bs);
+
+        let carve = |cursor: &mut usize, bytes: usize| -> CuDevicePtr {
+            let p = base + *cursor as u64;
+            *cursor = align_up(*cursor + bytes.max(TENSOR_ALIGN), TENSOR_ALIGN);
+            p
+        };
+        let mut off = 0usize;
+
+        let htod_dev_base = carve(&mut off, ly.tok_out_off);
+        let x_state = htod_dev_base + ly.init_x_off as u64;
+        let pre_state = htod_dev_base + ly.init_pre_off as u64;
+        let q_pos_buf = htod_dev_base + ly.q_pos_off as u64;
+        let last_tok_buf = htod_dev_base + ly.last_tok_off as u64;
+
+        let h_state = carve(&mut off, bs * hc * d * 4);
+        let hc_pre_buf = carve(&mut off, bs * hc * 4);
+        let hc_post_buf = carve(&mut off, bs * hc * 4);
+        let hc_comb_buf = carve(&mut off, bs * hc * hc * 4);
+        let hc_flat_norm = carve(&mut off, bs * hc * d * 4);
+        let hc_mixes = carve(&mut off, bs * mix * 4);
+        let xin_buf = carve(&mut off, bs * d * 4);
+        let xn_buf = carve(&mut off, bs * d * 4);
+        let qa_buf = carve(&mut off, bs * rq * 4);
+        let q_buf = carve(&mut off, bs * nh * dh * 4);
+        let kvb_buf = carve(&mut off, bs * dh * 4);
+        let attn_o_buf = carve(&mut off, bs * nh * dh * 4);
+        let oa_buf = carve(&mut off, bs * og * ol * 4);
+        let attn_out_buf = carve(&mut off, bs * d * 4);
+        let rl_buf = carve(&mut off, bs * ne * 4);
+        let top_ids_buf = carve(&mut off, bs * nu * 4);
+        let top_wts_buf = carve(&mut off, bs * nu * 4);
+        let moe_scr_bytes = ds41_dspark_moe_scratch_bytes(bs * nu, (bs * nu).min(ne), ff);
+        let moe_scr_buf = carve(&mut off, moe_scr_bytes);
+        let routed_buf = carve(&mut off, bs * d * 4);
+        let sh_g_buf = carve(&mut off, bs * ff * 4);
+        let sh_u_buf = carve(&mut off, bs * ff * 4);
+        let sh_i_buf = carve(&mut off, bs * ff * 4);
+        let sh_o_buf = carve(&mut off, bs * d * 4);
+        let logits_buf = carve(&mut off, bs * vocab * 4);
+        let markov_scr_bytes = ds41_dspark_markov_scratch_bytes();
+        let markov_scr_buf = carve(&mut off, markov_scr_bytes);
+        let csa_splitk_bytes = ds41_csa_splitk_scratch_bytes(bs, nh, 4);
+        let csa_splitk_buf = carve(&mut off, csa_splitk_bytes);
+        let dtoh_dev_base = carve(&mut off, ly.dtoh_with_ts_bytes + 32);
+        let out_toks_buf = dtoh_dev_base;
+        let out_confs_buf = dtoh_dev_base + (ly.conf_out_off - ly.tok_out_off) as u64;
+        let draft_stamps_buf = dtoh_dev_base + (ly.stamps_off - ly.tok_out_off) as u64;
+
+        let mut feed_off = 0usize;
+        let feed_mx_raw = carve(&mut feed_off, k_max * d * 4);
+        let feed_mx_norm = carve(&mut feed_off, k_max * d * 4);
+        let feed_kv_raw = carve(&mut feed_off, k_max * dh * 4);
+        let feed_kv_rot = carve(&mut feed_off, k_max * dh * 4);
+
+        off = off.max(feed_off);
+        let q8_xn_bytes = ds41_q8_1_scratch_offsets(8, 3 * d).1;
+        let q8_xn_buf = carve(&mut off, q8_xn_bytes);
+        let aux_max_k = ogd.max(rq).max(ff).max(og * ol).max(d);
+        let q8_aux_bytes = ds41_q8_1_scratch_offsets(8 * og, aux_max_k).1;
+        let q8_aux_buf = carve(&mut off, q8_aux_bytes);
+        let dense_splitk_bytes = ds41_dense_splitk_scratch_bytes(8, 2048);
+        let dense_splitk_buf = carve(&mut off, dense_splitk_bytes);
+
+        let total_bytes = off;
+        Self {
+            htod_dev_base,
+            x_state,
+            pre_state,
+            q_pos_buf,
+            last_tok_buf,
+            h_state,
+            hc_pre_buf,
+            hc_post_buf,
+            hc_comb_buf,
+            hc_flat_norm,
+            hc_mixes,
+            xin_buf,
+            xn_buf,
+            qa_buf,
+            q_buf,
+            kvb_buf,
+            attn_o_buf,
+            oa_buf,
+            attn_out_buf,
+            rl_buf,
+            top_ids_buf,
+            top_wts_buf,
+            moe_scr_buf,
+            moe_scr_bytes,
+            routed_buf,
+            sh_g_buf,
+            sh_u_buf,
+            sh_i_buf,
+            sh_o_buf,
+            logits_buf,
+            markov_scr_buf,
+            markov_scr_bytes,
+            csa_splitk_buf,
+            csa_splitk_bytes,
+            q8_xn_buf,
+            q8_xn_bytes,
+            q8_aux_buf,
+            q8_aux_bytes,
+            dense_splitk_buf,
+            dense_splitk_bytes,
+            feed_mx_raw,
+            feed_mx_norm,
+            feed_kv_raw,
+            feed_kv_rot,
+            dtoh_dev_base,
+            out_toks_buf,
+            out_confs_buf,
+            draft_stamps_buf,
             total_bytes,
         }
     }
@@ -568,6 +789,8 @@ pub struct Ds41DSparkDrafter {
     scratch_gpu: Option<GpuBuffer>,
     draft_stage_layout: DraftStageLayout,
     draft_stage_host: PinnedHostMmap,
+    cap_stream: OwnedCuStream,
+    draft_graphs: ModelGraphCache<DSparkDraftGraphKey>,
     main_proj: Ds41GpuMatrix,
     main_norm: Ds41GpuVecF32,
     out_norm: Ds41GpuVecF32,
@@ -945,14 +1168,9 @@ impl Ds41DSparkDrafter {
         }
 
         let draft_stage_layout = DraftStageLayout::compute(DSPARK_DRAFT_BLOCK_SIZE, hc, d);
-        let mut draft_stage_host =
+        let draft_stage_host =
             PinnedHostMmap::alloc_and_register(rt, draft_stage_layout.total_bytes, 0)?;
-        let pair_ones = [1.0f32, 1.0f32];
-        write_f32_le(
-            &pair_ones,
-            &mut draft_stage_host.as_bytes_mut()
-                [draft_stage_layout.pair_w_off..draft_stage_layout.pair_w_off + 8],
-        );
+        let cap_stream = OwnedCuStream::new_non_blocking(rt)?;
 
         let mut drafter = Self {
             meta,
@@ -967,6 +1185,8 @@ impl Ds41DSparkDrafter {
             scratch_gpu: None,
             draft_stage_layout,
             draft_stage_host,
+            cap_stream,
+            draft_graphs: ModelGraphCache::with_capacity(8),
             main_proj,
             main_norm,
             out_norm,
@@ -1026,68 +1246,29 @@ impl Ds41DSparkDrafter {
         })
     }
 
-    fn compute_scratch_bytes(&self, max_feed_tokens: usize) -> usize {
-        let d = self.meta.hidden_size;
-        let hc = self.meta.hc_count;
-        let mix = (2 + hc) * hc;
-        let nh = self.meta.num_attention_heads;
-        let dh = self.meta.head_dim;
-        let rq = self.meta.q_lora_rank;
-        let og = self.meta.o_groups;
-        let ol = self.meta.o_lora_rank;
-        let ff = self.meta.moe_intermediate_size;
-        let ne = self.meta.expert_count;
-        let nu = self.meta.expert_used_count;
-        let vocab = self.meta.vocab_size;
-        let bs = DSPARK_DRAFT_BLOCK_SIZE;
-        let k_max = max_feed_tokens.max(bs);
+    pub fn set_cuda_graphs_enabled(&mut self, enabled: bool) {
+        self.draft_graphs.set_enabled(enabled);
+    }
 
-        let mut total = 0usize;
-        let mut add = |bytes: usize| {
-            total = align_up(total + bytes.max(TENSOR_ALIGN), TENSOR_ALIGN);
-        };
-        add(k_max * d * 4);
-        add(k_max * d * 4);
-        add(k_max * dh * 4);
-        add(k_max * dh * 4);
-        add(k_max * 4);
-        add(bs * hc * d * 4);
-        add(bs * hc * d * 4);
-        add(bs * hc * 4);
-        add(bs * hc * 4);
-        add(bs * hc * 4);
-        add(bs * hc * hc * 4);
-        add(bs * hc * d * 4);
-        add(bs * mix * 4);
-        add(bs * d * 4);
-        add(bs * d * 4);
-        add(bs * rq * 4);
-        add(bs * nh * dh * 4);
-        add(bs * dh * 4);
-        add(bs * nh * dh * 4);
-        add(bs * og * ol * 4);
-        add(bs * d * 4);
-        add(bs * ne * 4);
-        add(bs * nu * 4);
-        add(bs * nu * 4);
-        add(ds41_dspark_moe_scratch_bytes(
-            bs * nu,
-            (bs * nu).min(ne),
-            ff,
-        ));
-        add(bs * d * 4);
-        add(bs * ff * 4);
-        add(bs * ff * 4);
-        add(bs * ff * 4);
-        add(bs * d * 4);
-        add(2 * bs * d * 4);
-        add(256);
-        add(bs * vocab * 4);
-        add(ds41_dspark_markov_scratch_bytes());
-        add(bs * 4);
-        add(bs * 4);
-        add(32);
-        total
+    pub fn cuda_graphs_enabled(&self) -> bool {
+        self.draft_graphs.is_enabled()
+    }
+
+    pub fn invalidate_graphs(&mut self) {
+        self.draft_graphs.invalidate_all();
+    }
+
+    pub fn cuda_graph_stats(&self) -> (u64, u64, u64) {
+        (
+            self.draft_graphs.hits(),
+            self.draft_graphs.misses(),
+            self.draft_graphs.invalidations(),
+        )
+    }
+
+    fn compute_scratch_bytes(&self, max_feed_tokens: usize) -> usize {
+        DSparkScratchCarve::compute(0, max_feed_tokens, &self.meta, self.draft_stage_layout)
+            .total_bytes
     }
 
     pub fn is_resident(&self) -> bool {
@@ -1110,6 +1291,7 @@ impl Ds41DSparkDrafter {
         if !self.is_resident() {
             return Ok(0);
         }
+        self.draft_graphs.invalidate_all();
         rt.blocking_sync_compute()?;
         let freed = self.resident_vram_bytes();
         self.weights_gpu = None;
@@ -1121,6 +1303,7 @@ impl Ds41DSparkDrafter {
         if self.is_resident() {
             return Ok(0);
         }
+        self.draft_graphs.invalidate_all();
         let w_buf = GpuBuffer::alloc(rt, self.host_stash.len().max(256))?;
         let base = w_buf.dev_ptr();
 
@@ -1165,6 +1348,15 @@ impl Ds41DSparkDrafter {
 
         let scr_bytes = self.compute_scratch_bytes(512);
         let s_buf = GpuBuffer::alloc(rt, scr_bytes)?;
+        let sc_init =
+            DSparkScratchCarve::compute(s_buf.dev_ptr(), 512, &self.meta, self.draft_stage_layout);
+        rt.memset_async(
+            sc_init.dtoh_dev_base,
+            0,
+            self.draft_stage_layout.dtoh_with_ts_bytes + 32,
+            rt.compute_stream,
+        )?;
+        rt.blocking_sync_compute()?;
         let added = w_buf.len() + s_buf.len();
         self.weights_gpu = Some(w_buf);
         self.scratch_gpu = Some(s_buf);
@@ -1172,6 +1364,7 @@ impl Ds41DSparkDrafter {
     }
 
     pub fn demote_slot_rings(&mut self, rt: &Arc<CudaRuntime>) {
+        self.draft_graphs.invalidate_all();
         for s in &mut self.slots {
             s.swa_buf = GpuBuffer::empty(rt);
             s.last_target_hidden_gpu = GpuBuffer::empty(rt);
@@ -1179,6 +1372,7 @@ impl Ds41DSparkDrafter {
     }
 
     pub fn promote_slot_rings(&mut self, rt: &Arc<CudaRuntime>) -> Result<(), ModelError> {
+        self.draft_graphs.invalidate_all();
         let dh = self.meta.head_dim;
         let d = self.meta.hidden_size;
         let n_slots = self.slots.len();
@@ -1191,6 +1385,7 @@ impl Ds41DSparkDrafter {
     }
 
     pub fn reset_slot(&mut self, seq_slot: usize) -> Result<(), ModelError> {
+        self.draft_graphs.invalidate_all();
         if seq_slot >= self.slots.len() {
             return Ok(());
         }
@@ -1411,27 +1606,30 @@ impl Ds41DSparkDrafter {
         let eff_pos0 = pos0 + skip;
         let src_ptr = h_targets_ptr + (skip * 3 * d * 4) as u64;
 
-        let mut cur = scr_base;
-        let mut alloc = |bytes: usize| -> CuDevicePtr {
-            let p = cur;
-            cur += align_up(bytes.max(TENSOR_ALIGN), TENSOR_ALIGN) as u64;
-            p
-        };
-        let mx_raw = alloc(take * d * 4);
-        let mx_norm = alloc(take * d * 4);
-        let kv_raw = alloc(take * dh * 4);
-        let kv_rot = alloc(take * dh * 4);
+        let sc = DSparkScratchCarve::compute(scr_base, 512, &self.meta, self.draft_stage_layout);
+        let mx_raw = sc.feed_mx_raw;
+        let mx_norm = sc.feed_mx_norm;
+        let kv_raw = sc.feed_kv_raw;
+        let kv_rot = sc.feed_kv_rot;
+        let feed_dscr = (take <= 8).then_some(Ds41DecodeScratchSlice {
+            q8_ptr: sc.q8_xn_buf,
+            q8_bytes: sc.q8_xn_bytes,
+            splitk_ptr: sc.dense_splitk_buf,
+            splitk_bytes: sc.dense_splitk_bytes,
+        });
 
         let s = rt.compute_stream;
-        launch_dense_linear_f32(
+        launch_dense_linear_with_q8_1(
             s,
             ds41,
             sm89,
             gemm,
+            false,
             src_ptr,
             self.main_proj,
             mx_raw,
             take,
+            feed_dscr,
             None,
         )?;
         apply_lora_if_present(
@@ -1457,9 +1655,34 @@ impl Ds41DSparkDrafter {
             },
         )?;
 
+        let mut mx_q8_ready = false;
+        if let Some(dscr) = feed_dscr
+            && self
+                .stages
+                .iter()
+                .any(|st| matches!(st.wkv.dtype, Ds41MatrixDType::Q6K | Ds41MatrixDType::Q8_0))
+            && d.is_multiple_of(32)
+            && ds41_q8_1_scratch_offsets(take, d).1 <= dscr.q8_bytes
+        {
+            quantize_decode_x_q8_1(s, ds41, mx_norm, take, d, false, dscr)?;
+            mx_q8_ready = true;
+        }
+
         for b in 0..DS41_DSPARK_STAGES {
             let st = &self.stages[b];
-            launch_dense_linear_f32(s, ds41, sm89, gemm, mx_norm, st.wkv, kv_raw, take, None)?;
+            launch_dense_linear_with_q8_1(
+                s,
+                ds41,
+                sm89,
+                gemm,
+                mx_q8_ready,
+                mx_norm,
+                st.wkv,
+                kv_raw,
+                take,
+                feed_dscr,
+                None,
+            )?;
             ds41.launch_rms_norm_f32(
                 s,
                 Ds41RmsNormParams {
@@ -1555,7 +1778,6 @@ impl Ds41DSparkDrafter {
             .dev_ptr();
         let d = self.meta.hidden_size;
         let hc = self.meta.hc_count;
-        let mix = (2 + hc) * hc;
         let nh = self.meta.num_attention_heads;
         let dh = self.meta.head_dim;
         let rq = self.meta.q_lora_rank;
@@ -1575,47 +1797,20 @@ impl Ds41DSparkDrafter {
         let attn_scale = 1.0f32 / (dh as f32).sqrt();
         let shexp_limit = trunk_meta.swiglu_limit as f32;
 
-        let mut cur = scr_base;
-        let mut alloc = |bytes: usize| -> CuDevicePtr {
-            let p = cur;
-            cur += align_up(bytes.max(TENSOR_ALIGN), TENSOR_ALIGN) as u64;
-            p
+        let ly_st = self.draft_stage_layout;
+        let sc = DSparkScratchCarve::compute(scr_base, 512, &self.meta, ly_st);
+        let dscr_xn = Ds41DecodeScratchSlice {
+            q8_ptr: sc.q8_xn_buf,
+            q8_bytes: sc.q8_xn_bytes,
+            splitk_ptr: sc.dense_splitk_buf,
+            splitk_bytes: sc.dense_splitk_bytes,
         };
-
-        let x_state = alloc(bs * hc * d * 4);
-        let h_state = alloc(bs * hc * d * 4);
-        let pre_state = alloc(bs * hc * 4);
-        let hc_pre_buf = alloc(bs * hc * 4);
-        let hc_post_buf = alloc(bs * hc * 4);
-        let hc_comb_buf = alloc(bs * hc * hc * 4);
-        let hc_flat_norm = alloc(bs * hc * d * 4);
-        let hc_mixes = alloc(bs * mix * 4);
-        let xin_buf = alloc(bs * d * 4);
-        let xn_buf = alloc(bs * d * 4);
-        let qa_buf = alloc(bs * rq * 4);
-        let q_buf = alloc(bs * nh * dh * 4);
-        let kvb_buf = alloc(bs * dh * 4);
-        let attn_o_buf = alloc(bs * nh * dh * 4);
-        let oa_buf = alloc(bs * og * ol * 4);
-        let attn_out_buf = alloc(bs * d * 4);
-        let rl_buf = alloc(bs * ne * 4);
-        let top_ids_buf = alloc(bs * nu * 4);
-        let top_wts_buf = alloc(bs * nu * 4);
-        let moe_scr_bytes = ds41_dspark_moe_scratch_bytes(bs * nu, (bs * nu).min(ne), ff);
-        let moe_scr_buf = alloc(moe_scr_bytes);
-        let routed_buf = alloc(bs * d * 4);
-        let sh_g_buf = alloc(bs * ff * 4);
-        let sh_u_buf = alloc(bs * ff * 4);
-        let sh_i_buf = alloc(bs * ff * 4);
-        let sh_o_buf = alloc(bs * d * 4);
-        let pair_buf = alloc(2 * bs * d * 4);
-        let pair_w_buf = alloc(256);
-        let logits_buf = alloc(bs * vocab * 4);
-        let markov_scr_bytes = ds41_dspark_markov_scratch_bytes();
-        let markov_scr_buf = alloc(markov_scr_bytes);
-        let out_toks_buf = alloc(bs * 4);
-        let out_confs_buf = alloc(bs * 4);
-        let draft_stamps_buf = alloc(32);
+        let dscr_aux = Ds41DecodeScratchSlice {
+            q8_ptr: sc.q8_aux_buf,
+            q8_bytes: sc.q8_aux_bytes,
+            splitk_ptr: sc.dense_splitk_buf,
+            splitk_bytes: sc.dense_splitk_bytes,
+        };
 
         let mask_id = if (self.mask_token_id as usize) < vocab {
             self.mask_token_id
@@ -1632,7 +1827,6 @@ impl Ds41DSparkDrafter {
         )?;
         let (emb_bonus, emb_mask) = emb_pair.split_at(d);
 
-        let ly_st = self.draft_stage_layout;
         let x_bytes = bs * hc * d * 4;
         let pre_bytes = bs * hc * 4;
         {
@@ -1651,41 +1845,53 @@ impl Ds41DSparkDrafter {
                 let off = (t * hc) * 4;
                 pre_dst[off..off + 4].copy_from_slice(&1.0f32.to_le_bytes());
             }
+            let pos_dst = &mut stage_bytes[ly_st.q_pos_off..ly_st.q_pos_off + bs * 4];
+            for t in 0..bs {
+                let p = (seq_len + t) as i32;
+                pos_dst[t * 4..(t + 1) * 4].copy_from_slice(&p.to_le_bytes());
+            }
+            let lt_i32 = last_token as i32;
+            stage_bytes[ly_st.last_tok_off..ly_st.last_tok_off + 4]
+                .copy_from_slice(&lt_i32.to_le_bytes());
         }
 
-        let s = rt.compute_stream;
-        let run_res: Result<(), ModelError> = (|| {
-            rt.copy_htod_pinned_async(
-                x_state,
-                &self.draft_stage_host,
-                ly_st.init_x_off,
-                x_bytes,
-                s,
-            )?;
-            rt.copy_htod_pinned_async(
-                pre_state,
-                &self.draft_stage_host,
-                ly_st.init_pre_off,
-                pre_bytes,
-                s,
-            )?;
-            rt.copy_htod_pinned_async(pair_w_buf, &self.draft_stage_host, ly_st.pair_w_off, 8, s)?;
+        let sl_ring_base = self.slots[seq_slot].swa_buf.dev_ptr();
+        let sl_ring_offs = self.slots[seq_slot].ring_offs;
+        let sl_pos_offs = self.slots[seq_slot].pos_offs;
+        let raw_cap = self.raw_cap;
+        let exl3_swiglu_limit = self.exl3_swiglu_limit;
+        let out_norm = self.out_norm;
+        let markov_w1 = self.markov_w1;
+        let markov_w1_format = self.markov_w1_format;
+        let markov_w2 = self.markov_w2;
+        let markov_w2_format = self.markov_w2_format;
+        let conf_proj = self.conf_proj;
+        let trunk_out_dtype_code = match trunk_output_weight.dtype {
+            Ds41MatrixDType::F32 => 0u8,
+            Ds41MatrixDType::Bf16 => 1u8,
+            Ds41MatrixDType::F16 => 2u8,
+            Ds41MatrixDType::Q8_0 => 3u8,
+            Ds41MatrixDType::Q6K => 4u8,
+            Ds41MatrixDType::Q5K => 5u8,
+        };
 
-            let sl_ring_base = self.slots[seq_slot].swa_buf.dev_ptr();
-            let sl_ring_offs = self.slots[seq_slot].ring_offs;
-            let sl_pos_offs = self.slots[seq_slot].pos_offs;
+        let record_draft_body = |s: caldera_cuda::CuStream,
+                                 stages: &[DSparkStageGpu],
+                                 stage_host: &mut PinnedHostMmap|
+         -> Result<(), ModelError> {
+            rt.copy_htod_pinned_async(sc.htod_dev_base, stage_host, 0, ly_st.htod_bytes, s)?;
 
             if record_timestamps {
-                ds41.launch_record_globaltimer_u64(s, draft_stamps_buf, 0)?;
+                ds41.launch_record_globaltimer_u64(s, sc.draft_stamps_buf, 0)?;
             }
             for b in 0..DS41_DSPARK_STAGES {
-                let st = &self.stages[b];
+                let st = &stages[b];
                 ds41.launch_hc_pre_f32(
                     s,
                     Ds41HcPreParams {
-                        x_state,
-                        hc_pre: pre_state,
-                        x_collapsed_out: xin_buf,
+                        x_state: sc.x_state,
+                        hc_pre: sc.pre_state,
+                        x_collapsed_out: sc.xin_buf,
                         num_tokens: bs as u32,
                         hidden_size: d as u32,
                         hc_count: hc as u32,
@@ -1694,38 +1900,40 @@ impl Ds41DSparkDrafter {
                 ds41.launch_rms_norm_f32(
                     s,
                     Ds41RmsNormParams {
-                        x: x_state,
+                        x: sc.x_state,
                         weight: None,
-                        out: hc_flat_norm,
+                        out: sc.hc_flat_norm,
                         rows: bs as u32,
                         hidden_size: (hc * d) as u32,
                         w_dtype: DType::F32,
                         eps: rms_eps,
                     },
                 )?;
-                launch_dense_linear_f32(
+                launch_dense_linear_with_q8_1(
                     s,
                     ds41,
                     sm89,
                     gemm,
-                    hc_flat_norm,
+                    false,
+                    sc.hc_flat_norm,
                     st.hc_attn_fn,
-                    hc_mixes,
+                    sc.hc_mixes,
                     bs,
+                    Some(dscr_aux),
                     None,
                 )?;
                 ds41.launch_hc_mix_sinkhorn_f32(
                     s,
                     Ds41HcMixSinkhornParams {
-                        mixes: hc_mixes,
+                        mixes: sc.hc_mixes,
                         hc_scale: st.hc_attn_scale.ptr,
                         hc_base: st.hc_attn_base.ptr,
                         x_state: None,
                         pre_override: None,
                         sublayer_out: None,
-                        hc_pre_out: Some(hc_pre_buf),
-                        hc_post_out: Some(hc_post_buf),
-                        hc_comb_out: Some(hc_comb_buf),
+                        hc_pre_out: Some(sc.hc_pre_buf),
+                        hc_post_out: Some(sc.hc_post_buf),
+                        hc_comb_out: Some(sc.hc_comb_buf),
                         x_collapsed_out: None,
                         x_state_out: None,
                         num_tokens: bs as u32,
@@ -1738,39 +1946,74 @@ impl Ds41DSparkDrafter {
                 ds41.launch_rms_norm_f32(
                     s,
                     Ds41RmsNormParams {
-                        x: xin_buf,
+                        x: sc.xin_buf,
                         weight: Some(st.attn_norm.ptr),
-                        out: xn_buf,
+                        out: sc.xn_buf,
                         rows: bs as u32,
                         hidden_size: d as u32,
                         w_dtype: DType::F32,
                         eps: rms_eps,
                     },
                 )?;
-                launch_dense_linear_f32(s, ds41, sm89, gemm, xn_buf, st.wq_a, qa_buf, bs, None)?;
+
+                let mut xn_q8_ready = false;
+                if (matches!(st.wq_a.dtype, Ds41MatrixDType::Q6K | Ds41MatrixDType::Q8_0)
+                    || matches!(st.wkv.dtype, Ds41MatrixDType::Q6K | Ds41MatrixDType::Q8_0))
+                    && d.is_multiple_of(32)
+                    && ds41_q8_1_scratch_offsets(bs, d).1 <= dscr_xn.q8_bytes
+                {
+                    quantize_decode_x_q8_1(s, ds41, sc.xn_buf, bs, d, false, dscr_xn)?;
+                    xn_q8_ready = true;
+                }
+
+                launch_dense_linear_with_q8_1(
+                    s,
+                    ds41,
+                    sm89,
+                    gemm,
+                    xn_q8_ready,
+                    sc.xn_buf,
+                    st.wq_a,
+                    sc.qa_buf,
+                    bs,
+                    Some(dscr_xn),
+                    None,
+                )?;
                 ds41.launch_rms_norm_f32(
                     s,
                     Ds41RmsNormParams {
-                        x: qa_buf,
+                        x: sc.qa_buf,
                         weight: Some(st.q_norm.ptr),
-                        out: qa_buf,
+                        out: sc.qa_buf,
                         rows: bs as u32,
                         hidden_size: rq as u32,
                         w_dtype: DType::F32,
                         eps: rms_eps,
                     },
                 )?;
-                launch_dense_linear_f32(s, ds41, sm89, gemm, qa_buf, st.wq_b, q_buf, bs, None)?;
+                launch_dense_linear_with_q8_1(
+                    s,
+                    ds41,
+                    sm89,
+                    gemm,
+                    false,
+                    sc.qa_buf,
+                    st.wq_b,
+                    sc.q_buf,
+                    bs,
+                    Some(dscr_aux),
+                    None,
+                )?;
                 ds41.launch_rope_tail64_normal_f32(
                     s,
                     Ds41RopeTail64Params {
-                        src: q_buf,
-                        dst: q_buf,
-                        positions: None,
+                        src: sc.q_buf,
+                        dst: sc.q_buf,
+                        positions: Some(sc.q_pos_buf),
                         num_tokens: bs as u32,
                         num_heads: nh as u32,
                         head_dim: dh as u32,
-                        pos_offset: seq_len as i32,
+                        pos_offset: 0,
                         ratio: 0,
                         inverse: false,
                         rope_theta,
@@ -1778,13 +2021,25 @@ impl Ds41DSparkDrafter {
                     },
                 )?;
 
-                launch_dense_linear_f32(s, ds41, sm89, gemm, xn_buf, st.wkv, kvb_buf, bs, None)?;
+                launch_dense_linear_with_q8_1(
+                    s,
+                    ds41,
+                    sm89,
+                    gemm,
+                    xn_q8_ready,
+                    sc.xn_buf,
+                    st.wkv,
+                    sc.kvb_buf,
+                    bs,
+                    Some(dscr_xn),
+                    None,
+                )?;
                 ds41.launch_rms_norm_f32(
                     s,
                     Ds41RmsNormParams {
-                        x: kvb_buf,
+                        x: sc.kvb_buf,
                         weight: Some(st.kv_norm.ptr),
-                        out: kvb_buf,
+                        out: sc.kvb_buf,
                         rows: bs as u32,
                         hidden_size: dh as u32,
                         w_dtype: DType::F32,
@@ -1794,13 +2049,13 @@ impl Ds41DSparkDrafter {
                 ds41.launch_rope_tail64_normal_f32(
                     s,
                     Ds41RopeTail64Params {
-                        src: kvb_buf,
-                        dst: kvb_buf,
-                        positions: None,
+                        src: sc.kvb_buf,
+                        dst: sc.kvb_buf,
+                        positions: Some(sc.q_pos_buf),
                         num_tokens: bs as u32,
                         num_heads: 1,
                         head_dim: dh as u32,
-                        pos_offset: seq_len as i32,
+                        pos_offset: 0,
                         ratio: 0,
                         inverse: false,
                         rope_theta,
@@ -1810,39 +2065,48 @@ impl Ds41DSparkDrafter {
                 ds41.launch_fake_quant_fp8_pow2_32_f32(
                     s,
                     Ds41FakeQuantFp8Pow2Params {
-                        src: kvb_buf,
-                        dst: kvb_buf,
+                        src: sc.kvb_buf,
+                        dst: sc.kvb_buf,
                         n: (bs * dh) as u32,
                     },
                 )?;
 
+                let dspark_splits = if DS41_DSPARK_SWA_WIN >= 64 {
+                    2u32
+                } else {
+                    1u32
+                };
                 ds41.launch_csa_flash_attn_d512_mixed(
                     s,
                     Ds41CsaFlashAttnD512MixedParams {
-                        q: q_buf,
-                        q_positions: None,
+                        q: sc.q_buf,
+                        q_positions: Some(sc.q_pos_buf),
                         swa_ring_bf16: Some(sl_ring_base + sl_ring_offs[b] as u64),
                         swa_ring_pos: Some(sl_ring_base + sl_pos_offs[b] as u64),
-                        cur_kv_f32: Some(kvb_buf),
+                        cur_kv_f32: Some(sc.kvb_buf),
                         comp_kv_nvfp4: None,
                         block_table: None,
                         comp_indices: None,
                         comp_mask: None,
                         comp_nvis: None,
                         attn_sinks: Some(st.attn_sink.ptr),
-                        splitk_scratch: None,
-                        splitk_scratch_bytes: 0,
-                        out: attn_o_buf,
+                        splitk_scratch: (dspark_splits > 1).then_some(sc.csa_splitk_buf),
+                        splitk_scratch_bytes: if dspark_splits > 1 {
+                            sc.csa_splitk_bytes
+                        } else {
+                            0
+                        },
+                        out: sc.attn_o_buf,
                         q_len: bs as u32,
                         n_head: nh as u32,
-                        raw_cap: self.raw_cap as u32,
+                        raw_cap: raw_cap as u32,
                         swa_window: DS41_DSPARK_SWA_WIN as u32,
                         page_size: 0,
                         comp_cap: 0,
                         comp_topk: 0,
-                        num_splits: 1,
-                        pos_offset: seq_len as i32,
-                        cur_kv_pos0: seq_len as i32,
+                        num_splits: dspark_splits,
+                        pos_offset: 0,
+                        cur_kv_pos0: DS41_CUR_KV_POS0_FROM_QPOS,
                         scale: attn_scale,
                         apply_inv_rope: true,
                         bidir_block: true,
@@ -1852,40 +2116,42 @@ impl Ds41DSparkDrafter {
                     },
                 )?;
 
-                ds41.launch_grouped_wo_a(
+                launch_grouped_wo_a_decode(
                     s,
-                    Ds41GroupedWoAParams {
-                        o_in: attn_o_buf,
-                        wo_a: st.wo_a.ptr,
-                        oa_out: oa_buf,
-                        num_tokens: bs as u32,
-                        o_groups: og as u32,
-                        ogd: ogd as u32,
-                        o_lora: ol as u32,
-                        attn_o_fp8: trunk_meta.attn_o_fp8,
-                        w_format: st.wo_a_format,
-                    },
+                    ds41,
+                    sc.attn_o_buf,
+                    st.wo_a.ptr,
+                    st.wo_a_format,
+                    sc.oa_buf,
+                    bs,
+                    og,
+                    ogd,
+                    ol,
+                    trunk_meta.attn_o_fp8,
+                    Some(dscr_aux),
                 )?;
-                launch_dense_linear_f32(
+                launch_dense_linear_with_q8_1(
                     s,
                     ds41,
                     sm89,
                     gemm,
-                    oa_buf,
+                    false,
+                    sc.oa_buf,
                     st.wo_b,
-                    attn_out_buf,
+                    sc.attn_out_buf,
                     bs,
+                    Some(dscr_aux),
                     None,
                 )?;
 
                 ds41.launch_hc_post_f32(
                     s,
                     Ds41HcPostParams {
-                        delta: attn_out_buf,
-                        x_state,
-                        hc_post: hc_post_buf,
-                        hc_comb: hc_comb_buf,
-                        x_out: h_state,
+                        delta: sc.attn_out_buf,
+                        x_state: sc.x_state,
+                        hc_post: sc.hc_post_buf,
+                        hc_comb: sc.hc_comb_buf,
+                        x_out: sc.h_state,
                         num_tokens: bs as u32,
                         hidden_size: d as u32,
                         hc_count: hc as u32,
@@ -1894,9 +2160,9 @@ impl Ds41DSparkDrafter {
                 ds41.launch_hc_pre_f32(
                     s,
                     Ds41HcPreParams {
-                        x_state: h_state,
-                        hc_pre: hc_pre_buf,
-                        x_collapsed_out: xin_buf,
+                        x_state: sc.h_state,
+                        hc_pre: sc.hc_pre_buf,
+                        x_collapsed_out: sc.xin_buf,
                         num_tokens: bs as u32,
                         hidden_size: d as u32,
                         hc_count: hc as u32,
@@ -1906,38 +2172,40 @@ impl Ds41DSparkDrafter {
                 ds41.launch_rms_norm_f32(
                     s,
                     Ds41RmsNormParams {
-                        x: h_state,
+                        x: sc.h_state,
                         weight: None,
-                        out: hc_flat_norm,
+                        out: sc.hc_flat_norm,
                         rows: bs as u32,
                         hidden_size: (hc * d) as u32,
                         w_dtype: DType::F32,
                         eps: rms_eps,
                     },
                 )?;
-                launch_dense_linear_f32(
+                launch_dense_linear_with_q8_1(
                     s,
                     ds41,
                     sm89,
                     gemm,
-                    hc_flat_norm,
+                    false,
+                    sc.hc_flat_norm,
                     st.hc_ffn_fn,
-                    hc_mixes,
+                    sc.hc_mixes,
                     bs,
+                    Some(dscr_aux),
                     None,
                 )?;
                 ds41.launch_hc_mix_sinkhorn_f32(
                     s,
                     Ds41HcMixSinkhornParams {
-                        mixes: hc_mixes,
+                        mixes: sc.hc_mixes,
                         hc_scale: st.hc_ffn_scale.ptr,
                         hc_base: st.hc_ffn_base.ptr,
                         x_state: None,
                         pre_override: None,
                         sublayer_out: None,
-                        hc_pre_out: Some(pre_state),
-                        hc_post_out: Some(hc_post_buf),
-                        hc_comb_out: Some(hc_comb_buf),
+                        hc_pre_out: Some(sc.pre_state),
+                        hc_post_out: Some(sc.hc_post_buf),
+                        hc_comb_out: Some(sc.hc_comb_buf),
                         x_collapsed_out: None,
                         x_state_out: None,
                         num_tokens: bs as u32,
@@ -1950,9 +2218,9 @@ impl Ds41DSparkDrafter {
                 ds41.launch_rms_norm_f32(
                     s,
                     Ds41RmsNormParams {
-                        x: xin_buf,
+                        x: sc.xin_buf,
                         weight: Some(st.ffn_norm.ptr),
-                        out: xn_buf,
+                        out: sc.xn_buf,
                         rows: bs as u32,
                         hidden_size: d as u32,
                         w_dtype: DType::F32,
@@ -1960,27 +2228,46 @@ impl Ds41DSparkDrafter {
                     },
                 )?;
 
-                launch_dense_linear_f32(
+                let mut ffn_q8_ready = false;
+                if (matches!(
+                    st.gate_weight.dtype,
+                    Ds41MatrixDType::Q6K | Ds41MatrixDType::Q8_0
+                ) || matches!(
+                    st.shexp_w1.dtype,
+                    Ds41MatrixDType::Q6K | Ds41MatrixDType::Q8_0
+                ) || matches!(
+                    st.shexp_w3.dtype,
+                    Ds41MatrixDType::Q6K | Ds41MatrixDType::Q8_0
+                )) && d.is_multiple_of(32)
+                    && ds41_q8_1_scratch_offsets(bs, d).1 <= dscr_xn.q8_bytes
+                {
+                    quantize_decode_x_q8_1(s, ds41, sc.xn_buf, bs, d, false, dscr_xn)?;
+                    ffn_q8_ready = true;
+                }
+
+                launch_dense_linear_with_q8_1(
                     s,
                     ds41,
                     sm89,
                     gemm,
-                    xn_buf,
+                    ffn_q8_ready,
+                    sc.xn_buf,
                     st.gate_weight,
-                    rl_buf,
+                    sc.rl_buf,
                     bs,
+                    Some(dscr_xn),
                     None,
                 )?;
                 ds41.launch_router_sqrt_softplus_topk_f32(
                     s,
                     Ds41RouterTopkParams {
-                        logits: rl_buf,
+                        logits: sc.rl_buf,
                         bias: Some(st.gate_bias.ptr),
                         vl_bias: None,
                         is_img: None,
                         route_bias: None,
-                        top_ids: top_ids_buf,
-                        top_weights: Some(top_wts_buf),
+                        top_ids: sc.top_ids_buf,
+                        top_weights: Some(sc.top_wts_buf),
                         num_tokens: bs as u32,
                         num_experts: ne as u32,
                         top_k: nu as u32,
@@ -1995,88 +2282,137 @@ impl Ds41DSparkDrafter {
                         rate_descs: w_base + st.rate_descs_off as u64,
                         expert_ptrs: w_base + st.expert_ptrs_off as u64,
                         rate_buckets: w_base + st.rate_buckets_off as u64,
-                        top_ids: top_ids_buf,
-                        top_weights: top_wts_buf,
-                        x: xn_buf,
-                        scratch: moe_scr_buf,
-                        scratch_bytes: moe_scr_bytes,
-                        out: routed_buf,
+                        top_ids: sc.top_ids_buf,
+                        top_weights: sc.top_wts_buf,
+                        x: sc.xn_buf,
+                        scratch: sc.moe_scr_buf,
+                        scratch_bytes: sc.moe_scr_bytes,
+                        out: sc.routed_buf,
                         num_tokens: bs as u32,
                         top_k: nu as u32,
                         num_experts: ne as u32,
                         num_rate_descs: st.num_rate_descs as u32,
                         n_embd: d as u32,
                         n_ff: ff as u32,
-                        swiglu_limit: self.exl3_swiglu_limit,
+                        swiglu_limit: exl3_swiglu_limit,
                     },
                 )?;
 
-                launch_dense_linear_f32(
+                let mut fused_shexp = false;
+                if ffn_q8_ready
+                    && st.shexp_w1.dtype == st.shexp_w3.dtype
+                    && st.shexp_w1.in_dim == d
+                    && st.shexp_w3.in_dim == d
+                    && st.shexp_w1.out_dim == ff
+                    && st.shexp_w3.out_dim == ff
+                {
+                    match st.shexp_w1.dtype {
+                        Ds41MatrixDType::Q6K if d.is_multiple_of(256) => {
+                            ds41.launch_gemv_gate_up_clamped_swiglu_q6_k_q8_1(
+                                s,
+                                Ds41GemvGateUpSwigluQ81Params {
+                                    q8_scratch: dscr_xn.q8_ptr,
+                                    q8_scratch_bytes: dscr_xn.q8_bytes,
+                                    w_gate: st.shexp_w1.ptr,
+                                    w_up: st.shexp_w3.ptr,
+                                    inter_out: sc.sh_i_buf,
+                                    m: bs as u32,
+                                    n: ff as u32,
+                                    k: d as u32,
+                                    limit: shexp_limit,
+                                },
+                            )?;
+                            fused_shexp = true;
+                        }
+                        Ds41MatrixDType::Q8_0 if d.is_multiple_of(32) => {
+                            ds41.launch_gemv_gate_up_clamped_swiglu_q8_0_q8_1(
+                                s,
+                                Ds41GemvGateUpSwigluQ81Params {
+                                    q8_scratch: dscr_xn.q8_ptr,
+                                    q8_scratch_bytes: dscr_xn.q8_bytes,
+                                    w_gate: st.shexp_w1.ptr,
+                                    w_up: st.shexp_w3.ptr,
+                                    inter_out: sc.sh_i_buf,
+                                    m: bs as u32,
+                                    n: ff as u32,
+                                    k: d as u32,
+                                    limit: shexp_limit,
+                                },
+                            )?;
+                            fused_shexp = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if !fused_shexp {
+                    launch_dense_linear_with_q8_1(
+                        s,
+                        ds41,
+                        sm89,
+                        gemm,
+                        ffn_q8_ready,
+                        sc.xn_buf,
+                        st.shexp_w1,
+                        sc.sh_g_buf,
+                        bs,
+                        Some(dscr_xn),
+                        None,
+                    )?;
+                    launch_dense_linear_with_q8_1(
+                        s,
+                        ds41,
+                        sm89,
+                        gemm,
+                        ffn_q8_ready,
+                        sc.xn_buf,
+                        st.shexp_w3,
+                        sc.sh_u_buf,
+                        bs,
+                        Some(dscr_xn),
+                        None,
+                    )?;
+                    ds41.launch_clamped_swiglu_f32(
+                        s,
+                        Ds41ClampedSwigluParams {
+                            gate: sc.sh_g_buf,
+                            up: sc.sh_u_buf,
+                            out: sc.sh_i_buf,
+                            n: (bs * ff) as u32,
+                            limit: shexp_limit,
+                        },
+                    )?;
+                }
+                launch_dense_linear_with_q8_1(
                     s,
                     ds41,
                     sm89,
                     gemm,
-                    xn_buf,
-                    st.shexp_w1,
-                    sh_g_buf,
-                    bs,
-                    None,
-                )?;
-                launch_dense_linear_f32(
-                    s,
-                    ds41,
-                    sm89,
-                    gemm,
-                    xn_buf,
-                    st.shexp_w3,
-                    sh_u_buf,
-                    bs,
-                    None,
-                )?;
-                ds41.launch_clamped_swiglu_f32(
-                    s,
-                    Ds41ClampedSwigluParams {
-                        gate: sh_g_buf,
-                        up: sh_u_buf,
-                        out: sh_i_buf,
-                        n: (bs * ff) as u32,
-                        limit: shexp_limit,
-                    },
-                )?;
-                launch_dense_linear_f32(
-                    s,
-                    ds41,
-                    sm89,
-                    gemm,
-                    sh_i_buf,
+                    false,
+                    sc.sh_i_buf,
                     st.shexp_w2,
-                    sh_o_buf,
+                    sc.sh_o_buf,
                     bs,
+                    Some(dscr_aux),
                     None,
                 )?;
 
-                rt.copy_dtod_async(pair_buf, routed_buf, bs * d * 4, s)?;
-                rt.copy_dtod_async(pair_buf + (bs * d * 4) as u64, sh_o_buf, bs * d * 4, s)?;
-                ds41.launch_hc_pre_f32(
+                ds41.launch_add_inplace_f32(
                     s,
-                    Ds41HcPreParams {
-                        x_state: pair_buf,
-                        hc_pre: pair_w_buf,
-                        x_collapsed_out: attn_out_buf,
-                        num_tokens: 1,
-                        hidden_size: (bs * d) as u32,
-                        hc_count: 2,
+                    Ds41AddInplaceParams {
+                        dst: sc.routed_buf,
+                        delta: sc.sh_o_buf,
+                        n: (bs * d) as u32,
                     },
                 )?;
 
                 ds41.launch_hc_post_f32(
                     s,
                     Ds41HcPostParams {
-                        delta: attn_out_buf,
-                        x_state: h_state,
-                        hc_post: hc_post_buf,
-                        hc_comb: hc_comb_buf,
-                        x_out: x_state,
+                        delta: sc.routed_buf,
+                        x_state: sc.h_state,
+                        hc_post: sc.hc_post_buf,
+                        hc_comb: sc.hc_comb_buf,
+                        x_out: sc.x_state,
                         num_tokens: bs as u32,
                         hidden_size: d as u32,
                         hc_count: hc as u32,
@@ -2085,14 +2421,14 @@ impl Ds41DSparkDrafter {
             }
 
             if record_timestamps {
-                ds41.launch_record_globaltimer_u64(s, draft_stamps_buf, 1)?;
+                ds41.launch_record_globaltimer_u64(s, sc.draft_stamps_buf, 1)?;
             }
             ds41.launch_hc_pre_f32(
                 s,
                 Ds41HcPreParams {
-                    x_state,
-                    hc_pre: pre_state,
-                    x_collapsed_out: xin_buf,
+                    x_state: sc.x_state,
+                    hc_pre: sc.pre_state,
+                    x_collapsed_out: sc.xin_buf,
                     num_tokens: bs as u32,
                     hidden_size: d as u32,
                     hc_count: hc as u32,
@@ -2101,54 +2437,56 @@ impl Ds41DSparkDrafter {
             ds41.launch_rms_norm_f32(
                 s,
                 Ds41RmsNormParams {
-                    x: xin_buf,
-                    weight: Some(self.out_norm.ptr),
-                    out: xn_buf,
+                    x: sc.xin_buf,
+                    weight: Some(out_norm.ptr),
+                    out: sc.xn_buf,
                     rows: bs as u32,
                     hidden_size: d as u32,
                     w_dtype: DType::F32,
                     eps: rms_eps,
                 },
             )?;
-            launch_dense_linear_f32(
+            launch_dense_linear_with_q8_1(
                 s,
                 ds41,
                 sm89,
                 gemm,
-                xn_buf,
+                false,
+                sc.xn_buf,
                 trunk_output_weight,
-                logits_buf,
+                sc.logits_buf,
                 bs,
+                Some(dscr_xn),
                 None,
             )?;
 
             for step in 0..bs {
                 let prev_ptr = if step == 0 {
-                    None
+                    Some(sc.last_tok_buf)
                 } else {
-                    Some(out_toks_buf + ((step - 1) * 4) as u64)
+                    Some(sc.out_toks_buf + ((step - 1) * 4) as u64)
                 };
                 ds41.launch_dspark_markov_conf_step(
                     s,
                     Ds41DSparkMarkovConfStepParams {
-                        logits: logits_buf + (step * vocab * 4) as u64,
-                        hn: Some(xin_buf + (step * d * 4) as u64),
-                        markov_w1: self.markov_w1.ptr,
-                        markov_w2: self.markov_w2.ptr,
-                        conf_proj: Some(self.conf_proj.ptr),
+                        logits: sc.logits_buf + (step * vocab * 4) as u64,
+                        hn: Some(sc.xin_buf + (step * d * 4) as u64),
+                        markov_w1: markov_w1.ptr,
+                        markov_w2: markov_w2.ptr,
+                        conf_proj: Some(conf_proj.ptr),
                         prev_tok_ptr: prev_ptr,
                         gumbel_noise: None,
                         adjusted_logits_out: None,
-                        scratch: Some(markov_scr_buf),
-                        scratch_bytes: markov_scr_bytes,
-                        next_tok_out: out_toks_buf + (step * 4) as u64,
-                        conf_out: Some(out_confs_buf + (step * 4) as u64),
+                        scratch: Some(sc.markov_scr_buf),
+                        scratch_bytes: sc.markov_scr_bytes,
+                        next_tok_out: sc.out_toks_buf + (step * 4) as u64,
+                        conf_out: Some(sc.out_confs_buf + (step * 4) as u64),
                         vocab_size: vocab as u32,
                         hidden_size: d as u32,
                         markov_dim: DSPARK_MARKOV_DIM as u32,
-                        w1_format: self.markov_w1_format,
-                        w2_format: self.markov_w2_format,
-                        prev_tok_fallback: last_token as i32,
+                        w1_format: markov_w1_format,
+                        w2_format: markov_w2_format,
+                        prev_tok_fallback: 0,
                         temperature: 0.0,
                         rng_seed: 0,
                         step_idx: step as u32,
@@ -2159,33 +2497,77 @@ impl Ds41DSparkDrafter {
             }
 
             if record_timestamps {
-                ds41.launch_record_globaltimer_u64(s, draft_stamps_buf, 2)?;
+                ds41.launch_record_globaltimer_u64(s, sc.draft_stamps_buf, 2)?;
             }
+            let dtoh_len = if record_timestamps {
+                ly_st.dtoh_with_ts_bytes
+            } else {
+                ly_st.dtoh_no_ts_bytes
+            };
             rt.copy_dtoh_pinned_async(
-                &mut self.draft_stage_host,
+                stage_host,
                 ly_st.tok_out_off,
-                out_toks_buf,
-                bs * 4,
+                sc.dtoh_dev_base,
+                dtoh_len,
                 s,
             )?;
-            rt.copy_dtoh_pinned_async(
-                &mut self.draft_stage_host,
-                ly_st.conf_out_off,
-                out_confs_buf,
-                bs * 4,
-                s,
-            )?;
-            if record_timestamps {
-                rt.copy_dtoh_pinned_async(
-                    &mut self.draft_stage_host,
-                    ly_st.stamps_off,
-                    draft_stamps_buf,
-                    3 * 8,
-                    s,
-                )?;
-            }
             Ok(())
-        })();
+        };
+
+        let run_res: Result<(), ModelError> = if self.draft_graphs.is_enabled() {
+            let key = DSparkDraftGraphKey {
+                seq_slot,
+                weights_base: w_base,
+                scratch_base: scr_base,
+                ring_base: sl_ring_base,
+                trunk_out_ptr: trunk_output_weight.ptr,
+                trunk_out_dtype: trunk_out_dtype_code,
+                record_timestamps,
+            };
+            let Self {
+                ref mut draft_graphs,
+                ref mut draft_stage_host,
+                ref cap_stream,
+                ref stages,
+                ..
+            } = *self;
+            let mut body_err: Option<ModelError> = None;
+            let graph_res = draft_graphs.get_or_capture_single(
+                rt,
+                cap_stream.raw(),
+                CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+                key,
+                |cs| match record_draft_body(cs, stages, draft_stage_host) {
+                    Ok(()) => Ok(()),
+                    Err(ModelError::Cuda(ce)) => Err(ce),
+                    Err(other) => {
+                        body_err = Some(other);
+                        Err(CudaError::InvalidArg(
+                            "DSpark draft graph capture callback failed".into(),
+                        ))
+                    }
+                },
+            );
+            let graph = match graph_res {
+                Ok(g) => g,
+                Err(e) => {
+                    if let Some(orig) = body_err {
+                        return Err(orig);
+                    }
+                    return Err(e);
+                }
+            };
+            graph
+                .launch_all(rt.compute_stream)
+                .map_err(ModelError::Cuda)
+        } else {
+            let Self {
+                ref mut draft_stage_host,
+                ref stages,
+                ..
+            } = *self;
+            record_draft_body(rt.compute_stream, stages, draft_stage_host)
+        };
         let sync_res = rt.blocking_sync_compute();
         run_res?;
         sync_res?;

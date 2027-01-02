@@ -2,15 +2,17 @@ use crate::ModelError;
 use crate::common::moe::{poll_and_sync_promotions_common, schedule_async_promotions_common};
 use crate::common::{TENSOR_ALIGN, align_up};
 use crate::deepseek_v4::loader::{
-    Ds41GpuLoraSet, Ds41HybridExperts, Ds41LayerDenseGpu, apply_lora_if_present,
-    launch_dense_linear_f32, write_f32_le,
+    Ds41DecodeScratchSlice, Ds41GpuLoraSet, Ds41HybridExperts, Ds41LayerDenseGpu, Ds41MatrixDType,
+    apply_lora_if_present, launch_dense_linear_with_q8_1, quantize_decode_x_q8_1, write_f32_le,
 };
 use caldera_cpu::{BELL_FLAG_ALLOW_MULTI_BATCH, BellExpertTask};
+use caldera_cuda::deepseek_v4::Ds41AddInplaceParams;
 use caldera_cuda::{
-    ChunkPinLease, CuDevicePtr, CudaError, CudaRuntime, DeepSeekV4Kernels, Ds41ClampedSwigluParams,
-    Ds41DSparkBuildGroupsParams, Ds41Exl3GroupedDownParams, Ds41Exl3GroupedGuSwigluParams,
-    Ds41HcPreParams, GpuBuffer, NvrtcGemmBackend, OwnedCuEvent, PinnedDirectSpan, PinnedHostMmap,
-    Sm89Kernels, ds41_dspark_moe_scratch_bytes,
+    ChunkPinLease, CuDevicePtr, CuStream, CudaError, CudaRuntime, DeepSeekV4Kernels,
+    Ds41ClampedSwigluParams, Ds41DSparkBuildGroupsParams, Ds41Exl3GroupedDownParams,
+    Ds41Exl3GroupedGuSwigluParams, Ds41GemvGateUpSwigluQ81Params, GpuBuffer, NvrtcGemmBackend,
+    OwnedCuEvent, PinnedDirectSpan, PinnedHostMmap, Sm89Kernels, ds41_dspark_moe_scratch_bytes,
+    ds41_q8_1_scratch_offsets,
 };
 use caldera_formats::{DeepSeek41GgufMeta, DenseLoraTarget};
 use std::collections::BTreeMap;
@@ -80,6 +82,15 @@ pub struct Ds41MoeRuntimeScratch {
     pub fileg_host: [PinnedHostMmap; 2],
     pub fileg_dma_ev: [OwnedCuEvent; 2],
     pub fileg_in_use: [bool; 2],
+    decode_routed_eids: Vec<usize>,
+    decode_cold_groups: Vec<(usize, Vec<(usize, f32)>)>,
+    decode_entry_pool: Vec<Vec<(usize, f32)>>,
+    decode_ram_misses: Vec<RamMiss>,
+    decode_fileg_misses: Vec<FilegMiss>,
+    decode_cpu_vec: Vec<(usize, Vec<(usize, f32)>)>,
+    decode_host_x: Vec<f32>,
+    decode_cold_out: Vec<f32>,
+    decode_bell_tmp: Vec<f32>,
 }
 
 impl Ds41MoeRuntimeScratch {
@@ -171,6 +182,15 @@ impl Ds41MoeRuntimeScratch {
             fileg_host,
             fileg_dma_ev,
             fileg_in_use: [false, false],
+            decode_routed_eids: Vec::with_capacity(8 * top_k),
+            decode_cold_groups: Vec::with_capacity(8 * top_k),
+            decode_entry_pool: (0..8 * top_k).map(|_| Vec::with_capacity(8)).collect(),
+            decode_ram_misses: Vec::with_capacity(8 * top_k),
+            decode_fileg_misses: Vec::with_capacity(8 * top_k),
+            decode_cpu_vec: Vec::with_capacity(8 * top_k),
+            decode_host_x: vec![0.0f32; 8 * d],
+            decode_cold_out: vec![0.0f32; 8 * d],
+            decode_bell_tmp: vec![0.0f32; d],
         })
     }
 
@@ -895,6 +915,636 @@ fn drain_fileg_waves(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn enqueue_decode_moe_readback_dtoh(
+    rt: &CudaRuntime,
+    scr: &mut Ds41MoeRuntimeScratch,
+    stream: CuStream,
+    fn_in_ptr: CuDevicePtr,
+    top_ids_ptr: CuDevicePtr,
+    top_weights_ptr: CuDevicePtr,
+    num_tokens: usize,
+    hidden_size: usize,
+    top_k: usize,
+) -> Result<(), ModelError> {
+    if num_tokens == 0 {
+        return Ok(());
+    }
+    let n_entries = num_tokens * top_k;
+    let rb_fn_off = 0usize;
+    let rb_ids_off = align_up(8 * hidden_size * 4, TENSOR_ALIGN);
+    let rb_wts_off = rb_ids_off + align_up(scr.max_tokens * top_k * 4, TENSOR_ALIGN);
+
+    rt.copy_dtoh_pinned_async(
+        &mut scr.readback_host,
+        rb_fn_off,
+        fn_in_ptr,
+        num_tokens * hidden_size * 4,
+        stream,
+    )?;
+    rt.copy_dtoh_pinned_async(
+        &mut scr.readback_host,
+        rb_ids_off,
+        top_ids_ptr,
+        n_entries * 4,
+        stream,
+    )?;
+    rt.copy_dtoh_pinned_async(
+        &mut scr.readback_host,
+        rb_wts_off,
+        top_weights_ptr,
+        n_entries * 4,
+        stream,
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn enqueue_decode_shared_and_hit_moe_gpu(
+    ds41: &DeepSeekV4Kernels,
+    sm89: &Sm89Kernels,
+    gemm: &NvrtcGemmBackend,
+    meta: &DeepSeek41GgufMeta,
+    layer_idx: usize,
+    layer_dense: &Ds41LayerDenseGpu,
+    lora: &Ds41GpuLoraSet,
+    experts: &Ds41HybridExperts,
+    scr: &Ds41MoeRuntimeScratch,
+    stream: CuStream,
+    fn_in_ptr: CuDevicePtr,
+    top_ids_ptr: CuDevicePtr,
+    top_weights_ptr: CuDevicePtr,
+    delta_out_ptr: CuDevicePtr,
+    num_tokens: usize,
+    xn_already_q8_1: bool,
+    decode_scr_xn: Option<Ds41DecodeScratchSlice>,
+    decode_scr_aux: Option<Ds41DecodeScratchSlice>,
+    stamp_cfg: Option<(CuDevicePtr, u32)>,
+) -> Result<(), ModelError> {
+    if num_tokens == 0 {
+        return Ok(());
+    }
+    let d = meta.hidden_size;
+    let ne = meta.num_experts;
+    let top_k = meta.num_experts_per_tok;
+    let moe_ff = meta.moe_intermediate_size;
+    let shared_ff = scr.shared_ff;
+    let exl3_limit = experts.pack.header.swiglu_limit;
+    let shexp_limit = meta.swiglu_limit as f32;
+    let n_entries = num_tokens * top_k;
+    let max_groups = n_entries.min(ne).max(1);
+    let layer_expert_ptrs = experts.expert_ptrs_gpu.dev_ptr() + (layer_idx * ne * 8) as u64;
+    let layer_rate_buckets = experts.rate_buckets_gpu.dev_ptr() + (layer_idx * ne) as u64;
+
+    launch_shared_expert_on_stream(
+        stream,
+        ds41,
+        sm89,
+        gemm,
+        layer_idx,
+        layer_dense,
+        lora,
+        scr,
+        fn_in_ptr,
+        delta_out_ptr,
+        num_tokens,
+        shared_ff,
+        shexp_limit,
+        xn_already_q8_1,
+        decode_scr_xn,
+        decode_scr_aux,
+    )?;
+    if let Some((st_dst, st_base)) = stamp_cfg {
+        ds41.launch_record_globaltimer_u64(stream, st_dst, st_base + 5)?;
+    }
+
+    let gp = carve_group_scratch(scr.group_scratch_gpu.dev_ptr(), max_groups, n_entries);
+    ds41.launch_dspark_build_groups(
+        stream,
+        Ds41DSparkBuildGroupsParams {
+            top_ids: top_ids_ptr,
+            top_weights: Some(top_weights_ptr),
+            expert_ptrs: Some(layer_expert_ptrs),
+            rate_buckets: Some(layer_rate_buckets),
+            grp_ptr_out: gp.grp_ptr,
+            grp_eid_out: Some(gp.grp_eid),
+            grp_bucket_out: Some(gp.grp_bkt),
+            grp_start_out: gp.grp_start,
+            n_groups_out: gp.n_groups,
+            ent_tok_out: gp.ent_tok,
+            ent_weights_out: Some(gp.ent_wts),
+            out_to_zero: None,
+            num_tokens: num_tokens as u32,
+            top_k: top_k as u32,
+            num_experts: ne as u32,
+            out_zero_floats: 0,
+        },
+    )?;
+    if let Some((st_dst, st_base)) = stamp_cfg {
+        ds41.launch_record_globaltimer_u64(stream, st_dst, st_base + 6)?;
+    }
+    ds41.launch_exl3_grouped_gu_swiglu_gemv(
+        stream,
+        Ds41Exl3GroupedGuSwigluParams {
+            rate_descs: experts.rate_descs_gpu.dev_ptr(),
+            expert_ptrs: Some(layer_expert_ptrs),
+            rate_buckets: Some(layer_rate_buckets),
+            grp_ptr: Some(gp.grp_ptr),
+            grp_eid: Some(gp.grp_eid),
+            grp_bucket: Some(gp.grp_bkt),
+            grp_start: gp.grp_start,
+            n_groups_ptr: Some(gp.n_groups),
+            ent_tok: Some(gp.ent_tok),
+            ent_dst: None,
+            x: fn_in_ptr,
+            inter_out: gp.inter,
+            n_embd: d as u32,
+            n_ff: moe_ff as u32,
+            num_experts: ne as u32,
+            num_rate_descs: experts.rate_descs_host.len() as u32,
+            max_groups: max_groups as u32,
+            max_entries_per_group: num_tokens as u32,
+            swiglu_limit: exl3_limit,
+        },
+    )?;
+    ds41.launch_exl3_grouped_down_accum_gemv(
+        stream,
+        Ds41Exl3GroupedDownParams {
+            rate_descs: experts.rate_descs_gpu.dev_ptr(),
+            expert_ptrs: Some(layer_expert_ptrs),
+            rate_buckets: Some(layer_rate_buckets),
+            grp_ptr: Some(gp.grp_ptr),
+            grp_eid: Some(gp.grp_eid),
+            grp_bucket: Some(gp.grp_bkt),
+            grp_start: gp.grp_start,
+            n_groups_ptr: Some(gp.n_groups),
+            ent_src: None,
+            ent_tok: Some(gp.ent_tok),
+            ent_weights: Some(gp.ent_wts),
+            inter_in: gp.inter,
+            out: delta_out_ptr,
+            n_embd: d as u32,
+            n_ff: moe_ff as u32,
+            num_experts: ne as u32,
+            num_rate_descs: experts.rate_descs_host.len() as u32,
+            max_groups: max_groups as u32,
+            max_entries_per_group: num_tokens as u32,
+            atomic_accum: true,
+        },
+    )?;
+    if let Some((st_dst, st_base)) = stamp_cfg {
+        ds41.launch_record_globaltimer_u64(stream, st_dst, st_base + 7)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn finish_decode_moe_after_readback(
+    rt: &Arc<CudaRuntime>,
+    ds41: &DeepSeekV4Kernels,
+    meta: &DeepSeek41GgufMeta,
+    layer_idx: usize,
+    experts: &mut Ds41HybridExperts,
+    scr: &mut Ds41MoeRuntimeScratch,
+    fn_in_ptr: CuDevicePtr,
+    delta_out_ptr: CuDevicePtr,
+    num_tokens: usize,
+    stamp_cfg: Option<(CuDevicePtr, u32)>,
+    cancel: Option<&AtomicBool>,
+) -> Result<u64, ModelError> {
+    if num_tokens == 0 {
+        return Ok(0);
+    }
+    let d = meta.hidden_size;
+    let ne = meta.num_experts;
+    let top_k = meta.num_experts_per_tok;
+    let moe_ff = meta.moe_intermediate_size;
+    let exl3_limit = experts.pack.header.swiglu_limit;
+    let n_entries = num_tokens * top_k;
+    let max_groups = n_entries.min(ne).max(1);
+    let max_entries = scr.max_tokens * scr.top_k;
+    let max_blob = scr.max_blob_bytes;
+    let blob_stride = scr.blob_stride;
+    let gp = carve_group_scratch(scr.group_scratch_gpu.dev_ptr(), max_groups, n_entries);
+
+    let rb_fn_off = 0usize;
+    let rb_ids_off = align_up(8 * d * 4, TENSOR_ALIGN);
+    let rb_wts_off = rb_ids_off + align_up(scr.max_tokens * top_k * 4, TENSOR_ALIGN);
+
+    let t_rb = Instant::now();
+    scr.readback_ev.synchronize()?;
+    experts.decode_readback_ns = experts
+        .decode_readback_ns
+        .saturating_add(t_rb.elapsed().as_nanos() as u64);
+
+    let recycle_vec = |pool: &mut Vec<Vec<(usize, f32)>>, mut v: Vec<(usize, f32)>| {
+        if pool.len() < 128 {
+            v.clear();
+            pool.push(v);
+        }
+    };
+    while let Some((_, v)) = scr.decode_cold_groups.pop() {
+        recycle_vec(&mut scr.decode_entry_pool, v);
+    }
+    while let Some(m) = scr.decode_ram_misses.pop() {
+        recycle_vec(&mut scr.decode_entry_pool, m.entries);
+    }
+    while let Some(m) = scr.decode_fileg_misses.pop() {
+        recycle_vec(&mut scr.decode_entry_pool, m.entries);
+    }
+    while let Some((_, v)) = scr.decode_cpu_vec.pop() {
+        recycle_vec(&mut scr.decode_entry_pool, v);
+    }
+    scr.decode_routed_eids.clear();
+
+    let mut hit_eids = [0usize; 128];
+    let mut n_hit_unique = 0usize;
+    let mut layer_hit_lookups = 0u64;
+    let mut layer_miss_lookups = 0u64;
+    {
+        let rb_bytes = scr.readback_host.as_bytes();
+        for idx in 0..n_entries {
+            let tok = idx / top_k;
+            let id_b = &rb_bytes[rb_ids_off + idx * 4..rb_ids_off + (idx + 1) * 4];
+            let wt_b = &rb_bytes[rb_wts_off + idx * 4..rb_wts_off + (idx + 1) * 4];
+            let eid_i32 = i32::from_le_bytes([id_b[0], id_b[1], id_b[2], id_b[3]]);
+            let wt = f32::from_le_bytes([wt_b[0], wt_b[1], wt_b[2], wt_b[3]]);
+            if eid_i32 < 0 || (eid_i32 as usize) >= ne {
+                continue;
+            }
+            let eid = eid_i32 as usize;
+            scr.decode_routed_eids.push(eid);
+            let is_res = experts.expert_ptrs_shadow[layer_idx * ne + eid] != 0;
+            if is_res {
+                experts.total_hits += 1;
+                experts.decode_hits += 1;
+                layer_hit_lookups += 1;
+                if n_hit_unique < hit_eids.len() && !hit_eids[..n_hit_unique].contains(&eid) {
+                    hit_eids[n_hit_unique] = eid;
+                    n_hit_unique += 1;
+                }
+            } else {
+                experts.total_misses += 1;
+                experts.decode_misses += 1;
+                layer_miss_lookups += 1;
+                if let Some((_, existing)) = scr
+                    .decode_cold_groups
+                    .iter_mut()
+                    .find(|(ceid, _)| *ceid == eid)
+                {
+                    existing.push((tok, wt));
+                } else {
+                    let mut v = scr
+                        .decode_entry_pool
+                        .pop()
+                        .unwrap_or_else(|| Vec::with_capacity(8));
+                    v.push((tok, wt));
+                    scr.decode_cold_groups.push((eid, v));
+                }
+            }
+        }
+    }
+    experts.decode_hit_experts = experts
+        .decode_hit_experts
+        .saturating_add(n_hit_unique as u64);
+    if let Some(c) = experts.layer_decode_vram_hits.get_mut(layer_idx) {
+        *c = c.saturating_add(layer_hit_lookups);
+    }
+    if let Some(c) = experts.layer_total_vram_hits.get_mut(layer_idx) {
+        *c = c.saturating_add(layer_hit_lookups);
+    }
+    let mut hit_exl3_bytes = 0u64;
+    for &eid in &hit_eids[..n_hit_unique] {
+        let bkt = experts.rate_buckets_host[layer_idx * ne + eid] as usize;
+        hit_exl3_bytes =
+            hit_exl3_bytes.saturating_add(u64::from(experts.rate_descs_host[bkt].total_bytes));
+    }
+
+    if !scr.decode_cold_groups.is_empty() {
+        if is_cancelled(cancel) {
+            scr.drain_staging();
+            return Err(ModelError::Cancelled);
+        }
+        scr.decode_cold_groups.sort_unstable_by_key(|&(eid, _)| eid);
+        experts.layer_calls[layer_idx] = experts.layer_calls[layer_idx].saturating_add(1);
+        let lc = experts.layer_calls[layer_idx];
+
+        while let Some((eid, entries)) = scr.decode_cold_groups.pop() {
+            let flat = layer_idx * ne + eid;
+            let recurring = experts.last_miss_step[flat] > 0
+                && lc.saturating_sub(experts.last_miss_step[flat]) <= 4;
+            experts.last_miss_step[flat] = lc;
+            let coord = experts.expert_store.locate(layer_idx, eid)?;
+            if experts.expert_store.is_chunk_mapped(coord.chunk_idx) {
+                let score = entries.len() * 2 + usize::from(recurring);
+                scr.decode_ram_misses.push(RamMiss {
+                    eid,
+                    entries,
+                    score,
+                });
+            } else {
+                let (path, file_offset, entry_bytes) =
+                    experts.disk_fallback.resolve_path_span(layer_idx, eid)?;
+                scr.decode_fileg_misses.push(FilegMiss {
+                    eid,
+                    entries,
+                    path,
+                    file_offset,
+                    entry_bytes,
+                });
+            }
+        }
+
+        scr.decode_ram_misses
+            .sort_unstable_by(|a, b| b.score.cmp(&a.score).then_with(|| a.eid.cmp(&b.eid)));
+        let n_ram = scr.decode_ram_misses.len();
+        let n_pcie = if n_ram == 0 {
+            0
+        } else if n_ram == 1 {
+            usize::from(num_tokens > 1 || scr.decode_fileg_misses.is_empty())
+        } else {
+            ((n_ram * 62) + 50) / 100
+        };
+        while scr.decode_ram_misses.len() > n_pcie {
+            if let Some(m) = scr.decode_ram_misses.pop() {
+                scr.decode_cpu_vec.push((m.eid, m.entries));
+            }
+        }
+        scr.decode_cpu_vec.reverse();
+
+        scr.decode_fileg_misses.sort_unstable_by(|a, b| {
+            a.path
+                .cmp(&b.path)
+                .then_with(|| a.file_offset.cmp(&b.file_offset))
+                .then_with(|| a.eid.cmp(&b.eid))
+        });
+
+        let n_floats = num_tokens * d;
+        if !scr.decode_cpu_vec.is_empty() {
+            if scr.decode_host_x.len() < n_floats {
+                scr.decode_host_x.resize(n_floats, 0.0);
+            }
+            let rb_bytes = scr.readback_host.as_bytes();
+            for (i, &c) in rb_bytes[rb_fn_off..rb_fn_off + n_floats * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                scr.decode_host_x[i] = f32::from_le_bytes(c);
+            }
+        }
+
+        let [fg0, fg1] = &mut scr.fileg_host;
+        let fileg_dma_ev = &scr.fileg_dma_ev;
+        let fileg_in_use = &mut scr.fileg_in_use;
+        let staging_banks = &mut scr.staging_banks;
+        let next_bank = &mut scr.next_bank;
+        let cold_out_host = &mut scr.cold_out_host;
+        let cold_upload_ev = &scr.cold_upload_ev;
+        let cold_upload_in_flight = &mut scr.cold_upload_in_flight;
+        let pair_sum_gpu = &scr.pair_sum_gpu;
+        let pcie_list = &scr.decode_ram_misses;
+        let fileg_misses = &mut scr.decode_fileg_misses;
+        let cpu_vec = &scr.decode_cpu_vec;
+        let host_x = &scr.decode_host_x;
+        let cold_out = &mut scr.decode_cold_out;
+        let bell_tmp = &mut scr.decode_bell_tmp;
+
+        let first_pcie_len = pcie_list.len().min(2 * DS41_STAGE_SLOTS_PER_BANK);
+        let (pcie_first, pcie_rest) = pcie_list.split_at(first_pcie_len);
+        let n_cpu_experts = cpu_vec.len() as u64;
+        let mut pcie_evicted_to_disk = 0usize;
+        let mut pcie_ns_accum = 0u64;
+        let mut cpu_ns_accum = 0u64;
+        let mut fileg_ns_accum = 0u64;
+        let direct_pool = Arc::clone(experts.disk_fallback.direct_pool());
+
+        let wave0_loaded_end = {
+            let initial_g0 = if !fileg_misses.is_empty() {
+                let t_fg0_sub = Instant::now();
+                let w0_end = fileg_misses.len().min(DS41_FILEG_SLOTS_PER_BANK);
+                if fileg_in_use[0] {
+                    fileg_dma_ev[0].synchronize()?;
+                    fileg_in_use[0] = false;
+                }
+                let spans = make_fileg_spans(&fileg_misses[..w0_end], blob_stride);
+                let guard = fg0.read_spans_direct_async(&direct_pool, &spans, 16)?;
+                fileg_ns_accum =
+                    fileg_ns_accum.saturating_add(t_fg0_sub.elapsed().as_nanos() as u64);
+                Some((guard, w0_end, t_fg0_sub))
+            } else {
+                None
+            };
+
+            if !pcie_first.is_empty() {
+                let t_p0 = Instant::now();
+                let fg_before = fileg_misses.len();
+                let r0 = stream_ram_misses_to_gpu(
+                    rt,
+                    ds41,
+                    experts,
+                    staging_banks,
+                    next_bank,
+                    layer_idx,
+                    fn_in_ptr,
+                    gp.inter,
+                    delta_out_ptr,
+                    max_entries,
+                    max_blob,
+                    d,
+                    moe_ff,
+                    ne,
+                    exl3_limit,
+                    pcie_first,
+                    fileg_misses,
+                    false,
+                    cancel,
+                );
+                if let Err(e) = r0 {
+                    if let Some((guard, _, _)) = initial_g0 {
+                        let _ = guard.wait();
+                    }
+                    return Err(e);
+                }
+                pcie_evicted_to_disk += fileg_misses.len().saturating_sub(fg_before);
+                pcie_ns_accum = pcie_ns_accum.saturating_add(t_p0.elapsed().as_nanos() as u64);
+            }
+
+            if !cpu_vec.is_empty() {
+                if is_cancelled(cancel) {
+                    if let Some((guard, _, _)) = initial_g0 {
+                        let _ = guard.wait();
+                    }
+                    drain_staging_banks(staging_banks);
+                    drain_fileg_dma(fileg_dma_ev, fileg_in_use);
+                    return Err(ModelError::Cancelled);
+                }
+                let t_cpu = Instant::now();
+                if *cold_upload_in_flight {
+                    if !cold_upload_ev.query_ready()? {
+                        cold_upload_ev.synchronize()?;
+                    }
+                    *cold_upload_in_flight = false;
+                }
+                if cold_out.len() < n_floats {
+                    cold_out.resize(n_floats, 0.0);
+                }
+                cold_out[..n_floats].fill(0.0);
+                if bell_tmp.len() < d {
+                    bell_tmp.resize(d, 0.0);
+                }
+                dispatch_cold_experts_bell_with_tmp(
+                    experts,
+                    layer_idx,
+                    d,
+                    moe_ff,
+                    exl3_limit,
+                    &host_x[..n_floats],
+                    cpu_vec,
+                    &mut cold_out[..n_floats],
+                    &mut bell_tmp[..d],
+                )?;
+                write_f32_le(
+                    &cold_out[..n_floats],
+                    &mut cold_out_host.as_bytes_mut()[..n_floats * 4],
+                );
+                rt.copy_htod_pinned_async(
+                    pair_sum_gpu.dev_ptr(),
+                    cold_out_host,
+                    0,
+                    n_floats * 4,
+                    rt.compute_stream,
+                )?;
+                cold_upload_ev.record(rt.compute_stream)?;
+                *cold_upload_in_flight = true;
+
+                ds41.launch_add_inplace_f32(
+                    rt.compute_stream,
+                    Ds41AddInplaceParams {
+                        dst: delta_out_ptr,
+                        delta: pair_sum_gpu.dev_ptr(),
+                        n: n_floats as u32,
+                    },
+                )?;
+                cpu_ns_accum = cpu_ns_accum.saturating_add(t_cpu.elapsed().as_nanos() as u64);
+            }
+
+            if !pcie_rest.is_empty() {
+                let t_p1 = Instant::now();
+                let fg_before = fileg_misses.len();
+                let r1 = stream_ram_misses_to_gpu(
+                    rt,
+                    ds41,
+                    experts,
+                    staging_banks,
+                    next_bank,
+                    layer_idx,
+                    fn_in_ptr,
+                    gp.inter,
+                    delta_out_ptr,
+                    max_entries,
+                    max_blob,
+                    d,
+                    moe_ff,
+                    ne,
+                    exl3_limit,
+                    pcie_rest,
+                    fileg_misses,
+                    false,
+                    cancel,
+                );
+                if let Err(e) = r1 {
+                    if let Some((guard, _, _)) = initial_g0 {
+                        let _ = guard.wait();
+                    }
+                    return Err(e);
+                }
+                pcie_evicted_to_disk += fileg_misses.len().saturating_sub(fg_before);
+                pcie_ns_accum = pcie_ns_accum.saturating_add(t_p1.elapsed().as_nanos() as u64);
+            }
+
+            if let Some((guard, w0_end, t_fg0_sub)) = initial_g0 {
+                let t_wait = Instant::now();
+                let _ = guard.wait()?;
+                fileg_ns_accum = fileg_ns_accum.saturating_add(t_wait.elapsed().as_nanos() as u64);
+                experts
+                    .disk_fallback
+                    .record_disk_reads(w0_end as u64, t_fg0_sub.elapsed().as_nanos() as u64);
+                Some(w0_end)
+            } else {
+                None
+            }
+        };
+
+        if !fileg_misses.is_empty() {
+            let t_fg = Instant::now();
+            drain_fileg_waves(
+                rt,
+                ds41,
+                experts,
+                staging_banks,
+                next_bank,
+                fg0,
+                fg1,
+                fileg_dma_ev,
+                fileg_in_use,
+                wave0_loaded_end,
+                layer_idx,
+                fn_in_ptr,
+                gp.inter,
+                delta_out_ptr,
+                max_entries,
+                max_blob,
+                blob_stride,
+                d,
+                moe_ff,
+                ne,
+                exl3_limit,
+                fileg_misses,
+                16,
+                false,
+                cancel,
+            )?;
+            fileg_ns_accum = fileg_ns_accum.saturating_add(t_fg.elapsed().as_nanos() as u64);
+        }
+
+        let disk_lookups: u64 = fileg_misses.iter().map(|m| m.entries.len() as u64).sum();
+        let ram_lookups = layer_miss_lookups.saturating_sub(disk_lookups);
+        if let Some(c) = experts.layer_decode_ram_hits.get_mut(layer_idx) {
+            *c = c.saturating_add(ram_lookups);
+        }
+        if let Some(c) = experts.layer_decode_disk_misses.get_mut(layer_idx) {
+            *c = c.saturating_add(disk_lookups);
+        }
+        if let Some(c) = experts.layer_total_ram_hits.get_mut(layer_idx) {
+            *c = c.saturating_add(ram_lookups);
+        }
+        if let Some(c) = experts.layer_total_disk_misses.get_mut(layer_idx) {
+            *c = c.saturating_add(disk_lookups);
+        }
+        if let Some(c) = experts.layer_disk_fallback_ns.get_mut(layer_idx) {
+            *c = c.saturating_add(fileg_ns_accum);
+        }
+        experts.decode_pcie_experts = experts
+            .decode_pcie_experts
+            .saturating_add(pcie_list.len().saturating_sub(pcie_evicted_to_disk) as u64);
+        experts.decode_cpu_experts = experts.decode_cpu_experts.saturating_add(n_cpu_experts);
+        experts.decode_fileg_experts = experts
+            .decode_fileg_experts
+            .saturating_add(fileg_misses.len() as u64);
+        experts.decode_pcie_ns = experts.decode_pcie_ns.saturating_add(pcie_ns_accum);
+        experts.decode_cpu_ns = experts.decode_cpu_ns.saturating_add(cpu_ns_accum);
+        experts.decode_fileg_ns = experts.decode_fileg_ns.saturating_add(fileg_ns_accum);
+    }
+
+    maybe_promote_hot_misses(rt, experts, layer_idx, &scr.decode_routed_eids)?;
+    if let Some((st_dst, st_base)) = stamp_cfg {
+        ds41.launch_record_globaltimer_u64(rt.compute_stream, st_dst, st_base + 8)?;
+    }
+    Ok(hit_exl3_bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn execute_layer_shared_and_hybrid_moe(
     rt: &Arc<CudaRuntime>,
     ds41: &DeepSeekV4Kernels,
@@ -912,6 +1562,9 @@ pub fn execute_layer_shared_and_hybrid_moe(
     delta_out_ptr: CuDevicePtr,
     num_tokens: usize,
     is_decode: bool,
+    xn_already_q8_1: bool,
+    decode_scr_xn: Option<Ds41DecodeScratchSlice>,
+    decode_scr_aux: Option<Ds41DecodeScratchSlice>,
     stamp_cfg: Option<(CuDevicePtr, u32)>,
     cancel: Option<&AtomicBool>,
 ) -> Result<u64, ModelError> {
@@ -927,512 +1580,58 @@ pub fn execute_layer_shared_and_hybrid_moe(
     let shexp_limit = meta.swiglu_limit as f32;
     let n_entries = num_tokens * top_k;
     let max_groups = n_entries.min(ne).max(1);
-    let max_entries = scr.max_tokens * scr.top_k;
-    let max_blob = scr.max_blob_bytes;
-    let blob_stride = scr.blob_stride;
 
     let layer_expert_ptrs = experts.expert_ptrs_gpu.dev_ptr() + (layer_idx * ne * 8) as u64;
     let layer_rate_buckets = experts.rate_buckets_gpu.dev_ptr() + (layer_idx * ne) as u64;
 
     if is_decode && num_tokens <= 8 {
-        let rb_fn_off = 0usize;
-        let rb_ids_off = align_up(8 * d * 4, TENSOR_ALIGN);
-        let rb_wts_off = rb_ids_off + align_up(scr.max_tokens * top_k * 4, TENSOR_ALIGN);
-
-        rt.copy_dtoh_pinned_async(
-            &mut scr.readback_host,
-            rb_fn_off,
-            fn_in_ptr,
-            num_tokens * d * 4,
-            rt.compute_stream,
-        )?;
-        rt.copy_dtoh_pinned_async(
-            &mut scr.readback_host,
-            rb_ids_off,
-            top_ids_ptr,
-            n_entries * 4,
-            rt.compute_stream,
-        )?;
-        rt.copy_dtoh_pinned_async(
-            &mut scr.readback_host,
-            rb_wts_off,
-            top_weights_ptr,
-            n_entries * 4,
-            rt.compute_stream,
-        )?;
-        scr.readback_ev.record(rt.compute_stream)?;
-
-        launch_shared_expert(
+        let s = rt.compute_stream;
+        enqueue_decode_moe_readback_dtoh(
             rt,
+            scr,
+            s,
+            fn_in_ptr,
+            top_ids_ptr,
+            top_weights_ptr,
+            num_tokens,
+            d,
+            top_k,
+        )?;
+        scr.readback_ev.record(s)?;
+        enqueue_decode_shared_and_hit_moe_gpu(
             ds41,
             sm89,
             gemm,
+            meta,
             layer_idx,
             layer_dense,
             lora,
+            experts,
+            scr,
+            s,
+            fn_in_ptr,
+            top_ids_ptr,
+            top_weights_ptr,
+            delta_out_ptr,
+            num_tokens,
+            xn_already_q8_1,
+            decode_scr_xn,
+            decode_scr_aux,
+            stamp_cfg,
+        )?;
+        return finish_decode_moe_after_readback(
+            rt,
+            ds41,
+            meta,
+            layer_idx,
+            experts,
             scr,
             fn_in_ptr,
             delta_out_ptr,
             num_tokens,
-            shared_ff,
-            shexp_limit,
-        )?;
-        if let Some((st_dst, st_base)) = stamp_cfg {
-            ds41.launch_record_globaltimer_u64(rt.compute_stream, st_dst, st_base + 5)?;
-        }
-
-        let gp = carve_group_scratch(scr.group_scratch_gpu.dev_ptr(), max_groups, n_entries);
-        ds41.launch_dspark_build_groups(
-            rt.compute_stream,
-            Ds41DSparkBuildGroupsParams {
-                top_ids: top_ids_ptr,
-                top_weights: Some(top_weights_ptr),
-                expert_ptrs: Some(layer_expert_ptrs),
-                rate_buckets: Some(layer_rate_buckets),
-                grp_ptr_out: gp.grp_ptr,
-                grp_eid_out: Some(gp.grp_eid),
-                grp_bucket_out: Some(gp.grp_bkt),
-                grp_start_out: gp.grp_start,
-                n_groups_out: gp.n_groups,
-                ent_tok_out: gp.ent_tok,
-                ent_weights_out: Some(gp.ent_wts),
-                out_to_zero: None,
-                num_tokens: num_tokens as u32,
-                top_k: top_k as u32,
-                num_experts: ne as u32,
-                out_zero_floats: 0,
-            },
-        )?;
-        if let Some((st_dst, st_base)) = stamp_cfg {
-            ds41.launch_record_globaltimer_u64(rt.compute_stream, st_dst, st_base + 6)?;
-        }
-        ds41.launch_exl3_grouped_gu_swiglu_gemv(
-            rt.compute_stream,
-            Ds41Exl3GroupedGuSwigluParams {
-                rate_descs: experts.rate_descs_gpu.dev_ptr(),
-                expert_ptrs: Some(layer_expert_ptrs),
-                rate_buckets: Some(layer_rate_buckets),
-                grp_ptr: Some(gp.grp_ptr),
-                grp_eid: Some(gp.grp_eid),
-                grp_bucket: Some(gp.grp_bkt),
-                grp_start: gp.grp_start,
-                n_groups_ptr: Some(gp.n_groups),
-                ent_tok: Some(gp.ent_tok),
-                ent_dst: None,
-                x: fn_in_ptr,
-                inter_out: gp.inter,
-                n_embd: d as u32,
-                n_ff: moe_ff as u32,
-                num_experts: ne as u32,
-                num_rate_descs: experts.rate_descs_host.len() as u32,
-                max_groups: max_groups as u32,
-                max_entries_per_group: num_tokens as u32,
-                swiglu_limit: exl3_limit,
-            },
-        )?;
-        ds41.launch_exl3_grouped_down_accum_gemv(
-            rt.compute_stream,
-            Ds41Exl3GroupedDownParams {
-                rate_descs: experts.rate_descs_gpu.dev_ptr(),
-                expert_ptrs: Some(layer_expert_ptrs),
-                rate_buckets: Some(layer_rate_buckets),
-                grp_ptr: Some(gp.grp_ptr),
-                grp_eid: Some(gp.grp_eid),
-                grp_bucket: Some(gp.grp_bkt),
-                grp_start: gp.grp_start,
-                n_groups_ptr: Some(gp.n_groups),
-                ent_src: None,
-                ent_tok: Some(gp.ent_tok),
-                ent_weights: Some(gp.ent_wts),
-                inter_in: gp.inter,
-                out: delta_out_ptr,
-                n_embd: d as u32,
-                n_ff: moe_ff as u32,
-                num_experts: ne as u32,
-                num_rate_descs: experts.rate_descs_host.len() as u32,
-                max_groups: max_groups as u32,
-                max_entries_per_group: num_tokens as u32,
-                atomic_accum: true,
-            },
-        )?;
-        if let Some((st_dst, st_base)) = stamp_cfg {
-            ds41.launch_record_globaltimer_u64(rt.compute_stream, st_dst, st_base + 7)?;
-        }
-
-        let t_rb = Instant::now();
-        scr.readback_ev.synchronize()?;
-        experts.decode_readback_ns = experts
-            .decode_readback_ns
-            .saturating_add(t_rb.elapsed().as_nanos() as u64);
-        let mut cold_groups: BTreeMap<usize, Vec<(usize, f32)>> = BTreeMap::new();
-        let mut routed_eids: Vec<usize> = Vec::with_capacity(n_entries);
-        let mut hit_eids = [0usize; 128];
-        let mut n_hit_unique = 0usize;
-        let mut layer_hit_lookups = 0u64;
-        let mut layer_miss_lookups = 0u64;
-        {
-            let rb_bytes = scr.readback_host.as_bytes();
-            for idx in 0..n_entries {
-                let tok = idx / top_k;
-                let id_b = &rb_bytes[rb_ids_off + idx * 4..rb_ids_off + (idx + 1) * 4];
-                let wt_b = &rb_bytes[rb_wts_off + idx * 4..rb_wts_off + (idx + 1) * 4];
-                let eid_i32 = i32::from_le_bytes([id_b[0], id_b[1], id_b[2], id_b[3]]);
-                let wt = f32::from_le_bytes([wt_b[0], wt_b[1], wt_b[2], wt_b[3]]);
-                if eid_i32 < 0 || (eid_i32 as usize) >= ne {
-                    continue;
-                }
-                let eid = eid_i32 as usize;
-                routed_eids.push(eid);
-                let is_res = experts.expert_ptrs_shadow[layer_idx * ne + eid] != 0;
-                if is_res {
-                    experts.total_hits += 1;
-                    experts.decode_hits += 1;
-                    layer_hit_lookups += 1;
-                    if n_hit_unique < hit_eids.len() && !hit_eids[..n_hit_unique].contains(&eid) {
-                        hit_eids[n_hit_unique] = eid;
-                        n_hit_unique += 1;
-                    }
-                } else {
-                    experts.total_misses += 1;
-                    experts.decode_misses += 1;
-                    layer_miss_lookups += 1;
-                    cold_groups.entry(eid).or_default().push((tok, wt));
-                }
-            }
-        }
-        experts.decode_hit_experts = experts
-            .decode_hit_experts
-            .saturating_add(n_hit_unique as u64);
-        if let Some(c) = experts.layer_decode_vram_hits.get_mut(layer_idx) {
-            *c = c.saturating_add(layer_hit_lookups);
-        }
-        if let Some(c) = experts.layer_total_vram_hits.get_mut(layer_idx) {
-            *c = c.saturating_add(layer_hit_lookups);
-        }
-        let mut hit_exl3_bytes = 0u64;
-        for &eid in &hit_eids[..n_hit_unique] {
-            let bkt = experts.rate_buckets_host[layer_idx * ne + eid] as usize;
-            hit_exl3_bytes =
-                hit_exl3_bytes.saturating_add(u64::from(experts.rate_descs_host[bkt].total_bytes));
-        }
-
-        if !cold_groups.is_empty() {
-            if is_cancelled(cancel) {
-                scr.drain_staging();
-                return Err(ModelError::Cancelled);
-            }
-            experts.layer_calls[layer_idx] = experts.layer_calls[layer_idx].saturating_add(1);
-            let lc = experts.layer_calls[layer_idx];
-            let mut ram_misses: Vec<RamMiss> = Vec::new();
-            let mut fileg_misses: Vec<FilegMiss> = Vec::new();
-
-            for (eid, entries) in cold_groups {
-                let flat = layer_idx * ne + eid;
-                let recurring = experts.last_miss_step[flat] > 0
-                    && lc.saturating_sub(experts.last_miss_step[flat]) <= 4;
-                experts.last_miss_step[flat] = lc;
-                let coord = experts.expert_store.locate(layer_idx, eid)?;
-                if experts.expert_store.is_chunk_mapped(coord.chunk_idx) {
-                    let score = entries.len() * 2 + usize::from(recurring);
-                    ram_misses.push(RamMiss {
-                        eid,
-                        entries,
-                        score,
-                    });
-                } else {
-                    let (path, file_offset, entry_bytes) =
-                        experts.disk_fallback.resolve_path_span(layer_idx, eid)?;
-                    fileg_misses.push(FilegMiss {
-                        eid,
-                        entries,
-                        path,
-                        file_offset,
-                        entry_bytes,
-                    });
-                }
-            }
-
-            ram_misses
-                .sort_unstable_by(|a, b| b.score.cmp(&a.score).then_with(|| a.eid.cmp(&b.eid)));
-            let n_pcie = if ram_misses.is_empty() {
-                0
-            } else if ram_misses.len() == 1 {
-                usize::from(num_tokens > 1 || fileg_misses.is_empty())
-            } else {
-                ((ram_misses.len() * 62) + 50) / 100
-            };
-            let cpu_list = ram_misses.split_off(n_pcie);
-            let pcie_list = ram_misses;
-
-            fileg_misses.sort_unstable_by(|a, b| {
-                a.path
-                    .cmp(&b.path)
-                    .then_with(|| a.file_offset.cmp(&b.file_offset))
-                    .then_with(|| a.eid.cmp(&b.eid))
-            });
-
-            let host_x = if !cpu_list.is_empty() {
-                let rb_bytes = scr.readback_host.as_bytes();
-                let mut hx = vec![0.0f32; num_tokens * d];
-                for (i, &c) in rb_bytes[rb_fn_off..rb_fn_off + num_tokens * d * 4]
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .enumerate()
-                {
-                    hx[i] = f32::from_le_bytes(c);
-                }
-                hx
-            } else {
-                Vec::new()
-            };
-
-            let [fg0, fg1] = &mut scr.fileg_host;
-            let fileg_dma_ev = &scr.fileg_dma_ev;
-            let fileg_in_use = &mut scr.fileg_in_use;
-            let staging_banks = &mut scr.staging_banks;
-            let next_bank = &mut scr.next_bank;
-            let cold_out_host = &mut scr.cold_out_host;
-            let cold_upload_ev = &scr.cold_upload_ev;
-            let cold_upload_in_flight = &mut scr.cold_upload_in_flight;
-            let pair_sum_gpu = &scr.pair_sum_gpu;
-            let pair_weights_gpu = &scr.pair_weights_gpu;
-
-            let first_pcie_len = pcie_list.len().min(2 * DS41_STAGE_SLOTS_PER_BANK);
-            let (pcie_first, pcie_rest) = pcie_list.split_at(first_pcie_len);
-            let n_cpu_experts = cpu_list.len() as u64;
-            let mut pcie_evicted_to_disk = 0usize;
-            let mut pcie_ns_accum = 0u64;
-            let mut cpu_ns_accum = 0u64;
-            let mut fileg_ns_accum = 0u64;
-            let direct_pool = Arc::clone(experts.disk_fallback.direct_pool());
-
-            let wave0_loaded_end = {
-                let initial_g0 = if !fileg_misses.is_empty() {
-                    let t_fg0_sub = Instant::now();
-                    let w0_end = fileg_misses.len().min(DS41_FILEG_SLOTS_PER_BANK);
-                    if fileg_in_use[0] {
-                        fileg_dma_ev[0].synchronize()?;
-                        fileg_in_use[0] = false;
-                    }
-                    let spans = make_fileg_spans(&fileg_misses[..w0_end], blob_stride);
-                    let guard = fg0.read_spans_direct_async(&direct_pool, &spans, 16)?;
-                    fileg_ns_accum =
-                        fileg_ns_accum.saturating_add(t_fg0_sub.elapsed().as_nanos() as u64);
-                    Some((guard, w0_end, t_fg0_sub))
-                } else {
-                    None
-                };
-
-                if !pcie_first.is_empty() {
-                    let t_p0 = Instant::now();
-                    let fg_before = fileg_misses.len();
-                    let r0 = stream_ram_misses_to_gpu(
-                        rt,
-                        ds41,
-                        experts,
-                        staging_banks,
-                        next_bank,
-                        layer_idx,
-                        fn_in_ptr,
-                        gp.inter,
-                        delta_out_ptr,
-                        max_entries,
-                        max_blob,
-                        d,
-                        moe_ff,
-                        ne,
-                        exl3_limit,
-                        pcie_first,
-                        &mut fileg_misses,
-                        false,
-                        cancel,
-                    );
-                    if let Err(e) = r0 {
-                        if let Some((guard, _, _)) = initial_g0 {
-                            let _ = guard.wait();
-                        }
-                        return Err(e);
-                    }
-                    pcie_evicted_to_disk += fileg_misses.len().saturating_sub(fg_before);
-                    pcie_ns_accum = pcie_ns_accum.saturating_add(t_p0.elapsed().as_nanos() as u64);
-                }
-
-                if !cpu_list.is_empty() {
-                    if is_cancelled(cancel) {
-                        if let Some((guard, _, _)) = initial_g0 {
-                            let _ = guard.wait();
-                        }
-                        drain_staging_banks(staging_banks);
-                        drain_fileg_dma(fileg_dma_ev, fileg_in_use);
-                        return Err(ModelError::Cancelled);
-                    }
-                    let t_cpu = Instant::now();
-                    if *cold_upload_in_flight {
-                        if !cold_upload_ev.query_ready()? {
-                            cold_upload_ev.synchronize()?;
-                        }
-                        *cold_upload_in_flight = false;
-                    }
-                    let cpu_vec: Vec<(usize, Vec<(usize, f32)>)> =
-                        cpu_list.into_iter().map(|m| (m.eid, m.entries)).collect();
-                    let mut cold_out = vec![0.0f32; num_tokens * d];
-                    dispatch_cold_experts_bell(
-                        experts,
-                        layer_idx,
-                        d,
-                        moe_ff,
-                        exl3_limit,
-                        &host_x,
-                        &cpu_vec,
-                        &mut cold_out,
-                    )?;
-                    let n_floats = num_tokens * d;
-                    write_f32_le(&cold_out, &mut cold_out_host.as_bytes_mut()[..n_floats * 4]);
-                    rt.copy_dtod_async(
-                        pair_sum_gpu.dev_ptr(),
-                        delta_out_ptr,
-                        n_floats * 4,
-                        rt.compute_stream,
-                    )?;
-                    rt.copy_htod_pinned_async(
-                        pair_sum_gpu.dev_ptr() + (n_floats * 4) as u64,
-                        cold_out_host,
-                        0,
-                        n_floats * 4,
-                        rt.compute_stream,
-                    )?;
-                    cold_upload_ev.record(rt.compute_stream)?;
-                    *cold_upload_in_flight = true;
-
-                    ds41.launch_hc_pre_f32(
-                        rt.compute_stream,
-                        Ds41HcPreParams {
-                            x_state: pair_sum_gpu.dev_ptr(),
-                            hc_pre: pair_weights_gpu.dev_ptr(),
-                            x_collapsed_out: delta_out_ptr,
-                            num_tokens: 1,
-                            hidden_size: n_floats as u32,
-                            hc_count: 2,
-                        },
-                    )?;
-                    cpu_ns_accum = cpu_ns_accum.saturating_add(t_cpu.elapsed().as_nanos() as u64);
-                }
-
-                if !pcie_rest.is_empty() {
-                    let t_p1 = Instant::now();
-                    let fg_before = fileg_misses.len();
-                    let r1 = stream_ram_misses_to_gpu(
-                        rt,
-                        ds41,
-                        experts,
-                        staging_banks,
-                        next_bank,
-                        layer_idx,
-                        fn_in_ptr,
-                        gp.inter,
-                        delta_out_ptr,
-                        max_entries,
-                        max_blob,
-                        d,
-                        moe_ff,
-                        ne,
-                        exl3_limit,
-                        pcie_rest,
-                        &mut fileg_misses,
-                        false,
-                        cancel,
-                    );
-                    if let Err(e) = r1 {
-                        if let Some((guard, _, _)) = initial_g0 {
-                            let _ = guard.wait();
-                        }
-                        return Err(e);
-                    }
-                    pcie_evicted_to_disk += fileg_misses.len().saturating_sub(fg_before);
-                    pcie_ns_accum = pcie_ns_accum.saturating_add(t_p1.elapsed().as_nanos() as u64);
-                }
-
-                if let Some((guard, w0_end, t_fg0_sub)) = initial_g0 {
-                    let t_wait = Instant::now();
-                    let _ = guard.wait()?;
-                    fileg_ns_accum =
-                        fileg_ns_accum.saturating_add(t_wait.elapsed().as_nanos() as u64);
-                    experts
-                        .disk_fallback
-                        .record_disk_reads(w0_end as u64, t_fg0_sub.elapsed().as_nanos() as u64);
-                    Some(w0_end)
-                } else {
-                    None
-                }
-            };
-
-            if !fileg_misses.is_empty() {
-                let t_fg = Instant::now();
-                drain_fileg_waves(
-                    rt,
-                    ds41,
-                    experts,
-                    staging_banks,
-                    next_bank,
-                    fg0,
-                    fg1,
-                    fileg_dma_ev,
-                    fileg_in_use,
-                    wave0_loaded_end,
-                    layer_idx,
-                    fn_in_ptr,
-                    gp.inter,
-                    delta_out_ptr,
-                    max_entries,
-                    max_blob,
-                    blob_stride,
-                    d,
-                    moe_ff,
-                    ne,
-                    exl3_limit,
-                    &fileg_misses,
-                    16,
-                    false,
-                    cancel,
-                )?;
-                fileg_ns_accum = fileg_ns_accum.saturating_add(t_fg.elapsed().as_nanos() as u64);
-            }
-
-            let disk_lookups: u64 = fileg_misses.iter().map(|m| m.entries.len() as u64).sum();
-            let ram_lookups = layer_miss_lookups.saturating_sub(disk_lookups);
-            if let Some(c) = experts.layer_decode_ram_hits.get_mut(layer_idx) {
-                *c = c.saturating_add(ram_lookups);
-            }
-            if let Some(c) = experts.layer_decode_disk_misses.get_mut(layer_idx) {
-                *c = c.saturating_add(disk_lookups);
-            }
-            if let Some(c) = experts.layer_total_ram_hits.get_mut(layer_idx) {
-                *c = c.saturating_add(ram_lookups);
-            }
-            if let Some(c) = experts.layer_total_disk_misses.get_mut(layer_idx) {
-                *c = c.saturating_add(disk_lookups);
-            }
-            if let Some(c) = experts.layer_disk_fallback_ns.get_mut(layer_idx) {
-                *c = c.saturating_add(fileg_ns_accum);
-            }
-            experts.decode_pcie_experts = experts
-                .decode_pcie_experts
-                .saturating_add(pcie_list.len().saturating_sub(pcie_evicted_to_disk) as u64);
-            experts.decode_cpu_experts = experts.decode_cpu_experts.saturating_add(n_cpu_experts);
-            experts.decode_fileg_experts = experts
-                .decode_fileg_experts
-                .saturating_add(fileg_misses.len() as u64);
-            experts.decode_pcie_ns = experts.decode_pcie_ns.saturating_add(pcie_ns_accum);
-            experts.decode_cpu_ns = experts.decode_cpu_ns.saturating_add(cpu_ns_accum);
-            experts.decode_fileg_ns = experts.decode_fileg_ns.saturating_add(fileg_ns_accum);
-        }
-
-        maybe_promote_hot_misses(rt, experts, layer_idx, &routed_eids)?;
-        if let Some((st_dst, st_base)) = stamp_cfg {
-            ds41.launch_record_globaltimer_u64(rt.compute_stream, st_dst, st_base + 8)?;
-        }
-        return Ok(hit_exl3_bytes);
+            stamp_cfg,
+            cancel,
+        );
     }
 
     let rb_ids_off = 0usize;
@@ -1453,8 +1652,8 @@ pub fn execute_layer_shared_and_hybrid_moe(
     )?;
     scr.readback_ev.record(rt.compute_stream)?;
 
-    launch_shared_expert(
-        rt,
+    launch_shared_expert_on_stream(
+        rt.compute_stream,
         ds41,
         sm89,
         gemm,
@@ -1467,6 +1666,9 @@ pub fn execute_layer_shared_and_hybrid_moe(
         num_tokens,
         shared_ff,
         shexp_limit,
+        false,
+        None,
+        None,
     )?;
 
     let gp = carve_group_scratch(scr.group_scratch_gpu.dev_ptr(), max_groups, n_entries);
@@ -1760,8 +1962,8 @@ fn execute_prefill_cold_experts_double_buffered(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn launch_shared_expert(
-    rt: &Arc<CudaRuntime>,
+fn launch_shared_expert_on_stream(
+    s: CuStream,
     ds41: &DeepSeekV4Kernels,
     sm89: &Sm89Kernels,
     gemm: &NvrtcGemmBackend,
@@ -1774,72 +1976,153 @@ fn launch_shared_expert(
     num_tokens: usize,
     shared_ff: usize,
     shexp_limit: f32,
+    xn_already_q8_1: bool,
+    decode_scr_xn: Option<Ds41DecodeScratchSlice>,
+    decode_scr_aux: Option<Ds41DecodeScratchSlice>,
 ) -> Result<(), ModelError> {
-    let s = rt.compute_stream;
-    launch_dense_linear_f32(
+    let has_gu_lora = lora.get(layer_idx, DenseLoraTarget::ShexpGate).is_some()
+        || lora.get(layer_idx, DenseLoraTarget::ShexpUp).is_some();
+    let gw = layer_dense.ffn_gate_shexp;
+    let uw = layer_dense.ffn_up_shexp;
+    let mut fused_gu_done = false;
+
+    if num_tokens <= 8
+        && !has_gu_lora
+        && gw.in_dim == uw.in_dim
+        && gw.out_dim == shared_ff
+        && uw.out_dim == shared_ff
+        && gw.dtype == uw.dtype
+        && let Some(dscr) = decode_scr_xn
+        && ds41_q8_1_scratch_offsets(num_tokens, gw.in_dim).1 <= dscr.q8_bytes
+    {
+        match gw.dtype {
+            Ds41MatrixDType::Q6K if gw.in_dim.is_multiple_of(256) => {
+                if !xn_already_q8_1 {
+                    quantize_decode_x_q8_1(s, ds41, fn_in_ptr, num_tokens, gw.in_dim, false, dscr)?;
+                }
+                ds41.launch_gemv_gate_up_clamped_swiglu_q6_k_q8_1(
+                    s,
+                    Ds41GemvGateUpSwigluQ81Params {
+                        q8_scratch: dscr.q8_ptr,
+                        q8_scratch_bytes: dscr.q8_bytes,
+                        w_gate: gw.ptr,
+                        w_up: uw.ptr,
+                        inter_out: scr.shexp_inter_gpu.dev_ptr(),
+                        m: num_tokens as u32,
+                        n: shared_ff as u32,
+                        k: gw.in_dim as u32,
+                        limit: shexp_limit,
+                    },
+                )?;
+                fused_gu_done = true;
+            }
+            Ds41MatrixDType::Q8_0 if gw.in_dim.is_multiple_of(32) => {
+                if !xn_already_q8_1 {
+                    quantize_decode_x_q8_1(s, ds41, fn_in_ptr, num_tokens, gw.in_dim, false, dscr)?;
+                }
+                ds41.launch_gemv_gate_up_clamped_swiglu_q8_0_q8_1(
+                    s,
+                    Ds41GemvGateUpSwigluQ81Params {
+                        q8_scratch: dscr.q8_ptr,
+                        q8_scratch_bytes: dscr.q8_bytes,
+                        w_gate: gw.ptr,
+                        w_up: uw.ptr,
+                        inter_out: scr.shexp_inter_gpu.dev_ptr(),
+                        m: num_tokens as u32,
+                        n: shared_ff as u32,
+                        k: gw.in_dim as u32,
+                        limit: shexp_limit,
+                    },
+                )?;
+                fused_gu_done = true;
+            }
+            _ => {}
+        }
+    }
+
+    if !fused_gu_done {
+        let mut q8_ready = xn_already_q8_1;
+        if !q8_ready
+            && num_tokens <= 8
+            && matches!(gw.dtype, Ds41MatrixDType::Q6K | Ds41MatrixDType::Q8_0)
+            && gw.in_dim.is_multiple_of(32)
+            && let Some(dscr) = decode_scr_xn
+            && ds41_q8_1_scratch_offsets(num_tokens, gw.in_dim).1 <= dscr.q8_bytes
+        {
+            quantize_decode_x_q8_1(s, ds41, fn_in_ptr, num_tokens, gw.in_dim, false, dscr)?;
+            q8_ready = true;
+        }
+        launch_dense_linear_with_q8_1(
+            s,
+            ds41,
+            sm89,
+            gemm,
+            q8_ready,
+            fn_in_ptr,
+            gw,
+            scr.shexp_gate_gpu.dev_ptr(),
+            num_tokens,
+            decode_scr_xn,
+            None,
+        )?;
+        apply_lora_if_present(
+            s,
+            ds41,
+            lora,
+            layer_idx,
+            DenseLoraTarget::ShexpGate,
+            fn_in_ptr,
+            scr.shexp_gate_gpu.dev_ptr(),
+            num_tokens,
+        )?;
+
+        launch_dense_linear_with_q8_1(
+            s,
+            ds41,
+            sm89,
+            gemm,
+            q8_ready,
+            fn_in_ptr,
+            uw,
+            scr.shexp_up_gpu.dev_ptr(),
+            num_tokens,
+            decode_scr_xn,
+            None,
+        )?;
+        apply_lora_if_present(
+            s,
+            ds41,
+            lora,
+            layer_idx,
+            DenseLoraTarget::ShexpUp,
+            fn_in_ptr,
+            scr.shexp_up_gpu.dev_ptr(),
+            num_tokens,
+        )?;
+
+        ds41.launch_clamped_swiglu_f32(
+            s,
+            Ds41ClampedSwigluParams {
+                gate: scr.shexp_gate_gpu.dev_ptr(),
+                up: scr.shexp_up_gpu.dev_ptr(),
+                out: scr.shexp_inter_gpu.dev_ptr(),
+                n: (num_tokens * shared_ff) as u32,
+                limit: shexp_limit,
+            },
+        )?;
+    }
+
+    launch_dense_linear_with_q8_1(
         s,
         ds41,
         sm89,
         gemm,
-        fn_in_ptr,
-        layer_dense.ffn_gate_shexp,
-        scr.shexp_gate_gpu.dev_ptr(),
-        num_tokens,
-        None,
-    )?;
-    apply_lora_if_present(
-        s,
-        ds41,
-        lora,
-        layer_idx,
-        DenseLoraTarget::ShexpGate,
-        fn_in_ptr,
-        scr.shexp_gate_gpu.dev_ptr(),
-        num_tokens,
-    )?;
-
-    launch_dense_linear_f32(
-        s,
-        ds41,
-        sm89,
-        gemm,
-        fn_in_ptr,
-        layer_dense.ffn_up_shexp,
-        scr.shexp_up_gpu.dev_ptr(),
-        num_tokens,
-        None,
-    )?;
-    apply_lora_if_present(
-        s,
-        ds41,
-        lora,
-        layer_idx,
-        DenseLoraTarget::ShexpUp,
-        fn_in_ptr,
-        scr.shexp_up_gpu.dev_ptr(),
-        num_tokens,
-    )?;
-
-    ds41.launch_clamped_swiglu_f32(
-        s,
-        Ds41ClampedSwigluParams {
-            gate: scr.shexp_gate_gpu.dev_ptr(),
-            up: scr.shexp_up_gpu.dev_ptr(),
-            out: scr.shexp_inter_gpu.dev_ptr(),
-            n: (num_tokens * shared_ff) as u32,
-            limit: shexp_limit,
-        },
-    )?;
-
-    launch_dense_linear_f32(
-        s,
-        ds41,
-        sm89,
-        gemm,
+        false,
         scr.shexp_inter_gpu.dev_ptr(),
         layer_dense.ffn_down_shexp,
         shexp_dst_ptr,
         num_tokens,
+        decode_scr_aux,
         None,
     )?;
     apply_lora_if_present(
@@ -1856,7 +2139,7 @@ fn launch_shared_expert(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn dispatch_cold_experts_bell(
+fn dispatch_cold_experts_bell_with_tmp(
     experts: &mut Ds41HybridExperts,
     layer_idx: usize,
     hidden_size: usize,
@@ -1865,10 +2148,10 @@ fn dispatch_cold_experts_bell(
     host_x: &[f32],
     cold_groups: &[(usize, Vec<(usize, f32)>)],
     cold_out: &mut [f32],
+    tmp: &mut [f32],
 ) -> Result<(), ModelError> {
     let max_rows_per_wave = (experts.bell.payload_elems() / (2 * hidden_size)).max(1);
     let input_half_elems = max_rows_per_wave * hidden_size;
-    let mut tmp = vec![0.0f32; hidden_size];
 
     let mut g_idx = 0usize;
     while g_idx < cold_groups.len() {
@@ -1912,7 +2195,7 @@ fn dispatch_cold_experts_bell(
                     for (bi, &(tok, wt)) in slice.iter().enumerate() {
                         experts
                             .bell
-                            .read_payload_f32(input_half_elems + bi * hidden_size, &mut tmp)?;
+                            .read_payload_f32(input_half_elems + bi * hidden_size, tmp)?;
                         let dst = &mut cold_out[tok * hidden_size..(tok + 1) * hidden_size];
                         for d in 0..hidden_size {
                             dst[d] += wt * tmp[d];
@@ -1962,7 +2245,7 @@ fn dispatch_cold_experts_bell(
                 for (bi, (tok, wt)) in mapped.into_iter().enumerate() {
                     experts
                         .bell
-                        .read_payload_f32(out_base + bi * hidden_size, &mut tmp)?;
+                        .read_payload_f32(out_base + bi * hidden_size, tmp)?;
                     let dst = &mut cold_out[tok * hidden_size..(tok + 1) * hidden_size];
                     for d in 0..hidden_size {
                         dst[d] += wt * tmp[d];
