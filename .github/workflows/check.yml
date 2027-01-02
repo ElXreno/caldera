@@ -21,16 +21,20 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h /
+      - uses: wimpysworld/nothing-but-nix@b2574ec1cf1462bee0a34de0fb6ff11ad3c43cb2 # v12
+        with:
+          nix-permission-edict: true
+          hatchet-protocol: carve
 
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
           extra_nix_config: |
+            build-dir = /nix/_build
             max-jobs = auto
             cores = 0
+
+      - name: Create Nix build directory
+        run: sudo mkdir -p /nix/_build
 
       - uses: Mic92/hestia@3810628b712e04690a9b526954d6036ed3240410 # v3.2.0
         with:
