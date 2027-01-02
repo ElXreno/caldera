@@ -3328,7 +3328,9 @@ mod tests {
 
     #[test]
     fn host_token_embd_demand_lru_matches_pinned_across_f16_q8_0_and_q6k() {
-        let rt = CudaRuntime::new(0).expect("cuda runtime");
+        let Ok(rt) = CudaRuntime::new(0) else {
+            return;
+        };
         let direct_pool = DirectReadPool::with_workers_arc(4).expect("direct pool");
         let vocab_size = 24usize;
         let hidden_size = 256usize;

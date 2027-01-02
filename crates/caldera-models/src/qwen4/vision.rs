@@ -938,7 +938,9 @@ mod tests {
 
     #[test]
     fn qwen3vl_vision_open_on_demand_matches_eager_bit_for_bit() {
-        let rt = CudaRuntime::new(0).unwrap();
+        let Ok(rt) = CudaRuntime::new(0) else {
+            return;
+        };
         let gemm = NvrtcGemmBackend::new(&rt, None).unwrap();
         let broker = VramBroker::new(
             &rt,
