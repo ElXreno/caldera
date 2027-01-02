@@ -404,8 +404,8 @@ impl CpuDenseGqaRef {
                     let q_slice = &q[qh * hd..(qh + 1) * hd];
                     let mut scores = Vec::with_capacity(kv_len);
                     let mut max_s = f32::NEG_INFINITY;
-                    for t in 0..kv_len {
-                        let k_slice = &self.k_cache[l][t][kvh * hd..(kvh + 1) * hd];
+                    for k_row in self.k_cache[l].iter().take(kv_len) {
+                        let k_slice = &k_row[kvh * hd..(kvh + 1) * hd];
                         let mut dot = 0.0f32;
                         for d in 0..hd {
                             dot += q_slice[d] * k_slice[d];

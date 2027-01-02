@@ -1118,13 +1118,11 @@ fn execute_shared_wave(
     let down_tail = n_total_threads;
 
     let q8_job_total = scratch.q8_jobs.len();
-    for s in 0..q8_job_total {
-        let qsync = &st.q8_sync[s];
+    for qsync in st.q8_sync.iter().take(q8_job_total) {
         qsync.ready.0.store(0, Ordering::Relaxed);
         qsync.all_finite.0.store(1, Ordering::Relaxed);
     }
-    for e in 0..n_experts {
-        let sync = &st.expert_sync[e];
+    for sync in st.expert_sync.iter().take(n_experts) {
         sync.up_left.0.store(up_parts as u32, Ordering::Relaxed);
         sync.ready.0.store(0, Ordering::Relaxed);
         sync.active_len.0.store(0, Ordering::Relaxed);
@@ -1700,8 +1698,7 @@ fn service_registered_source(
             }
 
             candidates.clear();
-            for idx in 0..num_tasks {
-                let task = &mut ctrl.tasks[idx];
+            for (idx, task) in ctrl.tasks.iter_mut().enumerate().take(num_tasks) {
                 let mut total_be = 0u32;
                 for &(eid, cnt) in &eid_counts[..eid_unique] {
                     if eid == task.expert_id {

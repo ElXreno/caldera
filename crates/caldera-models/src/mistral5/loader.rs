@@ -2765,8 +2765,12 @@ impl Mistral5Model {
 
         let needed_pages = token_count.div_ceil(self.kv_layout.tokens_per_page);
         let mut sdsa_pages = Vec::with_capacity(self.n_sdsa * needed_pages);
-        for l in 0..self.n_sdsa {
-            let handles = &self.seq_states[seq_slot].page_handles[l];
+        for (l, handles) in self.seq_states[seq_slot]
+            .page_handles
+            .iter()
+            .enumerate()
+            .take(self.n_sdsa)
+        {
             if handles.len() < needed_pages {
                 return Err(ModelError::InvalidConfig(format!(
                     "seq_slot {seq_slot} layer {l} has {} pages < needed {needed_pages}",
@@ -2924,8 +2928,12 @@ impl Mistral5Model {
         let needed_pages = token_count.div_ceil(self.kv_layout.tokens_per_page);
         let page_bytes = self.kv_layout.page_bytes;
         let mut sdsa_pages = Vec::with_capacity(self.n_sdsa * needed_pages);
-        for l in 0..self.n_sdsa {
-            let handles = &self.seq_states[seq_slot].page_handles[l];
+        for (l, handles) in self.seq_states[seq_slot]
+            .page_handles
+            .iter()
+            .enumerate()
+            .take(self.n_sdsa)
+        {
             if handles.len() < needed_pages {
                 return Err(ModelError::InvalidConfig(format!(
                     "seq_slot {seq_slot} layer {l} has {} pages < needed {needed_pages}",
@@ -3120,8 +3128,12 @@ impl Mistral5Model {
             return Ok(false);
         }
         let needed_pages = target_pos / page_toks;
-        for l in 0..self.n_sdsa {
-            if self.seq_states[seq_slot].page_handles[l].len() < needed_pages {
+        for handles in self.seq_states[seq_slot]
+            .page_handles
+            .iter()
+            .take(self.n_sdsa)
+        {
+            if handles.len() < needed_pages {
                 return Ok(false);
             }
         }
@@ -3191,8 +3203,11 @@ impl Mistral5Model {
         }
         let needed_pages = target_pos / page_toks;
         let mut src_pages = Vec::with_capacity(self.n_sdsa * needed_pages);
-        for l in 0..self.n_sdsa {
-            let handles = &self.seq_states[src_slot].page_handles[l];
+        for handles in self.seq_states[src_slot]
+            .page_handles
+            .iter()
+            .take(self.n_sdsa)
+        {
             if handles.len() < needed_pages {
                 return Ok(false);
             }
@@ -3400,11 +3415,16 @@ impl Mistral5Model {
                 )));
             }
         }
-        for l in 0..self.n_sdsa {
-            if self.seq_states[seq_slot].page_handles[l].len() < keep_pages {
+        for (l, handles) in self.seq_states[seq_slot]
+            .page_handles
+            .iter()
+            .enumerate()
+            .take(self.n_sdsa)
+        {
+            if handles.len() < keep_pages {
                 return Err(ModelError::InvalidConfig(format!(
                     "seq_slot {seq_slot} layer {l} has {} pages < keep_pages {keep_pages}",
-                    self.seq_states[seq_slot].page_handles[l].len()
+                    handles.len()
                 )));
             }
         }

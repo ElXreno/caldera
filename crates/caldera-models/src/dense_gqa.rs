@@ -4089,11 +4089,16 @@ impl PrefixParkable for DenseGqaModel {
             live_seq_len,
             kv_page_tokens,
         )?;
-        for l in 0..num_layers {
-            if keep_pages > backend.seq_slots[seq_slot].layer_pages[l].len() {
+        for (l, layer_pages) in backend.seq_slots[seq_slot]
+            .layer_pages
+            .iter()
+            .enumerate()
+            .take(num_layers)
+        {
+            if keep_pages > layer_pages.len() {
                 return Err(ModelError::InvalidConfig(format!(
                     "restore keep_pages {keep_pages} exceeds allocated layer {l} pages {}",
-                    backend.seq_slots[seq_slot].layer_pages[l].len()
+                    layer_pages.len()
                 )));
             }
         }

@@ -1429,11 +1429,11 @@ impl Ds41DSparkDrafter {
         rt.blocking_sync_compute()?;
         let sl = &mut self.slots[seq_slot];
         for b in 0..DS41_DSPARK_STAGES {
-            for rslot in 0..self.raw_cap {
-                let p = sl.pos_shadow[b][rslot];
+            for pos_slot in sl.pos_shadow[b].iter_mut().take(self.raw_cap) {
+                let p = *pos_slot;
                 if p >= target_len as i32 {
                     let prev = p - self.raw_cap as i32;
-                    sl.pos_shadow[b][rslot] = if prev >= 0 { prev } else { -1 };
+                    *pos_slot = if prev >= 0 { prev } else { -1 };
                 }
             }
             if !sl.swa_buf.is_empty() {

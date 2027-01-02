@@ -2,7 +2,7 @@
   description = "caldera - Single-process pure-Rust LLM inference engine for SM120, SM89, and CPU";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/39b5f66b5e5b20ccd09f8bb68dfb44126068fe94";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
   };
 
   outputs =
@@ -38,9 +38,11 @@
             ./crates
             ./scripts
             (lib.fileset.maybeMissing ./docs)
+            (lib.fileset.maybeMissing ./.github)
+            (lib.fileset.maybeMissing ./renovate.json)
           ];
         }}
-        if rg -n "/mnt/""models|/""home/[a-zA-Z0-9_-]+/|STRAT""A_|\b(SM""OK|KUR""WA|BIM""BA|GRA""TE|smok-rtx""5090m)\b" "$src/crates" "$src/scripts" "$src/AGENTS.md" "$src/README.md" "$src/Cargo.toml" "$src/flake.nix" "$src/nix" $(test -d "$src/docs" && echo "$src/docs"); then
+        if rg -n "/mnt/""models|/""home/[a-zA-Z0-9_-]+/|STRAT""A_|\b(SM""OK|KUR""WA|BIM""BA|GRA""TE|smok-rtx""5090m)\b" "$src/crates" "$src/scripts" "$src/AGENTS.md" "$src/README.md" "$src/Cargo.toml" "$src/flake.nix" "$src/nix" $(test -d "$src/docs" && echo "$src/docs") $(test -d "$src/.github" && echo "$src/.github") $(test -f "$src/renovate.json" && echo "$src/renovate.json"); then
           echo "privacy leak detected" >&2
           exit 1
         fi
@@ -56,7 +58,7 @@
           echo "forbidden blas reference detected" >&2
           exit 1
         fi
-        if rg -Pn '[\x{2014}\x{2013}\x{2026}\x{2018}\x{2019}\x{201c}\x{201d}\x{00a0}]' "$src/crates" "$src/scripts" "$src/AGENTS.md" "$src/README.md" "$src/flake.nix" "$src/nix" $(test -d "$src/docs" && echo "$src/docs"); then
+        if rg -Pn '[\x{2014}\x{2013}\x{2026}\x{2018}\x{2019}\x{201c}\x{201d}\x{00a0}]' "$src/crates" "$src/scripts" "$src/AGENTS.md" "$src/README.md" "$src/flake.nix" "$src/nix" $(test -d "$src/docs" && echo "$src/docs") $(test -d "$src/.github" && echo "$src/.github") $(test -f "$src/renovate.json" && echo "$src/renovate.json"); then
           echo "disallowed unicode typography detected" >&2
           exit 1
         fi

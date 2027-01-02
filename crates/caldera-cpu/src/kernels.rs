@@ -5855,9 +5855,9 @@ pub(crate) unsafe fn mxfp4_sparse_down_colmajor_avx2(
                     }
                 }
 
-                for ti in 0..rem {
+                for (ti, acc_row) in acc.0.iter().enumerate().take(rem) {
                     let dst = out_base.add((t_base + ti) * out_stride + r_base);
-                    let ap = acc.0[ti].as_ptr();
+                    let ap = acc_row.as_ptr();
                     for v in 0..8 {
                         _mm256_storeu_ps(
                             dst.add(v * 8),
@@ -6279,9 +6279,9 @@ pub(crate) unsafe fn mxfp4_sparse_down_colmajor_avx512(
                             _mm512_fmadd_ps(g33, s3, _mm512_load_ps(ap3.add(48))),
                         );
                     }
-                    for ti in 0..4 {
+                    for (ti, acc_row) in acc.0.iter().enumerate() {
                         let dst = out_base.add((t_base + ti) * out_stride + r_base);
-                        let ap = acc.0[ti].as_ptr();
+                        let ap = acc_row.as_ptr();
                         for v in 0..4 {
                             _mm512_storeu_ps(
                                 dst.add(v * 16),
@@ -6383,9 +6383,9 @@ pub(crate) unsafe fn mxfp4_sparse_down_colmajor_avx512(
                             _mm512_fmadd_ps(g23, s3, _mm512_load_ps(ap2.add(48))),
                         );
                     }
-                    for ti in 0..3 {
+                    for (ti, acc_row) in acc.0.iter().enumerate() {
                         let dst = out_base.add((t_base + ti) * out_stride + r_base);
-                        let ap = acc.0[ti].as_ptr();
+                        let ap = acc_row.as_ptr();
                         for v in 0..4 {
                             _mm512_storeu_ps(
                                 dst.add(v * 16),

@@ -850,14 +850,12 @@ impl WarmRamStandby for MuseGlimmerModel {
                 (self.near_kv_cells * self.global_cell_bytes).max(TENSOR_ALIGN),
                 TENSOR_ALIGN,
             );
-            for slot in 0..GLIMMER_MAX_BATCH {
+            for (slot, seq) in self.seqs.iter_mut().enumerate().take(GLIMMER_MAX_BATCH) {
                 for g in 0..global_count {
                     let p_k = slot * (global_count * 2) + g * 2;
                     let p_v = p_k + 1;
-                    self.seqs[slot].global_near_k[g] =
-                        va_base + (rings_end + p_k * near_stride) as u64;
-                    self.seqs[slot].global_near_v[g] =
-                        va_base + (rings_end + p_v * near_stride) as u64;
+                    seq.global_near_k[g] = va_base + (rings_end + p_k * near_stride) as u64;
+                    seq.global_near_v[g] = va_base + (rings_end + p_v * near_stride) as u64;
                 }
             }
             self.sync_device_kv_ptrs()?;

@@ -2602,15 +2602,15 @@ impl Qwen4LoadedStorage {
         }
         self.rt.bind_current_thread()?;
         let mut added = 0usize;
-        for slot_idx in 0..QWEN4_MAX_SLOTS {
+        for slot in self.slots.iter_mut().take(QWEN4_MAX_SLOTS) {
             if added >= target_bytes {
                 break;
             }
             let remaining = target_bytes - added;
-            if let Some(ref mut vmm) = self.slots[slot_idx].kv_vmm {
+            if let Some(ref mut vmm) = slot.kv_vmm {
                 let got = vmm.regrow_slabs(remaining)?;
                 if got > 0 {
-                    self.slots[slot_idx].qsa_idx_pooled_needs_zero = true;
+                    slot.qsa_idx_pooled_needs_zero = true;
                     added += got;
                 }
             }

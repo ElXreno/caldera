@@ -336,8 +336,14 @@ impl Mistral5Model {
 
             while next_block_idx < n_blocks {
                 let mut found_moe: Option<(usize, Mistral5BlockSpec, MoeWeightPtrs)> = None;
-                for i in next_block_idx..n_blocks {
-                    match &self.blocks[i] {
+                for (i, block) in self
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .take(n_blocks)
+                    .skip(next_block_idx)
+                {
+                    match block {
                         BlockWeightPtrs::Gdp {
                             spec, moe: Some(m), ..
                         }

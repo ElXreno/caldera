@@ -1,5 +1,6 @@
 {
   lib,
+  stdenv,
   rustPlatform,
   makeBinaryWrapper,
   pkg-config,
@@ -47,7 +48,7 @@ rustPlatform.buildRustPackage {
     "--test-threads=1"
   ];
   postCheck = ''
-    cargo test --release --offline -p caldera-cli --test host_allocator -- --test-threads=1
+    cargo test -j "$NIX_BUILD_CORES" --target "${stdenv.hostPlatform.rust.rustcTargetSpec}" --release --offline -p caldera-cli --test host_allocator -- --test-threads=1
   '';
   postFixup = ''
     wrapProgram "$out/bin/caldera" \

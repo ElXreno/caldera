@@ -8595,8 +8595,8 @@ impl HybridMoeGgufModel {
             staging[4] = cur_past.saturating_sub(1) as u32;
             let mut cursor = 8usize;
             if !trunk_bt_synced && needed_pages > 0 {
-                for a_idx in 0..n_attn {
-                    let pages = &self.seq_slots[seq_slot].attn_pages[a_idx][..needed_pages];
+                for attn_pages in self.seq_slots[seq_slot].attn_pages.iter().take(n_attn) {
+                    let pages = &attn_pages[..needed_pages];
                     staging[cursor..cursor + needed_pages].copy_from_slice(pages);
                     cursor += needed_pages;
                 }
@@ -10422,11 +10422,16 @@ impl PrefixParkable for HybridMoeGgufModel {
             page_tokens,
         )?;
         let n_attn = self.meta.num_attn_layers();
-        for a_idx in 0..n_attn {
-            if keep_pages > self.seq_slots[seq_slot].attn_pages[a_idx].len() {
+        for (a_idx, attn_pages) in self.seq_slots[seq_slot]
+            .attn_pages
+            .iter()
+            .enumerate()
+            .take(n_attn)
+        {
+            if keep_pages > attn_pages.len() {
                 return Err(ModelError::InvalidConfig(format!(
                     "restore keep_pages {keep_pages} exceeds allocated attn_slot {a_idx} pages {}",
-                    self.seq_slots[seq_slot].attn_pages[a_idx].len()
+                    attn_pages.len()
                 )));
             }
         }

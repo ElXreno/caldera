@@ -851,10 +851,10 @@ impl Ds41PagedKvManager {
         let r2_count = self.slots[seq_slot].r2_hist_pos.len();
         if r2_count > 0 {
             let p_start = target_len.saturating_sub(2);
-            for r2_idx in 0..r2_count {
+            for hist_pos in self.slots[seq_slot].r2_hist_pos.iter().take(r2_count) {
                 for p in p_start..target_len {
                     let hslot = p % DS41_SWA_SLACK;
-                    if self.slots[seq_slot].r2_hist_pos[r2_idx][hslot] != p as i32 {
+                    if hist_pos[hslot] != p as i32 {
                         return Ok(false);
                     }
                 }

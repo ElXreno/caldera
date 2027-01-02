@@ -3263,10 +3263,9 @@ mod tests {
                     let mut any_pos = false;
                     for (t, q8) in q8s.iter().enumerate() {
                         let mut acc = 0.0f64;
-                        for b in 0..n_blocks {
+                        for (b, blk) in q8.blks.iter().enumerate().take(n_blocks) {
                             let base = b * MXFP4_BLOCK_BYTES;
                             let sc = f64::from(e8m0_to_f32(row[base]));
-                            let blk = &q8.blks[b];
                             let d = f64::from(blk.scale);
                             let mut isum = 0.0f64;
                             for i in 0..16 {
