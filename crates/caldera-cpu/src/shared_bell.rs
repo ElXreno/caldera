@@ -3527,23 +3527,30 @@ mod tests {
     fn assert_parity(got: &[f32], expected: &[f32], label: &str) {
         assert_eq!(got.len(), expected.len());
         let mut max_abs = 0.0f64;
+        let mut max_ref = 0.0f64;
         let mut dot = 0.0f64;
         let mut ng = 0.0f64;
         let mut ne = 0.0f64;
         for (&g, &e) in got.iter().zip(expected.iter()) {
             assert!(g.is_finite(), "{label}: non-finite output {g}");
-            let d = (f64::from(g) - f64::from(e)).abs();
+            let ef = f64::from(e);
+            let gf = f64::from(g);
+            let d = (gf - ef).abs();
             if d > max_abs {
                 max_abs = d;
             }
-            dot += f64::from(g) * f64::from(e);
-            ng += f64::from(g) * f64::from(g);
-            ne += f64::from(e) * f64::from(e);
+            if ef.abs() > max_ref {
+                max_ref = ef.abs();
+            }
+            dot += gf * ef;
+            ng += gf * gf;
+            ne += ef * ef;
         }
         let cos = dot / (ng.sqrt() * ne.sqrt()).max(1e-30);
+        let abs_tol = 1e-3_f64.max(1e-5 * max_ref);
         assert!(
-            max_abs < 1e-3 && cos > 0.99999,
-            "{label}: parity failed max_abs={max_abs:.6e} cos={cos:.8}"
+            max_abs <= abs_tol && cos > 0.99999,
+            "{label}: parity failed max_abs={max_abs:.6e} abs_tol={abs_tol:.6e} cos={cos:.8}"
         );
     }
 

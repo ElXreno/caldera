@@ -2276,6 +2276,7 @@ impl Mistral5Model {
                 draft_chain_graphs: HashMap::new(),
                 replay_graphs: HashMap::new(),
                 graph_capture_count: 0,
+                draft_chain_scratch_launches: 0,
                 ring_ev,
                 ring_evs,
                 decode_done_ev,

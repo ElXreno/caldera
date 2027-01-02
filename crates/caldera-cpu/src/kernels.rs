@@ -175,7 +175,7 @@ pub fn has_avx512f() -> bool {
 }
 
 #[inline]
-fn has_avx512_base() -> bool {
+pub(crate) fn has_avx512_base() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         std::arch::is_x86_feature_detected!("avx512f")
@@ -615,7 +615,7 @@ pub(crate) fn mxfp4_matvec_rows_fast(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn mxfp4_matmul_rows_avx2_inner(
+pub(crate) unsafe fn mxfp4_matmul_rows_avx2_inner(
     weights: *const u8,
     row_bytes: usize,
     x_base: *const f32,
@@ -629,6 +629,9 @@ unsafe fn mxfp4_matmul_rows_avx2_inner(
     apply_relu2: bool,
 ) {
     use std::arch::x86_64::*;
+    if n_rows == 0 || batch == 0 {
+        return;
+    }
     let n_blocks = row_bytes / MXFP4_BLOCK_BYTES;
     let lut_x2: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
     unsafe {
@@ -653,8 +656,8 @@ unsafe fn mxfp4_matmul_rows_avx2_inner(
                         if n_blocks <= 32 && r + 2 < n_rows {
                             let pn = weights.add((r + 2) * row_bytes);
                             _mm_prefetch(pn as *const i8, _MM_HINT_T0);
-                            _mm_prefetch(pn.add(128) as *const i8, _MM_HINT_T0);
-                            _mm_prefetch(pn.add(256) as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(pn.wrapping_add(128) as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(pn.wrapping_add(256) as *const i8, _MM_HINT_T0);
                         }
                         let mut acc0 = _mm256_setzero_ps();
                         let mut acc1 = _mm256_setzero_ps();
@@ -724,8 +727,8 @@ unsafe fn mxfp4_matmul_rows_avx2_inner(
                         if n_blocks <= 32 && r + 2 < n_rows {
                             let pn = weights.add((r + 2) * row_bytes);
                             _mm_prefetch(pn as *const i8, _MM_HINT_T0);
-                            _mm_prefetch(pn.add(128) as *const i8, _MM_HINT_T0);
-                            _mm_prefetch(pn.add(256) as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(pn.wrapping_add(128) as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(pn.wrapping_add(256) as *const i8, _MM_HINT_T0);
                         }
                         let mut acc0 = _mm256_setzero_ps();
                         let mut acc1 = _mm256_setzero_ps();
@@ -795,9 +798,9 @@ unsafe fn mxfp4_matmul_rows_avx2_inner(
                             let pn0 = weights.add((r + 2) * row_bytes);
                             let pn1 = pn0.add(row_bytes);
                             _mm_prefetch(pn0 as *const i8, _MM_HINT_T0);
-                            _mm_prefetch(pn0.add(128) as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(pn0.wrapping_add(128) as *const i8, _MM_HINT_T0);
                             _mm_prefetch(pn1 as *const i8, _MM_HINT_T0);
-                            _mm_prefetch(pn1.add(128) as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(pn1.wrapping_add(128) as *const i8, _MM_HINT_T0);
                         }
                         let mut acc00 = _mm256_setzero_ps();
                         let mut acc01 = _mm256_setzero_ps();
@@ -948,6 +951,505 @@ unsafe fn mxfp4_matmul_rows_avx2_inner(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512vl")]
+#[inline]
+unsafe fn hsum4_512_ps(
+    v0: std::arch::x86_64::__m512,
+    v1: std::arch::x86_64::__m512,
+    v2: std::arch::x86_64::__m512,
+    v3: std::arch::x86_64::__m512,
+) -> [f32; 4] {
+    use std::arch::x86_64::*;
+    let fold = |v: __m512| -> __m256 {
+        let lo = _mm512_castps512_ps256(v);
+        let hi = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(v), 1));
+        _mm256_add_ps(lo, hi)
+    };
+    unsafe { hsum4_256_ps(fold(v0), fold(v1), fold(v2), fold(v3)) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(
+    enable = "avx512f",
+    enable = "avx512bw",
+    enable = "avx512vl",
+    enable = "fma"
+)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn mxfp4_matmul_rows_avx512_inner(
+    weights: *const u8,
+    row_bytes: usize,
+    x_base: *const f32,
+    x_stride: usize,
+    out_base: *mut f32,
+    out_stride: usize,
+    batch: usize,
+    n_rows: usize,
+    clamp: f32,
+    weight_scale: f32,
+    apply_relu2: bool,
+) {
+    use std::arch::x86_64::*;
+    if n_rows == 0 || batch == 0 {
+        return;
+    }
+    let n_blocks = row_bytes / MXFP4_BLOCK_BYTES;
+    let lut_x2: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+    unsafe {
+        let v_lut = _mm_loadu_si128(lut_x2.as_ptr() as *const __m128i);
+        let v_mask = _mm_set1_epi8(0x0f);
+        let lut_ptr = E8M0_HALF_LUT.as_ptr();
+        let v_zero = _mm512_setzero_ps();
+
+        macro_rules! decode_blk512 {
+            ($bp:expr) => {{
+                let bp_cur = $bp;
+                let v_sc = _mm512_set1_ps(*lut_ptr.add(*bp_cur as usize));
+                let raw = _mm_loadu_si128(bp_cur.add(1) as *const __m128i);
+                let q_lo = _mm_shuffle_epi8(v_lut, _mm_and_si128(raw, v_mask));
+                let q_hi = _mm_shuffle_epi8(v_lut, _mm_and_si128(_mm_srli_epi16(raw, 4), v_mask));
+                let f_lo = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q_lo));
+                let f_hi = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q_hi));
+                (v_sc, f_lo, f_hi)
+            }};
+        }
+
+        macro_rules! store_row_tokens {
+            ($r_idx:expr, $t0:expr, $d:expr, $cnt:expr) => {{
+                for (ti, &dv) in $d.iter().take($cnt).enumerate() {
+                    *out_base.add(($t0 + ti) * out_stride + $r_idx) = if apply_relu2 {
+                        relu2_clamped(dv, clamp)
+                    } else {
+                        dv * weight_scale
+                    };
+                }
+            }};
+        }
+
+        let mut r_base = 0usize;
+        while r_base < n_rows {
+            let r_end = (r_base + 4).min(n_rows);
+            let mut t_base = 0usize;
+            while t_base < batch {
+                let rem = batch - t_base;
+                if rem >= 4 {
+                    let x0_base = x_base.add(t_base * x_stride);
+                    let x1_base = x_base.add((t_base + 1) * x_stride);
+                    let x2_base = x_base.add((t_base + 2) * x_stride);
+                    let x3_base = x_base.add((t_base + 3) * x_stride);
+                    let mut r = r_base;
+                    while r + 2 <= r_end {
+                        let p0_base = weights.add(r * row_bytes);
+                        let p1_base = p0_base.add(row_bytes);
+                        if n_blocks <= 32 && r + 4 <= n_rows {
+                            let pn0 = weights.add((r + 2) * row_bytes);
+                            let pn1 = pn0.add(row_bytes);
+                            _mm_prefetch(pn0 as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(pn0.wrapping_add(128) as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(pn0.wrapping_add(256) as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(pn1 as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(pn1.wrapping_add(128) as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(pn1.wrapping_add(256) as *const i8, _MM_HINT_T0);
+                        }
+                        let mut acc00 = v_zero;
+                        let mut acc01 = v_zero;
+                        let mut acc02 = v_zero;
+                        let mut acc03 = v_zero;
+                        let mut acc10 = v_zero;
+                        let mut acc11 = v_zero;
+                        let mut acc12 = v_zero;
+                        let mut acc13 = v_zero;
+                        let mut off = 0usize;
+                        for b in 0..n_blocks {
+                            if (b & 3) == 0 && b + 8 < n_blocks {
+                                let pf = off + 8 * MXFP4_BLOCK_BYTES;
+                                _mm_prefetch(p0_base.add(pf) as *const i8, _MM_HINT_T0);
+                                _mm_prefetch(p1_base.add(pf) as *const i8, _MM_HINT_T0);
+                            }
+                            let x_off = b * MXFP4_BLOCK_ELEMS;
+                            let x0_lo = _mm512_loadu_ps(x0_base.add(x_off));
+                            let x0_hi = _mm512_loadu_ps(x0_base.add(x_off + 16));
+                            let x1_lo = _mm512_loadu_ps(x1_base.add(x_off));
+                            let x1_hi = _mm512_loadu_ps(x1_base.add(x_off + 16));
+                            let x2_lo = _mm512_loadu_ps(x2_base.add(x_off));
+                            let x2_hi = _mm512_loadu_ps(x2_base.add(x_off + 16));
+                            let x3_lo = _mm512_loadu_ps(x3_base.add(x_off));
+                            let x3_hi = _mm512_loadu_ps(x3_base.add(x_off + 16));
+
+                            let (sc0, f0_lo, f0_hi) = decode_blk512!(p0_base.add(off));
+                            acc00 = _mm512_fmadd_ps(
+                                _mm512_fmadd_ps(f0_hi, x0_hi, _mm512_mul_ps(f0_lo, x0_lo)),
+                                sc0,
+                                acc00,
+                            );
+                            acc01 = _mm512_fmadd_ps(
+                                _mm512_fmadd_ps(f0_hi, x1_hi, _mm512_mul_ps(f0_lo, x1_lo)),
+                                sc0,
+                                acc01,
+                            );
+                            acc02 = _mm512_fmadd_ps(
+                                _mm512_fmadd_ps(f0_hi, x2_hi, _mm512_mul_ps(f0_lo, x2_lo)),
+                                sc0,
+                                acc02,
+                            );
+                            acc03 = _mm512_fmadd_ps(
+                                _mm512_fmadd_ps(f0_hi, x3_hi, _mm512_mul_ps(f0_lo, x3_lo)),
+                                sc0,
+                                acc03,
+                            );
+
+                            let (sc1, f1_lo, f1_hi) = decode_blk512!(p1_base.add(off));
+                            acc10 = _mm512_fmadd_ps(
+                                _mm512_fmadd_ps(f1_hi, x0_hi, _mm512_mul_ps(f1_lo, x0_lo)),
+                                sc1,
+                                acc10,
+                            );
+                            acc11 = _mm512_fmadd_ps(
+                                _mm512_fmadd_ps(f1_hi, x1_hi, _mm512_mul_ps(f1_lo, x1_lo)),
+                                sc1,
+                                acc11,
+                            );
+                            acc12 = _mm512_fmadd_ps(
+                                _mm512_fmadd_ps(f1_hi, x2_hi, _mm512_mul_ps(f1_lo, x2_lo)),
+                                sc1,
+                                acc12,
+                            );
+                            acc13 = _mm512_fmadd_ps(
+                                _mm512_fmadd_ps(f1_hi, x3_hi, _mm512_mul_ps(f1_lo, x3_lo)),
+                                sc1,
+                                acc13,
+                            );
+                            off += MXFP4_BLOCK_BYTES;
+                        }
+                        let d0 = hsum4_512_ps(acc00, acc01, acc02, acc03);
+                        let d1 = hsum4_512_ps(acc10, acc11, acc12, acc13);
+                        store_row_tokens!(r, t_base, d0, 4);
+                        store_row_tokens!(r + 1, t_base, d1, 4);
+                        r += 2;
+                    }
+                    while r < r_end {
+                        let p_base = weights.add(r * row_bytes);
+                        let mut acc0 = v_zero;
+                        let mut acc1 = v_zero;
+                        let mut acc2 = v_zero;
+                        let mut acc3 = v_zero;
+                        let mut off = 0usize;
+                        for b in 0..n_blocks {
+                            if (b & 3) == 0 && b + 8 < n_blocks {
+                                _mm_prefetch(
+                                    p_base.add(off + 8 * MXFP4_BLOCK_BYTES) as *const i8,
+                                    _MM_HINT_T0,
+                                );
+                            }
+                            let (sc, f_lo, f_hi) = decode_blk512!(p_base.add(off));
+                            let x_off = b * MXFP4_BLOCK_ELEMS;
+                            macro_rules! step_tok4 {
+                                ($xb:expr, $acc:ident) => {{
+                                    let xp = $xb.add(x_off);
+                                    let prod = _mm512_fmadd_ps(
+                                        f_hi,
+                                        _mm512_loadu_ps(xp.add(16)),
+                                        _mm512_mul_ps(f_lo, _mm512_loadu_ps(xp)),
+                                    );
+                                    $acc = _mm512_fmadd_ps(prod, sc, $acc);
+                                }};
+                            }
+                            step_tok4!(x0_base, acc0);
+                            step_tok4!(x1_base, acc1);
+                            step_tok4!(x2_base, acc2);
+                            step_tok4!(x3_base, acc3);
+                            off += MXFP4_BLOCK_BYTES;
+                        }
+                        let d = hsum4_512_ps(acc0, acc1, acc2, acc3);
+                        store_row_tokens!(r, t_base, d, 4);
+                        r += 1;
+                    }
+                    t_base += 4;
+                } else if rem == 3 {
+                    let x0_base = x_base.add(t_base * x_stride);
+                    let x1_base = x_base.add((t_base + 1) * x_stride);
+                    let x2_base = x_base.add((t_base + 2) * x_stride);
+                    let mut r = r_base;
+                    while r + 2 <= r_end {
+                        let p0_base = weights.add(r * row_bytes);
+                        let p1_base = p0_base.add(row_bytes);
+                        if n_blocks <= 32 && r + 4 <= n_rows {
+                            let pn0 = weights.add((r + 2) * row_bytes);
+                            let pn1 = pn0.add(row_bytes);
+                            _mm_prefetch(pn0 as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(pn0.wrapping_add(128) as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(pn0.wrapping_add(256) as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(pn1 as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(pn1.wrapping_add(128) as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(pn1.wrapping_add(256) as *const i8, _MM_HINT_T0);
+                        }
+                        let mut acc00 = v_zero;
+                        let mut acc01 = v_zero;
+                        let mut acc02 = v_zero;
+                        let mut acc10 = v_zero;
+                        let mut acc11 = v_zero;
+                        let mut acc12 = v_zero;
+                        let mut off = 0usize;
+                        for b in 0..n_blocks {
+                            if (b & 3) == 0 && b + 8 < n_blocks {
+                                let pf = off + 8 * MXFP4_BLOCK_BYTES;
+                                _mm_prefetch(p0_base.add(pf) as *const i8, _MM_HINT_T0);
+                                _mm_prefetch(p1_base.add(pf) as *const i8, _MM_HINT_T0);
+                            }
+                            let x_off = b * MXFP4_BLOCK_ELEMS;
+                            let x0_lo = _mm512_loadu_ps(x0_base.add(x_off));
+                            let x0_hi = _mm512_loadu_ps(x0_base.add(x_off + 16));
+                            let x1_lo = _mm512_loadu_ps(x1_base.add(x_off));
+                            let x1_hi = _mm512_loadu_ps(x1_base.add(x_off + 16));
+                            let x2_lo = _mm512_loadu_ps(x2_base.add(x_off));
+                            let x2_hi = _mm512_loadu_ps(x2_base.add(x_off + 16));
+
+                            let (sc0, f0_lo, f0_hi) = decode_blk512!(p0_base.add(off));
+                            acc00 = _mm512_fmadd_ps(
+                                _mm512_fmadd_ps(f0_hi, x0_hi, _mm512_mul_ps(f0_lo, x0_lo)),
+                                sc0,
+                                acc00,
+                            );
+                            acc01 = _mm512_fmadd_ps(
+                                _mm512_fmadd_ps(f0_hi, x1_hi, _mm512_mul_ps(f0_lo, x1_lo)),
+                                sc0,
+                                acc01,
+                            );
+                            acc02 = _mm512_fmadd_ps(
+                                _mm512_fmadd_ps(f0_hi, x2_hi, _mm512_mul_ps(f0_lo, x2_lo)),
+                                sc0,
+                                acc02,
+                            );
+
+                            let (sc1, f1_lo, f1_hi) = decode_blk512!(p1_base.add(off));
+                            acc10 = _mm512_fmadd_ps(
+                                _mm512_fmadd_ps(f1_hi, x0_hi, _mm512_mul_ps(f1_lo, x0_lo)),
+                                sc1,
+                                acc10,
+                            );
+                            acc11 = _mm512_fmadd_ps(
+                                _mm512_fmadd_ps(f1_hi, x1_hi, _mm512_mul_ps(f1_lo, x1_lo)),
+                                sc1,
+                                acc11,
+                            );
+                            acc12 = _mm512_fmadd_ps(
+                                _mm512_fmadd_ps(f1_hi, x2_hi, _mm512_mul_ps(f1_lo, x2_lo)),
+                                sc1,
+                                acc12,
+                            );
+                            off += MXFP4_BLOCK_BYTES;
+                        }
+                        let d0 = hsum4_512_ps(acc00, acc01, acc02, v_zero);
+                        let d1 = hsum4_512_ps(acc10, acc11, acc12, v_zero);
+                        store_row_tokens!(r, t_base, d0, 3);
+                        store_row_tokens!(r + 1, t_base, d1, 3);
+                        r += 2;
+                    }
+                    while r < r_end {
+                        let p_base = weights.add(r * row_bytes);
+                        let mut acc0 = v_zero;
+                        let mut acc1 = v_zero;
+                        let mut acc2 = v_zero;
+                        let mut off = 0usize;
+                        for b in 0..n_blocks {
+                            if (b & 3) == 0 && b + 8 < n_blocks {
+                                _mm_prefetch(
+                                    p_base.add(off + 8 * MXFP4_BLOCK_BYTES) as *const i8,
+                                    _MM_HINT_T0,
+                                );
+                            }
+                            let (sc, f_lo, f_hi) = decode_blk512!(p_base.add(off));
+                            let x_off = b * MXFP4_BLOCK_ELEMS;
+                            macro_rules! step_tok3 {
+                                ($xb:expr, $acc:ident) => {{
+                                    let xp = $xb.add(x_off);
+                                    let prod = _mm512_fmadd_ps(
+                                        f_hi,
+                                        _mm512_loadu_ps(xp.add(16)),
+                                        _mm512_mul_ps(f_lo, _mm512_loadu_ps(xp)),
+                                    );
+                                    $acc = _mm512_fmadd_ps(prod, sc, $acc);
+                                }};
+                            }
+                            step_tok3!(x0_base, acc0);
+                            step_tok3!(x1_base, acc1);
+                            step_tok3!(x2_base, acc2);
+                            off += MXFP4_BLOCK_BYTES;
+                        }
+                        let d = hsum4_512_ps(acc0, acc1, acc2, v_zero);
+                        store_row_tokens!(r, t_base, d, 3);
+                        r += 1;
+                    }
+                    t_base += 3;
+                } else if rem == 2 {
+                    let x0_base = x_base.add(t_base * x_stride);
+                    let x1_base = x_base.add((t_base + 1) * x_stride);
+                    let mut r = r_base;
+                    while r + 4 <= r_end {
+                        let p0_base = weights.add(r * row_bytes);
+                        let p1_base = p0_base.add(row_bytes);
+                        let p2_base = p1_base.add(row_bytes);
+                        let p3_base = p2_base.add(row_bytes);
+                        if n_blocks <= 32 && r + 8 <= n_rows {
+                            let pf_next = weights.add((r + 4) * row_bytes);
+                            _mm_prefetch(pf_next as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(pf_next.add(row_bytes) as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(pf_next.add(row_bytes * 2) as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(pf_next.add(row_bytes * 3) as *const i8, _MM_HINT_T0);
+                        }
+                        let mut acc00 = v_zero;
+                        let mut acc01 = v_zero;
+                        let mut acc10 = v_zero;
+                        let mut acc11 = v_zero;
+                        let mut acc20 = v_zero;
+                        let mut acc21 = v_zero;
+                        let mut acc30 = v_zero;
+                        let mut acc31 = v_zero;
+                        let mut off = 0usize;
+                        for b in 0..n_blocks {
+                            if (b & 3) == 0 && b + 8 < n_blocks {
+                                let pf = off + 8 * MXFP4_BLOCK_BYTES;
+                                _mm_prefetch(p0_base.add(pf) as *const i8, _MM_HINT_T0);
+                                _mm_prefetch(p1_base.add(pf) as *const i8, _MM_HINT_T0);
+                                _mm_prefetch(p2_base.add(pf) as *const i8, _MM_HINT_T0);
+                                _mm_prefetch(p3_base.add(pf) as *const i8, _MM_HINT_T0);
+                            }
+                            let x_off = b * MXFP4_BLOCK_ELEMS;
+                            let x0_lo = _mm512_loadu_ps(x0_base.add(x_off));
+                            let x0_hi = _mm512_loadu_ps(x0_base.add(x_off + 16));
+                            let x1_lo = _mm512_loadu_ps(x1_base.add(x_off));
+                            let x1_hi = _mm512_loadu_ps(x1_base.add(x_off + 16));
+                            macro_rules! step_row_b2 {
+                                ($pb:expr, $a0:ident, $a1:ident) => {{
+                                    let (sc, f_lo, f_hi) = decode_blk512!($pb.add(off));
+                                    $a0 = _mm512_fmadd_ps(
+                                        _mm512_fmadd_ps(f_hi, x0_hi, _mm512_mul_ps(f_lo, x0_lo)),
+                                        sc,
+                                        $a0,
+                                    );
+                                    $a1 = _mm512_fmadd_ps(
+                                        _mm512_fmadd_ps(f_hi, x1_hi, _mm512_mul_ps(f_lo, x1_lo)),
+                                        sc,
+                                        $a1,
+                                    );
+                                }};
+                            }
+                            step_row_b2!(p0_base, acc00, acc01);
+                            step_row_b2!(p1_base, acc10, acc11);
+                            step_row_b2!(p2_base, acc20, acc21);
+                            step_row_b2!(p3_base, acc30, acc31);
+                            off += MXFP4_BLOCK_BYTES;
+                        }
+                        let d01 = hsum4_512_ps(acc00, acc01, acc10, acc11);
+                        let d23 = hsum4_512_ps(acc20, acc21, acc30, acc31);
+                        store_row_tokens!(r, t_base, [d01[0], d01[1]], 2);
+                        store_row_tokens!(r + 1, t_base, [d01[2], d01[3]], 2);
+                        store_row_tokens!(r + 2, t_base, [d23[0], d23[1]], 2);
+                        store_row_tokens!(r + 3, t_base, [d23[2], d23[3]], 2);
+                        r += 4;
+                    }
+                    while r + 2 <= r_end {
+                        let p0_base = weights.add(r * row_bytes);
+                        let p1_base = p0_base.add(row_bytes);
+                        let mut acc00 = v_zero;
+                        let mut acc01 = v_zero;
+                        let mut acc10 = v_zero;
+                        let mut acc11 = v_zero;
+                        let mut off = 0usize;
+                        for b in 0..n_blocks {
+                            let x_off = b * MXFP4_BLOCK_ELEMS;
+                            let x0_lo = _mm512_loadu_ps(x0_base.add(x_off));
+                            let x0_hi = _mm512_loadu_ps(x0_base.add(x_off + 16));
+                            let x1_lo = _mm512_loadu_ps(x1_base.add(x_off));
+                            let x1_hi = _mm512_loadu_ps(x1_base.add(x_off + 16));
+                            let (sc0, f0_lo, f0_hi) = decode_blk512!(p0_base.add(off));
+                            acc00 = _mm512_fmadd_ps(
+                                _mm512_fmadd_ps(f0_hi, x0_hi, _mm512_mul_ps(f0_lo, x0_lo)),
+                                sc0,
+                                acc00,
+                            );
+                            acc01 = _mm512_fmadd_ps(
+                                _mm512_fmadd_ps(f0_hi, x1_hi, _mm512_mul_ps(f0_lo, x1_lo)),
+                                sc0,
+                                acc01,
+                            );
+                            let (sc1, f1_lo, f1_hi) = decode_blk512!(p1_base.add(off));
+                            acc10 = _mm512_fmadd_ps(
+                                _mm512_fmadd_ps(f1_hi, x0_hi, _mm512_mul_ps(f1_lo, x0_lo)),
+                                sc1,
+                                acc10,
+                            );
+                            acc11 = _mm512_fmadd_ps(
+                                _mm512_fmadd_ps(f1_hi, x1_hi, _mm512_mul_ps(f1_lo, x1_lo)),
+                                sc1,
+                                acc11,
+                            );
+                            off += MXFP4_BLOCK_BYTES;
+                        }
+                        let d = hsum4_512_ps(acc00, acc01, acc10, acc11);
+                        store_row_tokens!(r, t_base, [d[0], d[1]], 2);
+                        store_row_tokens!(r + 1, t_base, [d[2], d[3]], 2);
+                        r += 2;
+                    }
+                    while r < r_end {
+                        let p_base = weights.add(r * row_bytes);
+                        let mut acc0 = v_zero;
+                        let mut acc1 = v_zero;
+                        let mut off = 0usize;
+                        for b in 0..n_blocks {
+                            let (sc, f_lo, f_hi) = decode_blk512!(p_base.add(off));
+                            let x_off = b * MXFP4_BLOCK_ELEMS;
+                            let xp0 = x0_base.add(x_off);
+                            let xp1 = x1_base.add(x_off);
+                            acc0 = _mm512_fmadd_ps(
+                                _mm512_fmadd_ps(
+                                    f_hi,
+                                    _mm512_loadu_ps(xp0.add(16)),
+                                    _mm512_mul_ps(f_lo, _mm512_loadu_ps(xp0)),
+                                ),
+                                sc,
+                                acc0,
+                            );
+                            acc1 = _mm512_fmadd_ps(
+                                _mm512_fmadd_ps(
+                                    f_hi,
+                                    _mm512_loadu_ps(xp1.add(16)),
+                                    _mm512_mul_ps(f_lo, _mm512_loadu_ps(xp1)),
+                                ),
+                                sc,
+                                acc1,
+                            );
+                            off += MXFP4_BLOCK_BYTES;
+                        }
+                        let d = hsum4_512_ps(acc0, acc1, v_zero, v_zero);
+                        store_row_tokens!(r, t_base, d, 2);
+                        r += 1;
+                    }
+                    t_base += 2;
+                } else {
+                    let x_slice = std::slice::from_raw_parts(
+                        x_base.add(t_base * x_stride),
+                        n_blocks * MXFP4_BLOCK_ELEMS,
+                    );
+                    mxfp4_matvec_rows_avx512_inner(
+                        weights.add(r_base * row_bytes),
+                        row_bytes,
+                        x_slice,
+                        out_base.add(t_base * out_stride + r_base),
+                        r_end - r_base,
+                        clamp,
+                        weight_scale,
+                        apply_relu2,
+                    );
+                    t_base += 1;
+                }
+            }
+            r_base = r_end;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mxfp4_matmul_rows_fast(
     weights: *const u8,
@@ -983,6 +1485,24 @@ pub(crate) fn mxfp4_matmul_rows_fast(
     }
     #[cfg(target_arch = "x86_64")]
     {
+        if has_avx512_base() {
+            unsafe {
+                mxfp4_matmul_rows_avx512_inner(
+                    weights,
+                    row_bytes,
+                    x_base,
+                    x_stride,
+                    out_base,
+                    out_stride,
+                    batch,
+                    n_rows,
+                    clamp,
+                    weight_scale,
+                    apply_relu2,
+                );
+            }
+            return;
+        }
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             unsafe {
@@ -3381,6 +3901,10 @@ pub(crate) struct Q8TokenBuf {
 #[repr(C, align(32))]
 struct Aligned32<T>(T);
 
+#[cfg(target_arch = "x86_64")]
+#[repr(C, align(64))]
+struct Aligned64<T>(T);
+
 static MXFP4_VALUES_U8: Aligned32<[u8; 32]> = Aligned32([
     12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0, 12, 13, 14, 15, 16, 18, 20, 24, 12,
     11, 10, 9, 8, 6, 4, 0,
@@ -4529,7 +5053,7 @@ unsafe fn e8m0_half_8(p: *const u8) -> std::arch::x86_64::__m256 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn mxfp4_sparse_down_colmajor_avx2(
+pub(crate) unsafe fn mxfp4_sparse_down_colmajor_avx2(
     w_colmajor: *const u8,
     latent_dim: usize,
     active_cgs: &[u16],
@@ -5348,6 +5872,582 @@ unsafe fn mxfp4_sparse_down_colmajor_avx2(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw")]
+#[inline]
+unsafe fn e8m0_all_normal_64_avx512(p: *const u8) -> bool {
+    use std::arch::x86_64::*;
+    unsafe {
+        let v = _mm512_loadu_si512(p as *const __m512i);
+        let shifted = _mm512_sub_epi8(v, _mm512_set1_epi8(2));
+        _mm512_cmple_epu8_mask(shifted, _mm512_set1_epi8(-4i8)) == u64::MAX
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn e8m0_half_16_normal(p: *const u8) -> std::arch::x86_64::__m512 {
+    use std::arch::x86_64::*;
+    unsafe {
+        let e = _mm512_cvtepu8_epi32(_mm_loadu_si128(p as *const __m128i));
+        _mm512_castsi512_ps(_mm512_slli_epi32(
+            _mm512_sub_epi32(e, _mm512_set1_epi32(1)),
+            23,
+        ))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn e8m0_half_16(p: *const u8) -> std::arch::x86_64::__m512 {
+    use std::arch::x86_64::*;
+    unsafe {
+        let e = _mm512_cvtepu8_epi32(_mm_loadu_si128(p as *const __m128i));
+        let normal = _mm512_slli_epi32(_mm512_sub_epi32(e, _mm512_set1_epi32(1)), 23);
+        let sub_m = _mm512_cmplt_epi32_mask(e, _mm512_set1_epi32(2));
+        let nan_m = _mm512_cmpeq_epi32_mask(e, _mm512_set1_epi32(255));
+        if (sub_m | nan_m) == 0 {
+            return _mm512_castsi512_ps(normal);
+        }
+        let sub = _mm512_sllv_epi32(_mm512_set1_epi32(0x0020_0000), e);
+        let with_sub = _mm512_mask_blend_epi32(sub_m, normal, sub);
+        let with_nan = _mm512_mask_blend_epi32(nan_m, with_sub, _mm512_set1_epi32(0x7fc0_0000));
+        _mm512_castsi512_ps(with_nan)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw")]
+#[inline]
+unsafe fn e8m0_half_64_avx512(
+    sc: *const u8,
+) -> (
+    std::arch::x86_64::__m512,
+    std::arch::x86_64::__m512,
+    std::arch::x86_64::__m512,
+    std::arch::x86_64::__m512,
+) {
+    unsafe {
+        if e8m0_all_normal_64_avx512(sc) {
+            (
+                e8m0_half_16_normal(sc),
+                e8m0_half_16_normal(sc.add(16)),
+                e8m0_half_16_normal(sc.add(32)),
+                e8m0_half_16_normal(sc.add(48)),
+            )
+        } else {
+            (
+                e8m0_half_16(sc),
+                e8m0_half_16(sc.add(16)),
+                e8m0_half_16(sc.add(32)),
+                e8m0_half_16(sc.add(48)),
+            )
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(
+    enable = "avx512f",
+    enable = "avx512bw",
+    enable = "avx512vl",
+    enable = "fma"
+)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn mxfp4_sparse_down_colmajor_avx512(
+    w_colmajor: *const u8,
+    latent_dim: usize,
+    active_cgs: &[u16],
+    active_masks: &[u32],
+    hidden_interleaved: *const f32,
+    batch: usize,
+    out_base: *mut f32,
+    out_stride: usize,
+    r0: usize,
+    r1: usize,
+    weight_scale: f32,
+) {
+    use std::arch::x86_64::*;
+    if r0 >= r1 || batch == 0 {
+        return;
+    }
+    let n_active = active_cgs.len();
+    let group_bytes = latent_dim * MXFP4_BLOCK_BYTES;
+    let col_stride = latent_dim >> 1;
+    let pf_ahead = 3usize;
+    unsafe {
+        let v_lut = _mm256_load_si256(MXFP4_VALUES_I8.0.as_ptr() as *const __m256i);
+        let v_m4b = _mm256_set1_epi8(0x0f);
+        let z = _mm512_setzero_ps();
+        let v_wscale = _mm512_set1_ps(weight_scale);
+
+        if n_active == 0 {
+            for t in 0..batch {
+                let dst = out_base.add(t * out_stride);
+                let mut r = r0;
+                while r < r1 {
+                    _mm512_storeu_ps(dst.add(r), z);
+                    r += 16;
+                }
+            }
+            return;
+        }
+
+        macro_rules! prefetch_cg {
+            ($idx:expr, $rb:expr, $cb:expr) => {{
+                let pi = $idx;
+                let pg = w_colmajor.add((*active_cgs.get_unchecked(pi) as usize) * group_bytes);
+                _mm_prefetch(pg.add($rb) as *const i8, _MM_HINT_T0);
+                let pcols = pg.add(latent_dim + $cb);
+                let mut pm = *active_masks.get_unchecked(pi);
+                while pm != 0 {
+                    let pj = pm.trailing_zeros() as usize;
+                    pm &= pm - 1;
+                    _mm_prefetch(pcols.add(pj * col_stride) as *const i8, _MM_HINT_T0);
+                }
+            }};
+        }
+
+        macro_rules! unpack_col64 {
+            ($cp:expr) => {{
+                let q256 = _mm256_loadu_si256($cp as *const __m256i);
+                let w_lo = _mm256_shuffle_epi8(v_lut, _mm256_and_si256(q256, v_m4b));
+                let w_hi =
+                    _mm256_shuffle_epi8(v_lut, _mm256_and_si256(_mm256_srli_epi16(q256, 4), v_m4b));
+                let lo0 = _mm256_castsi256_si128(w_lo);
+                let lo1 = _mm256_extracti128_si256(w_lo, 1);
+                let hi0 = _mm256_castsi256_si128(w_hi);
+                let hi1 = _mm256_extracti128_si256(w_hi, 1);
+                (
+                    _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo0)),
+                    _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo1)),
+                    _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi0)),
+                    _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi1)),
+                )
+            }};
+        }
+
+        if batch == 1 {
+            let mut r_base = r0;
+            while r_base < r1 {
+                let ch_byte = (r_base >> 6) * 32;
+                let mut acc0 = z;
+                let mut acc1 = z;
+                let mut acc2 = z;
+                let mut acc3 = z;
+                let prime = n_active.min(pf_ahead);
+                for pi in 0..prime {
+                    prefetch_cg!(pi, r_base, ch_byte);
+                }
+                for ai in 0..n_active {
+                    if ai + pf_ahead < n_active {
+                        prefetch_cg!(ai + pf_ahead, r_base, ch_byte);
+                    }
+                    let cg = *active_cgs.get_unchecked(ai) as usize;
+                    let mut mask = *active_masks.get_unchecked(ai);
+                    let g_ptr = w_colmajor.add(cg * group_bytes);
+                    let cols = g_ptr.add(latent_dim + ch_byte);
+                    let mut g0 = z;
+                    let mut g1 = z;
+                    let mut g2 = z;
+                    let mut g3 = z;
+                    while mask != 0 {
+                        let j = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        if mask != 0 {
+                            let next_j = mask.trailing_zeros() as usize;
+                            _mm_prefetch(cols.add(next_j * col_stride) as *const i8, _MM_HINT_T0);
+                        }
+                        let a = _mm512_set1_ps(*hidden_interleaved.add(cg * 32 + j));
+                        let (f0, f1, f2, f3) = unpack_col64!(cols.add(j * col_stride));
+                        g0 = _mm512_fmadd_ps(f0, a, g0);
+                        g1 = _mm512_fmadd_ps(f1, a, g1);
+                        g2 = _mm512_fmadd_ps(f2, a, g2);
+                        g3 = _mm512_fmadd_ps(f3, a, g3);
+                    }
+                    let (s0, s1, s2, s3) = e8m0_half_64_avx512(g_ptr.add(r_base));
+                    acc0 = _mm512_fmadd_ps(g0, s0, acc0);
+                    acc1 = _mm512_fmadd_ps(g1, s1, acc1);
+                    acc2 = _mm512_fmadd_ps(g2, s2, acc2);
+                    acc3 = _mm512_fmadd_ps(g3, s3, acc3);
+                }
+                let dst = out_base.add(r_base);
+                _mm512_storeu_ps(dst, _mm512_mul_ps(acc0, v_wscale));
+                _mm512_storeu_ps(dst.add(16), _mm512_mul_ps(acc1, v_wscale));
+                _mm512_storeu_ps(dst.add(32), _mm512_mul_ps(acc2, v_wscale));
+                _mm512_storeu_ps(dst.add(48), _mm512_mul_ps(acc3, v_wscale));
+                r_base += 64;
+            }
+            return;
+        }
+
+        let mut t_base = 0usize;
+        while t_base < batch {
+            let rem = (batch - t_base).min(4);
+            let mut r_base = r0;
+            while r_base < r1 {
+                let ch_byte = (r_base >> 6) * 32;
+                let prime = n_active.min(pf_ahead);
+                for pi in 0..prime {
+                    prefetch_cg!(pi, r_base, ch_byte);
+                }
+
+                if rem == 2 {
+                    let mut acc00 = z;
+                    let mut acc01 = z;
+                    let mut acc02 = z;
+                    let mut acc03 = z;
+                    let mut acc10 = z;
+                    let mut acc11 = z;
+                    let mut acc12 = z;
+                    let mut acc13 = z;
+                    for ai in 0..n_active {
+                        if ai + pf_ahead < n_active {
+                            prefetch_cg!(ai + pf_ahead, r_base, ch_byte);
+                        }
+                        let cg = *active_cgs.get_unchecked(ai) as usize;
+                        let mut mask = *active_masks.get_unchecked(ai);
+                        let g_ptr = w_colmajor.add(cg * group_bytes);
+                        let cols = g_ptr.add(latent_dim + ch_byte);
+                        let mut g00 = z;
+                        let mut g01 = z;
+                        let mut g02 = z;
+                        let mut g03 = z;
+                        let mut g10 = z;
+                        let mut g11 = z;
+                        let mut g12 = z;
+                        let mut g13 = z;
+                        while mask != 0 {
+                            let j = mask.trailing_zeros() as usize;
+                            mask &= mask - 1;
+                            if mask != 0 {
+                                let next_j = mask.trailing_zeros() as usize;
+                                _mm_prefetch(
+                                    cols.add(next_j * col_stride) as *const i8,
+                                    _MM_HINT_T0,
+                                );
+                            }
+                            let hp = hidden_interleaved.add((cg * 32 + j) * batch + t_base);
+                            let a0 = _mm512_set1_ps(*hp);
+                            let a1 = _mm512_set1_ps(*hp.add(1));
+                            let (f0, f1, f2, f3) = unpack_col64!(cols.add(j * col_stride));
+                            g00 = _mm512_fmadd_ps(f0, a0, g00);
+                            g10 = _mm512_fmadd_ps(f0, a1, g10);
+                            g01 = _mm512_fmadd_ps(f1, a0, g01);
+                            g11 = _mm512_fmadd_ps(f1, a1, g11);
+                            g02 = _mm512_fmadd_ps(f2, a0, g02);
+                            g12 = _mm512_fmadd_ps(f2, a1, g12);
+                            g03 = _mm512_fmadd_ps(f3, a0, g03);
+                            g13 = _mm512_fmadd_ps(f3, a1, g13);
+                        }
+                        let (s0, s1, s2, s3) = e8m0_half_64_avx512(g_ptr.add(r_base));
+                        acc00 = _mm512_fmadd_ps(g00, s0, acc00);
+                        acc10 = _mm512_fmadd_ps(g10, s0, acc10);
+                        acc01 = _mm512_fmadd_ps(g01, s1, acc01);
+                        acc11 = _mm512_fmadd_ps(g11, s1, acc11);
+                        acc02 = _mm512_fmadd_ps(g02, s2, acc02);
+                        acc12 = _mm512_fmadd_ps(g12, s2, acc12);
+                        acc03 = _mm512_fmadd_ps(g03, s3, acc03);
+                        acc13 = _mm512_fmadd_ps(g13, s3, acc13);
+                    }
+                    let dst0 = out_base.add(t_base * out_stride + r_base);
+                    let dst1 = out_base.add((t_base + 1) * out_stride + r_base);
+                    _mm512_storeu_ps(dst0, _mm512_mul_ps(acc00, v_wscale));
+                    _mm512_storeu_ps(dst0.add(16), _mm512_mul_ps(acc01, v_wscale));
+                    _mm512_storeu_ps(dst0.add(32), _mm512_mul_ps(acc02, v_wscale));
+                    _mm512_storeu_ps(dst0.add(48), _mm512_mul_ps(acc03, v_wscale));
+                    _mm512_storeu_ps(dst1, _mm512_mul_ps(acc10, v_wscale));
+                    _mm512_storeu_ps(dst1.add(16), _mm512_mul_ps(acc11, v_wscale));
+                    _mm512_storeu_ps(dst1.add(32), _mm512_mul_ps(acc12, v_wscale));
+                    _mm512_storeu_ps(dst1.add(48), _mm512_mul_ps(acc13, v_wscale));
+                } else if rem == 4 {
+                    let mut acc = Aligned64([[0.0f32; 64]; 4]);
+                    for ai in 0..n_active {
+                        if ai + pf_ahead < n_active {
+                            prefetch_cg!(ai + pf_ahead, r_base, ch_byte);
+                        }
+                        let cg = *active_cgs.get_unchecked(ai) as usize;
+                        let mut mask = *active_masks.get_unchecked(ai);
+                        let g_ptr = w_colmajor.add(cg * group_bytes);
+                        let cols = g_ptr.add(latent_dim + ch_byte);
+                        let mut g00 = z;
+                        let mut g01 = z;
+                        let mut g02 = z;
+                        let mut g03 = z;
+                        let mut g10 = z;
+                        let mut g11 = z;
+                        let mut g12 = z;
+                        let mut g13 = z;
+                        let mut g20 = z;
+                        let mut g21 = z;
+                        let mut g22 = z;
+                        let mut g23 = z;
+                        let mut g30 = z;
+                        let mut g31 = z;
+                        let mut g32 = z;
+                        let mut g33 = z;
+                        while mask != 0 {
+                            let j = mask.trailing_zeros() as usize;
+                            mask &= mask - 1;
+                            if mask != 0 {
+                                let next_j = mask.trailing_zeros() as usize;
+                                _mm_prefetch(
+                                    cols.add(next_j * col_stride) as *const i8,
+                                    _MM_HINT_T0,
+                                );
+                            }
+                            let hp = hidden_interleaved.add((cg * 32 + j) * batch + t_base);
+                            let a0 = _mm512_set1_ps(*hp);
+                            let a1 = _mm512_set1_ps(*hp.add(1));
+                            let a2 = _mm512_set1_ps(*hp.add(2));
+                            let a3 = _mm512_set1_ps(*hp.add(3));
+                            let (f0, f1, f2, f3) = unpack_col64!(cols.add(j * col_stride));
+                            g00 = _mm512_fmadd_ps(f0, a0, g00);
+                            g10 = _mm512_fmadd_ps(f0, a1, g10);
+                            g20 = _mm512_fmadd_ps(f0, a2, g20);
+                            g30 = _mm512_fmadd_ps(f0, a3, g30);
+                            g01 = _mm512_fmadd_ps(f1, a0, g01);
+                            g11 = _mm512_fmadd_ps(f1, a1, g11);
+                            g21 = _mm512_fmadd_ps(f1, a2, g21);
+                            g31 = _mm512_fmadd_ps(f1, a3, g31);
+                            g02 = _mm512_fmadd_ps(f2, a0, g02);
+                            g12 = _mm512_fmadd_ps(f2, a1, g12);
+                            g22 = _mm512_fmadd_ps(f2, a2, g22);
+                            g32 = _mm512_fmadd_ps(f2, a3, g32);
+                            g03 = _mm512_fmadd_ps(f3, a0, g03);
+                            g13 = _mm512_fmadd_ps(f3, a1, g13);
+                            g23 = _mm512_fmadd_ps(f3, a2, g23);
+                            g33 = _mm512_fmadd_ps(f3, a3, g33);
+                        }
+                        let (s0, s1, s2, s3) = e8m0_half_64_avx512(g_ptr.add(r_base));
+                        let ap0 = acc.0[0].as_mut_ptr();
+                        let ap1 = acc.0[1].as_mut_ptr();
+                        let ap2 = acc.0[2].as_mut_ptr();
+                        let ap3 = acc.0[3].as_mut_ptr();
+                        _mm512_store_ps(ap0, _mm512_fmadd_ps(g00, s0, _mm512_load_ps(ap0)));
+                        _mm512_store_ps(ap1, _mm512_fmadd_ps(g10, s0, _mm512_load_ps(ap1)));
+                        _mm512_store_ps(ap2, _mm512_fmadd_ps(g20, s0, _mm512_load_ps(ap2)));
+                        _mm512_store_ps(ap3, _mm512_fmadd_ps(g30, s0, _mm512_load_ps(ap3)));
+                        _mm512_store_ps(
+                            ap0.add(16),
+                            _mm512_fmadd_ps(g01, s1, _mm512_load_ps(ap0.add(16))),
+                        );
+                        _mm512_store_ps(
+                            ap1.add(16),
+                            _mm512_fmadd_ps(g11, s1, _mm512_load_ps(ap1.add(16))),
+                        );
+                        _mm512_store_ps(
+                            ap2.add(16),
+                            _mm512_fmadd_ps(g21, s1, _mm512_load_ps(ap2.add(16))),
+                        );
+                        _mm512_store_ps(
+                            ap3.add(16),
+                            _mm512_fmadd_ps(g31, s1, _mm512_load_ps(ap3.add(16))),
+                        );
+                        _mm512_store_ps(
+                            ap0.add(32),
+                            _mm512_fmadd_ps(g02, s2, _mm512_load_ps(ap0.add(32))),
+                        );
+                        _mm512_store_ps(
+                            ap1.add(32),
+                            _mm512_fmadd_ps(g12, s2, _mm512_load_ps(ap1.add(32))),
+                        );
+                        _mm512_store_ps(
+                            ap2.add(32),
+                            _mm512_fmadd_ps(g22, s2, _mm512_load_ps(ap2.add(32))),
+                        );
+                        _mm512_store_ps(
+                            ap3.add(32),
+                            _mm512_fmadd_ps(g32, s2, _mm512_load_ps(ap3.add(32))),
+                        );
+                        _mm512_store_ps(
+                            ap0.add(48),
+                            _mm512_fmadd_ps(g03, s3, _mm512_load_ps(ap0.add(48))),
+                        );
+                        _mm512_store_ps(
+                            ap1.add(48),
+                            _mm512_fmadd_ps(g13, s3, _mm512_load_ps(ap1.add(48))),
+                        );
+                        _mm512_store_ps(
+                            ap2.add(48),
+                            _mm512_fmadd_ps(g23, s3, _mm512_load_ps(ap2.add(48))),
+                        );
+                        _mm512_store_ps(
+                            ap3.add(48),
+                            _mm512_fmadd_ps(g33, s3, _mm512_load_ps(ap3.add(48))),
+                        );
+                    }
+                    for ti in 0..4 {
+                        let dst = out_base.add((t_base + ti) * out_stride + r_base);
+                        let ap = acc.0[ti].as_ptr();
+                        for v in 0..4 {
+                            _mm512_storeu_ps(
+                                dst.add(v * 16),
+                                _mm512_mul_ps(_mm512_load_ps(ap.add(v * 16)), v_wscale),
+                            );
+                        }
+                    }
+                } else if rem == 3 {
+                    let mut acc = Aligned64([[0.0f32; 64]; 3]);
+                    for ai in 0..n_active {
+                        if ai + pf_ahead < n_active {
+                            prefetch_cg!(ai + pf_ahead, r_base, ch_byte);
+                        }
+                        let cg = *active_cgs.get_unchecked(ai) as usize;
+                        let mut mask = *active_masks.get_unchecked(ai);
+                        let g_ptr = w_colmajor.add(cg * group_bytes);
+                        let cols = g_ptr.add(latent_dim + ch_byte);
+                        let mut g00 = z;
+                        let mut g01 = z;
+                        let mut g02 = z;
+                        let mut g03 = z;
+                        let mut g10 = z;
+                        let mut g11 = z;
+                        let mut g12 = z;
+                        let mut g13 = z;
+                        let mut g20 = z;
+                        let mut g21 = z;
+                        let mut g22 = z;
+                        let mut g23 = z;
+                        while mask != 0 {
+                            let j = mask.trailing_zeros() as usize;
+                            mask &= mask - 1;
+                            if mask != 0 {
+                                let next_j = mask.trailing_zeros() as usize;
+                                _mm_prefetch(
+                                    cols.add(next_j * col_stride) as *const i8,
+                                    _MM_HINT_T0,
+                                );
+                            }
+                            let hp = hidden_interleaved.add((cg * 32 + j) * batch + t_base);
+                            let a0 = _mm512_set1_ps(*hp);
+                            let a1 = _mm512_set1_ps(*hp.add(1));
+                            let a2 = _mm512_set1_ps(*hp.add(2));
+                            let (f0, f1, f2, f3) = unpack_col64!(cols.add(j * col_stride));
+                            g00 = _mm512_fmadd_ps(f0, a0, g00);
+                            g10 = _mm512_fmadd_ps(f0, a1, g10);
+                            g20 = _mm512_fmadd_ps(f0, a2, g20);
+                            g01 = _mm512_fmadd_ps(f1, a0, g01);
+                            g11 = _mm512_fmadd_ps(f1, a1, g11);
+                            g21 = _mm512_fmadd_ps(f1, a2, g21);
+                            g02 = _mm512_fmadd_ps(f2, a0, g02);
+                            g12 = _mm512_fmadd_ps(f2, a1, g12);
+                            g22 = _mm512_fmadd_ps(f2, a2, g22);
+                            g03 = _mm512_fmadd_ps(f3, a0, g03);
+                            g13 = _mm512_fmadd_ps(f3, a1, g13);
+                            g23 = _mm512_fmadd_ps(f3, a2, g23);
+                        }
+                        let (s0, s1, s2, s3) = e8m0_half_64_avx512(g_ptr.add(r_base));
+                        let ap0 = acc.0[0].as_mut_ptr();
+                        let ap1 = acc.0[1].as_mut_ptr();
+                        let ap2 = acc.0[2].as_mut_ptr();
+                        _mm512_store_ps(ap0, _mm512_fmadd_ps(g00, s0, _mm512_load_ps(ap0)));
+                        _mm512_store_ps(ap1, _mm512_fmadd_ps(g10, s0, _mm512_load_ps(ap1)));
+                        _mm512_store_ps(ap2, _mm512_fmadd_ps(g20, s0, _mm512_load_ps(ap2)));
+                        _mm512_store_ps(
+                            ap0.add(16),
+                            _mm512_fmadd_ps(g01, s1, _mm512_load_ps(ap0.add(16))),
+                        );
+                        _mm512_store_ps(
+                            ap1.add(16),
+                            _mm512_fmadd_ps(g11, s1, _mm512_load_ps(ap1.add(16))),
+                        );
+                        _mm512_store_ps(
+                            ap2.add(16),
+                            _mm512_fmadd_ps(g21, s1, _mm512_load_ps(ap2.add(16))),
+                        );
+                        _mm512_store_ps(
+                            ap0.add(32),
+                            _mm512_fmadd_ps(g02, s2, _mm512_load_ps(ap0.add(32))),
+                        );
+                        _mm512_store_ps(
+                            ap1.add(32),
+                            _mm512_fmadd_ps(g12, s2, _mm512_load_ps(ap1.add(32))),
+                        );
+                        _mm512_store_ps(
+                            ap2.add(32),
+                            _mm512_fmadd_ps(g22, s2, _mm512_load_ps(ap2.add(32))),
+                        );
+                        _mm512_store_ps(
+                            ap0.add(48),
+                            _mm512_fmadd_ps(g03, s3, _mm512_load_ps(ap0.add(48))),
+                        );
+                        _mm512_store_ps(
+                            ap1.add(48),
+                            _mm512_fmadd_ps(g13, s3, _mm512_load_ps(ap1.add(48))),
+                        );
+                        _mm512_store_ps(
+                            ap2.add(48),
+                            _mm512_fmadd_ps(g23, s3, _mm512_load_ps(ap2.add(48))),
+                        );
+                    }
+                    for ti in 0..3 {
+                        let dst = out_base.add((t_base + ti) * out_stride + r_base);
+                        let ap = acc.0[ti].as_ptr();
+                        for v in 0..4 {
+                            _mm512_storeu_ps(
+                                dst.add(v * 16),
+                                _mm512_mul_ps(_mm512_load_ps(ap.add(v * 16)), v_wscale),
+                            );
+                        }
+                    }
+                } else {
+                    let mut acc0 = z;
+                    let mut acc1 = z;
+                    let mut acc2 = z;
+                    let mut acc3 = z;
+                    for ai in 0..n_active {
+                        if ai + pf_ahead < n_active {
+                            prefetch_cg!(ai + pf_ahead, r_base, ch_byte);
+                        }
+                        let cg = *active_cgs.get_unchecked(ai) as usize;
+                        let mut mask = *active_masks.get_unchecked(ai);
+                        let g_ptr = w_colmajor.add(cg * group_bytes);
+                        let cols = g_ptr.add(latent_dim + ch_byte);
+                        let mut g0 = z;
+                        let mut g1 = z;
+                        let mut g2 = z;
+                        let mut g3 = z;
+                        while mask != 0 {
+                            let j = mask.trailing_zeros() as usize;
+                            mask &= mask - 1;
+                            if mask != 0 {
+                                let next_j = mask.trailing_zeros() as usize;
+                                _mm_prefetch(
+                                    cols.add(next_j * col_stride) as *const i8,
+                                    _MM_HINT_T0,
+                                );
+                            }
+                            let a = _mm512_set1_ps(
+                                *hidden_interleaved.add((cg * 32 + j) * batch + t_base),
+                            );
+                            let (f0, f1, f2, f3) = unpack_col64!(cols.add(j * col_stride));
+                            g0 = _mm512_fmadd_ps(f0, a, g0);
+                            g1 = _mm512_fmadd_ps(f1, a, g1);
+                            g2 = _mm512_fmadd_ps(f2, a, g2);
+                            g3 = _mm512_fmadd_ps(f3, a, g3);
+                        }
+                        let (s0, s1, s2, s3) = e8m0_half_64_avx512(g_ptr.add(r_base));
+                        acc0 = _mm512_fmadd_ps(g0, s0, acc0);
+                        acc1 = _mm512_fmadd_ps(g1, s1, acc1);
+                        acc2 = _mm512_fmadd_ps(g2, s2, acc2);
+                        acc3 = _mm512_fmadd_ps(g3, s3, acc3);
+                    }
+                    let dst = out_base.add(t_base * out_stride + r_base);
+                    _mm512_storeu_ps(dst, _mm512_mul_ps(acc0, v_wscale));
+                    _mm512_storeu_ps(dst.add(16), _mm512_mul_ps(acc1, v_wscale));
+                    _mm512_storeu_ps(dst.add(32), _mm512_mul_ps(acc2, v_wscale));
+                    _mm512_storeu_ps(dst.add(48), _mm512_mul_ps(acc3, v_wscale));
+                }
+                r_base += 64;
+            }
+            t_base += rem;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mxfp4_sparse_down_colmajor_rows(
     w_colmajor: *const u8,
@@ -5380,6 +6480,24 @@ pub(crate) fn mxfp4_sparse_down_colmajor_rows(
     );
     #[cfg(target_arch = "x86_64")]
     {
+        if has_avx512_base() {
+            unsafe {
+                mxfp4_sparse_down_colmajor_avx512(
+                    w_colmajor,
+                    latent_dim,
+                    active_cgs,
+                    active_masks,
+                    hidden_interleaved,
+                    batch,
+                    out_base,
+                    out_stride,
+                    r0,
+                    r1,
+                    weight_scale,
+                );
+            }
+            return;
+        }
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             unsafe {

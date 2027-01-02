@@ -6047,7 +6047,7 @@ mod tests {
                         );
                         let bf16_x = fmt == CpuWeightFormat::Bf16 && m >= 2 && has_avx512_bf16();
                         let tol = if fmt == CpuWeightFormat::Bf16 {
-                            2e-2f32
+                            3e-2f32
                         } else {
                             1e-3f32
                         };

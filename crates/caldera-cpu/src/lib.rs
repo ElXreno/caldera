@@ -1318,6 +1318,10 @@ mod tests {
             assert_eq!(v0, 0.0);
             assert!(!v0.is_nan());
         }
+        if let Some(z0) = mxfp4_dot_avx512(&blocks, &x_zero) {
+            assert_eq!(z0, 0.0);
+            assert!(!z0.is_nan());
+        }
 
         let x_tiny: Vec<f32> = (0..64)
             .map(|i| if i % 3 == 0 { -1e-30 } else { 1e-30 })
@@ -1338,6 +1342,14 @@ mod tests {
             assert!(
                 (s_tiny - v_tiny).abs() <= tol,
                 "e254 avxvnni scalar={s_tiny} avxvnni={v_tiny}"
+            );
+        }
+        if let Some(z_tiny) = mxfp4_dot_avx512(&blocks, &x_tiny) {
+            assert!(z_tiny.is_finite());
+            let tol = 1e-4 * (1.0 + s_tiny.abs());
+            assert!(
+                (s_tiny - z_tiny).abs() <= tol,
+                "e254 avx512 scalar={s_tiny} avx512={z_tiny}"
             );
         }
     }
@@ -3610,5 +3622,721 @@ mod tests {
         drop(bell);
         shared.unregister_source(sid);
         drop(shared);
+    }
+
+    #[test]
+    fn mxfp4_matmul_rows_avx512_and_avx2_parity_across_batches_odd_rows_and_e8m0_edges() {
+        let scalar_matmul_ref = |weights: &[u8],
+                                 row_bytes: usize,
+                                 x_buf: &[f32],
+                                 x_stride: usize,
+                                 cols: usize,
+                                 batch: usize,
+                                 n_rows: usize,
+                                 clamp: f32,
+                                 weight_scale: f32,
+                                 apply_relu2: bool,
+                                 out_stride: usize,
+                                 sentinel: f32|
+         -> Vec<f32> {
+            let mut out = vec![sentinel; batch * out_stride];
+            for t in 0..batch {
+                let x = &x_buf[t * x_stride..t * x_stride + cols];
+                for r in 0..n_rows {
+                    let row = &weights[r * row_bytes..(r + 1) * row_bytes];
+                    let d = mxfp4_dot_scalar(row, x);
+                    out[t * out_stride + r] = if apply_relu2 {
+                        relu2_clamped(d, clamp)
+                    } else {
+                        d * weight_scale
+                    };
+                }
+            }
+            out
+        };
+
+        let check_buf = |got: &[f32], exp: &[f32], label: &str| {
+            assert_eq!(got.len(), exp.len());
+            for (idx, (&g, &e)) in got.iter().zip(exp.iter()).enumerate() {
+                if e.is_nan() {
+                    assert!(g.is_nan(), "{label} idx={idx}: expected NaN, got {g}");
+                    continue;
+                }
+                assert!(g.is_finite(), "{label} idx={idx}: non-finite {g} (exp {e})");
+                let tol = 1e-5 * e.abs().max(1.0) + 1e-35;
+                assert!(
+                    (g - e).abs() <= tol,
+                    "{label} idx={idx}: got={g} exp={e} diff={} tol={tol}",
+                    (g - e).abs()
+                );
+            }
+        };
+
+        let sentinel = -9123.5f32;
+        for &cols in &[32usize, 96, 768] {
+            let row_bytes = (cols / MXFP4_BLOCK_ELEMS) * MXFP4_BLOCK_BYTES;
+            let x_stride = cols + 13;
+            for &n_rows in &[1usize, 2, 3, 4, 5, 7, 13, 33] {
+                let out_stride = n_rows + 5;
+                let w = make_mxfp4_matrix(n_rows, cols, 31 + cols + n_rows * 7);
+                for &batch in &[1usize, 2, 3, 4, 5, 7, 8] {
+                    let mut x_buf = vec![777.0f32; batch * x_stride];
+                    for t in 0..batch {
+                        let xt = make_input(cols, 500 + batch * 19 + t * 11 + n_rows);
+                        x_buf[t * x_stride..t * x_stride + cols].copy_from_slice(&xt);
+                    }
+                    for &(apply_relu2, clamp, weight_scale) in &[
+                        (false, 0.0f32, 1.0f32),
+                        (false, 0.0f32, -0.375f32),
+                        (true, 16.0f32, 1.0f32),
+                        (true, 0.75f32, 1.0f32),
+                        (true, 0.0f32, 1.0f32),
+                    ] {
+                        let exp = scalar_matmul_ref(
+                            &w,
+                            row_bytes,
+                            &x_buf,
+                            x_stride,
+                            cols,
+                            batch,
+                            n_rows,
+                            clamp,
+                            weight_scale,
+                            apply_relu2,
+                            out_stride,
+                            sentinel,
+                        );
+                        let mut got_fast = vec![sentinel; batch * out_stride];
+                        kernels::mxfp4_matmul_rows_fast(
+                            w.as_ptr(),
+                            row_bytes,
+                            x_buf.as_ptr(),
+                            x_stride,
+                            got_fast.as_mut_ptr(),
+                            out_stride,
+                            batch,
+                            n_rows,
+                            clamp,
+                            weight_scale,
+                            apply_relu2,
+                        );
+                        check_buf(
+                            &got_fast,
+                            &exp,
+                            &format!(
+                                "fast cols={cols} rows={n_rows} m={batch} relu2={apply_relu2} c={clamp} ws={weight_scale}"
+                            ),
+                        );
+
+                        #[cfg(target_arch = "x86_64")]
+                        {
+                            let mut got_avx2_opt: Option<Vec<f32>> = None;
+                            if std::arch::is_x86_feature_detected!("avx2")
+                                && std::arch::is_x86_feature_detected!("fma")
+                            {
+                                let mut got_avx2 = vec![sentinel; batch * out_stride];
+                                unsafe {
+                                    kernels::mxfp4_matmul_rows_avx2_inner(
+                                        w.as_ptr(),
+                                        row_bytes,
+                                        x_buf.as_ptr(),
+                                        x_stride,
+                                        got_avx2.as_mut_ptr(),
+                                        out_stride,
+                                        batch,
+                                        n_rows,
+                                        clamp,
+                                        weight_scale,
+                                        apply_relu2,
+                                    );
+                                }
+                                check_buf(
+                                    &got_avx2,
+                                    &exp,
+                                    &format!(
+                                        "avx2 cols={cols} rows={n_rows} m={batch} relu2={apply_relu2}"
+                                    ),
+                                );
+                                got_avx2_opt = Some(got_avx2);
+                            }
+                            if kernels::has_avx512_base() {
+                                let mut got_512 = vec![sentinel; batch * out_stride];
+                                unsafe {
+                                    kernels::mxfp4_matmul_rows_avx512_inner(
+                                        w.as_ptr(),
+                                        row_bytes,
+                                        x_buf.as_ptr(),
+                                        x_stride,
+                                        got_512.as_mut_ptr(),
+                                        out_stride,
+                                        batch,
+                                        n_rows,
+                                        clamp,
+                                        weight_scale,
+                                        apply_relu2,
+                                    );
+                                }
+                                check_buf(
+                                    &got_512,
+                                    &exp,
+                                    &format!(
+                                        "avx512 cols={cols} rows={n_rows} m={batch} relu2={apply_relu2}"
+                                    ),
+                                );
+                                if let Some(ref got_avx2) = got_avx2_opt {
+                                    check_buf(
+                                        &got_512,
+                                        got_avx2,
+                                        &format!(
+                                            "avx512-vs-avx2 cols={cols} rows={n_rows} m={batch} relu2={apply_relu2}"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let cols = 128usize;
+        let n_blocks = cols / MXFP4_BLOCK_ELEMS;
+        let row_bytes = n_blocks * MXFP4_BLOCK_BYTES;
+        let n_rows = 7usize;
+        let mut w_sub = make_mxfp4_matrix(n_rows, cols, 811);
+        let edge_scales = [0u8, 1, 2, 127];
+        for r in 0..n_rows {
+            for b in 0..n_blocks {
+                w_sub[r * row_bytes + b * MXFP4_BLOCK_BYTES] = edge_scales[(r + b) % 4];
+            }
+        }
+        for &batch in &[1usize, 2, 3, 4, 5, 7, 8] {
+            let mut x_huge = vec![0.0f32; batch * cols];
+            for (i, slot) in x_huge.iter_mut().enumerate() {
+                *slot = if i % 2 == 0 { 1.5e30 } else { -0.75e30 };
+            }
+            let mut w_only_sub = w_sub.clone();
+            for r in 0..n_rows {
+                for b in 0..n_blocks {
+                    w_only_sub[r * row_bytes + b * MXFP4_BLOCK_BYTES] = ((r + b) % 2) as u8;
+                }
+            }
+            let exp_sub = scalar_matmul_ref(
+                &w_only_sub,
+                row_bytes,
+                &x_huge,
+                cols,
+                cols,
+                batch,
+                n_rows,
+                16.0,
+                0.5,
+                false,
+                n_rows,
+                sentinel,
+            );
+            let mut got_sub_fast = vec![sentinel; batch * n_rows];
+            kernels::mxfp4_matmul_rows_fast(
+                w_only_sub.as_ptr(),
+                row_bytes,
+                x_huge.as_ptr(),
+                cols,
+                got_sub_fast.as_mut_ptr(),
+                n_rows,
+                batch,
+                n_rows,
+                16.0,
+                0.5,
+                false,
+            );
+            check_buf(&got_sub_fast, &exp_sub, &format!("sub01 fast m={batch}"));
+            #[cfg(target_arch = "x86_64")]
+            if kernels::has_avx512_base() {
+                let mut got_sub_512 = vec![sentinel; batch * n_rows];
+                unsafe {
+                    kernels::mxfp4_matmul_rows_avx512_inner(
+                        w_only_sub.as_ptr(),
+                        row_bytes,
+                        x_huge.as_ptr(),
+                        cols,
+                        got_sub_512.as_mut_ptr(),
+                        n_rows,
+                        batch,
+                        n_rows,
+                        16.0,
+                        0.5,
+                        false,
+                    );
+                }
+                check_buf(&got_sub_512, &exp_sub, &format!("sub01 avx512 m={batch}"));
+            }
+
+            let mut w_254 = make_mxfp4_matrix(n_rows, cols, 919);
+            for r in 0..n_rows {
+                for b in 0..n_blocks {
+                    let base = r * row_bytes + b * MXFP4_BLOCK_BYTES;
+                    w_254[base] = 254;
+                    for i in 0..16 {
+                        w_254[base + 1 + i] = if (r + i) % 2 == 0 { 0x77 } else { 0xff };
+                    }
+                }
+            }
+            let x_zero = vec![0.0f32; batch * cols];
+            let mut got_z = vec![sentinel; batch * n_rows];
+            kernels::mxfp4_matmul_rows_fast(
+                w_254.as_ptr(),
+                row_bytes,
+                x_zero.as_ptr(),
+                cols,
+                got_z.as_mut_ptr(),
+                n_rows,
+                batch,
+                n_rows,
+                16.0,
+                1.0,
+                false,
+            );
+            assert!(
+                got_z.iter().all(|&v| v == 0.0 && !v.is_nan()),
+                "e254 zero fast m={batch}"
+            );
+
+            let x_tiny: Vec<f32> = (0..batch * cols)
+                .map(|i| if i % 3 == 0 { -1.25e-30 } else { 0.75e-30 })
+                .collect();
+            let exp_254 = scalar_matmul_ref(
+                &w_254, row_bytes, &x_tiny, cols, cols, batch, n_rows, 16.0, 0.75, false, n_rows,
+                sentinel,
+            );
+            let mut got_254 = vec![sentinel; batch * n_rows];
+            kernels::mxfp4_matmul_rows_fast(
+                w_254.as_ptr(),
+                row_bytes,
+                x_tiny.as_ptr(),
+                cols,
+                got_254.as_mut_ptr(),
+                n_rows,
+                batch,
+                n_rows,
+                16.0,
+                0.75,
+                false,
+            );
+            check_buf(&got_254, &exp_254, &format!("e254 tiny fast m={batch}"));
+            #[cfg(target_arch = "x86_64")]
+            if kernels::has_avx512_base() {
+                let mut got_z512 = vec![sentinel; batch * n_rows];
+                let mut got_t512 = vec![sentinel; batch * n_rows];
+                unsafe {
+                    kernels::mxfp4_matmul_rows_avx512_inner(
+                        w_254.as_ptr(),
+                        row_bytes,
+                        x_zero.as_ptr(),
+                        cols,
+                        got_z512.as_mut_ptr(),
+                        n_rows,
+                        batch,
+                        n_rows,
+                        16.0,
+                        1.0,
+                        false,
+                    );
+                    kernels::mxfp4_matmul_rows_avx512_inner(
+                        w_254.as_ptr(),
+                        row_bytes,
+                        x_tiny.as_ptr(),
+                        cols,
+                        got_t512.as_mut_ptr(),
+                        n_rows,
+                        batch,
+                        n_rows,
+                        16.0,
+                        0.75,
+                        false,
+                    );
+                }
+                assert!(
+                    got_z512.iter().all(|&v| v == 0.0 && !v.is_nan()),
+                    "e254 zero avx512 m={batch}"
+                );
+                check_buf(&got_t512, &exp_254, &format!("e254 tiny avx512 m={batch}"));
+            }
+
+            let mut w_nan = make_mxfp4_matrix(n_rows, cols, 929);
+            w_nan[2 * row_bytes] = 255;
+            let x_norm = make_input(batch * cols, 937 + batch);
+            let exp_nan = scalar_matmul_ref(
+                &w_nan, row_bytes, &x_norm, cols, cols, batch, n_rows, 16.0, 1.0, false, n_rows,
+                sentinel,
+            );
+            #[cfg(target_arch = "x86_64")]
+            if kernels::has_avx512_base() {
+                let mut got_nan512 = vec![sentinel; batch * n_rows];
+                unsafe {
+                    kernels::mxfp4_matmul_rows_avx512_inner(
+                        w_nan.as_ptr(),
+                        row_bytes,
+                        x_norm.as_ptr(),
+                        cols,
+                        got_nan512.as_mut_ptr(),
+                        n_rows,
+                        batch,
+                        n_rows,
+                        16.0,
+                        1.0,
+                        false,
+                    );
+                }
+                check_buf(&got_nan512, &exp_nan, &format!("e255 nan avx512 m={batch}"));
+            }
+        }
+    }
+
+    #[test]
+    fn mxfp4_sparse_down_colmajor_avx512_and_avx2_parity_m1_to_m8_and_e8m0_edges() {
+        let scalar_sparse_down_ref = |down_rm: &[u8],
+                                      latent_dim: usize,
+                                      hidden_dim: usize,
+                                      active_cgs: &[u16],
+                                      active_masks: &[u32],
+                                      hidden_interleaved: &[f32],
+                                      batch: usize,
+                                      out_stride: usize,
+                                      r0: usize,
+                                      r1: usize,
+                                      weight_scale: f32,
+                                      sentinel: f32|
+         -> Vec<f32> {
+            assert!(r0 <= r1 && r1 <= latent_dim && latent_dim <= out_stride);
+            let mut out = vec![sentinel; batch * out_stride];
+            let down_rb = (hidden_dim / MXFP4_BLOCK_ELEMS) * MXFP4_BLOCK_BYTES;
+            for t in 0..batch {
+                let mut h_t = vec![0.0f32; hidden_dim];
+                for (&cg_u16, &mask0) in active_cgs.iter().zip(active_masks.iter()) {
+                    let cg = cg_u16 as usize;
+                    let mut m = mask0;
+                    while m != 0 {
+                        let j = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        let col = cg * 32 + j;
+                        h_t[col] = hidden_interleaved[col * batch + t];
+                    }
+                }
+                for r in r0..r1 {
+                    let d = if active_cgs.is_empty() {
+                        0.0
+                    } else {
+                        mxfp4_dot_scalar(&down_rm[r * down_rb..(r + 1) * down_rb], &h_t)
+                    };
+                    out[t * out_stride + r] = if weight_scale == 1.0 {
+                        d
+                    } else {
+                        d * weight_scale
+                    };
+                }
+            }
+            out
+        };
+
+        let check_down = |got: &[f32], exp: &[f32], label: &str| {
+            assert_eq!(got.len(), exp.len());
+            for (idx, (&g, &e)) in got.iter().zip(exp.iter()).enumerate() {
+                if e.is_nan() {
+                    assert!(g.is_nan(), "{label} idx={idx}: expected NaN, got {g}");
+                    continue;
+                }
+                assert!(g.is_finite(), "{label} idx={idx}: non-finite {g} (exp {e})");
+                let tol = 1e-5 * e.abs().max(1.0) + 1e-35;
+                assert!(
+                    (g - e).abs() <= tol,
+                    "{label} idx={idx}: got={g} exp={e} diff={} tol={tol}",
+                    (g - e).abs()
+                );
+            }
+        };
+
+        let run_all_tiers = |down_cm: &[u8],
+                             down_rm: &[u8],
+                             latent_dim: usize,
+                             hidden_dim: usize,
+                             acgs: &[u16],
+                             amasks: &[u32],
+                             hid: &[f32],
+                             batch: usize,
+                             out_stride: usize,
+                             r0: usize,
+                             r1: usize,
+                             weight_scale: f32,
+                             tag: &str| {
+            let sentinel = -4321.25f32;
+            let exp = scalar_sparse_down_ref(
+                down_rm,
+                latent_dim,
+                hidden_dim,
+                acgs,
+                amasks,
+                hid,
+                batch,
+                out_stride,
+                r0,
+                r1,
+                weight_scale,
+                sentinel,
+            );
+            let hid_ptr = if acgs.is_empty() {
+                std::ptr::null()
+            } else {
+                hid.as_ptr()
+            };
+            let mut got_disp = vec![sentinel; batch * out_stride];
+            kernels::mxfp4_sparse_down_colmajor_rows(
+                down_cm.as_ptr(),
+                latent_dim,
+                acgs,
+                amasks,
+                hid_ptr,
+                batch,
+                got_disp.as_mut_ptr(),
+                out_stride,
+                r0,
+                r1,
+                weight_scale,
+            );
+            check_down(&got_disp, &exp, &format!("disp {tag}"));
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut avx2_opt: Option<Vec<f32>> = None;
+                if std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("fma")
+                {
+                    let mut got_avx2 = vec![sentinel; batch * out_stride];
+                    unsafe {
+                        kernels::mxfp4_sparse_down_colmajor_avx2(
+                            down_cm.as_ptr(),
+                            latent_dim,
+                            acgs,
+                            amasks,
+                            hid_ptr,
+                            batch,
+                            got_avx2.as_mut_ptr(),
+                            out_stride,
+                            r0,
+                            r1,
+                            weight_scale,
+                        );
+                    }
+                    check_down(&got_avx2, &exp, &format!("avx2 {tag}"));
+                    avx2_opt = Some(got_avx2);
+                }
+                if kernels::has_avx512_base() {
+                    let mut got_512 = vec![sentinel; batch * out_stride];
+                    unsafe {
+                        kernels::mxfp4_sparse_down_colmajor_avx512(
+                            down_cm.as_ptr(),
+                            latent_dim,
+                            acgs,
+                            amasks,
+                            hid_ptr,
+                            batch,
+                            got_512.as_mut_ptr(),
+                            out_stride,
+                            r0,
+                            r1,
+                            weight_scale,
+                        );
+                    }
+                    check_down(&got_512, &exp, &format!("avx512 {tag}"));
+                    if let Some(ref got_avx2) = avx2_opt {
+                        check_down(&got_512, got_avx2, &format!("avx512-vs-avx2 {tag}"));
+                    }
+                }
+            }
+        };
+
+        let latent_dim = 256usize;
+        let hidden_dim = 512usize;
+        let n_groups = hidden_dim / 32;
+        let down_rm = make_mxfp4_matrix(latent_dim, hidden_dim, 1201);
+        let mut down_cm = down_rm.clone();
+        mxfp4_permute_down_colmajor(&mut down_cm, latent_dim, hidden_dim);
+        let out_stride = latent_dim + 19;
+
+        let mask_cases: Vec<(&str, Vec<u16>, Vec<u32>)> = vec![
+            ("empty", vec![], vec![]),
+            ("single_b0", vec![3], vec![1u32]),
+            ("single_b31", vec![11], vec![1u32 << 31]),
+            (
+                "sparse6",
+                vec![0, 2, 5, 8, 12, 15],
+                vec![
+                    0x0001_0001,
+                    0x8000_0042,
+                    0x0104_1020,
+                    0x4000_0001,
+                    0x00ff_0000,
+                    0x9001_8003,
+                ],
+            ),
+            (
+                "full",
+                (0..n_groups as u16).collect(),
+                vec![u32::MAX; n_groups],
+            ),
+        ];
+
+        for batch in 1usize..=8 {
+            let hid: Vec<f32> = (0..hidden_dim * batch)
+                .map(|i| (((i * 29 + batch * 13) % 47) as f32) * 0.0625)
+                .collect();
+            for (mtag, acgs, amasks) in &mask_cases {
+                for &(r0, r1, ws) in &[
+                    (0usize, latent_dim, 1.0f32),
+                    (0usize, 64usize, 0.375f32),
+                    (64usize, 192usize, -0.625f32),
+                    (192usize, 256usize, 1.25f32),
+                ] {
+                    run_all_tiers(
+                        &down_cm,
+                        &down_rm,
+                        latent_dim,
+                        hidden_dim,
+                        acgs,
+                        amasks,
+                        &hid,
+                        batch,
+                        out_stride,
+                        r0,
+                        r1,
+                        ws,
+                        &format!("m={batch} {mtag} r={r0}..{r1} ws={ws}"),
+                    );
+                }
+            }
+        }
+
+        let lat_edge = 128usize;
+        let hid_edge = 128usize;
+        let down_rb = (hid_edge / MXFP4_BLOCK_ELEMS) * MXFP4_BLOCK_BYTES;
+        let mut rm_sub = make_mxfp4_matrix(lat_edge, hid_edge, 1409);
+        for r in 0..lat_edge {
+            for cg in 0..4 {
+                rm_sub[r * down_rb + cg * MXFP4_BLOCK_BYTES] = ((r + cg) % 2) as u8;
+            }
+        }
+        let mut cm_sub = rm_sub.clone();
+        mxfp4_permute_down_colmajor(&mut cm_sub, lat_edge, hid_edge);
+
+        let mut rm_254_norm = make_mxfp4_matrix(lat_edge, hid_edge, 1423);
+        let mut rm_254_mix = rm_254_norm.clone();
+        for r in 0..lat_edge {
+            for cg in 0..4 {
+                let base = r * down_rb + cg * MXFP4_BLOCK_BYTES;
+                rm_254_norm[base] = if (r + cg) % 3 == 0 { 254 } else { 127 };
+                rm_254_mix[base] = match (r + cg) % 5 {
+                    0 => 0,
+                    1 => 1,
+                    2 => 127,
+                    3 => 254,
+                    _ => 2,
+                };
+                for i in 0..16 {
+                    let v = if (r + i) % 2 == 0 { 0x77 } else { 0xff };
+                    rm_254_norm[base + 1 + i] = v;
+                    rm_254_mix[base + 1 + i] = v;
+                }
+            }
+        }
+        let mut cm_254_norm = rm_254_norm.clone();
+        mxfp4_permute_down_colmajor(&mut cm_254_norm, lat_edge, hid_edge);
+        let mut cm_254_mix = rm_254_mix.clone();
+        mxfp4_permute_down_colmajor(&mut cm_254_mix, lat_edge, hid_edge);
+
+        let mut rm_nan = make_mxfp4_matrix(lat_edge, hid_edge, 1451);
+        rm_nan[19 * down_rb + 2 * MXFP4_BLOCK_BYTES] = 255;
+        let mut cm_nan = rm_nan.clone();
+        mxfp4_permute_down_colmajor(&mut cm_nan, lat_edge, hid_edge);
+
+        let acgs_edge = vec![0u16, 1, 2, 3];
+        let amasks_edge = vec![0x8001_0101u32, 0x0010_0402, 0xffff_ffff, 0x1111_1111];
+        for batch in 1usize..=8 {
+            let hid_huge: Vec<f32> = (0..hid_edge * batch)
+                .map(|i| if i % 2 == 0 { 1.25e30 } else { 0.5e30 })
+                .collect();
+            run_all_tiers(
+                &cm_sub,
+                &rm_sub,
+                lat_edge,
+                hid_edge,
+                &acgs_edge,
+                &amasks_edge,
+                &hid_huge,
+                batch,
+                lat_edge + 7,
+                0,
+                lat_edge,
+                0.75,
+                &format!("edge_sub01 m={batch}"),
+            );
+
+            let hid_zero = vec![0.0f32; hid_edge * batch];
+            let hid_tiny: Vec<f32> = (0..hid_edge * batch)
+                .map(|i| ((i % 5) as f32 + 1.0) * 1e-30)
+                .collect();
+            for (etag, cm, rm) in [
+                ("e254_norm", &cm_254_norm, &rm_254_norm),
+                ("e254_mix", &cm_254_mix, &rm_254_mix),
+            ] {
+                run_all_tiers(
+                    cm,
+                    rm,
+                    lat_edge,
+                    hid_edge,
+                    &acgs_edge,
+                    &amasks_edge,
+                    &hid_zero,
+                    batch,
+                    lat_edge,
+                    0,
+                    lat_edge,
+                    0.5,
+                    &format!("{etag}_zero m={batch}"),
+                );
+                run_all_tiers(
+                    cm,
+                    rm,
+                    lat_edge,
+                    hid_edge,
+                    &acgs_edge,
+                    &amasks_edge,
+                    &hid_tiny,
+                    batch,
+                    lat_edge,
+                    0,
+                    lat_edge,
+                    0.5,
+                    &format!("{etag}_tiny m={batch}"),
+                );
+            }
+
+            let hid_norm: Vec<f32> = (0..hid_edge * batch)
+                .map(|i| ((i % 9) as f32 + 0.5) * 0.25)
+                .collect();
+            run_all_tiers(
+                &cm_nan,
+                &rm_nan,
+                lat_edge,
+                hid_edge,
+                &acgs_edge,
+                &amasks_edge,
+                &hid_norm,
+                batch,
+                lat_edge,
+                0,
+                lat_edge,
+                0.5,
+                &format!("e255_nan m={batch}"),
+            );
+        }
     }
 }

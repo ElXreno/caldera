@@ -257,6 +257,7 @@ pub(super) struct DraftChainGraphKey {
     pub(super) use_mtp_bell: bool,
     pub(super) profile_timestamps: bool,
     pub(super) has_adapter: bool,
+    pub(super) embed_from_scratch: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1026,6 +1027,7 @@ pub struct Mistral5Model {
     pub(super) draft_chain_graphs: HashMap<DraftChainGraphKey, SegmentedCudaGraph>,
     pub(super) replay_graphs: HashMap<(usize, usize, usize, usize), SegmentedCudaGraph>,
     pub(super) graph_capture_count: u64,
+    pub(super) draft_chain_scratch_launches: u64,
     pub(super) ring_ev: OwnedCuEvent,
     pub(super) ring_evs: Vec<OwnedCuEvent>,
     pub(super) decode_done_ev: OwnedCuEvent,
@@ -1198,6 +1200,56 @@ impl Mistral5Model {
 
     pub fn graph_capture_count(&self) -> u64 {
         self.graph_capture_count
+    }
+
+    pub fn is_token_embd_demand_paged(&self) -> bool {
+        self.host_embd.is_demand_paged()
+    }
+
+    pub fn switch_token_embd_to_demand_lru(&mut self, cache_rows: usize) -> Result<(), ModelError> {
+        self.ensure_not_demoted()?;
+        self.rt.bind_current_thread()?;
+        self.wait_host_pinned_idle()?;
+        self.rt.blocking_sync_compute()?;
+        self.rt.blocking_sync_side()?;
+        self.draft_chain_graphs.clear();
+        let basalt = caldera_formats::BasaltFile::open(&self.basalt_path)?;
+        let token_embd_meta = basalt
+            .tensor("token_embd")
+            .ok_or_else(|| ModelError::MissingTensor("token_embd".into()))?
+            .clone();
+        self.host_embd = HostTokenEmbd::open_demand_lru_from_basalt(
+            &basalt,
+            &token_embd_meta,
+            self.m5_config.vocab_size,
+            self.m5_config.hidden_size,
+            cache_rows,
+        )?;
+        Ok(())
+    }
+
+    pub fn sync_promotions(&mut self) -> Result<(), ModelError> {
+        self.ensure_not_demoted()?;
+        self.rt.bind_current_thread()?;
+        self.flush_pending_verify_routing()?;
+        self.poll_and_sync_promotions(true)?;
+        self.rt.blocking_sync_compute()?;
+        Ok(())
+    }
+
+    pub fn draft_chain_graph_count(&self) -> usize {
+        self.draft_chain_graphs.len()
+    }
+
+    pub fn draft_chain_scratch_graph_count(&self) -> usize {
+        self.draft_chain_graphs
+            .keys()
+            .filter(|k| k.embed_from_scratch)
+            .count()
+    }
+
+    pub fn draft_chain_scratch_launch_count(&self) -> u64 {
+        self.draft_chain_scratch_launches
     }
 
     pub fn host_vmm_mapped_bytes(&self) -> usize {

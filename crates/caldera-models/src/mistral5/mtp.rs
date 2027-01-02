@@ -267,6 +267,19 @@ impl Mistral5Model {
         Ok(outs.into_iter().map(|o| o.draft_tokens).collect())
     }
 
+    pub fn draft_mtp_batch_greedy_with_conf(
+        &mut self,
+        items: &[(usize, u32)],
+        depth: usize,
+    ) -> Result<Vec<Vec<(u32, f32)>>, ModelError> {
+        let (outs, probs) = self.draft_mtp_batch_inner(items, depth, false, false, false, None)?;
+        Ok(outs
+            .into_iter()
+            .zip(probs)
+            .map(|(o, ps)| o.draft_tokens.into_iter().zip(ps).collect())
+            .collect())
+    }
+
     pub(super) fn draft_mtp_batch_inner(
         &mut self,
         items: &[(usize, u32)],
@@ -389,6 +402,8 @@ impl Mistral5Model {
         let gpu_only_mtp = !collect_outputs;
         let use_draft_chain =
             gpu_only_mtp && !self.profile_gpu_phases && self.host_embd.dev_ptr().is_some();
+        let use_demand_draft_graph =
+            gpu_only_mtp && !self.profile_gpu_phases && self.host_embd.dev_ptr().is_none();
         let bell_done_seq_dev = self.bell_ctrl.dev_ptr() + 4;
 
         if batch > 1 && self.last_seq_ids_shape != Some((batch, 1)) {
@@ -519,6 +534,7 @@ impl Mistral5Model {
                     use_mtp_bell,
                     profile_timestamps: prof_ts,
                     has_adapter,
+                    embed_from_scratch: false,
                 };
                 if !self.draft_chain_graphs.contains_key(&gkey) {
                     self.capture_draft_chain_graph(gkey)?;
@@ -648,6 +664,226 @@ impl Mistral5Model {
                 }
                 done += step_depth;
             }
+        } else if use_demand_draft_graph {
+            let mut mtp_bell_window = None;
+            let max_ctx = self.m5_config.context_length.max(256);
+            let min_kv_bucket = self.m5_config.idx_top_k.min(max_ctx).max(256);
+            let prof_ts = self.profile_timestamps;
+            let has_adapter = self.adapters.lora_active;
+            let proxy_scratch_ok = batch <= MAX_LOGITS_BATCH
+                && self.scratch.head_proxy_scratch_bytes
+                    >= KernelLibrary::mx_screen_top1_scratch_bytes(batch as u32, e as u32);
+            let use_proxy_screen_subset = self.draft_head_proxy != 0 && proxy_scratch_ok;
+            let use_proxy_screen_head =
+                !use_proxy_screen_subset && self.head_proxy != 0 && proxy_scratch_ok;
+            let use_subset_lm_head = !use_proxy_screen_subset
+                && !use_proxy_screen_head
+                && self.rt.caps().mxfp_block_tc
+                && self.output_weight.dtype == DType::MxFp8
+                && self.output_weight.cols.is_multiple_of(128)
+                && batch <= 8
+                && self.scratch.subset_lm_head_scratch_bytes
+                    >= KernelLibrary::mxfp8_subset_lm_head_argmax_scratch_bytes(
+                        batch as u32,
+                        e as u32,
+                    );
+            let draft_head_mode = if use_proxy_screen_subset {
+                "mx_screen_top1_subset"
+            } else if use_proxy_screen_head {
+                "mx_screen_top1"
+            } else if use_subset_lm_head {
+                "subset_mxfp8"
+            } else {
+                "full_mxfp8"
+            };
+            let has_chain_probs =
+                use_proxy_screen_subset || use_proxy_screen_head || !use_subset_lm_head;
+
+            for _ in 0..depth {
+                self.phase_profile.mtp_draft_steps += 1;
+                let t_mtp_step = Instant::now();
+                if self.mtp_k0_pinned_in_use || self.host_pinned_in_use {
+                    self.wait_host_pinned_idle()?;
+                }
+                let mut page_counts = [0usize; MAX_BATCH];
+                let mut max_end_kv = 0usize;
+                for bi in 0..batch {
+                    let seq_slot = seq_slots[bi];
+                    let start_mtp_pos = self.seq_states[seq_slot].mtp_pos;
+                    let end_kv_len = start_mtp_pos + 1;
+                    self.ensure_mtp_pages(seq_slot, end_kv_len)?;
+                    page_counts[bi] = self.seq_states[seq_slot].mtp_block_table.len();
+                    let scalars = self.mtp_draft_scalars_host.as_u32_mut();
+                    scalars[bi] = start_mtp_pos as u32;
+                    scalars[16 + bi] = end_kv_len as u32;
+                    max_end_kv = max_end_kv.max(end_kv_len);
+                }
+                let mtp_all_on_card =
+                    self.all_on_card || self.expert_cache.is_layer_all_resident(mtp_expert_layer);
+                let record_eids = !mtp_all_on_card;
+                let use_mtp_bell = !mtp_all_on_card && self.bell.is_some();
+                {
+                    let gather_slice = &mut self.embd_gather_host.as_bytes_mut()[..batch * e * 2];
+                    self.host_embd
+                        .gather_rows_into(&cur_toks[..batch], gather_slice)?;
+                }
+                self.rt.copy_htod_pinned_async(
+                    self.scratch.embd_bf16,
+                    &self.embd_gather_host,
+                    0,
+                    batch * e * 2,
+                    stream,
+                )?;
+                self.rt.copy_htod_pinned_async(
+                    self.step_params.draft_chain_pos,
+                    &self.mtp_draft_scalars_host,
+                    0,
+                    MAX_BATCH * 4,
+                    stream,
+                )?;
+                self.rt.copy_htod_pinned_async(
+                    self.step_params.draft_chain_kv_len,
+                    &self.mtp_draft_scalars_host,
+                    16 * 4,
+                    MAX_BATCH * 4,
+                    stream,
+                )?;
+                if use_mtp_bell {
+                    self.mtp_draft_scalars_host.as_u32_mut()[48] = self.bell_seq;
+                    self.rt.copy_htod_pinned_async(
+                        self.step_params.seq_counter,
+                        &self.mtp_draft_scalars_host,
+                        48 * 4,
+                        4,
+                        stream,
+                    )?;
+                }
+                let mtp_bt_key = (batch, seq_slots, page_counts);
+                if self.last_mtp_bt_state != Some(mtp_bt_key) {
+                    let stride = self.step_params.mtp_block_table_stride;
+                    for (bi, &seq_slot) in seq_slots.iter().enumerate().take(batch) {
+                        let mtp_bt = &self.seq_states[seq_slot].mtp_block_table;
+                        if !mtp_bt.is_empty() {
+                            let u32_off = (MAX_BATCH + bi) * stride;
+                            self.mtp_bt_host.as_u32_mut()[u32_off..u32_off + mtp_bt.len()]
+                                .copy_from_slice(mtp_bt);
+                            let dst = self.step_params.mtp_block_table + (bi * stride * 4) as u64;
+                            self.rt.copy_htod_pinned_async(
+                                dst,
+                                &self.mtp_bt_host,
+                                u32_off * 4,
+                                mtp_bt.len() * 4,
+                                stream,
+                            )?;
+                        }
+                    }
+                    self.last_mtp_bt_state = Some(mtp_bt_key);
+                }
+                self.host_pinned_ev.record(stream)?;
+                self.host_pinned_in_use = true;
+
+                let kv_bucket = super::decode::sdsa_kv_bucket(max_end_kv, min_kv_bucket, max_ctx);
+                let gkey = DraftChainGraphKey {
+                    batch,
+                    depth: 1,
+                    kv_bucket,
+                    record_eids,
+                    use_mtp_bell,
+                    profile_timestamps: prof_ts,
+                    has_adapter,
+                    embed_from_scratch: true,
+                };
+                if !self.draft_chain_graphs.contains_key(&gkey) {
+                    self.capture_draft_chain_graph(gkey)?;
+                }
+                if use_mtp_bell && !external_bell_window && mtp_bell_window.is_none() {
+                    mtp_bell_window = self.bell.as_ref().map(|b| b.enter_active_window());
+                }
+                self.draft_chain_graphs[&gkey].launch_segment(0, stream)?;
+                self.draft_chain_scratch_launches += 1;
+                let rt = Arc::clone(&self.rt);
+                rt.copy_dtoh_pinned_async(
+                    &mut self.decode_readback_host,
+                    0,
+                    self.step_params.draft_chain_tokens + (batch * 4) as u64,
+                    batch * 4,
+                    stream,
+                )?;
+                if has_chain_probs {
+                    rt.copy_dtoh_pinned_async(
+                        &mut self.decode_readback_host,
+                        rb_val_off,
+                        self.step_params.draft_chain_probs,
+                        batch * 4,
+                        stream,
+                    )?;
+                }
+                if record_eids {
+                    rt.copy_dtoh_pinned_async(
+                        &mut self.decode_readback_host,
+                        rb_mtp_eids_off,
+                        self.step_params.draft_chain_eids,
+                        batch * top_k * 4,
+                        stream,
+                    )?;
+                }
+                if prof_ts {
+                    rt.copy_dtoh_pinned_async(
+                        &mut self.decode_readback_host,
+                        rb_draft_stamps_off,
+                        self.step_params.draft_stamps_dev,
+                        8 * 8,
+                        stream,
+                    )?;
+                }
+                self.decode_done_ev.record(stream)?;
+                self.decode_done_ev.synchronize()?;
+                if use_mtp_bell && let Some(ref bell) = self.bell {
+                    self.bell_seq = bell.doorbell_seq();
+                }
+                self.host_pinned_in_use = false;
+                self.mtp_k0_pinned_in_use = false;
+                self.phase_profile.mtp_draft_compute_ns += t_mtp_step.elapsed().as_nanos() as u64;
+                if prof_ts {
+                    let stamps_u64_off = rb_draft_stamps_off / 8;
+                    let stamps_copy: Vec<u64> = self.decode_readback_host.as_slice::<u64>()
+                        [stamps_u64_off..stamps_u64_off + 8]
+                        .to_vec();
+                    self.record_draft_timestamps(1, &stamps_copy, draft_head_mode);
+                }
+                if record_eids {
+                    let eids_u32_off = rb_mtp_eids_off / 4;
+                    let eids_slice = &self.decode_readback_host.as_u32_slice()
+                        [eids_u32_off..eids_u32_off + batch * top_k];
+                    for &eid in eids_slice {
+                        all_draft_eids.push(eid as usize);
+                    }
+                }
+                let best_ids_and_probs: [(u32, f32); MAX_BATCH] = {
+                    let rb_u32 = self.decode_readback_host.as_u32_slice();
+                    let rb_f32 = self.decode_readback_host.as_f32_slice();
+                    let val_f32_off = rb_val_off / 4;
+                    let mut arr = [(0u32, 1.0f32); MAX_BATCH];
+                    for (bi, slot) in arr.iter_mut().enumerate().take(batch) {
+                        let best_id = rb_u32[bi];
+                        let prob = if has_chain_probs {
+                            rb_f32[val_f32_off + bi]
+                        } else {
+                            1.0
+                        };
+                        *slot = (best_id, prob);
+                    }
+                    arr
+                };
+                for bi in 0..batch {
+                    let (best_id, prob) = best_ids_and_probs[bi];
+                    draft_tokens[bi].push(best_id);
+                    draft_probs[bi].push(prob);
+                    cur_toks[bi] = best_id;
+                    self.seq_states[seq_slots[bi]].mtp_pos += 1;
+                }
+            }
+            drop(mtp_bell_window);
         } else {
             let mtp_all_on_card =
                 self.all_on_card || self.expert_cache.is_layer_all_resident(mtp_expert_layer);

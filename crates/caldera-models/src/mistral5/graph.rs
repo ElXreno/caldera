@@ -621,13 +621,23 @@ impl Mistral5Model {
             use_mtp_bell,
             profile_timestamps,
             has_adapter,
+            embed_from_scratch,
         } = key;
+        if embed_from_scratch && depth != 1 {
+            return Err(ModelError::InvalidConfig(format!(
+                "draft_chain embed_from_scratch requires depth == 1, got {depth}"
+            )));
+        }
         let mtp = self
             .mtp_weights
             .ok_or_else(|| ModelError::InvalidConfig("model has no mtp weights".into()))?;
-        let embd_dev = self.host_embd.dev_ptr().ok_or_else(|| {
-            ModelError::InvalidConfig("host_embd missing device mapping for draft_chain".into())
-        })?;
+        let embd_dev = if embed_from_scratch {
+            0
+        } else {
+            self.host_embd.dev_ptr().ok_or_else(|| {
+                ModelError::InvalidConfig("host_embd missing device mapping for draft_chain".into())
+            })?
+        };
         if self.draft_chain_graphs.len() >= 8 {
             let stale: Vec<DraftChainGraphKey> = self
                 .draft_chain_graphs
@@ -638,6 +648,7 @@ impl Mistral5Model {
                         && k.depth == depth
                         && k.profile_timestamps == profile_timestamps
                         && k.has_adapter == has_adapter
+                        && k.embed_from_scratch == embed_from_scratch
                         && k.kv_bucket != kv_bucket
                 })
                 .collect();
@@ -679,21 +690,31 @@ impl Mistral5Model {
                 let step_out_toks =
                     self.step_params.draft_chain_tokens + ((step + 1) * batch * 4) as u64;
                 let step_out_probs = self.step_params.draft_chain_probs + (step * batch * 4) as u64;
-                self.kernels.embed_gather_dev(
-                    stream,
-                    EmbedGatherDevParams {
-                        table: embd_dev,
-                        token_ids: self.step_params.draft_chain_tokens,
-                        out: self.scratch.x_attn,
-                        token_offset: (step * batch) as u32,
-                        num_tokens: batch as u32,
-                        hidden_size: e as u32,
-                        vocab_size: self.m5_config.vocab_size as u32,
-                        table_dtype: DType::Bf16,
-                        out_dtype: DType::F32,
+                if embed_from_scratch {
+                    self.aux.bf16_to_f32_vec(
+                        stream,
+                        self.scratch.embd_bf16,
+                        self.scratch.x_attn,
+                        (batch * e) as u64,
                         enable_pdl,
-                    },
-                )?;
+                    )?;
+                } else {
+                    self.kernels.embed_gather_dev(
+                        stream,
+                        EmbedGatherDevParams {
+                            table: embd_dev,
+                            token_ids: self.step_params.draft_chain_tokens,
+                            out: self.scratch.x_attn,
+                            token_offset: (step * batch) as u32,
+                            num_tokens: batch as u32,
+                            hidden_size: e as u32,
+                            vocab_size: self.m5_config.vocab_size as u32,
+                            table_dtype: DType::Bf16,
+                            out_dtype: DType::F32,
+                            enable_pdl,
+                        },
+                    )?;
+                }
                 self.aux
                     .mtp_concat_rmsnorm(
                         stream,

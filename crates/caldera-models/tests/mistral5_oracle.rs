@@ -3207,3 +3207,337 @@ fn synthetic_mistral5_profile_timestamps_vhead_expert_map_and_roofline() {
     drop(model);
     assert_eq!(vram_broker.snapshot().total_leased_slabs(), 0);
 }
+
+#[test]
+fn synthetic_mistral5_demand_lru_graphed_mtp_matches_pinned_exact() {
+    #[derive(Debug, PartialEq, Eq)]
+    struct RoundTraceB1 {
+        drafted: Vec<(u32, u32)>,
+        accepted: Vec<u32>,
+        bonus: u32,
+        p_max_bits: Vec<u32>,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct RoundTraceB2 {
+        drafted0: Vec<(u32, u32)>,
+        drafted1: Vec<(u32, u32)>,
+        verify0: Vec<(u32, u32)>,
+        verify1: Vec<(u32, u32)>,
+        next0: u32,
+        next1: u32,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct ModeTrace {
+        pre_b1: (u32, u32),
+        rounds_b1: Vec<RoundTraceB1>,
+        gen_b1: Vec<u32>,
+        pre_b2_0: (u32, u32),
+        pre_b2_1: (u32, u32),
+        rounds_b2: Vec<RoundTraceB2>,
+        gen_b2_0: Vec<u32>,
+        gen_b2_1: Vec<u32>,
+    }
+
+    let dir = TempDir::new("m5_demand_lru_graphed_mtp");
+    let basalt_path = build_synthetic_mistral5_basalt_with_ctx_and_vocab(&dir.path, 4096, 34_048);
+    let nvrtc_cache = shared_nvrtc_cache_dir();
+    let gpu = GpuCtx::new(Some(&nvrtc_cache));
+    let (rt, kernels, gemm) = gpu.refs();
+
+    let slab_bytes = caldera_models::common::SUPERBLOCK_BYTES;
+    let caps = HardwareCaps::detect();
+    let shared_bell = SharedMoeBell::from_topology(&caps.cpu).unwrap();
+    let shared_uring = SharedUringDiskFallback::new_arc().unwrap();
+
+    let prompt_a = [
+        1u32, 7, 19, 43, 127, 511, 2049, 8191, 16_385, 33_801, 33_911, 34_001,
+    ];
+    let prompt_b = [
+        2u32, 11, 29, 61, 251, 1021, 4093, 12_289, 24_577, 33_809, 33_955, 34_029, 5, 17,
+    ];
+
+    let run_scenario = |demand_lru: bool, cold_bell: bool| -> ModeTrace {
+        let vram_broker = VramBroker::new(
+            &rt,
+            VramBrokerConfig {
+                budget_bytes: Some(2 * slab_bytes),
+                headroom_bytes: 0,
+                slab_bytes,
+                enforce_live_headroom: false,
+            },
+        )
+        .unwrap();
+        let mut model = Mistral5Model::load_basalt(
+            &rt,
+            Arc::clone(&kernels),
+            Arc::clone(&gemm),
+            &basalt_path,
+            Mistral5LoadOptions {
+                max_ram_bytes: if cold_bell { Some(0) } else { None },
+                expert_cache_slots: if cold_bell { Some(2) } else { None },
+                max_vram_arena_bytes: Some(2 * slab_bytes),
+                nvrtc_cache_dir: Some(nvrtc_cache.clone()),
+                vram_broker: Some(Arc::clone(&vram_broker)),
+                shared_bell: Some(Arc::clone(&shared_bell)),
+                shared_uring: Some(Arc::clone(&shared_uring)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        if demand_lru {
+            model.switch_token_embd_to_demand_lru(8).unwrap();
+            assert!(model.is_token_embd_demand_paged());
+        } else {
+            assert!(!model.is_token_embd_demand_paged());
+        }
+        assert_eq!(model.draft_chain_graph_count(), 0);
+        assert_eq!(model.draft_chain_scratch_graph_count(), 0);
+        assert_eq!(model.draft_chain_scratch_launch_count(), 0);
+
+        let (tok0, p0) = model.prefill_seq_greedy_with_mtp(0, &prompt_a).unwrap();
+        if cold_bell {
+            model.sync_promotions().unwrap();
+        }
+        let pre_b1 = (tok0, p0.to_bits());
+        let mut cur_tok = tok0;
+        let mut gen_b1 = vec![cur_tok];
+        let mut rounds_b1 = Vec::with_capacity(3);
+        let bell_tasks_before_b1 = model
+            .bell_stats()
+            .map(|s| s.executed_cpu_tasks)
+            .unwrap_or_default();
+
+        for _ in 0..3 {
+            let proposal = SpeculativeBackend::draft_proposal(&mut model, 0, cur_tok, 4).unwrap();
+            if cold_bell {
+                model.sync_promotions().unwrap();
+            }
+            let (d_toks, d_probs) = match &proposal {
+                DraftProposal::Chain {
+                    tokens,
+                    proposal_probs,
+                } => (
+                    tokens.clone(),
+                    proposal_probs.clone().expect("expected proposal_probs"),
+                ),
+                DraftProposal::Tree { .. } => panic!("expected chain proposal"),
+            };
+            assert_eq!(d_toks.len(), 4);
+            assert_eq!(d_probs.len(), 4);
+            let drafted: Vec<(u32, u32)> = d_toks
+                .iter()
+                .copied()
+                .zip(d_probs.iter().map(|p| p.to_bits()))
+                .collect();
+
+            let outcome =
+                SpeculativeBackend::verify_proposal(&mut model, 0, &proposal, 0.0, 1.0, &[])
+                    .unwrap();
+            if cold_bell {
+                model.sync_promotions().unwrap();
+            }
+            gen_b1.extend_from_slice(&outcome.accepted_tokens);
+            gen_b1.push(outcome.bonus_token);
+            cur_tok = outcome.bonus_token;
+            rounds_b1.push(RoundTraceB1 {
+                drafted,
+                accepted: outcome.accepted_tokens,
+                bonus: outcome.bonus_token,
+                p_max_bits: outcome.p_max_values.iter().map(|p| p.to_bits()).collect(),
+            });
+        }
+
+        if cold_bell {
+            let bell_tasks_after_b1 = model
+                .bell_stats()
+                .map(|s| s.executed_cpu_tasks)
+                .unwrap_or_default();
+            assert!(
+                bell_tasks_after_b1 > bell_tasks_before_b1,
+                "expected cold CPU bell tasks during MTP draft + verify"
+            );
+        }
+
+        if demand_lru {
+            assert!(model.draft_chain_scratch_graph_count() >= 1);
+            assert_eq!(
+                model.draft_chain_graph_count(),
+                model.draft_chain_scratch_graph_count()
+            );
+            assert_eq!(model.draft_chain_scratch_launch_count(), 12);
+        } else {
+            assert!(model.draft_chain_graph_count() >= 1);
+            assert_eq!(model.draft_chain_scratch_graph_count(), 0);
+            assert_eq!(model.draft_chain_scratch_launch_count(), 0);
+        }
+
+        model.reset_state().unwrap();
+        if cold_bell {
+            model.sync_promotions().unwrap();
+        }
+        let (a0, ap0) = model.prefill_seq_greedy_with_mtp(0, &prompt_a).unwrap();
+        if cold_bell {
+            model.sync_promotions().unwrap();
+        }
+        let (b0, bp0) = model.prefill_seq_greedy_with_mtp(1, &prompt_b).unwrap();
+        if cold_bell {
+            model.sync_promotions().unwrap();
+        }
+        let pre_b2_0 = (a0, ap0.to_bits());
+        let pre_b2_1 = (b0, bp0.to_bits());
+        let mut cur0 = a0;
+        let mut cur1 = b0;
+        let mut gen_b2_0 = vec![cur0];
+        let mut gen_b2_1 = vec![cur1];
+        let mut rounds_b2 = Vec::with_capacity(2);
+
+        for _ in 0..2 {
+            let mtp_before0 = model.mtp_pos(0);
+            let mtp_before1 = model.mtp_pos(1);
+            let batch_drafts = model
+                .draft_mtp_batch_greedy_with_conf(&[(0, cur0), (1, cur1)], 3)
+                .unwrap();
+            if cold_bell {
+                model.sync_promotions().unwrap();
+            }
+            assert_eq!(batch_drafts.len(), 2);
+            assert_eq!(batch_drafts[0].len(), 3);
+            assert_eq!(batch_drafts[1].len(), 3);
+
+            let v0 = [
+                cur0,
+                batch_drafts[0][0].0,
+                batch_drafts[0][1].0,
+                batch_drafts[0][2].0,
+            ];
+            let v1 = [
+                cur1,
+                batch_drafts[1][0].0,
+                batch_drafts[1][1].0,
+                batch_drafts[1][2].0,
+            ];
+            let bak0 = model.verify_backup_ptr_for(0);
+            let snap0 = model.snapshot_seq_state(0, bak0).unwrap();
+            let bak1 = model.verify_backup_ptr_for(1);
+            let snap1 = model.snapshot_seq_state(1, bak1).unwrap();
+            let ver = model
+                .verify_batch_greedy(&[(0, &v0[..]), (1, &v1[..])])
+                .unwrap();
+            if cold_bell {
+                model.sync_promotions().unwrap();
+            }
+
+            let settle_slot = |m: &mut Mistral5Model,
+                               slot: usize,
+                               bak: u64,
+                               snap: usize,
+                               mtp_before: usize,
+                               v_toks: &[u32; 4],
+                               d_pairs: &[(u32, f32)],
+                               v_out: &[(u32, f32)],
+                               gen_out: &mut Vec<u32>|
+             -> u32 {
+                let mut acc = 0usize;
+                let mut bonus = v_out[3].0;
+                for i in 0..3 {
+                    if v_out[i].0 == d_pairs[i].0 {
+                        acc += 1;
+                        gen_out.push(d_pairs[i].0);
+                    } else {
+                        bonus = v_out[i].0;
+                        break;
+                    }
+                }
+                gen_out.push(bonus);
+                let chain_len = 1 + acc;
+                if chain_len < 4 {
+                    assert!(m.replay_gdp_only(slot, bak, snap, chain_len).unwrap());
+                }
+                assert!(
+                    m.commit_mtp_from_verify_gpu(slot, mtp_before + chain_len, mtp_before, v_toks,)
+                        .unwrap()
+                );
+                bonus
+            };
+
+            cur0 = settle_slot(
+                &mut model,
+                0,
+                bak0,
+                snap0,
+                mtp_before0,
+                &v0,
+                &batch_drafts[0],
+                &ver[0],
+                &mut gen_b2_0,
+            );
+            cur1 = settle_slot(
+                &mut model,
+                1,
+                bak1,
+                snap1,
+                mtp_before1,
+                &v1,
+                &batch_drafts[1],
+                &ver[1],
+                &mut gen_b2_1,
+            );
+            if cold_bell {
+                model.sync_promotions().unwrap();
+            }
+
+            rounds_b2.push(RoundTraceB2 {
+                drafted0: batch_drafts[0]
+                    .iter()
+                    .map(|&(t, p)| (t, p.to_bits()))
+                    .collect(),
+                drafted1: batch_drafts[1]
+                    .iter()
+                    .map(|&(t, p)| (t, p.to_bits()))
+                    .collect(),
+                verify0: ver[0].iter().map(|&(t, p)| (t, p.to_bits())).collect(),
+                verify1: ver[1].iter().map(|&(t, p)| (t, p.to_bits())).collect(),
+                next0: cur0,
+                next1: cur1,
+            });
+        }
+
+        if demand_lru {
+            assert!(model.draft_chain_scratch_graph_count() >= 2);
+            assert_eq!(
+                model.draft_chain_graph_count(),
+                model.draft_chain_scratch_graph_count()
+            );
+            assert_eq!(model.draft_chain_scratch_launch_count(), 18);
+        } else {
+            assert!(model.draft_chain_graph_count() >= 2);
+            assert_eq!(model.draft_chain_scratch_graph_count(), 0);
+            assert_eq!(model.draft_chain_scratch_launch_count(), 0);
+        }
+
+        drop(model);
+        assert_eq!(vram_broker.snapshot().total_leased_slabs(), 0);
+
+        ModeTrace {
+            pre_b1,
+            rounds_b1,
+            gen_b1,
+            pre_b2_0,
+            pre_b2_1,
+            rounds_b2,
+            gen_b2_0,
+            gen_b2_1,
+        }
+    };
+
+    let pinned_all_on_card = run_scenario(false, false);
+    let demand_all_on_card = run_scenario(true, false);
+    assert_eq!(demand_all_on_card, pinned_all_on_card);
+
+    let pinned_cold_bell = run_scenario(false, true);
+    let demand_cold_bell = run_scenario(true, true);
+    assert_eq!(demand_cold_bell, pinned_cold_bell);
+}
